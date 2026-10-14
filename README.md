@@ -1,0 +1,68 @@
+# Tweakie
+
+Turn anything on your screen into context for your agent. See [docs/idea.md](docs/idea.md).
+
+**Status:** v0 scaffold. A menu-bar app. Press **⌃⌥T** (configurable) anywhere and ask a
+question. Tweakie captures what you were looking at and streams an answer from
+Claude in a floating panel.
+
+## Requirements
+
+- macOS 14+
+- Xcode (full Xcode, not just the Command Line Tools: SwiftUI macros need it)
+- One of:
+  - a Claude subscription, with the [Claude Code](https://claude.com/claude-code) CLI
+    installed and logged in (`claude auth login`), or
+  - an Anthropic API key
+
+## Run
+
+```bash
+./scripts/bundle.sh && open build/Tweakie.app
+```
+
+On first launch the Settings window asks you to connect an agent (your Claude
+subscription via Claude Code, or an API key stored in the Keychain) and lists the
+permissions to grant:
+
+| Permission | Used for | Without it |
+|------------|----------|------------|
+| Screen & System Audio Recording | Screenshot of the display you're on | Text-only context |
+| Accessibility | Window title, selected text, open document path | App name only |
+| Automation (per browser, prompted on first use) | Current page URL | No URL |
+
+macOS ties permissions to the app's signature. To keep them across rebuilds, create
+a self-signed code-signing certificate named `Tweakie Dev` (Keychain Access ›
+Certificate Assistant › Create a Certificate…, Self Signed Root, Code Signing);
+`bundle.sh` uses it automatically and falls back to ad-hoc signing otherwise.
+
+## Develop
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+swift build
+swift test
+TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Claude login
+```
+
+## Layout
+
+```
+Sources/TweakieCore/      # no UI, unit-tested
+  Context/                # ContextPacket + on-demand capture (AX, AppleScript, ScreenCaptureKit)
+  Agent/                  # AgentProvider protocol, AnthropicProvider (Messages API over HTTP + SSE)
+  Support/                # Keychain, permissions
+Sources/Tweakie/          # menu-bar app: hotkey, ask panel, settings
+Tests/TweakieCoreTests/
+docs/idea.md              # product idea and roadmap
+```
+
+## Agents
+
+| Provider | Auth | How |
+|----------|------|-----|
+| `ClaudeCodeProvider` (default when installed) | Claude subscription | Runs `claude -p` headless; screenshot sent as an image over `--input-format stream-json`; tools and user settings/hooks disabled |
+| `AnthropicProvider` | API key | Messages API over HTTP + SSE; `claude-opus-5-5`, effort `medium`, `fallbacks: "default"` |
+
+The subscription route is meant for personal use. A distributed product would use
+API keys (or Anthropic's sanctioned auth); check Anthropic's terms first.
