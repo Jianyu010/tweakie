@@ -50,7 +50,7 @@ TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Cl
 ```
 Sources/TweakieCore/      # no UI, unit-tested
   Context/                # ContextPacket + on-demand capture (AX, AppleScript, ScreenCaptureKit)
-  Agent/                  # AgentProvider protocol, AnthropicProvider (Messages API over HTTP + SSE)
+  Agent/                  # AgentProvider protocol; Claude Code (subscription) and Anthropic API providers
   Support/                # Keychain, permissions
 Sources/Tweakie/          # menu-bar app: hotkey, ask panel, settings
 Tests/TweakieCoreTests/
@@ -61,7 +61,7 @@ docs/idea.md              # product idea and roadmap
 
 | Provider | Auth | How |
 |----------|------|-----|
-| `ClaudeCodeProvider` (default when installed) | Claude subscription | Runs `claude -p` headless; screenshot sent as an image over `--input-format stream-json`; tools and user settings/hooks disabled |
+| `ClaudeCodeProvider` (default when installed) | Claude subscription | Runs `claude -p` headless; screenshot sent as an image over `--input-format stream-json`; only WebSearch/WebFetch tools; user settings/hooks not loaded |
 | `AnthropicProvider` | API key | Messages API over HTTP + SSE; `claude-opus-5-5`, effort `medium`, `fallbacks: "default"` |
 
 The subscription route is meant for personal use. A distributed product would use
