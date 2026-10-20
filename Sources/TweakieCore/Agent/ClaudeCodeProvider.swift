@@ -77,14 +77,18 @@ public struct ClaudeCodeProvider: AgentProvider {
         ]
     }
 
-    /// One stream-json user message carrying the screenshot and the question.
-    static func inputLine(question: String, context: ContextPacket) throws -> Data {
+    /// One stream-json user message carrying the screenshot, earlier turns and the question.
+    /// Headless input takes user messages only, so earlier turns go in as a text block.
+    static func inputLine(question: String, context: ContextPacket, history: [ConversationTurn] = []) throws -> Data {
         var content: [[String: Any]] = []
         if let jpeg = context.screenshotJPEG {
             content.append([
                 "type": "image",
                 "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()],
             ])
+        }
+        if let past = TweakiePrompt.historyText(history) {
+            content.append(["type": "text", "text": past])
         }
         content.append(["type": "text", "text": TweakiePrompt.userText(question: question, context: context)])
         let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
@@ -93,7 +97,7 @@ public struct ClaudeCodeProvider: AgentProvider {
         return data
     }
 
-    public func ask(question: String, context: ContextPacket) -> AsyncThrowingStream<AgentOutput, Error> {
+    public func ask(question: String, context: ContextPacket, history: [ConversationTurn]) -> AsyncThrowingStream<AgentOutput, Error> {
         AsyncThrowingStream { continuation in
             let process = Process()
             process.executableURL = executable
@@ -109,7 +113,7 @@ public struct ClaudeCodeProvider: AgentProvider {
             let task = Task {
                 do {
                     try process.run()
-                    try stdin.fileHandleForWriting.write(contentsOf: Self.inputLine(question: question, context: context))
+                    try stdin.fileHandleForWriting.write(contentsOf: Self.inputLine(question: question, context: context, history: history))
                     try stdin.fileHandleForWriting.close()
 
                     var streamedText = false
