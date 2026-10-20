@@ -47,9 +47,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func ask() {
-        // The hotkey toggles: pressing it again dismisses the panel.
+        // The hotkey toggles: pressing it again dismisses the panel. A panel that is still
+        // answering, or that the user clicked away from, is brought back instead.
         if askPanel.isVisible {
-            askPanel.dismiss()
+            let busy = MainActor.assumeIsolated { askPanel.model.isBusy } // menu and hotkey run on main
+            if askPanel.isKeyWindow && !busy {
+                askPanel.dismiss()
+            } else {
+                askPanel.makeKeyAndOrderFront(nil)
+            }
             return
         }
         Task { @MainActor in

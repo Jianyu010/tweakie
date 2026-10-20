@@ -5,7 +5,15 @@ import Foundation
 public protocol AgentProvider: Sendable {
     var displayName: String { get }
     /// Streams the answer as text chunks, interleaved with progress statuses.
-    func ask(question: String, context: ContextPacket) -> AsyncThrowingStream<AgentOutput, Error>
+    /// `history` holds the earlier turns of the same conversation, oldest first.
+    func ask(question: String, context: ContextPacket, history: [ConversationTurn]) -> AsyncThrowingStream<AgentOutput, Error>
+}
+
+public extension AgentProvider {
+    /// A standalone question with no earlier turns.
+    func ask(question: String, context: ContextPacket) -> AsyncThrowingStream<AgentOutput, Error> {
+        ask(question: question, context: context, history: [])
+    }
 }
 
 public enum AgentOutput: Equatable, Sendable {
@@ -53,9 +61,27 @@ public enum TweakiePrompt {
     Answer the question directly and concisely, grounded in what is on screen. Use short \
     Markdown when it helps. If the answer needs information that is not visible, say what \
     you would need instead of guessing.
+
+    A request can be a follow-up in an ongoing conversation. Earlier turns come with the \
+    context captured when they were asked (without their screenshots); answer the latest \
+    question, using the earlier turns where they help.
     """
 
     public static func userText(question: String, context: ContextPacket) -> String {
-        "<context>\n\(context.describe())\n</context>\n\n\(question)"
+        userText(question: question, contextDescription: context.describe())
+    }
+
+    static func userText(question: String, contextDescription: String) -> String {
+        "<context>\n\(contextDescription)\n</context>\n\n\(question)"
+    }
+
+    /// Earlier turns as one text block, for providers that take a single user message.
+    public static func historyText(_ history: [ConversationTurn]) -> String? {
+        guard !history.isEmpty else { return nil }
+        let turns = history.map { turn in
+            "<turn>\n<user>\n\(userText(question: turn.question, contextDescription: turn.contextDescription))\n</user>\n"
+                + "<assistant>\n\(turn.answer)\n</assistant>\n</turn>"
+        }
+        return "<conversation_history>\n" + turns.joined(separator: "\n") + "\n</conversation_history>"
     }
 }

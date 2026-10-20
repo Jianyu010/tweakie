@@ -179,3 +179,89 @@ struct ClaudeCodeLiveTests {
         #expect(packet.chipSummary == "Claude · no screenshot (Accessibility off; Screen Recording off)")
     }
 }
+
+@Suite struct ConversationTests {
+    let turn = ConversationTurn(question: "What is this?", answer: "A map of Paris.", contextDescription: "app: Preview")
+
+    func tempStoreURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("tweakie-tests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.json")
+    }
+
+    @Test func storeRoundTripsNewestFirst() {
+        let url = tempStoreURL()
+        let store = ConversationStore(fileURL: url)
+        var first = Conversation(turns: [turn])
+        store.save(first)
+        let second = Conversation(turns: [turn])
+        store.save(second)
+        first.turns.append(ConversationTurn(question: "And this?", answer: "The Seine.", contextDescription: "app: Preview"))
+        store.save(first)
+
+        let reloaded = ConversationStore(fileURL: url)
+        #expect(reloaded.conversations.map(\.id) == [first.id, second.id])
+        #expect(reloaded.conversations.first?.turns.count == 2)
+        #expect(reloaded.conversations.first?.title == "What is this?")
+    }
+
+    @Test func storeSkipsEmptyAndCaps() {
+        let store = ConversationStore(fileURL: tempStoreURL())
+        store.save(Conversation())
+        #expect(store.conversations.isEmpty)
+        for _ in 0..<(ConversationStore.maxConversations + 5) { store.save(Conversation(turns: [turn])) }
+        #expect(store.conversations.count == ConversationStore.maxConversations)
+        store.clear()
+        #expect(ConversationStore(fileURL: store.fileURL).conversations.isEmpty)
+    }
+
+    @Test func anthropicSendsEarlierTurnsAsMessages() throws {
+        let provider = AnthropicProvider(apiKey: "k")
+        let packet = ContextPacket(appName: "Preview", screenshotJPEG: Data([0xFF, 0xD8]))
+        let request = try provider.makeRequest(question: "And the river?", context: packet, history: [turn])
+        let body = try #require(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        #expect(messages.map { $0["role"] as? String } == ["user", "assistant", "user"])
+        #expect((messages[0]["content"] as? String)?.hasSuffix("What is this?") == true)
+        #expect((messages[0]["content"] as? String)?.contains("app: Preview") == true)
+        #expect(messages[1]["content"] as? String == "A map of Paris.")
+        let current = try #require(messages[2]["content"] as? [[String: Any]])
+        #expect(current.first?["type"] as? String == "image")
+    }
+
+    @Test func claudeCodeSendsEarlierTurnsAsText() throws {
+        let data = try ClaudeCodeProvider.inputLine(question: "And the river?", context: ContextPacket(), history: [turn])
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let message = try #require(json["message"] as? [String: Any])
+        let content = try #require(message["content"] as? [[String: Any]])
+        #expect(content.count == 2)
+        let past = try #require(content[0]["text"] as? String)
+        #expect(past.hasPrefix("<conversation_history>"))
+        #expect(past.contains("<user>\n<context>\napp: Preview\n</context>\n\nWhat is this?\n</user>"))
+        #expect(past.contains("<assistant>\nA map of Paris.\n</assistant>"))
+        #expect((content[1]["text"] as? String)?.hasSuffix("And the river?") == true)
+    }
+
+    @Test func noHistoryNoBlock() {
+        #expect(TweakiePrompt.historyText([]) == nil)
+    }
+}
+
+/// Follow-up in the same conversation through the local Claude Code CLI. Opt in with TWEAKIE_LIVE=1.
+@Suite(.enabled(if: ProcessInfo.processInfo.environment["TWEAKIE_LIVE"] == "1"))
+struct ClaudeCodeLiveHistoryTests {
+    @Test func followUpSeesEarlierTurn() async throws {
+        let url = try #require(ClaudeCodeProvider.locate())
+        let earlier = ConversationTurn(
+            question: "Remember this code word for later: PELICAN-42.",
+            answer: "Got it, I'll remember PELICAN-42.",
+            contextDescription: "app: Notes"
+        )
+        var answer = ""
+        for try await output in ClaudeCodeProvider(executable: url)
+            .ask(question: "What was the code word I gave you? Reply with just the word.", context: ContextPacket(appName: "Notes"), history: [earlier]) {
+            if case let .text(chunk) = output { answer += chunk }
+        }
+        #expect(answer.contains("PELICAN-42"))
+    }
+}

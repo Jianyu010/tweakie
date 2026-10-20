@@ -27,7 +27,7 @@ public struct AnthropicProvider: AgentProvider {
         return AnthropicProvider(apiKey: key)
     }
 
-    public func makeRequest(question: String, context: ContextPacket) throws -> URLRequest {
+    public func makeRequest(question: String, context: ContextPacket, history: [ConversationTurn] = []) throws -> URLRequest {
         var content: [[String: Any]] = []
         if let jpeg = context.screenshotJPEG {
             content.append([
@@ -45,7 +45,7 @@ public struct AnthropicProvider: AgentProvider {
             "output_config": ["effort": effort],
             // On a safety-classifier refusal, let the API re-route to a suitable model.
             "fallbacks": "default",
-            "messages": [["role": "user", "content": content]],
+            "messages": Self.messages(history: history) + [["role": "user", "content": content]],
         ]
 
         var request = URLRequest(url: Self.endpoint)
@@ -59,11 +59,21 @@ public struct AnthropicProvider: AgentProvider {
         return request
     }
 
-    public func ask(question: String, context: ContextPacket) -> AsyncThrowingStream<AgentOutput, Error> {
+    /// Earlier turns as alternating text-only user/assistant messages.
+    static func messages(history: [ConversationTurn]) -> [[String: Any]] {
+        history.flatMap { turn -> [[String: Any]] in
+            [
+                ["role": "user", "content": TweakiePrompt.userText(question: turn.question, contextDescription: turn.contextDescription)],
+                ["role": "assistant", "content": turn.answer],
+            ]
+        }
+    }
+
+    public func ask(question: String, context: ContextPacket, history: [ConversationTurn]) -> AsyncThrowingStream<AgentOutput, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let request = try makeRequest(question: question, context: context)
+                    let request = try makeRequest(question: question, context: context, history: history)
                     let (bytes, response) = try await URLSession.shared.bytes(for: request)
                     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                     guard status == 200 else {

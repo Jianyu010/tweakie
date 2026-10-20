@@ -6,6 +6,11 @@ Turn anything on your screen into context for your agent. See [docs/idea.md](doc
 question. Tweakie captures what you were looking at and streams an answer from
 Claude in a floating panel.
 
+Follow-up questions in the open panel continue the same conversation. The panel
+stays up while an answer is coming, even if you click elsewhere; Esc or ✕ closes it.
+Past conversations are under the clock button (pick one to continue it) and are
+saved, without screenshots, in `~/Library/Application Support/Tweakie/history.json`.
+
 ## Requirements
 
 - macOS 14+
