@@ -28,6 +28,8 @@ use crate::settings::Settings;
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
 const PANEL_WIDTH: f64 = 460.0;
+#[cfg(target_os = "macos")]
+const PANEL_RADIUS: f64 = 12.0;
 
 fn current_driver() -> Arc<dyn OsDriver> {
     #[cfg(target_os = "macos")]
@@ -158,7 +160,7 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(w) = app.get_webview_window(PANEL) {
         return Ok(w);
     }
-    let window = WebviewWindowBuilder::new(app, PANEL, WebviewUrl::App("panel.html".into()))
+    let builder = WebviewWindowBuilder::new(app, PANEL, WebviewUrl::App("panel.html".into()))
         .title("Tweakie")
         .inner_size(PANEL_WIDTH, 120.0)
         .decorations(false)
@@ -167,7 +169,23 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
         .visible(false)
-        .build()?;
+        // Frosted, rounded panel like the Swift NSPanel. Other platforms keep an opaque page for
+        // now (Mica/Acrylic need a fallback where they are unavailable).
+        .transparent(cfg!(target_os = "macos"))
+        .shadow(true);
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.initialization_script("document.documentElement.classList.add('vibrant')");
+    let window = builder.build()?;
+    #[cfg(target_os = "macos")]
+    if let Err(e) = window_vibrancy::apply_vibrancy(
+        &window,
+        window_vibrancy::NSVisualEffectMaterial::Popover,
+        Some(window_vibrancy::NSVisualEffectState::Active),
+        Some(PANEL_RADIUS),
+    ) {
+        eprintln!("tweakie: no vibrancy: {e}");
+    }
     let handle = app.clone();
     window.on_window_event(move |event| {
         // Clicking anywhere outside the panel dismisses it, like Spotlight, unless an answer is

@@ -4,12 +4,15 @@
   --fg: #1d1d1f;
   --muted: #6e6e73;
   --line: #d9d9de;
-  --accent: #7c5cff;
-  --danger: #d70015;
+  --placeholder: rgba(0, 0, 0, 0.3);
+  /* System accent (the Swift panel's .tint), with macOS's default blue as the fallback. */
+  --accent: #0a84ff;
+  --danger: #ff3b30;
   --warn: #b25000;
-  --hover: rgba(0, 0, 0, 0.05);
+  --hover: rgba(0, 0, 0, 0.06);
+  --pressed: rgba(0, 0, 0, 0.1);
   --code: rgba(0, 0, 0, 0.06);
-  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -17,11 +20,16 @@
     --fg: #f2f2f7;
     --muted: #a1a1a6;
     --line: #3a3a3c;
-    --danger: #ff6961;
+    --placeholder: rgba(255, 255, 255, 0.3);
+    --danger: #ff453a;
     --warn: #ffb340;
-    --hover: rgba(255, 255, 255, 0.07);
+    --hover: rgba(255, 255, 255, 0.08);
+    --pressed: rgba(255, 255, 255, 0.14);
     --code: rgba(255, 255, 255, 0.1);
   }
+}
+@supports (color: AccentColor) {
+  :root { --accent: AccentColor; }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--fg); }

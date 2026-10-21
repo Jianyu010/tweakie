@@ -16,10 +16,11 @@ tweakie-core.workspace = true
 tweakie-agent.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tweakie-driver-macos.workspace = true
+window-vibrancy = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 tweakie-driver-windows.workspace = true
