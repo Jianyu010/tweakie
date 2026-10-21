@@ -419,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     gh = GitHub(env["GITHUB_REPOSITORY"], env["GITHUB_TOKEN"])
     base = env.get("AUTOLABEL_BASE_URL", "http://127.0.0.1:18081/v1")
-    model = env.get("AUTOLABEL_MODEL", "DeepSeek-V4.1-Flash")
+    model = env.get("AUTOLABEL_MODEL", "DeepSeek-V4.1-Flash-1017")
     key = env.get("AUTOLABEL_API_KEY", "")
     max_tokens = int(env.get("AUTOLABEL_MAX_TOKENS", str(MAX_TOKENS)))
     try:
