@@ -50,6 +50,19 @@ swift test
 TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Claude login
 ```
 
+## Cross-platform core (Rust, in progress)
+
+The Rust workspace at the repo root (`Cargo.toml`, `crates/`) is the start of the
+cross-platform core (issue #11): one `OsDriver` trait with a macOS and a Windows
+implementation, and shared logic above it. Both drivers are stubs for now; the Swift app above
+is still the one to run. Windows contributors: start with
+[docs/windows-driver.md](docs/windows-driver.md).
+
+```bash
+cargo test --workspace
+cargo run -p tweakie-probe        # what the current OS driver captures
+```
+
 ## Issues and labels
 
 Every issue follows [LABELING.md](LABELING.md): at least one `type/*` and `source/*`, exactly
@@ -67,7 +80,10 @@ Sources/TweakieCore/      # no UI, unit-tested
   Support/                # Keychain, permissions
 Sources/Tweakie/          # menu-bar app: hotkey, ask panel, settings
 Tests/TweakieCoreTests/
+crates/                   # Rust workspace: tweakie-driver (OsDriver trait), tweakie-core,
+                          #   tweakie-driver-{macos,windows}, tweakie-probe
 docs/idea.md              # product idea and roadmap
+docs/windows-driver.md    # guide for implementing the Windows driver
 ```
 
 ## Agents

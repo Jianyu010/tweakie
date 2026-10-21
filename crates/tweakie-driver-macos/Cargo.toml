@@ -1,0 +1,17 @@
+[package]
+name = "tweakie-driver-macos"
+description = "macOS implementation of the Tweakie OS driver (stub until the v0 port lands)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tweakie-driver.workspace = true
+
+# Put macOS-only crates (objc2, core-graphics, security-framework, …) here so the
+# workspace still builds on other platforms.
+[target.'cfg(target_os = "macos")'.dependencies]
+
+[lints]
+workspace = true

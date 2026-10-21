@@ -1,0 +1,534 @@
+//! The OS-driver interface.
+//!
+//! Everything Tweakie needs from the operating system goes through [`OsDriver`]: reading the
+//! user's context (focused app, selection, cursor, screenshot), the UI tree, input and actions,
+//! the global hotkey and secret storage. There is one implementation per platform
+//! (`tweakie-driver-macos`, `tweakie-driver-windows`); everything above this crate (context
+//! compiler, policy, Tool API, model backends, UI shell) is shared.
+//!
+//! # Behavior contract
+//!
+//! These rules hold on every platform. Shared code and tests rely on them.
+//!
+//! - **Degrade, never fail the whole capture.** Each method answers one question. A missing
+//!   permission returns [`DriverError::PermissionDenied`], an API the platform or driver does
+//!   not have yet returns [`DriverError::Unsupported`], and "nothing there" (no selection, not
+//!   a browser) is `Ok(None)`, not an error. The caller turns errors into user-visible notes.
+//! - **Capture before showing UI.** Capture methods describe what the user was looking at, so
+//!   they read the foreground app as it is now. The caller captures before showing any
+//!   Tweakie window; drivers must not bring Tweakie forward as a side effect.
+//! - **Never capture Tweakie itself.** Screenshots exclude Tweakie's own windows.
+//! - **Normalized coordinates.** Points are fractions (0..=1) of the display that was captured,
+//!   origin top-left, so the model reads the same thing on every platform and DPI.
+//! - **Thread safety.** A driver is `Send + Sync` and every method may be called from any
+//!   thread. If a platform API needs a particular thread (an STA for UI Automation, the main
+//!   thread for AppKit), the driver handles that internally.
+//! - **Blocking calls.** Methods block. Callers in async code run them on a blocking pool.
+
+use std::fmt;
+use std::sync::Arc;
+
+pub type Result<T> = std::result::Result<T, DriverError>;
+
+/// The one trait every platform implements. Methods are grouped by the areas of issue #11:
+/// capture, UI tree, input and actions, hotkey, secret storage.
+pub trait OsDriver: Send + Sync {
+    /// Which platform this driver is for.
+    fn platform(&self) -> Platform;
+
+    // ---- permissions -------------------------------------------------------------------
+
+    /// State of every OS permission capture depends on. Platforms without a permission model
+    /// for an item report it as [`PermissionState::Granted`] or leave it out.
+    fn permissions(&self) -> Vec<PermissionStatus>;
+
+    /// Ask the OS to prompt for (or open the settings page of) one permission. Returns once the
+    /// request is made, not once the user answers.
+    fn request_permission(&self, permission: Permission) -> Result<()>;
+
+    // ---- capture -----------------------------------------------------------------------
+
+    /// The app and window the user is looking at.
+    fn focused_app(&self) -> Result<FocusedApp>;
+
+    /// Text selected in the focused element, or `None` when nothing is selected.
+    fn selected_text(&self) -> Result<Option<String>>;
+
+    /// URL of the active tab when `app` is a supported browser, else `None`.
+    fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>>;
+
+    /// Cursor position on the display it is on.
+    fn cursor(&self) -> Result<CursorPosition>;
+
+    /// JPEG of one display, without Tweakie's own windows, scaled so the long edge is at most
+    /// `request.max_dimension` pixels.
+    fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot>;
+
+    // ---- UI tree -----------------------------------------------------------------------
+
+    /// Accessibility tree of the focused window (AX on macOS, UI Automation on Windows).
+    fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode>;
+
+    // ---- input and actions -------------------------------------------------------------
+
+    /// Perform one input action. Policy checks happen before this call, not inside drivers.
+    fn perform(&self, action: &InputAction) -> Result<()>;
+
+    // ---- hotkey ------------------------------------------------------------------------
+
+    /// Register a system-wide hotkey. `on_press` runs on a driver-owned thread each time it is
+    /// pressed. Returns [`DriverError::HotKeyTaken`] when another app owns the combination.
+    fn register_hotkey(&self, hotkey: HotKey, on_press: HotKeyCallback) -> Result<HotKeyId>;
+
+    /// Remove a hotkey registered by this driver. Unknown ids are ignored.
+    fn unregister_hotkey(&self, id: HotKeyId) -> Result<()>;
+
+    // ---- secret storage ----------------------------------------------------------------
+
+    /// Read a secret (API key, token) stored under `account` for the Tweakie service.
+    fn secret_get(&self, account: &str) -> Result<Option<String>>;
+
+    /// Store or replace a secret.
+    fn secret_set(&self, account: &str, value: &str) -> Result<()>;
+
+    /// Delete a secret. Missing secrets are not an error.
+    fn secret_delete(&self, account: &str) -> Result<()>;
+}
+
+/// Service name secrets are stored under (Keychain service, Credential Manager target prefix).
+pub const SECRET_SERVICE: &str = "app.tweakie";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    MacOs,
+    Windows,
+    Linux,
+    Other,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+            Self::Other => "this platform",
+        }
+    }
+}
+
+// ---- errors ----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverError {
+    /// The platform or this driver does not implement the operation (yet).
+    Unsupported {
+        operation: &'static str,
+        platform: Platform,
+    },
+    /// The OS refused because a permission is off.
+    PermissionDenied(Permission),
+    /// Another app already owns the hotkey.
+    HotKeyTaken(HotKey),
+    /// The OS call failed. `message` is short and safe to show the user.
+    Os {
+        operation: &'static str,
+        message: String,
+    },
+}
+
+impl DriverError {
+    pub fn unsupported(operation: &'static str, platform: Platform) -> Self {
+        Self::Unsupported {
+            operation,
+            platform,
+        }
+    }
+}
+
+impl fmt::Display for DriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported {
+                operation,
+                platform,
+            } => {
+                write!(f, "{operation} is not supported on {} yet", platform.name())
+            }
+            Self::PermissionDenied(p) => write!(f, "{} off", p.label()),
+            Self::HotKeyTaken(h) => write!(f, "{h} is used by another app"),
+            Self::Os { operation, message } => write!(f, "{operation} failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for DriverError {}
+
+// ---- permissions -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Permission {
+    /// Window titles, selected text, UI tree, synthetic input (macOS Accessibility).
+    Accessibility,
+    /// Screenshots (macOS Screen Recording; Windows Graphics Capture consent where it applies).
+    ScreenCapture,
+    /// Scripting other apps, e.g. reading a browser URL (macOS Automation).
+    Automation,
+}
+
+impl Permission {
+    /// Short name used in capture notes, e.g. "Accessibility off".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Accessibility => "Accessibility",
+            Self::ScreenCapture => "Screen Recording",
+            Self::Automation => "Automation",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionState {
+    Granted,
+    Denied,
+    /// The OS has not asked the user yet, or cannot tell.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionStatus {
+    pub permission: Permission,
+    pub state: PermissionState,
+}
+
+// ---- capture types ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FocusedApp {
+    /// Display name ("Safari", "Microsoft Edge").
+    pub name: Option<String>,
+    /// Stable app identifier: bundle id on macOS, AppUserModelID or executable path on Windows.
+    pub id: Option<String>,
+    pub pid: Option<u32>,
+    pub window_title: Option<String>,
+    /// File backing the focused window, when the app exposes one (AXDocument on macOS).
+    pub document_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorPosition {
+    /// Platform display identifier, passed back in [`ScreenshotRequest::display`].
+    pub display: DisplayId,
+    /// Fractions (0..=1) of that display, origin top-left.
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DisplayId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenshotRequest {
+    /// Display to capture; `None` means the display under the cursor, else the main display.
+    pub display: Option<DisplayId>,
+    /// Long edge in pixels after scaling.
+    pub max_dimension: u32,
+    pub include_cursor: bool,
+}
+
+impl Default for ScreenshotRequest {
+    fn default() -> Self {
+        Self {
+            display: None,
+            max_dimension: 1568,
+            include_cursor: true,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Screenshot {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub display: DisplayId,
+}
+
+impl fmt::Debug for Screenshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Screenshot")
+            .field("jpeg_bytes", &self.jpeg.len())
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("display", &self.display)
+            .finish()
+    }
+}
+
+// ---- UI tree types ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiTreeRequest {
+    /// Levels below the window to read. Deep trees are slow on both platforms.
+    pub max_depth: u32,
+    /// Stop after this many nodes.
+    pub max_nodes: u32,
+}
+
+impl Default for UiTreeRequest {
+    fn default() -> Self {
+        Self {
+            max_depth: 12,
+            max_nodes: 2_000,
+        }
+    }
+}
+
+/// One accessibility element. Roles are normalized so shared code does not branch on AX vs UIA
+/// names; the platform's own name is kept in `platform_role`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UiNode {
+    pub role: UiRole,
+    pub platform_role: String,
+    pub name: Option<String>,
+    pub value: Option<String>,
+    /// Bounds as fractions of the display, origin top-left.
+    pub bounds: Option<Rect>,
+    pub focused: bool,
+    pub enabled: bool,
+    pub children: Vec<UiNode>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UiRole {
+    Window,
+    Button,
+    TextField,
+    StaticText,
+    Link,
+    List,
+    ListItem,
+    Menu,
+    MenuItem,
+    CheckBox,
+    Image,
+    Group,
+    Document,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+// ---- input types -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputAction {
+    /// Click at a point given as fractions of `display`.
+    Click {
+        display: DisplayId,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        count: u8,
+    },
+    /// Type text into the focused element.
+    TypeText(String),
+    /// Press a key combination.
+    KeyPress { key: Key, modifiers: Modifiers },
+    /// Scroll at the cursor, in lines.
+    Scroll { dx: i32, dy: i32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+// ---- hotkey types ----------------------------------------------------------------------
+
+/// Platform-neutral key. Drivers map it to virtual-key codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// An ASCII letter, uppercase ('A'..='Z').
+    Letter(char),
+    /// A digit ('0'..='9').
+    Digit(char),
+    Space,
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    /// The key left of 1 on US layouts (` / ~).
+    Grave,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    F(u8),
+}
+
+/// Physical modifier keys. `alt` is ⌥ on macOS. Shared code picks per-platform defaults
+/// (⌃⌥T on macOS, Ctrl+Alt+T on Windows); drivers register exactly what they are given.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// ⌘ on macOS, the Windows key on Windows.
+    pub meta: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HotKey {
+    pub key: Key,
+    pub modifiers: Modifiers,
+}
+
+impl fmt::Display for HotKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = self.modifiers;
+        let mut parts: Vec<String> = Vec::new();
+        if m.control {
+            parts.push("Ctrl".into());
+        }
+        if m.alt {
+            parts.push("Alt".into());
+        }
+        if m.shift {
+            parts.push("Shift".into());
+        }
+        if m.meta {
+            parts.push("Meta".into());
+        }
+        parts.push(match self.key {
+            Key::Letter(c) | Key::Digit(c) => c.to_string(),
+            Key::F(n) => format!("F{n}"),
+            Key::Grave => "`".into(),
+            other => format!("{other:?}"),
+        });
+        f.write_str(&parts.join("+"))
+    }
+}
+
+pub type HotKeyCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HotKeyId(pub u32);
+
+// ---- fallback driver -------------------------------------------------------------------
+
+/// Driver for platforms with no implementation: every operation is [`DriverError::Unsupported`].
+/// Lets shared code and the probe build and run anywhere (CI runs on Linux).
+#[derive(Debug, Default)]
+pub struct UnsupportedDriver;
+
+impl OsDriver for UnsupportedDriver {
+    fn platform(&self) -> Platform {
+        Platform::current()
+    }
+    fn permissions(&self) -> Vec<PermissionStatus> {
+        Vec::new()
+    }
+    fn request_permission(&self, _: Permission) -> Result<()> {
+        Err(DriverError::unsupported(
+            "request_permission",
+            self.platform(),
+        ))
+    }
+    fn focused_app(&self) -> Result<FocusedApp> {
+        Err(DriverError::unsupported("focused_app", self.platform()))
+    }
+    fn selected_text(&self) -> Result<Option<String>> {
+        Err(DriverError::unsupported("selected_text", self.platform()))
+    }
+    fn browser_url(&self, _: &FocusedApp) -> Result<Option<String>> {
+        Err(DriverError::unsupported("browser_url", self.platform()))
+    }
+    fn cursor(&self) -> Result<CursorPosition> {
+        Err(DriverError::unsupported("cursor", self.platform()))
+    }
+    fn screenshot(&self, _: &ScreenshotRequest) -> Result<Screenshot> {
+        Err(DriverError::unsupported("screenshot", self.platform()))
+    }
+    fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
+        Err(DriverError::unsupported("ui_tree", self.platform()))
+    }
+    fn perform(&self, _: &InputAction) -> Result<()> {
+        Err(DriverError::unsupported("perform", self.platform()))
+    }
+    fn register_hotkey(&self, _: HotKey, _: HotKeyCallback) -> Result<HotKeyId> {
+        Err(DriverError::unsupported("register_hotkey", self.platform()))
+    }
+    fn unregister_hotkey(&self, _: HotKeyId) -> Result<()> {
+        Ok(())
+    }
+    fn secret_get(&self, _: &str) -> Result<Option<String>> {
+        Err(DriverError::unsupported("secret_get", self.platform()))
+    }
+    fn secret_set(&self, _: &str, _: &str) -> Result<()> {
+        Err(DriverError::unsupported("secret_set", self.platform()))
+    }
+    fn secret_delete(&self, _: &str) -> Result<()> {
+        Err(DriverError::unsupported("secret_delete", self.platform()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_display() {
+        let h = HotKey {
+            key: Key::Letter('T'),
+            modifiers: Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(h.to_string(), "Ctrl+Alt+T");
+    }
+
+    #[test]
+    fn error_messages_are_short_notes() {
+        assert_eq!(
+            DriverError::PermissionDenied(Permission::Accessibility).to_string(),
+            "Accessibility off"
+        );
+        assert_eq!(
+            DriverError::unsupported("screenshot", Platform::Windows).to_string(),
+            "screenshot is not supported on Windows yet"
+        );
+    }
+
+    #[test]
+    fn driver_is_object_safe() {
+        let d: Box<dyn OsDriver> = Box::new(UnsupportedDriver);
+        assert!(matches!(
+            d.focused_app(),
+            Err(DriverError::Unsupported { .. })
+        ));
+    }
+}

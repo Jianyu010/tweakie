@@ -1,0 +1,102 @@
+# Writing the Windows driver
+
+Tweakie is moving from the Swift-only v0 to a Rust workspace that builds on macOS and Windows
+(issue #11). Everything above the OS is shared. The Windows port therefore comes down to
+implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5).
+
+## Workspace map
+
+| Crate | What it is | Who changes it |
+|---|---|---|
+| `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
+| `crates/tweakie-core` | Shared logic: `ContextPacket` (port of v0), `capture_context` | Shared |
+| `crates/tweakie-driver-windows` | `WindowsDriver`, a stub today | Windows devs |
+| `crates/tweakie-driver-macos` | `MacDriver`, a stub until the v0 port | macOS devs |
+| `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
+
+Coming later in the same workspace: the Tauri shell (ask panel and settings), model backends,
+the Tool API and MCP server. None of these will need Windows-specific code beyond the driver.
+The Swift app under `Sources/` keeps working until the Rust app reaches parity.
+
+## Set up on Windows
+
+1. Install the Visual Studio Build Tools with the **Desktop development with C++** workload
+   (for the MSVC linker and Windows SDK).
+2. Install Rust from <https://rustup.rs> (the default `x86_64-pc-windows-msvc` toolchain).
+3. Clone, then from the repo root:
+
+```powershell
+cargo test --workspace
+cargo run -p tweakie-probe
+```
+
+The probe prints `driver: Windows` and one `note: … is not supported on Windows yet` per
+method you have not implemented. As you implement methods those notes disappear and the
+captured fields show up. `cargo run -p tweakie-probe -- --screenshot shot.jpg` also writes the
+screenshot so you can look at it.
+
+## What to implement, in order
+
+The v0 ask flow needs only the first group. Each stub in
+`crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API to start from.
+
+1. **Ask flow (parity with macOS v0)**
+   - `focused_app`: name, id, window title (`GetForegroundWindow`, `GetWindowTextW`, process
+     image name, AppUserModelID).
+   - `cursor`: monitor under the cursor, position as fractions of it.
+   - `screenshot`: Windows.Graphics.Capture of that monitor, Tweakie's windows excluded, long
+     edge at most 1568 px, JPEG.
+   - `selected_text`: UI Automation `TextPattern` selection.
+   - `browser_url`: UI Automation address bar of Chromium browsers and Firefox.
+   - `register_hotkey` / `unregister_hotkey`: `RegisterHotKey` on a driver thread. Default
+     Ctrl+Alt+T.
+   - `secret_get` / `secret_set` / `secret_delete`: Credential Manager, target
+     `app.tweakie/<account>`.
+2. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action
+   ladder, #17), `permissions` / `request_permission` (only if a real block exists).
+
+## Rules every driver follows
+
+The full contract is in the `tweakie_driver` crate docs (`cargo doc -p tweakie-driver --open`).
+The rules that matter most on Windows:
+
+- **Errors are notes, not failures.** Return `DriverError::Unsupported` for anything not done,
+  `PermissionDenied` for a real OS block, `Os { .. }` for a failed call with a short message.
+  "Nothing there" (no selection, not a browser) is `Ok(None)`. `capture_context` turns errors
+  into the notes the user sees, so one failing method never loses the rest of the context.
+- **Coordinates are fractions** (0..=1) of the captured display, origin top-left. Make the
+  process per-monitor DPI aware (v2) and normalize physical pixels, or mixed-DPI setups break.
+- **Never capture Tweakie's own windows.** On Windows that is
+  `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` on every Tweakie window.
+- **Do not change the user's state to read it.** No Ctrl+C to get the selection, no focus
+  changes, no clipboard writes.
+- **Any thread may call any method.** UI Automation needs COM initialized; keep a dedicated
+  COM thread inside the driver rather than requiring callers to set one up.
+
+## Dependencies
+
+Add Windows-only crates under `[target.'cfg(windows)'.dependencies]` in
+`crates/tweakie-driver-windows/Cargo.toml`, for example the `windows` crate with only the
+features you use. The crate is `#![cfg(windows)]`, so macOS and Linux builds never see them.
+
+## Before opening a PR
+
+```powershell
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p tweakie-probe
+```
+
+Paste the probe output into the PR (redact anything private on your screen). CI runs on a
+Linux runner and checks the Windows target with `cargo check --target x86_64-pc-windows-msvc`,
+which type-checks but does not link or run your code, so the probe run on a real Windows
+machine is the only runtime evidence. If you change the `OsDriver` trait, update the macOS stub
+and the `FakeDriver` in `tweakie-core` in the same PR.
+
+Contributors on macOS or Linux can type-check the Windows crate too:
+
+```bash
+rustup target add x86_64-pc-windows-msvc
+cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+```

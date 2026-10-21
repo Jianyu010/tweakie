@@ -1,0 +1,18 @@
+[package]
+name = "tweakie-driver-windows"
+description = "Windows implementation of the Tweakie OS driver (stub; see docs/windows-driver.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tweakie-driver.workspace = true
+
+# Put Windows-only crates here, e.g. the `windows` crate with the features you use, so the
+# workspace still builds on macOS and Linux:
+#   windows = { version = "...", features = ["Win32_UI_WindowsAndMessaging", ...] }
+[target.'cfg(windows)'.dependencies]
+
+[lints]
+workspace = true
