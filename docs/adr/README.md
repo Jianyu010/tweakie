@@ -1,0 +1,11 @@
+# Architecture Decision Records
+
+Short records of decisions that shape Tweakie. **Do not relitigate an accepted ADR in code or
+PRs.** To change a decision, add a new ADR that supersedes it and mark the old one
+`Superseded by ADR-NNNN`.
+
+Format: copy `template.md`, next number, kebab-case title.
+
+| ADR | Title | Status |
+|---|---|---|
+| [0001](0001-ci-runs-make-check.md) | CI runs `make check` and nothing else | Accepted |

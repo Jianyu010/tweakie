@@ -1,0 +1,123 @@
+# Tweakie architecture
+
+The target design — components, boundaries, the "job" mode and the per-app adapters — is being
+worked out in issue #27. This file describes the code on `main` today: a v0 scaffold, one agent at
+a time, screenshots plus basic metadata for context. `docs/idea.md` is the product idea and
+roadmap; ADRs in `docs/adr/` hold decisions.
+
+## 1. Targets
+
+The Swift package (`Package.swift`, macOS 14+) has three targets:
+
+- **TweakieCore** — a plain library with no UI: context capture, the agent providers and the
+  conversation store. Everything here is unit-testable off-screen.
+- **Tweakie** — the executable menu-bar app (`main.swift`, `AppDelegate`): the status item, the
+  global hotkey, the floating ask panel and the Settings window. This is the only UI.
+- **TweakieCoreTests** — Swift Testing (`@Test`, `#expect`) tests for TweakieCore.
+
+`make check` runs the Python helper-script tests; `make swift` builds and tests the package on a
+Mac (ADR-0001). `scripts/bundle.sh` assembles and signs `build/Tweakie.app`.
+
+## 2. TweakieCore
+
+### Context/ — what Tweakie knows about the screen
+
+- `ContextPacket` is the one value passed to a provider. It holds the capture time, the frontmost
+  app's name and bundle id, the window title, the document path (via AXDocument), the browser URL,
+  the selected text, the cursor position as fractions of the screenshot, the screenshot JPEG (in
+  memory only) and `captureIssues` — the reasons part of the context is missing. `describe()`
+  renders the non-image fields as the model-readable text block; `chipSummary` is the short line
+  shown in the panel.
+- `ContextCapture.capture()` runs on the main actor, *before* any Tweakie UI appears, so the
+  frontmost app is still the one the user was looking at. It reads:
+  - the frontmost application from `NSWorkspace`;
+  - window title, document path and selected text through the Accessibility API (skipped, with a
+    capture issue, when Accessibility is off);
+  - the current page URL through AppleScript for Safari and the Chromium-family browsers (needs
+    Automation permission, which macOS prompts for on first use);
+  - the cursor position and a screenshot through ScreenCaptureKit, sizing the long edge to 1568 px
+    and excluding Tweakie's own windows. A missing Screen Recording grant adds a capture issue and
+    the ask continues text-only.
+
+### Agent/ — who does the thinking
+
+- `AgentProvider` is the interface: `ask(question:context:history:)` returns an
+  `AsyncThrowingStream<AgentOutput, Error>`. Tweakie owns context; a provider only answers with the
+  `ContextPacket` it is given. `AgentOutput` is `.text` (an answer chunk) or `.status` (what the
+  agent is doing, e.g. "Searching the web…"). `TweakiePrompt` holds the shared system prompt and
+  the helpers that wrap the context, history and question.
+- `ClaudeCodeProvider` runs the local Claude Code CLI in headless mode (`claude -p`) with
+  `--input-format stream-json`; the screenshot is sent as an image block, only `WebSearch` and
+  `WebFetch` are allowed, and the user's settings, hooks and session persistence are off. It uses
+  the user's Claude subscription login.
+- `AnthropicProvider` calls the Messages API over raw HTTP + server-sent events (there is no
+  official Swift SDK). The API key comes from the Keychain, falling back to `ANTHROPIC_API_KEY` for
+  local development.
+- `AgentChoice` is which agent the user connected (persisted in `UserDefaults`), and
+  `makeProvider()` returns a ready provider for it or nil when it is not configured.
+
+### Support/ — Keychain and permissions
+
+- `Keychain` is a minimal generic-password wrapper (service `app.tweakie`); the Anthropic API key
+  lives there, account `anthropic-api-key`.
+- `Permissions` reports and requests the Accessibility and Screen Recording grants. All are
+  optional: capture degrades gracefully when one is missing.
+
+### Conversation
+
+- `ConversationTurn` is one finished exchange: the question, the answer, the context description
+  (never the screenshot) and the time.
+- `Conversation` is a same-session conversation: its turns, a title from the first question and an
+  id.
+- `ConversationStore` keeps past conversations newest first, capped at 100, as JSON at
+  `~/Library/Application Support/Tweakie/history.json`.
+
+## 3. The app target (Tweakie/)
+
+- `main.swift` starts `NSApplication` with the `.accessory` policy (menu-bar only, no Dock icon).
+- `AppDelegate` owns the status item and its menu, registers the global hotkey and opens the ask
+  panel or Settings. On first launch it opens Settings to connect an agent.
+- `HotKey` registers the global shortcut through Carbon's `RegisterEventHotKey` (no Accessibility
+  permission needed). `HotKeyPreset` holds the choices; the default is ⌃⌥T.
+- `AskPanel` is a non-activating floating `NSPanel`, positioned near the cursor. `AskModel` drives
+  it: it holds the current `ContextPacket` and provider, sends a question with the conversation's
+  earlier turns, streams the answer in, and saves the finished turn to the store. Closing or
+  pressing the hotkey again dismisses it; a panel that is still answering stays up.
+- `SettingsView` connects an agent (Claude Code subscription or an API key saved to the Keychain),
+  checks the Claude Code login, shows the permission checklist and picks the hotkey.
+
+## 4. The ask flow
+
+1. The user presses the hotkey (default ⌃⌥T) or picks *Ask Tweakie* from the menu.
+2. `AppDelegate.ask()` captures context first (`ContextCapture.capture()`), then presents the panel.
+3. The panel shows the context chip and a text field. On submit, `AskModel.submit()` picks the
+   provider from `AgentChoice.current` and calls `provider.ask(...)` with the question, the context
+   and the earlier turns.
+4. The provider streams `AgentOutput`; `.text` chunks append to the answer and `.status` values are
+   shown as progress. A provider that is not configured shows `AgentError.notConfigured`.
+5. On completion the turn is appended to the conversation and saved; the panel can start a new
+   conversation, continue a past one, or clear history.
+
+Data never leaves the device except as the provider request (the Claude Code subprocess or the
+Anthropic API call). Screenshots live only for the duration of an ask and are never written to
+history.
+
+## 5. Scripts and CI
+
+- `scripts/bundle.sh` builds the executable, writes `build/Tweakie.app` and signs it (with a
+  `Tweakie Dev` certificate when present, else ad-hoc). The bundle, not `swift run`, is required
+  because macOS ties privacy permissions to the app bundle and its signature.
+- `scripts/ci_autolabel.py` labels a new issue from `LABELING.md` with the model gateway;
+  `scripts/sync-labels.sh` syncs the manifest to GitHub. `scripts/ci_hygiene.py` checks a PR's
+  linked issue and Conventional Commit title. Their tests are in `scripts/tests/`.
+- `make check` (the scripts tests) is exactly what `ci.yml` runs on the self-hosted `tweakie-gate`
+  runner; there is no Swift toolchain there, so the Swift build is checked on a Mac with
+  `make check-mac` (ADR-0001).
+
+## 6. Permissions, in one table
+
+| Permission | Used for | Without it |
+|---|---|---|
+| Screen & System Audio Recording | Screenshot of the display the cursor is on | Text-only context |
+| Accessibility | Window title, selected text, open document path | App name only |
+| Automation (per browser, prompted on first use) | Current page URL | No URL |
