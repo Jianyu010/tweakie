@@ -1,0 +1,373 @@
+//! Tweakie tray app. Port of the Swift app's `AppDelegate`: a tray icon with a menu, a global
+//! hotkey, and a floating panel that answers questions about what was on screen.
+//!
+//! Everything OS-specific goes through the platform's [`OsDriver`]; this crate only uses Tauri's
+//! cross-platform APIs. While a driver is still a stub, capture and the hotkey report
+//! `Unsupported`: the panel shows those notes, and the tray's "Ask Tweakie" item still opens it.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod session;
+mod settings;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent, Wry,
+};
+use tweakie_agent::{AgentProvider, AnthropicProvider, ConversationStore, ProxySettings};
+use tweakie_driver::{HotKeyId, OsDriver};
+
+use crate::session::Session;
+use crate::settings::Settings;
+
+pub const PANEL: &str = "panel";
+pub const SETTINGS: &str = "settings";
+const PANEL_WIDTH: f64 = 460.0;
+
+fn current_driver() -> Arc<dyn OsDriver> {
+    #[cfg(target_os = "macos")]
+    return Arc::new(tweakie_driver_macos::MacDriver::new());
+    #[cfg(windows)]
+    return Arc::new(tweakie_driver_windows::WindowsDriver::new());
+    #[allow(unreachable_code)]
+    Arc::new(tweakie_driver::UnsupportedDriver)
+}
+
+/// App-wide state, managed by Tauri.
+pub struct App {
+    pub driver: Arc<dyn OsDriver>,
+    settings_path: PathBuf,
+    pub settings: Mutex<Settings>,
+    pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
+    pub store: Mutex<ConversationStore>,
+    pub session: Mutex<Session>,
+    pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    hotkey_id: Mutex<Option<HotKeyId>>,
+    /// Why the hotkey is not registered, shown in the panel and Settings.
+    pub hotkey_note: Mutex<Option<String>>,
+    ask_item: OnceLock<MenuItem<Wry>>,
+}
+
+/// Locks a mutex, ignoring poisoning: state stays usable after a panicked command.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl App {
+    pub fn save_settings(&self) -> Result<(), String> {
+        lock(&self.settings)
+            .save(&self.settings_path)
+            .map_err(|e| format!("Could not save settings: {e}"))
+    }
+
+    /// API key from secret storage, if the driver has it.
+    pub fn stored_api_key(&self) -> Result<Option<String>, String> {
+        self.driver
+            .secret_get(AnthropicProvider::SECRET_ACCOUNT)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Rebuilds the provider after the agent choice or API key changed.
+    pub fn reload_provider(&self) {
+        let choice = lock(&self.settings)
+            .agent
+            .unwrap_or_else(tweakie_agent::AgentChoice::detect);
+        // TODO: pass the OS proxy once the driver exposes it (the Swift app reads it from
+        // CFNetwork); until then the CLI only sees proxy variables from the environment.
+        // Only touch secret storage when the key is needed: reading it can raise an OS prompt.
+        let key = match choice {
+            tweakie_agent::AgentChoice::AnthropicApi => self.stored_api_key().ok().flatten(),
+            tweakie_agent::AgentChoice::ClaudeCode => None,
+        };
+        let provider = choice.make_provider(key, ProxySettings::default());
+        *lock(&self.provider) = provider;
+    }
+
+    /// Notes shown at the top of the panel.
+    pub fn panel_notes(&self) -> Vec<String> {
+        lock(&self.hotkey_note)
+            .iter()
+            .map(|note| format!("{note}. Open the panel from the tray menu instead."))
+            .collect()
+    }
+
+    /// (Re-)registers the chosen shortcut. Returns why it could not be registered.
+    pub fn register_hotkey(&self, app: &AppHandle) -> Option<String> {
+        if let Some(id) = lock(&self.hotkey_id).take() {
+            let _ = self.driver.unregister_hotkey(id);
+        }
+        let preset = lock(&self.settings).hotkey;
+        let handle = app.clone();
+        let result = self
+            .driver
+            .register_hotkey(preset.hotkey(), Arc::new(move || ask(handle.clone())));
+        let note = match result {
+            Ok(id) => {
+                *lock(&self.hotkey_id) = Some(id);
+                None
+            }
+            Err(e) => Some(format!("Shortcut {}: {e}", preset.title())),
+        };
+        *lock(&self.hotkey_note) = note.clone();
+        if let Some(item) = self.ask_item.get() {
+            let title = match note {
+                None => format!("Ask Tweakie  {}", preset.title()),
+                Some(_) => format!("Ask Tweakie  ({} unavailable)", preset.title()),
+            };
+            let _ = item.set_text(title);
+        }
+        note
+    }
+}
+
+/// Hotkey and tray entry point. The hotkey toggles: pressing it again dismisses the panel. A
+/// panel that is still answering, or that the user clicked away from, is brought back instead.
+pub fn ask(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<App>();
+        if let Some(panel) = app.get_webview_window(PANEL)
+            && panel.is_visible().unwrap_or(false)
+        {
+            let busy = lock(&state.session).is_busy();
+            if panel.is_focused().unwrap_or(false) && !busy {
+                hide_panel(&app);
+            } else {
+                let _ = panel.show();
+                let _ = panel.set_focus();
+            }
+            return;
+        }
+        // Capture before any Tweakie UI appears, so we see what the user saw.
+        let driver = state.driver.clone();
+        let context =
+            tauri::async_runtime::spawn_blocking(move || tweakie_core::capture_context(&*driver))
+                .await
+                .unwrap_or_default();
+        commands::abort_task(&state);
+        lock(&state.session).reset(context);
+        show_panel(&app);
+    });
+}
+
+fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(w) = app.get_webview_window(PANEL) {
+        return Ok(w);
+    }
+    let window = WebviewWindowBuilder::new(app, PANEL, WebviewUrl::App("panel.html".into()))
+        .title("Tweakie")
+        .inner_size(PANEL_WIDTH, 120.0)
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .visible(false)
+        .build()?;
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        // Clicking anywhere outside the panel dismisses it, like Spotlight, unless an answer is
+        // still coming: then it stays on screen until the user closes it.
+        if let WindowEvent::Focused(false) = event
+            && !lock(&handle.state::<App>().session).is_busy()
+        {
+            hide_panel(&handle);
+        }
+    });
+    Ok(window)
+}
+
+fn show_panel(app: &AppHandle) {
+    let panel = match panel_window(app) {
+        Ok(p) => p,
+        Err(e) => return eprintln!("tweakie: could not create the panel: {e}"),
+    };
+    commands::emit_panel(app);
+    let _ = app.emit_to(PANEL, "panel-opened", ());
+    position_near_cursor(app, &panel);
+    let _ = panel.show();
+    let _ = panel.set_focus();
+}
+
+pub fn hide_panel(app: &AppHandle) {
+    let state = app.state::<App>();
+    commands::abort_task(&state);
+    lock(&state.session).cancel();
+    if let Some(panel) = app.get_webview_window(PANEL) {
+        let _ = panel.hide();
+    }
+}
+
+/// Puts the panel below and right of the cursor, kept inside the monitor's work area.
+fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
+    let Ok(cursor) = app.cursor_position() else {
+        let _ = panel.center();
+        return;
+    };
+    let Some(monitor) = app.monitor_from_point(cursor.x, cursor.y).ok().flatten() else {
+        let _ = panel.center();
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    let size = panel.outer_size().unwrap_or_default();
+    let (margin, offset) = (8.0 * scale, 16.0 * scale);
+    let (left, top) = (f64::from(area.position.x), f64::from(area.position.y));
+    let right = left + f64::from(area.size.width) - f64::from(size.width) - margin;
+    let bottom = top + f64::from(area.size.height) - f64::from(size.height) - margin;
+    let x = (cursor.x + offset).min(right).max(left + margin);
+    let y = (cursor.y + offset).min(bottom).max(top + margin);
+    let _ = panel.set_position(PhysicalPosition::new(x, y));
+}
+
+pub fn open_settings(app: &AppHandle) {
+    let state = app.state::<App>();
+    {
+        // Persist the default choice on first open, like the Swift app.
+        let mut settings = lock(&state.settings);
+        if settings.agent.is_none() {
+            settings.agent = Some(tweakie_agent::AgentChoice::detect());
+        }
+    }
+    let _ = state.save_settings();
+
+    if let Some(w) = app.get_webview_window(SETTINGS) {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
+        .title("Tweakie Settings")
+        .inner_size(500.0, 600.0)
+        .resizable(false)
+        .center()
+        .focused(true)
+        .build();
+    match built {
+        Ok(w) => {
+            let _ = w.set_focus();
+        }
+        Err(e) => eprintln!("tweakie: could not open Settings: {e}"),
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<App>();
+    let ask_item = MenuItem::with_id(app, "ask", "Ask Tweakie", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &ask_item,
+            &MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "quit", "Quit Tweakie", true, None::<&str>)?,
+        ],
+    )?;
+    let _ = state.ask_item.set(ask_item);
+
+    TrayIconBuilder::with_id("tweakie")
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/tray.png"
+        ))?)
+        .icon_as_template(true)
+        .tooltip("Tweakie")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "ask" => ask(app.clone()),
+            "settings" => open_settings(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let driver = current_driver();
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            commands::panel_state,
+            commands::submit,
+            commands::cancel,
+            commands::close_panel,
+            commands::new_conversation,
+            commands::history,
+            commands::resume,
+            commands::clear_history,
+            commands::resize_panel,
+            commands::open_settings_window,
+            commands::settings_state,
+            commands::set_agent,
+            commands::save_api_key,
+            commands::claude_code_status,
+            commands::set_hotkey,
+            commands::request_permission,
+        ])
+        .setup(move |app| {
+            // A tray app: no Dock icon or app switcher entry on macOS.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let paths = app.path();
+            let settings_path = Settings::path(paths.app_config_dir()?);
+            let history_path = ConversationStore::default_path(&paths.data_dir()?);
+            let settings = Settings::load(&settings_path);
+            let first_launch = settings.agent.is_none();
+            app.manage(App {
+                driver,
+                settings_path,
+                settings: Mutex::new(settings),
+                provider: Mutex::new(None),
+                store: Mutex::new(ConversationStore::open(history_path)),
+                session: Mutex::new(Session::default()),
+                task: Mutex::new(None),
+                hotkey_id: Mutex::new(None),
+                hotkey_note: Mutex::new(None),
+                ask_item: OnceLock::new(),
+            });
+
+            let handle = app.handle();
+            build_tray(handle)?;
+            let state = handle.state::<App>();
+            state.reload_provider();
+            if let Some(note) = state.register_hotkey(handle) {
+                eprintln!("tweakie: {note}");
+            }
+            // Create the panel up front so the first ask only has to show it.
+            panel_window(handle)?;
+
+            // Step 1 of the experience: connect an agent.
+            if first_launch || lock(&state.provider).is_none() {
+                open_settings(handle);
+            }
+
+            // Debug builds: `TWEAKIE_SMOKE_QUESTION=...` opens the panel and types the question
+            // into it, a scripted end-to-end check. The outcome is logged (commands::log_smoke).
+            #[cfg(debug_assertions)]
+            if let Ok(question) = std::env::var("TWEAKIE_SMOKE_QUESTION") {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    ask(handle.clone());
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let _ = handle.emit_to(PANEL, "smoke-question", question);
+                });
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Tweakie")
+        .run(|_app, event| {
+            // Closing Settings must not quit a tray app; only the Quit item does.
+            if let RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        });
+}

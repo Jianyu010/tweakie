@@ -1,0 +1,535 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use serde::Deserialize;
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+use crate::anthropic::image_block;
+use crate::provider::Sink;
+use crate::{AgentError, AgentProvider, AnswerStream, AskRequest, TweakiePrompt};
+
+/// Claude via the local Claude Code CLI in headless mode (`claude -p`), which uses the user's
+/// Claude subscription login instead of an API key. Port of `ClaudeCodeProvider.swift`.
+///
+/// The screenshot goes in as an image block over `--input-format stream-json`, and only
+/// read-only web tools are enabled.
+#[derive(Debug, Clone)]
+pub struct ClaudeCodeProvider {
+    pub executable: PathBuf,
+    /// The OS's HTTP(S) proxy, passed to the CLI when the environment has none (GUI apps do
+    /// not inherit shell proxy variables, and the CLI does not read system proxy settings).
+    pub system_proxy: ProxySettings,
+}
+
+/// System proxy configuration, as the platform reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxySettings {
+    pub https: Option<(String, u16)>,
+    pub http: Option<(String, u16)>,
+}
+
+impl ProxySettings {
+    /// `http://host:port` of the HTTPS proxy, else the HTTP one.
+    pub fn url(&self) -> Option<String> {
+        [&self.https, &self.http]
+            .into_iter()
+            .flatten()
+            .find(|(host, _)| !host.is_empty())
+            .map(|(host, port)| format!("http://{host}:{port}"))
+    }
+}
+
+const WEB_TOOLS: &str = "WebSearch,WebFetch";
+
+impl ClaudeCodeProvider {
+    pub fn new(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            system_proxy: ProxySettings::default(),
+        }
+    }
+
+    /// GUI apps don't inherit the shell PATH, so look in the usual install locations, then PATH.
+    pub fn locate() -> Option<PathBuf> {
+        let home =
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let path = std::env::var_os("PATH");
+        Self::candidates(home.as_deref(), path.as_deref())
+            .into_iter()
+            .find(|p| p.is_file())
+    }
+
+    fn candidates(home: Option<&Path>, path: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+        let names: &[&str] = if cfg!(windows) {
+            &["claude.exe", "claude.cmd"]
+        } else {
+            &["claude"]
+        };
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(home) = home {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".claude").join("local"));
+            if cfg!(windows) {
+                dirs.push(home.join("AppData").join("Roaming").join("npm"));
+            }
+        }
+        if !cfg!(windows) {
+            dirs.push("/opt/homebrew/bin".into());
+            dirs.push("/usr/local/bin".into());
+        }
+        if let Some(path) = path {
+            dirs.extend(std::env::split_paths(path));
+        }
+        dirs.iter()
+            .flat_map(|d| names.iter().map(move |n| d.join(n)))
+            .collect()
+    }
+
+    /// `base` plus the system proxy when `base` has no HTTPS proxy of its own.
+    pub fn environment(
+        base: HashMap<String, String>,
+        system_proxy: &ProxySettings,
+    ) -> HashMap<String, String> {
+        let mut env = base;
+        let has_proxy = ["HTTPS_PROXY", "https_proxy"]
+            .iter()
+            .any(|k| env.get(*k).is_some_and(|v| !v.is_empty()));
+        if !has_proxy && let Some(url) = system_proxy.url() {
+            env.insert("HTTPS_PROXY".into(), url.clone());
+            env.entry("HTTP_PROXY".into()).or_insert(url);
+            env.entry("NO_PROXY".into())
+                .or_insert_with(|| "localhost,127.0.0.1,::1,.local".into());
+        }
+        env
+    }
+
+    pub fn arguments() -> Vec<String> {
+        [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            // Read-only web access; nothing that touches files or runs commands.
+            "--tools",
+            WEB_TOOLS,
+            "--allowedTools",
+            WEB_TOOLS,
+            // Don't load the user's settings (hooks, plugins): Tweakie asks are standalone.
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+            "--system-prompt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain([TweakiePrompt::system(true)])
+        .collect()
+    }
+
+    /// One stream-json user message carrying the screenshot, earlier turns and the question,
+    /// newline-terminated. Headless input takes user messages only, so earlier turns go in as
+    /// a text block.
+    pub fn input_line(request: &AskRequest) -> Vec<u8> {
+        let mut content = Vec::new();
+        if let Some(image) = image_block(&request.context) {
+            content.push(image);
+        }
+        if let Some(past) = TweakiePrompt::history_text(&request.history) {
+            content.push(json!({ "type": "text", "text": past }));
+        }
+        content.push(json!({
+            "type": "text",
+            "text": TweakiePrompt::user_text(&request.question, &request.context),
+        }));
+        let message = json!({ "type": "user", "message": { "role": "user", "content": content } });
+        let mut line = serde_json::to_vec(&message).expect("JSON values serialize");
+        line.push(b'\n');
+        line
+    }
+
+    fn command(&self, args: &[String]) -> Command {
+        let base: HashMap<String, String> = std::env::vars().collect();
+        let mut cmd = Command::new(&self.executable);
+        cmd.args(args)
+            .env_clear()
+            .envs(Self::environment(base, &self.system_proxy))
+            // Neutral working directory so no project CLAUDE.md is picked up.
+            .current_dir(std::env::temp_dir())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from a GUI app.
+        cmd
+    }
+
+    /// Whether the CLI has a usable login (`claude auth status`).
+    pub async fn is_logged_in(&self) -> bool {
+        let output = self
+            .command(&["auth".into(), "status".into()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await;
+        let Ok(output) = output else { return false };
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .ok()
+            .and_then(|v| v["loggedIn"].as_bool())
+            .unwrap_or(false)
+    }
+}
+
+impl AgentProvider for ClaudeCodeProvider {
+    fn display_name(&self) -> String {
+        "Claude Code (subscription)".into()
+    }
+
+    fn ask(&self, request: AskRequest) -> AnswerStream {
+        let mut cmd = self.command(&Self::arguments());
+        let input = Self::input_line(&request);
+        AnswerStream::spawn(move |sink| async move {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            run(cmd, input, sink).await
+        })
+    }
+}
+
+async fn run(mut cmd: Command, input: Vec<u8>, sink: Sink) -> Result<(), AgentError> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AgentError::Api(format!("could not start claude: {e}")))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin
+        .write_all(&input)
+        .await
+        .map_err(|e| AgentError::Api(e.to_string()))?;
+    drop(stdin);
+
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut err = String::new();
+        let _ = stderr.read_to_string(&mut err).await;
+        err
+    });
+
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let mut streamed_text = false;
+    let mut needs_separator = false;
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|e| AgentError::Api(e.to_string()))?
+    {
+        match stream::parse(&line) {
+            Some(stream::Event::Text(chunk)) => {
+                if needs_separator {
+                    sink.text("\n\n");
+                }
+                needs_separator = false;
+                streamed_text = true;
+                sink.text(chunk);
+            }
+            Some(stream::Event::ToolUse(name)) => sink.status(stream::status_for_tool(&name)),
+            // A new turn after a tool call: keep its text apart from earlier text.
+            Some(stream::Event::MessageStart) => needs_separator = streamed_text,
+            Some(stream::Event::Result { text, is_error }) => {
+                if is_error {
+                    return Err(AgentError::Api(text));
+                }
+                if !streamed_text {
+                    sink.text(text);
+                    streamed_text = true;
+                }
+            }
+            Some(stream::Event::Other) | None => {}
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| AgentError::Api(e.to_string()))?;
+    if !status.success() && !streamed_text {
+        let err = stderr_task.await.unwrap_or_default();
+        let message = match err.trim() {
+            "" => format!("claude exited with {status}"),
+            e => e.to_owned(),
+        };
+        return Err(AgentError::Api(message));
+    }
+    Ok(())
+}
+
+/// Parses Claude Code's `--output-format stream-json` lines.
+pub(crate) mod stream {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Event {
+        Text(String),
+        ToolUse(String),
+        MessageStart,
+        Result { text: String, is_error: bool },
+        Other,
+    }
+
+    pub fn status_for_tool(name: &str) -> String {
+        match name {
+            "WebSearch" => "Searching the web…".into(),
+            "WebFetch" => "Reading a web page…".into(),
+            other => format!("Using {other}…"),
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Line {
+        #[serde(rename = "type")]
+        kind: String,
+        event: Option<StreamEvent>,
+        result: Option<String>,
+        is_error: Option<bool>,
+    }
+
+    #[derive(Deserialize)]
+    struct StreamEvent {
+        #[serde(rename = "type")]
+        kind: String,
+        delta: Option<Delta>,
+        content_block: Option<ContentBlock>,
+    }
+
+    #[derive(Deserialize)]
+    struct Delta {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        text: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ContentBlock {
+        #[serde(rename = "type")]
+        kind: String,
+        name: Option<String>,
+    }
+
+    pub fn parse(line: &str) -> Option<Event> {
+        let parsed: Line = serde_json::from_str(line).ok()?;
+        Some(match parsed.kind.as_str() {
+            "stream_event" => {
+                let Some(event) = parsed.event else {
+                    return Some(Event::Other);
+                };
+                match event.kind.as_str() {
+                    "content_block_delta" => match event.delta {
+                        Some(Delta {
+                            kind: Some(k),
+                            text: Some(text),
+                        }) if k == "text_delta" => Event::Text(text),
+                        _ => Event::Other,
+                    },
+                    "content_block_start" => match event.content_block {
+                        Some(ContentBlock {
+                            kind,
+                            name: Some(name),
+                        }) if kind == "tool_use" => Event::ToolUse(name),
+                        _ => Event::Other,
+                    },
+                    "message_start" => Event::MessageStart,
+                    _ => Event::Other,
+                }
+            }
+            "result" => Event::Result {
+                text: parsed.result.unwrap_or_default(),
+                is_error: parsed.is_error.unwrap_or(false),
+            },
+            _ => Event::Other,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream::{Event, parse, status_for_tool};
+    use super::*;
+    use crate::ConversationTurn;
+    use tweakie_core::ContextPacket;
+
+    #[test]
+    fn stream_text_delta() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}}"#;
+        assert_eq!(parse(line), Some(Event::Text("Hi".into())));
+    }
+
+    #[test]
+    fn tool_use_start() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"WebSearch","input":{}}}}"#;
+        assert_eq!(parse(line), Some(Event::ToolUse("WebSearch".into())));
+        assert_eq!(status_for_tool("WebSearch"), "Searching the web…");
+    }
+
+    #[test]
+    fn message_start() {
+        let line =
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}}}"#;
+        assert_eq!(parse(line), Some(Event::MessageStart));
+    }
+
+    #[test]
+    fn result_error() {
+        let line = r#"{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate"}"#;
+        assert_eq!(
+            parse(line),
+            Some(Event::Result {
+                text: "Failed to authenticate".into(),
+                is_error: true
+            })
+        );
+    }
+
+    #[test]
+    fn non_json_ignored() {
+        assert_eq!(parse("not json"), None);
+    }
+
+    fn request(question: &str, context: ContextPacket) -> AskRequest {
+        AskRequest {
+            question: question.into(),
+            context,
+            history: vec![],
+        }
+    }
+
+    #[test]
+    fn input_line_carries_image_and_question() {
+        let packet = ContextPacket {
+            app_name: Some("Preview".into()),
+            screenshot_jpeg: Some(vec![0xFF, 0xD8]),
+            ..Default::default()
+        };
+        let data = ClaudeCodeProvider::input_line(&request("What is this?", packet));
+        assert_eq!(data.last(), Some(&b'\n'));
+        let json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(json["type"], "user");
+        let types: Vec<_> = json["message"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["type"].as_str())
+            .collect();
+        assert_eq!(types, [Some("image"), Some("text")]);
+    }
+
+    #[test]
+    fn sends_earlier_turns_as_text() {
+        let mut req = request("And the river?", ContextPacket::default());
+        req.history = vec![ConversationTurn::new(
+            "What is this?",
+            "A map of Paris.",
+            "app: Preview",
+        )];
+        let json: serde_json::Value =
+            serde_json::from_slice(&ClaudeCodeProvider::input_line(&req)).unwrap();
+        let content = json["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        let past = content[0]["text"].as_str().unwrap();
+        assert!(past.starts_with("<conversation_history>"));
+        assert!(
+            past.contains("<user>\n<context>\napp: Preview\n</context>\n\nWhat is this?\n</user>")
+        );
+        assert!(past.contains("<assistant>\nA map of Paris.\n</assistant>"));
+        assert!(
+            content[1]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("And the river?")
+        );
+    }
+
+    #[test]
+    fn arguments_allow_only_web_tools_and_no_user_settings() {
+        let args = ClaudeCodeProvider::arguments();
+        let after = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
+        assert!(args.iter().any(|a| a == "-p"));
+        assert_eq!(after("--tools"), "WebSearch,WebFetch");
+        assert_eq!(after("--allowedTools"), "WebSearch,WebFetch");
+        assert_eq!(after("--setting-sources"), "");
+        assert!(after("--system-prompt").contains("search the web"));
+    }
+
+    fn system() -> ProxySettings {
+        ProxySettings {
+            https: Some(("127.0.0.1".into(), 7897)),
+            http: None,
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn uses_system_proxy_when_env_has_none() {
+        let e = ClaudeCodeProvider::environment(env(&[("HOME", "/tmp")]), &system());
+        assert_eq!(e["HTTPS_PROXY"], "http://127.0.0.1:7897");
+        assert_eq!(e["HOME"], "/tmp");
+    }
+
+    #[test]
+    fn keeps_explicit_env_proxy() {
+        let e =
+            ClaudeCodeProvider::environment(env(&[("HTTPS_PROXY", "http://proxy:1")]), &system());
+        assert_eq!(e["HTTPS_PROXY"], "http://proxy:1");
+    }
+
+    #[test]
+    fn no_proxy_when_system_disabled() {
+        let e = ClaudeCodeProvider::environment(env(&[]), &ProxySettings::default());
+        assert!(!e.contains_key("HTTPS_PROXY"));
+    }
+
+    #[test]
+    fn candidates_cover_home_installs_then_path() {
+        let c = ClaudeCodeProvider::candidates(
+            Some(Path::new("/home/u")),
+            Some(std::ffi::OsStr::new("/x/bin")),
+        );
+        assert!(c[0].starts_with("/home/u/.local/bin"));
+        assert!(c.last().unwrap().starts_with("/x/bin"));
+    }
+
+    /// Live end-to-end call through the local Claude Code CLI. Opt in with TWEAKIE_LIVE=1.
+    #[tokio::test]
+    async fn live_answers_and_follows_up() {
+        if std::env::var("TWEAKIE_LIVE").as_deref() != Ok("1") {
+            return;
+        }
+        let provider = ClaudeCodeProvider::new(ClaudeCodeProvider::locate().expect("claude CLI"));
+        let mut req = request(
+            "Reply with exactly: pong",
+            ContextPacket {
+                app_name: Some("Preview".into()),
+                ..Default::default()
+            },
+        );
+        let answer = provider.ask(req.clone()).collect_text().await.unwrap();
+        assert!(answer.to_lowercase().contains("pong"), "{answer}");
+
+        req.history = vec![ConversationTurn::new(
+            "Remember this code word for later: PELICAN-42.",
+            "Got it, I'll remember PELICAN-42.",
+            "app: Notes",
+        )];
+        req.question = "What was the code word I gave you? Reply with just the word.".into();
+        let answer = provider.ask(req).collect_text().await.unwrap();
+        assert!(answer.contains("PELICAN-42"), "{answer}");
+    }
+}

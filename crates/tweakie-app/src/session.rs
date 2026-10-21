@@ -1,0 +1,244 @@
+//! The ask panel's model: one conversation about the screen captured when the panel opened.
+//! Port of `AskModel` in `AskPanel.swift`, without any UI so it can be tested.
+
+use serde::Serialize;
+use tweakie_agent::{AgentOutput, AskRequest, Conversation};
+use tweakie_core::ContextPacket;
+
+#[derive(Debug, Default)]
+pub struct Session {
+    context: ContextPacket,
+    conversation: Conversation,
+    /// The question being answered (or that failed), shown below the finished turns.
+    pending: Option<String>,
+    answer: String,
+    status: Option<String>,
+    error: Option<String>,
+    busy: bool,
+    /// Bumped whenever a run starts or is abandoned, so late output from it is dropped.
+    run: u64,
+}
+
+/// Everything the panel shows. Sent whole on every change; answers are small.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelState {
+    pub chip: String,
+    pub notes: Vec<String>,
+    pub turns: Vec<TurnView>,
+    pub pending: Option<String>,
+    pub answer: String,
+    pub status: Option<String>,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TurnView {
+    pub question: String,
+    pub answer: String,
+}
+
+impl Session {
+    /// Opens a new conversation about `context`.
+    pub fn reset(&mut self, context: ContextPacket) {
+        self.context = context;
+        self.new_conversation();
+    }
+
+    pub fn new_conversation(&mut self) {
+        self.resume(Conversation::default());
+    }
+
+    /// Continues a past conversation: new questions are sent with its turns and the current
+    /// screen.
+    pub fn resume(&mut self, conversation: Conversation) {
+        self.cancel();
+        self.conversation = conversation;
+        self.clear_pending();
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Abandons the running answer, if any.
+    pub fn cancel(&mut self) {
+        self.run += 1;
+        if self.busy {
+            self.clear_pending();
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = None;
+        self.answer.clear();
+        self.status = None;
+        self.error = None;
+        self.busy = false;
+    }
+
+    /// Starts answering `question`. Returns the run id and the request to send, or `None` when
+    /// the question is empty or an answer is already coming.
+    pub fn begin(&mut self, question: &str) -> Option<(u64, AskRequest)> {
+        let question = question.trim();
+        if question.is_empty() || self.busy {
+            return None;
+        }
+        self.run += 1;
+        self.clear_pending();
+        self.pending = Some(question.to_owned());
+        self.busy = true;
+        Some((
+            self.run,
+            AskRequest {
+                question: question.to_owned(),
+                context: self.context.clone(),
+                history: self.conversation.turns.clone(),
+            },
+        ))
+    }
+
+    /// Applies one output of run `run`. Returns false if that run was abandoned.
+    pub fn apply(&mut self, run: u64, output: AgentOutput) -> bool {
+        if run != self.run || !self.busy {
+            return false;
+        }
+        match output {
+            AgentOutput::Text(chunk) => {
+                self.status = None;
+                self.answer += &chunk;
+            }
+            AgentOutput::Status(status) => self.status = Some(status),
+        }
+        true
+    }
+
+    /// Ends run `run` successfully. Returns the conversation to save.
+    pub fn finish(&mut self, run: u64) -> Option<Conversation> {
+        if run != self.run || !self.busy {
+            return None;
+        }
+        let question = self.pending.take().unwrap_or_default();
+        let answer = std::mem::take(&mut self.answer);
+        self.conversation
+            .turns
+            .push(tweakie_agent::ConversationTurn::new(
+                question,
+                answer,
+                &self.context.describe(),
+            ));
+        self.clear_pending();
+        Some(self.conversation.clone())
+    }
+
+    /// Ends run `run` with an error, keeping the question and any partial answer on screen.
+    pub fn fail(&mut self, run: u64, message: String) -> bool {
+        if run != self.run || !self.busy {
+            return false;
+        }
+        self.busy = false;
+        self.status = None;
+        self.error = Some(message);
+        true
+    }
+
+    pub fn snapshot(&self, notes: Vec<String>) -> PanelState {
+        PanelState {
+            chip: self.context.chip_summary(),
+            notes,
+            turns: self
+                .conversation
+                .turns
+                .iter()
+                .map(|t| TurnView {
+                    question: t.question.clone(),
+                    answer: t.answer.clone(),
+                })
+                .collect(),
+            pending: self.pending.clone(),
+            answer: self.answer.clone(),
+            status: self.status.clone(),
+            error: self.error.clone(),
+            busy: self.busy,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> Session {
+        let mut s = Session::default();
+        s.reset(ContextPacket {
+            app_name: Some("Preview".into()),
+            ..Default::default()
+        });
+        s
+    }
+
+    #[test]
+    fn answer_streams_then_becomes_a_turn() {
+        let mut s = session();
+        let (run, req) = s.begin("  What is this? ").unwrap();
+        assert_eq!(req.question, "What is this?");
+        assert!(req.history.is_empty());
+        assert!(s.begin("again").is_none(), "one answer at a time");
+
+        assert!(s.apply(run, AgentOutput::Status("Searching the web…".into())));
+        assert_eq!(
+            s.snapshot(vec![]).status.as_deref(),
+            Some("Searching the web…")
+        );
+        s.apply(run, AgentOutput::Text("A map".into()));
+        s.apply(run, AgentOutput::Text(" of Paris.".into()));
+        let shown = s.snapshot(vec![]);
+        assert_eq!(shown.answer, "A map of Paris.");
+        assert_eq!(shown.status, None);
+        assert!(shown.busy);
+
+        let saved = s.finish(run).unwrap();
+        assert_eq!(saved.turns[0].answer, "A map of Paris.");
+        assert!(saved.turns[0].context_description.contains("app: Preview"));
+        assert!(!s.is_busy());
+
+        let (_, follow_up) = s.begin("And the river?").unwrap();
+        assert_eq!(follow_up.history.len(), 1, "follow-ups carry earlier turns");
+    }
+
+    #[test]
+    fn cancelled_run_output_is_dropped() {
+        let mut s = session();
+        let (run, _) = s.begin("q").unwrap();
+        s.cancel();
+        assert!(!s.apply(run, AgentOutput::Text("late".into())));
+        assert!(s.finish(run).is_none());
+        assert_eq!(s.snapshot(vec![]).pending, None);
+    }
+
+    #[test]
+    fn failure_keeps_question_and_allows_retry() {
+        let mut s = session();
+        let (run, _) = s.begin("q").unwrap();
+        assert!(s.fail(run, "Agent error: boom".into()));
+        let shown = s.snapshot(vec![]);
+        assert_eq!(shown.pending.as_deref(), Some("q"));
+        assert_eq!(shown.error.as_deref(), Some("Agent error: boom"));
+        assert!(s.begin("q2").is_some());
+    }
+
+    #[test]
+    fn resume_continues_a_past_conversation() {
+        let mut s = session();
+        let (run, _) = s.begin("first").unwrap();
+        let past = {
+            s.apply(run, AgentOutput::Text("one".into()));
+            s.finish(run).unwrap()
+        };
+        s.new_conversation();
+        assert!(s.snapshot(vec![]).turns.is_empty());
+        s.resume(past);
+        assert_eq!(s.begin("second").unwrap().1.history.len(), 1);
+    }
+}

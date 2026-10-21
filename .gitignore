@@ -7,3 +7,4 @@ DerivedData/
 .claude/settings.local.json
 __pycache__/
 /target/
+/crates/tweakie-app/gen/
