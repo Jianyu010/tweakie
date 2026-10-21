@@ -1,0 +1,60 @@
+# Auto-label new issues (LABELING.md; ported from PPMA): a model proposes type/source/priority/area/size, the
+# code in scripts/ci_autolabel.py validates it (manifest labels only; never agent/*, blocker or
+# priority/critical; human-labeled issues are skipped), then it applies the labels, posts one
+# comment and clears status/triage once the lint rules hold. The issue text is untrusted: it only
+# reaches the model as data, and the issue number is the only thing passed through the shell.
+#
+# Switch (repository variable AUTOLABEL_MODE): `apply` (default), `suggest` (comment only, a
+# human labels; status/triage stays) or `off`. Model: the box's gateway on the tweakie-gate runner
+# (hp-laptop-tweakie); AUTOLABEL_BASE_URL / AUTOLABEL_MODEL override it.
+# Runs main's script, never anything from an issue. Re-run by hand for one issue:
+#   gh workflow run auto-label.yml -f issue=<n>
+name: Auto-label
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number to label
+        required: true
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: auto-label-${{ github.event.issue.number || inputs.issue }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    if: ${{ vars.AUTOLABEL_MODE != 'off' }}
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop: reaches the model gateway
+    timeout-minutes: 10
+    steps:
+      - name: Fetch main's script and the manifest (contents API, not git)
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/autolabel/scripts"
+          for f in scripts/ci_autolabel.py LABELING.md; do
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/autolabel/$f" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$f?ref=$REF"
+          done
+
+      - name: Label the issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+          AUTOLABEL_MODE: ${{ vars.AUTOLABEL_MODE || 'apply' }}
+          AUTOLABEL_BASE_URL: ${{ vars.AUTOLABEL_BASE_URL || 'http://127.0.0.1:18081/v1' }}
+          AUTOLABEL_MODEL: ${{ vars.AUTOLABEL_MODEL || 'DeepSeek-V4.1-Flash' }}
+        run: |
+          python3 -I "$RUNNER_TEMP/autolabel/scripts/ci_autolabel.py" \
+            --issue "$ISSUE" --manifest "$RUNNER_TEMP/autolabel/LABELING.md"

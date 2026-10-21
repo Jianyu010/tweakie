@@ -1,0 +1,68 @@
+# Issue label lint (LABELING.md; ported from PPMA): every issue carries >=1 type/* and source/*, exactly one
+# priority/*, at most one size/* and agent/*. A violation adds status/triage and one comment
+# (updated in place); a pass removes status/triage. Reads only issue metadata, runs no repo code.
+# Labels set with GITHUB_TOKEN start no workflow, so this cannot retrigger itself.
+name: Label lint
+
+on:
+  issues:
+    types: [opened, edited, labeled, unlabeled]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: label-lint-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const marker = '<!-- label-lint -->';
+            const {owner, repo} = context.repo;
+            const number = context.payload.issue.number;
+            const {data: issue} = await github.rest.issues.get({owner, repo, issue_number: number});
+            const names = issue.labels.map(l => (typeof l === 'string' ? l : l.name));
+            const count = p => names.filter(n => n.startsWith(p + '/')).length;
+            const problems = [];
+            if (count('type') < 1) problems.push('at least one `type/*` label');
+            if (count('source') < 1) problems.push('at least one `source/*` label');
+            if (count('priority') !== 1) problems.push(count('priority') === 0
+              ? 'exactly one `priority/*` label (none set; use `priority/medium` when unsure)'
+              : 'exactly one `priority/*` label (several set)');
+            if (count('size') > 1) problems.push('at most one `size/*` label');
+            if (count('agent') > 1) problems.push('at most one `agent/*` label');
+
+            const comments = await github.paginate(github.rest.issues.listComments,
+              {owner, repo, issue_number: number, per_page: 100});
+            const mine = comments.find(c => c.body && c.body.startsWith(marker));
+            const write = async body => {
+              if (mine) {
+                if (mine.body !== body) {
+                  await github.rest.issues.updateComment({owner, repo, comment_id: mine.id, body});
+                }
+              } else if (problems.length) {
+                await github.rest.issues.createComment({owner, repo, issue_number: number, body});
+              }
+            };
+
+            if (problems.length) {
+              if (!names.includes('status/triage')) {
+                await github.rest.issues.addLabels({owner, repo, issue_number: number,
+                  labels: ['status/triage']});
+              }
+              await write(`${marker}\nThis issue breaks the labeling standard ([LABELING.md](../blob/main/LABELING.md)). Still needed:\n\n` +
+                problems.map(p => `- ${p}`).join('\n') +
+                '\n\n`status/triage` stays until this is fixed; do not work on the issue before then.');
+            } else {
+              if (names.includes('status/triage')) {
+                await github.rest.issues.removeLabel({owner, repo, issue_number: number,
+                  name: 'status/triage'});
+              }
+              await write(`${marker}\nLabels are complete; \`status/triage\` removed.`);
+            }
