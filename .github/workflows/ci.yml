@@ -24,7 +24,7 @@ jobs:
     runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The runner sandbox has the system python3 (no pytest, no venv/ensurepip) and reaches PyPI
       # only through the Tsinghua mirror; install the pinned test deps into a temp dir.
       - name: Test deps (pytest)
