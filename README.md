@@ -50,6 +50,14 @@ swift test
 TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Claude login
 ```
 
+## Issues and labels
+
+Every issue follows [LABELING.md](LABELING.md): at least one `type/*` and `source/*`, exactly
+one `priority/*`. New issues are labeled by the auto-label bot and checked by label lint (both
+run on the self-hosted `tweakie-gate` runner on hp-laptop). After editing the manifest, run
+`scripts/sync-labels.sh --repo Jianyu010/tweakie`; the bot's tests run with
+`python3 -m pytest scripts/tests`.
+
 ## Layout
 
 ```
