@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.ci_hygiene import check
+from scripts.ci_hygiene import check, pr_files
 
 GOOD_TITLE = "feat(core): a new provider"
 GOOD_BODY = "Closes #92\n\nWhat and why."
@@ -66,3 +66,17 @@ def test_other_ci_sensitive_paths_warn(path: str) -> None:
 
 def test_a_non_sensitive_path_does_not_warn() -> None:
     assert check(GOOD_TITLE, GOOD_BODY, ["docs/idea.md"]).warnings == []
+
+
+def test_pr_files_reads_every_page_and_both_names_of_a_rename() -> None:
+    page2 = "https://api.example/repos/o/r/pulls/7/files?per_page=100&page=2"
+    pages = {
+        "https://api.example/repos/o/r/pulls/7/files?per_page=100": (
+            b'[{"filename": "docs/a.md"}]',
+            f'<{page2}>; rel="next", <{page2}>; rel="last"',
+        ),
+        page2: (b'[{"filename": "ci/new.yml", "previous_filename": ".github/old.yml"}]', ""),
+    }
+    files = pr_files(7, pages.__getitem__, "https://api.example/", "o/r")
+    assert files == ["docs/a.md", "ci/new.yml", ".github/old.yml"]
+    assert check(GOOD_TITLE, GOOD_BODY, files).warnings  # the renamed workflow still warns

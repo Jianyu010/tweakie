@@ -11,17 +11,25 @@ Warnings (shown on the PR, never fail):
 
 In CI it reads the ``pull_request`` event (``GITHUB_EVENT_PATH``). Locally:
 ``python scripts/ci_hygiene.py --from-gh`` (the current branch's PR via ``gh``), or pass
-``--title``/``--body`` yourself. Changed files come from ``git diff <base>...HEAD``.
+``--title``/``--body`` yourself. Changed files come from ``git diff <base>...HEAD``, or with
+``--pr N`` from the REST API (``pulls/N/files``): CI uses that, since hp-laptop's runners often
+reach api.github.com while git over github.com times out (#41). The API needs ``GH_TOKEN``,
+``GITHUB_REPOSITORY`` and ``GITHUB_API_URL`` (the defaults in a workflow).
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,6 +51,10 @@ CI_SENSITIVE = (
     "Package.swift",
     "Package.resolved",
 )
+ATTEMPTS = 5
+TIMEOUT_S = 30
+PER_PAGE = 100
+_NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
 @dataclass
@@ -88,6 +100,53 @@ def changed_files(base: str) -> list[str]:
     return [line for line in result.stdout.splitlines() if line]
 
 
+def api_get(url: str, token: str) -> tuple[bytes, str]:
+    """GET ``url`` with a bounded timeout and retries; the body and the ``Link`` header."""
+    request = urllib.request.Request(url)
+    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("Authorization", f"Bearer {token}")
+    request.add_header("X-GitHub-Api-Version", "2022-11-28")
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+                return response.read(), response.headers.get("Link") or ""
+        except urllib.error.HTTPError as exc:
+            if (exc.code < 500 and exc.code != 429) or attempt == ATTEMPTS:
+                raise SystemExit(f"hygiene: GET {url}: HTTP {exc.code}") from exc
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            if attempt == ATTEMPTS:
+                raise SystemExit(f"hygiene: GET {url}: {exc}") from exc
+        time.sleep(2**attempt)
+    raise AssertionError("unreachable")
+
+
+def pr_files(
+    pr: int, get: Callable[[str], tuple[bytes, str]], base: str, repo: str
+) -> list[str]:
+    """Paths the PR changes, from every page of ``pulls/N/files``. A rename lists both names,
+    so moving a CI-sensitive file out of its place still warns."""
+    url: str | None = f"{base.rstrip('/')}/repos/{repo}/pulls/{pr}/files?per_page={PER_PAGE}"
+    paths: list[str] = []
+    while url:
+        body, link = get(url)
+        for item in json.loads(body):
+            paths.append(item["filename"])
+            if item.get("previous_filename"):
+                paths.append(item["previous_filename"])
+        found = _NEXT.search(link)
+        url = found.group(1) if found else None
+    return paths
+
+
+def _api_files(pr: int) -> list[str]:
+    token = os.environ.get("GH_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not token or not repo:
+        raise SystemExit("hygiene: --pr needs GH_TOKEN and GITHUB_REPOSITORY")
+    base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    return pr_files(pr, lambda url: api_get(url, token), base, repo)
+
+
 def _from_event(path: str) -> tuple[str, str, str]:
     event = json.loads(Path(path).read_text(encoding="utf-8"))
     pr = event["pull_request"]
@@ -115,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--title")
     parser.add_argument("--body", default="")
     parser.add_argument("--base", default="origin/main")
+    parser.add_argument("--pr", type=int, help="read changed files from the API, not git")
     args = parser.parse_args(argv)
     if args.title is not None:
         title, body, base = args.title, args.body, args.base
@@ -124,7 +184,8 @@ def main(argv: list[str] | None = None) -> int:
         title, body, base = _from_event(os.environ["GITHUB_EVENT_PATH"])
     else:
         parser.error("give --title/--body, --from-gh, or run in a pull_request workflow")
-    report = check(title, body, changed_files(base))
+    changed = _api_files(args.pr) if args.pr is not None else changed_files(base)
+    report = check(title, body, changed)
     in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
     for warning in report.warnings:
         print(f"::warning title=PR hygiene::{warning}" if in_ci else f"hygiene: warning: {warning}")
