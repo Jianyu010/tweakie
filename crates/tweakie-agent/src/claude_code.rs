@@ -88,12 +88,30 @@ impl ClaudeCodeProvider {
             .collect()
     }
 
-    /// `base` plus the system proxy when `base` has no HTTPS proxy of its own.
+    /// `base` plus the system proxy when `base` has no HTTPS proxy of its own, minus any Claude
+    /// Code host-session variables. When the app itself is launched from inside a Claude Code
+    /// session those variables leak in; passing them on makes the child route through the host
+    /// session and fail to authenticate.
     pub fn environment(
         base: HashMap<String, String>,
         system_proxy: &ProxySettings,
     ) -> HashMap<String, String> {
         let mut env = base;
+        // The host marker decides whether ANTHROPIC_BASE_URL was injected by the host, so read it
+        // from the original environment before stripping anything.
+        let host_session =
+            env.contains_key("CLAUDECODE") || env.contains_key("CLAUDE_CODE_ENTRYPOINT");
+        env.retain(|key, _| {
+            !(key == "CLAUDECODE"
+                || key.starts_with("CLAUDE_CODE_")
+                || key.starts_with("CLAUDE_AGENT_SDK_")
+                || key.starts_with("CLAUDE_PREVIEW_")
+                || key == "CLAUDE_PID"
+                || key == "CLAUDE_EFFORT")
+        });
+        if host_session {
+            env.remove("ANTHROPIC_BASE_URL");
+        }
         let has_proxy = ["HTTPS_PROXY", "https_proxy"]
             .iter()
             .any(|k| env.get(*k).is_some_and(|v| !v.is_empty()));
@@ -494,6 +512,41 @@ mod tests {
     fn no_proxy_when_system_disabled() {
         let e = ClaudeCodeProvider::environment(env(&[]), &ProxySettings::default());
         assert!(!e.contains_key("HTTPS_PROXY"));
+    }
+
+    #[test]
+    fn strips_host_session_variables() {
+        let e = ClaudeCodeProvider::environment(
+            env(&[
+                ("CLAUDECODE", "1"),
+                ("CLAUDE_CODE_ENTRYPOINT", "desktop"),
+                ("CLAUDE_CODE_SESSION_ID", "x"),
+                ("CLAUDE_AGENT_SDK_VERSION", "1"),
+                ("CLAUDE_PID", "1"),
+                ("CLAUDE_EFFORT", "high"),
+                ("ANTHROPIC_BASE_URL", "http://host"),
+                ("CLAUDE_CONFIG_DIR", "/cfg"),
+                ("ANTHROPIC_API_KEY", "k"),
+                ("HOME", "/h"),
+            ]),
+            &ProxySettings::default(),
+        );
+        let mut keys: Vec<_> = e.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "HOME"]);
+    }
+
+    #[test]
+    fn keeps_base_url_without_host_marker() {
+        let e = ClaudeCodeProvider::environment(
+            env(&[
+                ("ANTHROPIC_BASE_URL", "http://gw"),
+                ("CLAUDE_CONFIG_DIR", "/cfg"),
+            ]),
+            &ProxySettings::default(),
+        );
+        assert_eq!(e["ANTHROPIC_BASE_URL"], "http://gw");
+        assert_eq!(e["CLAUDE_CONFIG_DIR"], "/cfg");
     }
 
     #[test]
