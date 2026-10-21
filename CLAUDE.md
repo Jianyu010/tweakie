@@ -114,6 +114,9 @@ scripts/             bundle.sh; ci_autolabel.py, ci_hygiene.py, sync-labels.sh a
   across rebuilds; `bundle.sh` uses it and falls back to ad-hoc signing (`README.md`,
   `scripts/bundle.sh`).
 - There is no Swift toolchain on the CI runner. Build and test on a Mac (§9).
+- `xcode-select -p` must point at Xcode, not `/Library/Developer/CommandLineTools`: with the CLT,
+  `make swift` fails on the SwiftUI macros. Without changing it, run
+  `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer make check-mac`.
 
 ## 7. Tests
 
