@@ -1,0 +1,376 @@
+use std::time::Duration;
+
+use base64::Engine;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tweakie_core::ContextPacket;
+
+use crate::provider::Sink;
+use crate::{AgentError, AgentProvider, AnswerStream, AskRequest, ConversationTurn, TweakiePrompt};
+
+/// Claude via the Messages API over raw HTTP + SSE. Port of `AnthropicProvider.swift`.
+#[derive(Debug, Clone)]
+pub struct AnthropicProvider {
+    pub api_key: String,
+    pub model: String,
+    /// low | medium | high | xhigh | max. Thinking is always on for Opus 5.5; effort is the dial.
+    pub effort: String,
+    pub max_tokens: u32,
+}
+
+/// A request ready to send; kept apart from the HTTP client so its shape can be tested.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiRequest {
+    pub url: &'static str,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Value,
+}
+
+impl ApiRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+impl AnthropicProvider {
+    /// Secret-storage account the API key is kept under.
+    pub const SECRET_ACCOUNT: &'static str = "anthropic-api-key";
+    pub const ENDPOINT: &'static str = "https://api.anthropic.com/v1/messages";
+
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+            model: "claude-opus-5-5".into(),
+            effort: "medium".into(),
+            max_tokens: 16_000,
+        }
+    }
+
+    /// `stored` (from secret storage) first, then `ANTHROPIC_API_KEY` for local development.
+    pub fn from_credentials(stored: Option<String>) -> Option<Self> {
+        stored
+            .filter(|k| !k.is_empty())
+            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            .filter(|k| !k.trim().is_empty())
+            .map(|k| Self::new(k.trim()))
+    }
+
+    pub fn make_request(&self, request: &AskRequest) -> ApiRequest {
+        let mut content = Vec::new();
+        if let Some(image) = image_block(&request.context) {
+            content.push(image);
+        }
+        content.push(json!({
+            "type": "text",
+            "text": TweakiePrompt::user_text(&request.question, &request.context),
+        }));
+        let mut messages = Self::messages(&request.history);
+        messages.push(json!({ "role": "user", "content": content }));
+
+        ApiRequest {
+            url: Self::ENDPOINT,
+            headers: vec![
+                ("content-type", "application/json".into()),
+                ("x-api-key", self.api_key.clone()),
+                ("anthropic-version", "2023-06-01".into()),
+                ("anthropic-beta", "server-side-fallback-2026-07-01".into()),
+            ],
+            body: json!({
+                "model": self.model,
+                "max_tokens": self.max_tokens,
+                "stream": true,
+                "system": TweakiePrompt::system(false),
+                "output_config": { "effort": self.effort },
+                // On a safety-classifier refusal, let the API re-route to a suitable model.
+                "fallbacks": "default",
+                "messages": messages,
+            }),
+        }
+    }
+
+    /// Earlier turns as alternating text-only user/assistant messages.
+    fn messages(history: &[ConversationTurn]) -> Vec<Value> {
+        history
+            .iter()
+            .flat_map(|turn| {
+                [
+                    json!({
+                        "role": "user",
+                        "content": TweakiePrompt::user_text_with(&turn.question, &turn.context_description),
+                    }),
+                    json!({ "role": "assistant", "content": turn.answer }),
+                ]
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn image_block(context: &ContextPacket) -> Option<Value> {
+    let jpeg = context.screenshot_jpeg.as_ref()?;
+    Some(json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/jpeg",
+            "data": base64::engine::general_purpose::STANDARD.encode(jpeg),
+        },
+    }))
+}
+
+impl AgentProvider for AnthropicProvider {
+    fn display_name(&self) -> String {
+        format!("Claude ({})", self.model)
+    }
+
+    fn ask(&self, request: AskRequest) -> AnswerStream {
+        let api = self.make_request(&request);
+        AnswerStream::spawn(|sink| stream(api, sink))
+    }
+}
+
+async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| AgentError::Api(e.to_string()))?;
+    let mut builder = client.post(api.url).body(api.body.to_string());
+    for (name, value) in &api.headers {
+        builder = builder.header(*name, value);
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| AgentError::Api(e.to_string()))?;
+
+    let status = response.status().as_u16();
+    if status != 200 {
+        let raw = response.text().await.unwrap_or_default();
+        let message = sse::error_message(&raw).unwrap_or(raw);
+        return Err(AgentError::Http { status, message });
+    }
+
+    let mut bytes = response.bytes_stream();
+    let mut lines = LineBuffer::default();
+    while let Some(chunk) = bytes.next().await {
+        let chunk = chunk.map_err(|e| AgentError::Api(e.to_string()))?;
+        for line in lines.push(&chunk) {
+            match sse::parse(&line) {
+                Some(sse::Event::Text(text)) => sink.text(text),
+                Some(sse::Event::Stop(reason)) if reason == "refusal" => {
+                    return Err(AgentError::Refusal);
+                }
+                Some(sse::Event::Error(message)) => return Err(AgentError::Api(message)),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Splits a byte stream into lines, keeping partial lines (and split UTF-8) across chunks.
+#[derive(Default)]
+pub(crate) struct LineBuffer(Vec<u8>);
+
+impl LineBuffer {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.0.extend_from_slice(chunk);
+        let mut lines = Vec::new();
+        while let Some(i) = self.0.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.0.drain(..=i).collect();
+            let line = String::from_utf8_lossy(&line[..i]);
+            lines.push(line.trim_end_matches('\r').to_owned());
+        }
+        lines
+    }
+}
+
+/// Parses Messages API server-sent events. Each `data:` line carries a complete JSON event,
+/// so lines are handled independently (blank separator lines are ignored).
+pub(crate) mod sse {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Event {
+        Text(String),
+        Stop(String),
+        Error(String),
+        Other,
+    }
+
+    #[derive(Deserialize)]
+    struct Payload {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        delta: Option<Delta>,
+        error: Option<ApiError>,
+    }
+
+    #[derive(Deserialize)]
+    struct Delta {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        text: Option<String>,
+        stop_reason: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ApiError {
+        message: String,
+    }
+
+    pub fn parse(line: &str) -> Option<Event> {
+        let json = line.strip_prefix("data:")?.trim();
+        let payload: Payload = serde_json::from_str(json).ok()?;
+        let delta = payload.delta;
+        Some(match payload.kind.as_deref()? {
+            "content_block_delta" => match delta {
+                Some(Delta {
+                    kind: Some(k),
+                    text: Some(text),
+                    ..
+                }) if k == "text_delta" => Event::Text(text),
+                _ => Event::Other,
+            },
+            "message_delta" => match delta.and_then(|d| d.stop_reason) {
+                Some(reason) => Event::Stop(reason),
+                None => Event::Other,
+            },
+            "error" => Event::Error(
+                payload
+                    .error
+                    .map_or_else(|| "unknown error".into(), |e| e.message),
+            ),
+            _ => Event::Other,
+        })
+    }
+
+    /// Extracts `error.message` from a non-streaming JSON error body.
+    pub fn error_message(body: &str) -> Option<String> {
+        serde_json::from_str::<Payload>(body)
+            .ok()?
+            .error
+            .map(|e| e.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sse::{Event, parse};
+    use super::*;
+
+    #[test]
+    fn text_delta() {
+        let line = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#;
+        assert_eq!(parse(line), Some(Event::Text("Hello".into())));
+    }
+
+    #[test]
+    fn thinking_delta_is_ignored() {
+        let line = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}"#;
+        assert_eq!(parse(line), Some(Event::Other));
+    }
+
+    #[test]
+    fn stop_reason() {
+        let line = r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}"#;
+        assert_eq!(parse(line), Some(Event::Stop("refusal".into())));
+    }
+
+    #[test]
+    fn error_event() {
+        let line =
+            r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        assert_eq!(parse(line), Some(Event::Error("Overloaded".into())));
+    }
+
+    #[test]
+    fn non_data_lines_ignored() {
+        assert_eq!(parse("event: message_start"), None);
+        assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn error_body() {
+        let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+        assert_eq!(
+            sse::error_message(body).as_deref(),
+            Some("invalid x-api-key")
+        );
+        assert_eq!(sse::error_message("<html>"), None);
+    }
+
+    #[test]
+    fn line_buffer_keeps_partial_lines_and_utf8() {
+        let mut buf = LineBuffer::default();
+        let text = "data: é\r\nnext";
+        let bytes = text.as_bytes();
+        let split = 7; // inside the two-byte 'é'
+        assert!(buf.push(&bytes[..split]).is_empty());
+        assert_eq!(buf.push(&bytes[split..]), ["data: é"]);
+        assert_eq!(buf.push(b"\n"), ["next"]);
+    }
+
+    fn packet() -> ContextPacket {
+        ContextPacket {
+            app_name: Some("Preview".into()),
+            screenshot_jpeg: Some(vec![0xFF, 0xD8]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn request_shape() {
+        let provider = AnthropicProvider::new("test-key");
+        let request = provider.make_request(&AskRequest {
+            question: "Where is this?".into(),
+            context: packet(),
+            history: vec![],
+        });
+
+        assert_eq!(request.header("x-api-key"), Some("test-key"));
+        assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+
+        let body = &request.body;
+        assert_eq!(body["model"], "claude-opus-5-5");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("thinking").is_none());
+
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.first().unwrap()["type"], "image");
+        assert_eq!(content.first().unwrap()["source"]["data"], "/9g=");
+        let text = content.last().unwrap()["text"].as_str().unwrap();
+        assert!(text.ends_with("Where is this?"));
+        assert!(text.contains("app: Preview"));
+    }
+
+    #[test]
+    fn sends_earlier_turns_as_messages() {
+        let provider = AnthropicProvider::new("k");
+        let turn = ConversationTurn::new("What is this?", "A map of Paris.", "app: Preview");
+        let request = provider.make_request(&AskRequest {
+            question: "And the river?".into(),
+            context: packet(),
+            history: vec![turn],
+        });
+        let messages = request.body["messages"].as_array().unwrap();
+        let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, [Some("user"), Some("assistant"), Some("user")]);
+        let first = messages[0]["content"].as_str().unwrap();
+        assert!(first.ends_with("What is this?"));
+        assert!(first.contains("app: Preview"));
+        assert_eq!(messages[1]["content"], "A map of Paris.");
+        assert_eq!(messages[2]["content"][0]["type"], "image");
+    }
+
+    #[test]
+    fn stored_key_wins() {
+        assert_eq!(
+            AnthropicProvider::from_credentials(Some("sk-1".into())).map(|p| p.api_key),
+            Some("sk-1".into())
+        );
+    }
+}

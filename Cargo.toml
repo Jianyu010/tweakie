@@ -15,6 +15,7 @@ tweakie-driver = { path = "crates/tweakie-driver" }
 tweakie-core = { path = "crates/tweakie-core" }
 tweakie-driver-macos = { path = "crates/tweakie-driver-macos" }
 tweakie-driver-windows = { path = "crates/tweakie-driver-windows" }
+tweakie-agent = { path = "crates/tweakie-agent" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tweakie Settings</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    body { padding: 18px 20px; }
+    section { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; display: flex; flex-direction: column; gap: 8px; }
+    h2 { font-size: 13px; margin: 0 0 2px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    label.row, .row { display: flex; align-items: center; gap: 8px; }
+    select, input[type=password] { flex: 1; font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+    button { padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; }
+    button:hover { background: var(--hover); }
+    .small { font-size: 12px; }
+    .ok { color: #1f9d55; }
+    .perm .name { flex: 1; }
+  </style>
+</head>
+<body>
+  <section>
+    <h2>Agent</h2>
+    <label class="row">Connect <select id="agent"></select></label>
+    <div id="claude-code">
+      <div id="cc-status" class="muted">Checking…</div>
+      <div class="row" style="margin-top: 6px"><button id="cc-recheck">Re-check login</button></div>
+    </div>
+    <div id="api">
+      <div class="row">
+        <input id="api-key" type="password" placeholder="API key" autocomplete="off">
+        <button id="api-save">Save</button>
+      </div>
+      <div id="api-status" class="small muted"></div>
+    </div>
+    <div id="provider" class="small"></div>
+  </section>
+
+  <section>
+    <h2>Permissions</h2>
+    <div id="permissions"></div>
+    <div class="row"><button id="perm-recheck">Re-check</button></div>
+  </section>
+
+  <section>
+    <h2>Shortcut</h2>
+    <label class="row">Ask Tweakie <select id="hotkey"></select></label>
+    <div id="hotkey-note" class="small warn" hidden></div>
+    <div class="small muted">Press it again, press Esc, or click elsewhere to dismiss. The tray menu's “Ask Tweakie” works too.</div>
+  </section>
+  <script src="settings.js"></script>
+</body>
+</html>

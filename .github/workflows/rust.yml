@@ -2,6 +2,9 @@
 # Windows and macOS targets so a change on one platform cannot silently break the other's
 # driver. Target checks type-check only (no link, no run); Windows runtime evidence is the
 # tweakie-probe output in the PR (docs/windows-driver.md).
+#
+# The Tauri app (tweakie-app) needs GTK/WebKitGTK headers to build for Linux, which the runner
+# does not have, so the native Linux steps skip it; the Windows and macOS target checks cover it.
 name: Rust
 
 on:
@@ -45,8 +48,8 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/cargo" --version
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --exclude tweakie-app --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude tweakie-app --locked
       - name: Windows target
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
       - name: macOS target
