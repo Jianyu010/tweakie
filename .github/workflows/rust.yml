@@ -3,8 +3,9 @@
 # driver. Target checks type-check only (no link, no run); Windows runtime evidence is the
 # tweakie-probe output in the PR (docs/windows-driver.md).
 #
-# The Tauri app (tweakie-app) needs GTK/WebKitGTK headers to build for Linux, which the runner
-# does not have, so the native Linux steps skip it; the Windows and macOS target checks cover it.
+# The Tauri app (tweakie-app) needs GTK/WebKitGTK headers to build for Linux, and for macOS it
+# compiles Objective-C (objc2-exception-helper, via wry), which the runner's cc cannot target.
+# So only the Windows target check covers it here; build it natively on a Mac before merging.
 name: Rust
 
 on:
@@ -53,4 +54,4 @@ jobs:
       - name: Windows target
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
       - name: macOS target
-        run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+        run: cargo clippy --workspace --exclude tweakie-app --all-targets --locked --target aarch64-apple-darwin -- -D warnings

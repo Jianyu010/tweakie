@@ -204,10 +204,14 @@ const PERMISSIONS: [(&str, Permission); 3] = [
 #[tauri::command]
 pub fn settings_state(state: State<'_, App>) -> SettingsState {
     let settings = lock(&state.settings).clone();
-    let stored = state.stored_api_key();
+    let agent = settings.agent.unwrap_or_else(AgentChoice::detect);
+    let stored = match agent {
+        AgentChoice::AnthropicApi => state.stored_api_key(),
+        AgentChoice::ClaudeCode => Ok(None),
+    };
     let statuses = state.driver.permissions();
     SettingsState {
-        agent: settings.agent.unwrap_or_else(AgentChoice::detect),
+        agent,
         agents: AgentChoice::ALL
             .iter()
             .map(|c| Choice {

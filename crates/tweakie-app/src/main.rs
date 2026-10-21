@@ -79,10 +79,12 @@ impl App {
             .unwrap_or_else(tweakie_agent::AgentChoice::detect);
         // TODO: pass the OS proxy once the driver exposes it (the Swift app reads it from
         // CFNetwork); until then the CLI only sees proxy variables from the environment.
-        let provider = choice.make_provider(
-            self.stored_api_key().ok().flatten(),
-            ProxySettings::default(),
-        );
+        // Only touch secret storage when the key is needed: reading it can raise an OS prompt.
+        let key = match choice {
+            tweakie_agent::AgentChoice::AnthropicApi => self.stored_api_key().ok().flatten(),
+            tweakie_agent::AgentChoice::ClaudeCode => None,
+        };
+        let provider = choice.make_provider(key, ProxySettings::default());
         *lock(&self.provider) = provider;
     }
 
