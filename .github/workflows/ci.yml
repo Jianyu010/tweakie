@@ -24,7 +24,24 @@ jobs:
     runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      # No git from github.com (#41): hp-laptop often reaches api.github.com while github.com
+      # times out. The tree is the API tarball at github.sha (for a PR its merge commit, as
+      # actions/checkout took), as in PPMA's ci.yml. The job's read-only token goes only to the
+      # steps that call the API, and nothing keeps it.
+      - name: Fetch the tree (API tarball, no git)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          curl -sSfL --connect-timeout 10 --max-time 120 --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -o "$RUNNER_TEMP/tree.tar.gz" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 \
+            --no-same-owner
+          rm -f "$RUNNER_TEMP/tree.tar.gz"
       # The runner sandbox has the system python3 (no pytest, no venv/ensurepip) and reaches PyPI
       # only through the Tsinghua mirror; install the pinned test deps into a temp dir.
       - name: Test deps (pytest)
