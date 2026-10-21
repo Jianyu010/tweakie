@@ -178,11 +178,15 @@ def tier1_problems(runs: list[dict[str, Any]], required: list[str]) -> list[str]
 
     Every run of a required name must be completed and successful. A PR can carry several runs
     with one name (``check`` comes from both ``ci.yml`` and ``rust.yml``), so keeping only the
-    latest per name would let one workflow's passing ``check`` hide the other's failure.
+    latest per name would let one workflow's passing ``check`` hide the other's failure. A run
+    that concluded ``skipped`` carries no verdict (the jobs skip drafts, and a PR keeps those runs
+    after it is marked ready), so it is left out; at least one other run of the name must exist.
     """
     problems = []
     for name in required:
-        matching = [run for run in runs if run.get("name") == name]
+        matching = [
+            run for run in runs if run.get("name") == name and run.get("conclusion") != "skipped"
+        ]
         if not matching:
             problems.append(f"`{name}` has not run on this commit")
             continue

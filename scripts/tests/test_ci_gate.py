@@ -241,6 +241,18 @@ def test_tier1_requires_every_run_of_a_name_to_pass() -> None:
     assert tier1_problems(running, REQUIRED) == ["`check` is still in_progress"]
 
 
+def test_skipped_runs_carry_no_verdict() -> None:
+    """A draft's skipped runs stay on the head after it is marked ready; they must not block it."""
+    skipped = [{**run, "conclusion": "skipped", "started_at": "0"} for run in GREEN]
+    assert tier1_problems(skipped + GREEN, REQUIRED) == []
+    assert tier1_problems(skipped, REQUIRED) == [
+        "`check` has not run on this commit",
+        "`hygiene` has not run on this commit",
+    ]
+    failed = {**GREEN[0], "conclusion": "failure", "started_at": "2"}
+    assert tier1_problems(skipped + GREEN + [failed], REQUIRED) == ["`check` concluded failure"]
+
+
 def test_a_missing_check_is_a_problem() -> None:
     assert tier1_problems([GREEN[0]], REQUIRED) == ["`hygiene` has not run on this commit"]
 
