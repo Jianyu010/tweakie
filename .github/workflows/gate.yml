@@ -1,0 +1,60 @@
+# The `merge-gate` commit status on a PR (ADR-0002).
+#
+# pull_request_target runs this file and scripts/ci_gate.py from main, never from the PR, so a PR
+# cannot change the rules that judge it. No PR code runs here.
+#
+# This run is the only Gate run GitHub lists on a PR, so it holds one job that runs on every event
+# of a PR: a job skipped by its `if` would sit on every PR as a skipped check. Everything that
+# follows a tier-1 run, the 15-minute sweep or a dispatch (`revoke`, `auto`, `merge`) is in
+# gate-queue.yml, whose runs belong to main's commit and so stay off the PR.
+#
+# - guard: a new PR starts with `merge-gate` pending; new commits and base edits reset it; a draft
+#   conversion, a ready-for-review or a `pr/hold` change re-evaluates the automatic route
+#   (scripts/ci_gate.py). There is no scenario gate any more, so guard posts nothing else.
+# When this run ends, gate-queue.yml's merger runs.
+name: Gate
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, converted_to_draft, ready_for_review]
+
+permissions: {}
+
+jobs:
+  guard:
+    # A draft's pushes and edits take no gate runner: its gate is not green, and the events that
+    # matter on a draft (converted_to_draft, ready_for_review, a label) still run. A draft lists
+    # this check as skipped until it is ready for review.
+    if: >-
+      ${{ !github.event.pull_request.draft
+      || !contains(fromJSON('["opened","reopened","synchronize","edited"]'), github.event.action) }}
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Fetch main's gate scripts (contents API, not git)
+        # One API request per file at a pinned ref, bounded by curl's timeouts and retries: a
+        # git checkout on the wiped workspace hung whenever github.com stalled.
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.sha }} # the base branch (main): the gate's own code, never the PR's
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate/scripts"
+          for f in ci_gate.py; do
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/gate/scripts/$f" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/$f?ref=$REF"
+          done
+
+      - id: guard
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REQUIRED_CHECKS: check,hygiene
+        run: PYTHONPATH="$RUNNER_TEMP/gate" python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py guard

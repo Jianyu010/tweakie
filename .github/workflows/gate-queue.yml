@@ -1,0 +1,185 @@
+# What follows a PR's tier-1 runs and its Gate run (ADR-0002). Split from gate.yml so its runs,
+# which belong to main's commit, never put skipped checks on a PR (gate.yml has the PR side).
+# Every job fetches scripts/ci_gate.py (and for merge, scripts/ci_merge.py) from main through the
+# contents API, not git, and runs them; no PR code runs here.
+#
+# - revoke: a tier-1 run on a PR (CI, PR hygiene) that ends without success fails `merge-gate` on
+#   its commit; a skipped run (a draft) does not. While a check runs again on a green head, the
+#   merger reads the checks itself and treats the gate as pending.
+# - auto: the automatic route. When a tier-1 run succeeds, `merge-gate` goes green with no label if
+#   every required check passed on that head, the PR is not a draft, has no `pr/hold`, does not
+#   conflict and no other open PR shares the head; otherwise it stays pending. gate.yml re-evaluates
+#   it on a `pr/hold` change or a draft conversion. A manual dispatch from main and the scheduled
+#   sweep are the fallbacks.
+# - merge: the merger (scripts/ci_merge.py). After any run that can turn a gate green (a successful
+#   tier-1 run, a Gate run), after CI on a push to main, and on the 15-minute sweep, it merges every
+#   open PR whose `merge-gate` is green, oldest first, whether or not it is up to date with main (a
+#   branch is never updated). Drafts and `pr/hold` are skipped; what a PR changes does not matter; a
+#   PR that conflicts with main is told so once per head. With the TWEAKIE_MERGE_TOKEN secret it
+#   merges as the owner (workflow changes allowed, push workflows start); without it, with the
+#   workflow token. The repository variable MERGER=dry-run makes it only print its steps.
+name: Gate queue
+
+on:
+  workflow_run:
+    workflows: [CI, PR hygiene, Rust, Gate]
+    types: [completed] # not in_progress: revoke only reacts to a run that ended
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to re-evaluate by the automatic route
+        required: true
+        type: number
+      merge_dry_run:
+        description: The merger only prints what it would do
+        type: boolean
+        default: false
+  schedule:
+    - cron: "*/15 * * * *" # fallback sweep for gate state that no Actions event updates
+
+permissions: {}
+
+jobs:
+  revoke:
+    if: >-
+      ${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
+      && !contains(fromJSON('["success","skipped"]'), github.event.workflow_run.conclusion) }}
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Fetch main's gate scripts (contents API, not git)
+        # One API request per file at a pinned commit, bounded by curl's timeouts and retries (at
+        # most 55 s a file, so one fits the step): a git checkout on the wiped workspace hung
+        # whenever github.com stalled.
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.workflow_sha }} # trusted commit containing this workflow: one tree per run
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate/scripts"
+          for f in ci_gate.py; do
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/gate/scripts/$f" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/$f?ref=$REF"
+          done
+
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion || github.event.action }}
+        run: PYTHONPATH="$RUNNER_TEMP/gate" python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py revoke --sha "$SHA" --workflow "$WORKFLOW" --conclusion "$CONCLUSION"
+
+  auto:
+    if: >-
+      ${{ github.event_name == 'schedule'
+      || (github.event_name == 'workflow_dispatch'
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+      || (github.event_name == 'workflow_run'
+      && github.event.action == 'completed'
+      && contains(fromJSON('["pull_request","pull_request_target"]'), github.event.workflow_run.event)
+      && github.event.workflow_run.name != 'Gate'
+      && github.event.workflow_run.conclusion == 'success') }}
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    timeout-minutes: 5
+    # auto reads the whole state of a head each time, so a newer run for the same head (CI and
+    # hygiene finish within minutes of each other) replaces an older one, and so does a newer
+    # sweep or dispatch.
+    concurrency:
+      group: gate-auto-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha || inputs.pr || 'sweep' }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      checks: read
+      issues: read # the PR's base_ref_changed events
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Fetch main's gate scripts (contents API, not git)
+        # One API request per file at a pinned commit, bounded by curl's timeouts and retries.
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.workflow_sha }} # trusted workflow commit, not an event-dependent SHA
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate/scripts"
+          for f in ci_gate.py; do
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/gate/scripts/$f" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/$f?ref=$REF"
+          done
+
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REQUIRED_CHECKS: check,hygiene
+          PR: ${{ inputs.pr }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          SWEEP: ${{ github.event_name == 'schedule' }}
+        run: |
+          export PYTHONPATH="$RUNNER_TEMP/gate"
+          if [ "$SWEEP" = "true" ]; then
+            python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py auto --all
+          elif [ -n "$PR" ]; then
+            python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py auto --pr "$PR"
+          else
+            python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py auto --sha "$SHA"
+          fi
+
+  merge:
+    needs: [revoke, auto]
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'schedule'
+      || (github.event_name == 'workflow_dispatch'
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+      || (github.event_name == 'workflow_run' && github.event.action == 'completed'
+          && ((github.event.workflow_run.name == 'Gate' && github.event.workflow_run.conclusion != 'skipped')
+              || (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push')
+              || (contains(fromJSON('["pull_request","pull_request_target"]'), github.event.workflow_run.event)
+                  && github.event.workflow_run.conclusion == 'success')))) }}
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    timeout-minutes: 10
+    # One merger at a time, so merges into main stay sequential.
+    concurrency:
+      group: merge-queue
+      cancel-in-progress: false
+    permissions:
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
+    steps:
+      - name: Fetch main's gate scripts (contents API, not git)
+        # One API request per file at a pinned commit, bounded by curl's timeouts and retries (at
+        # most 55 s a file; two fit the step): a checkout used to hang.
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.workflow_sha }} # trusted workflow commit, not an event-dependent SHA
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate/scripts"
+          for f in ci_gate.py ci_merge.py; do
+            curl -fsSL --connect-timeout 10 --max-time 15 --retry 3 --retry-delay 2 --retry-max-time 55 --retry-all-errors \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+              -o "$RUNNER_TEMP/gate/scripts/$f" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/scripts/$f?ref=$REF"
+          done
+
+      - working-directory: ${{ runner.temp }}/gate
+        env:
+          GITHUB_TOKEN: ${{ secrets.TWEAKIE_MERGE_TOKEN || github.token }}
+          MERGE_WITH_TOKEN: ${{ secrets.TWEAKIE_MERGE_TOKEN != '' }}
+          REQUIRED_CHECKS: check,hygiene
+          CHECKS_TOKEN: ${{ github.token }} # check runs: the merge token has no Checks permission
+          DRY_RUN: ${{ (inputs.merge_dry_run || vars.MERGER == 'dry-run') && 'true' || 'false' }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 -m scripts.ci_merge --dry-run
+          else
+            python3 -m scripts.ci_merge
+          fi

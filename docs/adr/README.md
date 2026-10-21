@@ -8,4 +8,5 @@ Format: copy `template.md`, next number, kebab-case title.
 
 | ADR | Title | Status |
 |---|---|---|
-| [0001](0001-ci-runs-make-check.md) | CI runs `make check` and nothing else | Accepted |
+| [0001](0001-ci-runs-make-check.md) | CI runs `make check` and nothing else | Accepted; amended by 0002 |
+| [0002](0002-merge-gate-and-merger.md) | A merge gate and an automatic merger | Accepted |

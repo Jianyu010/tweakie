@@ -1,0 +1,631 @@
+"""The merge gate rules (scripts/ci_gate.py; ported from PPMA)."""
+
+from __future__ import annotations
+
+import time
+import urllib.error
+import urllib.request
+from email.message import Message
+from typing import Any
+
+import pytest
+
+from scripts import ci_gate
+from scripts.ci_gate import (
+    AUTO_PENDING,
+    AUTO_SUCCESS,
+    BASE_CHANGED,
+    CHANGED,
+    HOLD,
+    SWEEP_SLOT_S,
+    UNCHECKED,
+    WAITING,
+    BudgetSpent,
+    GitHub,
+    auto,
+    auto_for_sha,
+    guard,
+    revoke,
+    sweep,
+    tier1_problems,
+)
+
+SHA = "a" * 40
+OLD = "b" * 40
+REQUIRED = ["check", "hygiene"]
+GREEN = [
+    {"name": "check", "status": "completed", "conclusion": "success", "started_at": "1"},
+    {"name": "hygiene", "status": "completed", "conclusion": "success", "started_at": "1"},
+]
+
+
+@pytest.fixture(autouse=True)
+def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The re-judge pause (and the mergeable wait) take no real time in tests."""
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+
+@pytest.fixture
+def autos(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Hand-offs to the automatic route, for the guard tests that only check the hand-off."""
+    calls: list[int] = []
+    monkeypatch.setattr("scripts.ci_gate.auto", lambda gh, number, *a, **k: calls.append(number))
+    return calls
+
+
+class FakeGitHub(GitHub):
+    """Canned PR state for the gate and the automatic route; records statuses."""
+
+    def __init__(self, pull: dict[str, Any] | None = None) -> None:
+        super().__init__("o/r", "t")
+        self.pr: dict[str, Any] = {
+            "number": 7,
+            "created_at": "2026-10-15T00:00:00Z",
+            "state": "open",
+            "draft": False,
+            "mergeable": True,
+            "labels": [],
+            "head": {"sha": SHA},
+            "base": {"sha": OLD, "ref": "main"},
+            "user": {"login": "dev"},
+            **(pull or {}),
+        }
+        self.runs: list[dict[str, Any]] = list(GREEN)
+        self.heads = [7]
+        self.posted: list[tuple[str, str, str]] = []
+        self.base_changed = ""
+        self.gates: dict[str, str] = {}
+        self.waits: list[bool] = []
+        self.reads = 0
+        self.retarget_to = ""
+        self.later: dict[str, Any] = {}
+        self.later_from = 2
+        self.recovers_after = 0
+
+    def call(self, method: str, path: str, body: Any = None) -> Any:
+        if path.startswith("/statuses/"):
+            self.posted.append(
+                (path.removeprefix("/statuses/"), body["state"], body["description"])
+            )
+        return None
+
+    def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
+        self.waits.append(wait)
+        self.reads += 1
+        if self.retarget_to and self.reads > 1:  # retargeted after the first read
+            return {**self.pr, "base": {**self.pr["base"], "ref": self.retarget_to}}
+        if self.recovers_after and self.reads >= self.recovers_after + 2:
+            return self.pr  # GitHub finished recomputing
+        if self.later and self.reads >= self.later_from:  # changed after an earlier read
+            return {**self.pr, **self.later}
+        return self.pr
+
+    def check_runs(self, sha: str) -> list[dict[str, Any]]:
+        return self.runs
+
+    def open_pulls_with_head(self, sha: str) -> list[int]:
+        return self.heads
+
+    def base_changed_at(self, number: int) -> str:
+        return self.base_changed
+
+    def open_pulls(self) -> list[dict[str, Any]]:
+        return [self.pr]
+
+    def gate_description(self, sha: str) -> str:
+        return self.gates.get(sha, "")
+
+
+def _event(
+    action: str,
+    label: str | None = None,
+    labels: tuple[str, ...] = (),
+    changes: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "action": action,
+        "sender": {"login": "someone"},
+        "pull_request": {
+            "number": 7,
+            "head": {"sha": SHA},
+            "labels": [{"name": n} for n in labels],
+        },
+    }
+    if label is not None:
+        event["label"] = {"name": label}
+    if changes is not None:
+        event["changes"] = changes
+    return event
+
+
+def _state(gh: FakeGitHub) -> str:
+    auto(gh, 7, REQUIRED, "run")
+    assert len(gh.posted) <= 1
+    return gh.posted[0][1] if gh.posted else "none"
+
+
+def _reason(gh: FakeGitHub) -> str:
+    auto(gh, 7, REQUIRED, "run")
+    return gh.posted[-1][2]
+
+
+# --- guard (what a gate event does) ----------------------------------------------------------
+
+
+def test_a_new_pr_starts_pending() -> None:
+    gh = FakeGitHub()
+    assert guard(gh, _event("opened"), REQUIRED, "run") is False
+    assert gh.posted == [(SHA, "pending", WAITING)]
+
+
+def test_new_commits_reset_the_gate() -> None:
+    gh = FakeGitHub()
+    assert guard(gh, _event("synchronize"), REQUIRED, "run") is False
+    assert gh.posted == [(SHA, "pending", WAITING)]
+
+
+def test_an_edit_without_a_base_change_changes_nothing() -> None:
+    gh = FakeGitHub()
+    assert guard(gh, _event("edited"), REQUIRED, "run") is False
+    assert gh.posted == []
+
+
+def test_a_base_change_resets_an_auto_green_gate() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = AUTO_SUCCESS
+    event = _event("edited", changes={"base": {"ref": {"from": "main"}}})
+    assert guard(gh, event, REQUIRED, "run") is False
+    assert gh.posted == [(SHA, "pending", "automatic route: " + BASE_CHANGED)]
+
+
+def test_a_base_change_puts_a_failed_tier1_back_on_top() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = AUTO_SUCCESS  # read just before revoke failed the gate
+    gh.runs = [{**GREEN[0], "conclusion": "failure"}, GREEN[1]]
+    assert guard(gh, _event("edited", changes={"base": {"ref": {"from": "main"}}}), REQUIRED, "run") is False
+    assert [state for _, state, _ in gh.posted] == ["pending", "failure"]
+
+
+def test_a_base_change_does_not_hide_a_failed_gate() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = "`check` failed on this commit"  # revoke's failure is not overwritten
+    assert guard(gh, _event("edited", changes={"base": {"ref": {"from": "main"}}}), REQUIRED, "run") is False
+    assert gh.posted == []
+
+
+def test_a_title_or_body_edit_leaves_the_automatic_evidence_valid() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = AUTO_SUCCESS
+    assert guard(gh, _event("edited", changes={"title": {"from": "old"}}), REQUIRED, "run") is False
+    assert gh.posted == []
+
+
+def test_hold_label_changes_hand_back_to_auto(autos: list[int]) -> None:
+    gh = FakeGitHub()
+    assert guard(gh, _event("unlabeled", label=HOLD), REQUIRED, "run") is False
+    assert autos == [7]
+
+
+def test_draft_and_ready_events_hand_back_to_auto(autos: list[int]) -> None:
+    for action in ("converted_to_draft", "ready_for_review"):
+        assert guard(FakeGitHub(), _event(action), REQUIRED, "run") is False
+    assert autos == [7, 7]
+
+
+def test_other_labels_are_ignored() -> None:
+    gh = FakeGitHub()
+    assert guard(gh, _event("labeled", label="bug"), REQUIRED, "run") is False
+    assert gh.posted == []
+
+
+# --- tier 1 ----------------------------------------------------------------------------------
+
+
+def test_tier1_requires_every_run_of_a_name_to_pass() -> None:
+    """``check`` comes from both ci.yml and rust.yml: a passing one must not hide a failing one."""
+    both = [
+        GREEN[0],
+        {**GREEN[0], "conclusion": "failure", "started_at": "2"},
+        GREEN[1],
+    ]
+    assert tier1_problems(both, REQUIRED) == ["`check` concluded failure"]
+    assert tier1_problems(GREEN, REQUIRED) == []
+    running = [GREEN[0], {**GREEN[0], "status": "in_progress", "conclusion": None}, GREEN[1]]
+    assert tier1_problems(running, REQUIRED) == ["`check` is still in_progress"]
+
+
+def test_a_missing_check_is_a_problem() -> None:
+    assert tier1_problems([GREEN[0]], REQUIRED) == ["`hygiene` has not run on this commit"]
+
+
+# --- revoke ----------------------------------------------------------------------------------
+
+
+def test_a_failed_tier1_run_revokes_the_gate_and_others_do_not() -> None:
+    gh = FakeGitHub()
+    revoke(gh, SHA, "PR hygiene", "failure", "run")
+    revoke(gh, SHA, "CI", "cancelled", "run")
+    assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
+    assert gh.posted[1][2] == "CI concluded cancelled; fix it and push"
+    gh = FakeGitHub()
+    revoke(gh, SHA, "CI", "success", "run")
+    assert gh.posted == []
+
+
+def test_a_tier1_rerun_resets_the_gate_while_it_runs() -> None:
+    gh = FakeGitHub()
+    revoke(gh, SHA, "CI", "in_progress", "run")
+    assert gh.posted == [(SHA, "pending", "CI is running again")]
+
+
+# --- the automatic route ---------------------------------------------------------------------
+
+
+def test_green_tier1_passes_the_gate() -> None:
+    gh = FakeGitHub()
+    assert _state(gh) == "success"
+    assert gh.posted[0] == (SHA, "success", AUTO_SUCCESS)
+
+
+def test_a_shared_head_keeps_the_gate_pending() -> None:
+    gh = FakeGitHub()
+    gh.heads = [7, 9]
+    assert "open PR #9" in _reason(gh)
+
+
+def test_hold_draft_and_conflicts_close_the_route() -> None:
+    gh = FakeGitHub()
+    gh.pr["labels"] = [{"name": HOLD}]
+    assert "on `pr/hold`" in _reason(gh)
+    gh = FakeGitHub()
+    gh.pr["draft"] = True
+    assert _state(gh) == "pending"
+    gh = FakeGitHub()
+    gh.pr["mergeable"] = False
+    assert _state(gh) == "pending"
+
+
+def test_a_failed_tier1_leaves_the_gate_to_revoke_and_a_running_one_waits() -> None:
+    gh = FakeGitHub()
+    gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
+    assert _state(gh) == "none"
+    gh = FakeGitHub()
+    gh.runs = [GREEN[0], {**GREEN[1], "status": "in_progress"}]
+    assert _state(gh) == "pending"
+
+
+def test_auto_for_a_sha_needs_exactly_one_open_pr() -> None:
+    gh = FakeGitHub()
+    auto_for_sha(gh, SHA, REQUIRED, "run")
+    assert gh.posted[-1][1] == "success"
+    gh = FakeGitHub()
+    gh.heads = [7, 9]
+    auto_for_sha(gh, SHA, REQUIRED, "run")
+    assert gh.posted == []
+
+
+def test_hold_label_changes_re_evaluate_the_route() -> None:
+    gh = FakeGitHub()
+    assert guard(gh, _event("unlabeled", label=HOLD), REQUIRED, "run") is False
+    assert gh.posted[-1][1] == "success"
+
+
+def test_draft_conversions_re_evaluate_the_route() -> None:
+    gh = FakeGitHub()
+    gh.pr["draft"] = True
+    assert guard(gh, _event("converted_to_draft"), REQUIRED, "run") is False
+    assert gh.posted[-1][1:] == ("pending", "automatic route: the PR is a draft")
+
+
+def test_a_base_change_makes_earlier_evidence_stale() -> None:
+    gh = FakeGitHub()
+    gh.base_changed = "2"  # after the check runs started ("1")
+    assert "before the PR's base changed" in _reason(gh)
+    gh = FakeGitHub()
+    gh.base_changed = "0"
+    assert _state(gh) == "success"
+
+
+# --- the write is checked after it lands -----------------------------------------------------
+
+
+def test_a_change_that_lands_after_the_success_write_is_repaired() -> None:
+    for later in (
+        {"draft": True},
+        {"labels": [{"name": HOLD}]},
+        {"mergeable": False},
+    ):
+        gh = FakeGitHub()
+        gh.later, gh.later_from = later, 3
+        auto(gh, 7, REQUIRED, "run")
+        assert [state for _, state, _ in gh.posted] == ["success", "pending"], later
+        assert CHANGED in gh.posted[-1][2]
+
+
+def test_recomputed_mergeability_is_judged_again_instead_of_left_pending() -> None:
+    """A base move makes `mergeable` null after the write; no event ends that."""
+    gh = FakeGitHub()
+    gh.later, gh.later_from = {"mergeable": None}, 3
+    gh.recovers_after = 2  # the re-judgement's read sees it computed again
+    auto(gh, 7, REQUIRED, "run")
+    assert [state for _, state, _ in gh.posted] == ["success", "pending", "success"]
+
+
+def test_mergeability_that_stays_unknown_gives_up_after_the_re_judgements() -> None:
+    gh = FakeGitHub()
+    gh.later, gh.later_from = {"mergeable": None}, 3
+    auto(gh, 7, REQUIRED, "run")
+    states = [state for _, state, _ in gh.posted]
+    assert states[-1] == "pending"
+    assert "merges cleanly" in gh.posted[-1][2]  # fail closed, with the reason
+    assert len(states) <= 2 * (ci_gate.REJUDGES + 1)
+
+
+def test_a_sweep_never_re_judges() -> None:
+    gh = FakeGitHub()
+    gh.later, gh.later_from = {"mergeable": None}, 3
+    auto(gh, 7, REQUIRED, "run", wait=False)
+    assert [state for _, state, _ in gh.posted] == ["success", "pending"]
+
+
+def test_a_retarget_while_auto_runs_posts_no_success() -> None:
+    gh = FakeGitHub()
+    gh.retarget_to = "release"
+    auto(gh, 7, REQUIRED, "run")
+    assert gh.posted == []
+
+
+def test_a_label_or_draft_while_auto_runs_posts_no_success() -> None:
+    for later in (
+        {"labels": [{"name": HOLD}]},
+        {"draft": True},
+        {"state": "closed"},
+    ):
+        gh = FakeGitHub()
+        gh.later = later
+        auto(gh, 7, REQUIRED, "run")
+        assert gh.posted == [], later
+
+
+def test_a_conflict_seen_before_the_write_posts_no_success() -> None:
+    gh = FakeGitHub()
+    gh.later = {"mergeable": False}
+    auto(gh, 7, REQUIRED, "run")
+    assert gh.posted == []
+
+
+class _OutOfTimeAfterWrite(FakeGitHub):
+    """The sweep's time runs out right after the success write."""
+
+    def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
+        if self.posted:
+            raise BudgetSpent("GET /pulls/7")
+        return super().pull(number, wait)
+
+
+def test_a_success_that_cannot_be_re_checked_does_not_stand() -> None:
+    gh = _OutOfTimeAfterWrite()
+    gh.gates[SHA] = AUTO_PENDING + "a problem solved since"
+    sweep(gh, REQUIRED, "run")
+    assert [state for _, state, _ in gh.posted] == ["success", "pending"]
+    assert UNCHECKED in gh.posted[-1][2]
+
+
+class _ReadFailsAfterWrite(FakeGitHub):
+    """GitHub fails the read that checks a success write."""
+
+    def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
+        if self.posted:
+            raise urllib.error.URLError("connection reset")
+        return super().pull(number, wait)
+
+
+def test_a_success_whose_check_fails_is_set_back_and_the_error_raised() -> None:
+    gh = _ReadFailsAfterWrite()
+    with pytest.raises(urllib.error.URLError):
+        auto(gh, 7, REQUIRED, "run")
+    assert [state for _, state, _ in gh.posted] == ["success", "pending"]
+
+
+class _SecondPrOpensDuringWrite(FakeGitHub):
+    """Another PR with the same head opens between the judged reads and the success write."""
+
+    def open_pulls_with_head(self, sha: str) -> list[int]:
+        return [7, 9] if self.posted else [7]
+
+
+def test_a_shared_head_that_appears_during_the_write_is_repaired() -> None:
+    gh = _SecondPrOpensDuringWrite()
+    auto(gh, 7, REQUIRED, "run")
+    assert [state for _, state, _ in gh.posted] == ["success", "pending"]
+    assert "open PR #9" in gh.posted[-1][2]
+
+
+def test_a_shared_head_is_repaired_even_when_this_pr_moved_on() -> None:
+    gh = _SecondPrOpensDuringWrite()
+    gh.later, gh.later_from = {"head": {"sha": "c" * 40}}, 3  # a new commit lands after the write
+    auto(gh, 7, REQUIRED, "run")
+    assert [(sha, state) for sha, state, _ in gh.posted] == [(SHA, "success"), (SHA, "pending")]
+
+
+class _HeadsReadFails(FakeGitHub):
+    """GitHub fails the shared-head read that checks a success write."""
+
+    def open_pulls_with_head(self, sha: str) -> list[int]:
+        if self.posted:
+            raise urllib.error.URLError("connection reset")
+        return [7]
+
+
+def test_a_failed_shared_head_check_sets_the_success_back() -> None:
+    gh = _HeadsReadFails()
+    with pytest.raises(urllib.error.URLError):
+        auto(gh, 7, REQUIRED, "run")
+    assert [state for _, state, _ in gh.posted] == ["success", "pending"]
+    assert UNCHECKED in gh.posted[-1][2]
+
+
+# --- the sweep -------------------------------------------------------------------------------
+
+
+def test_the_sweep_re_checks_only_what_the_automatic_route_posted() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = AUTO_SUCCESS
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []  # identical periodic evaluations are a no-op
+    gh = FakeGitHub()
+    gh.gates[SHA] = WAITING
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+    gh = FakeGitHub()
+    gh.gates[SHA] = AUTO_PENDING + "a problem solved since"
+    sweep(gh, REQUIRED, "run")  # nothing is wrong now
+    assert gh.posted[-1][1] == "success"
+
+
+def test_the_sweep_leaves_an_uncomputed_mergeable_for_the_next_sweep() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = AUTO_SUCCESS
+    gh.pr["mergeable"] = None
+    sweep(gh, REQUIRED, "run")
+    assert gh.waits == [False]
+    assert gh.posted == []  # no 30 s wait, and nothing else is wrong: left as it is
+    auto(gh, 7, REQUIRED, "run")  # an event-driven run still waits and then says why
+    assert gh.waits[1] is True
+    assert gh.posted[-1][1] == "pending"
+
+
+def test_an_uncomputed_mergeable_still_fails_closed_on_other_problems() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = AUTO_SUCCESS
+    gh.pr["mergeable"] = None
+    gh.pr["labels"] = [{"name": HOLD}]  # a hold while GitHub recomputes mergeability
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][1] == "pending"
+    assert "pr/hold" in gh.posted[-1][2]
+
+
+def test_the_sweep_stops_when_its_budget_is_spent() -> None:
+    gh = FakeGitHub()
+    gh.gates[SHA] = AUTO_PENDING + "a problem"
+    sweep(gh, REQUIRED, "run", budget_s=0)
+    assert gh.posted == []
+
+
+class _SlowGitHub(FakeGitHub):
+    """A sweep whose time runs out in the middle of a PR (or while listing them)."""
+
+    def __init__(self, listing: bool = False) -> None:
+        super().__init__()
+        self.listing = listing
+
+    def open_pulls(self) -> list[dict[str, Any]]:
+        assert self.deadline is not None  # the listing runs under the deadline
+        if self.listing:
+            raise BudgetSpent("GET /pulls")
+        return super().open_pulls()
+
+    def gate_description(self, sha: str) -> str:
+        raise BudgetSpent("GET /commits/x/status")
+
+
+def test_a_sweep_that_runs_out_stops_cleanly() -> None:
+    for listing in (False, True):
+        gh = _SlowGitHub(listing)
+        sweep(gh, REQUIRED, "run")
+        assert gh.posted == []
+        assert gh.deadline is None
+
+
+class _ManyPulls(FakeGitHub):
+    """Three open PRs; records the order the sweep looks at them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[str] = []
+
+    def open_pulls(self) -> list[dict[str, Any]]:
+        return [{"number": n, "labels": [], "head": {"sha": str(n)}} for n in (9, 7, 8)]
+
+    def gate_description(self, sha: str) -> str:
+        self.seen.append(sha)
+        return ""
+
+
+def test_the_sweep_starts_one_pr_further_each_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    orders = []
+    for slot in (0, 1, 2, 3):
+        monkeypatch.setattr(time, "time", lambda slot=slot: slot * SWEEP_SLOT_S + 5.0)
+        gh = _ManyPulls()
+        sweep(gh, REQUIRED, "run")
+        orders.append(gh.seen)
+    assert orders == [["7", "8", "9"], ["8", "9", "7"], ["9", "7", "8"], ["7", "8", "9"]]
+
+
+# --- the client's timeouts and budget --------------------------------------------------------
+
+
+def test_an_http_error_near_the_deadline_stays_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused(*args: Any, **kwargs: Any) -> Any:
+        raise urllib.error.HTTPError("u", 502, "bad gateway", Message(), None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", refused)
+    gh = GitHub("o/r", "t")
+    gh.deadline = time.monotonic() + 0.5
+    with pytest.raises(urllib.error.HTTPError):
+        gh.call("GET", "/pulls/7")
+
+
+def test_a_graphql_read_is_bounded_by_the_deadline() -> None:
+    gh = GitHub("o/r", "t")
+    gh.deadline = time.monotonic() - 1
+    with pytest.raises(BudgetSpent):
+        gh.call("POST", "https://api.github.com/graphql", {"query": "{viewer{login}}"})
+
+
+def test_a_status_write_lands_after_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[str, float]] = []
+
+    class Answer:
+        def __enter__(self) -> Answer:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b""
+
+    def urlopen(request: urllib.request.Request, timeout: float) -> Answer:
+        sent.append((request.get_method(), timeout))
+        return Answer()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    gh = GitHub("o/r", "t")
+    gh.deadline = time.monotonic() - 1  # reads are refused ...
+    gh.status(SHA, "pending", "automatic route: a problem")  # ... a fail-closed write is not
+    assert sent == [("POST", 10.0)]
+    with pytest.raises(BudgetSpent):  # success is held: it would land unverified
+        gh.status(SHA, "success", AUTO_SUCCESS)
+    assert sent == [("POST", 10.0)]
+
+
+def test_a_clipped_call_that_times_out_is_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", slow)
+    gh = GitHub("o/r", "t")
+    gh.deadline = time.monotonic() + 0.5  # the call is clipped and runs out
+    with pytest.raises(BudgetSpent):
+        gh.call("GET", "/pulls/7")
+    gh.deadline = time.monotonic() + 60  # time left: a real failure stays one
+    with pytest.raises(TimeoutError):
+        gh.call("GET", "/pulls/7")
+
+
+def test_no_api_call_is_made_after_the_deadline() -> None:
+    gh = GitHub("o/r", "t")
+    gh.deadline = time.monotonic() - 1
+    with pytest.raises(BudgetSpent):
+        gh.call("GET", "/pulls/7")
