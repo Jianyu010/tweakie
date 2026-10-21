@@ -28,7 +28,7 @@ jobs:
     if: >-
       ${{ !github.event.pull_request.draft
       || !contains(fromJSON('["opened","reopened","synchronize","edited"]'), github.event.action) }}
-    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    runs-on: [self-hosted, tweakie-merge] # hp-laptop's trusted gate runners: they never run PR code
     timeout-minutes: 5
     permissions:
       contents: read

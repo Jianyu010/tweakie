@@ -115,8 +115,8 @@ history.
   `make check-mac` (ADR-0001).
 - The merge gate is a second layer (ADR-0002): `scripts/ci_gate.py` posts the `merge-gate` commit
   status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,
-  oldest first (`gate-queue.yml`). Both run on the `tweakie-gate` runner and fetch their scripts
-  from `main`, so no PR code judges or merges a PR; a draft or a `pr/hold` PR never merges.
+  oldest first (`gate-queue.yml`). Both run on the trusted `tweakie-merge` runners (never on
+  `tweakie-gate`, which runs PR code) and fetch their scripts from `main`, so no PR code judges or merges a PR; a draft or a `pr/hold` PR never merges.
 
 ## 6. Permissions, in one table
 

@@ -44,9 +44,11 @@ release pieces. An accepted, non-draft PR merges itself once its tier-1 checks p
   merge; Dependabot PRs fail hygiene (no linked issue) so they never auto-merge.
 - Without `TWEAKIE_MERGE_TOKEN` the merger cannot merge PRs that change `.github/workflows/`
   (GitHub refuses the workflow token) and its merges do not start push workflows on `main`.
-- The gate jobs run on the same `tweakie-gate` runner as PR code, unlike PPMA's separate gate
-  runners. A dedicated trusted runner is future work; until then the gate fetches its rules from
-  `main` and runs none of the PR's code.
+- The gate jobs hold write tokens, so like PPMA's `ppma-gate` runners they run on their own
+  trusted runners, `tweakie-merge` (`hp-laptop-tweakie-merge-1` and `-2`), which never run PR code.
+  PR code runs only on `tweakie-gate` (`ci.yml`, `rust.yml`, `hygiene.yml`). Each runner is its own
+  bwrap sandbox with its own home on hp-laptop (`runner-ctl`), so a PR job cannot leave files
+  behind for a gate job. `scripts/tests/test_workflow_gate.py` keeps the labels apart.
 - `make check` stays CI's one job (ADR-0001); the gate and merger are a second layer on top.
 - A semantic conflict (each PR passes alone, the two together break `main`) is caught by the next
   CI run on `main`, not before the merge.

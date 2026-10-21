@@ -60,15 +60,20 @@ def test_gate_jobs_fetch_main_scripts_without_git() -> None:
     assert "working-directory: ${{ runner.temp }}/gate" in queue
 
 
-def test_no_gate_job_runs_pr_code_or_a_gate_runner_that_is_not_tweakie() -> None:
+def test_no_gate_job_runs_pr_code_or_shares_the_pr_code_runner() -> None:
     for name in ("gate.yml", "gate-queue.yml"):
         source = (WORKFLOWS / name).read_text(encoding="utf-8")
         assert "actions/checkout" not in source
         assert "github.event.pull_request.head" not in source
-    assert (WORKFLOWS / "gate.yml").read_text().count("runs-on: [self-hosted, tweakie-gate]") == 1
+    # The gate jobs hold write tokens, so they run on the trusted `tweakie-merge` runners, never on
+    # `tweakie-gate`, which runs PR code (ci.yml, rust.yml, hygiene.yml).
+    gate = (WORKFLOWS / "gate.yml").read_text()
     queue = (WORKFLOWS / "gate-queue.yml").read_text()
-    assert queue.count("runs-on: [self-hosted, tweakie-gate]") == 3
-    assert "hosted runners are billing-blocked" in queue
+    assert gate.count("runs-on: [self-hosted, tweakie-merge]") == 1
+    assert queue.count("runs-on: [self-hosted, tweakie-merge]") == 3
+    assert "tweakie-gate]" not in gate + queue
+    for name in ("ci.yml", "rust.yml", "hygiene.yml"):
+        assert "tweakie-merge" not in (WORKFLOWS / name).read_text()
 
 
 def test_required_checks_are_the_same_in_every_job() -> None:

@@ -141,8 +141,10 @@ make hygiene      # PR rules for the current branch's PR (needs gh)
 
 ## 9. CI — what runs and how to fix a failure
 
-All workflows run on the self-hosted `tweakie-gate` runner (a Linux box on hp-laptop; GitHub hosted
-runners are billing-blocked). It has no Swift toolchain, so Swift is checked on a Mac with
+Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are billing-blocked):
+`tweakie-gate` runs PR code (`ci.yml`, `rust.yml`, `hygiene.yml`, the label bots), and the trusted
+`tweakie-merge` runners run only the gate and merger (`gate.yml`, `gate-queue.yml`), which hold
+write tokens and never run PR code (ADR-0002). Neither has a Swift toolchain, so Swift is checked on a Mac with
 `make check-mac` before a PR is marked ready (ADR-0001).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`.
