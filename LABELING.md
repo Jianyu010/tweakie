@@ -5,7 +5,7 @@ invent labels outside the axes below; repo-specific values are allowed only for 
 
 Adapted from the PPMA labeling standard. Not imported yet: the `area/*` values (they follow the
 component split of an architecture document Tweakie does not have yet, #27), the `gate/*` labels
-and the automation-only `pr/*` labels (Tweakie has no CI gates yet), and unattended AI pickup.
+and the automation-only `pr/*` labels, and unattended AI pickup.
 
 ## Conventions
 

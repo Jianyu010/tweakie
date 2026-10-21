@@ -1,0 +1,376 @@
+"""The merger (scripts/ci_merge.py; ported from PPMA)."""
+
+from __future__ import annotations
+
+import io
+import urllib.error
+from email.message import Message
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from scripts import ci_merge
+from scripts.ci_gate import HOLD, GitHub
+from scripts.ci_merge import Pull, Step, apply, facts, plan
+
+REQUIRED = ["check", "hygiene"]
+
+
+def _pull(
+    number: int,
+    *,
+    gate: str = "success",
+    labels: tuple[str, ...] = (),
+    draft: bool = False,
+    conflicts: bool = False,
+) -> Pull:
+    return Pull(
+        number,
+        f"{number:040x}",
+        frozenset(labels),
+        draft,
+        gate,
+        conflicts=conflicts,
+    )
+
+
+def _sha(number: int) -> str:
+    return f"{number:040x}"
+
+
+def _actions(steps: list[Step]) -> list[tuple[str, int]]:
+    return [(step.action, step.number) for step in steps]
+
+
+def test_every_green_pr_merges_oldest_first() -> None:
+    """No up-to-date rule: main moving does not make a green gate stale."""
+    steps = plan([_pull(9), _pull(5), _pull(7), _pull(6, gate="pending")])
+    assert _actions(steps) == [("merge", 5), ("merge", 7), ("merge", 9)]
+
+
+@pytest.mark.parametrize(
+    "pull",
+    [
+        _pull(5, draft=True),
+        _pull(5, labels=(HOLD,)),
+        _pull(5, gate="pending"),
+        _pull(5, gate="failure"),
+        _pull(5, gate="missing"),
+    ],
+)
+def test_nothing_happens_to_a_pr_that_may_not_merge(pull: Pull) -> None:
+    assert plan([pull]) == []
+
+
+def test_a_conflicting_pr_is_reported_never_merged() -> None:
+    assert _actions(plan([_pull(5, conflicts=True)])) == [("conflict", 5)]
+    assert _actions(plan([_pull(6, gate="pending", conflicts=True)])) == [("conflict", 6)]
+    assert plan([_pull(7, conflicts=True, draft=True)]) == []
+    assert plan([_pull(7, conflicts=True, labels=(HOLD,))]) == []
+
+
+class FakeGitHub(GitHub):
+    """Canned open PRs; records every write."""
+
+    def __init__(
+        self,
+        pulls: list[dict[str, Any]],
+        *,
+        refuse_merge: bytes = b"",
+    ) -> None:
+        super().__init__("o/r", "t")
+        self.pulls = {int(p["number"]): p for p in pulls}
+        self.refuse_merge = refuse_merge  # the 405's body for every merge, when set
+        self.comments: dict[int, list[str]] = {}
+        self.writes: list[tuple[str, str, Any]] = []
+
+    def call(self, method: str, path: str, body: Any = None) -> Any:
+        if method != "GET":
+            self.writes.append((method, path, body))
+            if path.endswith("/merge") and self.refuse_merge:
+                body_ = io.BytesIO(self.refuse_merge)
+                raise urllib.error.HTTPError(path, 405, "no", Message(), body_)
+            if path.endswith("/comments"):
+                number = int(path.split("/")[2])
+                self.comments.setdefault(number, []).append(body["body"])
+            return None
+        if path.startswith("/pulls?state=open"):
+            return list(self.pulls.values()) if "page=1" in path else []
+        if path.startswith("/commits/") and "/check-runs" in path:
+            sha = path.split("/")[2]
+            pull = next(p for p in self.pulls.values() if p["head"]["sha"] == sha)
+            checks = pull.get("checks", {"check": "success", "hygiene": "success"})
+            return {
+                "check_runs": [
+                    {"name": name, "status": "completed", "conclusion": state, "started_at": "t"}
+                    if state != "in_progress"
+                    else {"name": name, "status": "in_progress", "started_at": "t"}
+                    for name, state in checks.items()
+                ]
+            }
+        if path.startswith("/commits/") and "/status?" in path:
+            sha = path.split("/")[2]
+            pull = next(p for p in self.pulls.values() if p["head"]["sha"] == sha)
+            default = [{"context": "merge-gate", "state": pull["gate"]}]
+            statuses = pull.get("statuses", default)
+            return {"statuses": statuses}
+        if path.startswith("/pulls/"):
+            pull = self.pulls[int(path.split("/")[2])]
+            return {**pull, "mergeable": not pull.get("conflicts")}
+        if path.startswith("/issues/") and "/comments" in path:
+            number = int(path.split("/")[2])
+            return [{"body": b} for b in self.comments.get(number, [])] if "page=1" in path else []
+        raise AssertionError(f"unexpected GET {path}")
+
+
+def _api_pull(number: int, **extra: Any) -> dict[str, Any]:
+    return {
+        "number": number,
+        "created_at": "2026-10-15T00:00:00Z",
+        "draft": False,
+        "labels": [{"name": n} for n in extra.pop("labels", ())],
+        "head": {"sha": f"{number:040x}"},
+        "base": {"sha": "f" * 40},
+        "gate": "success",
+        **extra,
+    }
+
+
+def test_facts_read_the_gate_whatever_the_pr_changes() -> None:
+    gh = FakeGitHub(
+        [
+            _api_pull(5),
+            _api_pull(6, files=[".github/workflows/x.yml"]),
+            _api_pull(7, gate="pending"),
+            _api_pull(8, draft=True),
+        ]
+    )
+    got = {p.number: p for p in facts(gh, REQUIRED)}
+    assert got[5].gate == "success"
+    assert got[6].blocked() is None  # a CI change needs no person
+    assert got[7].gate == "pending"
+    assert got[8].draft
+    assert gh.writes == []
+
+
+def test_a_green_gate_counts_only_while_tier1_still_passes() -> None:
+    """A check running again (a re-run, hygiene after an edit) holds the merge until it passes."""
+    gh = FakeGitHub(
+        [
+            _api_pull(5, checks={"check": "success", "hygiene": "in_progress"}),
+            _api_pull(6, checks={"check": "failure", "hygiene": "success"}),
+            _api_pull(7),
+        ]
+    )
+    got = {p.number: p.gate for p in facts(gh, REQUIRED)}
+    assert got == {5: "pending", 6: "pending", 7: "success"}
+    reader = FakeGitHub([_api_pull(5), _api_pull(6), _api_pull(7)])
+    got = {p.number: p.gate for p in facts(gh, REQUIRED, reader)}
+    assert got == {5: "success", 6: "success", 7: "success"}  # check runs come from ``checks``
+    assert _actions(plan(facts(gh, REQUIRED))) == [("merge", 7)]
+
+
+def test_apply_merges_pinned_to_the_head() -> None:
+    gh = FakeGitHub([_api_pull(5)])
+    apply(gh, [Step("merge", 5, _sha(5), "green")], "run")
+    assert gh.writes == [
+        ("PUT", "/pulls/5/merge", {"merge_method": "merge", "sha": _sha(5)}),
+    ]
+
+
+def test_a_refused_merge_is_commented_once_per_head_not_raised() -> None:
+    gh = FakeGitHub([_api_pull(5)], refuse_merge=b"workflows")
+    apply(gh, [Step("merge", 5, _sha(5), "green")], "run")
+    apply(gh, [Step("merge", 5, _sha(5), "green")], "run")
+    assert len(gh.comments[5]) == 1
+    assert "could not merge" in gh.comments[5][0]
+    assert "workflows" in gh.comments[5][0]
+
+
+def test_a_pr_an_earlier_merge_put_in_conflict_is_skipped_quietly() -> None:
+    """The next run reads the conflict and says so; one run never stops at a refused merge."""
+    gh = FakeGitHub([_api_pull(5), _api_pull(6)], refuse_merge=b"Pull Request is not mergeable")
+    apply(gh, [Step("merge", 5, _sha(5), "green"), Step("merge", 6, _sha(6), "green")], "run")
+    assert [w[1] for w in gh.writes] == ["/pulls/5/merge", "/pulls/6/merge"]
+    assert gh.comments == {}
+
+
+def test_facts_see_a_conflict_on_a_pending_pr_and_it_is_commented_once() -> None:
+    gh = FakeGitHub([_api_pull(5, gate="pending", conflicts=True)])
+    (pull,) = facts(gh, REQUIRED)
+    assert pull.conflicts
+    steps = plan([pull])
+    apply(gh, steps, "run")
+    apply(gh, steps, "run")
+    assert len(gh.comments[5]) == 1
+    assert "conflicts with `main`" in gh.comments[5][0]
+
+
+def test_dry_run_prints_the_steps_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([_api_pull(5), _api_pull(6)])
+    monkeypatch.setattr(ci_merge, "GitHub", lambda repo, token: gh)
+    monkeypatch.setattr(ci_merge, "hold_label_exists", lambda _gh: True)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    assert ci_merge.main(["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would merge #5" in out
+    assert "would merge #6" in out
+    assert gh.writes == []
+
+
+def test_a_missing_hold_label_stops_the_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([_api_pull(5)])
+    monkeypatch.setattr(ci_merge, "GitHub", lambda repo, token: gh)
+    monkeypatch.setattr(ci_merge, "hold_label_exists", lambda _gh: False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    assert ci_merge.main([]) == 1
+    assert "no `pr/hold` (or legacy) label" in capsys.readouterr().out
+    assert gh.writes == []
+
+
+def test_the_newest_gate_status_wins() -> None:
+    """A stale success never outranks a later pending."""
+    statuses = [
+        {"context": "merge-gate", "state": "success", "updated_at": "2026-10-17T10:00:00Z"},
+        {"context": "merge-gate", "state": "pending", "updated_at": "2026-10-17T11:00:00Z"},
+    ]
+    gh = FakeGitHub([_api_pull(5, statuses=statuses)])
+    assert ci_merge.gate_state(gh, _sha(5)) == "pending"
+    assert ci_merge.gate_state(FakeGitHub([_api_pull(6, statuses=[])]), _sha(6)) == "missing"
+
+
+@pytest.mark.parametrize(
+    ("pull", "why"),
+    [
+        (_api_pull(5, labels=(HOLD,)), "`pr/hold` added"),
+        (_api_pull(5, draft=True), "a draft now"),
+        (_api_pull(5, gate="pending"), "`merge-gate` is pending now"),
+        (_api_pull(5, state="closed"), "no longer open"),
+        (_api_pull(5, base={"sha": "f" * 40, "ref": "release"}), "its base is no longer `main`"),
+    ],
+)
+def test_each_merge_rereads_its_pr_first(pull: dict[str, Any], why: str) -> None:
+    """One run merges several PRs, so a hold added meanwhile still stops a later one."""
+    gh = FakeGitHub([pull])
+    assert ci_merge.still_mergeable(gh, 5, _sha(5)) == why
+    apply(gh, [Step("merge", 5, _sha(5), "green")], "run")
+    assert gh.writes == []
+
+
+def test_a_pr_pushed_since_the_plan_is_not_merged() -> None:
+    gh = FakeGitHub([_api_pull(5)])
+    assert ci_merge.still_mergeable(gh, 5, "e" * 40) == "pushed since"
+
+
+def test_a_tier1_run_failing_since_the_plan_stops_the_merge() -> None:
+    """The re-check reads the tier-1 runs, as facts does."""
+    gh = FakeGitHub([_api_pull(5, checks={"check": "failure", "hygiene": "success"})])
+    apply(gh, [Step("merge", 5, _sha(5), "green")], "run", required=REQUIRED)
+    assert gh.writes == []
+    assert ci_merge.still_mergeable(gh, 5, _sha(5), required=REQUIRED) == (
+        "`check` concluded failure"
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.URLError("temporary connection reset"),
+        urllib.error.HTTPError("url", 503, "unavailable", Message(), None),
+        RuntimeError("incomplete review threads"),
+    ],
+)
+def test_merge_recheck_failure_skips_only_affected_pr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    """A failed API read must not merge that PR or abort later merges."""
+    gh = FakeGitHub([_api_pull(5), _api_pull(6)])
+    original = ci_merge.still_mergeable
+
+    def recheck(
+        client: GitHub,
+        number: int,
+        sha: str,
+        *,
+        required: list[str] | None = None,
+        checks: GitHub | None = None,
+    ) -> str | None:
+        if number == 5:
+            raise error
+        return original(client, number, sha, required=None, checks=checks)
+
+    monkeypatch.setattr(ci_merge, "still_mergeable", recheck)
+    steps = [Step("merge", n, _sha(n), "green") for n in (5, 6)]
+    with pytest.raises(RuntimeError, match=r"eligibility re-check failed for #5"):
+        apply(gh, steps, "run", required=REQUIRED)
+    assert [path for method, path, _ in gh.writes if method == "PUT"] == ["/pulls/6/merge"]
+    assert "merge: #5 skipped (eligibility re-check failed:" in capsys.readouterr().out
+
+
+def test_merge_recheck_does_not_treat_unknown_exceptions_as_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The conservative boundary must never call PUT when the read failed."""
+    gh = FakeGitHub([_api_pull(5)])
+
+    def broke(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("API response shape changed")
+
+    monkeypatch.setattr(ci_merge, "still_mergeable", broke)
+    with pytest.raises(RuntimeError, match=r"eligibility re-check failed for #5"):
+        apply(gh, [Step("merge", 5, _sha(5), "green")], "run", required=REQUIRED)
+    assert gh.writes == []
+
+
+def test_global_auth_failure_never_looks_like_a_green_merge_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Isolate each candidate, but fail the overall job after the sweep."""
+    gh = FakeGitHub([_api_pull(5), _api_pull(6)])
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        raise urllib.error.HTTPError("url", 403, "bad credentials", Message(), None)
+
+    monkeypatch.setattr(ci_merge, "still_mergeable", forbidden)
+    with pytest.raises(RuntimeError, match=r"eligibility re-check failed for #5, #6"):
+        apply(
+            gh,
+            [Step("merge", n, _sha(n), "green") for n in (5, 6)],
+            "run",
+            required=REQUIRED,
+        )
+    assert gh.writes == []
+
+
+def _label_gh(status: int | None, *, legacy_only: bool = False) -> GitHub:
+    class Gh(GitHub):
+        def call(self, method: str, path: str, body: Any = None) -> Any:
+            assert method == "GET"
+            code = 404 if legacy_only and path == "/labels/pr%2Fhold" else status
+            if code is not None:
+                raise urllib.error.HTTPError(path, code, "x", Message(), io.BytesIO(b""))
+            return {"name": path}
+
+    return Gh("o/r", "t")
+
+
+def test_the_hold_label_check_reads_the_label_the_merger_stops_on() -> None:
+    assert ci_merge.hold_label_exists(_label_gh(None)) is True
+    assert ci_merge.hold_label_exists(_label_gh(404)) is False
+    assert ci_merge.hold_label_exists(_label_gh(None, legacy_only=True)) is True
+    with pytest.raises(urllib.error.HTTPError):
+        ci_merge.hold_label_exists(_label_gh(500))
+
+
+def test_the_labeling_manifest_lists_the_hold_label() -> None:
+    manifest = Path(__file__).resolve().parents[2].joinpath("LABELING.md").read_text()
+    assert f"| {HOLD} |" in manifest

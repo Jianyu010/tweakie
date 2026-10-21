@@ -113,6 +113,10 @@ history.
 - `make check` (the scripts tests) is exactly what `ci.yml` runs on the self-hosted `tweakie-gate`
   runner; there is no Swift toolchain there, so the Swift build is checked on a Mac with
   `make check-mac` (ADR-0001).
+- The merge gate is a second layer (ADR-0002): `scripts/ci_gate.py` posts the `merge-gate` commit
+  status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,
+  oldest first (`gate-queue.yml`). Both run on the trusted `tweakie-merge` runners (never on
+  `tweakie-gate`, which runs PR code) and fetch their scripts from `main`, so no PR code judges or merges a PR; a draft or a `pr/hold` PR never merges.
 
 ## 6. Permissions, in one table
 
