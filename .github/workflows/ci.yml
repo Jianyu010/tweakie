@@ -25,5 +25,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      # The runner sandbox has the system python3 (no pytest, no venv/ensurepip) and reaches PyPI
+      # only through the Tsinghua mirror; install the pinned test deps into a temp dir.
+      - name: Test deps (pytest)
+        env:
+          PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+        run: |
+          python3 -m pip install -q --disable-pip-version-check --target "$RUNNER_TEMP/pydeps" pytest==9.1.1
+          echo "PYTHONPATH=$RUNNER_TEMP/pydeps" >> "$GITHUB_ENV"
       - name: Gate (make check)
         run: make check
