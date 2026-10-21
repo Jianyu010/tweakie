@@ -229,6 +229,13 @@ def test_tier1_requires_every_run_of_a_name_to_pass() -> None:
         GREEN[1],
     ]
     assert tier1_problems(both, REQUIRED) == ["`check` concluded failure"]
+    # The masking case: the failing Rust `check` started first, the passing CI `check` later.
+    masked = [
+        {**GREEN[0], "conclusion": "failure", "started_at": "0"},
+        GREEN[0],
+        GREEN[1],
+    ]
+    assert tier1_problems(masked, REQUIRED) == ["`check` concluded failure"]
     assert tier1_problems(GREEN, REQUIRED) == []
     running = [GREEN[0], {**GREEN[0], "status": "in_progress", "conclusion": None}, GREEN[1]]
     assert tier1_problems(running, REQUIRED) == ["`check` is still in_progress"]

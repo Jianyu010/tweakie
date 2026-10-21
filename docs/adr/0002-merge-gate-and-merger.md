@@ -8,9 +8,8 @@
 
 This repository is private on GitHub's Free plan, which has no branch protection, no rulesets and
 no auto-merge. ADR-0001 made CI one layer: `make check` (the Python helper-script tests) on a PR
-and on pushes to `main`. Nothing then stops a green branch from being merged with a red check, and
-nothing merges a green one without a person. Several agents open PRs in parallel and act through
-the owner's account, so "who opened it" says nothing about whether anyone looked. Two workflows in
+and on pushes to `main`. Nothing stops a PR with a red check from being merged, and nothing
+merges a green one without a person. Two workflows in
 `ci.yml` and `rust.yml` even share the job name `check`, and a merge gate must not confuse them.
 
 ## Decision
