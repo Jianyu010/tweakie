@@ -1,0 +1,265 @@
+//! Cursor position and screenshots. Port of the cursor math and `Screenshot` in
+//! `Sources/TweakieCore/Context/ContextCapture.swift`.
+//!
+//! Everything here uses CoreGraphics and ScreenCaptureKit, not NSScreen/NSEvent, so it runs on
+//! any thread. ScreenCaptureKit answers on its own queue; we block on a channel for the reply.
+
+use std::ptr::NonNull;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use block2::RcBlock;
+use objc2::AnyThread;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_core_foundation::{CFDictionary, CFMutableData, CFNumber, CFRetained, CFString};
+use objc2_core_graphics::{
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGEvent,
+    CGGetDisplaysWithPoint, CGImage, CGMainDisplayID, CGPreflightScreenCaptureAccess,
+};
+use objc2_foundation::{NSArray, NSError};
+use objc2_image_io::{CGImageDestination, kCGImageDestinationLossyCompressionQuality};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+    SCWindow,
+};
+use tweakie_driver::{
+    CursorPosition, DisplayId, DriverError, Permission, Result, Screenshot, ScreenshotRequest,
+};
+
+const JPEG_QUALITY: f64 = 0.8;
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// SCStreamErrorUserDeclined.
+const USER_DECLINED: isize = -3801;
+
+pub fn screen_capture_granted() -> bool {
+    CGPreflightScreenCaptureAccess()
+}
+
+pub fn cursor() -> Result<CursorPosition> {
+    // Global coordinates in points, origin top-left of the main display.
+    let event = CGEvent::new(None).ok_or_else(|| os("cursor", "could not read the cursor"))?;
+    let point = CGEvent::location(Some(&event));
+    let display = display_at(point.x, point.y);
+    let bounds = CGDisplayBounds(display);
+    let fraction = |v: f64, origin: f64, len: f64| {
+        if len > 0.0 {
+            ((v - origin) / len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    Ok(CursorPosition {
+        display: DisplayId(display.into()),
+        x: fraction(point.x, bounds.origin.x, bounds.size.width),
+        y: fraction(point.y, bounds.origin.y, bounds.size.height),
+    })
+}
+
+fn display_at(x: f64, y: f64) -> CGDirectDisplayID {
+    let mut display: CGDirectDisplayID = 0;
+    let mut count = 0u32;
+    let point = objc2_core_foundation::CGPoint { x, y };
+    // SAFETY: both out-pointers are valid for one element.
+    let err = unsafe { CGGetDisplaysWithPoint(point, 1, &mut display, &mut count) };
+    if err == CGError::Success && count > 0 {
+        display
+    } else {
+        CGMainDisplayID()
+    }
+}
+
+pub fn screenshot(request: &ScreenshotRequest) -> Result<Screenshot> {
+    if !screen_capture_granted() {
+        return Err(DriverError::PermissionDenied(Permission::ScreenCapture));
+    }
+    let display_id = match request.display {
+        Some(DisplayId(id)) => {
+            CGDirectDisplayID::try_from(id).map_err(|_| os("screenshot", "unknown display"))?
+        }
+        None => cursor().map_or_else(|_| CGMainDisplayID(), |c| c.display.0 as u32),
+    };
+    autoreleasepool(|_| capture(display_id, request))
+}
+
+/// Retained Objective-C or CF objects handed from ScreenCaptureKit's queue to the caller.
+struct Reply<T>(T);
+// SAFETY: the objects are immutable results, only touched by the receiving thread afterwards.
+unsafe impl<T> Send for Reply<T> {}
+
+fn capture(display_id: CGDirectDisplayID, request: &ScreenshotRequest) -> Result<Screenshot> {
+    let content = shareable_content()?;
+    // SAFETY: plain property reads on a valid SCShareableContent.
+    let displays = unsafe { content.displays() };
+    let display: Retained<SCDisplay> = displays
+        .iter()
+        // SAFETY: as above.
+        .find(|d| unsafe { d.displayID() } == display_id)
+        .or_else(|| displays.firstObject())
+        .ok_or_else(|| os("screenshot", "no display found"))?;
+
+    // Never capture Tweakie's own windows.
+    let own_pid = std::process::id() as i32;
+    // SAFETY: as above.
+    let own_windows: Vec<Retained<SCWindow>> = unsafe { content.windows() }
+        .iter()
+        .filter(|w| {
+            // SAFETY: as above.
+            unsafe { w.owningApplication() }.is_some_and(|a| unsafe { a.processID() } == own_pid)
+        })
+        .collect();
+    let excluded = NSArray::from_retained_slice(&own_windows);
+    // SAFETY: valid display and window array.
+    let filter = unsafe {
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            &display,
+            &excluded,
+        )
+    };
+
+    // Size in pixels: the display mode's backing size, scaled down to the long-edge limit.
+    let mode = CGDisplayCopyDisplayMode(display_id);
+    // SAFETY: as above.
+    let (points_w, points_h) = unsafe { (display.width() as f64, display.height() as f64) };
+    let pixel_w = match CGDisplayMode::pixel_width(mode.as_deref()) {
+        0 => points_w,
+        w => w as f64,
+    };
+    let pixel_h = match CGDisplayMode::pixel_height(mode.as_deref()) {
+        0 => points_h,
+        h => h as f64,
+    };
+    let (width, height) = fit(pixel_w, pixel_h, request.max_dimension);
+
+    // SAFETY: setters on a fresh configuration.
+    let config = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        config.setWidth(width);
+        config.setHeight(height);
+        config.setShowsCursor(request.include_cursor);
+    }
+
+    let image = capture_image(&filter, &config)?;
+    let jpeg = encode_jpeg(&image)?;
+    Ok(Screenshot {
+        jpeg,
+        width: CGImage::width(Some(&image)) as u32,
+        height: CGImage::height(Some(&image)) as u32,
+        display: DisplayId(display_id.into()),
+    })
+}
+
+/// Scale `(w, h)` so the long edge is at most `max` pixels, never up.
+pub fn fit(w: f64, h: f64, max: u32) -> (usize, usize) {
+    let long = w.max(h);
+    let scale = if long > 0.0 {
+        (f64::from(max) / long).min(1.0)
+    } else {
+        1.0
+    };
+    ((w * scale).round() as usize, (h * scale).round() as usize)
+}
+
+fn shareable_content() -> Result<Retained<SCShareableContent>> {
+    // ScreenCaptureKit needs the CoreGraphics connection set up; this does it in CLI processes.
+    let _ = CGMainDisplayID();
+    let (tx, rx) = mpsc::channel();
+    let block = RcBlock::new(
+        move |content: *mut SCShareableContent, error: *mut NSError| {
+            // SAFETY: the pointers are valid for the duration of the callback; we retain them.
+            let reply = match unsafe { Retained::retain(content) } {
+                Some(c) => Ok(c),
+                None => Err(unsafe { Retained::retain(error) }),
+            };
+            let _ = tx.send(Reply(reply));
+        },
+    );
+    // SAFETY: the block matches the declared completion-handler signature.
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            false, true, &block,
+        );
+    }
+    match rx.recv_timeout(REPLY_TIMEOUT) {
+        Ok(Reply(Ok(content))) => Ok(content),
+        Ok(Reply(Err(error))) => Err(capture_error(error)),
+        Err(_) => Err(os("screenshot", "ScreenCaptureKit did not answer")),
+    }
+}
+
+fn capture_image(
+    filter: &SCContentFilter,
+    config: &SCStreamConfiguration,
+) -> Result<CFRetained<CGImage>> {
+    let (tx, rx) = mpsc::channel();
+    let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+        let reply = match NonNull::new(image) {
+            // SAFETY: valid for the callback; retaining keeps it alive afterwards.
+            Some(image) => Ok(unsafe { CFRetained::retain(image) }),
+            None => Err(unsafe { Retained::retain(error) }),
+        };
+        let _ = tx.send(Reply(reply));
+    });
+    // SAFETY: valid filter and configuration; the block matches the declared signature.
+    unsafe {
+        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+            filter,
+            config,
+            Some(&block),
+        );
+    }
+    match rx.recv_timeout(REPLY_TIMEOUT) {
+        Ok(Reply(Ok(image))) => Ok(image),
+        Ok(Reply(Err(error))) => Err(capture_error(error)),
+        Err(_) => Err(os("screenshot", "ScreenCaptureKit did not answer")),
+    }
+}
+
+fn capture_error(error: Option<Retained<NSError>>) -> DriverError {
+    match error {
+        Some(e) if e.code() == USER_DECLINED => {
+            DriverError::PermissionDenied(Permission::ScreenCapture)
+        }
+        Some(e) => os("screenshot", &e.localizedDescription().to_string()),
+        None => os("screenshot", "no image"),
+    }
+}
+
+fn encode_jpeg(image: &CGImage) -> Result<Vec<u8>> {
+    let failed = || os("screenshot", "JPEG encoding failed");
+    let data = CFMutableData::new(None, 0).ok_or_else(failed)?;
+    let jpeg = CFString::from_static_str("public.jpeg");
+    // SAFETY: valid mutable data and type identifier; one image is added below.
+    let dest =
+        unsafe { CGImageDestination::with_data(&data, &jpeg, 1, None) }.ok_or_else(failed)?;
+    let quality = CFNumber::new_f64(JPEG_QUALITY);
+    // SAFETY: reading an immutable framework constant.
+    let key = unsafe { kCGImageDestinationLossyCompressionQuality };
+    let properties = CFDictionary::<CFString, CFNumber>::from_slices(&[key], &[&quality]);
+    // SAFETY: the dictionary holds the documented key and value types.
+    unsafe { dest.add_image(image, Some(properties.as_opaque())) };
+    // SAFETY: one image was added.
+    if !unsafe { dest.finalize() } {
+        return Err(failed());
+    }
+    Ok(data.to_vec())
+}
+
+fn os(operation: &'static str, message: &str) -> DriverError {
+    DriverError::Os {
+        operation,
+        message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    #[test]
+    fn fit_scales_the_long_edge_down_only() {
+        assert_eq!(fit(2940.0, 1912.0, 1568), (1568, 1020));
+        assert_eq!(fit(1000.0, 3000.0, 1568), (523, 1568));
+        assert_eq!(fit(800.0, 600.0, 1568), (800, 600));
+    }
+}
