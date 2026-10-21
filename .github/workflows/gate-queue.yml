@@ -16,8 +16,8 @@
 #   open PR whose `merge-gate` is green, oldest first, whether or not it is up to date with main (a
 #   branch is never updated). Drafts and `pr/hold` are skipped; what a PR changes does not matter; a
 #   PR that conflicts with main is told so once per head. With the TWEAKIE_MERGE_TOKEN secret it
-#   merges as the owner (workflow changes allowed, push workflows start); without it, with the
-#   workflow token. The repository variable MERGER=dry-run makes it only print its steps.
+#   merges as the owner, so push workflows (CI on main) start; without it, with the workflow
+#   token, whose merges start none. The repository variable MERGER=dry-run makes it only print.
 name: Gate queue
 
 on:

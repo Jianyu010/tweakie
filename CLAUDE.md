@@ -164,7 +164,9 @@ write tokens and never run PR code (ADR-0002). Neither has a Swift toolchain, so
   on the head, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR
   shares its head; `merge` (`scripts/ci_merge.py`) merges every eligible green PR, oldest first,
   pinned to its head. It merges with `TWEAKIE_MERGE_TOKEN` when that secret is set, else the
-  workflow token; without it the merger cannot merge PRs that change `.github/workflows/`. The
+  workflow token. Either merges PRs that change `.github/workflows/` (#42 was merged with the
+  workflow token), but a merge with the workflow token starts no push workflows, so without the
+  secret `main` gets no CI run for the merges the bot makes (#48). The
   repository variable `MERGER=dry-run` makes it only print its steps.
 
 | Step | Fails when | Fix |
