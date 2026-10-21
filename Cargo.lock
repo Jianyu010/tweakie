@@ -4244,6 +4244,7 @@ dependencies = [
  "tweakie-driver",
  "tweakie-driver-macos",
  "tweakie-driver-windows",
+ "window-vibrancy",
 ]
 
 [[package]]
