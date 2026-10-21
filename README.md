@@ -79,3 +79,8 @@ docs/idea.md              # product idea and roadmap
 
 The subscription route is meant for personal use. A distributed product would use
 API keys (or Anthropic's sanctioned auth); check Anthropic's terms first.
+
+## Contributing
+
+See [AGENTS.md](AGENTS.md) for the repo's guide. Run `make check-mac` (on a Mac: the scripts tests
+plus `swift build && swift test`) before opening a PR.

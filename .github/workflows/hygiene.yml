@@ -1,0 +1,28 @@
+# PR hygiene (scripts/ci_hygiene.py, ported from PPMA): a linked issue and a Conventional Commit
+# title, and a warning when CI-sensitive files change. Its own workflow so editing the title or
+# body re-runs only this, not `make check`. Reproduce locally: `make hygiene` (needs `gh`).
+name: PR hygiene
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+
+concurrency:
+  group: hygiene-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    timeout-minutes: 5
+    steps:
+      # Full history so the script can `git diff origin/<base>...HEAD`.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: PR rules (scripts/ci_hygiene.py)
+        run: python3 scripts/ci_hygiene.py

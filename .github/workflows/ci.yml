@@ -1,0 +1,29 @@
+# `make check` is the full gate and is exactly what CI runs (ADR-0001). One job so a failure is
+# obvious. Drafts are skipped; mark the PR ready to run it. PR hygiene is its own workflow,
+# .github/workflows/hygiene.yml. The runner is a Linux box on hp-laptop with no Swift toolchain,
+# so Swift is checked on a Mac with `make check-mac` before a PR is marked ready.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The job name is the required check; keep it `check`.
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Gate (make check)
+        run: make check

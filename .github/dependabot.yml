@@ -1,0 +1,36 @@
+# Weekly dependency updates, grouped per ecosystem so minor+patch bumps become a single PR.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+    labels:
+      - type/chore
+      - source/routine
+      - priority/low
+    groups:
+      minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: swift
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+    labels:
+      - type/chore
+      - source/routine
+      - priority/low
+    groups:
+      minor-patch:
+        update-types:
+          - minor
+          - patch
