@@ -1,0 +1,23 @@
+# Cross-platform core (issue #11). The Swift app under Sources/ keeps working until the
+# macOS app built from this workspace reaches parity with it.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+tweakie-driver = { path = "crates/tweakie-driver" }
+tweakie-core = { path = "crates/tweakie-core" }
+tweakie-driver-macos = { path = "crates/tweakie-driver-macos" }
+tweakie-driver-windows = { path = "crates/tweakie-driver-windows" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

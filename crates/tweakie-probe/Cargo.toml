@@ -1,0 +1,20 @@
+[package]
+name = "tweakie-probe"
+description = "Prints what the current OS driver captures. The quickest check while writing a driver."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tweakie-driver.workspace = true
+tweakie-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tweakie-driver-macos.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tweakie-driver-windows.workspace = true
+
+[lints]
+workspace = true
