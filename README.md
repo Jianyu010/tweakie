@@ -54,9 +54,17 @@ TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Cl
 
 The Rust workspace at the repo root (`Cargo.toml`, `crates/`) is the start of the
 cross-platform core (issue #11): one `OsDriver` trait with a macOS and a Windows
-implementation, and shared logic above it. Both drivers are stubs for now; the Swift app above
-is still the one to run. Windows contributors: start with
-[docs/windows-driver.md](docs/windows-driver.md).
+implementation, and shared logic above it. The macOS driver is ported from the Swift v0; the
+Windows driver is a stub. The Swift app above stays until the Rust app has replaced it.
+Windows contributors: start with [docs/windows-driver.md](docs/windows-driver.md).
+
+Build and install the Rust app as `/Applications/Tweakie.app` (needs the Tauri CLI,
+`cargo install tauri-cli --version "^2" --locked`; signs with the `Tweakie Dev` certificate
+described above when it exists):
+
+```bash
+./scripts/bundle-app.sh --install
+```
 
 ```bash
 cargo test --workspace

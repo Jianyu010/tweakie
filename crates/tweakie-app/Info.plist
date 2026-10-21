@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the bundle's Info.plist by `cargo tauri build`. Same keys as the Swift
+     bundle (scripts/bundle.sh): a menu-bar app with no Dock icon, and the prompt text for
+     reading the browser URL over Apple Events. -->
+<plist version="1.0">
+<dict>
+    <key>LSUIElement</key><true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Tweakie reads the current page URL from your browser so your agent can open it directly.</string>
+</dict>
+</plist>
