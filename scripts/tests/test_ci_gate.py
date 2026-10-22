@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import time
+import zlib
 import urllib.error
 import urllib.request
 from email.message import Message
@@ -17,14 +20,23 @@ from scripts.ci_gate import (
     BASE_CHANGED,
     CHANGED,
     HOLD,
+    LABEL,
+    NO_REVIEW,
+    OVERRIDE_SUCCESS,
+    REVIEW_AUTHOR,
+    REVIEW_CLEAN,
+    REVIEW_HEADING,
+    UNTRUSTED,
     SWEEP_SLOT_S,
     UNCHECKED,
     WAITING,
     BudgetSpent,
     GitHub,
     auto,
+    auto_for_review_run,
     auto_for_sha,
     guard,
+    request_review,
     revoke,
     sweep,
     tier1_problems,
@@ -37,6 +49,19 @@ GREEN = [
     {"name": "check", "status": "completed", "conclusion": "success", "started_at": "1"},
     {"name": "hygiene", "status": "completed", "conclusion": "success", "started_at": "1"},
 ]
+MARK = f"<!-- opencode-review:sha={SHA} -->"
+CLEAN = f"{REVIEW_HEADING}\n\n{REVIEW_CLEAN}\n\n{MARK}"
+REVIEWED_AT = "2026-10-20T04:05:00Z"
+REVIEW = {"user": {"login": REVIEW_AUTHOR}, "body": CLEAN, "submitted_at": REVIEWED_AT}
+REVIEW_RUN = {
+    "id": 11,
+    "display_title": f"OpenCode review of #7 at {SHA}",
+    "status": "completed",
+    "conclusion": "success",
+    "run_attempt": 1,
+    "run_started_at": "2026-10-20T04:00:00Z",
+    "updated_at": "2026-10-20T04:06:00Z",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -68,8 +93,20 @@ class FakeGitHub(GitHub):
             "head": {"sha": SHA},
             "base": {"sha": OLD, "ref": "main"},
             "user": {"login": "dev"},
+            "author_association": "OWNER",
             **(pull or {}),
         }
+        self.paths = ["crates/x/src/lib.rs"]
+        self.review_list: list[dict[str, Any]] = [dict(REVIEW)]
+        self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
+        self.thread_list: list[dict[str, Any]] = []
+        self.comment_list: list[dict[str, Any]] = []
+        self.dispatched: list[tuple[int, str]] = []
+        self.reran: list[str] = []
+        self.roles: dict[str, str] = {"maintainer": "admin", "dev": "write"}
+        self.labeler = "maintainer"
+        self.removed = 0
+        self.comments: list[str] = []
         self.runs: list[dict[str, Any]] = list(GREEN)
         self.heads = [7]
         self.posted: list[tuple[str, str, str]] = []
@@ -87,7 +124,40 @@ class FakeGitHub(GitHub):
             self.posted.append(
                 (path.removeprefix("/statuses/"), body["state"], body["description"])
             )
+        if path.endswith("/rerun"):
+            self.reran.append(path)
         return None
+
+    def files(self, number: int) -> list[str]:
+        return self.paths
+
+    def reviews(self, number: int) -> list[dict[str, Any]]:
+        return self.review_list
+
+    def review_runs(self, sha: str) -> list[dict[str, Any]]:
+        return self.review_run_list
+
+    def dispatch_review(self, number: int, sha: str) -> None:
+        self.dispatched.append((number, sha))
+
+    def threads(self, number: int) -> list[dict[str, Any]]:
+        return self.thread_list
+
+    def issue_comments(self, number: int, since: str) -> list[dict[str, Any]]:
+        return self.comment_list
+
+    def role(self, user: str) -> str:
+        return self.roles.get(user, "read")
+
+    def labeled_by(self, number: int) -> str:
+        return self.labeler
+
+    def remove_label(self, number: int) -> None:
+        self.removed += 1
+        self.pr["labels"] = [x for x in self.pr["labels"] if x["name"] != LABEL]
+
+    def comment(self, number: int, text: str) -> None:
+        self.comments.append(text)
 
     def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
         self.waits.append(wait)
@@ -648,3 +718,236 @@ def test_no_api_call_is_made_after_the_deadline() -> None:
     gh.deadline = time.monotonic() - 1
     with pytest.raises(BudgetSpent):
         gh.call("GET", "/pulls/7")
+
+
+# --- the AI review (ADR-0003) ----------------------------------------------------------------
+
+
+def _ledger(*findings: tuple[str, str]) -> str:
+    """A reviewer ledger marker holding ``findings`` as (id, status)."""
+    state = {"findings": [{"id": fid, "status": status} for fid, status in findings]}
+    packed = base64.urlsafe_b64encode(zlib.compress(json.dumps(state).encode())).decode()
+    return f"<!-- opencode-review:state={packed.rstrip('=')} -->"
+
+
+def test_a_clean_review_of_the_head_passes_the_gate() -> None:
+    gh = FakeGitHub()
+    assert _state(gh) == "success"
+    assert gh.posted[0][2] == AUTO_SUCCESS
+    assert gh.dispatched == []
+
+
+def test_green_tier1_without_a_review_dispatches_one_and_waits() -> None:
+    gh = FakeGitHub()
+    gh.review_list, gh.review_run_list = [], []
+    assert _reason(gh) == f"{AUTO_PENDING}{NO_REVIEW}; review requested"
+    assert gh.dispatched == [(7, SHA)]
+
+
+def test_no_review_is_dispatched_before_tier1_passes() -> None:
+    gh = FakeGitHub()
+    gh.review_list, gh.review_run_list = [], []
+    gh.runs = [GREEN[0], {**GREEN[1], "status": "in_progress", "conclusion": None}]
+    assert _state(gh) == "pending"
+    assert gh.dispatched == []
+
+
+def test_a_draft_gets_no_review() -> None:
+    gh = FakeGitHub({"draft": True})
+    gh.review_list, gh.review_run_list = [], []
+    assert _state(gh) == "pending"
+    assert gh.dispatched == []
+
+
+def test_an_outsiders_pr_gets_no_review_and_waits_for_a_maintainer() -> None:
+    gh = FakeGitHub({"author_association": "CONTRIBUTOR"})
+    gh.review_list, gh.review_run_list = [], []
+    assert _reason(gh) == f"{AUTO_PENDING}{UNTRUSTED}"
+    assert gh.dispatched == []
+
+
+def test_a_running_review_is_not_dispatched_again() -> None:
+    gh = FakeGitHub()
+    gh.review_list = []
+    gh.review_run_list = [{**REVIEW_RUN, "status": "in_progress", "conclusion": None}]
+    assert _reason(gh) == f"{AUTO_PENDING}{NO_REVIEW}; review running"
+    assert gh.dispatched == []
+
+
+def test_blocking_findings_keep_the_gate_pending() -> None:
+    gh = FakeGitHub()
+    body = f"{REVIEW_HEADING}\n\n**Verdict: ❌ 2 blocking findings.**\n\n{MARK}"
+    gh.review_list = [{**REVIEW, "body": body}]
+    assert "has blocking findings" in _reason(gh)
+
+
+def test_the_verdict_counts_only_on_its_own_line() -> None:
+    gh = FakeGitHub()
+    body = f"{REVIEW_HEADING}\n\nSummary.\n\n{REVIEW_CLEAN}\n\n{MARK}"
+    gh.review_list = [{**REVIEW, "body": body}]
+    assert "has blocking findings" in _reason(gh)
+
+
+def test_a_review_of_another_commit_or_by_someone_else_does_not_count() -> None:
+    gh = FakeGitHub()
+    gh.review_list = [
+        {**REVIEW, "body": CLEAN.replace(SHA, OLD)},
+        {**REVIEW, "user": {"login": "dev"}},
+    ]
+    assert NO_REVIEW in _reason(gh)
+
+
+def test_a_review_outside_mains_review_run_does_not_count() -> None:
+    gh = FakeGitHub()
+    gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T05:00:00Z"}]
+    assert "did not come from main's review workflow" in _reason(gh)
+    gh = FakeGitHub()
+    gh.review_run_list = [{**REVIEW_RUN, "conclusion": "failure"}]
+    assert "did not come from main's review workflow" in _reason(gh)
+
+
+def test_a_review_older_than_a_base_change_does_not_count() -> None:
+    gh = FakeGitHub()
+    gh.runs = [{**run, "started_at": "2026-10-20T05:00:00Z"} for run in GREEN]
+    gh.base_changed = "2026-10-20T04:30:00Z"
+    assert "predates the PR's base change" in _reason(gh)
+
+
+def test_docs_only_prs_need_no_review_but_adrs_do() -> None:
+    gh = FakeGitHub()
+    gh.review_list, gh.review_run_list = [], []
+    gh.paths = ["docs/status/2026-10-22-x.md", "docs/windows-driver.md"]
+    assert _state(gh) == "success"
+    gh = FakeGitHub()
+    gh.review_list, gh.review_run_list = [], []
+    gh.paths = ["docs/status/2026-10-22-x.md", "docs/adr/0003-x.md"]
+    assert _state(gh) == "pending"
+    assert gh.dispatched == [(7, SHA)]
+
+
+def test_open_findings_need_an_answer() -> None:
+    def gh_with(comments: list[dict[str, Any]]) -> FakeGitHub:
+        gh = FakeGitHub()
+        ledger = _ledger(("F1", "open"), ("F2", "fixed"))
+        gh.review_list = [{**REVIEW, "body": f"{CLEAN}\n{ledger}"}]
+        gh.comment_list = comments
+        return gh
+
+    assert "1 unanswered OpenCode finding(s): F1" in _reason(gh_with([]))
+    by_author = {"user": {"login": "dev"}, "created_at": "2026-10-20T04:10:00Z", "body": "F1: done"}
+    assert _state(gh_with([by_author])) == "success"
+    by_other = {**by_author, "user": {"login": "x"}}
+    assert _state(gh_with([by_other])) == "pending"
+
+
+def test_a_resolved_finding_thread_answers_it() -> None:
+    gh = FakeGitHub()
+    gh.review_list = [{**REVIEW, "body": CLEAN + "\n" + _ledger(("F1", "open"))}]
+    gh.thread_list = [
+        {
+            "resolved": True,
+            "author": REVIEW_AUTHOR,
+            "body": "<!-- opencode-review:finding=F1 --> x",
+            "replies": [],
+        }
+    ]
+    assert _state(gh) == "success"
+
+
+def test_a_broken_ledger_keeps_the_gate_pending() -> None:
+    gh = FakeGitHub()
+    gh.review_list = [{**REVIEW, "body": CLEAN + "\n<!-- opencode-review:state=AAAA -->"}]
+    assert "ledger is missing or invalid" in _reason(gh)
+
+
+def test_the_sweep_re_runs_a_review_run_that_left_no_review() -> None:
+    gh = FakeGitHub()
+    ended = ci_gate._epoch(REVIEW_RUN["updated_at"])
+    assert ended is not None
+    pull = gh.pr
+    assert request_review(gh, pull, sweeping=True, now=ended + 60) == ""  # too recent
+    assert request_review(gh, pull, sweeping=False, now=ended + 900) == ""  # events never re-run
+    assert request_review(gh, pull, sweeping=True, now=ended + 900) == "review re-run (2/3)"
+    assert gh.reran == ["/actions/runs/11/rerun"]
+    gh.review_run_list = [{**REVIEW_RUN, "run_attempt": 3}]
+    assert request_review(gh, pull, sweeping=True, now=ended + 900) == ""  # attempts spent
+    gh.review_run_list = [{**REVIEW_RUN, "conclusion": "cancelled"}]
+    assert request_review(gh, pull, sweeping=True, now=ended + 900) == ""  # a newer head won
+
+
+def test_a_finished_review_run_wakes_the_route_for_its_pr(autos: list[int]) -> None:
+    auto_for_review_run(FakeGitHub(), f"OpenCode review of #12 at {SHA}", REQUIRED, "run")
+    auto_for_review_run(FakeGitHub(), "OpenCode review of #12 at main", REQUIRED, "run")
+    assert autos == [12]
+
+
+def test_a_model_written_concluded_is_not_a_tier1_failure() -> None:
+    gh = FakeGitHub()
+    gh.review_list = [{**REVIEW, "body": f"{REVIEW_HEADING}\n\n`check` concluded badly\n\n{MARK}"}]
+    assert _state(gh) == "pending"  # posted, not left to revoke
+
+
+# --- the maintainer override `ready` ---------------------------------------------------------
+
+
+def _ready_event(sender: str = "maintainer") -> dict[str, Any]:
+    event = _event("labeled", label=LABEL, labels=(LABEL,))
+    event["sender"] = {"login": sender}
+    return event
+
+
+def test_a_maintainers_ready_passes_without_the_review() -> None:
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    assert guard(gh, _ready_event(), REQUIRED, "run") is False
+    assert gh.posted == [(SHA, "success", OVERRIDE_SUCCESS)]
+    assert gh.removed == 0
+    assert gh.dispatched == []
+
+
+def test_ready_from_a_non_maintainer_is_removed() -> None:
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    assert guard(gh, _ready_event("dev"), REQUIRED, "run") is False
+    assert gh.removed == 1
+    assert "only a maintainer" in gh.comments[0]
+    assert all(state != "success" for _, state, _ in gh.posted)
+    assert gh.dispatched == [(7, SHA)]  # back on the automatic route
+
+
+def test_ready_does_not_skip_tier1() -> None:
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
+    assert guard(gh, _ready_event(), REQUIRED, "run") is False
+    assert gh.removed == 1
+    assert "`hygiene` concluded failure" in gh.comments[0]
+    assert all(state != "success" for _, state, _ in gh.posted)
+
+
+def test_new_commits_or_edits_remove_ready() -> None:
+    for action in ("synchronize", "edited"):
+        gh = FakeGitHub()
+        assert guard(gh, _event(action, labels=(LABEL,)), REQUIRED, "run") is False
+        assert gh.posted == [(SHA, "pending", WAITING)]
+        assert gh.removed == 1
+        assert "so the label was removed" in gh.comments[0]
+
+
+def test_auto_on_a_ready_pr_re_judges_the_override() -> None:
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    assert _state(gh) == "success"
+    assert gh.posted[0][2] == OVERRIDE_SUCCESS
+    assert _state(FakeGitHub({"labels": [{"name": LABEL}], "draft": True})) == "pending"
+
+
+def test_removing_ready_hands_back_to_auto(autos: list[int]) -> None:
+    assert guard(FakeGitHub(), _event("unlabeled", label=LABEL), REQUIRED, "run") is False
+    assert autos == [7]
+
+
+def test_the_sweep_leaves_a_ready_pr_alone() -> None:
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.gates[SHA] = AUTO_SUCCESS
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []

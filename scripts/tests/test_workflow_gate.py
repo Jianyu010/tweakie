@@ -27,17 +27,39 @@ def test_the_pr_gate_run_has_no_job_that_can_be_skipped() -> None:
     assert """'["opened","reopened","synchronize","edited"]'""" in jobs
 
 
-def test_the_queue_keeps_its_jobs_and_drops_the_review_triggers() -> None:
+def test_the_queue_keeps_its_jobs_and_wakes_on_the_review() -> None:
     triggers, jobs = _parts("gate-queue.yml")
     assert triggers == {"workflow_run", "workflow_dispatch", "schedule"}
     assert re.findall(r"(?m)^  (\w+):", jobs) == ["revoke", "auto", "merge"]
     source = (WORKFLOWS / "gate-queue.yml").read_text(encoding="utf-8")
-    assert "workflows: [CI, PR hygiene, Rust, Gate]" in source
+    assert "workflows: [CI, PR hygiene, Rust, Gate, OpenCode Review]" in source
     assert "types: [completed]" in source  # a tier-1 run that starts wakes nothing
     assert "issue_comment" not in source
-    assert "OpenCode" not in source
     assert "ci_pr_relevance" not in source
-    assert "actions: write" not in source  # no review re-runs any more
+    revoke, rest = jobs.split("  auto:", 1)
+    auto, merge = rest.split("  merge:", 1)
+    # only auto dispatches and re-runs the review; revoke ignores review runs (not a tier-1 event)
+    assert "actions: write" in auto
+    assert "actions: write" not in revoke + merge
+    assert "github.event.workflow_run.event == 'pull_request'" in revoke
+    # a review run counts only from main; its run-name names the PR
+    assert "github.event.workflow_run.head_branch == github.event.repository.default_branch" in auto
+    assert 'auto --review-title "$REVIEW_TITLE"' in auto
+
+
+def test_the_review_runs_only_from_main_and_never_runs_pr_code() -> None:
+    triggers, jobs = _parts("opencode-review.yml")
+    assert triggers == {"workflow_dispatch"}  # the gate starts it; a PR event cannot
+    source = (WORKFLOWS / "opencode-review.yml").read_text(encoding="utf-8")
+    # the gate's REVIEW_RUN_NAME reads the PR and head from this
+    assert "run-name: OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}" in source
+    assert "if: github.ref == 'refs/heads/main'" in jobs
+    assert "runs-on: [self-hosted, opencode-review]" in jobs
+    assert "actions/checkout" not in source
+    assert "secrets." not in source
+    run = jobs.split("run: |", 1)[1]
+    assert "${{" not in run  # untrusted values reach the script only through env
+    assert "group: opencode-review-${{ github.repository }}-${{ inputs.pr }}" in source
 
 
 def test_gate_jobs_fetch_main_scripts_without_git() -> None:
@@ -96,6 +118,8 @@ def test_queue_jobs_start_only_on_runs_that_can_change_a_gate() -> None:
     assert "github.event.workflow_run.name != 'Gate'" in auto
     group = (
         "gate-auto-${{ github.event.workflow_run.pull_requests[0].number || "
+        # a dispatched review run lists no PR and its head is main: its run-name names the PR
+        "github.event.workflow_run.display_title || "
         "github.event.workflow_run.head_sha || inputs.pr || 'sweep' }}"
     )
     assert f"group: {group}" in auto

@@ -145,8 +145,9 @@ make hygiene      # PR rules for the current branch's PR (needs gh)
 Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are billing-blocked):
 `tweakie-gate` runs PR code (`ci.yml`, `rust.yml`, `hygiene.yml`, the label bots), and the trusted
 `tweakie-merge` runners run only the gate and merger (`gate.yml`, `gate-queue.yml`), which hold
-write tokens and never run PR code (ADR-0002). Neither has a Swift toolchain, so Swift is checked on a Mac with
-`make check-mac` before a PR is marked ready (ADR-0001).
+write tokens and never run PR code (ADR-0002), and the `opencode-review` runner runs PPMA's
+tool-less OpenCode reviewer on a PR's diff (ADR-0003). None has a Swift toolchain or Windows, so
+platform evidence comes from the author (§10, ADR-0003).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`.
 - `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue and a Conventional Commit
@@ -158,12 +159,18 @@ write tokens and never run PR code (ADR-0002). Neither has a Swift toolchain, so
 - `gate.yml` — `pull_request_target`, one `guard` job running `main`'s `scripts/ci_gate.py`: it
   posts the `merge-gate` commit status pending on a new PR, on new commits and on a base change,
   and re-judges the automatic route on a draft conversion, a ready-for-review or a `pr/hold`
-  change. No PR code runs here (ADR-0002).
+  change. A maintainer's `ready` label turns the gate green without the AI review when tier 1
+  passed; any new push or edit removes it (ADR-0003). No PR code runs here (ADR-0002).
+- `opencode-review.yml` — the AI review of one PR head, dispatched on `main` by the gate once tier
+  1 passed on a member's PR (never on drafts, red PRs, or PRs changing only `docs/` outside
+  `docs/adr/`). It posts a COMMENT review with a verdict and numbered findings (ADR-0003).
 - `gate-queue.yml` — the `revoke`, `auto` and `merge` jobs that follow a tier-1 run, plus a
   15-minute sweep and a dispatch from `main`. `revoke` fails `merge-gate` after a tier-1 run ends
   without success; `auto` posts success when every required tier-1 check (`check,hygiene`) passed
-  on the head, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR
-  shares its head; `merge` (`scripts/ci_merge.py`) merges every eligible green PR, oldest first,
+  on the head, the OpenCode review of the head is clean and each finding it left open is
+  answered, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR shares
+  its head; when only the review is missing it dispatches it, and the sweep re-runs a review run
+  that left none (at most 3 attempts); `merge` (`scripts/ci_merge.py`) merges every eligible green PR, oldest first,
   pinned to its head. It merges with `TWEAKIE_MERGE_TOKEN` when that secret is set, else the
   workflow token. Either merges PRs that change `.github/workflows/` (#42 was merged with the
   workflow token), but a merge with the workflow token starts no push workflows, so without the
@@ -178,6 +185,7 @@ write tokens and never run PR code (ADR-0002). Neither has a Swift toolchain, so
 | hygiene: title | the title is not a Conventional Commit | edit the title |
 | label lint | a required label axis is missing | add the label |
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
+| merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
 | merge-gate failure | a tier-1 run on the head ended without success | push a fix; the next run resets it |
 
 ## 10. Git, PRs, decisions
@@ -186,8 +194,14 @@ write tokens and never run PR code (ADR-0002). Neither has a Swift toolchain, so
 - **Issue first, PR next.** New work starts as an issue; every PR links one (`Closes #n`).
 - Conventional Commits: `type(scope): summary`, types `feat|fix|docs|refactor|test|ci|chore`.
 - Small PRs, one concern each. Open as a draft; mark it ready for review only when it may merge,
-  because a green non-draft PR merges by itself (ADR-0002). Until `make check-mac` passes on a
-  Mac, leave it a draft; add the `pr/hold` label to stop the merger.
+  because a non-draft PR merges by itself once tier 1 and the AI review pass (ADR-0002, ADR-0003).
+  Add the `pr/hold` label to stop the merger.
+- Platform evidence before ready (ADR-0003): `make check-mac` on a Mac when the PR touches
+  `Sources/`, `Tests/`, `Package.swift` or `crates/tweakie-driver-macos`; the `tweakie-probe` output
+  from Windows in the PR body when it touches `crates/tweakie-driver-windows`; neither otherwise.
+  Without the platform, say "not run" in the PR and ask a maintainer, who runs it or adds `ready`.
+- `ready` is a maintainer's deliberate override of the AI review, never the default; agents never
+  add it.
 - A change that changes an invariant, a boundary or the stack gets an ADR in `docs/adr/`.
 - A change worth knowing adds a status entry file in `docs/status/` (§2; never edit §2 by hand).
 
