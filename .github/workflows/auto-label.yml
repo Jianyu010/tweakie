@@ -5,8 +5,9 @@
 # reaches the model as data, and the issue number is the only thing passed through the shell.
 #
 # Switch (repository variable AUTOLABEL_MODE): `apply` (default), `suggest` (comment only, a
-# human labels; status/triage stays) or `off`. Model: the box's gateway on the tweakie-gate runner
-# (hp-laptop-tweakie); AUTOLABEL_BASE_URL / AUTOLABEL_MODEL override it.
+# human labels; status/triage stays) or `off`. Model: the box's gateway, reached from the trusted
+# tweakie-merge runners (hp-laptop-tweakie-merge-1/-2); AUTOLABEL_BASE_URL / AUTOLABEL_MODEL
+# override it. The job holds issues: write, so it never runs on tweakie-gate, which runs PR code (#89).
 # Runs main's script, never anything from an issue. Re-run by hand for one issue:
 #   gh workflow run auto-label.yml -f issue=<n>
 name: Auto-label
@@ -31,7 +32,7 @@ concurrency:
 jobs:
   label:
     if: ${{ vars.AUTOLABEL_MODE != 'off' }}
-    runs-on: [self-hosted, tweakie-gate] # hp-laptop: reaches the model gateway
+    runs-on: [self-hosted, tweakie-merge] # trusted hp-laptop runners: write token, never PR code (#89)
     timeout-minutes: 10
     steps:
       - name: Fetch main's script and the manifest (contents API, not git)

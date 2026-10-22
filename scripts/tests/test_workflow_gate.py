@@ -98,6 +98,16 @@ def test_no_gate_job_runs_pr_code_or_shares_the_pr_code_runner() -> None:
         assert "tweakie-merge" not in (WORKFLOWS / name).read_text()
 
 
+def test_the_label_bots_hold_write_tokens_so_they_run_on_the_trusted_runners() -> None:
+    # auto-label and label-lint can write to issues, and `tweakie-gate` keeps $HOME between jobs,
+    # so a PR job could leave something there for them to pick up (#89).
+    for name in ("auto-label.yml", "label-lint.yml"):
+        source = (WORKFLOWS / name).read_text(encoding="utf-8")
+        assert source.count("runs-on: [self-hosted, tweakie-merge]") == 1
+        assert "tweakie-gate]" not in source
+        assert "actions/checkout" not in source
+
+
 def test_required_checks_are_the_same_in_every_job() -> None:
     values = []
     for name in ("gate.yml", "gate-queue.yml"):
@@ -131,3 +141,38 @@ def test_queue_jobs_start_only_on_runs_that_can_change_a_gate() -> None:
     assert gate_ran in merge
     main_moved = "workflow_run.name == 'CI' && github.event.workflow_run.event == 'push'"
     assert main_moved in merge
+
+
+def test_a_dispatch_without_a_pr_runs_the_sweep() -> None:
+    # GitHub fires the `*/15` schedule only every few hours (#92), so gate-tick.yml dispatches the
+    # sweep instead: a dispatch from main with no `pr` must do what the schedule does.
+    source = (WORKFLOWS / "gate-queue.yml").read_text(encoding="utf-8")
+    pr_input = re.search(r"(?ms)^      pr:\n(.*?)^      \w", source)
+    assert pr_input is not None
+    assert "required: false" in pr_input.group(1)
+    assert (
+        "SWEEP: ${{ github.event_name == 'schedule' || "
+        "(github.event_name == 'workflow_dispatch' && !inputs.pr) }}" in source
+    )
+
+
+def test_the_tick_dispatches_the_sweep_from_its_own_trusted_runner() -> None:
+    triggers, jobs = _parts("gate-tick.yml")
+    assert triggers == {"schedule", "workflow_dispatch"}
+    source = (WORKFLOWS / "gate-tick.yml").read_text(encoding="utf-8")
+    # Its own runner: it sleeps between ticks, so it must not hold a tweakie-merge runner, and it
+    # holds actions: write, so never a tweakie-gate one (PR code).
+    assert jobs.count("runs-on: [self-hosted, tweakie-tick]") == 1
+    assert "tweakie-gate]" not in source and "tweakie-merge]" not in source
+    assert "actions/checkout" not in source
+    assert "permissions: {}" in source and "actions: write" in source
+    # One chain: a newer run waits for the running one instead of cancelling it.
+    assert "group: gate-tick" in source and "cancel-in-progress: false" in source
+    # Each tick dispatches the sweep on main; the last one hands over to a fresh run.
+    assert "dispatch gate-queue.yml" in source and "dispatch gate-tick.yml" in source
+    assert '{"ref":"main"}' in source
+    assert "sleep 900" in source
+    # A POST that reached GitHub is never retried, and an outage turns the run red.
+    assert "--retry-all-errors" not in source
+    assert 'if [ "$fails" -ge 2 ]' in source and "exit 1" in source
+    assert 'cron: "7 * * * *"' in source

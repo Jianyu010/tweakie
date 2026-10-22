@@ -12,8 +12,10 @@
 #   PR shares the head; otherwise it stays pending. When only the review is missing, auto dispatches
 #   it (opencode-review.yml on main, ADR-0005), and the review run's completion wakes auto again.
 #   gate.yml re-evaluates it on a `pr/hold` change or a draft conversion. A manual dispatch from
-#   main and the scheduled sweep are the fallbacks; the sweep also re-runs a review run that ended
-#   without a review and notices answers to review findings.
+#   main and the sweep are the fallbacks; the sweep also re-runs a review run that ended without a
+#   review and notices answers to review findings. The sweep runs on the schedule and on a dispatch
+#   from main with no `pr`, which gate-tick.yml sends every 15 minutes: GitHub fired the schedule
+#   only every 3-5 hours (#92).
 # - merge: the merger (scripts/ci_merge.py). After any run that can turn a gate green (a successful
 #   tier-1 run, a Gate run), after CI on a push to main, and on the 15-minute sweep, it merges every
 #   open PR whose `merge-gate` is green, oldest first, whether or not it is up to date with main (a
@@ -30,15 +32,15 @@ on:
   workflow_dispatch:
     inputs:
       pr:
-        description: Pull request number to re-evaluate by the automatic route
-        required: true
+        description: Pull request number to re-evaluate by the automatic route (empty = the sweep)
+        required: false
         type: number
       merge_dry_run:
         description: The merger only prints what it would do
         type: boolean
         default: false
   schedule:
-    - cron: "*/15 * * * *" # fallback sweep for gate state that no Actions event updates
+    - cron: "*/15 * * * *" # fallback sweep; GitHub fires it late, so gate-tick.yml also dispatches it (#92)
 
 permissions: {}
 
@@ -130,7 +132,7 @@ jobs:
           PR: ${{ inputs.pr }}
           SHA: ${{ github.event.workflow_run.head_sha }}
           REVIEW_TITLE: ${{ github.event.workflow_run.name == 'OpenCode Review' && github.event.workflow_run.display_title || '' }}
-          SWEEP: ${{ github.event_name == 'schedule' }}
+          SWEEP: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr) }}
         run: |
           export PYTHONPATH="$RUNNER_TEMP/gate"
           if [ "$SWEEP" = "true" ]; then

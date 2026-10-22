@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import time
 import zlib
@@ -18,6 +19,7 @@ from scripts.ci_gate import (
     AUTO_PENDING,
     AUTO_SUCCESS,
     BASE_CHANGED,
+    CALL_RETRIES,
     CHANGED,
     HOLD,
     LABEL,
@@ -26,6 +28,8 @@ from scripts.ci_gate import (
     REVIEW_AUTHOR,
     REVIEW_CLEAN,
     REVIEW_HEADING,
+    REVIEW_WORKFLOW,
+    RETRY_BACKOFF_S,
     UNTRUSTED,
     SWEEP_SLOT_S,
     UNCHECKED,
@@ -827,6 +831,91 @@ def test_an_http_error_near_the_deadline_stays_an_error(monkeypatch: pytest.Monk
     gh.deadline = time.monotonic() + 0.5
     with pytest.raises(urllib.error.HTTPError):
         gh.call("GET", "/pulls/7")
+
+
+class _Flaky:
+    """``urlopen`` that answers ``codes`` as HTTP errors in turn, then 200 with ``[]``."""
+
+    def __init__(self, *codes: int) -> None:
+        self.codes = list(codes)
+        self.sent: list[str] = []
+
+    def __call__(self, request: urllib.request.Request, timeout: float) -> Any:
+        self.sent.append(f"{request.get_method()} {request.full_url}")
+        if self.codes:
+            code = self.codes.pop(0)
+            raise urllib.error.HTTPError("u", code, "error", Message(), None)
+        return io.BytesIO(b"[]")
+
+
+@pytest.mark.parametrize("code", [429, 500, 502, 503, 504])
+def test_a_transient_server_error_is_retried(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    flaky = _Flaky(code)  # run 39808716894: a 500, then 200 a minute later
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    assert GitHub("o/r", "t").open_pulls_with_head(SHA) == []
+    assert len(flaky.sent) == 2
+
+
+def test_a_server_error_that_persists_stays_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    flaky = _Flaky(*[500] * (CALL_RETRIES + 1))
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    with pytest.raises(urllib.error.HTTPError):
+        GitHub("o/r", "t").call("GET", "/pulls/7")
+    assert len(flaky.sent) == CALL_RETRIES + 1
+
+
+def test_a_client_error_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    flaky = _Flaky(404)
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    with pytest.raises(urllib.error.HTTPError):
+        GitHub("o/r", "t").call("GET", "/pulls/7")
+    assert len(flaky.sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/issues/7/comments", {"body": "hi"}),  # a second comment
+        (f"/actions/workflows/{REVIEW_WORKFLOW}/dispatches", {"ref": "main"}),  # a second run
+        ("/actions/runs/11/rerun", None),
+    ],
+)
+def test_a_write_that_is_not_idempotent_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, path: str, body: Any
+) -> None:
+    flaky = _Flaky(502)  # a 502 may follow a write that landed
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    with pytest.raises(urllib.error.HTTPError):
+        GitHub("o/r", "t").call("POST", path, body)
+    assert len(flaky.sent) == 1
+
+
+def test_idempotent_writes_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    gh = GitHub("o/r", "t")
+    for write in (
+        lambda: gh.status(SHA, "pending", "automatic route: a problem"),
+        lambda: gh.remove_label(7),
+        lambda: gh.call("POST", "https://api.github.com/graphql", {"query": "{viewer{login}}"}),
+    ):
+        flaky = _Flaky(500)
+        monkeypatch.setattr(urllib.request, "urlopen", flaky)
+        write()
+        assert len(flaky.sent) == 2
+
+
+def test_a_retry_never_waits_past_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    flaky = _Flaky(500, 500)
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    gh = GitHub("o/r", "t")
+    gh.deadline = time.monotonic() + RETRY_BACKOFF_S / 2  # no time for the pause
+    with pytest.raises(urllib.error.HTTPError):
+        gh.call("GET", "/pulls/7")
+    assert len(flaky.sent) == 1
+    # A fail-closed write after the deadline still lands once, but is not retried: 150 + 10 < 180.
+    gh.deadline = time.monotonic() - 1
+    with pytest.raises(urllib.error.HTTPError):
+        gh.status(SHA, "pending", "automatic route: a problem")
+    assert len(flaky.sent) == 2
 
 
 def test_a_graphql_read_is_bounded_by_the_deadline() -> None:
