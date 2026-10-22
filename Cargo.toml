@@ -19,11 +19,13 @@ tweakie-driver-macos = { path = "crates/tweakie-driver-macos" }
 tweakie-driver-windows = { path = "crates/tweakie-driver-windows" }
 tweakie-engines = { path = "crates/tweakie-engines" }
 tweakie-guard = { path = "crates/tweakie-guard" }
+tweakie-hunter = { path = "crates/tweakie-hunter" }
 tweakie-inference = { path = "crates/tweakie-inference" }
 tweakie-recorder = { path = "crates/tweakie-recorder" }
 tweakie-runtime = { path = "crates/tweakie-runtime" }
 tweakie-store = { path = "crates/tweakie-store" }
 tweakie-tools = { path = "crates/tweakie-tools" }
+tweakie-tweaker = { path = "crates/tweakie-tweaker" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -147,6 +147,8 @@ uses `tweakie-common`, and a platform crate uses the interface it implements
 | L2 | `tweakie-inference` | facade only: `api::Inference::infer::<T: Schema>(prompt, images)` returns an `Unsupported` issue; `clients` is empty |
 | L2 | `tweakie-engines` | facade only: the `api::ActionEngine` trait and `api::Engines::invoke`, which returns `ActionOutcome::NotDone` (`Unsupported`); `manifest`, `primitive/*`, `delegated` are empty |
 | L3 | `tweakie-agent-bridge` | `api`: `AgentProvider`, `AskRequest`, `AgentError`, `AgentChoice`; `backends` (Anthropic API over SSE, Claude Code headless), `prompt`, `stream` (`AgentOutput`, `AnswerStream`); `tools` is empty |
+| L3 | `tweakie-hunter` | facade only: `api::Hunter::{hunt, expand}` return a `HuntOutcome` with an `Unsupported` issue; `api::Ports` (`ModelPort`, `ToolRegistryPort`, `RecorderPort`); `attention`, `strategist`, `executor`, `assembler` hold the empty submodules of #50 |
+| L3 | `tweakie-tweaker` | facade only: `api::Tweaker::{act, confirm}` return `ActionOutcome::NotDone` (`Unsupported`); `api::Ports` (`EngineRegistryPort`, `SensorPort`); `normalizer`, `router`, `executor`, `verifier`, `undo` hold the empty submodules of #50 |
 | L4 | `tweakie-runtime` | `api::{Session, PanelState, TurnView}` (the `session` module): the ask panel's model, one conversation about the screen captured when the panel opened; `lanes`, `budget`, `router` and `wiring` are empty |
 | L5 | `tweakie-app` | the Tauri tray app: hotkey, ask panel, Settings; wires the driver and the provider |
 | L5 | `tweakie-probe` | prints what the current driver captures |
