@@ -146,10 +146,11 @@ pub fn ask(app: AppHandle) {
         }
         // Capture before any Tweakie UI appears, so we see what the user saw.
         let driver = state.driver.clone();
-        let context =
-            tauri::async_runtime::spawn_blocking(move || tweakie_core::capture_context(&*driver))
-                .await
-                .unwrap_or_default();
+        let context = tauri::async_runtime::spawn_blocking(move || {
+            tweakie_tools::api::capture_context(&*driver)
+        })
+        .await
+        .unwrap_or_default();
         commands::abort_task(&state);
         lock(&state.session).reset(context);
         show_panel(&app);

@@ -1,6 +1,6 @@
 [package]
-name = "tweakie-core"
-description = "Context capture orchestration over the OS driver (moving to tweakie-tools, #53)."
+name = "tweakie-tools"
+description = "L2 hunt tools: today the sensors that capture context through the OS driver."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
