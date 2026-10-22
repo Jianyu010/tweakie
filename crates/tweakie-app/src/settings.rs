@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tweakie_agent::AgentChoice;
+use tweakie_agent_bridge::api::AgentChoice;
 use tweakie_driver::{HotKey, Key, Modifiers};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

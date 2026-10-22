@@ -1,0 +1,49 @@
+use std::fmt;
+
+use tweakie_contracts::ContextPacket;
+use tweakie_store::api::ConversationTurn;
+
+use crate::stream::AnswerStream;
+
+/// A connected agent that can answer a question given Tweakie's context.
+pub trait AgentProvider: Send + Sync {
+    fn display_name(&self) -> String;
+
+    /// Streams the answer as text chunks, interleaved with progress statuses. Must be called
+    /// inside a Tokio runtime. Dropping the stream cancels the request.
+    fn ask(&self, request: AskRequest) -> AnswerStream;
+}
+
+/// One question with the context captured for it and the earlier turns of the same
+/// conversation, oldest first.
+#[derive(Debug, Clone, Default)]
+pub struct AskRequest {
+    pub question: String,
+    pub context: ContextPacket,
+    pub history: Vec<ConversationTurn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    NotConfigured,
+    Http { status: u16, message: String },
+    Api(String),
+    Refusal,
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConfigured => {
+                f.write_str("No agent connected. Open Tweakie › Settings to add one.")
+            }
+            Self::Http { status, message } => {
+                write!(f, "Agent request failed ({status}): {message}")
+            }
+            Self::Api(message) => write!(f, "Agent error: {message}"),
+            Self::Refusal => f.write_str("The agent declined to answer this request."),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}

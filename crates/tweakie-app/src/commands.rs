@@ -4,7 +4,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
-use tweakie_agent::{AgentChoice, AgentError, AnthropicProvider, ClaudeCodeProvider};
+use tweakie_agent_bridge::api::{AgentChoice, AgentError, AnthropicProvider, ClaudeCodeProvider};
 use tweakie_driver::{Permission, PermissionState};
 
 use crate::session::PanelState;

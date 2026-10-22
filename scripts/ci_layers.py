@@ -47,9 +47,6 @@ LAYERS: dict[str, int] = {
     "tweakie-app": 5,
     "tweakie-probe": 5,
     "tweakie-mcp-server": 5,
-    # Not yet moved (#53): tweakie-agent becomes agent-bridge and store. Placed where its
-    # successor sits; removed by that move.
-    "tweakie-agent": 3,
 }
 
 # Same-layer edges the design allows: an implementation over the interface crate it plugs into,

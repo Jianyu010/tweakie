@@ -2,7 +2,7 @@
 //! Port of `AskModel` in `AskPanel.swift`, without any UI so it can be tested.
 
 use serde::Serialize;
-use tweakie_agent::{AgentOutput, AskRequest};
+use tweakie_agent_bridge::api::{AgentOutput, AskRequest};
 use tweakie_contracts::ContextPacket;
 use tweakie_store::api::{Conversation, ConversationTurn};
 
