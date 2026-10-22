@@ -103,7 +103,7 @@ Sources/TweakieCore/      # no UI, unit-tested
 Sources/Tweakie/          # menu-bar app: hotkey, ask panel, settings
 Tests/TweakieCoreTests/
 crates/                   # Rust workspace, layered (ARCHITECTURE.md §7): tweakie-common,
-                          #   tweakie-contracts, tweakie-driver (OsDriver trait), tweakie-core,
+                          #   tweakie-contracts, tweakie-driver (OsDriver trait), tweakie-tools,
                           #   tweakie-driver-{macos,windows}, tweakie-probe,
                           #   tweakie-agent (model backends), tweakie-app (Tauri shell, ui/)
 docs/idea.md              # product idea and roadmap
