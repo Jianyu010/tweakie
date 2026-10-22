@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentProvider, AnthropicProvider, ClaudeCodeProvider, ProxySettings};
+use crate::api::{AgentProvider, AnthropicProvider, ClaudeCodeProvider, ProxySettings};
 
 /// Which agent the user connected. The app persists it in its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

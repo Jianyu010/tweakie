@@ -3,7 +3,7 @@ use tweakie_contracts::ContextPacket;
 use tweakie_store::api::ConversationTurn;
 
 /// Shared instructions for any provider. Same text as `TweakiePrompt` in the Swift app.
-pub struct TweakiePrompt;
+pub(crate) struct TweakiePrompt;
 
 const WEB: &str = "You can search the web and fetch pages. When the screen alone isn't enough, \
 look it up before saying you can't tell: for example, open the URL in the context to read the \

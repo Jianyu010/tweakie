@@ -142,6 +142,6 @@ uses `tweakie-common`, and a platform crate uses the interface it implements
 | L1 | `tweakie-driver` (+ `-macos`, `-windows`) | the `OsDriver` trait and its platform implementations |
 | L1 | `tweakie-store` | `api::{Conversation, ConversationTurn, ConversationStore}` (the `history` module): past conversations, newest first, capped at 100, in `history.json`; `evidence_cache` and `settings` are empty |
 | L2 | `tweakie-tools` | `api::capture_context(driver) -> ContextPacket` (the `sensors` module, the Quick lane's sensor set); `manifest`, `fetchers`, `media` and `adapters` are empty |
-| L3 | `tweakie-agent` | the Anthropic and Claude Code providers and the prompt |
+| L3 | `tweakie-agent-bridge` | `api`: `AgentProvider`, `AskRequest`, `AgentError`, `AgentChoice`; `backends` (Anthropic API over SSE, Claude Code headless), `prompt`, `stream` (`AgentOutput`, `AnswerStream`); `tools` is empty |
 | L5 | `tweakie-app` | the Tauri tray app: hotkey, ask panel, Settings, the panel session |
 | L5 | `tweakie-probe` | prints what the current driver captures |

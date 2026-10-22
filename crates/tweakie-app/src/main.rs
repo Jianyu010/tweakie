@@ -19,7 +19,7 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
 };
-use tweakie_agent::{AgentProvider, AnthropicProvider, ProxySettings};
+use tweakie_agent_bridge::api::{AgentProvider, AnthropicProvider, ProxySettings};
 use tweakie_driver::{HotKeyId, OsDriver};
 use tweakie_store::api::ConversationStore;
 
@@ -79,13 +79,15 @@ impl App {
     pub fn reload_provider(&self) {
         let choice = lock(&self.settings)
             .agent
-            .unwrap_or_else(tweakie_agent::AgentChoice::detect);
+            .unwrap_or_else(tweakie_agent_bridge::api::AgentChoice::detect);
         // TODO: pass the OS proxy once the driver exposes it (the Swift app reads it from
         // CFNetwork); until then the CLI only sees proxy variables from the environment.
         // Only touch secret storage when the key is needed: reading it can raise an OS prompt.
         let key = match choice {
-            tweakie_agent::AgentChoice::AnthropicApi => self.stored_api_key().ok().flatten(),
-            tweakie_agent::AgentChoice::ClaudeCode => None,
+            tweakie_agent_bridge::api::AgentChoice::AnthropicApi => {
+                self.stored_api_key().ok().flatten()
+            }
+            tweakie_agent_bridge::api::AgentChoice::ClaudeCode => None,
         };
         let provider = choice.make_provider(key, ProxySettings::default());
         *lock(&self.provider) = provider;
@@ -250,7 +252,7 @@ pub fn open_settings(app: &AppHandle) {
         // Persist the default choice on first open, like the Swift app.
         let mut settings = lock(&state.settings);
         if settings.agent.is_none() {
-            settings.agent = Some(tweakie_agent::AgentChoice::detect());
+            settings.agent = Some(tweakie_agent_bridge::api::AgentChoice::detect());
         }
     }
     let _ = state.save_settings();

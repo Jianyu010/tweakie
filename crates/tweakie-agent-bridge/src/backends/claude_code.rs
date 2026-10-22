@@ -7,9 +7,10 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::anthropic::image_block;
-use crate::provider::Sink;
-use crate::{AgentError, AgentProvider, AnswerStream, AskRequest, TweakiePrompt};
+use crate::api::{AgentError, AgentProvider, AskRequest};
+use crate::backends::anthropic::image_block;
+use crate::prompt::TweakiePrompt;
+use crate::stream::{AnswerStream, Sink};
 
 /// Claude via the local Claude Code CLI in headless mode (`claude -p`), which uses the user's
 /// Claude subscription login instead of an API key. Port of `ClaudeCodeProvider.swift`.
@@ -92,7 +93,7 @@ impl ClaudeCodeProvider {
     /// Code host-session variables. When the app itself is launched from inside a Claude Code
     /// session those variables leak in; passing them on makes the child route through the host
     /// session and fail to authenticate.
-    pub fn environment(
+    pub(crate) fn environment(
         base: HashMap<String, String>,
         system_proxy: &ProxySettings,
     ) -> HashMap<String, String> {
@@ -124,7 +125,7 @@ impl ClaudeCodeProvider {
         env
     }
 
-    pub fn arguments() -> Vec<String> {
+    pub(crate) fn arguments() -> Vec<String> {
         [
             "-p",
             "--input-format",
@@ -153,7 +154,7 @@ impl ClaudeCodeProvider {
     /// One stream-json user message carrying the screenshot, earlier turns and the question,
     /// newline-terminated. Headless input takes user messages only, so earlier turns go in as
     /// a text block.
-    pub fn input_line(request: &AskRequest) -> Vec<u8> {
+    pub(crate) fn input_line(request: &AskRequest) -> Vec<u8> {
         let mut content = Vec::new();
         if let Some(image) = image_block(&request.context) {
             content.push(image);

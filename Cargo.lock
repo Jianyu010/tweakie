@@ -4217,7 +4217,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "tweakie-agent"
+name = "tweakie-agent-bridge"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -4238,7 +4238,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
- "tweakie-agent",
+ "tweakie-agent-bridge",
  "tweakie-contracts",
  "tweakie-driver",
  "tweakie-driver-macos",

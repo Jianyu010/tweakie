@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use tweakie_contracts::ContextPacket;
 use tweakie_store::api::ConversationTurn;
 
-use crate::provider::Sink;
-use crate::{AgentError, AgentProvider, AnswerStream, AskRequest, TweakiePrompt};
+use crate::api::{AgentError, AgentProvider, AskRequest};
+use crate::prompt::TweakiePrompt;
+use crate::stream::{AnswerStream, Sink};
 
 /// Claude via the Messages API over raw HTTP + SSE. Port of `AnthropicProvider.swift`.
 #[derive(Debug, Clone)]
