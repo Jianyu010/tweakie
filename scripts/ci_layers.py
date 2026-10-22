@@ -47,9 +47,8 @@ LAYERS: dict[str, int] = {
     "tweakie-app": 5,
     "tweakie-probe": 5,
     "tweakie-mcp-server": 5,
-    # Not yet moved (#53): tweakie-core becomes contracts/common/tools, tweakie-agent becomes
-    # agent-bridge and store. Placed where their successors sit; removed by the moves.
-    "tweakie-core": 2,
+    # Not yet moved (#53): tweakie-agent becomes agent-bridge and store. Placed where its
+    # successor sits; removed by that move.
     "tweakie-agent": 3,
 }
 

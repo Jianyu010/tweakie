@@ -35,7 +35,7 @@ fn main() -> ExitCode {
         println!("permission: {:?} = {:?}", p.permission, p.state);
     }
 
-    let packet = tweakie_core::capture_context(driver.as_ref());
+    let packet = tweakie_tools::api::capture_context(driver.as_ref());
     println!("---\n{}\n---", packet.describe());
     println!("chip: {}", packet.chip_summary());
     for issue in &packet.capture_issues {

@@ -14,9 +14,9 @@ publish = false
 tweakie-common = { path = "crates/tweakie-common" }
 tweakie-contracts = { path = "crates/tweakie-contracts" }
 tweakie-driver = { path = "crates/tweakie-driver" }
-tweakie-core = { path = "crates/tweakie-core" }
 tweakie-driver-macos = { path = "crates/tweakie-driver-macos" }
 tweakie-driver-windows = { path = "crates/tweakie-driver-windows" }
+tweakie-tools = { path = "crates/tweakie-tools" }
 tweakie-agent = { path = "crates/tweakie-agent" }
 
 [workspace.lints.rust]
