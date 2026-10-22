@@ -62,6 +62,7 @@ REVIEW_RUN = {
     "status": "completed",
     "conclusion": "success",
     "run_attempt": 1,
+    "created_at": "2026-10-20T03:59:50Z",
     "run_started_at": "2026-10-20T04:00:00Z",
     "updated_at": "2026-10-20T04:06:00Z",
 }
@@ -109,7 +110,7 @@ class FakeGitHub(GitHub):
         self.paths = ["crates/x/src/lib.rs"]
         self.review_list: list[dict[str, Any]] = [dict(REVIEW)]
         self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
-        self.review_job_of: dict[int, dict[str, Any]] = {11: dict(REVIEW_JOB)}
+        self.review_job_of: dict[int, list[dict[str, Any]]] = {11: [dict(REVIEW_JOB)]}
         self.job_reads: list[int] = []
         self.thread_list: list[dict[str, Any]] = []
         self.comment_list: list[dict[str, Any]] = []
@@ -149,9 +150,9 @@ class FakeGitHub(GitHub):
     def review_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.review_run_list
 
-    def review_job(self, run_id: int) -> dict[str, Any]:
+    def review_jobs(self, run_id: int) -> list[dict[str, Any]]:
         self.job_reads.append(run_id)
-        return self.review_job_of.get(run_id, {})
+        return self.review_job_of.get(run_id, [])
 
     def dispatch_review(self, number: int, sha: str) -> None:
         self.dispatched.append((number, sha))
@@ -917,7 +918,7 @@ def test_a_review_outside_mains_review_run_does_not_count() -> None:
     gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T05:00:00Z"}]
     assert "did not come from main's review workflow" in _reason(gh)
     gh = FakeGitHub()
-    gh.review_job_of = {11: {**REVIEW_JOB, "conclusion": "failure"}}
+    gh.review_job_of = {11: [{**REVIEW_JOB, "conclusion": "failure"}]}
     assert "did not come from main's review workflow" in _reason(gh)
     gh = FakeGitHub()
     gh.review_job_of = {}  # a run with no review job yet
@@ -932,10 +933,20 @@ def test_review_jobs_are_read_only_when_they_can_decide() -> None:
     _reason(gh)
     assert gh.job_reads == []
     gh = FakeGitHub()
-    later = {**REVIEW_RUN, "id": 12, "run_started_at": "2026-10-20T05:00:00Z"}
+    later = {**REVIEW_RUN, "id": 12, "created_at": "2026-10-20T05:00:00Z"}
     gh.review_run_list = [later, dict(REVIEW_RUN)]
     assert _state(gh) == "success"
     assert gh.job_reads == [11]
+
+
+def test_a_re_run_does_not_hide_the_review_an_earlier_attempt_posted() -> None:
+    """#95 F5: the latest attempt's job started after the review; the first attempt's posted it."""
+    gh = FakeGitHub()
+    six = "2026-10-20T06:00:00Z"  # a re-run moves the run's run_started_at; created_at stays
+    rerun = {**REVIEW_JOB, "started_at": six, "completed_at": "2026-10-20T06:01:00Z"}
+    gh.review_run_list = [{**REVIEW_RUN, "run_attempt": 2, "run_started_at": six}]
+    gh.review_job_of = {11: [dict(REVIEW_JOB), rerun]}
+    assert _state(gh) == "success"
 
 
 def test_a_review_counts_while_its_run_is_still_going() -> None:

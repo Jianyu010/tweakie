@@ -251,11 +251,14 @@ class GitHub:
             and m.group(2) == sha
         ]
 
-    def review_job(self, run_id: int) -> dict[str, Any]:
-        """The ``review`` job of a review run's latest attempt ({} if it has none yet)."""
-        data = self.call("GET", f"/actions/runs/{run_id}/jobs?per_page=100") or {}
-        jobs = [j for j in data.get("jobs") or [] if j.get("name") == REVIEW_JOB]
-        return jobs[-1] if jobs else {}
+    def review_jobs(self, run_id: int) -> list[dict[str, Any]]:
+        """The ``review`` jobs of every attempt of a review run.
+
+        Every attempt, not the latest: a re-run's job starts after the review an earlier attempt
+        posted, and must not hide it (#95 F5).
+        """
+        data = self.call("GET", f"/actions/runs/{run_id}/jobs?filter=all&per_page=100") or {}
+        return [j for j in data.get("jobs") or [] if j.get("name") == REVIEW_JOB]
 
     def dispatch_review(self, number: int, sha: str) -> None:
         """Start main's review workflow for PR ``number`` at head ``sha``."""
@@ -513,13 +516,14 @@ def review_problems(
     sha: str,
     reviews: list[dict[str, Any]],
     runs: list[dict[str, Any]],
-    review_job: Callable[[int], dict[str, Any]],
+    review_jobs: Callable[[int], list[dict[str, Any]]],
     since: str = "",
 ) -> list[str]:
     """Why the OpenCode review does not clear ``sha`` (empty when it does).
 
-    ``runs`` are main's review runs for ``sha``; ``review_job`` reads one run's ``review`` job. The
-    review counts when such a job succeeded and was running when the review was posted. The job,
+    ``runs`` are main's review runs for ``sha``; ``review_jobs`` reads one run's ``review`` jobs,
+    one per attempt. The review counts when such a job succeeded and was running when the review
+    was posted. The job,
     not the run: the run is still going while its ``wake-gate`` job re-judges the PR (#94). Jobs
     are read only for a clean review, and only for runs that started before it was posted.
     """
@@ -531,10 +535,11 @@ def review_problems(
         return ["the OpenCode review of this commit has blocking findings; fix them and push"]
     at = str(latest.get("submitted_at") or "")
     produced = any(
-        (job := review_job(int(run["id"]))).get("conclusion") == "success"
+        job.get("conclusion") == "success"
         and str(job.get("started_at") or "") <= at <= str(job.get("completed_at") or "")
         for run in runs
-        if str(run.get("run_started_at") or "") <= at
+        if str(run.get("created_at") or "") <= at
+        for job in review_jobs(int(run["id"]))
     )
     if not produced:
         return ["the OpenCode review of this commit did not come from main's review workflow"]
@@ -665,7 +670,7 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
         return problems
     reviews = gh.reviews(number)
     review_runs = gh.review_runs(sha) if _own_reviews(sha, reviews) else []
-    review_issues = review_problems(sha, reviews, review_runs, gh.review_job, since)
+    review_issues = review_problems(sha, reviews, review_runs, gh.review_jobs, since)
     if not review_issues:
         review_issues = review_finding_problems(gh, pull, reviews)
     return problems + review_issues
