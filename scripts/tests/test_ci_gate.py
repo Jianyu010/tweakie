@@ -37,7 +37,6 @@ from scripts.ci_gate import (
     BudgetSpent,
     GitHub,
     auto,
-    auto_for_review_run,
     auto_for_sha,
     guard,
     request_review,
@@ -65,6 +64,13 @@ REVIEW_RUN = {
     "run_attempt": 1,
     "run_started_at": "2026-10-20T04:00:00Z",
     "updated_at": "2026-10-20T04:06:00Z",
+}
+REVIEW_JOB = {
+    "name": "review",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-10-20T04:01:00Z",
+    "completed_at": "2026-10-20T04:05:30Z",
 }
 
 
@@ -103,6 +109,7 @@ class FakeGitHub(GitHub):
         self.paths = ["crates/x/src/lib.rs"]
         self.review_list: list[dict[str, Any]] = [dict(REVIEW)]
         self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
+        self.review_job_of: dict[int, dict[str, Any]] = {11: dict(REVIEW_JOB)}
         self.thread_list: list[dict[str, Any]] = []
         self.comment_list: list[dict[str, Any]] = []
         self.dispatched: list[tuple[int, str]] = []
@@ -140,6 +147,9 @@ class FakeGitHub(GitHub):
 
     def review_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.review_run_list
+
+    def review_job(self, run_id: int) -> dict[str, Any]:
+        return self.review_job_of.get(run_id, {})
 
     def dispatch_review(self, number: int, sha: str) -> None:
         self.dispatched.append((number, sha))
@@ -905,8 +915,21 @@ def test_a_review_outside_mains_review_run_does_not_count() -> None:
     gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T05:00:00Z"}]
     assert "did not come from main's review workflow" in _reason(gh)
     gh = FakeGitHub()
-    gh.review_run_list = [{**REVIEW_RUN, "conclusion": "failure"}]
+    gh.review_job_of = {11: {**REVIEW_JOB, "conclusion": "failure"}}
     assert "did not come from main's review workflow" in _reason(gh)
+    gh = FakeGitHub()
+    gh.review_job_of = {}  # a run with no review job yet
+    assert "did not come from main's review workflow" in _reason(gh)
+
+
+def test_a_review_counts_while_its_run_is_still_going() -> None:
+    """#94: wake-gate re-judges the PR from inside the review run, which has not ended yet."""
+    gh = FakeGitHub()
+    gh.review_run_list = [
+        {**REVIEW_RUN, "status": "in_progress", "conclusion": None, "updated_at": REVIEWED_AT}
+    ]
+    assert _state(gh) == "success"
+    assert gh.dispatched == []
 
 
 def test_a_review_older_than_a_base_change_does_not_count() -> None:
@@ -976,12 +999,6 @@ def test_the_sweep_re_runs_a_review_run_that_left_no_review() -> None:
     assert request_review(gh, pull, sweeping=True, now=ended + 900) == ""  # attempts spent
     gh.review_run_list = [{**REVIEW_RUN, "conclusion": "cancelled"}]
     assert request_review(gh, pull, sweeping=True, now=ended + 900) == ""  # a newer head won
-
-
-def test_a_finished_review_run_wakes_the_route_for_its_pr(autos: list[int]) -> None:
-    auto_for_review_run(FakeGitHub(), f"OpenCode review of #12 at {SHA}", REQUIRED, "run")
-    auto_for_review_run(FakeGitHub(), "OpenCode review of #12 at main", REQUIRED, "run")
-    assert autos == [12]
 
 
 def test_a_model_written_concluded_is_not_a_tier1_failure() -> None:

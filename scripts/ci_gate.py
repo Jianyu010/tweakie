@@ -36,12 +36,15 @@ The review is started by the gate, not by the PR (ADR-0005): once tier 1 passed 
 has no review run yet, ``auto`` dispatches main's ``opencode-review.yml`` for it, so drafts and red
 PRs spend none of the gateway's shared slots. Only a member's PR is dispatched; anyone else's
 needs a maintainer's ``ready``. A review counts only when ``github-actions[bot]`` posted it with the
-head's marker while a successful dispatch of that workflow on ``main`` for that head was running.
+head's marker while the successful ``review`` job of a dispatch of that workflow on ``main`` for
+that head was running.
 When that run ended with no review (the reviewer could not run), the sweep re-runs it, at most
 until its ``REVIEW_RERUNS``-th attempt.
 
-``auto`` runs when a tier-1 run or the review finishes (``workflow_run``), when ``pr/hold``
-changes or the PR becomes or stops being a draft, on a manual dispatch from ``main``, and
+``auto`` runs when a tier-1 run finishes (``workflow_run``), when the review finishes (its
+``wake-gate`` job dispatches it for the PR: a run the gate dispatched starts no ``workflow_run``),
+when ``pr/hold`` changes or the PR becomes or stops being a draft, on a manual dispatch from
+``main``, and
 periodically over the PRs it posted (``--all``); the sweep is also what notices answers to review
 findings. The sweep does not wait for ``mergeable`` (an unknown one still gets every other check,
 and never success), rotates where it starts, and stops after ``SWEEP_BUDGET_S``, so it ends inside
@@ -81,6 +84,7 @@ WAITING = "waiting for tier 1 and the AI review on this commit"
 DEFAULT_BRANCH = "main"
 REVIEW_WORKFLOW = "opencode-review.yml"
 REVIEW_AUTHOR = "github-actions[bot]"
+REVIEW_JOB = "review"  # opencode-review.yml's job that posts the review
 # opencode-review.yml's run-name; it ties a dispatched run (whose own head is main) to a PR head.
 REVIEW_RUN_NAME = re.compile(r"#(\d+) at ([0-9a-f]{40})$")
 REVIEW_MARKER = re.compile(r"<!--\s*opencode-review:sha=([0-9a-f]{40})\s*-->")
@@ -246,6 +250,12 @@ class GitHub:
             if (m := REVIEW_RUN_NAME.search(str(run.get("display_title") or "")))
             and m.group(2) == sha
         ]
+
+    def review_job(self, run_id: int) -> dict[str, Any]:
+        """The ``review`` job of a review run's latest attempt ({} if it has none yet)."""
+        data = self.call("GET", f"/actions/runs/{run_id}/jobs?per_page=100") or {}
+        jobs = [j for j in data.get("jobs") or [] if j.get("name") == REVIEW_JOB]
+        return jobs[-1] if jobs else {}
 
     def dispatch_review(self, number: int, sha: str) -> None:
         """Start main's review workflow for PR ``number`` at head ``sha``."""
@@ -500,9 +510,14 @@ def _own_reviews(sha: str, reviews: list[dict[str, Any]]) -> list[dict[str, Any]
 
 
 def review_problems(
-    sha: str, reviews: list[dict[str, Any]], runs: list[dict[str, Any]], since: str = ""
+    sha: str, reviews: list[dict[str, Any]], jobs: list[dict[str, Any]], since: str = ""
 ) -> list[str]:
-    """Why the OpenCode review does not clear ``sha`` (empty when it does)."""
+    """Why the OpenCode review does not clear ``sha`` (empty when it does).
+
+    ``jobs`` are the ``review`` jobs of main's review runs for ``sha``. The review counts when one
+    of them succeeded and was running when the review was posted. The job, not the run: the run
+    is still going while its ``wake-gate`` job re-judges the PR (#94).
+    """
     own = _own_reviews(sha, reviews)
     if not own:
         return [NO_REVIEW]
@@ -511,9 +526,9 @@ def review_problems(
         return ["the OpenCode review of this commit has blocking findings; fix them and push"]
     at = str(latest.get("submitted_at") or "")
     produced = any(
-        run.get("conclusion") == "success"
-        and str(run.get("run_started_at") or "") <= at <= str(run.get("updated_at") or "")
-        for run in runs
+        job.get("conclusion") == "success"
+        and str(job.get("started_at") or "") <= at <= str(job.get("completed_at") or "")
+        for job in jobs
     )
     if not produced:
         return ["the OpenCode review of this commit did not come from main's review workflow"]
@@ -643,7 +658,12 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     if review_exempt(gh.files(number)):
         return problems
     reviews = gh.reviews(number)
-    review_issues = review_problems(sha, reviews, gh.review_runs(sha), since)
+    jobs = (
+        [gh.review_job(int(run["id"])) for run in gh.review_runs(sha)]
+        if _own_reviews(sha, reviews)
+        else []
+    )
+    review_issues = review_problems(sha, reviews, jobs, since)
     if not review_issues:
         review_issues = review_finding_problems(gh, pull, reviews)
     return problems + review_issues
@@ -836,15 +856,6 @@ def auto_for_sha(gh: GitHub, sha: str, required: list[str], run_url: str) -> Non
     auto(gh, numbers[0], required, run_url)
 
 
-def auto_for_review_run(gh: GitHub, title: str, required: list[str], run_url: str) -> None:
-    """Run the automatic route for the PR a finished review run names in its run-name."""
-    match = REVIEW_RUN_NAME.search(title)
-    if not match:
-        print(f"auto: {title!r} names no PR head; nothing posted")
-        return
-    auto(gh, int(match.group(1)), required, run_url)
-
-
 def override(
     gh: GitHub, pull: dict[str, Any], required: list[str], run_url: str, sender: str = ""
 ) -> list[str]:
@@ -970,7 +981,6 @@ def main(argv: list[str] | None = None) -> int:
     aut = sub.add_parser("auto", help="post merge-gate by the automatic route (no label)")
     aut.add_argument("--pr", type=int)
     aut.add_argument("--sha")
-    aut.add_argument("--review-title", help="run-name of a finished review run")
     aut.add_argument("--all", action="store_true", help="every PR the automatic route posted")
     rev = sub.add_parser("revoke", help="fail merge-gate after a failed tier-1 run")
     rev.add_argument("--sha", required=True)
@@ -995,10 +1005,8 @@ def main(argv: list[str] | None = None) -> int:
             auto(gh, args.pr, required, run_url)
         elif args.sha:
             auto_for_sha(gh, args.sha, required, run_url)
-        elif args.review_title:
-            auto_for_review_run(gh, args.review_title, required, run_url)
         else:
-            parser.error("auto needs --pr, --sha or --review-title")
+            parser.error("auto needs --pr or --sha")
         return 0
     revoke(gh, args.sha, args.workflow, args.conclusion, run_url)
     return 0
