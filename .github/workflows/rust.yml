@@ -83,7 +83,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$(cargo xwin --version 2>/dev/null)" != "cargo-xwin 0.23.1" ]; then
-            cargo install cargo-xwin --version 0.23.1 --locked
+            # Not our code: the job's -D warnings must not fail a third-party build.
+            RUSTFLAGS= cargo install cargo-xwin --version 0.23.1 --locked
           fi
           host="$(rustc -vV | sed -n 's/^host: //p')"
           lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
