@@ -10,5 +10,5 @@ Format: copy `template.md`, next number, kebab-case title.
 |---|---|---|
 | [0001](0001-ci-runs-make-check.md) | CI runs `make check` and nothing else | Accepted; amended by 0002 |
 | [0002](0002-merge-gate-and-merger.md) | A merge gate and an automatic merger | Accepted |
-| [0003](0003-rolling-attention-buffer.md) | A rolling, in-memory attention buffer | Proposed |
+| [0003](0003-rolling-attention-buffer.md) | A rolling, in-memory attention buffer | Accepted |
 | [0004](0004-agents-act-only-through-tweakie.md) | Agents act only through Tweakie's `act` tool, behind Guard | Proposed |

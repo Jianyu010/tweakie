@@ -1,8 +1,8 @@
 # ADR-0003: A rolling, in-memory attention buffer
 
-- Status: Proposed
+- Status: Accepted (2026-10-22, #79)
 - Date: 2026-10-22 (revised 2026-10-22, #79: tiers, cursor crops, the tail after submit)
-- Supersedes (on acceptance): AGENTS.md §4 invariant 6 ("Capture on demand, before any Tweakie UI
+- Supersedes: AGENTS.md §4 invariant 6 ("Capture on demand, before any Tweakie UI
   appears")
 - Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
 
@@ -101,7 +101,7 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 **Scope**: the Rust workspace (`tweakie-recorder`, the macOS driver, the Runtime). The Swift app
 keeps its single screenshot until the Rust app replaces it.
 
-On acceptance, invariant 6 becomes: "**Attention up to the hotkey is captured before any Tweakie
+Invariant 6 now reads: "**Attention up to the hotkey is captured before any Tweakie
 UI appears**: from the in-memory rolling buffer when the user has it on (ADR-0003), else on
 demand. A short tail after the question is submitted may be added, never including Tweakie's
 windows. The buffer is never written to disk."
