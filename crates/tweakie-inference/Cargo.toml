@@ -1,0 +1,15 @@
+[package]
+name = "tweakie-inference"
+description = "L2 Inference: structured one-shot model calls (facade only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tweakie-contracts.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

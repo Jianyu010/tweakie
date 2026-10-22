@@ -11,15 +11,19 @@ rust-version = "1.85"
 publish = false
 
 [workspace.dependencies]
+tweakie-agent-bridge = { path = "crates/tweakie-agent-bridge" }
 tweakie-common = { path = "crates/tweakie-common" }
 tweakie-contracts = { path = "crates/tweakie-contracts" }
 tweakie-driver = { path = "crates/tweakie-driver" }
 tweakie-driver-macos = { path = "crates/tweakie-driver-macos" }
 tweakie-driver-windows = { path = "crates/tweakie-driver-windows" }
+tweakie-engines = { path = "crates/tweakie-engines" }
+tweakie-guard = { path = "crates/tweakie-guard" }
+tweakie-inference = { path = "crates/tweakie-inference" }
+tweakie-recorder = { path = "crates/tweakie-recorder" }
 tweakie-runtime = { path = "crates/tweakie-runtime" }
 tweakie-store = { path = "crates/tweakie-store" }
 tweakie-tools = { path = "crates/tweakie-tools" }
-tweakie-agent-bridge = { path = "crates/tweakie-agent-bridge" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

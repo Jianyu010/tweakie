@@ -140,8 +140,12 @@ uses `tweakie-common`, and a platform crate uses the interface it implements
 | L0 | `tweakie-common` | `rfc3339_utc` (clock), `Cancel` (a shared cancel flag) |
 | L0 | `tweakie-contracts` | `ContextPacket`: what the user saw, `describe()` and `chip_summary()`; the boundary types of spec §4, serde values with no logic: `Issue`, `Budget`, `AttentionClip`/`AttentionReport`, `ToolManifest`/`SideEffect`, `HuntRequest`/`HuntPlan`/`HuntOutcome`/`ContextBundle`, `Evidence`, `ActionRequest`/`ActMode`/`ActionOutcome`/`ConfirmTicket`, `TraceEvent` |
 | L1 | `tweakie-driver` (+ `-macos`, `-windows`) | the `OsDriver` trait and its platform implementations |
+| L1 | `tweakie-guard` | facade only: `api::Guard::{check, record}` refuse everything with an `Unsupported` issue; `grants`, `budgets`, `confirm`, `audit` are empty |
 | L1 | `tweakie-store` | `api::{Conversation, ConversationTurn, ConversationStore}` (the `history` module): past conversations, newest first, capped at 100, in `history.json`; `evidence_cache` and `settings` are empty |
 | L2 | `tweakie-tools` | `api::capture_context(driver) -> ContextPacket` (the `sensors` module, the Quick lane's sensor set); `manifest`, `fetchers`, `media` and `adapters` are empty |
+| L2 | `tweakie-recorder` | facade only: `api::Recorder::snapshot(window)` returns an empty `AttentionClip` with an `Unsupported` issue; `frames`, `events`, `pause` are empty |
+| L2 | `tweakie-inference` | facade only: `api::Inference::infer::<T: Schema>(prompt, images)` returns an `Unsupported` issue; `clients` is empty |
+| L2 | `tweakie-engines` | facade only: the `api::ActionEngine` trait and `api::Engines::invoke`, which returns `ActionOutcome::NotDone` (`Unsupported`); `manifest`, `primitive/*`, `delegated` are empty |
 | L3 | `tweakie-agent-bridge` | `api`: `AgentProvider`, `AskRequest`, `AgentError`, `AgentChoice`; `backends` (Anthropic API over SSE, Claude Code headless), `prompt`, `stream` (`AgentOutput`, `AnswerStream`); `tools` is empty |
 | L4 | `tweakie-runtime` | `api::{Session, PanelState, TurnView}` (the `session` module): the ask panel's model, one conversation about the screen captured when the panel opened; `lanes`, `budget`, `router` and `wiring` are empty |
 | L5 | `tweakie-app` | the Tauri tray app: hotkey, ask panel, Settings; wires the driver and the provider |

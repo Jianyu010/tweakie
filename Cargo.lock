@@ -4292,6 +4292,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tweakie-engines"
+version = "0.1.0"
+dependencies = [
+ "tweakie-contracts",
+]
+
+[[package]]
+name = "tweakie-guard"
+version = "0.1.0"
+dependencies = [
+ "tweakie-contracts",
+]
+
+[[package]]
+name = "tweakie-inference"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tweakie-contracts",
+]
+
+[[package]]
 name = "tweakie-probe"
 version = "0.1.0"
 dependencies = [
@@ -4299,6 +4322,13 @@ dependencies = [
  "tweakie-driver-macos",
  "tweakie-driver-windows",
  "tweakie-tools",
+]
+
+[[package]]
+name = "tweakie-recorder"
+version = "0.1.0"
+dependencies = [
+ "tweakie-contracts",
 ]
 
 [[package]]
