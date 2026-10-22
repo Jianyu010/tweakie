@@ -18,8 +18,8 @@ Tweakie has two halves. The **Hunter** finds out what the user means; the **Twea
 things on screen. The thinking stays with the agent backend (Claude Code, Codex, the Anthropic
 API, any MCP client): Tweakie owns context and hands.
 
-1. **Attention.** A rolling, in-memory buffer of the last few seconds (frames plus an event track)
-   is turned into a report of what the user was looking at and what "this" refers to. One
+1. **Attention.** A rolling, in-memory buffer of the last seconds to minutes (frames plus an event
+   track), and the window the user goes back to after asking, are turned into a report of what the user was looking at and what "this" refers to. One
    screenshot of the frontmost window is not enough: the last click may have been incidental, and
    five Safari windows look alike.
 2. **Strategy.** A model turns the attention report and the question into a hunt plan, choosing
@@ -100,9 +100,13 @@ It never decides *what* to do; the agent does.
 
 ### L2 capabilities
 
-- **Recorder**: the rolling attention buffer (ADR-0003). About 5–10 s of diff-gated frames at
-  about 2 fps, keyframes kept, plus an event track: focus changes, clicks with the AX element under
-  them, scrolls, selection and URL changes, dwell per window. Memory only.
+- **Recorder**: the rolling attention buffer (ADR-0003), memory only. A dense tier (the last ~10 s
+  of changed frames, at most ~2 fps, on the display under the cursor), a sparse tier (the last ~3
+  min, only frames tied to an event) and an event track (the last ~10 min: focus changes, clicks
+  with the AX element under them, scrolls, selection and URL changes, dwell per window). Each frame
+  is a downscaled JPEG plus a full-resolution crop around the cursor. It also records the 1.5 s
+  tail after the user leaves Tweakie. It records and selects nothing: the Runtime times the tails,
+  Attention picks the frames.
 - **Hunt tools**: a registry of `HuntTool`s, each with an MCP-shaped `ToolManifest`. Families:
   sensors (screenshot, region crop, AX tree, DOM, file read), fetchers (web search, URL fetch with
   the user's session), media (transcript, speech recognition, keyframes) and app adapters
@@ -131,7 +135,8 @@ Each component crate exposes one facade, its only `pub` surface; everything else
 These facades are the whole API between components:
 
 ```rust
-Recorder::snapshot(window: Duration) -> AttentionClip
+Recorder::snapshot(window: Duration) -> AttentionClip   // the before part, frozen at the hotkey
+Recorder::tail(kind: TailKind, left_at: SystemTime, length: Duration, cancel: Cancel) -> AttentionTail
 Hunter::hunt(req: HuntRequest, budget: Budget, cancel: Cancel) -> HuntOutcome  // bundle, issues, trace
 Hunter::expand(handle: EvidenceHandle, budget: Budget) -> HuntOutcome
 AgentBridge::open(spec: SessionSpec) -> AgentSession
@@ -162,9 +167,13 @@ ActionOutcome::NeedsConfirmation(ticket)
 
 1. A trigger fires. The Runtime takes `Recorder::snapshot` *before* any Tweakie UI appears, then
    shows the panel.
-2. The Runtime picks a lane (§7) and calls `Hunter::hunt`. Inside: Attention → Strategist →
-   Executor → Assembler.
-3. The Runtime opens or continues an `AgentSession` and sends the question with the bundle.
+2. The user submits a question. The Runtime starts everything that does not need a tail: it opens
+   or continues an `AgentSession`, picks a lane (§7) and calls `Hunter::hunt` on the clip
+   (Attention → Strategist → Executor → Assembler).
+3. The tail (ADR-0003). If focus leaves Tweakie within 0.75 s of submit, the Runtime calls
+   `Recorder::tail` (1.5 s from leaving) and sends it with the question as the return tail;
+   otherwise it sends at 0.75 s without one, and records the first later leave as a post tail for
+   the next follow-up turn. The question goes out with the bundle and any return tail.
 4. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
    Tweaker, each with what is left of the session budget.
 5. On `Done` the Runtime saves the turn (question, answer, text description of the context; never
@@ -259,3 +268,5 @@ reaches parity.
 - Which engines to wrap first for the Tweaker ladder, and their licences (avoid AGPL perception
   bundles).
 - Windows equivalents for the Recorder's event track and for background acting.
+- How a return tail reaches the agent once the hunt has started on the before part: re-run
+  Attention with it, or attach it to the bundle as its own labelled evidence (ADR-0003).

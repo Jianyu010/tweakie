@@ -15,7 +15,8 @@ mod trace;
 
 pub use action::{ActMode, ActionOutcome, ActionRequest, ActionTarget, ConfirmTicket};
 pub use attention::{
-    AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, FocusHypothesis, Frame,
+    AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, AttentionTail, CursorCrop,
+    FocusHypothesis, FocusTarget, Frame, FrameTier, TailKind,
 };
 pub use budget::Budget;
 pub use evidence::{Evidence, EvidenceContent, EvidenceHandle, Provenance};

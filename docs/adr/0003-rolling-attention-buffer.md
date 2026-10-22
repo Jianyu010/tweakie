@@ -1,7 +1,7 @@
 # ADR-0003: A rolling, in-memory attention buffer
 
 - Status: Proposed
-- Date: 2026-10-22
+- Date: 2026-10-22 (revised 2026-10-22, #79: tiers, cursor crops, the tail after submit)
 - Supersedes (on acceptance): AGENTS.md §4 invariant 6 ("Capture on demand, before any Tweakie UI
   appears")
 - Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
@@ -14,54 +14,114 @@ pressed. That single moment often misses what the user means:
 - The last click may have been incidental, so the frontmost window is not the one they were
   reading.
 - With several windows of the same app open (five Safari windows), the frontmost one is a guess.
+- The user may have been moving between displays, windows or pages, and one frame shows only
+  where they stopped.
 - What the user did just before asking (scrolled to a figure, paused a video, selected and then
   deselected text) is lost.
 
-A short history fixes this, like a phone camera's live photo: the few seconds *before* the hotkey,
+A short history fixes this, like a phone camera's live photo: the moments *around* the hotkey,
 not just the moment of it. That history can only exist if something records before the user asks,
 which invariant 6 forbids.
+
+A second signal comes after the question: the window the user goes back to once they have asked
+is often the most precise statement of what "this" was.
 
 Alternatives considered:
 
 - **Record only after the hotkey** (a few seconds of video once asked). This keeps invariant 6, but
-  it records Tweakie's own panel appearing and the user waiting, not what they were doing.
+  it records Tweakie's own panel appearing and the user typing, not what they were doing.
+- **Continuous video** (an encoded stream, frames extracted when asked). Inter-frame compression
+  stores a dense window compactly, but most model backends take images, not video, and decoding at
+  the hotkey adds latency. Frames chosen by change and by event cover a longer window for less, and
+  are what the model consumes anyway. Encoding stays an option if a dense window of minutes is ever
+  needed.
 - **Persistent timeline** (screenpipe-style, on disk). Far more than we need, and a much larger
   privacy surface. The ambient timeline in `docs/idea.md` stays a separate, later decision and
   stores no pixels.
 - **Event track only, no frames.** Cheap and private, but it cannot resolve the referent in
   canvas apps, video or anything with poor accessibility.
+- **Always wait for the user to leave Tweakie before sending.** Most users stay to watch the
+  answer, so they leave only after it arrives: the ask would wait for a signal that comes after
+  it, and every watched ask would pay the wait.
 
 ## Decision
 
 The Recorder (L2) keeps a rolling attention buffer, in memory only, while the user has it turned
-on:
+on. The event track is the backbone; frames are the evidence for what accessibility cannot see.
 
-- **Contents**: about 5–10 s of diff-gated frames at about 2 fps (keyframes kept, unchanged frames
-  dropped), plus an event track: focus changes, clicks with the AX element under them, scrolls,
-  selection and URL changes, and dwell time per window. Key presses are counted, never recorded.
-- **Memory only**: nothing in the buffer is written to disk, the Store or history. On a hotkey,
-  `Recorder::snapshot` copies the window into an `AttentionClip`, which lives only for that
-  session. Invariant 4 (no screenshots in history) and invariant 5 (capture stays on the device,
-  never includes Tweakie's windows) are unchanged and apply to every frame.
-- **Pauses**: the buffer clears and stops while Secure Event Input is on (password fields), while
-  the screen is locked or the Mac sleeps, and for apps on a user deny list.
-- **Consent and control**: off until the user turns it on in Settings, with a menu-bar indicator
-  while it records and a one-click pause. With it off, Tweakie falls back to today's on-demand
-  capture at the hotkey.
-- **Ordering**: the snapshot is still taken before any Tweakie UI appears.
+**The buffer**
 
-On acceptance, invariant 6 becomes: "**Attention is captured before any Tweakie UI appears**:
-from the in-memory rolling buffer when the user has it on (ADR-0003), else on demand. The buffer
-is never written to disk."
+| Tier | Covers | Kept |
+|---|---|---|
+| Dense | the last ~10 s | changed frames, at most ~2 fps, of the display under the cursor |
+| Sparse | the last ~3 min | only the frames tied to an event: a focus change, a scroll that settled, a click |
+| Events | the last ~10 min | focus changes, clicks with the AX element under them, scrolls, selection and URL changes, dwell per window |
+
+- **Frames**: a downscaled JPEG of the display plus a full-resolution crop around the cursor, so
+  small text stays legible without storing full-resolution frames. A frame is kept only when the
+  display changed; other displays get a frame only when they change. Dense frames age into the
+  sparse tier only if an event is tied to them; the rest are dropped. Budget: about 15 MB.
+- **Events**: key presses are counted, never recorded.
+
+**The clip of one ask**
+
+- **Before**: on the hotkey, `Recorder::snapshot` copies the buffer into an `AttentionClip`
+  *before* any Tweakie UI appears. The snapshot is a copy of memory, so it adds no latency.
+- **Return tail**: after the user submits a question, the Runtime waits a grace of **0.75 s**. If
+  focus leaves Tweakie inside the grace, the Recorder records a **1.5 s** tail from the moment it
+  left, and the ask is sent with it. The user is back at work and does not see the wait (at most
+  about 2.25 s after submit).
+- **Post tail**: if the user is still in Tweakie when the grace ends, the ask is sent without a
+  tail. The first time focus leaves Tweakie after that, the Recorder records a 1.5 s tail, which
+  is attached to the next follow-up turn of that conversation and dropped with it otherwise.
+- **The grace is hidden**: everything that does not need the tail starts at submit: opening the
+  agent session, the sensors, Attention on the before part, the prompt. At 0.75 s only the send
+  is left. An ask a user is watching never waits on the Recorder beyond the grace.
+- **Only one tail per submit**: the first leave counts; each submit starts again.
+- **Who decides**: the Recorder records and selects nothing. The Runtime owns the grace and the
+  tail timing. Hunter's Attention picks the frames that reach the model (3–6) and renders the
+  events as text, with the before part and the return labelled apart: the return window is where
+  the user went *after* asking, not necessarily what they asked about.
+
+**Privacy**
+
+- **Memory only**: nothing in the buffer or a tail is written to disk, the Store or history. A
+  clip lives only for its conversation. Invariant 4 (no screenshots in history) and invariant 5
+  (capture stays on the device, never includes Tweakie's windows) are unchanged and apply to
+  every frame, tails included.
+- **Pauses**: the buffer clears and stops while Secure Input is on (password fields), while the
+  screen is locked or the Mac sleeps, and for apps on a user deny list. A tail obeys the same
+  rules, so a password prompt that opens right after a question is not recorded. Private browser
+  windows are kept as events only, with the title redacted.
+- **Consent and control**: off until the user turns it on (offered at onboarding), with a
+  menu-bar indicator while it records and a one-click pause. The copy says it includes the moment
+  right after the user asks. With it off, Tweakie falls back to today's on-demand capture at the
+  hotkey.
+
+**Scope**: the Rust workspace (`tweakie-recorder`, the macOS driver, the Runtime). The Swift app
+keeps its single screenshot until the Rust app replaces it.
+
+On acceptance, invariant 6 becomes: "**Attention up to the hotkey is captured before any Tweakie
+UI appears**: from the in-memory rolling buffer when the user has it on (ADR-0003), else on
+demand. A short tail after the question is submitted may be added, never including Tweakie's
+windows. The buffer is never written to disk."
 
 ## Consequences
 
-- Attention can resolve "this" from what the user did, not only from where focus ended up.
-- The Recorder costs CPU, GPU and memory all the time it is on; it needs a budget (frame rate,
-  resolution, buffer length) that holds on a laptop on battery, and a measurement before it ships.
+- Attention can resolve "this" from what the user did, not only from where focus ended up, and
+  can check its guess against where the user went back to.
+- Every watched ask pays the 0.75 s grace unless work started at submit hides it; that needs a
+  measurement once the Runtime runs it. If it shows, the grace is the first thing to shorten.
+- The return window is logged even when it comes too late for the ask it follows. Comparing it
+  with the referent Attention chose gives a local, on-device measure of attention accuracy.
+- The Recorder costs CPU, GPU and memory all the time it is on; its budget (frame rate,
+  resolution, tier lengths) must hold on a laptop on battery, and is measured before it ships.
+- The driver needs ScreenCaptureKit streams per display, workspace and AX focus notifications and
+  a listen-only mouse tap. Each one missing degrades into an `Issue` (invariant 8).
 - macOS shows its recurring screen-recording reminders more often for an app that records
   continuously; the Settings copy and the indicator must explain why.
-- The deny list, the Secure Input pause and "never on disk" need tests in `tweakie-recorder`, and
-  the "what Tweakie saw" view should show the clip used for each ask.
+- The deny list, the Secure Input pause, the tails' exclusion of Tweakie's windows and "never on
+  disk" need tests in `tweakie-recorder`, and the "what Tweakie saw" view should show the clip
+  used for each ask.
 - Windows needs equivalents for the event track and Secure Input detection before the Recorder is
   enabled there.

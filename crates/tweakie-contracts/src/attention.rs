@@ -1,23 +1,84 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::Issue;
 
-/// The last few seconds the Recorder kept (ADR-0003): diff-gated frames plus an event track.
-/// Memory only: never written to disk or history.
+/// What the user did around one ask (ADR-0003): the part of the rolling buffer before the hotkey,
+/// plus a tail recorded after the user left Tweakie. Memory only: never written to disk or
+/// history.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttentionClip {
+    /// When the before part was frozen; `None` when nothing was recorded.
+    pub hotkey_at: Option<SystemTime>,
+    /// When the question was submitted; set by the Runtime.
+    pub submitted_at: Option<SystemTime>,
+    /// How far back the before part reaches; shorter than asked when the buffer is younger.
+    pub window: Duration,
+    /// Dense and sparse frames of the before part, oldest first.
+    pub frames: Vec<Frame>,
+    pub events: Vec<AttentionEvent>,
+    pub tail: Option<AttentionTail>,
+    pub issues: Vec<Issue>,
+}
+
+/// The seconds after focus left Tweakie: which window the user went back to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionTail {
+    pub kind: TailKind,
+    pub left_at: SystemTime,
+    /// The window focus went to when it left Tweakie, when known.
+    pub returned_to: Option<FocusTarget>,
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
     pub issues: Vec<Issue>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TailKind {
+    /// Focus left within the grace after submit; sent with this ask.
+    Return,
+    /// Focus left after this ask was sent; attached to the next follow-up turn.
+    Post,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocusTarget {
+    pub app: Option<String>,
+    pub window_title: Option<String>,
+    /// The accessibility element that took focus, when known.
+    pub element: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
     pub at: SystemTime,
+    /// The display it shows, as the driver numbers them.
+    pub display: u32,
+    pub tier: FrameTier,
+    /// The whole display, downscaled.
     pub jpeg: Vec<u8>,
-    pub keyframe: bool,
+    pub cursor_crop: Option<CursorCrop>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrameTier {
+    /// The last ~10 s: every changed frame.
+    Dense,
+    /// The last ~3 min: only frames tied to an event.
+    Sparse,
+    /// Recorded in a tail.
+    Tail,
+}
+
+/// A full-resolution crop around the cursor, so small text stays legible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CursorCrop {
+    pub jpeg: Vec<u8>,
+    /// Region of the display as fractions (0..=1), origin top-left: `(x, y, width, height)`.
+    pub region: (f64, f64, f64, f64),
 }
 
 /// One entry of the event track (spec §3, Recorder).
