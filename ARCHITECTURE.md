@@ -137,8 +137,8 @@ uses `tweakie-common`, and a platform crate uses the interface it implements
 
 | Layer | Crate | Holds today |
 |---|---|---|
-| L0 | `tweakie-common` | `rfc3339_utc` (clock) |
-| L0 | `tweakie-contracts` | `ContextPacket`: what the user saw, `describe()` and `chip_summary()` |
+| L0 | `tweakie-common` | `rfc3339_utc` (clock), `Cancel` (a shared cancel flag) |
+| L0 | `tweakie-contracts` | `ContextPacket`: what the user saw, `describe()` and `chip_summary()`; the boundary types of spec §4, serde values with no logic: `Issue`, `Budget`, `AttentionClip`/`AttentionReport`, `ToolManifest`/`SideEffect`, `HuntRequest`/`HuntPlan`/`HuntOutcome`/`ContextBundle`, `Evidence`, `ActionRequest`/`ActMode`/`ActionOutcome`/`ConfirmTicket`, `TraceEvent` |
 | L1 | `tweakie-driver` (+ `-macos`, `-windows`) | the `OsDriver` trait and its platform implementations |
 | L1 | `tweakie-store` | `api::{Conversation, ConversationTurn, ConversationStore}` (the `history` module): past conversations, newest first, capped at 100, in `history.json`; `evidence_cache` and `settings` are empty |
 | L2 | `tweakie-tools` | `api::capture_context(driver) -> ContextPacket` (the `sensors` module, the Quick lane's sensor set); `manifest`, `fetchers`, `media` and `adapters` are empty |

@@ -1,6 +1,6 @@
 [package]
 name = "tweakie-common"
-description = "L0 utilities with no domain logic: clock and time formatting."
+description = "L0 utilities with no domain logic: clock, time formatting and the cancel token."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,26 @@
 //! L0 boundary data types (spec §4): only the values that cross from one component to another.
-//! Depends on nothing but `tweakie-common`.
+//! Depends on nothing but `tweakie-common`. The types are plain values and serde-serializable
+//! (spec §6 rule 5) so any box can later move out of process; `ContextPacket` is today's ask
+//! context and becomes the minimal `ContextBundle` when the Hunter is built.
 
+mod action;
+mod attention;
+mod budget;
+mod evidence;
+mod hunt;
+mod issue;
 mod packet;
+mod tool;
+mod trace;
 
+pub use action::{ActMode, ActionOutcome, ActionRequest, ActionTarget, ConfirmTicket};
+pub use attention::{
+    AttentionClip, AttentionEvent, AttentionEventKind, AttentionReport, FocusHypothesis, Frame,
+};
+pub use budget::Budget;
+pub use evidence::{Evidence, EvidenceContent, EvidenceHandle, Provenance};
+pub use hunt::{ContextBundle, HuntOutcome, HuntPlan, HuntRequest, HuntStep};
+pub use issue::{Issue, IssueKind};
 pub use packet::ContextPacket;
+pub use tool::{SideEffect, ToolManifest};
+pub use trace::TraceEvent;

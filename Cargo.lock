@@ -4256,6 +4256,8 @@ version = "0.1.0"
 name = "tweakie-contracts"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tweakie-common",
 ]
 
