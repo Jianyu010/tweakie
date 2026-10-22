@@ -367,6 +367,14 @@ def test_a_rerun_of_the_same_workflow_replaces_its_earlier_run() -> None:
     ]
 
 
+def test_the_newer_workflow_run_wins_whenever_its_job_started() -> None:
+    """Tier 1 orders a workflow's runs as revoke does: by workflow run, not by job start."""
+    hygiene = {**GREEN[1], "workflow": "hygiene.yml pull_request"}
+    older = {**hygiene, "workflow_run_id": 10, "conclusion": "failure", "started_at": "5"}
+    newer = {**hygiene, "workflow_run_id": 11, "started_at": "4"}  # its job started first
+    assert tier1_problems([GREEN[0], older, newer], REQUIRED) == []
+
+
 def test_a_queued_rerun_is_the_latest() -> None:
     """A queued run has no ``started_at`` yet; it must not lose to the older run it replaces."""
     hygiene = {**GREEN[1], "workflow": "hygiene.yml pull_request"}
@@ -426,6 +434,7 @@ def test_check_runs_are_tagged_with_their_workflow(capsys: pytest.CaptureFixture
                 return {
                     "workflow_runs": [
                         {
+                            "id": 9,
                             "check_suite_id": 5,
                             "path": ".github/workflows/hygiene.yml",
                             "event": "pull_request",
@@ -436,6 +445,7 @@ def test_check_runs_are_tagged_with_their_workflow(capsys: pytest.CaptureFixture
 
     runs = Api().check_runs(SHA)
     assert [r.get("workflow") for r in runs] == [".github/workflows/hygiene.yml pull_request", None]
+    assert [r.get("workflow_run_id") for r in runs] == [9, None]
     assert [r.get("workflow") for r in Api(runs_fail=True).check_runs(SHA)] == [None, None]
     assert "every run counts" in capsys.readouterr().out
     # A network failure (not only an HTTP error) also leaves the runs untagged.
@@ -509,6 +519,14 @@ def test_revoke_skips_a_run_a_newer_run_of_its_workflow_replaced() -> None:
     gh.workflow_run_list += [{**hygiene, "id": 12, "event": "push"}]
     revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
     assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
+    # A newer run that was cancelled or skipped carries no verdict, so it replaces nothing; one
+    # still running does.
+    gh = FakeGitHub()
+    for later, posted in (("cancelled", 1), ("skipped", 1), (None, 0)):
+        gh.posted.clear()
+        gh.workflow_run_list = [{**hygiene, "id": 10}, {**hygiene, "id": 11, "conclusion": later}]
+        revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+        assert len(gh.posted) == posted, later
     # Without the runs (a failed lookup, or no run id) the failure stands: fail closed.
     gh = FakeGitHub()
     gh.workflow_run_fail = True

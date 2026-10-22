@@ -210,14 +210,18 @@ class GitHub:
             print(f"::warning::workflow runs of {sha} unreadable ({exc}); every run counts")
             listed = []
         workflows = {
-            run.get("check_suite_id"): f"{run['path']} {run.get('event') or ''}".strip()
+            run.get("check_suite_id"): (
+                f"{run['path']} {run.get('event') or ''}".strip(),
+                run.get("id"),
+            )
             for run in listed
             if run.get("path")
         }
-        return [
-            {**run, "workflow": workflows.get((run.get("check_suite") or {}).get("id"))}
-            for run in runs
-        ]
+        tagged = []
+        for run in runs:
+            workflow, run_id = workflows.get((run.get("check_suite") or {}).get("id"), (None, None))
+            tagged.append({**run, "workflow": workflow, "workflow_run_id": run_id})
+        return tagged
 
     def workflow_runs(self, sha: str) -> list[dict[str, Any]]:
         """Every Actions workflow run on head ``sha``."""
@@ -423,13 +427,15 @@ def latest_runs(runs: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
-def _started(run: dict[str, Any]) -> tuple[bool, str, int]:
-    """When a check run started, its id breaking a tie (later runs have larger ids).
+def _started(run: dict[str, Any]) -> tuple[int, bool, str, int]:
+    """How recent a check run is: its workflow run first, as ``revoke`` orders them.
 
-    A run that has not started (queued, no ``started_at``) is newer than every run that has.
+    Workflow runs are numbered in the order they were created, whenever their jobs started.
+    Within one workflow run (or without one), a run that has not started (queued, no
+    ``started_at``) is newer than every run that has, and the check run's id breaks a tie.
     """
     started = str(run.get("started_at") or "")
-    return not started, started, int(run.get("id") or 0)
+    return int(run.get("workflow_run_id") or 0), not started, started, int(run.get("id") or 0)
 
 
 def ready_problems(
@@ -1021,7 +1027,11 @@ def revoke(
 
 
 def _superseded(gh: GitHub, sha: str, run_id: int) -> bool:
-    """Whether a newer run of the same workflow and event as run ``run_id`` exists on ``sha``."""
+    """Whether a newer run of the same workflow and event as run ``run_id`` exists on ``sha``.
+
+    A newer run that was cancelled or skipped carries no verdict (tier 1 leaves it out too), so
+    it replaces nothing; one still running does.
+    """
     try:
         runs = gh.workflow_runs(sha)
     except (urllib.error.URLError, TimeoutError) as exc:
@@ -1030,6 +1040,7 @@ def _superseded(gh: GitHub, sha: str, run_id: int) -> bool:
     mine = next((r for r in runs if r.get("id") == run_id), None)
     return mine is not None and any(
         int(r.get("id") or 0) > run_id
+        and r.get("conclusion") not in NO_VERDICT
         and (r.get("path"), r.get("event")) == (mine.get("path"), mine.get("event"))
         for r in runs
     )
