@@ -125,3 +125,22 @@ history.
 | Screen & System Audio Recording | Screenshot of the display the cursor is on | Text-only context |
 | Accessibility | Window title, selected text, open document path | App name only |
 | Automation (per browser, prompted on first use) | Current page URL | No URL |
+
+## 7. The Rust workspace (crates/)
+
+The cross-platform core (issue #11) is being restructured into the layered layout of #50
+(`docs/specs/2026-10-22-layered-architecture.md`, issue #53). Dependencies point down only:
+`scripts/ci_layers.py` reads every `crates/*/Cargo.toml` (no cargo needed) and `make check`
+fails on a dependency on a crate beside or above it. Same-layer exceptions: `tweakie-contracts`
+uses `tweakie-common`, and a platform crate uses the interface it implements
+(`tweakie-driver-*` → `tweakie-driver`). `tweakie-hunter` may never depend on `tweakie-engines`.
+
+| Layer | Crate | Holds today |
+|---|---|---|
+| L0 | `tweakie-common` | `rfc3339_utc` (clock) |
+| L0 | `tweakie-contracts` | `ContextPacket`: what the user saw, `describe()` and `chip_summary()` |
+| L1 | `tweakie-driver` (+ `-macos`, `-windows`) | the `OsDriver` trait and its platform implementations |
+| L2 | `tweakie-core` | `capture_context(driver) -> ContextPacket` (moves to `tweakie-tools`) |
+| L3 | `tweakie-agent` | the Anthropic and Claude Code providers, the prompt, conversation history |
+| L5 | `tweakie-app` | the Tauri tray app: hotkey, ask panel, Settings, the panel session |
+| L5 | `tweakie-probe` | prints what the current driver captures |

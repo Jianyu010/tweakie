@@ -3,7 +3,7 @@ use std::future::Future;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tweakie_core::ContextPacket;
+use tweakie_contracts::ContextPacket;
 
 use crate::ConversationTurn;
 

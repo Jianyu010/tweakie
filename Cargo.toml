@@ -11,6 +11,8 @@ rust-version = "1.85"
 publish = false
 
 [workspace.dependencies]
+tweakie-common = { path = "crates/tweakie-common" }
+tweakie-contracts = { path = "crates/tweakie-contracts" }
 tweakie-driver = { path = "crates/tweakie-driver" }
 tweakie-core = { path = "crates/tweakie-core" }
 tweakie-driver-macos = { path = "crates/tweakie-driver-macos" }

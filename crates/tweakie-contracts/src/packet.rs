@@ -1,6 +1,6 @@
 use std::time::SystemTime;
 
-use crate::time::rfc3339_utc;
+use tweakie_common::rfc3339_utc;
 
 /// Everything Tweakie knows about "what the user is looking at" at the moment they asked.
 /// Port of `ContextPacket.swift`; `describe` and `chip_summary` produce the same text.

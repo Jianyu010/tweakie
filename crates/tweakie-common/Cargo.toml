@@ -1,0 +1,10 @@
+[package]
+name = "tweakie-common"
+description = "L0 utilities with no domain logic: clock and time formatting."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

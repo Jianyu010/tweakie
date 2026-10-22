@@ -129,8 +129,9 @@ scripts/             bundle.sh; ci_autolabel.py, ci_hygiene.py, sync-labels.sh a
 ## 8. Dev workflow
 
 ```bash
-make check        # the full gate, exactly what CI runs (Linux; the scripts tests)
+make check        # the full gate, exactly what CI runs (Linux; the scripts tests, layer check)
 make scripts-test # pytest for scripts/
+make layers       # Rust crates depend only downward (scripts/ci_layers.py, #53)
 make swift        # swift build && swift test (Mac only)
 make check-mac    # check + swift (Mac only; run before opening a PR)
 make bundle       # ./scripts/bundle.sh -> build/Tweakie.app
@@ -172,6 +173,7 @@ write tokens and never run PR code (ADR-0002). Neither has a Swift toolchain, so
 | Step | Fails when | Fix |
 |---|---|---|
 | `make check` | `scripts/tests` fails | fix the script or the test |
+| `make layers` | a crate depends on one beside or above it, or has no layer | depend downward; place a new crate in `LAYERS` |
 | hygiene: issue link | the PR body has no `Closes #n` | edit the PR body |
 | hygiene: title | the title is not a Conventional Commit | edit the title |
 | label lint | a required label axis is missing | add the label |

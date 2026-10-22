@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use tweakie_agent::{AgentOutput, AskRequest, Conversation};
-use tweakie_core::ContextPacket;
+use tweakie_contracts::ContextPacket;
 
 #[derive(Debug, Default)]
 pub struct Session {

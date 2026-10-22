@@ -4,7 +4,7 @@ use base64::Engine;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tweakie_core::ContextPacket;
+use tweakie_contracts::ContextPacket;
 
 use crate::provider::Sink;
 use crate::{AgentError, AgentProvider, AnswerStream, AskRequest, ConversationTurn, TweakiePrompt};

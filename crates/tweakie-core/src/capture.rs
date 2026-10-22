@@ -1,6 +1,6 @@
 use tweakie_driver::{DriverError, OsDriver, Permission, PermissionState, ScreenshotRequest};
 
-use crate::ContextPacket;
+use tweakie_contracts::ContextPacket;
 
 /// Capture the user's current context through `driver`. Call this *before* showing any
 /// Tweakie UI so the foreground app is still the one the user was looking at.
