@@ -29,10 +29,13 @@ pub struct AttentionClip {
 pub struct AttentionTail {
     pub kind: TailKind,
     pub left_at: SystemTime,
-    /// The window focus went to when it left Tweakie, when known.
+    /// The window focus went to when it left Tweakie, when known. `None` for a denied app or a
+    /// Secure Input target (ADR-0003, Privacy), with an issue saying why.
     pub returned_to: Option<FocusTarget>,
     /// Empty when focus went to a private browser window or a denied app (ADR-0003, Privacy).
     pub frames: Vec<Frame>,
+    /// No URL, selection or click events from a private browser window; none at all from a
+    /// denied app.
     pub events: Vec<AttentionEvent>,
     pub issues: Vec<Issue>,
 }
@@ -42,7 +45,7 @@ pub struct AttentionTail {
 pub enum TailKind {
     /// Focus left within the grace after submit; sent with this ask.
     Return,
-    /// Focus left after this ask was sent; attached to the next follow-up turn.
+    /// Focus left after the grace, with no return tail; attached to the next follow-up turn.
     Post,
 }
 
@@ -51,7 +54,8 @@ pub struct FocusTarget {
     pub app: Option<String>,
     /// `None` for a private browser window: its title is never recorded.
     pub window_title: Option<String>,
-    /// The accessibility element that took focus, when known.
+    /// The accessibility element that took focus, when known; `None` for a private browser
+    /// window.
     pub element: Option<String>,
 }
 

@@ -99,8 +99,11 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 - **Pauses**: the buffer clears and stops while Secure Input is on (password fields), while the
   screen is locked or the Mac sleeps, and for apps on a user deny list. A tail obeys the same
   rules, so a password prompt that opens right after a question is not recorded. Private browser
-  windows are kept as events only, with the title redacted; in a tail too, so a return to a
-  private window yields no frames and a focus target without its title.
+  windows are kept as a bare focus change only: the app, no title, and no frames, URL, selection,
+  click element or focused element. A denied app or a Secure Input target leaves no trace at all.
+  Tails follow the same rules: a return to a private window gives a focus target with the app
+  only, and a return to a denied app or a password prompt gives an empty tail with no
+  `returned_to`, carrying an issue that says why.
 - **Consent and control**: off until the user turns it on (offered at onboarding), with a
   menu-bar indicator while it records and a one-click pause. The copy says it includes the moment
   right after the user asks. With it off, Tweakie falls back to today's on-demand capture at the
