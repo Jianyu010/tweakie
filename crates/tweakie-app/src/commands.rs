@@ -4,7 +4,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
-use tweakie_agent_bridge::api::{AgentChoice, AgentError, AnthropicProvider, ClaudeCodeProvider};
+use tweakie_agent_bridge::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
 use tweakie_driver::{Permission, PermissionState};
 use tweakie_runtime::api::PanelState;
 
@@ -185,7 +185,14 @@ pub struct SettingsState {
     agents: Vec<Choice>,
     /// Name of the connected provider, if the current choice is usable.
     provider: Option<String>,
+    /// Base URL, model id and image support shared by the API choices. Flat so the page reads
+    /// `s.baseUrl`, `s.model` and `s.supportsImages` directly.
+    base_url: Option<String>,
+    model: Option<String>,
+    supports_images: bool,
     api_key_saved: bool,
+    /// True when the key would come from the environment instead of secret storage.
+    key_from_env: bool,
     /// Why secret storage cannot be used, e.g. while the driver is a stub.
     secret_note: Option<String>,
     hotkey: HotKeyPreset,
@@ -205,9 +212,14 @@ const PERMISSIONS: [(&str, Permission); 3] = [
 pub fn settings_state(state: State<'_, App>) -> SettingsState {
     let settings = lock(&state.settings).clone();
     let agent = settings.agent.unwrap_or_else(AgentChoice::detect);
-    let stored = match agent {
-        AgentChoice::AnthropicApi => state.stored_api_key(),
-        AgentChoice::ClaudeCode => Ok(None),
+    let stored = match agent.secret_account() {
+        Some(account) => state.stored_secret(account),
+        None => Ok(None),
+    };
+    let key_from_env = match agent {
+        AgentChoice::AnthropicApi => env_present(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]),
+        AgentChoice::OpenAiCompatible => env_present(&["OPENAI_API_KEY"]),
+        AgentChoice::ClaudeCode => false,
     };
     let statuses = state.driver.permissions();
     SettingsState {
@@ -220,7 +232,11 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             })
             .collect(),
         provider: lock(&state.provider).as_ref().map(|p| p.display_name()),
+        base_url: settings.model.base_url,
+        model: settings.model.model,
+        supports_images: settings.model.supports_images,
         api_key_saved: matches!(stored, Ok(Some(_))),
+        key_from_env,
         secret_note: stored.err(),
         hotkey: settings.hotkey,
         hotkeys: HotKeyPreset::ALL
@@ -257,11 +273,96 @@ pub fn set_agent(state: State<'_, App>, agent: AgentChoice) -> Result<(), String
     state.save_settings()
 }
 
+fn clean(value: Option<String>) -> Option<String> {
+    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn env_present(names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+fn validate_model(agent: AgentChoice, config: &ModelConfig) -> Result<(), String> {
+    if let Some(url) = config.base_url() {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("The base URL must start with https:// or http://.".into());
+        }
+    }
+    if agent == AgentChoice::OpenAiCompatible && config.model().is_none() {
+        return Err("Enter the model id for this OpenAI-compatible endpoint.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_model(
+    state: State<'_, App>,
+    base_url: Option<String>,
+    model: Option<String>,
+    supports_images: bool,
+) -> Result<(), String> {
+    let agent = lock(&state.settings)
+        .agent
+        .unwrap_or_else(AgentChoice::detect);
+    let config = ModelConfig {
+        base_url: clean(base_url),
+        model: clean(model),
+        supports_images,
+    };
+    validate_model(agent, &config)?;
+    lock(&state.settings).model = config;
+    state.save_settings()?;
+    state.reload_provider();
+    Ok(())
+}
+
+/// Check the API endpoint with the values currently in Settings, without saving them. An
+/// entered key is used for the check only; otherwise the saved key (or development environment
+/// fallback) is used.
+#[tauri::command]
+pub async fn test_connection(
+    state: State<'_, App>,
+    base_url: Option<String>,
+    model: Option<String>,
+    supports_images: bool,
+    api_key: Option<String>,
+) -> Result<String, String> {
+    let agent = lock(&state.settings)
+        .agent
+        .unwrap_or_else(AgentChoice::detect);
+    let config = ModelConfig {
+        base_url: clean(base_url),
+        model: clean(model),
+        supports_images,
+    };
+    validate_model(agent, &config)?;
+    let key = match clean(api_key) {
+        Some(key) => Some(key),
+        None => agent
+            .secret_account()
+            .and_then(|account| state.stored_secret(account).ok().flatten()),
+    };
+    tweakie_agent_bridge::api::test_connection(agent, &config, key).await
+}
+
 #[tauri::command]
 pub fn save_api_key(state: State<'_, App>, key: String) -> Result<(), String> {
+    let agent = lock(&state.settings)
+        .agent
+        .unwrap_or_else(AgentChoice::detect);
+    let account = agent
+        .secret_account()
+        .ok_or("Claude Code uses its own login and does not need an API key.")?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("Enter an API key first.".into());
+    }
     state
         .driver
-        .secret_set(AnthropicProvider::SECRET_ACCOUNT, key.trim())
+        .secret_set(account, key)
         .map_err(|e| format!("Could not save the key: {e}"))?;
     state.reload_provider();
     Ok(())
@@ -300,4 +401,35 @@ pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), Strin
         .driver
         .request_permission(*permission)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_state_exposes_flat_model_fields() {
+        let state = SettingsState {
+            agent: AgentChoice::OpenAiCompatible,
+            agents: Vec::new(),
+            provider: Some("OpenAI-compatible (mock)".into()),
+            base_url: Some("https://api.example.com/v1".into()),
+            model: Some("mock".into()),
+            supports_images: false,
+            api_key_saved: true,
+            key_from_env: false,
+            secret_note: None,
+            hotkey: HotKeyPreset::CtrlOptT,
+            hotkeys: Vec::new(),
+            hotkey_note: None,
+            permissions: Vec::new(),
+            platform: "Windows",
+        };
+        let json = serde_json::to_value(state).unwrap();
+        assert_eq!(json["baseUrl"], "https://api.example.com/v1");
+        assert_eq!(json["model"], "mock");
+        assert_eq!(json["supportsImages"], false);
+        assert_eq!(json["apiKeySaved"], true);
+        assert_eq!(json["keyFromEnv"], false);
+    }
 }

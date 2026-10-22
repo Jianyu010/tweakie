@@ -1,6 +1,6 @@
 [package]
 name = "tweakie-agent-bridge"
-description = "L3 Agent Bridge: the Anthropic Messages API and Claude Code headless backends."
+description = "L3 Agent Bridge: Anthropic Messages API, OpenAI-compatible endpoints and Claude Code headless backends."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

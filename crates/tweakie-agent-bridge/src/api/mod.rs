@@ -7,6 +7,9 @@ mod provider;
 
 pub use crate::backends::anthropic::AnthropicProvider;
 pub use crate::backends::claude_code::{ClaudeCodeProvider, ProxySettings};
+pub use crate::backends::openai::OpenAiProvider;
+pub use crate::check::test_connection;
+pub use crate::model::ModelConfig;
 pub use crate::stream::{AgentOutput, AnswerStream};
 pub use choice::AgentChoice;
 pub use provider::{AgentError, AgentProvider, AskRequest};

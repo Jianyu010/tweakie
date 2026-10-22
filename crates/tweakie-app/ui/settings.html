@@ -10,11 +10,12 @@
     section { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; display: flex; flex-direction: column; gap: 8px; }
     h2 { font-size: 13px; margin: 0 0 2px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
     label.row, .row { display: flex; align-items: center; gap: 8px; }
-    select, input[type=password] { flex: 1; font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+    select, input[type=password], input[type=text], input[type=url] { flex: 1; min-width: 0; font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
     button { padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; }
     button:hover { background: var(--hover); }
     .small { font-size: 12px; }
     .ok { color: #1f9d55; }
+    .check input { flex: none; }
     .perm .name { flex: 1; }
   </style>
 </head>
@@ -27,10 +28,22 @@
       <div class="row" style="margin-top: 6px"><button id="cc-recheck">Re-check login</button></div>
     </div>
     <div id="api">
+      <label class="row">Base URL <input id="base-url" type="url" autocomplete="off" spellcheck="false"></label>
+      <div id="base-url-hint" class="small muted"></div>
+      <label class="row">Model <input id="model" type="text" autocomplete="off" spellcheck="false"></label>
+      <label class="row check"><input id="supports-images" type="checkbox"> Model accepts images (send the screenshot)</label>
+      <div class="row">
+        <button id="model-save">Save model</button>
+        <button id="connection-test">Test connection</button>
+      </div>
+      <div id="model-status" class="small muted"></div>
+      <div id="connection-status" class="small muted"></div>
+      <div class="small muted">Testing uses the fields above without saving. Click “Save model” and “Save key” to keep them.</div>
       <div class="row">
         <input id="api-key" type="password" placeholder="API key" autocomplete="off">
-        <button id="api-save">Save</button>
+        <button id="api-save">Save key</button>
       </div>
+      <div id="api-key-hint" class="small muted"></div>
       <div id="api-status" class="small muted"></div>
     </div>
     <div id="provider" class="small"></div>

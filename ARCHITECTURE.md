@@ -146,9 +146,31 @@ uses `tweakie-common`, and a platform crate uses the interface it implements
 | L2 | `tweakie-recorder` | facade only: `api::Recorder::snapshot(window)` returns an empty `AttentionClip` with an `Unsupported` issue; `frames`, `events`, `pause` are empty |
 | L2 | `tweakie-inference` | facade only: `api::Inference::infer::<T: Schema>(prompt, images)` returns an `Unsupported` issue; `clients` is empty |
 | L2 | `tweakie-engines` | facade only: the `api::ActionEngine` trait and `api::Engines::invoke`, which returns `ActionOutcome::NotDone` (`Unsupported`); `manifest`, `primitive/*`, `delegated` are empty |
-| L3 | `tweakie-agent-bridge` | `api`: `AgentProvider`, `AskRequest`, `AgentError`, `AgentChoice`; `backends` (Anthropic API over SSE, Claude Code headless), `prompt`, `stream` (`AgentOutput`, `AnswerStream`); `tools` is empty |
+| L3 | `tweakie-agent-bridge` | `api`: `AgentProvider`, `AskRequest`, `AgentError`, `AgentChoice`, `ModelConfig`, `test_connection`; `backends` (Anthropic API over SSE, OpenAI-compatible chat completions, Claude Code headless), `model` (endpoints), `http`, `prompt`, `stream` (`AgentOutput`, `AnswerStream`); `tools` is empty |
 | L3 | `tweakie-hunter` | facade only: `api::Hunter::{hunt, expand}` return a `HuntOutcome` with an `Unsupported` issue; `api::Ports` (`ModelPort`, `ToolRegistryPort`, `RecorderPort`); `attention`, `strategist`, `executor`, `assembler` hold the empty submodules of #50 |
 | L3 | `tweakie-tweaker` | facade only: `api::Tweaker::{act, confirm}` return `ActionOutcome::NotDone` (`Unsupported`); `api::Ports` (`EngineRegistryPort`, `SensorPort`); `normalizer`, `router`, `executor`, `verifier`, `undo` hold the empty submodules of #50 |
 | L4 | `tweakie-runtime` | `api::{Session, PanelState, TurnView}` (the `session` module): the ask panel's model, one conversation about the screen captured when the panel opened; `lanes`, `budget`, `router` and `wiring` are empty |
 | L5 | `tweakie-app` | the Tauri tray app: hotkey, ask panel, Settings; wires the driver and the provider |
 | L5 | `tweakie-probe` | prints what the current driver captures |
+
+- **Providers.** `AgentProvider` streams `AgentOutput::{Text, Status}` from an `AskRequest`
+  (question, context, earlier turns). `AgentChoice` names the three built-in choices and builds
+  the selected one:
+  - `ClaudeCodeProvider` — the local `claude` CLI in headless mode (subscription login).
+  - `AnthropicProvider` — the Messages API over HTTP + SSE. `ModelConfig.base_url` and
+    `.model` override the endpoint and model id; requests to Anthropic's own endpoint keep the
+    `output_config` effort, `fallbacks` and beta header, while custom endpoints get only the
+    standard Messages API fields. `supports_images = false` omits the screenshot.
+  - `OpenAiProvider` — any OpenAI-compatible `chat/completions` endpoint. The key (optional) is
+    sent as a Bearer token; the screenshot is an `image_url` data URL when images are enabled.
+- **Settings.** `ModelConfig` is persisted in `settings.json` next to the agent choice. It holds
+  only the base URL, model id and image flag; API keys are read and written through
+  `OsDriver::secret_{get,set,delete}` under the provider's account (`anthropic-api-key`,
+  `openai-api-key`). The macOS driver uses the Keychain; the Windows driver uses Credential
+  Manager (`app.tweakie/<account>`). `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
+  `OPENAI_API_KEY` are development fallbacks only. Base URLs and model ids are never read from
+  the environment, so variables set for other tools cannot silently redirect Tweakie. Settings
+  also offers a read-only “Test connection” probe of the provider's models endpoint.
+- **Windows driver.** Secret storage and the global hotkey are implemented. Capture (foreground
+  app, UI Automation, cursor, screenshot) is still `Unsupported`; `capture_context` records those
+  as notes and asks text-only.
