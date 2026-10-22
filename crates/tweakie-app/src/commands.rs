@@ -6,8 +6,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 use tweakie_agent_bridge::api::{AgentChoice, AgentError, AnthropicProvider, ClaudeCodeProvider};
 use tweakie_driver::{Permission, PermissionState};
+use tweakie_runtime::api::PanelState;
 
-use crate::session::PanelState;
 use crate::settings::HotKeyPreset;
 use crate::{App, PANEL, PANEL_WIDTH, lock};
 
