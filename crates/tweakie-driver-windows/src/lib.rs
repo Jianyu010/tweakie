@@ -9,6 +9,8 @@
 //! macOS or Linux with `cargo check -p tweakie-driver-windows --target x86_64-pc-windows-msvc`.
 #![cfg(windows)]
 
+mod hotkey;
+
 use tweakie_driver::{
     CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
     OsDriver, Permission, PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest,
@@ -16,7 +18,9 @@ use tweakie_driver::{
 };
 
 #[derive(Debug, Default)]
-pub struct WindowsDriver {}
+pub struct WindowsDriver {
+    hotkeys: hotkey::Manager,
+}
 
 impl WindowsDriver {
     pub fn new() -> Self {
@@ -100,13 +104,13 @@ impl OsDriver for WindowsDriver {
     // RegisterHotKey on a hidden message-only window owned by a driver thread that pumps
     // GetMessageW; WM_HOTKEY -> on_press(). ERROR_HOTKEY_ALREADY_REGISTERED ->
     // DriverError::HotKeyTaken. Default chord is Ctrl+Alt+T (v0 uses ⌃⌥T).
-    fn register_hotkey(&self, _hotkey: HotKey, _on_press: HotKeyCallback) -> Result<HotKeyId> {
-        Err(todo("register_hotkey"))
+    fn register_hotkey(&self, hotkey: HotKey, on_press: HotKeyCallback) -> Result<HotKeyId> {
+        self.hotkeys.register(hotkey, on_press)
     }
 
     // UnregisterHotKey on the same thread that registered it (post a message to it).
-    fn unregister_hotkey(&self, _id: HotKeyId) -> Result<()> {
-        Ok(())
+    fn unregister_hotkey(&self, id: HotKeyId) -> Result<()> {
+        self.hotkeys.unregister(id)
     }
 
     // Credential Manager: CredReadW / CredWriteW / CredDeleteW with CRED_TYPE_GENERIC and

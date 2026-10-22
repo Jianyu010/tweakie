@@ -55,7 +55,8 @@ TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Cl
 The Rust workspace at the repo root (`Cargo.toml`, `crates/`) is the start of the
 cross-platform core (issue #11): one `OsDriver` trait with a macOS and a Windows
 implementation, and shared logic above it. The macOS driver is ported from the Swift v0; the
-Windows driver is a stub. The Swift app above stays until the Rust app has replaced it.
+Windows driver is still mostly a stub (the global hotkey is implemented). The Swift app above
+stays until the Rust app has replaced it.
 Windows contributors: start with [docs/windows-driver.md](docs/windows-driver.md).
 
 Build and install the Rust app as `/Applications/Tweakie.app` (needs the Tauri CLI,
@@ -77,9 +78,10 @@ TWEAKIE_LIVE=1 cargo test -p tweakie-agent live   # real call via your Claude lo
 through the driver, capture before the panel shows, a floating panel that streams answers and
 keeps follow-ups in one conversation, and Settings. The model backends (Anthropic API over SSE,
 Claude Code headless) and the conversation history live in `tweakie-agent`; history is the same
-`history.json` the Swift app writes. While a driver is a stub, the panel shows what could not
-be captured and the tray's "Ask Tweakie" item opens it (the hotkey needs the driver). The API
-key is stored through the driver's secret storage; until that exists, set `ANTHROPIC_API_KEY`.
+`history.json` the Swift app writes. While capture on Windows is a stub, the panel shows what
+could not be captured; the global hotkey and the tray's "Ask Tweakie" item work on both
+platforms. The API key is stored through the driver's secret storage; until that exists on
+Windows, set `ANTHROPIC_API_KEY`.
 In debug builds, `TWEAKIE_SMOKE_QUESTION="..." cargo run -p tweakie-app` opens the panel, types
 the question and logs the result.
 

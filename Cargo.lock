@@ -4281,6 +4281,7 @@ name = "tweakie-driver-windows"
 version = "0.1.0"
 dependencies = [
  "tweakie-driver",
+ "windows",
 ]
 
 [[package]]
