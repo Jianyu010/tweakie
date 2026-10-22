@@ -1,0 +1,154 @@
+//! Cursor position and monitor geometry.
+//!
+//! Everything here reads physical pixels. The process switches to per-monitor DPI awareness v2 once
+//! ([`init_dpi`]), so `GetCursorPos` and `GetMonitorInfoW` agree with the pixels Windows.Graphics.
+//! Capture returns. Coordinates cross the driver boundary as fractions of the monitor's full rect,
+//! origin top-left, as the `OsDriver` contract requires.
+
+use std::mem::size_of;
+use std::sync::Once;
+
+use tweakie_driver::{CursorPosition, DisplayId, DriverError, Result};
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+/// Switch the process to per-monitor DPI awareness v2, once.
+///
+/// The Tauri app may already have set it through its manifest, and Windows rejects the call after a
+/// window exists. Failure therefore means "already configured" and is ignored, not an error.
+pub(crate) fn init_dpi() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: a process-wide setting with no arguments that can outlive this call.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    });
+}
+
+/// The cursor position on the monitor it is on.
+pub(crate) fn cursor() -> Result<CursorPosition> {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid out-pointer.
+    unsafe { GetCursorPos(&mut point) }
+        .map_err(|e| os("cursor", format!("GetCursorPos failed: {e}")))?;
+
+    // SAFETY: a plain point-to-monitor lookup; no borrowed state.
+    let mut monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    if monitor.0.is_null() {
+        // SAFETY: as above; the primary monitor always exists in an interactive session.
+        monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    }
+    let info = monitor_info(monitor).ok_or_else(|| {
+        os(
+            "cursor",
+            "could not read the monitor under the cursor".into(),
+        )
+    })?;
+    let (x, y) = normalize(point, info.rcMonitor);
+
+    Ok(CursorPosition {
+        display: display_id(monitor),
+        x,
+        y,
+    })
+}
+
+/// The driver-facing id of a monitor. `HMONITOR` is stable for as long as the monitor is attached.
+pub(crate) fn display_id(monitor: HMONITOR) -> DisplayId {
+    DisplayId(monitor.0 as usize as u64)
+}
+
+/// The monitor's full rect in physical pixels (`rcMonitor`, not the work area).
+pub(crate) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is set as the API requires and `info` is a valid out-pointer.
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info)
+}
+
+/// Normalize `point` against `rect` to 0..=1 fractions, origin top-left, clamped to the monitor.
+///
+/// Split out so the arithmetic (including negative virtual coordinates on a left-hand monitor) is
+/// testable without a desktop.
+pub(crate) fn normalize(point: POINT, rect: RECT) -> (f64, f64) {
+    let fraction = |value: i32, origin: i32, length: i32| {
+        let length = f64::from(length);
+        if length > 0.0 {
+            ((f64::from(value) - f64::from(origin)) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    (
+        fraction(point.x, rect.left, rect.right - rect.left),
+        fraction(point.y, rect.top, rect.bottom - rect.top),
+    )
+}
+
+fn os(operation: &'static str, message: String) -> DriverError {
+    DriverError::Os { operation, message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn normalizes_against_the_monitor_rect() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert_eq!(normalize(POINT { x: 480, y: 540 }, monitor), (0.25, 0.5));
+        assert_eq!(normalize(POINT { x: 0, y: 0 }, monitor), (0.0, 0.0));
+        assert_eq!(normalize(POINT { x: 1920, y: 1080 }, monitor), (1.0, 1.0));
+    }
+
+    #[test]
+    fn handles_a_monitor_left_of_the_primary() {
+        let monitor = rect(-1920, 0, 0, 1080);
+        assert_eq!(normalize(POINT { x: -960, y: 540 }, monitor), (0.5, 0.5));
+    }
+
+    #[test]
+    fn clamps_points_outside_the_monitor() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert_eq!(normalize(POINT { x: -200, y: 2000 }, monitor), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_zero_sized_monitor_yields_zeros() {
+        assert_eq!(
+            normalize(POINT { x: 10, y: 10 }, rect(0, 0, 0, 0)),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    #[ignore = "needs an interactive desktop and a monitor"]
+    fn cursor_live() {
+        let cursor = cursor().expect("cursor");
+        println!("{cursor:?}");
+        assert!((0.0..=1.0).contains(&cursor.x));
+        assert!((0.0..=1.0).contains(&cursor.y));
+        assert_ne!(cursor.display.0, 0);
+    }
+}

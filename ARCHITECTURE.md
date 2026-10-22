@@ -123,6 +123,10 @@ history.
   status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,
   oldest first (`gate-queue.yml`). Both run on the trusted `tweakie-merge` runners (never on
   `tweakie-gate`, which runs PR code) and fetch their scripts from `main`, so no PR code judges or merges a PR; a draft or a `pr/hold` PR never merges.
+- The AI review is part of that gate (ADR-0005): once tier 1 passed, the gate dispatches
+  `opencode-review.yml` on `main`, which runs PPMA's tool-less OpenCode reviewer on the PR's diff
+  on hp-laptop's `opencode-review` runner. `merge-gate` goes green only on a clean review of the
+  head with every finding answered, or on a maintainer's `ready` override.
 
 ## 6. Permissions, in one table
 
@@ -202,6 +206,6 @@ inference and engines are not on this path yet.
   `OPENAI_API_KEY` are development fallbacks only. Base URLs and model ids are never read from
   the environment, so variables set for other tools cannot silently redirect Tweakie. Settings
   also offers a read-only “Test connection” probe of the provider's models endpoint.
-- **Windows driver.** Secret storage and the global hotkey are implemented. Capture (foreground
-  app, UI Automation, cursor, screenshot) is still `Unsupported`; `capture_context` records those
-  as notes and asks text-only.
+- **Windows driver.** Secret storage, the global hotkey, the focused app and the cursor are
+  implemented. UI Automation (selection, browser URL) and screenshots are still `Unsupported`;
+  `capture_context` records those as notes and asks without them.

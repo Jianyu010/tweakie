@@ -39,7 +39,7 @@
   </style>
 </head>
 <body>
-  <div id="panel">
+  <div id="panel" data-tauri-drag-region="deep">
     <div class="bar" data-tauri-drag-region>
       <span class="mark" data-tauri-drag-region><svg viewBox="0 0 16 16"><path d="M7 2.5 8.2 6 11.5 7.2 8.2 8.4 7 12 5.8 8.4 2.5 7.2 5.8 6Z"/><path d="M12.5 1.5v3M11 3h3M12.5 11v3M11 12.5h3"/></svg></span>
       <input id="question" autocomplete="off" spellcheck="false" placeholder="Ask about what's on your screen…">
@@ -48,9 +48,9 @@
       <button class="icon" id="close-btn" title="Close (Esc)"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
     </div>
     <div id="chip" class="muted" data-tauri-drag-region></div>
-    <ul id="notes" class="warn" hidden></ul>
-    <div id="history" hidden></div>
-    <div id="transcript" hidden></div>
+    <ul id="notes" class="warn" data-tauri-drag-region="false" hidden></ul>
+    <div id="history" data-tauri-drag-region="false" hidden></div>
+    <div id="transcript" data-tauri-drag-region="false" hidden></div>
   </div>
   <script src="markdown.js"></script>
   <script src="panel.js"></script>

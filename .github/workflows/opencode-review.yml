@@ -1,0 +1,66 @@
+# The AI review of a PR head (ADR-0005), ported from PPMA's opencode-review.yml.
+#
+# The gate starts it: once tier 1 passed on a member's PR head that has no review run yet,
+# scripts/ci_gate.py (gate-queue.yml's `auto`) dispatches this workflow on main with the PR and
+# head. Drafts, red PRs and PRs that change only docs outside docs/adr/ are never dispatched, so
+# they spend none of the LLM gateway's shared slots. A maintainer can also dispatch it by hand
+# (force re-reviews a commit that already has a review).
+#
+# Security model (self-hosted runner on hp-laptop, label `opencode-review`):
+# - workflow_dispatch on main runs THIS file from main; the gate counts only runs on main.
+# - Nothing from the PR is checked out or executed. The review script on hp-laptop
+#   ($OPENCODE_REVIEW_HOME/bin/review-pr, source of truth tools/opencode-review/ in PPMA) fetches
+#   the diff through the GitHub API as data and sends it to a tool-less OpenCode agent; its output
+#   is validated before it is posted as a COMMENT review with the head's marker.
+# - No third-party actions, no secrets, no ${{ }} expressions inside `run:`. Inputs reach the
+#   script only through env.
+# - The run-name carries the PR head: a dispatched run's own head is main, and the gate ties a
+#   review to the run that produced it through this name.
+name: OpenCode Review
+run-name: OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to review
+        required: true
+      sha:
+        description: The PR head commit this run reviews (the gate reads it from the run-name)
+        required: true
+      force:
+        description: Review again even if this commit was already reviewed
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: read # the reviewer reads the PR's linked Issues
+  pull-requests: write
+
+concurrency:
+  # One review per PR at a time; a dispatch for a newer head cancels the older run.
+  group: opencode-review-${{ github.repository }}-${{ inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, opencode-review]
+    timeout-minutes: 35
+    steps:
+      - name: Review with OpenCode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: workflow_dispatch
+          PR: ${{ inputs.pr }}
+          FORCE: ${{ inputs.force && '1' || '0' }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [ -z "${OPENCODE_REVIEW_HOME:-}" ] || [ ! -x "$OPENCODE_REVIEW_HOME/bin/review-pr" ]; then
+            echo "::error::This runner has no OpenCode review install (OPENCODE_REVIEW_HOME unset)"
+            exit 1
+          fi
+          exec python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
