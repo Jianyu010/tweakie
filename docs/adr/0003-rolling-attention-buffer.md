@@ -74,6 +74,8 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 - **Post tail**: if the user is still in Tweakie when the grace ends, the ask is sent without a
   tail. The first time focus leaves Tweakie after that, the Recorder records a 1.5 s tail, which
   is attached to the next follow-up turn of that conversation and dropped with it otherwise.
+- **Where each tail goes**: a return tail reaches the agent as the bundle's `return_tail`; a
+  post tail is the clip's `tail` on the follow-up turn.
 - **The grace is hidden**: the hunt and the agent session start at submit, alongside the grace.
   The question is sent once both the bundle is ready and the tail is settled, so the grace adds
   latency only when the hunt finishes in under 0.75 s; the Quick lane takes about 1–2 s. An ask a
@@ -96,7 +98,8 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 - **Pauses**: the buffer clears and stops while Secure Input is on (password fields), while the
   screen is locked or the Mac sleeps, and for apps on a user deny list. A tail obeys the same
   rules, so a password prompt that opens right after a question is not recorded. Private browser
-  windows are kept as events only, with the title redacted.
+  windows are kept as events only, with the title redacted; in a tail too, so a return to a
+  private window yields no frames and a focus target without its title.
 - **Consent and control**: off until the user turns it on (offered at onboarding), with a
   menu-bar indicator while it records and a one-click pause. The copy says it includes the moment
   right after the user asks. With it off, Tweakie falls back to today's on-demand capture at the
@@ -116,8 +119,9 @@ windows. The buffer is never written to disk."
   can check its guess against where the user went back to.
 - A watched ask pays the 0.75 s grace only when its hunt is faster than that; that needs a
   measurement once the Runtime runs it. If it shows, the grace is the first thing to shorten.
-- The return window is logged even when it comes too late for the ask it follows. Comparing it
-  with the referent Attention chose gives a local, on-device measure of attention accuracy.
+- The return window is kept in memory as a post tail even when it comes too late for the ask it
+  follows. Comparing it there with the referent Attention chose gives an on-device measure of
+  attention accuracy; only the aggregate count may be kept, never the tail's frames or titles.
 - The Recorder costs CPU, GPU and memory all the time it is on; its budget (frame rate,
   resolution, tier lengths) must hold on a laptop on battery, and is measured before it ships.
 - The driver needs ScreenCaptureKit streams per display, workspace and AX focus notifications and

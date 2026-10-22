@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AttentionClip, Budget, Evidence, Issue, TraceEvent};
+use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, TraceEvent};
 
 /// What the Runtime asks the Hunter for: the question and the clip taken before any Tweakie UI
 /// appeared.
@@ -35,6 +35,9 @@ pub struct HuntStep {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextBundle {
     pub evidence: Vec<Evidence>,
+    /// Where the user went right after asking (ADR-0003): set by the Runtime when the tail
+    /// settles, after the hunt; the Agent Bridge renders it as its own labelled block.
+    pub return_tail: Option<AttentionTail>,
 }
 
 /// What `hunt` and `expand` return: partial results plus issues, never a hard failure.

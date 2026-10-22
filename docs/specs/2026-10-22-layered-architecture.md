@@ -19,7 +19,10 @@ things on screen. The thinking stays with the agent backend (Claude Code, Codex,
 API, any MCP client): Tweakie owns context and hands.
 
 1. **Attention.** A rolling, in-memory buffer of the last seconds to minutes (frames plus an event
-   track), and the window the user goes back to after asking, are turned into a report of what the user was looking at and what "this" refers to. One
+   track) is turned into a report of what the user was looking at and what "this" refers to; on a
+   follow-up it also sees where the user went after the previous answer (a post tail). Where the
+   user goes right after asking (a return tail) arrives while the hunt runs, so it is not hunted:
+   it reaches the agent as its own labelled block beside the bundle (§5, ADR-0003). One
    screenshot of the frontmost window is not enough: the last click may have been incidental, and
    five Safari windows look alike.
 2. **Strategy.** A model turns the attention report and the question into a hunt plan, choosing
@@ -171,14 +174,14 @@ ActionOutcome::NeedsConfirmation(ticket)
    (§7) and calls `Hunter::hunt` on the clip (Attention → Strategist → Executor → Assembler), all
    at once. The clip carries a post tail from the previous turn, if any, so Attention sees it.
 3. At the same time the Runtime settles the tail (ADR-0003): if focus leaves Tweakie within
-   0.75 s of submit, it calls `Recorder::tail` (1.5 s from leaving) and sets the result as the
-   clip's return tail; otherwise there is none, and the first later leave is recorded as a post
+   0.75 s of submit, it calls `Recorder::tail` (1.5 s from leaving) on a blocking task, so the
+   hunt keeps running; otherwise there is none, and the first later leave is recorded as a post
    tail for the next follow-up turn.
 4. The question is sent once **both** the bundle is ready and the tail is settled (the grace
    passed with no leave, or the tail was recorded). The grace runs alongside the hunt, so in the
    Quick lane (about 1–2 s) and the Deep lane it adds no wait. The hunt does not wait for a return
-   tail and Attention is not re-run: the turn carries the return tail beside the bundle, and the
-   Agent Bridge renders it as its own labelled block, "where the user went after asking" (the
+   tail and Attention is not re-run: the Runtime sets the tail as the bundle's `return_tail`, and
+   the Agent Bridge renders it as its own labelled block, "where the user went after asking" (the
    focus target as text plus the tail's last frame).
 5. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
    Tweaker, each with what is left of the session budget.

@@ -18,9 +18,9 @@ pub struct AttentionClip {
     /// Dense and sparse frames of the before part, oldest first.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
-    /// Set by the Runtime, never the Recorder: a post tail before the follow-up turn's hunt (so
-    /// Attention sees it), or a return tail after this turn's hunt started (sent beside the
-    /// bundle, not re-hunted). ADR-0003, spec §5.
+    /// A post tail from the previous turn, set by the Runtime before this turn's hunt so
+    /// Attention sees it. A return tail goes in `ContextBundle::return_tail` instead (ADR-0003,
+    /// spec §5).
     pub tail: Option<AttentionTail>,
     pub issues: Vec<Issue>,
 }
@@ -32,6 +32,7 @@ pub struct AttentionTail {
     pub left_at: SystemTime,
     /// The window focus went to when it left Tweakie, when known.
     pub returned_to: Option<FocusTarget>,
+    /// Empty when focus went to a private browser window or a denied app (ADR-0003, Privacy).
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
     pub issues: Vec<Issue>,
@@ -49,6 +50,7 @@ pub enum TailKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FocusTarget {
     pub app: Option<String>,
+    /// `None` for a private browser window: its title is never recorded.
     pub window_title: Option<String>,
     /// The accessibility element that took focus, when known.
     pub element: Option<String>,
