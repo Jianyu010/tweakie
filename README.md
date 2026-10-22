@@ -107,7 +107,8 @@ crates/                   # Rust workspace, layered (ARCHITECTURE.md §7): tweak
                           #   tweakie-driver-{macos,windows}, tweakie-store (history),
                           #   tweakie-probe, tweakie-agent-bridge (model backends),
                           #   tweakie-runtime (the panel session), tweakie-app (Tauri shell, ui/)
-                          #   facades only so far: tweakie-{guard,recorder,inference,engines}
+                          #   facades only so far: tweakie-{guard,recorder,inference,engines,
+                          #   hunter,tweaker}
 docs/idea.md              # product idea and roadmap
 docs/windows-driver.md    # guide for implementing the Windows driver
 ```
