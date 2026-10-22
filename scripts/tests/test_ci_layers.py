@@ -6,7 +6,16 @@ from pathlib import Path
 
 import pytest
 
-from scripts.ci_layers import ROOT, check, load_manifests, main
+from scripts.ci_layers import (
+    ROOT,
+    check,
+    check_facades,
+    crate_dirs,
+    facade_problems,
+    load_manifests,
+    main,
+    needs_facade,
+)
 
 
 def manifest(name: str, **tables: dict) -> dict:
@@ -23,6 +32,7 @@ def dep(*names: str) -> dict:
 
 def test_the_repo_passes() -> None:
     assert check(load_manifests(ROOT / "crates")) == []
+    assert check_facades(ROOT / "crates", crate_dirs(ROOT / "crates")) == []
 
 
 @pytest.mark.parametrize(
@@ -112,14 +122,71 @@ def test_a_crate_without_a_layer_fails() -> None:
     assert errors == ["tweakie-misc has no layer: add it to LAYERS in scripts/ci_layers.py"]
 
 
+@pytest.mark.parametrize(
+    ("crate", "needs"),
+    [
+        ("tweakie-hunter", True),
+        ("tweakie-store", True),
+        ("tweakie-tool-youtube", True),
+        ("tweakie-runtime", True),
+        ("tweakie-driver", False),
+        ("tweakie-driver-macos", False),
+        ("tweakie-contracts", False),
+        ("tweakie-common", False),
+        ("tweakie-app", False),
+        ("tweakie-probe", False),
+    ],
+)
+def test_which_crates_are_facades(crate: str, needs: bool) -> None:
+    assert needs_facade(crate) is needs
+
+
+def test_a_facade_lib_passes() -> None:
+    lib = "//! Docs.\n\npub mod api;\n\nmod ports;\npub(crate) mod stage;\n"
+    assert facade_problems("tweakie-hunter", lib) == []
+
+
+@pytest.mark.parametrize(
+    "item",
+    ["pub mod ports;", "pub use ports::Ports;", "pub fn hunt() {}", "pub struct Hunter;"],
+)
+def test_a_second_public_item_fails(item: str) -> None:
+    problems = facade_problems("tweakie-hunter", f"pub mod api;\n{item}\n")
+    assert len(problems) == 1 and f"`{item}`" in problems[0]
+
+
+def test_a_crate_without_api_fails() -> None:
+    assert facade_problems("tweakie-hunter", "mod inner;\n") == [
+        "tweakie-hunter: src/lib.rs has no `pub mod api;` facade"
+    ]
+
+
+def test_nested_pub_items_are_not_top_level() -> None:
+    lib = "pub mod api;\nmod inner {\n    pub fn helper() {}\n}\n"
+    assert facade_problems("tweakie-hunter", lib) == []
+
+
+def test_main_checks_facades_on_disk(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    crate = tmp_path / "tweakie-guard"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text('[package]\nname = "tweakie-guard"\n')
+    (crate / "src" / "lib.rs").write_text("pub mod api;\npub mod grants;\n")
+    assert main(["--crates", str(tmp_path)]) == 1
+    assert "tweakie-guard: `pub mod grants;`" in capsys.readouterr().err
+
+    (crate / "src" / "lib.rs").write_text("pub mod api;\nmod grants;\n")
+    assert main(["--crates", str(tmp_path)]) == 0
+
+
 def test_main_reads_manifests_from_disk(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
     for name, body in {
         "tweakie-common": "",
         "tweakie-runtime": "[dependencies]\ntweakie-common.workspace = true\n",
         "tweakie-store": '[dev-dependencies]\ntweakie-runtime = { path = "../tweakie-runtime" }\n',
     }.items():
-        (tmp_path / name).mkdir()
+        (tmp_path / name / "src").mkdir(parents=True)
         (tmp_path / name / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n{body}')
+        (tmp_path / name / "src" / "lib.rs").write_text("pub mod api;\n")
     assert main(["--crates", str(tmp_path)]) == 1
     assert "tweakie-store (L1) depends on tweakie-runtime (L4)" in capsys.readouterr().err
 

@@ -1,9 +1,11 @@
 # Tweakie architecture
 
-The target design — components, boundaries, the "job" mode and the per-app adapters — is being
-worked out in issue #27. This file describes the code on `main` today: a v0 scaffold, one agent at
-a time, screenshots plus basic metadata for context. `docs/idea.md` is the product idea and
-roadmap; ADRs in `docs/adr/` hold decisions.
+This file describes the code on `main` today. §1–§6 are the Swift app (`Sources/`), the macOS v0:
+one agent at a time, screenshots plus basic metadata for context. §7 is the Rust workspace
+(`crates/`), the cross-platform core and Tauri app that will replace it, laid out by the layered
+design in `docs/specs/2026-10-22-layered-architecture.md` (the target, including what is not built
+yet). `docs/idea.md` is the product idea and roadmap; ADRs in `docs/adr/` hold decisions;
+AGENTS.md §6.2 is the working guide for the Rust code.
 
 ## 1. Targets
 
@@ -110,9 +112,13 @@ history.
 - `scripts/ci_autolabel.py` labels a new issue from `LABELING.md` with the model gateway;
   `scripts/sync-labels.sh` syncs the manifest to GitHub. `scripts/ci_hygiene.py` checks a PR's
   linked issue and Conventional Commit title. Their tests are in `scripts/tests/`.
-- `make check` (the scripts tests) is exactly what `ci.yml` runs on the self-hosted `tweakie-gate`
-  runner; there is no Swift toolchain there, so the Swift build is checked on a Mac with
-  `make check-mac` (ADR-0001).
+- `scripts/ci_layers.py` is the Rust layer and facade check (§7); it reads the crate manifests and
+  `lib.rs` files, so it needs no Rust toolchain.
+- `make check` (the scripts tests and the layer check) is exactly what `ci.yml` runs on the
+  self-hosted `tweakie-gate` runner. `rust.yml` runs `cargo fmt`, clippy and `cargo test` on Linux
+  and clippy for the Windows and macOS targets, but cannot build `tweakie-app` for Linux or macOS.
+  There is no Swift toolchain there either, so `make check-mac` on a Mac (`check`, `make rust`,
+  `make swift`) is the full build (ADR-0001).
 - The merge gate is a second layer (ADR-0002): `scripts/ci_gate.py` posts the `merge-gate` commit
   status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,
   oldest first (`gate-queue.yml`). Both run on the trusted `tweakie-merge` runners (never on
@@ -128,12 +134,37 @@ history.
 
 ## 7. The Rust workspace (crates/)
 
-The cross-platform core (issue #11) is being restructured into the layered layout of #50
-(`docs/specs/2026-10-22-layered-architecture.md`, issue #53). Dependencies point down only:
-`scripts/ci_layers.py` reads every `crates/*/Cargo.toml` (no cargo needed) and `make check`
-fails on a dependency on a crate beside or above it. Same-layer exceptions: `tweakie-contracts`
-uses `tweakie-common`, and a platform crate uses the interface it implements
-(`tweakie-driver-*` → `tweakie-driver`). `tweakie-hunter` may never depend on `tweakie-engines`.
+The cross-platform core (issue #11) is laid out as the layered design of #50
+(`docs/specs/2026-10-22-layered-architecture.md`; built in #53). One crate per box, six layers:
+
+```
+L5 edges        tweakie-app (Tauri) · tweakie-probe · tweakie-mcp-server (not created yet)
+L4 runtime      tweakie-runtime
+L3 components   tweakie-hunter · tweakie-agent-bridge · tweakie-tweaker
+L2 capabilities tweakie-recorder · tweakie-tools · tweakie-inference · tweakie-engines
+L1 foundation   tweakie-driver (+ -macos, -windows) · tweakie-guard · tweakie-store
+L0 shared       tweakie-contracts · tweakie-common
+```
+
+Rules, each enforced by `make check` (`scripts/ci_layers.py`) or review (AGENTS.md §6.2):
+
+- **Downward only.** A crate depends only on crates in lower layers, in every dependency table.
+  Same-layer exceptions: `tweakie-contracts` → `tweakie-common`, and an implementation over its
+  interface (`tweakie-driver-*` → `tweakie-driver`, `tweakie-tool-*` → `tweakie-tools`).
+  `tweakie-hunter` never depends on `tweakie-engines`. A crate with no layer fails the check.
+- **One facade.** Every crate in L1–L4 except the driver crates exposes only `pub mod api;`;
+  other crates import `tweakie_<crate>::api::…`.
+- **Ports.** The L3 components take their L2 pieces as `ports` traits; only the runtime and the
+  app binary name concrete types.
+- **Errors are notes.** Partial results plus `Issue`s; an unbuilt method returns
+  `Issue::unsupported(..)`.
+
+The ask flow today: the hotkey or the tray calls `ask` (`tweakie-app/src/main.rs`), which runs
+`tweakie_tools::api::capture_context` *before* showing the panel and resets the runtime's
+`Session` with the `ContextPacket`. `submit` builds an `AskRequest` from the session, streams it
+through the selected `AgentProvider` (`tweakie-agent-bridge`), and saves the finished
+conversation to `ConversationStore` (`tweakie-store`). Hunter, Tweaker, Guard, Recorder,
+inference and engines are not on this path yet.
 
 | Layer | Crate | Holds today |
 |---|---|---|
