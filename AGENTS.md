@@ -146,8 +146,8 @@ Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are bil
 `tweakie-gate` runs PR code (`ci.yml`, `rust.yml`, `hygiene.yml`, the label bots), and the trusted
 `tweakie-merge` runners run only the gate and merger (`gate.yml`, `gate-queue.yml`), which hold
 write tokens and never run PR code (ADR-0002), and the `opencode-review` runner runs PPMA's
-tool-less OpenCode reviewer on a PR's diff (ADR-0003). None has a Swift toolchain or Windows, so
-platform evidence comes from the author (§10, ADR-0003).
+tool-less OpenCode reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so
+platform evidence comes from the author (§10, ADR-0005).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`.
 - `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue and a Conventional Commit
@@ -160,10 +160,10 @@ platform evidence comes from the author (§10, ADR-0003).
   posts the `merge-gate` commit status pending on a new PR, on new commits and on a base change,
   and re-judges the automatic route on a draft conversion, a ready-for-review or a `pr/hold`
   change. A maintainer's `ready` label turns the gate green without the AI review when tier 1
-  passed; any new push or edit removes it (ADR-0003). No PR code runs here (ADR-0002).
+  passed; any new push or edit removes it (ADR-0005). No PR code runs here (ADR-0002).
 - `opencode-review.yml` — the AI review of one PR head, dispatched on `main` by the gate once tier
   1 passed on a member's PR (never on drafts, red PRs, or PRs changing only `docs/` outside
-  `docs/adr/`). It posts a COMMENT review with a verdict and numbered findings (ADR-0003).
+  `docs/adr/`). It posts a COMMENT review with a verdict and numbered findings (ADR-0005).
 - `gate-queue.yml` — the `revoke`, `auto` and `merge` jobs that follow a tier-1 run, plus a
   15-minute sweep and a dispatch from `main`. `revoke` fails `merge-gate` after a tier-1 run ends
   without success; `auto` posts success when every required tier-1 check (`check,hygiene`) passed
@@ -194,9 +194,9 @@ platform evidence comes from the author (§10, ADR-0003).
 - **Issue first, PR next.** New work starts as an issue; every PR links one (`Closes #n`).
 - Conventional Commits: `type(scope): summary`, types `feat|fix|docs|refactor|test|ci|chore`.
 - Small PRs, one concern each. Open as a draft; mark it ready for review only when it may merge,
-  because a non-draft PR merges by itself once tier 1 and the AI review pass (ADR-0002, ADR-0003).
+  because a non-draft PR merges by itself once tier 1 and the AI review pass (ADR-0002, ADR-0005).
   Add the `pr/hold` label to stop the merger.
-- Platform evidence before ready (ADR-0003): `make check-mac` on a Mac when the PR touches
+- Platform evidence before ready (ADR-0005): `make check-mac` on a Mac when the PR touches
   `Sources/`, `Tests/`, `Package.swift` or `crates/tweakie-driver-macos`; the `tweakie-probe` output
   from Windows in the PR body when it touches `crates/tweakie-driver-windows`; neither otherwise.
   Without the platform, say "not run" in the PR and ask a maintainer, who runs it or adds `ready`.

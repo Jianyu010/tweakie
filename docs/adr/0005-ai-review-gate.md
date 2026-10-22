@@ -1,4 +1,4 @@
-# ADR-0003: The AI review gates the automatic merge
+# ADR-0005: The AI review gates the automatic merge
 
 - Status: Accepted
 - Date: 2026-10-22

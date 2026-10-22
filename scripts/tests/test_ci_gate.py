@@ -720,7 +720,7 @@ def test_no_api_call_is_made_after_the_deadline() -> None:
         gh.call("GET", "/pulls/7")
 
 
-# --- the AI review (ADR-0003) ----------------------------------------------------------------
+# --- the AI review (ADR-0005) ----------------------------------------------------------------
 
 
 def _ledger(*findings: tuple[str, str]) -> str:

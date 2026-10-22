@@ -15,7 +15,7 @@ REST API with the workflow's ``GITHUB_TOKEN``.
   ``merge-gate`` goes pending on the head and a failed tier-1 check is put back on top;
 - **draft conversion, ready for review, or a ``pr/hold`` change**: the PR is judged again
   (``auto``);
-- **``ready`` added** (the maintainer override, ADR-0003): accepted only when the person who added
+- **``ready`` added** (the maintainer override, ADR-0005): accepted only when the person who added
   it is a maintainer (repository role ``admin`` or ``maintain``), the PR is not a draft, merges
   cleanly and every tier-1 check passed on the head. Accepted, ``merge-gate`` goes green without
   the AI review; otherwise the label is removed and the reason commented. ``ready`` removed hands
@@ -32,7 +32,7 @@ has no ``pr/hold`` label, does not conflict with its base, and no other open PR 
 Anything missing keeps the gate pending (fail closed). A PR that changes only files under
 ``docs/`` outside ``docs/adr/`` needs no review (``review_exempt``).
 
-The review is started by the gate, not by the PR (ADR-0003): once tier 1 passed on a head that
+The review is started by the gate, not by the PR (ADR-0005): once tier 1 passed on a head that
 has no review run yet, ``auto`` dispatches main's ``opencode-review.yml`` for it, so drafts and red
 PRs spend none of the gateway's shared slots. Only a member's PR is dispatched; anyone else's
 needs a maintainer's ``ready``. A review counts only when ``github-actions[bot]`` posted it with the

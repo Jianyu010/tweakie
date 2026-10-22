@@ -107,7 +107,7 @@ labels describe state.
 |---|---|---|
 | `pr/needs-human` | Auto-fix | Auto-fix gave up (N attempts or unresolvable conflict); the agent loop stops |
 | `pr/hold` | Humans only | Auto-merge must not merge, even if green |
-| `ready` | Maintainers only | Override the AI review: the gate goes green once tier 1 passed; removed on any push or edit (ADR-0003) |
+| `ready` | Maintainers only | Override the AI review: the gate goes green once tier 1 passed; removed on any push or edit (ADR-0005) |
 
 ## Rules for agents
 

@@ -10,7 +10,7 @@
 #   every required check passed on that head, the OpenCode review of that head is clean with every
 #   finding answered, the PR is not a draft, has no `pr/hold`, does not conflict and no other open
 #   PR shares the head; otherwise it stays pending. When only the review is missing, auto dispatches
-#   it (opencode-review.yml on main, ADR-0003), and the review run's completion wakes auto again.
+#   it (opencode-review.yml on main, ADR-0005), and the review run's completion wakes auto again.
 #   gate.yml re-evaluates it on a `pr/hold` change or a draft conversion. A manual dispatch from
 #   main and the scheduled sweep are the fallbacks; the sweep also re-runs a review run that ended
 #   without a review and notices answers to review findings.

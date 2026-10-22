@@ -1,4 +1,4 @@
-# The AI review of a PR head (ADR-0003), ported from PPMA's opencode-review.yml.
+# The AI review of a PR head (ADR-0005), ported from PPMA's opencode-review.yml.
 #
 # The gate starts it: once tier 1 passed on a member's PR head that has no review run yet,
 # scripts/ci_gate.py (gate-queue.yml's `auto`) dispatches this workflow on main with the PR and

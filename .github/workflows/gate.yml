@@ -11,7 +11,7 @@
 # - guard: a new PR starts with `merge-gate` pending; new commits and base edits reset it; a draft
 #   conversion, a ready-for-review or a `pr/hold` change re-evaluates the automatic route, which may
 #   dispatch the AI review (opencode-review.yml); a maintainer's `ready` passes the gate without
-#   the review, and any later push or edit removes it (scripts/ci_gate.py, ADR-0003).
+#   the review, and any later push or edit removes it (scripts/ci_gate.py, ADR-0005).
 # When this run ends, gate-queue.yml's merger runs.
 name: Gate
 

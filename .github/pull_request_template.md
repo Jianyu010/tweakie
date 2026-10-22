@@ -6,7 +6,7 @@ Closes #<!-- issue number: issue first, PR next (AGENTS.md §10) -->
 
 ## Checklist
 
-- [ ] Platform evidence (ADR-0003; CI is Linux only): `make check-mac` passes on a Mac if this
+- [ ] Platform evidence (ADR-0005; CI is Linux only): `make check-mac` passes on a Mac if this
   touches `Sources/`, `Tests/`, `Package.swift` or `crates/tweakie-driver-macos`; `tweakie-probe`
   output from Windows is below if it touches `crates/tweakie-driver-windows`; otherwise n/a.
   Not run? Say so and ask a maintainer.

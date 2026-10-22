@@ -4306,6 +4306,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tweakie-hunter"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tweakie-common",
+ "tweakie-contracts",
+]
+
+[[package]]
 name = "tweakie-inference"
 version = "0.1.0"
 dependencies = [
@@ -4357,6 +4366,15 @@ version = "0.1.0"
 dependencies = [
  "tweakie-contracts",
  "tweakie-driver",
+]
+
+[[package]]
+name = "tweakie-tweaker"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tweakie-common",
+ "tweakie-contracts",
 ]
 
 [[package]]
