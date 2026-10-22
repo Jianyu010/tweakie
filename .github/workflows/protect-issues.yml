@@ -1,0 +1,62 @@
+# Protected issues (.github/protected-issues.txt, e.g. the pinned use case reservoir #81) never
+# stay closed: when one closes, this reopens it and comments on who or what closed it. PR hygiene
+# (scripts/ci_hygiene.py) already fails a PR that would close one; this catches the rest (a
+# commit message, a PR that merged anyway, a click). The list is read from main through the
+# contents API, so a branch cannot change it. Runs no repo code. Reopening with GITHUB_TOKEN
+# starts no workflow, so this cannot retrigger itself.
+name: Protect issues
+
+on:
+  issues:
+    types: [closed]
+
+permissions:
+  contents: read # the protected list on main (the repo is private)
+  issues: write
+
+concurrency:
+  group: protect-issues-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  reopen:
+    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const number = context.payload.issue.number;
+            const {data: file} = await github.rest.repos.getContent({owner, repo,
+              path: '.github/protected-issues.txt', ref: context.payload.repository.default_branch});
+            const protectedIssues = Buffer.from(file.content, 'base64').toString('utf8')
+              .split('\n').map(l => l.split('#')[0].trim()).filter(Boolean).map(Number);
+            if (!protectedIssues.includes(number)) {
+              core.info(`#${number} is not protected`);
+              return;
+            }
+
+            // Who closed it, and through what: a PR, a commit, or by hand.
+            const actor = context.payload.sender?.login || 'someone';
+            let via = '';
+            try {
+              const q = `query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) { issue(number: $number) {
+                  timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent {
+                    closer { __typename
+                      ... on PullRequest { number }
+                      ... on Commit { oid } } } } } } } }`;
+              const r = await github.graphql(q, {owner, repo, number});
+              const closer = r.repository.issue.timelineItems.nodes[0]?.closer;
+              if (closer?.__typename === 'PullRequest') via = ` by merging #${closer.number}`;
+              if (closer?.__typename === 'Commit') via = ` through commit ${closer.oid}`;
+            } catch (e) {
+              core.warning(`could not read the closing event: ${e.message}`);
+            }
+
+            await github.rest.issues.update({owner, repo, issue_number: number, state: 'open'});
+            await github.rest.issues.createComment({owner, repo, issue_number: number, body:
+              `@${actor} closed this issue${via}, so it was reopened: it is protected and must ` +
+              'stay open (`.github/protected-issues.txt`). To mention it from a PR or commit, ' +
+              `write \`Refs #${number}\`, never a closing keyword (close/fix/resolve).`});

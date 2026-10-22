@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.ci_hygiene import check, pr_files
+from scripts.ci_hygiene import check, pr_files, protected_issues
 
 GOOD_TITLE = "feat(core): a new provider"
 GOOD_BODY = "Closes #92\n\nWhat and why."
@@ -80,3 +80,51 @@ def test_pr_files_reads_every_page_and_both_names_of_a_rename() -> None:
     files = pr_files(7, pages.__getitem__, "https://api.example/", "o/r")
     assert files == ["docs/a.md", "ci/new.yml", ".github/old.yml"]
     assert check(GOOD_TITLE, GOOD_BODY, files).warnings  # the renamed workflow still warns
+
+
+PROTECTED = frozenset({81})
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Closes #92\nCloses #81",
+        "Closes #92, fixes #81",
+        "Closes #92\nRESOLVED: #81",
+        "Closes #92\nclosed Jianyu010/tweakie#81",
+        "Closes #92\nFix https://github.com/Jianyu010/tweakie/issues/81",
+    ],
+)
+def test_a_closing_keyword_on_a_protected_issue_fails(body: str) -> None:
+    errors = check(GOOD_TITLE, body, [], PROTECTED).errors
+    assert len(errors) == 1
+    assert "would close #81" in errors[0] and "`Refs #81`" in errors[0]
+
+
+def test_a_closing_keyword_in_the_title_fails() -> None:
+    errors = check("fix(ci): fixes #81", GOOD_BODY, [], PROTECTED).errors
+    assert any("would close #81" in e for e in errors)
+
+
+@pytest.mark.parametrize(
+    "body", ["Closes #92\nRefs #81", "Closes #92\nPart of #81", "Closes #810", "Closes #92 #81"]
+)
+def test_other_mentions_of_a_protected_issue_pass(body: str) -> None:
+    assert check(GOOD_TITLE, body, [], PROTECTED).errors == []
+
+
+@pytest.mark.parametrize("body", ["Refs #81", "Closes #81"])
+def test_a_link_to_a_protected_issue_alone_is_no_issue_link(body: str) -> None:
+    errors = check(GOOD_TITLE, body, [], PROTECTED).errors
+    assert any("links no issue" in e for e in errors)
+
+
+def test_the_protected_list_is_read_from_its_file(tmp_path) -> None:
+    path = tmp_path / "protected.txt"
+    path.write_text("# comment\n81 # reservoir\n\n  7\n", encoding="utf-8")
+    assert protected_issues(path) == {81, 7}
+    assert protected_issues(tmp_path / "missing.txt") == frozenset()
+
+
+def test_the_repo_protects_the_use_case_reservoir() -> None:
+    assert 81 in protected_issues()

@@ -227,12 +227,15 @@ platform evidence comes from the author (§10, ADR-0005).
 - `rust.yml` — on PRs and pushes that touch `Cargo.*` or `crates/**`: `cargo fmt --check`, clippy
   with `-D warnings` and `cargo test` on Linux (without `tweakie-app`, which needs GTK there), and
   clippy for the Windows and macOS targets (type-check only; `tweakie-app` only for Windows).
-- `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue and a Conventional Commit
-  title. Reproduce locally with `make hygiene`.
+- `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue, a Conventional Commit
+  title, and no closing keyword on a protected issue (`.github/protected-issues.txt`, e.g. #81).
+  Reproduce locally with `make hygiene`.
 - `label-lint.yml` — issue labels must meet `LABELING.md` (>=1 `type/*` and `source/*`, exactly
   one `priority/*`); a violation adds `status/triage`.
 - `auto-label.yml` — labels a new issue with the model gateway; repository variable
   `AUTOLABEL_MODE=off` disables it.
+- `protect-issues.yml` — reopens a protected issue (`.github/protected-issues.txt` on `main`)
+  that closes anyway, and comments on who or what closed it.
 - `gate.yml` — `pull_request_target`, one `guard` job running `main`'s `scripts/ci_gate.py`: it
   posts the `merge-gate` commit status pending on a new PR, on new commits and on a base change,
   and re-judges the automatic route on a draft conversion, a ready-for-review or a `pr/hold`
@@ -264,6 +267,7 @@ platform evidence comes from the author (§10, ADR-0005).
 | rust: test | a Rust test fails | fix it; `cargo test --workspace` |
 | hygiene: issue link | the PR body has no `Closes #n` | edit the PR body |
 | hygiene: title | the title is not a Conventional Commit | edit the title |
+| hygiene: protected issue | the title or body says `Closes`/`Fixes`/`Resolves` (any form) on a protected issue such as #81, or links only protected issues | write `Refs #81` instead, and add `Closes #n` for the PR's own issue |
 | label lint | a required label axis is missing | add the label |
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
 | merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |

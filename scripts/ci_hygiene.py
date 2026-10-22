@@ -2,7 +2,10 @@
 list must keep. Standard library only.
 
 Errors (fail the check):
-- the PR body links no issue (``Closes #n`` / ``Fixes owner/repo#n``): issue first, PR next;
+- the PR body links no issue (``Closes #n`` / ``Fixes owner/repo#n``): issue first, PR next.
+  A link to a protected issue does not count;
+- the title or body would close a protected issue (``.github/protected-issues.txt``, e.g. the
+  pinned #81): GitHub closes it when the PR merges, so write ``Refs #n`` instead;
 - the title is not a Conventional Commit (``type(scope): summary``, AGENTS.md §10).
 
 Warnings (shown on the PR, never fail):
@@ -39,6 +42,13 @@ ISSUE_LINK = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of|refs?)\s+(?:[\w.-]+/[\w.-]+)?#\d+",
     re.IGNORECASE,
 )
+# GitHub's closing keywords (an optional colon, then #n, owner/repo#n or the issue's URL).
+CLOSING = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+"
+    r"(?:https?://github\.com/[\w.-]+/[\w.-]+/issues/|(?:[\w.-]+/[\w.-]+)?#)(\d+)\b",
+    re.IGNORECASE,
+)
+PROTECTED_FILE = ROOT / ".github" / "protected-issues.txt"
 TITLE = re.compile(
     r"^(?:feat|fix|docs|refactor|test|ci|chore)"
     r"(?:\([a-z0-9][a-z0-9,/._-]*\))?!?: \S.*$"
@@ -57,6 +67,15 @@ PER_PAGE = 100
 _NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
+def protected_issues(path: Path = PROTECTED_FILE) -> frozenset[int]:
+    """The issue numbers that must stay open: one per line, ``#`` starts a comment."""
+    if not path.exists():
+        return frozenset()
+    text = path.read_text(encoding="utf-8")
+    lines = (line.split("#", 1)[0].strip() for line in text.splitlines())
+    return frozenset(int(line) for line in lines if line)
+
+
 @dataclass
 class Report:
     """What the hygiene check found."""
@@ -65,12 +84,26 @@ class Report:
     warnings: list[str] = field(default_factory=list)
 
 
-def check(title: str, body: str, changed: list[str]) -> Report:
+def check(
+    title: str, body: str, changed: list[str], protected: frozenset[int] | None = None
+) -> Report:
     """Apply every rule to one PR's title, body and changed paths."""
+    protected = protected_issues() if protected is None else protected
     report = Report()
-    if not ISSUE_LINK.search(body or ""):
+    links = (int(m.group(0).rsplit("#", 1)[1]) for m in ISSUE_LINK.finditer(body or ""))
+    if not any(n not in protected for n in links):
         report.errors.append(
             "The PR body links no issue. Add `Closes #n` (or `Part of #n`): issue first, PR next."
+            + (" A link to a protected issue does not count." if protected else "")
+        )
+    closing = sorted(
+        {int(m.group(1)) for m in CLOSING.finditer(f"{title}\n{body or ''}")} & protected
+    )
+    for number in closing:
+        report.errors.append(
+            f"The PR would close #{number}, which must stay open "
+            f"(`.github/protected-issues.txt`). Write `Refs #{number}` instead of a closing "
+            "keyword (close/fix/resolve) before it."
         )
     if not TITLE.match(title.strip()):
         report.errors.append(
