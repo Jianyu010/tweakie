@@ -189,16 +189,42 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         eprintln!("tweakie: no vibrancy: {e}");
     }
     let handle = app.clone();
+    let panel = window.clone();
     window.on_window_event(move |event| {
         // Clicking anywhere outside the panel dismisses it, like Spotlight, unless an answer is
-        // still coming: then it stays on screen until the user closes it.
+        // still coming: then it stays on screen until the user closes it. A click inside can
+        // still move focus off the webview (the native drag loop does), so only dismiss when
+        // the cursor actually left the panel.
         if let WindowEvent::Focused(false) = event
+            && !cursor_over_window(&panel)
             && !lock(&handle.state::<App>().session).is_busy()
         {
             hide_panel(&handle);
         }
     });
     Ok(window)
+}
+
+/// Whether the cursor is inside the window's outer rect, in physical pixels.
+fn cursor_over_window(window: &WebviewWindow) -> bool {
+    match (
+        window.cursor_position(),
+        window.outer_position(),
+        window.outer_size(),
+    ) {
+        (Ok(cursor), Ok(position), Ok(size)) => inside_rect(
+            (cursor.x, cursor.y),
+            (position.x, position.y),
+            (size.width, size.height),
+        ),
+        _ => false,
+    }
+}
+
+fn inside_rect(cursor: (f64, f64), origin: (i32, i32), size: (u32, u32)) -> bool {
+    let (x, y) = cursor;
+    let (left, top) = (f64::from(origin.0), f64::from(origin.1));
+    x >= left && x < left + f64::from(size.0) && y >= top && y < top + f64::from(size.1)
 }
 
 fn show_panel(app: &AppHandle) {
@@ -399,4 +425,19 @@ fn main() {
                 api.prevent_exit();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside_rect;
+
+    #[test]
+    fn window_rect_holds_the_cursor_only_inside() {
+        let origin = (-100, 50);
+        let size = (460, 120);
+        assert!(inside_rect((-100.0, 50.0), origin, size));
+        assert!(inside_rect((359.9, 169.9), origin, size));
+        assert!(!inside_rect((-100.1, 50.0), origin, size));
+        assert!(!inside_rect((-100.0, 170.0), origin, size));
+    }
 }
