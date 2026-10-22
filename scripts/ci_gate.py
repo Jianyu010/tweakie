@@ -47,6 +47,8 @@ from typing import Any
 HOLD = "pr/hold"
 # The pre-rename name still holds for a transition, so a PR held before the rename stays held.
 HOLD_NAMES = frozenset({HOLD, "hold"})
+# Conclusions that carry no verdict: a job skipped on a draft, or a run superseded by concurrency.
+NO_VERDICT = frozenset({"skipped", "cancelled"})
 CONTEXT = "merge-gate"
 WAITING = "waiting for tier 1 on this commit"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
@@ -180,12 +182,15 @@ def tier1_problems(runs: list[dict[str, Any]], required: list[str]) -> list[str]
     with one name (``check`` comes from both ``ci.yml`` and ``rust.yml``), so keeping only the
     latest per name would let one workflow's passing ``check`` hide the other's failure. A run
     that concluded ``skipped`` carries no verdict (the jobs skip drafts, and a PR keeps those runs
-    after it is marked ready), so it is left out; at least one other run of the name must exist.
+    after it is marked ready), and neither does a ``cancelled`` run superseded by concurrency, so
+    both are left out; at least one other run of the name must exist.
     """
     problems = []
     for name in required:
         matching = [
-            run for run in runs if run.get("name") == name and run.get("conclusion") != "skipped"
+            run
+            for run in runs
+            if run.get("name") == name and run.get("conclusion") not in NO_VERDICT
         ]
         if not matching:
             problems.append(f"`{name}` has not run on this commit")
@@ -433,7 +438,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
 
 def revoke(gh: GitHub, sha: str, workflow: str, conclusion: str, run_url: str) -> None:
     """Reset ``merge-gate`` on ``sha`` while a tier-1 run there runs or after it failed."""
-    if conclusion == "success":
+    if conclusion == "success" or conclusion in NO_VERDICT:
         return
     if conclusion == "in_progress":
         gh.status(sha, "pending", f"{workflow} is running again")
