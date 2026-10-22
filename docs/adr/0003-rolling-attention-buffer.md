@@ -74,8 +74,9 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 - **Post tail**: if the user is still in Tweakie when the grace ends, the ask is sent without a
   tail. The first time focus leaves Tweakie after that, the Recorder records a 1.5 s tail, which
   is attached to the next follow-up turn of that conversation and dropped with it otherwise.
-- **Where each tail goes**: a return tail reaches the agent as the bundle's `return_tail`; a
-  post tail is the clip's `tail` on the follow-up turn.
+- **Where each tail goes**: a return tail reaches the agent as the bundle's `return_tail`,
+  fenced as untrusted data (its titles and URLs come from pages) and counted against the bundle's
+  budget; a post tail is the clip's `tail` on the follow-up turn.
 - **The grace is hidden**: the hunt and the agent session start at submit, alongside the grace.
   The question is sent once both the bundle is ready and the tail is settled, so the grace adds
   latency only when the hunt finishes in under 0.75 s; the Quick lane takes about 1–2 s. An ask a

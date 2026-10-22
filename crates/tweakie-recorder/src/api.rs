@@ -9,7 +9,8 @@ use tweakie_contracts::{AttentionClip, AttentionTail, Issue, TailKind};
 pub struct Recorder;
 
 impl Recorder {
-    /// The last `window` of frames and events, frozen now: the before part of an ask. Nothing is
+    /// The last `window` of every tier (dense and sparse frames, events), frozen now: the before
+    /// part of an ask. Nothing is
     /// recorded yet: the clip is empty and carries an `Unsupported` issue.
     pub fn snapshot(&self, window: Duration) -> AttentionClip {
         let _ = window;

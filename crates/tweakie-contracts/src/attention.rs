@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,9 +13,8 @@ pub struct AttentionClip {
     pub hotkey_at: Option<SystemTime>,
     /// When the question was submitted; set by the Runtime.
     pub submitted_at: Option<SystemTime>,
-    /// How far back the before part reaches; shorter than asked when the buffer is younger.
-    pub window: Duration,
-    /// Dense and sparse frames of the before part, oldest first.
+    /// Dense and sparse frames of the before part, oldest first. Each tier's extent is its oldest
+    /// timestamp: `snapshot(window)` cuts every tier to `window`, and a younger buffer gives less.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
     /// A post tail from the previous turn, set by the Runtime before this turn's hunt so

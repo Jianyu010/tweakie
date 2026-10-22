@@ -182,7 +182,8 @@ ActionOutcome::NeedsConfirmation(ticket)
    Quick lane (about 1–2 s) and the Deep lane it adds no wait. The hunt does not wait for a return
    tail and Attention is not re-run: the Runtime sets the tail as the bundle's `return_tail`, and
    the Agent Bridge renders it as its own labelled block, "where the user went after asking" (the
-   focus target as text plus the tail's last frame).
+   focus target as text plus the tail's last frame), fenced as untrusted data (§6 rule 10) and
+   counted against the bundle's budget.
 5. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
    Tweaker, each with what is left of the session budget.
 6. On `Done` the Runtime saves the turn (question, answer, text description of the context; never
