@@ -1,11 +1,13 @@
 # Rust workspace gate (issue #11): fmt, clippy and tests on Linux, plus clippy against the
 # Windows and macOS targets so a change on one platform cannot silently break the other's
-# driver. Target checks type-check only (no link, no run); Windows runtime evidence is the
-# tweakie-probe output in the PR (docs/windows-driver.md).
+# driver. The Windows target is also linked with cargo-xwin (#65): every crate and test binary
+# becomes a real .exe, but nothing runs; Windows runtime evidence is the tweakie-probe output in
+# the PR (docs/windows-driver.md). The macOS target check type-checks only.
 #
 # The Tauri app (tweakie-app) needs GTK/WebKitGTK headers to build for Linux, and for macOS it
 # compiles Objective-C (objc2-exception-helper, via wry), which the runner's cc cannot target.
-# So only the Windows target check covers it here; build it natively on a Mac before merging.
+# So only the Windows target check and link cover it here; build it natively on a Mac before
+# merging.
 name: Rust
 
 on:
@@ -25,7 +27,7 @@ concurrency:
 jobs:
   check:
     runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
-    timeout-minutes: 20
+    timeout-minutes: 30 # the first run on a fresh $HOME downloads ~1 GB of MSVC CRT/SDK
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUSTFLAGS: -D warnings
@@ -70,5 +72,26 @@ jobs:
       - run: cargo test --workspace --exclude tweakie-app --locked
       - name: Windows target
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+      # Windows link (#65). cargo-xwin downloads the MSVC CRT and Windows SDK once (~1.1 GB,
+      # about 3 minutes) into $HOME/.cache/cargo-xwin, which persists like the toolchain. The box
+      # has no clang or lld (and no sudo), so lld-link is the toolchain's own rust-lld: lld picks
+      # its flavor from the name it is called by. No Windows dependency compiles C today; one that
+      # does will need clang-cl here. tweakie-app links, but its resources (icon, manifest) are
+      # not compiled, as there is no rc.
+      - name: Windows link tools
+        run: |
+          set -euo pipefail
+          if [ "$(cargo xwin --version 2>/dev/null)" != "cargo-xwin 0.23.1" ]; then
+            cargo install cargo-xwin --version 0.23.1 --locked
+          fi
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" \
+            "$HOME/.local/bin/lld-link"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Windows link
+        timeout-minutes: 15
+        run: |
+          cargo xwin build --workspace --locked --target x86_64-pc-windows-msvc
+          cargo xwin test --no-run --workspace --locked --target x86_64-pc-windows-msvc
       - name: macOS target
         run: cargo clippy --workspace --exclude tweakie-app --all-targets --locked --target aarch64-apple-darwin -- -D warnings
