@@ -41,11 +41,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# A keyword, an optional colon, then #n, owner/repo#n or the issue's URL; group 1 is the number.
-_REF = r":?\s+(?:https?://github\.com/[\w.-]+/[\w.-]+/issues/|(?:[\w.-]+/[\w.-]+)?#)(\d+)\b"
+# A keyword, an optional colon, then #n, owner/repo#n or the issue's URL. Groups: the URL's
+# owner/repo, the short form's owner/repo (both None for a bare #n), the number.
+_REF = (
+    r":?\s+(?:https?://github\.com/([\w.-]+/[\w.-]+)/issues/|(?:([\w.-]+/[\w.-]+))?#)(\d+)\b"
+)
 _CLOSE = r"close[sd]?|fix(?:e[sd])?|resolve[sd]?"  # GitHub's closing keywords
 ISSUE_LINK = re.compile(rf"\b(?:{_CLOSE}|part of|refs?){_REF}", re.IGNORECASE)
 CLOSING = re.compile(rf"\b(?:{_CLOSE}){_REF}", re.IGNORECASE)
+UNPROTECT = re.compile(r"\bunprotect\s+#(\d+)\b", re.IGNORECASE)
 PROTECTED_PATH = ".github/protected-issues.txt"
 PROTECTED_FILE = ROOT / PROTECTED_PATH
 TITLE = re.compile(
@@ -89,14 +93,15 @@ def protected_issues(path: Path = PROTECTED_FILE) -> frozenset[int]:
 
 def enforced_protected(
     base_text: str | None, base: str, tree: Path = PROTECTED_FILE
-) -> frozenset[int]:
-    """The issues the check enforces. The base's list is the one that counts, so a PR cannot
-    drop its own protection; the PR's copy adds to it (and stands alone while the base has
-    none). Neither exists: fail closed."""
+) -> tuple[frozenset[int], frozenset[int]]:
+    """The issues the check enforces, and the base's issues the PR's copy drops. The base's list
+    counts, so a PR cannot lift its own protection; the PR's copy adds to it (and stands alone
+    while the base has none). Neither exists: fail closed."""
     if base_text is None and not tree.exists():
         raise SystemExit(f"hygiene: no {PROTECTED_PATH} on {base} or in the tree")
-    protected = parse_protected(base_text, f"{base}:{PROTECTED_PATH}") if base_text else frozenset()
-    return protected | protected_issues(tree) if tree.exists() else protected
+    on_base = parse_protected(base_text, f"{base}:{PROTECTED_PATH}") if base_text else frozenset()
+    in_tree = protected_issues(tree) if tree.exists() else frozenset()
+    return on_base | in_tree, on_base - in_tree
 
 
 def base_protected(base: str, pr: int | None) -> str | None:
@@ -132,26 +137,46 @@ class Report:
     warnings: list[str] = field(default_factory=list)
 
 
+def _ours(match: re.Match[str], repo: str | None) -> bool:
+    """Whether a reference names this repo's issue: a bare #n, or owner/repo equal to ``repo``
+    (any owner/repo counts when ``repo`` is unknown)."""
+    named = match.group(1) or match.group(2)
+    return not named or not repo or named.lower() == repo.lower()
+
+
 def check(
-    title: str, body: str, changed: list[str], protected: frozenset[int] | None = None
+    title: str,
+    body: str,
+    changed: list[str],
+    protected: frozenset[int] | None = None,
+    dropped: frozenset[int] = frozenset(),
+    repo: str | None = None,
 ) -> Report:
-    """Apply every rule to one PR's title, body and changed paths."""
+    """Apply every rule to one PR's title, body and changed paths. ``dropped``: protected issues
+    the PR removes from the list; ``repo``: this repository's owner/name."""
     protected = protected_issues() if protected is None else protected
     report = Report()
-    links = (int(m.group(1)) for m in ISSUE_LINK.finditer(body or ""))
+    links = (int(m.group(3)) for m in ISSUE_LINK.finditer(body or ""))
     if not any(n not in protected for n in links):
         report.errors.append(
             "The PR body links no issue. Add `Closes #n` (or `Part of #n`): issue first, PR next."
             + (" A link to a protected issue does not count." if protected else "")
         )
     closing = sorted(
-        {int(m.group(1)) for m in CLOSING.finditer(f"{title}\n{body or ''}")} & protected
+        {int(m.group(3)) for m in CLOSING.finditer(f"{title}\n{body or ''}") if _ours(m, repo)}
+        & protected
     )
     for number in closing:
         report.errors.append(
             f"The PR would close #{number}, which must stay open "
             f"(`.github/protected-issues.txt`). Write `Refs #{number}` instead of a closing "
             "keyword (close/fix/resolve) before it."
+        )
+    unprotect = {int(m.group(1)) for m in UNPROTECT.finditer(body or "")}
+    for number in sorted(dropped - unprotect):
+        report.errors.append(
+            f"The PR removes #{number} from `.github/protected-issues.txt`, so it could close "
+            f"later. If that is intended, say so in the body: `Unprotect #{number}`."
         )
     if not TITLE.match(title.strip()):
         report.errors.append(
@@ -269,8 +294,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         parser.error("give --title/--body, --from-gh, or run in a pull_request workflow")
     changed = _api_files(args.pr) if args.pr is not None else changed_files(base)
-    protected = enforced_protected(base_protected(base, args.pr), base)
-    report = check(title, body, changed, protected)
+    protected, dropped = enforced_protected(base_protected(base, args.pr), base)
+    report = check(title, body, changed, protected, dropped, os.environ.get("GITHUB_REPOSITORY"))
     in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
     for warning in report.warnings:
         print(f"::warning title=PR hygiene::{warning}" if in_ci else f"hygiene: warning: {warning}")

@@ -141,9 +141,9 @@ def test_a_missing_or_broken_protected_list_fails_closed(tmp_path) -> None:
 def test_the_base_list_is_enforced_and_the_pr_can_only_add(tmp_path) -> None:
     tree = tmp_path / "protected.txt"
     tree.write_text("7\n", encoding="utf-8")  # the PR dropped 81 and added 7
-    assert enforced_protected("81\n", "origin/main", tree) == {81, 7}
-    assert enforced_protected(None, "origin/main", tree) == {7}  # the base has no list yet
-    assert enforced_protected("81\n", "origin/main", tmp_path / "gone.txt") == {81}
+    assert enforced_protected("81\n", "origin/main", tree) == ({81, 7}, {81})
+    assert enforced_protected(None, "origin/main", tree) == ({7}, set())  # no base list yet
+    assert enforced_protected("81\n", "origin/main", tmp_path / "gone.txt") == ({81}, {81})
     with pytest.raises(SystemExit, match="no .github/protected-issues.txt"):
         enforced_protected(None, "origin/main", tmp_path / "gone.txt")
 
@@ -157,3 +157,27 @@ def test_colon_and_url_issue_links_are_recognised(body: str) -> None:
 
 def test_the_repo_protects_the_use_case_reservoir() -> None:
     assert 81 in protected_issues()
+
+
+def test_dropping_a_protected_issue_needs_an_explicit_unprotect() -> None:
+    errors = check(GOOD_TITLE, GOOD_BODY, [], PROTECTED, frozenset({81})).errors
+    assert len(errors) == 1 and "removes #81" in errors[0] and "`Unprotect #81`" in errors[0]
+    body = GOOD_BODY + "\nUnprotect #81: the reservoir moved to a project board."
+    assert check(GOOD_TITLE, body, [], PROTECTED, frozenset({81})).errors == []
+
+
+@pytest.mark.parametrize(
+    "ref", ["other/repo#81", "https://github.com/other/repo/issues/81"]
+)
+def test_closing_another_repos_issue_is_not_ours(ref: str) -> None:
+    body = f"Closes #92\nCloses {ref}"
+    assert check(GOOD_TITLE, body, [], PROTECTED, repo="Jianyu010/tweakie").errors == []
+    # Unknown repo: stay strict.
+    assert check(GOOD_TITLE, body, [], PROTECTED).errors
+
+
+def test_this_repos_full_reference_still_counts() -> None:
+    body = "Closes #92\nCloses jianyu010/Tweakie#81"
+    errors = check(GOOD_TITLE, body, [], PROTECTED, repo="Jianyu010/tweakie").errors
+    assert any("would close #81" in e for e in errors)
+
