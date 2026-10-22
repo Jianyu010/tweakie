@@ -95,6 +95,22 @@ TIER1_CONCLUDED = re.compile(r"`[^`]+` concluded ")  # tier1_problems' failed-ru
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 
 
+# Server errors GitHub answers now and then and not a minute later (#86): tried again, briefly.
+TRANSIENT = frozenset({429, 500, 502, 503, 504})
+CALL_RETRIES = 2
+RETRY_BACKOFF_S = 2.0  # then 4 s
+
+
+def _repeatable(method: str, path: str) -> bool:
+    """Whether a second try of the call can do no harm: a read, a status or a label removal."""
+    return (
+        method == "GET"
+        or path.endswith("/graphql")  # the gate's GraphQL calls are queries only
+        or path.startswith("/statuses/")
+        or (method == "DELETE" and "/labels/" in path)
+    )
+
+
 class BudgetSpent(Exception):
     """The sweep's time is up; the call was not made."""
 
@@ -115,29 +131,48 @@ class GitHub:
         request.add_header("Authorization", f"Bearer {self.token}")
         request.add_header("Accept", "application/vnd.github+json")
         request.add_header("X-GitHub-Api-Version", "2022-11-28")
-        timeout = 30.0
         # A fail-closed status write is never held back by the deadline: the verdict must land.
         # Under a deadline its own short timeout keeps the sweep inside the job (150 + 10 < 180 s).
         # Every other call is bounded by it: a success write too, which must not land without the
         # read that checks it afterwards.
         fail_closed = path.startswith("/statuses/") and (body or {}).get("state") != "success"
         deadline = None if fail_closed else self.deadline
-        if self.deadline is not None and deadline is None:
-            timeout = WRITE_TIMEOUT_S
-        elif deadline is not None:
-            timeout = min(timeout, deadline - time.monotonic())
-            if timeout <= 0:
-                raise BudgetSpent(f"{method} {path}")
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read()
-        except urllib.error.HTTPError:
-            raise  # GitHub answered: a real error, whatever the time left
-        except (TimeoutError, urllib.error.URLError) as exc:
-            # A call clipped to the time left that runs out is the budget, not a GitHub failure.
-            if deadline is not None and time.monotonic() >= deadline - 1:
-                raise BudgetSpent(f"{method} {path}") from exc
-            raise
+        # A transient server error is tried again, but only for a call that is safe to repeat
+        # (a 5xx may follow a write that landed: a second comment or review run is not).
+        retries = CALL_RETRIES if _repeatable(method, path) else 0
+        for attempt in range(retries + 1):
+            timeout = 30.0
+            if self.deadline is not None and deadline is None:
+                timeout = WRITE_TIMEOUT_S
+            elif deadline is not None:
+                timeout = min(timeout, deadline - time.monotonic())
+                if timeout <= 0:
+                    raise BudgetSpent(f"{method} {path}")
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    raw = response.read()
+                break
+            except urllib.error.HTTPError as exc:
+                # GitHub answered: a real error, whatever the time left, unless it is transient
+                # and the pause before the next try ends before the deadline (a fail-closed write
+                # past it gets no second try, so the sweep still ends inside its job).
+                pause = RETRY_BACKOFF_S * 2**attempt
+                if (
+                    exc.code not in TRANSIENT
+                    or attempt == retries
+                    or (
+                        self.deadline is not None
+                        and time.monotonic() + pause >= self.deadline
+                    )
+                ):
+                    raise
+                print(f"gate: {method} {path} answered {exc.code}; trying again in {pause:g} s")
+                time.sleep(pause)
+            except (TimeoutError, urllib.error.URLError) as exc:
+                # A call clipped to the time left that runs out is the budget, not a GitHub failure.
+                if deadline is not None and time.monotonic() >= deadline - 1:
+                    raise BudgetSpent(f"{method} {path}") from exc
+                raise
         return json.loads(raw) if raw else None
 
     def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
