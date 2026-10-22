@@ -123,6 +123,8 @@ history.
   status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,
   oldest first (`gate-queue.yml`). Both run on the trusted `tweakie-merge` runners (never on
   `tweakie-gate`, which runs PR code) and fetch their scripts from `main`, so no PR code judges or merges a PR; a draft or a `pr/hold` PR never merges.
+  `gate-tick.yml` dispatches the 15-minute sweep from its own `tweakie-tick` runner, because
+  GitHub's schedule fires only every few hours (#92).
 - The AI review is part of that gate (ADR-0005): once tier 1 passed, the gate dispatches
   `opencode-review.yml` on `main`, which runs PPMA's tool-less OpenCode reviewer on the PR's diff
   on hp-laptop's `opencode-review` runner. `merge-gate` goes green only on a clean review of the
