@@ -29,6 +29,9 @@ release pieces. An accepted, non-draft PR merges itself once its tier-1 checks p
 - The automatic route runs on a completed tier-1 run, on a `pr/hold` change or a draft conversion
   (both through `gate.yml`'s `guard`), on a dispatch from `main`, and on a 15-minute sweep
   (`auto --all`), under a time budget with rotation so no PR is always the one left over.
+  (Amended 2026-10-23, #92: GitHub fired the `*/15` schedule only every 3-5 hours, so
+  `gate-tick.yml` dispatches the sweep every 15 minutes from its own trusted runner,
+  `tweakie-tick`; a dispatch from `main` without `pr` is the sweep.)
 - `scripts/ci_merge.py` runs as the `merge` job of `.github/workflows/gate-queue.yml`, one run at a
   time: every eligible PR (not a draft, no `pr/hold`, no conflict) whose head has a green
   `merge-gate` is merged with a merge commit, oldest first, pinned to its head. `main` moving does
