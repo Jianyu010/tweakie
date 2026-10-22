@@ -202,6 +202,6 @@ inference and engines are not on this path yet.
   `OPENAI_API_KEY` are development fallbacks only. Base URLs and model ids are never read from
   the environment, so variables set for other tools cannot silently redirect Tweakie. Settings
   also offers a read-only “Test connection” probe of the provider's models endpoint.
-- **Windows driver.** Secret storage and the global hotkey are implemented. Capture (foreground
-  app, UI Automation, cursor, screenshot) is still `Unsupported`; `capture_context` records those
-  as notes and asks text-only.
+- **Windows driver.** Secret storage, the global hotkey, the focused app and the cursor are
+  implemented. UI Automation (selection, browser URL) and screenshots are still `Unsupported`;
+  `capture_context` records those as notes and asks without them.
