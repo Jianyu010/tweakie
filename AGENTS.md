@@ -243,8 +243,9 @@ platform evidence comes from the author (§10, ADR-0005).
   `docs/adr/`). It posts a COMMENT review with a verdict and numbered findings (ADR-0005).
 - `gate-queue.yml` — the `revoke`, `auto` and `merge` jobs that follow a tier-1 run, plus a
   15-minute sweep and a dispatch from `main`. `revoke` fails `merge-gate` after a tier-1 run ends
-  without success; `auto` posts success when every required tier-1 check (`check,hygiene`) passed
-  on the head, the OpenCode review of the head is clean and each finding it left open is
+  without success, unless a newer run of that workflow on the head replaced it; `auto` posts
+  success when the latest run of each workflow of every required tier-1 check (`check,hygiene`)
+  passed on the head, the OpenCode review of the head is clean and each finding it left open is
   answered, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR shares
   its head; when only the review is missing it dispatches it, and the sweep re-runs a review run
   that left none (at most 3 attempts); `merge` (`scripts/ci_merge.py`) merges every eligible

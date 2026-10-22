@@ -170,7 +170,7 @@ class GitHub:
         data = self.call("GET", f"/commits/{sha}/check-runs?per_page=100&filter=latest")
         runs = list(data.get("check_runs", []))
         try:
-            listed = self.pages(f"/actions/runs?head_sha={sha}", key="workflow_runs", limit=5)
+            listed = self.workflow_runs(sha)
         except (urllib.error.URLError, TimeoutError) as exc:  # HTTPError is one; BudgetSpent not
             print(f"::warning::workflow runs of {sha} unreadable ({exc}); every run counts")
             listed = []
@@ -183,6 +183,10 @@ class GitHub:
             {**run, "workflow": workflows.get((run.get("check_suite") or {}).get("id"))}
             for run in runs
         ]
+
+    def workflow_runs(self, sha: str) -> list[dict[str, Any]]:
+        """Every Actions workflow run on head ``sha``."""
+        return self.pages(f"/actions/runs?head_sha={sha}", key="workflow_runs", limit=5)
 
     def pages(self, path: str, key: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         """Every item of a paginated list (``key`` when the list sits inside an object)."""
@@ -956,18 +960,43 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
     return False
 
 
-def revoke(gh: GitHub, sha: str, workflow: str, conclusion: str, run_url: str) -> None:
-    """Reset ``merge-gate`` on ``sha`` while a tier-1 run there runs or after it failed."""
+def revoke(
+    gh: GitHub, sha: str, workflow: str, conclusion: str, run_url: str, run_id: int = 0
+) -> None:
+    """Reset ``merge-gate`` on ``sha`` while a tier-1 run there runs or after it failed.
+
+    A failed run (``run_id``) that a newer run of the same workflow and event on ``sha`` has
+    replaced is left alone: tier 1 judges the newer one, and ``auto`` may already have posted
+    success. If the runs cannot be read, the failure stands.
+    """
     if conclusion == "success" or conclusion in NO_VERDICT:
         return
     if conclusion == "in_progress":
         gh.status(sha, "pending", f"{workflow} is running again")
+        return
+    if run_id and _superseded(gh, sha, run_id):
+        print(f"revoke: run {run_id} of {workflow} is superseded on {sha}; gate left as it is")
         return
     gh.status(
         sha,
         "failure",
         f"{workflow} concluded {conclusion}; fix it and push",
         run_url,
+    )
+
+
+def _superseded(gh: GitHub, sha: str, run_id: int) -> bool:
+    """Whether a newer run of the same workflow and event as run ``run_id`` exists on ``sha``."""
+    try:
+        runs = gh.workflow_runs(sha)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"::warning::workflow runs of {sha} unreadable ({exc}); the failure stands")
+        return False
+    mine = next((r for r in runs if r.get("id") == run_id), None)
+    return mine is not None and any(
+        int(r.get("id") or 0) > run_id
+        and (r.get("path"), r.get("event")) == (mine.get("path"), mine.get("event"))
+        for r in runs
     )
 
 
@@ -985,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
     rev.add_argument("--sha", required=True)
     rev.add_argument("--workflow", required=True)
     rev.add_argument("--conclusion", required=True)
+    rev.add_argument("--run-id", type=int, default=0, help="the workflow run that ended")
     args = parser.parse_args(argv)
     gh = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
@@ -1009,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             parser.error("auto needs --pr, --sha or --review-title")
         return 0
-    revoke(gh, args.sha, args.workflow, args.conclusion, run_url)
+    revoke(gh, args.sha, args.workflow, args.conclusion, run_url, args.run_id)
     return 0
 
 

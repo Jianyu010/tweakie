@@ -108,6 +108,8 @@ class FakeGitHub(GitHub):
         self.removed = 0
         self.comments: list[str] = []
         self.runs: list[dict[str, Any]] = list(GREEN)
+        self.workflow_run_list: list[dict[str, Any]] = []
+        self.workflow_run_fail = False
         self.heads = [7]
         self.posted: list[tuple[str, str, str]] = []
         self.base_changed = ""
@@ -172,6 +174,11 @@ class FakeGitHub(GitHub):
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.runs
+
+    def workflow_runs(self, sha: str) -> list[dict[str, Any]]:
+        if self.workflow_run_fail:
+            raise urllib.error.HTTPError("x", 500, "boom", Message(), None)
+        return self.workflow_run_list
 
     def open_pulls_with_head(self, sha: str) -> list[int]:
         return self.heads
@@ -484,6 +491,26 @@ def test_hold_draft_and_conflicts_close_the_route() -> None:
     gh = FakeGitHub()
     gh.pr["mergeable"] = False
     assert _state(gh) == "pending"
+
+
+def test_revoke_skips_a_run_a_newer_run_of_its_workflow_replaced() -> None:
+    """An old failed run finishing after its re-run must not re-fail the gate auto greened."""
+    hygiene = {"path": ".github/workflows/hygiene.yml", "event": "pull_request"}
+    gh = FakeGitHub()
+    gh.workflow_run_list = [{**hygiene, "id": 10}, {**hygiene, "id": 11}]
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+    assert gh.posted == []
+    # The newest run's failure stands, and so does one from another workflow or trigger.
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
+    gh.workflow_run_list += [{**hygiene, "id": 12, "event": "push"}]
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
+    assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
+    # Without the runs (a failed lookup, or no run id) the failure stands: fail closed.
+    gh = FakeGitHub()
+    gh.workflow_run_fail = True
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+    revoke(gh, SHA, "PR hygiene", "failure", "run")
+    assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
 
 
 def test_a_failed_tier1_leaves_the_gate_to_revoke_and_a_running_one_waits() -> None:

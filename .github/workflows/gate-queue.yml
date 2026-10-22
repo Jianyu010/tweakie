@@ -50,6 +50,7 @@ jobs:
     runs-on: [self-hosted, tweakie-merge] # hp-laptop's trusted gate runners: they never run PR code
     timeout-minutes: 5
     permissions:
+      actions: read # whether a newer run of the same workflow replaced this one
       contents: read
       statuses: write
     steps:
@@ -75,7 +76,8 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW: ${{ github.event.workflow_run.name }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion || github.event.action }}
-        run: PYTHONPATH="$RUNNER_TEMP/gate" python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py revoke --sha "$SHA" --workflow "$WORKFLOW" --conclusion "$CONCLUSION"
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: PYTHONPATH="$RUNNER_TEMP/gate" python3 "$RUNNER_TEMP"/gate/scripts/ci_gate.py revoke --sha "$SHA" --workflow "$WORKFLOW" --conclusion "$CONCLUSION" --run-id "$RUN_ID"
 
   auto:
     if: >-
