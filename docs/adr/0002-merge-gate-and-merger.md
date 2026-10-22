@@ -52,6 +52,9 @@ release pieces. An accepted, non-draft PR merges itself once its tier-1 checks p
   PR code runs only on `tweakie-gate` (`ci.yml`, `rust.yml`, `hygiene.yml`). Each runner is its own
   bwrap sandbox with its own home on hp-laptop (`runner-ctl`), so a PR job cannot leave files
   behind for a gate job. `scripts/tests/test_workflow_gate.py` keeps the labels apart.
+  (Amended 2026-10-23, #89: the label bots, `auto-label.yml` and `label-lint.yml`, also hold a
+  write token, so they run on `tweakie-merge` too. A `tweakie-gate` runner keeps its home between
+  jobs, so a PR job could leave files behind for a later job on the same runner.)
 - `make check` stays CI's one job (ADR-0001); the gate and merger are a second layer on top.
 - A semantic conflict (each PR passes alone, the two together break `main`) is caught by the next
   CI run on `main`, not before the merge.

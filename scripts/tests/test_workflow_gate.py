@@ -98,6 +98,16 @@ def test_no_gate_job_runs_pr_code_or_shares_the_pr_code_runner() -> None:
         assert "tweakie-merge" not in (WORKFLOWS / name).read_text()
 
 
+def test_the_label_bots_hold_write_tokens_so_they_run_on_the_trusted_runners() -> None:
+    # auto-label and label-lint can write to issues, and `tweakie-gate` keeps $HOME between jobs,
+    # so a PR job could leave something there for them to pick up (#89).
+    for name in ("auto-label.yml", "label-lint.yml"):
+        source = (WORKFLOWS / name).read_text(encoding="utf-8")
+        assert source.count("runs-on: [self-hosted, tweakie-merge]") == 1
+        assert "tweakie-gate]" not in source
+        assert "actions/checkout" not in source
+
+
 def test_required_checks_are_the_same_in_every_job() -> None:
     values = []
     for name in ("gate.yml", "gate-queue.yml"):

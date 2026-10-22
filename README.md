@@ -99,7 +99,7 @@ logs the result.
 
 Every issue follows [LABELING.md](LABELING.md): at least one `type/*` and `source/*`, exactly
 one `priority/*`. New issues are labeled by the auto-label bot and checked by label lint (both
-run on the self-hosted `tweakie-gate` runner on hp-laptop). After editing the manifest, run
+run on the trusted self-hosted `tweakie-merge` runners on hp-laptop, which never run PR code). After editing the manifest, run
 `scripts/sync-labels.sh --repo Jianyu010/tweakie`; the bot's tests run with
 `python3 -m pytest scripts/tests`.
 

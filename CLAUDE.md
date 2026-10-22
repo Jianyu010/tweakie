@@ -216,9 +216,10 @@ make hygiene      # PR rules for the current branch's PR (needs gh)
 ## 9. CI — what runs and how to fix a failure
 
 Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are billing-blocked):
-`tweakie-gate` runs PR code (`ci.yml`, `rust.yml`, `hygiene.yml`, the label bots), and the trusted
-`tweakie-merge` runners run only the gate and merger (`gate.yml`, `gate-queue.yml`), which hold
-write tokens and never run PR code (ADR-0002), and the `opencode-review` runner runs PPMA's
+`tweakie-gate` (`hp-laptop-tweakie-gate-1`..`-4`) runs PR code (`ci.yml`, `rust.yml`,
+`hygiene.yml`), and the trusted `tweakie-merge` runners run only jobs that hold write tokens and
+never run PR code: the gate and merger (`gate.yml`, `gate-queue.yml`, ADR-0002) and the label
+bots (`auto-label.yml`, `label-lint.yml`), and the `opencode-review` runner runs PPMA's
 tool-less OpenCode reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so
 platform evidence comes from the author (§10, ADR-0005).
 
