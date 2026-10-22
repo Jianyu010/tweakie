@@ -1,0 +1,56 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{AttentionClip, Budget, Evidence, Issue, TraceEvent};
+
+/// What the Runtime asks the Hunter for: the question and the clip taken before any Tweakie UI
+/// appeared.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HuntRequest {
+    pub question: String,
+    pub clip: AttentionClip,
+}
+
+/// The Strategist's plan: a small DAG of catalog steps. Data, validated before anything runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HuntPlan {
+    pub steps: Vec<HuntStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HuntStep {
+    pub id: u32,
+    /// A `ToolManifest::name` from the catalog.
+    pub tool: String,
+    pub args: serde_json::Value,
+    pub reason: String,
+    /// Steps that must finish first.
+    pub after: Vec<u32>,
+    pub budget: Budget,
+    /// When to stop early, in words the validator and executor read.
+    pub stop_rule: String,
+}
+
+/// Ranked, budgeted, redacted evidence for the agent, with drill-down handles. Today's
+/// `ContextPacket` is the Quick lane's minimal bundle until the Hunter is built.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextBundle {
+    pub evidence: Vec<Evidence>,
+}
+
+/// What `hunt` and `expand` return: partial results plus issues, never a hard failure.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HuntOutcome {
+    pub bundle: ContextBundle,
+    pub issues: Vec<Issue>,
+    pub trace: Vec<TraceEvent>,
+}
+
+impl HuntOutcome {
+    /// An empty outcome carrying one issue.
+    pub fn issue(issue: Issue) -> Self {
+        Self {
+            issues: vec![issue],
+            ..Default::default()
+        }
+    }
+}
