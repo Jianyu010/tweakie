@@ -109,6 +109,8 @@ class FakeGitHub(GitHub):
                     for name, state in checks.items()
                 ]
             }
+        if path.startswith("/actions/runs?head_sha="):
+            return {"workflow_runs": []}  # no workflow known: every check run counts
         if path.startswith("/commits/") and "/status?" in path:
             sha = path.split("/")[2]
             pull = next(p for p in self.pulls.values() if p["head"]["sha"] == sha)

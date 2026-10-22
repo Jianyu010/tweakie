@@ -267,7 +267,7 @@ platform evidence comes from the author (§10, ADR-0005).
 | label lint | a required label axis is missing | add the label |
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
 | merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
-| merge-gate failure | a tier-1 run on the head ended without success | push a fix; the next run resets it |
+| merge-gate failure | a tier-1 run on the head ended without success | push a fix, or fix the PR body for `hygiene`; the workflow's next run on the head replaces the failed one |
 
 ## 10. Git, PRs, decisions
 

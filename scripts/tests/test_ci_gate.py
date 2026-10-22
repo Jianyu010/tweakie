@@ -337,6 +337,72 @@ def test_cancelled_runs_carry_no_verdict() -> None:
     ]
 
 
+def test_a_rerun_of_the_same_workflow_replaces_its_earlier_run() -> None:
+    """Editing the PR body re-runs hygiene.yml on the same head; its pass replaces the failure."""
+    hygiene = {**GREEN[1], "workflow": ".github/workflows/hygiene.yml"}
+    failed = {**hygiene, "id": 1, "conclusion": "failure", "started_at": "1"}
+    passed = {**hygiene, "id": 2, "started_at": "2"}
+    assert tier1_problems([GREEN[0], failed, passed], REQUIRED) == []
+    assert tier1_problems([GREEN[0], passed, failed], REQUIRED) == []
+    # The other way round, the latest run's failure stands.
+    later_failure = {**failed, "id": 3, "started_at": "3"}
+    assert tier1_problems([GREEN[0], passed, later_failure], REQUIRED) == [
+        "`hygiene` concluded failure"
+    ]
+    # A latest run that is running blocks until it ends.
+    running = {**hygiene, "id": 4, "status": "in_progress", "conclusion": None, "started_at": "4"}
+    assert tier1_problems([GREEN[0], failed, running], REQUIRED) == [
+        "`hygiene` is still in_progress"
+    ]
+
+
+def test_a_newer_run_of_one_workflow_does_not_hide_another_workflows_failure() -> None:
+    """``check`` from rust.yml failed; a later ``check`` from ci.yml passing must not clear it."""
+    rust = {**GREEN[0], "workflow": ".github/workflows/rust.yml", "conclusion": "failure"}
+    ci = {**GREEN[0], "workflow": ".github/workflows/ci.yml", "started_at": "2"}
+    assert tier1_problems([rust, ci, GREEN[1]], REQUIRED) == ["`check` concluded failure"]
+
+
+def test_runs_of_an_unknown_workflow_all_count() -> None:
+    """Without the workflow (its lookup failed), no run replaces another: every one must pass."""
+    failed = {**GREEN[1], "id": 1, "conclusion": "failure", "started_at": "1"}
+    passed = {**GREEN[1], "id": 2, "started_at": "2"}
+    assert tier1_problems([GREEN[0], failed, passed], REQUIRED) == [
+        "`hygiene` concluded failure"
+    ]
+
+
+def test_check_runs_are_tagged_with_their_workflow() -> None:
+    """The check suite of each run maps to the workflow run, whose path names the workflow."""
+
+    class Api(GitHub):
+        def __init__(self, runs_fail: bool = False) -> None:
+            super().__init__("o/r", "t")
+            self.runs_fail = runs_fail
+
+        def call(self, method: str, path: str, body: Any = None) -> Any:
+            if path.startswith(f"/commits/{SHA}/check-runs"):
+                return {
+                    "check_runs": [
+                        {"name": "hygiene", "check_suite": {"id": 5}},
+                        {"name": "other", "check_suite": {"id": 6}},
+                    ]
+                }
+            if path.startswith(f"/actions/runs?head_sha={SHA}"):
+                if self.runs_fail:
+                    raise urllib.error.HTTPError(path, 500, "boom", Message(), None)
+                return {
+                    "workflow_runs": [
+                        {"check_suite_id": 5, "path": ".github/workflows/hygiene.yml"}
+                    ]
+                }
+            raise AssertionError(path)
+
+    runs = Api().check_runs(SHA)
+    assert [r.get("workflow") for r in runs] == [".github/workflows/hygiene.yml", None]
+    assert [r.get("workflow") for r in Api(runs_fail=True).check_runs(SHA)] == [None, None]
+
+
 def test_a_missing_check_is_a_problem() -> None:
     assert tier1_problems([GREEN[0]], REQUIRED) == ["`hygiene` has not run on this commit"]
 
@@ -426,6 +492,16 @@ def test_a_base_change_makes_earlier_evidence_stale() -> None:
     assert "before the PR's base changed" in _reason(gh)
     gh = FakeGitHub()
     gh.base_changed = "0"
+    assert _state(gh) == "success"
+
+
+def test_a_rerun_after_a_base_change_clears_the_stale_evidence() -> None:
+    """Re-running each workflow on the head counts, though the earlier runs stay listed."""
+    gh = FakeGitHub()
+    gh.base_changed = "2"
+    old = [{**run, "workflow": f"{run['name']}.yml", "id": 1} for run in GREEN]
+    new = [{**run, "started_at": "3", "id": 2} for run in old]
+    gh.runs = old + new
     assert _state(gh) == "success"
 
 

@@ -161,6 +161,7 @@ jobs:
       group: merge-queue
       cancel-in-progress: false
     permissions:
+      actions: read # which workflow each check run came from (tier1_problems)
       checks: read
       contents: write
       issues: write

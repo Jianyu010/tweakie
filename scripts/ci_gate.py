@@ -160,9 +160,26 @@ class GitHub:
         )
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
-        """Every check run on ``sha``."""
+        """Every check run on ``sha``, each tagged with its ``workflow`` path when it is known.
+
+        A check run names only its check suite; the head's workflow runs map a suite to the
+        workflow file. If they cannot be read, runs stay untagged and tier 1 counts every one.
+        """
         data = self.call("GET", f"/commits/{sha}/check-runs?per_page=100&filter=latest")
-        return list(data.get("check_runs", []))
+        runs = list(data.get("check_runs", []))
+        try:
+            listed = self.call("GET", f"/actions/runs?head_sha={sha}&per_page=100") or {}
+        except urllib.error.HTTPError:
+            listed = {}
+        workflows = {
+            run.get("check_suite_id"): run.get("path")
+            for run in listed.get("workflow_runs") or []
+            if run.get("path")
+        }
+        return [
+            {**run, "workflow": workflows.get((run.get("check_suite") or {}).get("id"))}
+            for run in runs
+        ]
 
     def pages(self, path: str, key: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         """Every item of a paginated list (``key`` when the list sits inside an object)."""
@@ -324,20 +341,18 @@ class GitHub:
 def tier1_problems(runs: list[dict[str, Any]], required: list[str]) -> list[str]:
     """Which required tier-1 checks have not passed (missing, running, or not successful).
 
-    Every run of a required name must be completed and successful. A PR can carry several runs
-    with one name (``check`` comes from both ``ci.yml`` and ``rust.yml``), so keeping only the
-    latest per name would let one workflow's passing ``check`` hide the other's failure. A run
-    that concluded ``skipped`` carries no verdict (the jobs skip drafts, and a PR keeps those runs
-    after it is marked ready), and neither does a ``cancelled`` run superseded by concurrency, so
-    both are left out; at least one other run of the name must exist.
+    The latest run of each (workflow, name) must be completed and successful. A PR can carry
+    several runs with one name (``check`` comes from both ``ci.yml`` and ``rust.yml``), so keeping
+    only the latest per name would let one workflow's passing ``check`` hide the other's failure.
+    A newer run of the same workflow replaces its earlier one (``hygiene.yml`` re-runs when the PR
+    body is edited); a run whose workflow is unknown replaces nothing. A run that concluded
+    ``skipped`` carries no verdict (the jobs skip drafts, and a PR keeps those runs after it is
+    marked ready), and neither does a ``cancelled`` run superseded by concurrency, so both are
+    left out; at least one other run of the name must exist.
     """
     problems = []
     for name in required:
-        matching = [
-            run
-            for run in runs
-            if run.get("name") == name and run.get("conclusion") not in NO_VERDICT
-        ]
+        matching = latest_runs(runs, name)
         if not matching:
             problems.append(f"`{name}` has not run on this commit")
             continue
@@ -349,6 +364,26 @@ def tier1_problems(runs: list[dict[str, Any]], required: list[str]) -> list[str]
         if failed:
             problems.append(f"`{name}` concluded {failed[0].get('conclusion')}")
     return problems
+
+
+def latest_runs(runs: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+    """The latest run of ``name`` from each workflow, leaving out runs with no verdict.
+
+    A run whose workflow is unknown is its own group, so it is always kept.
+    """
+    latest: dict[Any, dict[str, Any]] = {}
+    for i, run in enumerate(runs):
+        if run.get("name") != name or run.get("conclusion") in NO_VERDICT:
+            continue
+        key = run.get("workflow") or ("unknown", i)
+        if key not in latest or _started(run) >= _started(latest[key]):
+            latest[key] = run
+    return list(latest.values())
+
+
+def _started(run: dict[str, Any]) -> tuple[str, int]:
+    """When a check run started, its id breaking a tie (later runs have larger ids)."""
+    return str(run.get("started_at") or ""), int(run.get("id") or 0)
 
 
 def ready_problems(
@@ -601,7 +636,7 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     since = gh.base_changed_at(number)
     runs = gh.check_runs(sha)
     if since and any(
-        r.get("name") in required and str(r.get("started_at") or "") < since for r in runs
+        str(r.get("started_at") or "") < since for n in required for r in latest_runs(runs, n)
     ):
         return ["tier 1 ran before the PR's base changed; push to run it again"]
     problems = tier1_problems(runs, required)
