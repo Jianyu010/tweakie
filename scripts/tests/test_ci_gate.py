@@ -920,6 +920,18 @@ def test_a_review_no_run_vouches_for_is_reviewed_again_forced() -> None:
     assert gh.forced == [False]
 
 
+def test_a_forced_review_that_left_no_review_is_re_run_by_the_sweep() -> None:
+    """#95 F7: the forced run exists but started after the old review, and posted nothing."""
+    gh = FakeGitHub()
+    after = "2026-10-20T04:30:00Z"  # created after REVIEWED_AT; it ended long before now
+    gh.review_run_list = [{**REVIEW_RUN, "created_at": after, "run_started_at": after}]
+    gh.review_job_of = {11: [{**REVIEW_JOB, "started_at": after, "completed_at": after}]}
+    auto(gh, 7, REQUIRED, "run", wait=False)
+    assert gh.reran == ["/actions/runs/11/rerun"]
+    assert gh.posted[-1][2] == f"{AUTO_PENDING}{UNATTRIBUTED}; review re-run (2/3)"
+    assert gh.dispatched == []  # the run exists: it is re-run, not dispatched again
+
+
 def test_a_review_of_another_commit_or_by_someone_else_does_not_count() -> None:
     gh = FakeGitHub()
     gh.review_list = [

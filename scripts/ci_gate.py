@@ -548,16 +548,19 @@ def review_problems(
     if verdict(str(latest.get("body") or "")) != REVIEW_CLEAN:
         return ["the OpenCode review of this commit has blocking findings; fix them and push"]
     at = str(latest.get("submitted_at") or "")
+    # Only a run created before the review was posted can have posted it.
+    candidates = [run for run in runs if str(run.get("created_at") or "") <= at]
     produced = any(
         job.get("conclusion") == "success"
         and str(job.get("started_at") or "") <= at <= str(job.get("completed_at") or "")
-        for run in runs
-        if str(run.get("created_at") or "") <= at
+        for run in candidates
         for job in review_jobs(int(run["id"]))
     )
     if not produced:
-        if not runs:
-            return [UNATTRIBUTED]  # no run to judge it by: review the head again (#95 F6)
+        if not candidates:
+            # No run could have posted it: review the head again (#95 F6). A later run, such as
+            # that forced review, ending without a review is then re-run like any other (F7).
+            return [UNATTRIBUTED]
         return ["the OpenCode review of this commit did not come from main's review workflow"]
     if since and at < since:
         return ["the OpenCode review of this commit predates the PR's base change"]
