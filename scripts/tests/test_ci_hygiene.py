@@ -169,6 +169,7 @@ def test_the_repo_protects_the_use_case_reservoir() -> None:
 def test_dropping_a_protected_issue_needs_an_explicit_unprotect() -> None:
     errors = check(GOOD_TITLE, GOOD_BODY, [], PROTECTED, frozenset({81})).errors
     assert len(errors) == 1 and "removes #81" in errors[0] and "`Unprotect #81`" in errors[0]
+    assert "merge the base branch" in errors[0]
     body = GOOD_BODY + "\nUnprotect #81: the reservoir moved to a project board."
     assert check(GOOD_TITLE, body, [], PROTECTED, frozenset({81})).errors == []
 

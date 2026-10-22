@@ -97,7 +97,9 @@ def enforced_protected(
     """The issues the check enforces, and the base's issues the PR's copy drops. The base's list
     counts, so a PR cannot lift its own protection; the PR's copy adds to it (and stands alone
     while the base has none). Neither exists: fail closed. Only a PR that changes the list can
-    drop an entry: a branch that predates an entry the base added has not removed it."""
+    drop an entry: a branch that predates an entry the base added has not removed it. In CI the
+    tree is the PR's merge commit, which holds the base's newer entries; a local run on a stale
+    head can still report one, and the error says to merge the base first."""
     if base_text is None and not tree.exists():
         raise SystemExit(f"hygiene: no {PROTECTED_PATH} on {base} or in the tree")
     on_base = parse_protected(base_text, f"{base}:{PROTECTED_PATH}") if base_text else frozenset()
@@ -178,7 +180,8 @@ def check(
     for number in sorted(dropped - unprotect):
         report.errors.append(
             f"The PR removes #{number} from `.github/protected-issues.txt`, so it could close "
-            f"later. If that is intended, say so in the body: `Unprotect #{number}`."
+            "later. If the base added it after this branch started, merge the base branch and "
+            f"run again; if the removal is intended, say so in the body: `Unprotect #{number}`."
         )
     if not TITLE.match(title.strip()):
         report.errors.append(
