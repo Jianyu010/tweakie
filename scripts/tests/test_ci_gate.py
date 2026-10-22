@@ -30,6 +30,7 @@ from scripts.ci_gate import (
     REVIEW_HEADING,
     REVIEW_WORKFLOW,
     RETRY_BACKOFF_S,
+    UNATTRIBUTED,
     UNTRUSTED,
     SWEEP_SLOT_S,
     UNCHECKED,
@@ -112,6 +113,7 @@ class FakeGitHub(GitHub):
         self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
         self.review_job_of: dict[int, list[dict[str, Any]]] = {11: [dict(REVIEW_JOB)]}
         self.job_reads: list[int] = []
+        self.forced: list[bool] = []
         self.thread_list: list[dict[str, Any]] = []
         self.comment_list: list[dict[str, Any]] = []
         self.dispatched: list[tuple[int, str]] = []
@@ -154,8 +156,9 @@ class FakeGitHub(GitHub):
         self.job_reads.append(run_id)
         return self.review_job_of.get(run_id, [])
 
-    def dispatch_review(self, number: int, sha: str) -> None:
+    def dispatch_review(self, number: int, sha: str, force: bool = False) -> None:
         self.dispatched.append((number, sha))
+        self.forced.append(force)
 
     def threads(self, number: int) -> list[dict[str, Any]]:
         return self.thread_list
@@ -902,6 +905,19 @@ def test_the_verdict_counts_only_on_its_own_line() -> None:
     body = f"{REVIEW_HEADING}\n\nSummary.\n\n{REVIEW_CLEAN}\n\n{MARK}"
     gh.review_list = [{**REVIEW, "body": body}]
     assert "has blocking findings" in _reason(gh)
+
+
+def test_a_review_no_run_vouches_for_is_reviewed_again_forced() -> None:
+    """#95 F6: a review from a nameless pre-#94 run is ignored, and a forced review replaces it."""
+    gh = FakeGitHub()
+    gh.review_run_list = []  # the run that posted it is named "OpenCode review of"
+    assert _reason(gh) == f"{AUTO_PENDING}{UNATTRIBUTED}; review requested"
+    assert gh.dispatched == [(7, SHA)] and gh.forced == [True]
+    # a fresh review is not forced
+    gh = FakeGitHub()
+    gh.review_list, gh.review_run_list = [], []
+    _reason(gh)
+    assert gh.forced == [False]
 
 
 def test_a_review_of_another_commit_or_by_someone_else_does_not_count() -> None:

@@ -260,12 +260,18 @@ class GitHub:
         data = self.call("GET", f"/actions/runs/{run_id}/jobs?filter=all&per_page=100") or {}
         return [j for j in data.get("jobs") or [] if j.get("name") == REVIEW_JOB]
 
-    def dispatch_review(self, number: int, sha: str) -> None:
-        """Start main's review workflow for PR ``number`` at head ``sha``."""
+    def dispatch_review(self, number: int, sha: str, force: bool = False) -> None:
+        """Start main's review workflow for PR ``number`` at head ``sha``.
+
+        ``force`` reviews a head that already has a review (the reviewer skips one otherwise).
+        """
+        inputs = {"pr": str(number), "sha": sha}
+        if force:
+            inputs["force"] = "true"  # dispatch inputs are strings; the boolean input reads "true"
         self.call(
             "POST",
             f"/actions/workflows/{REVIEW_WORKFLOW}/dispatches",
-            {"ref": DEFAULT_BRANCH, "inputs": {"pr": str(number), "sha": sha}},
+            {"ref": DEFAULT_BRANCH, "inputs": inputs},
         )
 
     def threads(self, number: int) -> list[dict[str, Any]]:
@@ -424,6 +430,9 @@ def ready_problems(
 
 
 NO_REVIEW = "no OpenCode review of this commit yet"
+# A clean review of the head that no review run of it can vouch for: one posted by a run from
+# before run-names named their PR head (#94), or a hand-posted one. It is reviewed again, forced.
+UNATTRIBUTED = "no review run of this commit vouches for its OpenCode review"
 UNTRUSTED = (
     "the AI review runs only on members' PRs; a maintainer reviews it and adds `ready`"
 )
@@ -450,7 +459,11 @@ def _epoch(stamp: str) -> float | None:
 
 
 def request_review(
-    gh: GitHub, pull: dict[str, Any], sweeping: bool, now: float | None = None
+    gh: GitHub,
+    pull: dict[str, Any],
+    sweeping: bool,
+    now: float | None = None,
+    force: bool = False,
 ) -> str:
     """Start the head's review when nothing else stops the PR; a note for the status ("" if none).
 
@@ -458,15 +471,16 @@ def request_review(
     it re-runs the head's newest run when that run completed as success, failure or timed out
     without a review, has had fewer than ``REVIEW_RERUNS`` attempts and ended
     ``REVIEW_RERUN_AFTER_S`` ago. A run still going or cancelled (a newer head replaced it) is
-    left alone.
+    left alone. ``force`` dispatches a review of a head the reviewer would skip as reviewed.
     """
     number, sha = int(pull["number"]), pull["head"]["sha"]
     runs = gh.review_runs(sha)
     if not runs:
         if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
             return ""
-        gh.dispatch_review(number, sha)
-        print(f"auto: #{number}: dispatched the review of {sha[:7]}")
+        gh.dispatch_review(number, sha, force=force)
+        forced = " (forced)" if force else ""
+        print(f"auto: #{number}: dispatched the review of {sha[:7]}{forced}")
         return "review requested"
     run = max(runs, key=lambda r: str(r.get("run_started_at") or r.get("created_at") or ""))
     if run.get("status") != "completed":
@@ -542,6 +556,8 @@ def review_problems(
         for job in review_jobs(int(run["id"]))
     )
     if not produced:
+        if not runs:
+            return [UNATTRIBUTED]  # no run to judge it by: review the head again (#95 F6)
         return ["the OpenCode review of this commit did not come from main's review workflow"]
     if since and at < since:
         return ["the OpenCode review of this commit predates the PR's base change"]
@@ -704,14 +720,15 @@ def _judge(gh: GitHub, number: int, required: list[str], run_url: str, wait: boo
         return False
     unknown = not wait and pull.get("mergeable") is None and pull.get("state", "open") == "open"
     problems = auto_problems(gh, {**pull, "mergeable": True} if unknown else pull, required)
-    if problems == [NO_REVIEW]:
+    if problems in ([NO_REVIEW], [UNATTRIBUTED]):
         # Nothing but the review stops the PR, so it is worth a gateway slot now.
         if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
             problems = [UNTRUSTED]
         else:
-            note = request_review(gh, pull, sweeping=not wait)
+            force = problems == [UNATTRIBUTED]
+            note = request_review(gh, pull, sweeping=not wait, force=force)
             if note:
-                problems = [f"{NO_REVIEW}; {note}"]
+                problems = [f"{problems[0]}; {note}"]
     if not problems:
         if unknown:
             print(f"auto: #{number}: mergeable not computed yet; left for the next sweep")
