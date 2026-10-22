@@ -70,7 +70,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from typing import Any
+from typing import Any, Callable
 
 LABEL = "ready"
 MAINTAINER_ROLES = frozenset({"admin", "maintain"})
@@ -510,13 +510,18 @@ def _own_reviews(sha: str, reviews: list[dict[str, Any]]) -> list[dict[str, Any]
 
 
 def review_problems(
-    sha: str, reviews: list[dict[str, Any]], jobs: list[dict[str, Any]], since: str = ""
+    sha: str,
+    reviews: list[dict[str, Any]],
+    runs: list[dict[str, Any]],
+    review_job: Callable[[int], dict[str, Any]],
+    since: str = "",
 ) -> list[str]:
     """Why the OpenCode review does not clear ``sha`` (empty when it does).
 
-    ``jobs`` are the ``review`` jobs of main's review runs for ``sha``. The review counts when one
-    of them succeeded and was running when the review was posted. The job, not the run: the run
-    is still going while its ``wake-gate`` job re-judges the PR (#94).
+    ``runs`` are main's review runs for ``sha``; ``review_job`` reads one run's ``review`` job. The
+    review counts when such a job succeeded and was running when the review was posted. The job,
+    not the run: the run is still going while its ``wake-gate`` job re-judges the PR (#94). Jobs
+    are read only for a clean review, and only for runs that started before it was posted.
     """
     own = _own_reviews(sha, reviews)
     if not own:
@@ -526,9 +531,10 @@ def review_problems(
         return ["the OpenCode review of this commit has blocking findings; fix them and push"]
     at = str(latest.get("submitted_at") or "")
     produced = any(
-        job.get("conclusion") == "success"
+        (job := review_job(int(run["id"]))).get("conclusion") == "success"
         and str(job.get("started_at") or "") <= at <= str(job.get("completed_at") or "")
-        for job in jobs
+        for run in runs
+        if str(run.get("run_started_at") or "") <= at
     )
     if not produced:
         return ["the OpenCode review of this commit did not come from main's review workflow"]
@@ -658,12 +664,8 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     if review_exempt(gh.files(number)):
         return problems
     reviews = gh.reviews(number)
-    jobs = (
-        [gh.review_job(int(run["id"])) for run in gh.review_runs(sha)]
-        if _own_reviews(sha, reviews)
-        else []
-    )
-    review_issues = review_problems(sha, reviews, jobs, since)
+    review_runs = gh.review_runs(sha) if _own_reviews(sha, reviews) else []
+    review_issues = review_problems(sha, reviews, review_runs, gh.review_job, since)
     if not review_issues:
         review_issues = review_finding_problems(gh, pull, reviews)
     return problems + review_issues

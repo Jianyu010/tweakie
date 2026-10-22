@@ -110,6 +110,7 @@ class FakeGitHub(GitHub):
         self.review_list: list[dict[str, Any]] = [dict(REVIEW)]
         self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
         self.review_job_of: dict[int, dict[str, Any]] = {11: dict(REVIEW_JOB)}
+        self.job_reads: list[int] = []
         self.thread_list: list[dict[str, Any]] = []
         self.comment_list: list[dict[str, Any]] = []
         self.dispatched: list[tuple[int, str]] = []
@@ -149,6 +150,7 @@ class FakeGitHub(GitHub):
         return self.review_run_list
 
     def review_job(self, run_id: int) -> dict[str, Any]:
+        self.job_reads.append(run_id)
         return self.review_job_of.get(run_id, {})
 
     def dispatch_review(self, number: int, sha: str) -> None:
@@ -920,6 +922,20 @@ def test_a_review_outside_mains_review_run_does_not_count() -> None:
     gh = FakeGitHub()
     gh.review_job_of = {}  # a run with no review job yet
     assert "did not come from main's review workflow" in _reason(gh)
+
+
+def test_review_jobs_are_read_only_when_they_can_decide() -> None:
+    """A blocking review needs no job; a run that started after the review cannot have posted it."""
+    gh = FakeGitHub()
+    body = f"{REVIEW_HEADING}\n\n**Verdict: ❌ 1 blocking finding.**\n\n{MARK}"
+    gh.review_list = [{**REVIEW, "body": body}]
+    _reason(gh)
+    assert gh.job_reads == []
+    gh = FakeGitHub()
+    later = {**REVIEW_RUN, "id": 12, "run_started_at": "2026-10-20T05:00:00Z"}
+    gh.review_run_list = [later, dict(REVIEW_RUN)]
+    assert _state(gh) == "success"
+    assert gh.job_reads == [11]
 
 
 def test_a_review_counts_while_its_run_is_still_going() -> None:
