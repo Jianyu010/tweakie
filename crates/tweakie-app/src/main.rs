@@ -2,7 +2,7 @@
 //! hotkey, and a floating panel that answers questions about what was on screen.
 //!
 //! Everything OS-specific goes through the platform's [`OsDriver`]; this crate only uses Tauri's
-//! cross-platform APIs. While a driver is still a stub, capture and the hotkey report
+//! cross-platform APIs. Where a platform does not implement part of capture, the driver reports
 //! `Unsupported`: the panel shows those notes, and the tray's "Ask Tweakie" item still opens it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

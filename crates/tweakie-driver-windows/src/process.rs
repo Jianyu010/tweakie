@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use tweakie_driver::{DriverError, FocusedApp, Result};
-use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -22,8 +22,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId,
+    EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -166,6 +166,69 @@ impl Drop for Handle {
             let _ = CloseHandle(self.0);
         }
     }
+}
+
+/// The file name of a process's executable, used to recognize browsers.
+pub(crate) fn exe_name(pid: u32) -> Option<String> {
+    exe_path(pid)?
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+}
+
+/// The visible, titled top-level window of `pid`: the foreground one when it matches, otherwise the
+/// largest. Returns `None` when the app has no such window (a tray-only or hidden process).
+pub(crate) fn window_for_process(pid: u32) -> Option<HWND> {
+    // SAFETY: no arguments; returns the current foreground window or null.
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut foreground_pid = 0u32;
+    // SAFETY: `foreground_pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(foreground, Some(&mut foreground_pid)) };
+    if foreground_pid == pid && is_visible_with_title(foreground) {
+        return Some(foreground);
+    }
+
+    let mut search = WindowSearch { pid, best: None };
+    // SAFETY: the callback only touches `search` during this synchronous call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_window),
+            LPARAM(&mut search as *mut WindowSearch as isize),
+        );
+    }
+    search.best.map(|(window, _)| window)
+}
+
+struct WindowSearch {
+    pid: u32,
+    best: Option<(HWND, i64)>,
+}
+
+unsafe extern "system" fn find_window(window: HWND, param: LPARAM) -> BOOL {
+    // SAFETY: `param` is the pointer to `WindowSearch` passed to EnumWindows above.
+    let search = unsafe { &mut *(param.0 as *mut WindowSearch) };
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid != search.pid || !is_visible_with_title(window) {
+        return TRUE;
+    }
+
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out-pointer.
+    if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+        return TRUE;
+    }
+    let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
+    if search.best.is_none_or(|(_, best)| area > best) {
+        search.best = Some((window, area));
+    }
+    TRUE
+}
+
+fn is_visible_with_title(window: HWND) -> bool {
+    // SAFETY: plain state queries; no borrowed state.
+    unsafe { IsWindowVisible(window) }.as_bool() && window_title(window).is_some()
 }
 
 /// The executable's friendly name from its version resource, falling back to the file stem.

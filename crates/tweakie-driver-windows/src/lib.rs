@@ -1,9 +1,9 @@
 //! Windows implementation of [`tweakie_driver::OsDriver`] (issue #5).
 //!
-//! Implemented today: the focused app and cursor, UI Automation selection and browser URL,
-//! Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`) and Credential Manager
-//! secrets (`credential`). `ui_tree`, `perform` and `request_permission` still return
-//! [`DriverError::Unsupported`]; the comments below name the Windows API to start from.
+//! Implemented today: the focused app and cursor, UI Automation selection and browser URL, the
+//! global hotkey (`hotkey`) and Credential Manager secrets (`credential`). `screenshot`,
+//! `ui_tree`, `perform` and `request_permission` still return [`DriverError::Unsupported`]; the
+//! comments below name the Windows API to start from.
 //!
 //! Any thread may call any method. UI Automation runs on its own COM worker thread, WinRT is
 //! initialized per capture call, and the process switches to per-monitor DPI awareness v2 once.
@@ -14,10 +14,12 @@
 //! macOS or Linux with `cargo check -p tweakie-driver-windows --target x86_64-pc-windows-msvc`.
 #![cfg(windows)]
 
+mod browser;
 mod credential;
 mod hotkey;
 mod process;
 mod screen;
+mod uia;
 
 use tweakie_driver::{
     CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
@@ -28,6 +30,7 @@ use tweakie_driver::{
 #[derive(Debug)]
 pub struct WindowsDriver {
     hotkeys: hotkey::Manager,
+    uia: uia::Uia,
 }
 
 impl Default for WindowsDriver {
@@ -35,6 +38,7 @@ impl Default for WindowsDriver {
         screen::init_dpi();
         Self {
             hotkeys: hotkey::Manager::default(),
+            uia: uia::Uia::new(),
         }
     }
 }
@@ -70,18 +74,25 @@ impl OsDriver for WindowsDriver {
         process::focused_app()
     }
 
-    // UI Automation: IUIAutomation::GetFocusedElement -> TextPattern (UIA_TextPatternId) ->
-    // GetSelection -> GetText(-1). Ok(None) when there is no TextPattern or no selection.
-    // Never fall back to sending Ctrl+C: it clobbers the clipboard and the user's app state.
     fn selected_text(&self) -> Result<Option<String>> {
-        Err(todo("selected_text"))
+        self.uia.selected_text()
     }
 
-    // Chromium browsers (Chrome, Edge, Brave, Vivaldi, Arc) and Firefox: UIA, find the address
-    // bar edit control in the browser window and read its ValuePattern. Ok(None) for
-    // non-browsers. macOS v0 matches browsers by bundle id; match by exe name here.
-    fn browser_url(&self, _app: &FocusedApp) -> Result<Option<String>> {
-        Err(todo("browser_url"))
+    fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>> {
+        let Some(pid) = app.pid else {
+            return Ok(None);
+        };
+        let exe = browser::exe_name(app).or_else(|| process::exe_name(pid));
+        let Some(exe) = exe else {
+            return Ok(None);
+        };
+        if !browser::is_browser(&exe) {
+            return Ok(None);
+        }
+        let Some(window) = process::window_for_process(pid) else {
+            return Ok(None);
+        };
+        self.uia.browser_url(window.0 as isize)
     }
 
     fn cursor(&self) -> Result<CursorPosition> {

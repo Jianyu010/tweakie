@@ -57,8 +57,8 @@ TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Cl
 The Rust workspace at the repo root (`Cargo.toml`, `crates/`) is the start of the
 cross-platform core (issue #11): one `OsDriver` trait with a macOS and a Windows
 implementation, and shared logic above it. The macOS driver is ported from the Swift v0; the
-Windows driver has secret storage, the global hotkey, the focused app and the cursor, with UI
-Automation and screenshots still to come.
+Windows driver has secret storage, the global hotkey, the focused app, the cursor and UI
+Automation context, with screenshots still to come.
 The Swift app above stays until the Rust app has replaced it. Windows contributors: start with
 [docs/windows-driver.md](docs/windows-driver.md).
 
