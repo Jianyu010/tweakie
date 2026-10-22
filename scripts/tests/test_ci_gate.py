@@ -389,7 +389,7 @@ def test_runs_of_an_unknown_workflow_all_count() -> None:
     ]
 
 
-def test_check_runs_are_tagged_with_their_workflow() -> None:
+def test_check_runs_are_tagged_with_their_workflow(capsys: pytest.CaptureFixture[str]) -> None:
     """The check suite of each run maps to the workflow run, whose path names the workflow."""
 
     class Api(GitHub):
@@ -406,6 +406,8 @@ def test_check_runs_are_tagged_with_their_workflow() -> None:
                     ]
                 }
             if path.startswith(f"/actions/runs?head_sha={SHA}"):
+                if "page=1" not in path:
+                    return {"workflow_runs": []}
                 if isinstance(self.runs_fail, Exception):
                     raise self.runs_fail
                 if self.runs_fail:
@@ -424,6 +426,7 @@ def test_check_runs_are_tagged_with_their_workflow() -> None:
     runs = Api().check_runs(SHA)
     assert [r.get("workflow") for r in runs] == [".github/workflows/hygiene.yml pull_request", None]
     assert [r.get("workflow") for r in Api(runs_fail=True).check_runs(SHA)] == [None, None]
+    assert "every run counts" in capsys.readouterr().out
     # A network failure (not only an HTTP error) also leaves the runs untagged.
     for exc in (urllib.error.URLError("reset"), TimeoutError("slow")):
         assert [r.get("workflow") for r in Api(runs_fail=exc).check_runs(SHA)] == [None, None]
@@ -525,12 +528,27 @@ def test_a_base_change_makes_earlier_evidence_stale() -> None:
 
 
 def test_a_rerun_after_a_base_change_clears_the_stale_evidence() -> None:
-    """Re-running each workflow on the head counts, though the earlier runs stay listed."""
+    """Re-running each workflow on the head counts, though the earlier runs stay listed.
+
+    The review is a separate rule: one submitted before the base change is stale until the
+    review runs again.
+    """
     gh = FakeGitHub()
-    gh.base_changed = "2"
-    old = [{**run, "workflow": f"{run['name']}.yml", "id": 1} for run in GREEN]
-    new = [{**run, "started_at": "3", "id": 2} for run in old]
+    gh.base_changed = "2026-10-20T04:10:00Z"  # after REVIEWED_AT
+    old = [
+        {**run, "workflow": f"{run['name']}.yml", "id": 1, "started_at": "2026-10-20T03:00:00Z"}
+        for run in GREEN
+    ]
+    new = [{**run, "started_at": "2026-10-20T04:20:00Z", "id": 2} for run in old]
+    gh.runs = old
+    assert "before the PR's base changed" in _reason(gh)
     gh.runs = old + new
+    assert "predates the PR's base change" in _reason(gh)
+    gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T04:30:00Z"}]
+    gh.review_run_list = [
+        {**REVIEW_RUN, "run_started_at": "2026-10-20T04:25:00Z", "updated_at": "2026-10-20T04:31:00Z"}
+    ]
+    gh.posted.clear()
     assert _state(gh) == "success"
 
 

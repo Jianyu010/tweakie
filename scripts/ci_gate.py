@@ -170,12 +170,13 @@ class GitHub:
         data = self.call("GET", f"/commits/{sha}/check-runs?per_page=100&filter=latest")
         runs = list(data.get("check_runs", []))
         try:
-            listed = self.call("GET", f"/actions/runs?head_sha={sha}&per_page=100") or {}
-        except (urllib.error.URLError, TimeoutError):  # HTTPError is a URLError; BudgetSpent is not
-            listed = {}
+            listed = self.pages(f"/actions/runs?head_sha={sha}", key="workflow_runs", limit=5)
+        except (urllib.error.URLError, TimeoutError) as exc:  # HTTPError is one; BudgetSpent not
+            print(f"::warning::workflow runs of {sha} unreadable ({exc}); every run counts")
+            listed = []
         workflows = {
             run.get("check_suite_id"): f"{run['path']} {run.get('event') or ''}".strip()
-            for run in listed.get("workflow_runs") or []
+            for run in listed
             if run.get("path")
         }
         return [
