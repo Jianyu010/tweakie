@@ -238,8 +238,8 @@ comes from the author (§10, ADR-0005).
 - `auto-label.yml` — labels a new issue with the model gateway; repository variable
   `AUTOLABEL_MODE=off` disables it.
 - `protect-issues.yml` — reopens a protected issue (`.github/protected-issues.txt` on `main`)
-  that closes anyway, and comments on who or what closed it; an hourly sweep catches closes that
-  fire no event (one made with the workflow token).
+  that closes anyway, and comments on who or what closed it; a sweep, dispatched hourly by
+  `gate-tick.yml`, catches closes that fire no event (one made with the workflow token).
 - `gate.yml` — `pull_request_target`, one `guard` job running `main`'s `scripts/ci_gate.py`: it
   posts the `merge-gate` commit status pending on a new PR, on new commits and on a base change,
   and re-judges the automatic route on a draft conversion, a ready-for-review or a `pr/hold`
@@ -263,8 +263,9 @@ comes from the author (§10, ADR-0005).
 - `gate-tick.yml` — dispatches the sweep (`gate-queue.yml` without `pr`) every 15 minutes from
   the `tweakie-tick` runner, because GitHub fires the `*/15` schedule only every few hours (#92).
   One run ticks for 4 hours, then dispatches its successor; an hourly schedule keeps a run waiting
-  to take over a chain that dies. Two failed dispatches in a row turn the run red. If PRs wait long
-  for `merge-gate`, check that a `Gate tick` run is in progress and green.
+  to take over a chain that dies. Two failed dispatches in a row turn the run red. Every fourth
+  tick it also dispatches `protect-issues.yml`'s sweep (a failure there only warns). If PRs wait
+  long for `merge-gate`, check that a `Gate tick` run is in progress and green.
 
 | Step | Fails when | Fix |
 |---|---|---|

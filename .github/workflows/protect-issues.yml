@@ -5,14 +5,16 @@
 # contents API, so a branch cannot change it. Runs no repo code. Reopening with GITHUB_TOKEN
 # starts no workflow, so this cannot retrigger itself. For the same reason a close made with
 # GITHUB_TOKEN (a commit message on a PR the merger merged with the workflow token) fires no
-# `closed` event, so an hourly sweep also reopens any protected issue it finds closed.
+# `closed` event, so a sweep also reopens any protected issue it finds closed: gate-tick.yml
+# dispatches it hourly, and its own schedule is the fallback. One concurrency group for every
+# run, so an event run and a sweep never both reopen and comment on the same issue.
 name: Protect issues
 
 on:
   issues:
     types: [closed]
   schedule:
-    - cron: "17 * * * *" # hourly sweep for closes that fired no event
+    - cron: "17 * * * *" # a fallback: GitHub fires schedules late; gate-tick.yml dispatches hourly
   workflow_dispatch:
 
 permissions:
@@ -20,7 +22,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: protect-issues-${{ github.event.issue.number || 'sweep' }}
+  group: protect-issues
   cancel-in-progress: false
 
 jobs:
@@ -58,14 +60,25 @@ jobs:
               core.info(`#${event} is not protected`);
               return;
             }
+            // One number GitHub cannot return (a typo, a deleted or transferred issue) must not
+            // stop the others from being checked; it fails the run at the end.
+            const failed = [];
             for (const number of targets) {
-              const {data: issue} = await github.rest.issues.get({owner, repo,
-                issue_number: number});
-              if (issue.state === 'open') {
-                core.info(`#${number} is open`);
-                continue;
+              try {
+                const {data: issue} = await github.rest.issues.get({owner, repo,
+                  issue_number: number});
+                if (issue.state === 'open') {
+                  core.info(`#${number} is open`);
+                  continue;
+                }
+                await reopen(number, issue.closed_by?.login);
+              } catch (e) {
+                core.warning(`#${number}: ${e.message}`);
+                failed.push(number);
               }
-              await reopen(number, issue.closed_by?.login);
+            }
+            if (failed.length) {
+              core.setFailed(`could not check or reopen ${failed.map(n => '#' + n).join(', ')}`);
             }
 
             async function reopen(number, closedBy) {

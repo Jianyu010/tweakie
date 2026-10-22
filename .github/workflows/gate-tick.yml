@@ -6,7 +6,9 @@
 # and one waiting run: the hourly schedule keeps a run waiting, so a chain that dies (a runner
 # restart, a timeout) is taken over at once, and a schedule that fires late still restarts it.
 # Two failed sweep dispatches in a row fail the run, so an outage shows as a red run, not a green
-# one with warnings; the waiting run then starts a new chain. It runs no repo code.
+# one with warnings; the waiting run then starts a new chain. Every fourth tick (hourly) it also
+# dispatches the protected-issue sweep (protect-issues.yml), whose own schedule is just as late;
+# a failed dispatch of that only warns. It runs no repo code.
 #
 # It sleeps between ticks, so it has its own trusted runner, `tweakie-tick` (hp-laptop), and never
 # holds a `tweakie-merge` runner the gate needs or a `tweakie-gate` one, which runs PR code.
@@ -50,6 +52,10 @@ jobs:
               fails=$((fails + 1))
               echo "::warning::tick $i: the sweep dispatch failed"
               if [ "$fails" -ge 2 ]; then echo "::error::two sweep dispatches in a row failed"; exit 1; fi
+            fi
+            if [ $((i % 4)) -eq 1 ]; then
+              dispatch protect-issues.yml >/dev/null && echo "tick $i: issue sweep dispatched" \
+                || echo "::warning::tick $i: the protected-issue sweep dispatch failed"
             fi
             if [ "$i" -lt "$TICKS" ]; then sleep 900; fi
           done
