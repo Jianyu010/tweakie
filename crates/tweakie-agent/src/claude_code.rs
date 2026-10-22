@@ -375,8 +375,8 @@ pub(crate) mod stream {
 mod tests {
     use super::stream::{Event, parse, status_for_tool};
     use super::*;
-    use crate::ConversationTurn;
     use tweakie_contracts::ContextPacket;
+    use tweakie_store::api::ConversationTurn;
 
     #[test]
     fn stream_text_delta() {

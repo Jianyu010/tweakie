@@ -4222,13 +4222,12 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
- "humantime",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
  "tweakie-contracts",
- "uuid",
+ "tweakie-store",
 ]
 
 [[package]]
@@ -4244,6 +4243,7 @@ dependencies = [
  "tweakie-driver",
  "tweakie-driver-macos",
  "tweakie-driver-windows",
+ "tweakie-store",
  "tweakie-tools",
  "window-vibrancy",
 ]
@@ -4297,6 +4297,16 @@ dependencies = [
  "tweakie-driver-macos",
  "tweakie-driver-windows",
  "tweakie-tools",
+]
+
+[[package]]
+name = "tweakie-store"
+version = "0.1.0"
+dependencies = [
+ "humantime",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

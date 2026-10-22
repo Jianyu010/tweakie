@@ -1,6 +1,6 @@
 use tweakie_contracts::ContextPacket;
 
-use crate::ConversationTurn;
+use tweakie_store::api::ConversationTurn;
 
 /// Shared instructions for any provider. Same text as `TweakiePrompt` in the Swift app.
 pub struct TweakiePrompt;

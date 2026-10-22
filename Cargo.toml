@@ -16,6 +16,7 @@ tweakie-contracts = { path = "crates/tweakie-contracts" }
 tweakie-driver = { path = "crates/tweakie-driver" }
 tweakie-driver-macos = { path = "crates/tweakie-driver-macos" }
 tweakie-driver-windows = { path = "crates/tweakie-driver-windows" }
+tweakie-store = { path = "crates/tweakie-store" }
 tweakie-tools = { path = "crates/tweakie-tools" }
 tweakie-agent = { path = "crates/tweakie-agent" }
 

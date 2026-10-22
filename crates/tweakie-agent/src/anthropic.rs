@@ -5,9 +5,10 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tweakie_contracts::ContextPacket;
+use tweakie_store::api::ConversationTurn;
 
 use crate::provider::Sink;
-use crate::{AgentError, AgentProvider, AnswerStream, AskRequest, ConversationTurn, TweakiePrompt};
+use crate::{AgentError, AgentProvider, AnswerStream, AskRequest, TweakiePrompt};
 
 /// Claude via the Messages API over raw HTTP + SSE. Port of `AnthropicProvider.swift`.
 #[derive(Debug, Clone)]
