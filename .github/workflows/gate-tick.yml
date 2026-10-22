@@ -2,8 +2,11 @@
 # sweep ran only every 3-5 hours on 2026-10-22, so a PR whose event-driven gate run failed waited
 # that long. This job dispatches the sweep (gate-queue.yml on main, no `pr`) every 15 minutes, then
 # hands over to a fresh run of itself well before its token expires. A workflow_dispatch made with
-# the workflow token does start a run, so it needs no secret; its own schedule restarts the chain
-# if it breaks, and the concurrency group keeps one chain. It runs no repo code.
+# the workflow token does start a run, so it needs no secret. The concurrency group keeps one chain
+# and one waiting run: the hourly schedule keeps a run waiting, so a chain that dies (a runner
+# restart, a timeout) is taken over at once, and a schedule that fires late still restarts it.
+# Two failed sweep dispatches in a row fail the run, so an outage shows as a red run, not a green
+# one with warnings; the waiting run then starts a new chain. It runs no repo code.
 #
 # It sleeps between ticks, so it has its own trusted runner, `tweakie-tick` (hp-laptop), and never
 # holds a `tweakie-merge` runner the gate needs or a `tweakie-gate` one, which runs PR code.
@@ -11,7 +14,7 @@ name: Gate tick
 
 on:
   schedule:
-    - cron: "7 */3 * * *" # restarts the chain if a run died; a waiting run is replaced, not doubled
+    - cron: "7 * * * *" # keeps a run waiting to take over a chain that died; replaced, never doubled
   workflow_dispatch:
 
 permissions: {}
@@ -33,14 +36,21 @@ jobs:
           TICKS: 16 # 16 x 15 min = 4 h, then a fresh run (and a fresh token)
         run: |
           dispatch() {
-            curl -fsS --connect-timeout 10 --max-time 20 --retry 3 --retry-delay 5 --retry-all-errors \
+            # Retries only what curl deems transient: a POST that reached GitHub is never sent twice.
+            curl -fsS --connect-timeout 10 --max-time 20 --retry 3 --retry-delay 5 \
               -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/$1/dispatches" \
               -d '{"ref":"main"}'
           }
+          fails=0
           for i in $(seq "$TICKS"); do
-            if dispatch gate-queue.yml; then echo "tick $i: sweep dispatched"
-            else echo "::warning::tick $i: the sweep dispatch failed"; fi
+            if dispatch gate-queue.yml; then
+              echo "tick $i: sweep dispatched"; fails=0
+            else
+              fails=$((fails + 1))
+              echo "::warning::tick $i: the sweep dispatch failed"
+              if [ "$fails" -ge 2 ]; then echo "::error::two sweep dispatches in a row failed"; exit 1; fi
+            fi
             if [ "$i" -lt "$TICKS" ]; then sleep 900; fi
           done
           dispatch gate-tick.yml

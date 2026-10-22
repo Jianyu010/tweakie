@@ -257,8 +257,9 @@ platform evidence comes from the author (§10, ADR-0005).
   repository variable `MERGER=dry-run` makes it only print its steps.
 - `gate-tick.yml` — dispatches the sweep (`gate-queue.yml` without `pr`) every 15 minutes from
   the `tweakie-tick` runner, because GitHub fires the `*/15` schedule only every few hours (#92).
-  One run ticks for 4 hours, then dispatches its successor; a 3-hourly schedule restarts the chain
-  if it breaks. If PRs wait long for `merge-gate`, check that a `Gate tick` run is in progress.
+  One run ticks for 4 hours, then dispatches its successor; an hourly schedule keeps a run waiting
+  to take over a chain that dies. Two failed dispatches in a row turn the run red. If PRs wait long
+  for `merge-gate`, check that a `Gate tick` run is in progress and green.
 
 | Step | Fails when | Fix |
 |---|---|---|

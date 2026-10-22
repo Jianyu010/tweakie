@@ -172,3 +172,7 @@ def test_the_tick_dispatches_the_sweep_from_its_own_trusted_runner() -> None:
     assert "dispatch gate-queue.yml" in source and "dispatch gate-tick.yml" in source
     assert '{"ref":"main"}' in source
     assert "sleep 900" in source
+    # A POST that reached GitHub is never retried, and an outage turns the run red.
+    assert "--retry-all-errors" not in source
+    assert 'if [ "$fails" -ge 2 ]' in source and "exit 1" in source
+    assert 'cron: "7 * * * *"' in source
