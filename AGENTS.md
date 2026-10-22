@@ -218,10 +218,10 @@ make hygiene      # PR rules for the current branch's PR (needs gh)
 Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are billing-blocked):
 `tweakie-gate` (`hp-laptop-tweakie-gate-1`..`-4`) runs PR code (`ci.yml`, `rust.yml`,
 `hygiene.yml`), and the trusted `tweakie-merge` runners run only jobs that hold write tokens and
-never run PR code: the gate and merger (`gate.yml`, `gate-queue.yml`, ADR-0002) and the label
-bots (`auto-label.yml`, `label-lint.yml`), and the `opencode-review` runner runs PPMA's
-tool-less OpenCode reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so
-platform evidence comes from the author (§10, ADR-0005).
+never run PR code: the gate and merger (`gate.yml`, `gate-queue.yml`, ADR-0002), the label
+bots (`auto-label.yml`, `label-lint.yml`) and `protect-issues.yml`, and the `opencode-review`
+runner runs PPMA's tool-less OpenCode reviewer on a PR's diff (ADR-0005). None has a Swift
+toolchain or Windows, so platform evidence comes from the author (§10, ADR-0005).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`
   (the scripts tests and the layer and facade check).
@@ -229,7 +229,8 @@ platform evidence comes from the author (§10, ADR-0005).
   with `-D warnings` and `cargo test` on Linux (without `tweakie-app`, which needs GTK there), and
   clippy for the Windows and macOS targets (type-check only; `tweakie-app` only for Windows).
 - `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue, a Conventional Commit
-  title, and no closing keyword on a protected issue (`.github/protected-issues.txt`, e.g. #81).
+  title, and no closing keyword on a protected issue (`.github/protected-issues.txt` on the base,
+  e.g. #81; a PR's copy can only add to it, and a missing or broken list fails).
   Reproduce locally with `make hygiene`.
 - `label-lint.yml` — issue labels must meet `LABELING.md` (>=1 `type/*` and `source/*`, exactly
   one `priority/*`); a violation adds `status/triage`.

@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   reopen:
-    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    runs-on: [self-hosted, tweakie-merge] # trusted hp-laptop runners: write token, never PR code (#89)
     timeout-minutes: 5
     steps:
       - uses: actions/github-script@v9
@@ -28,10 +28,24 @@ jobs:
           script: |
             const {owner, repo} = context.repo;
             const number = context.payload.issue.number;
-            const {data: file} = await github.rest.repos.getContent({owner, repo,
-              path: '.github/protected-issues.txt', ref: context.payload.repository.default_branch});
-            const protectedIssues = Buffer.from(file.content, 'base64').toString('utf8')
-              .split('\n').map(l => l.split('#')[0].trim()).filter(Boolean).map(Number);
+            // Fail loudly, never quietly protect nothing: a missing or broken list fails the job.
+            const path = '.github/protected-issues.txt';
+            let text;
+            try {
+              const {data: file} = await github.rest.repos.getContent({owner, repo, path,
+                ref: context.payload.repository.default_branch});
+              text = Buffer.from(file.content, 'base64').toString('utf8');
+            } catch (e) {
+              core.setFailed(`cannot read ${path} on the default branch: ${e.message}`);
+              return;
+            }
+            const entries = text.split('\n').map(l => l.split('#')[0].trim()).filter(Boolean);
+            const bad = entries.filter(e => !/^\d+$/.test(e));
+            if (bad.length) {
+              core.setFailed(`${path} has entries that are not issue numbers: ${bad.join(', ')}`);
+              return;
+            }
+            const protectedIssues = entries.map(Number);
             if (!protectedIssues.includes(number)) {
               core.info(`#${number} is not protected`);
               return;

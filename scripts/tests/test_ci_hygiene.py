@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.ci_hygiene import check, pr_files, protected_issues
+from scripts.ci_hygiene import (
+    check,
+    enforced_protected,
+    parse_protected,
+    pr_files,
+    protected_issues,
+)
 
 GOOD_TITLE = "feat(core): a new provider"
 GOOD_BODY = "Closes #92\n\nWhat and why."
@@ -123,7 +129,30 @@ def test_the_protected_list_is_read_from_its_file(tmp_path) -> None:
     path = tmp_path / "protected.txt"
     path.write_text("# comment\n81 # reservoir\n\n  7\n", encoding="utf-8")
     assert protected_issues(path) == {81, 7}
-    assert protected_issues(tmp_path / "missing.txt") == frozenset()
+
+
+def test_a_missing_or_broken_protected_list_fails_closed(tmp_path) -> None:
+    with pytest.raises(SystemExit, match="missing"):
+        protected_issues(tmp_path / "missing.txt")
+    with pytest.raises(SystemExit, match=r"list:2: '81, 82' is not an issue number"):
+        parse_protected("7\n81, 82\n", "list")
+
+
+def test_the_base_list_is_enforced_and_the_pr_can_only_add(tmp_path) -> None:
+    tree = tmp_path / "protected.txt"
+    tree.write_text("7\n", encoding="utf-8")  # the PR dropped 81 and added 7
+    assert enforced_protected("81\n", "origin/main", tree) == {81, 7}
+    assert enforced_protected(None, "origin/main", tree) == {7}  # the base has no list yet
+    assert enforced_protected("81\n", "origin/main", tmp_path / "gone.txt") == {81}
+    with pytest.raises(SystemExit, match="no .github/protected-issues.txt"):
+        enforced_protected(None, "origin/main", tmp_path / "gone.txt")
+
+
+@pytest.mark.parametrize(
+    "body", ["Closes: #92", "Closes https://github.com/Jianyu010/tweakie/issues/92", "Refs: #92"]
+)
+def test_colon_and_url_issue_links_are_recognised(body: str) -> None:
+    assert check(GOOD_TITLE, body, [], PROTECTED).errors == []
 
 
 def test_the_repo_protects_the_use_case_reservoir() -> None:
