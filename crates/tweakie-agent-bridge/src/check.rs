@@ -1,0 +1,159 @@
+//! Read-only connection checks for the Settings “Test connection” button.
+//!
+//! Both API providers expose a models listing (`GET /models` on OpenAI-compatible roots,
+//! `GET /v1/models` on Anthropic roots). Checking it proves the URL, TLS and key work without
+//! sending a question or spending tokens. The check does not save anything.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::api::{AgentChoice, AnthropicProvider, OpenAiProvider};
+use crate::backends::anthropic::sse as anthropic_sse;
+use crate::backends::openai::sse as openai_sse;
+use crate::model::{ModelConfig, anthropic_models_endpoint, openai_models_endpoint};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Test the API provider selected by `choice` with the given (possibly unsaved) settings.
+/// `stored_key` may be an entered key or one read from secret storage; the providers still fall
+/// back to their development environment variables when it is `None`.
+pub async fn test_connection(
+    choice: AgentChoice,
+    config: &ModelConfig,
+    stored_key: Option<String>,
+) -> Result<String, String> {
+    match choice {
+        AgentChoice::ClaudeCode => Err(
+            "Claude Code uses its own login. Use “Re-check login” instead of testing an API."
+                .into(),
+        ),
+        AgentChoice::AnthropicApi => {
+            let provider = AnthropicProvider::from_config(stored_key, config)
+                .ok_or_else(|| "Add an Anthropic API key before testing.".to_owned())?;
+            test_anthropic(&provider).await
+        }
+        AgentChoice::OpenAiCompatible => {
+            let provider = OpenAiProvider::from_config(stored_key, config)
+                .ok_or_else(|| "Enter the model id before testing.".to_owned())?;
+            test_openai(&provider).await
+        }
+    }
+}
+
+async fn test_anthropic(provider: &AnthropicProvider) -> Result<String, String> {
+    let client = client()?;
+    let response = client
+        .get(anthropic_models_endpoint(&provider.base_url))
+        .header("x-api-key", provider.api_key.as_str())
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach the endpoint: {e}"))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if status != 200 {
+        return Err(http_message(status, &body, anthropic_sse::error_message));
+    }
+    Ok(model_list_note(&body, &provider.model, "Anthropic API"))
+}
+
+async fn test_openai(provider: &OpenAiProvider) -> Result<String, String> {
+    let client = client()?;
+    let mut request = client.get(openai_models_endpoint(&provider.base_url));
+    if let Some(key) = provider.api_key.as_deref().filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach the endpoint: {e}"))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if status != 200 {
+        return Err(http_message(status, &body, openai_sse::error_message));
+    }
+    Ok(model_list_note(
+        &body,
+        &provider.model,
+        "OpenAI-compatible endpoint",
+    ))
+}
+
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|e| format!("Could not create an HTTP client: {e}"))
+}
+
+fn http_message(status: u16, body: &str, parse_error: fn(&str) -> Option<String>) -> String {
+    let message = parse_error(body).unwrap_or_else(|| body.trim().to_owned());
+    if message.is_empty() {
+        format!("The endpoint answered HTTP {status}.")
+    } else {
+        format!("HTTP {status}: {message}")
+    }
+}
+
+/// A successful listing is "connected"; when the listing includes ids, say whether the
+/// configured model is among them. Some compatible gateways do not implement `/models`, so a
+/// missing model is a warning, not a hard failure.
+fn model_list_note(body: &str, model: &str, label: &str) -> String {
+    let ids: Vec<String> = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| value["data"].as_array().cloned())
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        format!("Connected to the {label}.")
+    } else if ids.iter().any(|id| id == model) {
+        format!("Connected — {model} is available.")
+    } else {
+        format!("Connected to the {label}, but it does not list {model}. Check the model id.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_the_configured_model() {
+        let body = r#"{"data":[{"id":"model-a"},{"id":"model-b"}]}"#;
+        assert_eq!(
+            model_list_note(body, "model-b", "Test API"),
+            "Connected — model-b is available."
+        );
+        assert!(model_list_note(body, "model-c", "Test API").contains("does not list model-c"));
+    }
+
+    #[test]
+    fn a_listing_without_ids_still_connects() {
+        assert_eq!(
+            model_list_note("<html>ok</html>", "model-a", "Test API"),
+            "Connected to the Test API."
+        );
+    }
+
+    #[test]
+    fn error_bodies_keep_the_api_message() {
+        assert_eq!(
+            http_message(
+                401,
+                r#"{"error":{"message":"invalid key"}}"#,
+                openai_sse::error_message
+            ),
+            "HTTP 401: invalid key"
+        );
+        assert_eq!(
+            http_message(502, "", openai_sse::error_message),
+            "The endpoint answered HTTP 502."
+        );
+    }
+}

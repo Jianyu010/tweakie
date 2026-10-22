@@ -18,7 +18,7 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
 };
-use tweakie_agent_bridge::api::{AgentProvider, AnthropicProvider, ProxySettings};
+use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ProxySettings};
 use tweakie_driver::{HotKeyId, OsDriver};
 use tweakie_runtime::api::Session;
 use tweakie_store::api::ConversationStore;
@@ -67,28 +67,27 @@ impl App {
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 
-    /// API key from secret storage, if the driver has it.
-    pub fn stored_api_key(&self) -> Result<Option<String>, String> {
-        self.driver
-            .secret_get(AnthropicProvider::SECRET_ACCOUNT)
-            .map_err(|e| e.to_string())
+    /// A secret from the OS store, if the driver has it.
+    pub fn stored_secret(&self, account: &str) -> Result<Option<String>, String> {
+        self.driver.secret_get(account).map_err(|e| e.to_string())
     }
 
-    /// Rebuilds the provider after the agent choice or API key changed.
+    /// Rebuilds the provider after the agent, model endpoint or API key changed.
     pub fn reload_provider(&self) {
-        let choice = lock(&self.settings)
-            .agent
-            .unwrap_or_else(tweakie_agent_bridge::api::AgentChoice::detect);
+        let (choice, config) = {
+            let settings = lock(&self.settings);
+            (
+                settings.agent.unwrap_or_else(AgentChoice::detect),
+                settings.model.clone(),
+            )
+        };
         // TODO: pass the OS proxy once the driver exposes it (the Swift app reads it from
         // CFNetwork); until then the CLI only sees proxy variables from the environment.
         // Only touch secret storage when the key is needed: reading it can raise an OS prompt.
-        let key = match choice {
-            tweakie_agent_bridge::api::AgentChoice::AnthropicApi => {
-                self.stored_api_key().ok().flatten()
-            }
-            tweakie_agent_bridge::api::AgentChoice::ClaudeCode => None,
-        };
-        let provider = choice.make_provider(key, ProxySettings::default());
+        let key = choice
+            .secret_account()
+            .and_then(|account| self.stored_secret(account).ok().flatten());
+        let provider = choice.make_provider(key, &config, ProxySettings::default());
         *lock(&self.provider) = provider;
     }
 
@@ -190,16 +189,42 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         eprintln!("tweakie: no vibrancy: {e}");
     }
     let handle = app.clone();
+    let panel = window.clone();
     window.on_window_event(move |event| {
         // Clicking anywhere outside the panel dismisses it, like Spotlight, unless an answer is
-        // still coming: then it stays on screen until the user closes it.
+        // still coming: then it stays on screen until the user closes it. A click inside can
+        // still move focus off the webview (the native drag loop does), so only dismiss when
+        // the cursor actually left the panel.
         if let WindowEvent::Focused(false) = event
+            && !cursor_over_window(&panel)
             && !lock(&handle.state::<App>().session).is_busy()
         {
             hide_panel(&handle);
         }
     });
     Ok(window)
+}
+
+/// Whether the cursor is inside the window's outer rect, in physical pixels.
+fn cursor_over_window(window: &WebviewWindow) -> bool {
+    match (
+        window.cursor_position(),
+        window.outer_position(),
+        window.outer_size(),
+    ) {
+        (Ok(cursor), Ok(position), Ok(size)) => inside_rect(
+            (cursor.x, cursor.y),
+            (position.x, position.y),
+            (size.width, size.height),
+        ),
+        _ => false,
+    }
+}
+
+fn inside_rect(cursor: (f64, f64), origin: (i32, i32), size: (u32, u32)) -> bool {
+    let (x, y) = cursor;
+    let (left, top) = (f64::from(origin.0), f64::from(origin.1));
+    x >= left && x < left + f64::from(size.0) && y >= top && y < top + f64::from(size.1)
 }
 
 fn show_panel(app: &AppHandle) {
@@ -251,7 +276,7 @@ pub fn open_settings(app: &AppHandle) {
         // Persist the default choice on first open, like the Swift app.
         let mut settings = lock(&state.settings);
         if settings.agent.is_none() {
-            settings.agent = Some(tweakie_agent_bridge::api::AgentChoice::detect());
+            settings.agent = Some(AgentChoice::detect());
         }
     }
     let _ = state.save_settings();
@@ -263,8 +288,9 @@ pub fn open_settings(app: &AppHandle) {
     }
     let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
         .title("Tweakie Settings")
-        .inner_size(500.0, 600.0)
-        .resizable(false)
+        .inner_size(540.0, 720.0)
+        .min_inner_size(480.0, 480.0)
+        .resizable(true)
         .center()
         .focused(true)
         .build();
@@ -323,6 +349,8 @@ fn main() {
             commands::open_settings_window,
             commands::settings_state,
             commands::set_agent,
+            commands::save_model,
+            commands::test_connection,
             commands::save_api_key,
             commands::claude_code_status,
             commands::set_hotkey,
@@ -366,6 +394,12 @@ fn main() {
                 open_settings(handle);
             }
 
+            // Debug builds: open Settings even when a provider is ready, for UI checks.
+            #[cfg(debug_assertions)]
+            if std::env::var_os("TWEAKIE_OPEN_SETTINGS").is_some() {
+                open_settings(handle);
+            }
+
             // Debug builds: `TWEAKIE_SMOKE_QUESTION=...` opens the panel and types the question
             // into it, a scripted end-to-end check. The outcome is logged (commands::log_smoke).
             #[cfg(debug_assertions)]
@@ -391,4 +425,19 @@ fn main() {
                 api.prevent_exit();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside_rect;
+
+    #[test]
+    fn window_rect_holds_the_cursor_only_inside() {
+        let origin = (-100, 50);
+        let size = (460, 120);
+        assert!(inside_rect((-100.0, 50.0), origin, size));
+        assert!(inside_rect((359.9, 169.9), origin, size));
+        assert!(!inside_rect((-100.1, 50.0), origin, size));
+        assert!(!inside_rect((-100.0, 170.0), origin, size));
+    }
 }

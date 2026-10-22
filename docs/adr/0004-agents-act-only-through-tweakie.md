@@ -1,0 +1,55 @@
+# ADR-0004: Agents act only through Tweakie's `act` tool, behind Guard
+
+- Status: Proposed
+- Date: 2026-10-22
+- Rewords (on acceptance): AGENTS.md §4 invariant 7 ("The Claude Code provider is read-only")
+- Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
+
+## Context
+
+Invariant 7 keeps the Claude Code provider read-only: only `WebSearch` and `WebFetch`, no file or
+command tools, no user settings, no session persistence. `docs/idea.md` principle 5 keeps new tools
+read-only "until acting is designed".
+
+The Tweaker is that design. It lets the agent change things on screen, inline or in the
+background, through borrowed engines (AX, AppleScript and App Intents, CDP, cua-driver, delegated
+computer-use loops). The question is *where* the agent gets that power:
+
+- **Give the backend its own tools** (Claude Code's computer use or Bash, Codex's computer use).
+  Each vendor then has its own permission model, nothing is in Tweakie's audit log, and a page the
+  agent read could steer the agent into acting with no local check.
+- **One Tweakie tool, `act`, behind a local policy.** The agent asks; Tweakie decides whether the
+  request is allowed, routes it to an engine and verifies it.
+
+## Decision
+
+- An agent backend never gets raw OS, file or command tools from Tweakie. It acts only by calling
+  Tweakie's `act(request)` tool, which the Agent Bridge exposes and the Runtime routes to the
+  Tweaker.
+- Every action passes through **Guard** (L1), called by the action-engine registry on every invoke,
+  so neither the agent nor a component can skip it. Guard enforces per-app and per-capability
+  grants, action budgets, a confirmation for irreversible actions (`NeedsConfirmation`, answered by
+  the user in the panel), the e-stop and an append-only audit log.
+- A *delegated* engine (an external computer-use loop) runs behind the same Guard: Tweakie grants
+  it a scope and a budget, and the engine adapter enforces them.
+- Hunting stays read-only by construction: Hunter cannot depend on the engines crate, and hunt
+  tools may go no further than the `MutatesShadowView` side-effect class.
+- The Claude Code provider keeps every other restriction it has today: no user settings, no hooks,
+  no session persistence.
+
+On acceptance, invariant 7 becomes: "**Agents act only through Tweakie's `act` tool, behind
+Guard** (ADR-0004). A backend gets no file, command or computer-use tools of its own; the Claude
+Code provider allows only `WebSearch`, `WebFetch` and Tweakie's tools, with no user settings and
+no session persistence."
+
+## Consequences
+
+- One permission model and one audit log for every backend, and the user's policy holds whichever
+  agent is connected.
+- Prompt injection from captured content cannot act on its own: an action still needs a grant, and
+  an irreversible one needs the user's yes.
+- Tweakie must ship an MCP or tool bridge for each backend (Claude Code's MCP config, the Messages
+  API tool definitions), and keep it in step with each vendor's tool format.
+- Some vendor capabilities (their own computer use, their own sandboxes) are only reachable as a
+  delegated engine behind Guard, not natively; that is slower to wire up but keeps the policy local.
+- Until the Tweaker is built, `act` does not exist and invariant 7 keeps holding as it is.

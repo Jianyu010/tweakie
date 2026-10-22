@@ -9,6 +9,7 @@
 //! macOS or Linux with `cargo check -p tweakie-driver-windows --target x86_64-pc-windows-msvc`.
 #![cfg(windows)]
 
+mod credential;
 mod hotkey;
 
 use tweakie_driver::{
@@ -113,18 +114,15 @@ impl OsDriver for WindowsDriver {
         self.hotkeys.unregister(id)
     }
 
-    // Credential Manager: CredReadW / CredWriteW / CredDeleteW with CRED_TYPE_GENERIC and
-    // target name "app.tweakie/<account>" (tweakie_driver::SECRET_SERVICE). Value is the
-    // UTF-8 bytes; persist CRED_PERSIST_LOCAL_MACHINE. ERROR_NOT_FOUND -> Ok(None).
-    fn secret_get(&self, _account: &str) -> Result<Option<String>> {
-        Err(todo("secret_get"))
+    fn secret_get(&self, account: &str) -> Result<Option<String>> {
+        credential::get(account)
     }
 
-    fn secret_set(&self, _account: &str, _value: &str) -> Result<()> {
-        Err(todo("secret_set"))
+    fn secret_set(&self, account: &str, value: &str) -> Result<()> {
+        credential::set(account, value)
     }
 
-    fn secret_delete(&self, _account: &str) -> Result<()> {
-        Err(todo("secret_delete"))
+    fn secret_delete(&self, account: &str) -> Result<()> {
+        credential::delete(account)
     }
 }

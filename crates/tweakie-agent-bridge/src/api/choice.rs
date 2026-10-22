@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::{AgentProvider, AnthropicProvider, ClaudeCodeProvider, ProxySettings};
+use crate::api::{
+    AgentProvider, AnthropicProvider, ClaudeCodeProvider, OpenAiProvider, ProxySettings,
+};
+use crate::model::{ModelConfig, env_value};
 
 /// Which agent the user connected. The app persists it in its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,32 +13,50 @@ use crate::api::{AgentProvider, AnthropicProvider, ClaudeCodeProvider, ProxySett
 pub enum AgentChoice {
     ClaudeCode,
     AnthropicApi,
+    #[serde(rename = "openai-compatible")]
+    OpenAiCompatible,
 }
 
 impl AgentChoice {
-    pub const ALL: [Self; 2] = [Self::ClaudeCode, Self::AnthropicApi];
+    pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::AnthropicApi, Self::OpenAiCompatible];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude subscription (via Claude Code)",
-            Self::AnthropicApi => "Anthropic API key",
+            Self::AnthropicApi => "Anthropic API",
+            Self::OpenAiCompatible => "OpenAI-compatible API",
         }
     }
 
-    /// Claude Code when it's installed, else the API.
+    /// Claude Code when it's installed; otherwise an API that the environment already points at,
+    /// else the Anthropic API.
     pub fn detect() -> Self {
         if ClaudeCodeProvider::locate().is_some() {
             Self::ClaudeCode
+        } else if env_value("OPENAI_BASE_URL").is_some() || env_value("OPENAI_API_KEY").is_some() {
+            Self::OpenAiCompatible
         } else {
             Self::AnthropicApi
         }
     }
 
+    /// Secret-storage account this choice's API key is kept under. `None` for Claude Code, which
+    /// uses its own login.
+    pub fn secret_account(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCode => None,
+            Self::AnthropicApi => Some(AnthropicProvider::SECRET_ACCOUNT),
+            Self::OpenAiCompatible => Some(OpenAiProvider::SECRET_ACCOUNT),
+        }
+    }
+
     /// A ready provider for this choice, or `None` if it isn't configured. `stored_api_key` is
-    /// what secret storage holds under [`AnthropicProvider::SECRET_ACCOUNT`].
+    /// what secret storage holds under [`Self::secret_account`]; `config` is the shared model
+    /// settings (base URL, model id, image support).
     pub fn make_provider(
         self,
         stored_api_key: Option<String>,
+        config: &ModelConfig,
         system_proxy: ProxySettings,
     ) -> Option<Arc<dyn AgentProvider>> {
         match self {
@@ -45,7 +66,9 @@ impl AgentChoice {
                     system_proxy,
                 }) as Arc<dyn AgentProvider>
             }),
-            Self::AnthropicApi => AnthropicProvider::from_credentials(stored_api_key)
+            Self::AnthropicApi => AnthropicProvider::from_config(stored_api_key, config)
+                .map(|p| Arc::new(p) as Arc<dyn AgentProvider>),
+            Self::OpenAiCompatible => OpenAiProvider::from_config(stored_api_key, config)
                 .map(|p| Arc::new(p) as Arc<dyn AgentProvider>),
         }
     }
@@ -65,13 +88,53 @@ mod tests {
             serde_json::to_string(&AgentChoice::AnthropicApi).unwrap(),
             r#""anthropic-api""#
         );
+        assert_eq!(
+            serde_json::to_string(&AgentChoice::OpenAiCompatible).unwrap(),
+            r#""openai-compatible""#
+        );
     }
 
     #[test]
     fn api_choice_with_key_is_configured() {
         let p = AgentChoice::AnthropicApi
-            .make_provider(Some("sk-test".into()), ProxySettings::default())
+            .make_provider(
+                Some("sk-test".into()),
+                &ModelConfig::default(),
+                ProxySettings::default(),
+            )
             .unwrap();
         assert_eq!(p.display_name(), "Claude (claude-opus-5-5)");
+    }
+
+    #[test]
+    fn openai_choice_needs_base_url_and_model() {
+        let config = ModelConfig {
+            base_url: Some("https://api.example.com/v1".into()),
+            model: Some("deepseek-chat".into()),
+            supports_images: false,
+        };
+        let p = AgentChoice::OpenAiCompatible
+            .make_provider(Some("sk-test".into()), &config, ProxySettings::default())
+            .unwrap();
+        assert_eq!(p.display_name(), "OpenAI-compatible (deepseek-chat)");
+        assert_eq!(
+            AgentChoice::OpenAiCompatible.secret_account(),
+            Some("openai-api-key")
+        );
+        assert_eq!(AgentChoice::ClaudeCode.secret_account(), None);
+    }
+
+    #[test]
+    fn openai_choice_is_unconfigured_without_a_model() {
+        let config = ModelConfig {
+            base_url: Some("https://api.example.com/v1".into()),
+            model: None,
+            ..ModelConfig::default()
+        };
+        assert!(
+            AgentChoice::OpenAiCompatible
+                .make_provider(Some("k".into()), &config, ProxySettings::default())
+                .is_none()
+        );
     }
 }
