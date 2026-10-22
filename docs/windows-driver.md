@@ -37,8 +37,9 @@ screenshot so you can look at it.
 
 ## What to implement, in order
 
-The v0 ask flow needs only the first group. Each stub in
-`crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API to start from.
+The v0 ask flow needs only the first group. The global hotkey is done (#62); the rest of the
+first group is still stubbed. Each stub in `crates/tweakie-driver-windows/src/lib.rs` has a
+comment with the Windows API to start from.
 
 1. **Ask flow (parity with macOS v0)**
    - `focused_app`: name, id, window title (`GetForegroundWindow`, `GetWindowTextW`, process
@@ -48,8 +49,8 @@ The v0 ask flow needs only the first group. Each stub in
      edge at most 1568 px, JPEG.
    - `selected_text`: UI Automation `TextPattern` selection.
    - `browser_url`: UI Automation address bar of Chromium browsers and Firefox.
-   - `register_hotkey` / `unregister_hotkey`: `RegisterHotKey` on a driver thread. Default
-     Ctrl+Alt+T.
+   - `register_hotkey` / `unregister_hotkey`: done (#62) with `RegisterHotKey` on a
+     message-only-window thread; default Ctrl+Alt+T.
    - `secret_get` / `secret_set` / `secret_delete`: Credential Manager, target
      `app.tweakie/<account>`.
 2. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action

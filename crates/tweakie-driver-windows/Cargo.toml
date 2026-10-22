@@ -9,10 +9,14 @@ publish.workspace = true
 [dependencies]
 tweakie-driver.workspace = true
 
-# Put Windows-only crates here, e.g. the `windows` crate with the features you use, so the
-# workspace still builds on macOS and Linux:
-#   windows = { version = "...", features = ["Win32_UI_WindowsAndMessaging", ...] }
+# Windows-only crates. Keep only the features used: the workspace still builds on macOS and
+# Linux because this crate is `#![cfg(windows)]`.
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true
