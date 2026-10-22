@@ -85,7 +85,8 @@ jobs:
           if [ "$(cargo xwin --version 2>/dev/null)" != "cargo-xwin 0.23.1" ]; then
             cargo install cargo-xwin --version 0.23.1 --locked
           fi
-          lld="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
           test -x "$lld" || { echo "rust-lld not found at $lld" >&2; exit 1; }
           mkdir -p "$HOME/.local/bin"
           ln -sf "$lld" "$HOME/.local/bin/lld-link"
