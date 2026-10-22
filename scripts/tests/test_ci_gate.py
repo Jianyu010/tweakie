@@ -323,6 +323,20 @@ def test_skipped_runs_carry_no_verdict() -> None:
     assert tier1_problems(skipped + GREEN + [failed], REQUIRED) == ["`check` concluded failure"]
 
 
+def test_cancelled_runs_carry_no_verdict() -> None:
+    """A concurrency-cancelled run must not block a later successful run on the same head."""
+    cancelled = [{**run, "conclusion": "cancelled", "started_at": "0"} for run in GREEN]
+    assert tier1_problems(cancelled + GREEN, REQUIRED) == []
+    assert tier1_problems(cancelled, REQUIRED) == [
+        "`check` has not run on this commit",
+        "`hygiene` has not run on this commit",
+    ]
+    failed = {**GREEN[0], "conclusion": "failure", "started_at": "2"}
+    assert tier1_problems(cancelled + GREEN + [failed], REQUIRED) == [
+        "`check` concluded failure"
+    ]
+
+
 def test_a_missing_check_is_a_problem() -> None:
     assert tier1_problems([GREEN[0]], REQUIRED) == ["`hygiene` has not run on this commit"]
 
@@ -334,8 +348,8 @@ def test_a_failed_tier1_run_revokes_the_gate_and_others_do_not() -> None:
     gh = FakeGitHub()
     revoke(gh, SHA, "PR hygiene", "failure", "run")
     revoke(gh, SHA, "CI", "cancelled", "run")
-    assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
-    assert gh.posted[1][2] == "CI concluded cancelled; fix it and push"
+    assert [state for _, state, _ in gh.posted] == ["failure"]
+    assert gh.posted[0][2] == "PR hygiene concluded failure; fix it and push"
     gh = FakeGitHub()
     revoke(gh, SHA, "CI", "success", "run")
     assert gh.posted == []

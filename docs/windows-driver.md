@@ -9,13 +9,15 @@ implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5
 | Crate | What it is | Who changes it |
 |---|---|---|
 | `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
-| `crates/tweakie-core` | Shared logic: `ContextPacket` (port of v0), `capture_context` | Shared |
-| `crates/tweakie-driver-windows` | `WindowsDriver`, a stub today | Windows devs |
-| `crates/tweakie-driver-macos` | `MacDriver`, a stub until the v0 port | macOS devs |
+| `crates/tweakie-contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
+| `crates/tweakie-tools` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
+| `crates/tweakie-driver-windows` | `WindowsDriver`: Credential Manager secrets and the global hotkey implemented; capture still stubs | Windows devs |
+| `crates/tweakie-driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
 | `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
 
-Coming later in the same workspace: the Tauri shell (ask panel and settings), model backends,
-the Tool API and MCP server. None of these will need Windows-specific code beyond the driver.
+The rest of the workspace (the Tauri app, the agent backends, the runtime and the layered
+components) is platform-independent: see AGENTS.md §6.2 and `ARCHITECTURE.md` §7. None of it
+needs Windows-specific code beyond the driver.
 The Swift app under `Sources/` keeps working until the Rust app reaches parity.
 
 ## Set up on Windows
@@ -49,10 +51,11 @@ comment with the Windows API to start from.
      edge at most 1568 px, JPEG.
    - `selected_text`: UI Automation `TextPattern` selection.
    - `browser_url`: UI Automation address bar of Chromium browsers and Firefox.
-   - `register_hotkey` / `unregister_hotkey`: done (#62) with `RegisterHotKey` on a
+   - `register_hotkey` / `unregister_hotkey`: **done** (#62) with `RegisterHotKey` on a
      message-only-window thread; default Ctrl+Alt+T.
-   - `secret_get` / `secret_set` / `secret_delete`: Credential Manager, target
-     `app.tweakie/<account>`.
+   - `secret_get` / `secret_set` / `secret_delete`: **done** — Credential Manager, target
+     `app.tweakie/<account>`. The round-trip test writes one temporary credential:
+     `cargo test -p tweakie-driver-windows -- --ignored`.
 2. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action
    ladder, #17), `permissions` / `request_permission` (only if a real block exists).
 
@@ -93,7 +96,7 @@ Paste the probe output into the PR (redact anything private on your screen). CI 
 Linux runner and checks the Windows target with `cargo check --target x86_64-pc-windows-msvc`,
 which type-checks but does not link or run your code, so the probe run on a real Windows
 machine is the only runtime evidence. If you change the `OsDriver` trait, update the macOS stub
-and the `FakeDriver` in `tweakie-core` in the same PR.
+and the `FakeDriver` in `tweakie-tools` (`src/sensors.rs`) in the same PR.
 
 Contributors on macOS or Linux can type-check the Windows crate too:
 

@@ -18,7 +18,9 @@ saved, without screenshots, in `~/Library/Application Support/Tweakie/history.js
 - One of:
   - a Claude subscription, with the [Claude Code](https://claude.com/claude-code) CLI
     installed and logged in (`claude auth login`), or
-  - an Anthropic API key
+  - an Anthropic API key (base URL and model can be overridden), or
+  - any OpenAI-compatible endpoint (base URL and model; the key is optional for local
+    gateways)
 
 ## Run
 
@@ -55,9 +57,9 @@ TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Cl
 The Rust workspace at the repo root (`Cargo.toml`, `crates/`) is the start of the
 cross-platform core (issue #11): one `OsDriver` trait with a macOS and a Windows
 implementation, and shared logic above it. The macOS driver is ported from the Swift v0; the
-Windows driver is still mostly a stub (the global hotkey is implemented). The Swift app above
-stays until the Rust app has replaced it.
-Windows contributors: start with [docs/windows-driver.md](docs/windows-driver.md).
+Windows driver is still mostly a stub (secret storage and the global hotkey are implemented).
+The Swift app above stays until the Rust app has replaced it. Windows contributors: start with
+[docs/windows-driver.md](docs/windows-driver.md).
 
 Build and install the Rust app as `/Applications/Tweakie.app` (needs the Tauri CLI,
 `cargo install tauri-cli --version "^2" --locked`; signs with the `Tweakie Dev` certificate
@@ -76,14 +78,21 @@ TWEAKIE_LIVE=1 cargo test -p tweakie-agent-bridge live   # real call via your Cl
 
 `tweakie-app` is the Tauri shell that will replace the Swift app: tray menu, global hotkey through
 the driver, capture before the panel shows, a floating panel that streams answers and keeps
-follow-ups in one conversation, and Settings. The model backends (Anthropic API over SSE, Claude
-Code headless) live in `tweakie-agent-bridge` and the conversation history in `tweakie-store`;
-history is the same `history.json` the Swift app writes. While capture on Windows is a stub, the
-panel shows what could not be captured; the global hotkey and the tray's "Ask Tweakie" item work on
-both platforms. The API key is stored through the driver's secret storage; until that exists on
-Windows, set `ANTHROPIC_API_KEY`.
-In debug builds, `TWEAKIE_SMOKE_QUESTION="..." cargo run -p tweakie-app` opens the panel, types
-the question and logs the result.
+follow-ups in one conversation, and Settings. Settings chooses the agent and, for the API
+choices, the base URL, model id and whether the model accepts screenshots. “Test connection”
+probes the endpoint's models listing with the values currently in the form (and the entered or
+saved key) without saving anything, so a wrong URL or key is visible before asking a question.
+The model backends (Anthropic Messages API, any OpenAI-compatible chat-completions endpoint,
+Claude Code headless) live in `tweakie-agent-bridge` and the conversation history in
+`tweakie-store`; history is the same `history.json` the Swift app writes. While capture on
+Windows is a stub, the panel shows what could not be captured; the global hotkey and the tray's
+"Ask Tweakie" item work on both platforms. API keys are stored through the driver's secret
+storage (macOS Keychain, Windows Credential Manager); `ANTHROPIC_API_KEY`, Claude Code's
+`ANTHROPIC_AUTH_TOKEN` and `OPENAI_API_KEY` are development fallbacks when nothing is saved.
+Settings states whether a key is saved, comes from the environment, or is missing; a saved key
+is never shown in the field again. In debug builds,
+`TWEAKIE_SMOKE_QUESTION="..." cargo run -p tweakie-app` opens the panel, types the question and
+logs the result.
 
 ## Issues and labels
 
@@ -118,7 +127,11 @@ docs/windows-driver.md    # guide for implementing the Windows driver
 | Provider | Auth | How |
 |----------|------|-----|
 | `ClaudeCodeProvider` (default when installed) | Claude subscription | Runs `claude -p` headless; screenshot sent as an image over `--input-format stream-json`; only WebSearch/WebFetch tools; user settings/hooks not loaded |
-| `AnthropicProvider` | API key | Messages API over HTTP + SSE; `claude-opus-5-5`, effort `medium`, `fallbacks: "default"` |
+| `AnthropicProvider` | API key | Messages API over HTTP + SSE; base URL and model configurable (`claude-opus-5-5` by default); effort `medium` and `fallbacks: "default"` on Anthropic's own endpoint |
+| `OpenAiProvider` | Base URL + model; key optional | Any OpenAI-compatible `chat/completions` endpoint over HTTP + SSE; key sent as `Authorization: Bearer`; screenshot sent as an `image_url` when the model accepts images, text-only otherwise |
+
+When “Model accepts images” is off, the screenshot is left out of the request and the model still
+gets the text context (app, window title, URL, selection, cursor).
 
 The subscription route is meant for personal use. A distributed product would use
 API keys (or Anthropic's sanctioned auth); check Anthropic's terms first.

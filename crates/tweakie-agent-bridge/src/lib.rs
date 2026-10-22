@@ -10,6 +10,9 @@
 pub mod api;
 
 mod backends;
+mod check;
+mod http;
+mod model;
 mod prompt;
 mod stream;
 mod tools;

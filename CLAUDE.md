@@ -12,9 +12,18 @@ frontmost app, window title, browser URL, selected text, cursor position and a s
 streams an answer from the connected agent in a floating panel. Tweakie owns context; agent
 providers own the thinking (`Sources/TweakieCore/Agent/AgentProvider.swift`).
 
-The product idea and roadmap are `docs/idea.md`. The code on `main` is a v0 scaffold: one agent at
-a time, chosen in Settings, and screenshots plus basic metadata for context. The YouTube and PDF
-adapters, the ambient timeline and async jobs described in `docs/idea.md` are planned, not built.
+The product idea and roadmap are `docs/idea.md`. Two codebases live here:
+
+- **The Swift app** (`Sources/`, macOS only): the v0 that users run today. One agent at a time,
+  chosen in Settings, and screenshots plus basic metadata for context.
+- **The Rust workspace** (`crates/`, macOS and Windows): the cross-platform core and a Tauri app
+  (`tweakie-app`) that replaces the Swift app once it reaches parity. It follows the layered
+  architecture of `docs/specs/2026-10-22-layered-architecture.md` (§6.2 below): the ask flow works
+  end to end, and the Hunter, Tweaker, Guard, Recorder, inference and engines exist as facades
+  that are not built yet.
+
+The YouTube and PDF adapters, the ambient timeline and async jobs described in `docs/idea.md` are
+planned, not built.
 
 This repo also carries the CI and labeling helper scripts under `scripts/`, adapted from the PPMA
 repo.
@@ -39,6 +48,8 @@ the ADRs and the specs say what is true now.
 | Task | Read |
 |---|---|
 | Anything | this file, `ARCHITECTURE.md` |
+| Rust code (`crates/`) | §6.2 below, `ARCHITECTURE.md` §7, `docs/specs/2026-10-22-layered-architecture.md` |
+| A platform driver | `docs/windows-driver.md` |
 | Product intent ("why") | `docs/idea.md` |
 | A decision | `docs/adr/` (index in `adr/README.md`), `docs/adr/template.md` |
 | Labels | `LABELING.md`, §13 below |
@@ -57,18 +68,22 @@ below is visible in the file named with it.
 2. **Tweakie owns context; providers own the thinking.** A provider answers a question given a
    `ContextPacket`; it never captures context itself (`Agent/AgentProvider.swift`).
 3. **API keys live in the Keychain**, never in a file or the repo. (`Support/Keychain.swift`,
-   `Agent/AnthropicProvider.swift`, `README.md`.)
+   `Agent/AnthropicProvider.swift`, `README.md`; in Rust, the driver's secret storage:
+   `OsDriver::secret_get`, `tweakie-driver-macos/src/keychain.rs`.)
 4. **Screenshots are never saved in history.** Only the question, the answer and a text description
-   of the context are kept. (`Agent/Conversation.swift`, `README.md`.)
+   of the context are kept. (`Agent/Conversation.swift`, `README.md`;
+   `tweakie-store/src/history.rs`.)
 5. **Capture stays on the device**, and a screenshot never includes Tweakie's own windows.
    (`docs/idea.md` principle 4; `Sources/TweakieCore/Context/ContextCapture.swift`.)
 6. **Capture on demand, before any Tweakie UI appears**, so the frontmost app is still the one the
-   user was looking at. (`Sources/TweakieCore/Context/ContextCapture.swift`.)
+   user was looking at. (`Sources/TweakieCore/Context/ContextCapture.swift`; `ask` in
+   `tweakie-app/src/main.rs`.)
 7. **The Claude Code provider is read-only**: only `WebSearch`/`WebFetch`, no file or command
-   tools, no user settings, no session persistence. (`Agent/ClaudeCodeProvider.swift`.)
+   tools, no user settings, no session persistence. (`Agent/ClaudeCodeProvider.swift`;
+   `tweakie-agent-bridge/src/backends/claude_code.rs`.)
 8. **A missing permission degrades, never fails.** Capture records the reason in
    `ContextPacket.captureIssues` and continues. (`Support/Permissions.swift`,
-   `Context/ContextCapture.swift`.)
+   `Context/ContextCapture.swift`; `tweakie-tools/src/sensors.rs`.)
 9. **macOS 14+ and full Xcode.** SwiftUI macros need full Xcode, not just the Command Line Tools.
    (`Package.swift`; `README.md`; `scripts/bundle.sh`.)
 
@@ -79,6 +94,7 @@ AGENTS.md            this file (CLAUDE.md is a byte-identical copy)
 ARCHITECTURE.md      the components and the ask flow, as built today
 Makefile             make check = exactly what CI runs
 Package.swift        Swift package: TweakieCore, Tweakie, TweakieCoreTests (macOS 14+)
+Cargo.toml           Rust workspace: members crates/*, shared versions and lints
 LABELING.md          the binding issue/PR label standard
 .editorconfig        editor defaults (4 spaces; 2 for yml/json/md/toml)
 .gitignore           build output, Xcode derived data, Python caches
@@ -89,17 +105,27 @@ Sources/
     Support/         Keychain, permissions
   Tweakie/           menu-bar app: hotkey, ask panel, settings
 Tests/TweakieCoreTests/  Swift Testing tests for TweakieCore
+crates/              Rust workspace, one crate per box of the layered design (§6.2):
+  L0 tweakie-contracts (boundary types), tweakie-common (utilities)
+  L1 tweakie-driver (+ -macos, -windows), tweakie-guard, tweakie-store
+  L2 tweakie-recorder, tweakie-tools, tweakie-inference, tweakie-engines
+  L3 tweakie-hunter, tweakie-agent-bridge, tweakie-tweaker
+  L4 tweakie-runtime
+  L5 tweakie-app (Tauri tray app, ui/), tweakie-probe (prints what the driver captures)
 docs/
   idea.md            product idea and roadmap
   adr/               decision records — index in adr/README.md
-  specs/ plans/      design specs and implementation plans
+  specs/ plans/      design specs (the layered design: 2026-10-22-…) and implementation plans
+  windows-driver.md  how to implement an OS driver
   status/            one-file status entries; status-log.md is the folded history
   ops/               runbooks and operational notes
-scripts/             bundle.sh; ci_autolabel.py, ci_hygiene.py, sync-labels.sh and their tests
-.github/             workflows/ (ci, hygiene, label-lint, auto-label), PR template, dependabot
+scripts/             bundle.sh; ci_*.py (labels, hygiene, gate, merger, layers) and their tests
+.github/             workflows/ (ci, rust, hygiene, gate, label bots), PR template, dependabot
 ```
 
-## 6. Working on the app
+## 6. Working on the code
+
+### 6.1 The Swift app (`Sources/`)
 
 - Swift 6 tools, language mode v5; macOS 14+; full Xcode required (`README.md`).
 - `Sources/TweakieCore` is a plain target with no UI. Add context capture or provider code there
@@ -118,11 +144,56 @@ scripts/             bundle.sh; ci_autolabel.py, ci_hygiene.py, sync-labels.sh a
   `make swift` fails on the SwiftUI macros. Without changing it, run
   `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer make check-mac`.
 
+### 6.2 The Rust workspace (`crates/`)
+
+The layout and its rules come from `docs/specs/2026-10-22-layered-architecture.md` (§2–§6, §9);
+`ARCHITECTURE.md` §7 says what each crate holds today. `make check` enforces the first two rules.
+
+- **Downward only.** Layers: L0 `contracts`, `common` · L1 `driver*`, `guard`, `store` · L2
+  `recorder`, `tools`, `inference`, `engines` · L3 `hunter`, `agent-bridge`, `tweaker` · L4
+  `runtime` · L5 `app`, `probe`, `mcp-server` (all prefixed `tweakie-`). A crate depends only on
+  crates in lower layers, never on one beside or above it, in every dependency table (dev and build
+  included). The only same-layer edges: `contracts` → `common`, `driver-*` → `driver`, `tool-*` →
+  `tools`. `hunter` never depends on `engines`: hunting is read-only by construction.
+  (`scripts/ci_layers.py`, `make layers`.)
+- **One facade per component.** A crate in L1–L4 other than the driver crates has `pub mod api;`
+  as the only public item of `src/lib.rs`; `api` re-exports what other crates may use, and
+  everything else is private or `pub(crate)`. Callers import `tweakie_<crate>::api::…`.
+  (`make layers`.)
+- **Put code where it belongs.** A type that crosses crates goes in `tweakie-contracts`: a plain
+  serde value, no logic. A domain-free utility goes in `tweakie-common`, and only once two crates
+  need it. OS calls go through `OsDriver` (`tweakie-driver`, one implementation per platform,
+  `docs/windows-driver.md`). Read-only context gathering is a hunt tool in `tweakie-tools`;
+  anything that changes the user's screen is an engine in `tweakie-engines`, behind Guard
+  (ADR-0004), never in `hunter` or `tools`. One-shot model calls go in `tweakie-inference`;
+  talking to the agent backend goes in `tweakie-agent-bridge`; orchestration and the wiring of
+  concrete types go in `tweakie-runtime`; UI goes only in `tweakie-app`.
+- **Ports, not siblings.** An L3 component reaches L2 only through the traits in its `ports` module,
+  which the runtime injects; it never names a concrete L2 type. Only `tweakie-runtime` and the app
+  binary know concrete types. A component never calls a sibling: it returns a value or emits an
+  event, and the runtime routes it.
+- **Errors are notes.** Return what you have plus `tweakie_contracts::Issue`s; a hard failure is a
+  bug. A method that is not built returns `Issue::unsupported("<crate>.<method>")`, never made-up
+  data. Facade calls take a `Budget`, and a `Cancel` when they can run long.
+- **Facades waiting to be built**: `guard`, `recorder`, `inference`, `engines`, `hunter`,
+  `tweaker`. Build behind the facade. Changing a facade signature or a contract type changes a
+  boundary: update the spec in the same PR.
+- **A new crate**: `crates/tweakie-<name>`, a row in `[workspace.dependencies]` (`Cargo.toml`),
+  its layer in `LAYERS` (`scripts/ci_layers.py`), an `api` facade if it is a component, and a row
+  in `ARCHITECTURE.md` §7.
+- Edition 2024, workspace lints, `-D warnings` in CI. Run the app with `cargo run -p tweakie-app`
+  and check a driver with `cargo run -p tweakie-probe`. CI does not build `tweakie-app` for
+  Linux or macOS (§9), so `make check-mac` (which runs `make rust`) on a Mac is the only full
+  build.
+
 ## 7. Tests
 
 - `swift test` on a Mac (Swift Testing: `@Test`, `#expect`). The live tests need `TWEAKIE_LIVE=1`
   and a logged-in Claude Code CLI: `TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests`
   (`README.md`).
+- `cargo test --workspace` for the Rust crates (in `make rust`); unit tests sit beside the code in
+  `#[cfg(test)] mod tests`, and an L3 component is tested through fake ports. The live Claude Code
+  test: `TWEAKIE_LIVE=1 cargo test -p tweakie-agent-bridge live`.
 - `python3 -m pytest -q scripts/tests` for the CI helper scripts (Linux, no Swift).
 - A bug fix starts with a failing test.
 
@@ -131,14 +202,16 @@ scripts/             bundle.sh; ci_autolabel.py, ci_hygiene.py, sync-labels.sh a
 ```bash
 make check        # the full gate, exactly what CI runs (Linux; the scripts tests, layer check)
 make scripts-test # pytest for scripts/
-make layers       # Rust crates depend only downward (scripts/ci_layers.py, #53)
+make layers       # Rust crates depend only downward; components are one `api` facade
+make rust         # cargo fmt --check, clippy -D warnings, cargo test --workspace
 make swift        # swift build && swift test (Mac only)
-make check-mac    # check + swift (Mac only; run before opening a PR)
+make check-mac    # check + rust + swift (Mac only; run before opening a PR)
 make bundle       # ./scripts/bundle.sh -> build/Tweakie.app
 make hygiene      # PR rules for the current branch's PR (needs gh)
 ```
 
-`make check` passes on the Linux runner; Swift is checked by `make check-mac` on a Mac (ADR-0001).
+`make check` passes on the Linux runner; Swift and the full Rust build are checked by
+`make check-mac` on a Mac (ADR-0001).
 
 ## 9. CI — what runs and how to fix a failure
 
@@ -149,7 +222,11 @@ write tokens and never run PR code (ADR-0002), and the `opencode-review` runner 
 tool-less OpenCode reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so
 platform evidence comes from the author (§10, ADR-0005).
 
-- `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`.
+- `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`
+  (the scripts tests and the layer and facade check).
+- `rust.yml` — on PRs and pushes that touch `Cargo.*` or `crates/**`: `cargo fmt --check`, clippy
+  with `-D warnings` and `cargo test` on Linux (without `tweakie-app`, which needs GTK there), and
+  clippy for the Windows and macOS targets (type-check only; `tweakie-app` only for Windows).
 - `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue and a Conventional Commit
   title. Reproduce locally with `make hygiene`.
 - `label-lint.yml` — issue labels must meet `LABELING.md` (>=1 `type/*` and `source/*`, exactly
@@ -170,9 +247,9 @@ platform evidence comes from the author (§10, ADR-0005).
   on the head, the OpenCode review of the head is clean and each finding it left open is
   answered, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR shares
   its head; when only the review is missing it dispatches it, and the sweep re-runs a review run
-  that left none (at most 3 attempts); `merge` (`scripts/ci_merge.py`) merges every eligible green PR, oldest first,
-  pinned to its head. It merges with `TWEAKIE_MERGE_TOKEN` when that secret is set, else the
-  workflow token. Either merges PRs that change `.github/workflows/` (#42 was merged with the
+  that left none (at most 3 attempts); `merge` (`scripts/ci_merge.py`) merges every eligible
+  green PR, oldest first, pinned to its head. It merges with `TWEAKIE_MERGE_TOKEN` when that
+  secret is set, else the workflow token. Either merges PRs that change `.github/workflows/` (#42 was merged with the
   workflow token), but a merge with the workflow token starts no push workflows, so without the
   secret `main` gets no CI run for the merges the bot makes (#48). The
   repository variable `MERGER=dry-run` makes it only print its steps.
@@ -181,6 +258,10 @@ platform evidence comes from the author (§10, ADR-0005).
 |---|---|---|
 | `make check` | `scripts/tests` fails | fix the script or the test |
 | `make layers` | a crate depends on one beside or above it, or has no layer | depend downward; place a new crate in `LAYERS` |
+| `make layers` (facade) | a component crate's `lib.rs` has a public item other than `pub mod api;` | make it private or `pub(crate)`; re-export from `api` |
+| rust: fmt | code is not `rustfmt`-formatted | `cargo fmt --all` |
+| rust: clippy | a warning on any target | fix it; `make rust` locally, `--target x86_64-pc-windows-msvc` for Windows |
+| rust: test | a Rust test fails | fix it; `cargo test --workspace` |
 | hygiene: issue link | the PR body has no `Closes #n` | edit the PR body |
 | hygiene: title | the title is not a Conventional Commit | edit the title |
 | label lint | a required label axis is missing | add the label |
@@ -220,12 +301,19 @@ platform evidence comes from the author (§10, ADR-0005).
 | hotkey preset | the global shortcut choices; default ⌃⌥T |
 | TweakieCore | the no-UI target: context capture, providers, support |
 | bundle | `build/Tweakie.app`, built by `scripts/bundle.sh`; required for privacy permissions |
+| layer | L0–L5 of the layered design; a crate depends only on lower layers |
+| facade | a component crate's `api` module, its only public surface |
+| port | a trait in an L3 component's `ports` module, through which the runtime injects L2 pieces |
+| contract type | a boundary value in `tweakie-contracts` (`Issue`, `Budget`, `Evidence`, `ActionRequest`, …) |
+| issue (Rust) | `tweakie_contracts::Issue`: why part of a result is missing; the Rust capture issue |
+| Hunter / Tweaker | the L3 components that gather context (read-only) and act on screen (behind Guard) |
 
 ## 12. Open questions — ask, don't guess
 
-The target architecture and component boundaries (issue #27) · `area/*` label values (none defined
-yet, #27) · the YouTube and PDF adapters, the ambient timeline and jobs in `docs/idea.md` · how
-much to capture and retain · Windows support · the name check.
+Accepting ADR-0003 and ADR-0004, which change invariants 6 and 7 · the spec's own open questions
+(`docs/specs/2026-10-22-layered-architecture.md` §10) · `area/*` label values (none defined yet; #27
+can take them from the component split) · the YouTube and PDF adapters, the ambient timeline and
+jobs in `docs/idea.md` · how much to capture and retain · Windows support · the name check.
 
 ## 13. Labels
 

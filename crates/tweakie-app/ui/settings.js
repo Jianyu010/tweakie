@@ -1,5 +1,5 @@
 // @ts-check
-// "Connect your agent", permission checklist and shortcut. Port of SettingsView.swift.
+// "Connect your agent", model endpoint, permission checklist and shortcut. Port of SettingsView.swift.
 
 /** @type {any} */
 const TAURI = /** @type {any} */ (window).__TAURI__;
@@ -8,19 +8,86 @@ const { invoke } = TAURI.core;
 /**
  * @typedef {{ id: string, title: string }} Choice
  * @typedef {{ id: string, label: string, granted: boolean | null }} PermissionRow
- * @typedef {{ agent: string, agents: Choice[], provider: string | null, apiKeySaved: boolean,
- *   secretNote: string | null, hotkey: string, hotkeys: Choice[], hotkeyNote: string | null,
- *   permissions: PermissionRow[], platform: string }} SettingsState
+ * @typedef {{ agent: string, agents: Choice[], provider: string | null,
+ *   baseUrl: string | null, model: string | null, supportsImages: boolean,
+ *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
+ *   hotkeyNote: string | null, permissions: PermissionRow[], platform: string }} SettingsState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
 const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
+const baseUrl = /** @type {HTMLInputElement} */ ($("base-url"));
+const modelInput = /** @type {HTMLInputElement} */ ($("model"));
+const supportsImages = /** @type {HTMLInputElement} */ ($("supports-images"));
 const apiKey = /** @type {HTMLInputElement} */ ($("api-key"));
+const testButton = /** @type {HTMLButtonElement} */ ($("connection-test"));
+/** @type {boolean} */
+let keySaved = false;
+
+/** @param {string} id @param {string} text @param {"muted" | "ok" | "warn" | "error"} kind */
+function showStatus(id, text, kind = "muted") {
+  const element = $(id);
+  element.className = `small ${kind}`;
+  element.textContent = text;
+}
 
 /** @param {HTMLSelectElement} select @param {Choice[]} choices @param {string} value */
 function fill(select, choices, value) {
   select.replaceChildren(...choices.map((c) => new Option(c.title, c.id, false, c.id === value)));
+}
+
+/** @param {string} agent */
+function isApiAgent(agent) {
+  return agent === "anthropic-api" || agent === "openai-compatible";
+}
+
+/** @param {SettingsState} s */
+function fillModelFields(s) {
+  const openai = s.agent === "openai-compatible";
+  baseUrl.value = s.baseUrl ?? "";
+  modelInput.value = s.model ?? "";
+  supportsImages.checked = s.supportsImages;
+
+  baseUrl.placeholder = openai ? "https://api.example.com/v1" : "https://api.anthropic.com";
+  modelInput.placeholder = openai ? "e.g. deepseek-chat" : "claude-opus-5-5";
+  $("base-url-hint").textContent = openai
+    ? "The API root, usually ending in /v1. Leave blank for https://api.openai.com/v1. Use https:// unless the endpoint is on this machine."
+    : "Leave blank for https://api.anthropic.com. Use https:// unless the endpoint is on this machine.";
+  apiKey.placeholder = openai ? "API key (optional for local endpoints)" : "Anthropic API key";
+  $("api-key-hint").textContent = `Saved in the OS credential store, never in settings. ${openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} is used only when no key is saved here.`;
+}
+
+/** @param {SettingsState} s */
+function renderSecretStatus(s) {
+  if (s.secretNote) {
+    showStatus(
+      "api-status",
+      `Secure storage unavailable (${s.secretNote}). Set ${s.agent === "openai-compatible" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} before launching instead.`,
+      "warn",
+    );
+  } else if (s.apiKeySaved) {
+    showStatus("api-status", "A key is saved in secure storage. The field stays empty for safety.", "muted");
+  } else if (s.keyFromEnv) {
+    const name = s.agent === "openai-compatible" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN";
+    showStatus("api-status", `Using ${name} from the environment. Save a key here to stop depending on the shell.`, "muted");
+  } else if (s.agent === "openai-compatible") {
+    showStatus("api-status", "No key saved (fine for a local endpoint).", "muted");
+  } else {
+    showStatus("api-status", "No key saved — enter one below and click Save key.", "warn");
+  }
+}
+
+/** @param {SettingsState} s */
+function providerNote(s) {
+  if (s.provider) return `✓ Ready: ${s.provider}`;
+  if (s.agent === "claude-code") return "Claude Code is not available.";
+  if (s.agent === "anthropic-api" && !s.apiKeySaved && !s.keyFromEnv) {
+    return "Anthropic API needs an API key. Enter it above and click Save key.";
+  }
+  if (!s.baseUrl) return "Enter the base URL and click Save model.";
+  if (!s.model) return "Enter the model id and click Save model.";
+  return "Not connected yet. Check the base URL and model, then click Save model.";
 }
 
 async function refresh() {
@@ -29,20 +96,16 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   $("claude-code").hidden = s.agent !== "claude-code";
-  $("api").hidden = s.agent !== "anthropic-api";
-
-  const apiStatus = $("api-status");
-  if (s.secretNote) {
-    apiStatus.className = "small warn";
-    apiStatus.textContent = `Secure storage unavailable (${s.secretNote}). Set ANTHROPIC_API_KEY before launching instead.`;
-  } else {
-    apiStatus.className = "small muted";
-    apiStatus.textContent = s.apiKeySaved ? "A key is saved in secure storage." : "";
+  $("api").hidden = !isApiAgent(s.agent);
+  keySaved = s.apiKeySaved;
+  if (isApiAgent(s.agent)) {
+    fillModelFields(s);
+    renderSecretStatus(s);
   }
 
   const provider = $("provider");
   provider.className = s.provider ? "small ok" : "small warn";
-  provider.textContent = s.provider ? `✓ Ready: ${s.provider}` : "Not connected yet.";
+  provider.textContent = providerNote(s);
 
   const note = $("hotkey-note");
   note.hidden = !s.hotkeyNote;
@@ -82,28 +145,94 @@ async function checkClaudeCode() {
 }
 
 agentSelect.onchange = async () => {
-  await invoke("set_agent", { agent: agentSelect.value }).catch(alert);
+  apiKey.value = "";
+  try {
+    await invoke("set_agent", { agent: agentSelect.value });
+  } catch (e) {
+    showStatus("model-status", String(e), "error");
+    return;
+  }
   await refresh();
+  showStatus("model-status", "", "muted");
+  showStatus("connection-status", "", "muted");
+  testButton.disabled = false;
   if (agentSelect.value === "claude-code") checkClaudeCode();
 };
+
 hotkeySelect.onchange = async () => {
   await invoke("set_hotkey", { hotkey: hotkeySelect.value }).catch(alert);
   refresh();
 };
+
+$("model-save").onclick = async () => {
+  try {
+    await invoke("save_model", {
+      baseUrl: baseUrl.value.trim(),
+      model: modelInput.value.trim(),
+      supportsImages: supportsImages.checked,
+    });
+    await refresh();
+    showStatus("model-status", "Model settings saved.", "ok");
+  } catch (e) {
+    showStatus("model-status", String(e), "error");
+  }
+};
+
+$("connection-test").onclick = async () => {
+  testButton.disabled = true;
+  showStatus("connection-status", "Testing…", "muted");
+  try {
+    const enteredKey = apiKey.value.trim();
+    const result = await invoke("test_connection", {
+      baseUrl: baseUrl.value.trim(),
+      model: modelInput.value.trim(),
+      supportsImages: supportsImages.checked,
+      apiKey: enteredKey || null,
+    });
+    const keep = enteredKey && !keySaved ? " Click “Save key” to keep this key." : "";
+    showStatus("connection-status", `✓ ${result}${keep}`, "ok");
+  } catch (e) {
+    showStatus("connection-status", String(e), "error");
+  } finally {
+    testButton.disabled = false;
+  }
+};
+
 $("api-save").onclick = async () => {
   const key = apiKey.value.trim();
-  if (!key) return;
+  if (!key) {
+    showStatus("api-status", "Enter a key first.", "error");
+    return;
+  }
   try {
     await invoke("save_api_key", { key });
     apiKey.value = "";
+    await refresh();
+    showStatus("api-status", "Key saved in secure storage.", "ok");
   } catch (e) {
-    $("api-status").className = "small error";
-    $("api-status").textContent = String(e);
-    return;
+    showStatus("api-status", String(e), "error");
   }
-  refresh();
 };
+
+apiKey.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    $("api-save").click();
+  }
+});
+
+for (const input of [baseUrl, modelInput]) {
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("model-save").click();
+    }
+  });
+}
+
 $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
 
-refresh().then(checkClaudeCode);
+refresh().then(() => {
+  if (agentSelect.value === "claude-code") checkClaudeCode();
+});
