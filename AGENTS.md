@@ -219,7 +219,8 @@ Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are bil
 `tweakie-gate` (`hp-laptop-tweakie-gate-1`..`-4`) runs PR code (`ci.yml`, `rust.yml`,
 `hygiene.yml`), and the trusted `tweakie-merge` runners run only jobs that hold write tokens and
 never run PR code: the gate and merger (`gate.yml`, `gate-queue.yml`, ADR-0002) and the label
-bots (`auto-label.yml`, `label-lint.yml`), and the `opencode-review` runner runs PPMA's
+bots (`auto-label.yml`, `label-lint.yml`); the trusted `tweakie-tick` runner runs only
+`gate-tick.yml`; and the `opencode-review` runner runs PPMA's
 tool-less OpenCode reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so
 platform evidence comes from the author (§10, ADR-0005).
 
@@ -243,7 +244,7 @@ platform evidence comes from the author (§10, ADR-0005).
   1 passed on a member's PR (never on drafts, red PRs, or PRs changing only `docs/` outside
   `docs/adr/`). It posts a COMMENT review with a verdict and numbered findings (ADR-0005).
 - `gate-queue.yml` — the `revoke`, `auto` and `merge` jobs that follow a tier-1 run, plus a
-  15-minute sweep and a dispatch from `main`. `revoke` fails `merge-gate` after a tier-1 run ends
+  15-minute sweep and a dispatch from `main` (with `pr`: that PR; without: the sweep). `revoke` fails `merge-gate` after a tier-1 run ends
   without success; `auto` posts success when every required tier-1 check (`check,hygiene`) passed
   on the head, the OpenCode review of the head is clean and each finding it left open is
   answered, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR shares
@@ -254,6 +255,11 @@ platform evidence comes from the author (§10, ADR-0005).
   workflow token), but a merge with the workflow token starts no push workflows, so without the
   secret `main` gets no CI run for the merges the bot makes (#48). The
   repository variable `MERGER=dry-run` makes it only print its steps.
+- `gate-tick.yml` — dispatches the sweep (`gate-queue.yml` without `pr`) every 15 minutes from
+  the `tweakie-tick` runner, because GitHub fires the `*/15` schedule only every few hours (#92).
+  One run ticks for 4 hours, then dispatches its successor; an hourly schedule keeps a run waiting
+  to take over a chain that dies. Two failed dispatches in a row turn the run red. If PRs wait long
+  for `merge-gate`, check that a `Gate tick` run is in progress and green.
 
 | Step | Fails when | Fix |
 |---|---|---|
