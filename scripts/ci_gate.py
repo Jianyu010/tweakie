@@ -383,9 +383,13 @@ def latest_runs(runs: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
-def _started(run: dict[str, Any]) -> tuple[str, int]:
-    """When a check run started, its id breaking a tie (later runs have larger ids)."""
-    return str(run.get("started_at") or ""), int(run.get("id") or 0)
+def _started(run: dict[str, Any]) -> tuple[bool, str, int]:
+    """When a check run started, its id breaking a tie (later runs have larger ids).
+
+    A run that has not started (queued, no ``started_at``) is newer than every run that has.
+    """
+    started = str(run.get("started_at") or "")
+    return not started, started, int(run.get("id") or 0)
 
 
 def ready_problems(
@@ -638,7 +642,9 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     since = gh.base_changed_at(number)
     runs = gh.check_runs(sha)
     if since and any(
-        str(r.get("started_at") or "") < since for n in required for r in latest_runs(runs, n)
+        r.get("started_at") and str(r["started_at"]) < since
+        for n in required
+        for r in latest_runs(runs, n)
     ):
         return ["tier 1 ran before the PR's base changed; push to run it again"]
     problems = tier1_problems(runs, required)

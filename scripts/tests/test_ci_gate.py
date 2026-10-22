@@ -356,6 +356,23 @@ def test_a_rerun_of_the_same_workflow_replaces_its_earlier_run() -> None:
     ]
 
 
+def test_a_queued_rerun_is_the_latest() -> None:
+    """A queued run has no ``started_at`` yet; it must not lose to the older run it replaces."""
+    hygiene = {**GREEN[1], "workflow": "hygiene.yml pull_request"}
+    passed = {**hygiene, "id": 1, "started_at": "2026-10-22T16:00:00Z"}
+    queued = {**hygiene, "id": 2, "status": "queued", "conclusion": None, "started_at": None}
+    assert tier1_problems([GREEN[0], passed, queued], REQUIRED) == ["`hygiene` is still queued"]
+    assert tier1_problems([GREEN[0], queued, passed], REQUIRED) == ["`hygiene` is still queued"]
+
+
+def test_a_queued_run_after_a_base_change_is_not_stale() -> None:
+    gh = FakeGitHub()
+    gh.base_changed = "2"
+    queued = {**GREEN[1], "status": "queued", "conclusion": None, "started_at": None}
+    gh.runs = [{**GREEN[0], "started_at": "3"}, queued]
+    assert _reason(gh).endswith("`hygiene` is still queued")
+
+
 def test_a_newer_run_of_one_workflow_does_not_hide_another_workflows_failure() -> None:
     """``check`` from rust.yml failed; a later ``check`` from ci.yml passing must not clear it."""
     rust = {**GREEN[0], "workflow": ".github/workflows/rust.yml", "conclusion": "failure"}
