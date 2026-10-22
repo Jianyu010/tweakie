@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 tweakie-driver.workspace = true
+tweakie-contracts.workspace = true
 tweakie-core.workspace = true
 tweakie-agent.workspace = true
 serde = { version = "1", features = ["derive"] }

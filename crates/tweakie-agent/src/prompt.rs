@@ -1,4 +1,4 @@
-use tweakie_core::ContextPacket;
+use tweakie_contracts::ContextPacket;
 
 use crate::ConversationTurn;
 

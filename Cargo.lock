@@ -4227,7 +4227,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tweakie-core",
+ "tweakie-contracts",
  "uuid",
 ]
 
@@ -4240,6 +4240,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tweakie-agent",
+ "tweakie-contracts",
  "tweakie-core",
  "tweakie-driver",
  "tweakie-driver-macos",
@@ -4248,9 +4249,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tweakie-common"
+version = "0.1.0"
+
+[[package]]
+name = "tweakie-contracts"
+version = "0.1.0"
+dependencies = [
+ "tweakie-common",
+]
+
+[[package]]
 name = "tweakie-core"
 version = "0.1.0"
 dependencies = [
+ "tweakie-contracts",
  "tweakie-driver",
 ]
 
