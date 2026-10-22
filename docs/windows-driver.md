@@ -10,7 +10,7 @@ implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5
 |---|---|---|
 | `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
 | `crates/tweakie-core` | Shared logic: `ContextPacket` (port of v0), `capture_context` | Shared |
-| `crates/tweakie-driver-windows` | `WindowsDriver`, a stub today | Windows devs |
+| `crates/tweakie-driver-windows` | `WindowsDriver`: Credential Manager secrets and the global hotkey implemented; capture still stubs | Windows devs |
 | `crates/tweakie-driver-macos` | `MacDriver`, a stub until the v0 port | macOS devs |
 | `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
 
@@ -49,10 +49,11 @@ comment with the Windows API to start from.
      edge at most 1568 px, JPEG.
    - `selected_text`: UI Automation `TextPattern` selection.
    - `browser_url`: UI Automation address bar of Chromium browsers and Firefox.
-   - `register_hotkey` / `unregister_hotkey`: done (#62) with `RegisterHotKey` on a
+   - `register_hotkey` / `unregister_hotkey`: **done** (#62) with `RegisterHotKey` on a
      message-only-window thread; default Ctrl+Alt+T.
-   - `secret_get` / `secret_set` / `secret_delete`: Credential Manager, target
-     `app.tweakie/<account>`.
+   - `secret_get` / `secret_set` / `secret_delete`: **done** — Credential Manager, target
+     `app.tweakie/<account>`. The round-trip test writes one temporary credential:
+     `cargo test -p tweakie-driver-windows -- --ignored`.
 2. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action
    ladder, #17), `permissions` / `request_permission` (only if a real block exists).
 

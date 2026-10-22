@@ -18,7 +18,7 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
 };
-use tweakie_agent_bridge::api::{AgentProvider, AnthropicProvider, ProxySettings};
+use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ProxySettings};
 use tweakie_driver::{HotKeyId, OsDriver};
 use tweakie_runtime::api::Session;
 use tweakie_store::api::ConversationStore;
@@ -67,28 +67,27 @@ impl App {
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 
-    /// API key from secret storage, if the driver has it.
-    pub fn stored_api_key(&self) -> Result<Option<String>, String> {
-        self.driver
-            .secret_get(AnthropicProvider::SECRET_ACCOUNT)
-            .map_err(|e| e.to_string())
+    /// A secret from the OS store, if the driver has it.
+    pub fn stored_secret(&self, account: &str) -> Result<Option<String>, String> {
+        self.driver.secret_get(account).map_err(|e| e.to_string())
     }
 
-    /// Rebuilds the provider after the agent choice or API key changed.
+    /// Rebuilds the provider after the agent, model endpoint or API key changed.
     pub fn reload_provider(&self) {
-        let choice = lock(&self.settings)
-            .agent
-            .unwrap_or_else(tweakie_agent_bridge::api::AgentChoice::detect);
+        let (choice, config) = {
+            let settings = lock(&self.settings);
+            (
+                settings.agent.unwrap_or_else(AgentChoice::detect),
+                settings.model.clone(),
+            )
+        };
         // TODO: pass the OS proxy once the driver exposes it (the Swift app reads it from
         // CFNetwork); until then the CLI only sees proxy variables from the environment.
         // Only touch secret storage when the key is needed: reading it can raise an OS prompt.
-        let key = match choice {
-            tweakie_agent_bridge::api::AgentChoice::AnthropicApi => {
-                self.stored_api_key().ok().flatten()
-            }
-            tweakie_agent_bridge::api::AgentChoice::ClaudeCode => None,
-        };
-        let provider = choice.make_provider(key, ProxySettings::default());
+        let key = choice
+            .secret_account()
+            .and_then(|account| self.stored_secret(account).ok().flatten());
+        let provider = choice.make_provider(key, &config, ProxySettings::default());
         *lock(&self.provider) = provider;
     }
 
@@ -251,7 +250,7 @@ pub fn open_settings(app: &AppHandle) {
         // Persist the default choice on first open, like the Swift app.
         let mut settings = lock(&state.settings);
         if settings.agent.is_none() {
-            settings.agent = Some(tweakie_agent_bridge::api::AgentChoice::detect());
+            settings.agent = Some(AgentChoice::detect());
         }
     }
     let _ = state.save_settings();
@@ -263,8 +262,9 @@ pub fn open_settings(app: &AppHandle) {
     }
     let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
         .title("Tweakie Settings")
-        .inner_size(500.0, 600.0)
-        .resizable(false)
+        .inner_size(540.0, 720.0)
+        .min_inner_size(480.0, 480.0)
+        .resizable(true)
         .center()
         .focused(true)
         .build();
@@ -323,6 +323,8 @@ fn main() {
             commands::open_settings_window,
             commands::settings_state,
             commands::set_agent,
+            commands::save_model,
+            commands::test_connection,
             commands::save_api_key,
             commands::claude_code_status,
             commands::set_hotkey,
@@ -363,6 +365,12 @@ fn main() {
 
             // Step 1 of the experience: connect an agent.
             if first_launch || lock(&state.provider).is_none() {
+                open_settings(handle);
+            }
+
+            // Debug builds: open Settings even when a provider is ready, for UI checks.
+            #[cfg(debug_assertions)]
+            if std::env::var_os("TWEAKIE_OPEN_SETTINGS").is_some() {
                 open_settings(handle);
             }
 

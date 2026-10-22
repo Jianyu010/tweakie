@@ -1,3 +1,10 @@
+//! Claude via the Messages API over raw HTTP + SSE. Port of `AnthropicProvider.swift`.
+//!
+//! The base URL and model are configurable so the same provider can talk to a relay that speaks
+//! the Anthropic protocol. Non-official endpoints only get the standard Messages API fields:
+//! Tweakie's `output_config`/`fallbacks` extensions and their beta header are sent to Anthropic
+//! itself, where they are supported.
+
 use std::time::Duration;
 
 use base64::Engine;
@@ -8,10 +15,14 @@ use tweakie_contracts::ContextPacket;
 use tweakie_store::api::ConversationTurn;
 
 use crate::api::{AgentError, AgentProvider, AskRequest};
+use crate::http::{ApiRequest, LineBuffer};
+use crate::model::{ModelConfig, anthropic_endpoint, env_value};
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
 
-/// Claude via the Messages API over raw HTTP + SSE. Port of `AnthropicProvider.swift`.
+pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+
 #[derive(Debug, Clone)]
 pub struct AnthropicProvider {
     pub api_key: String,
@@ -19,52 +30,70 @@ pub struct AnthropicProvider {
     /// low | medium | high | xhigh | max. Thinking is always on for Opus 5.5; effort is the dial.
     pub effort: String,
     pub max_tokens: u32,
-}
-
-/// A request ready to send; kept apart from the HTTP client so its shape can be tested.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ApiRequest {
-    pub url: &'static str,
-    pub headers: Vec<(&'static str, String)>,
-    pub body: Value,
-}
-
-impl ApiRequest {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
+    /// API root: `https://api.anthropic.com`, a relay root, or a full Messages endpoint.
+    pub base_url: String,
+    /// False for text-only models: the screenshot is left out, the text context stays.
+    pub supports_images: bool,
 }
 
 impl AnthropicProvider {
     /// Secret-storage account the API key is kept under.
     pub const SECRET_ACCOUNT: &'static str = "anthropic-api-key";
-    pub const ENDPOINT: &'static str = "https://api.anthropic.com/v1/messages";
 
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
-            model: "claude-opus-5-5".into(),
+            model: DEFAULT_MODEL.into(),
             effort: "medium".into(),
             max_tokens: 16_000,
+            base_url: DEFAULT_BASE_URL.into(),
+            supports_images: true,
         }
     }
 
-    /// `stored` (from secret storage) first, then `ANTHROPIC_API_KEY` for local development.
-    pub fn from_credentials(stored: Option<String>) -> Option<Self> {
-        stored
-            .filter(|k| !k.is_empty())
-            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+    /// `stored` (secret storage) wins over the environment for local development. Claude Code
+    /// uses `ANTHROPIC_AUTH_TOKEN` for relays and `ANTHROPIC_API_KEY` for the official API, so
+    /// both are accepted. The base URL and model come from Settings only; environment variables
+    /// set by other tools must not silently change which model Tweakie talks to.
+    pub fn from_config(stored: Option<String>, config: &ModelConfig) -> Option<Self> {
+        let api_key = stored
             .filter(|k| !k.trim().is_empty())
-            .map(|k| Self::new(k.trim()))
+            .or_else(|| env_value("ANTHROPIC_API_KEY"))
+            .or_else(|| env_value("ANTHROPIC_AUTH_TOKEN"))?;
+        let mut provider = Self::new(api_key.trim());
+        provider.base_url = config
+            .base_url()
+            .map(str::to_owned)
+            .unwrap_or_else(|| DEFAULT_BASE_URL.into());
+        provider.model = config
+            .model()
+            .map(str::to_owned)
+            .unwrap_or_else(|| DEFAULT_MODEL.into());
+        provider.supports_images = config.supports_images;
+        Some(provider)
     }
 
-    pub fn make_request(&self, request: &AskRequest) -> ApiRequest {
+    /// The version without a model config, kept for callers that only have a key.
+    pub fn from_credentials(stored: Option<String>) -> Option<Self> {
+        Self::from_config(stored, &ModelConfig::default())
+    }
+
+    fn is_official(&self) -> bool {
+        matches!(
+            self.base_url
+                .trim()
+                .trim_end_matches('/')
+                .strip_prefix(DEFAULT_BASE_URL),
+            Some("" | "/v1" | "/v1/messages")
+        )
+    }
+
+    pub(crate) fn make_request(&self, request: &AskRequest) -> ApiRequest {
         let mut content = Vec::new();
-        if let Some(image) = image_block(&request.context) {
-            content.push(image);
+        if self.supports_images {
+            if let Some(image) = image_block(&request.context) {
+                content.push(image);
+            }
         }
         content.push(json!({
             "type": "text",
@@ -73,24 +102,29 @@ impl AnthropicProvider {
         let mut messages = Self::messages(&request.history);
         messages.push(json!({ "role": "user", "content": content }));
 
+        let mut headers = vec![
+            ("content-type", "application/json".into()),
+            ("x-api-key", self.api_key.clone()),
+            ("anthropic-version", "2023-06-01".into()),
+        ];
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "stream": true,
+            "system": TweakiePrompt::system(false),
+            "messages": messages,
+        });
+        if self.is_official() {
+            headers.push(("anthropic-beta", "server-side-fallback-2026-07-01".into()));
+            body["output_config"] = json!({ "effort": self.effort });
+            // On a safety-classifier refusal, let the API re-route to a suitable model.
+            body["fallbacks"] = json!("default");
+        }
+
         ApiRequest {
-            url: Self::ENDPOINT,
-            headers: vec![
-                ("content-type", "application/json".into()),
-                ("x-api-key", self.api_key.clone()),
-                ("anthropic-version", "2023-06-01".into()),
-                ("anthropic-beta", "server-side-fallback-2026-07-01".into()),
-            ],
-            body: json!({
-                "model": self.model,
-                "max_tokens": self.max_tokens,
-                "stream": true,
-                "system": TweakiePrompt::system(false),
-                "output_config": { "effort": self.effort },
-                // On a safety-classifier refusal, let the API re-route to a suitable model.
-                "fallbacks": "default",
-                "messages": messages,
-            }),
+            url: anthropic_endpoint(&self.base_url),
+            headers,
+            body,
         }
     }
 
@@ -125,7 +159,13 @@ pub(crate) fn image_block(context: &ContextPacket) -> Option<Value> {
 
 impl AgentProvider for AnthropicProvider {
     fn display_name(&self) -> String {
-        format!("Claude ({})", self.model)
+        // A custom URL may serve any model (DeepSeek, local models, …); only Anthropic's own
+        // endpoint is definitely Claude.
+        if self.is_official() {
+            format!("Claude ({})", self.model)
+        } else {
+            format!("Anthropic-compatible ({})", self.model)
+        }
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {
@@ -171,23 +211,6 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
         }
     }
     Ok(())
-}
-
-/// Splits a byte stream into lines, keeping partial lines (and split UTF-8) across chunks.
-#[derive(Default)]
-pub(crate) struct LineBuffer(Vec<u8>);
-
-impl LineBuffer {
-    pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.0.extend_from_slice(chunk);
-        let mut lines = Vec::new();
-        while let Some(i) = self.0.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.0.drain(..=i).collect();
-            let line = String::from_utf8_lossy(&line[..i]);
-            lines.push(line.trim_end_matches('\r').to_owned());
-        }
-        lines
-    }
 }
 
 /// Parses Messages API server-sent events. Each `data:` line carries a complete JSON event,
@@ -305,17 +328,6 @@ mod tests {
         assert_eq!(sse::error_message("<html>"), None);
     }
 
-    #[test]
-    fn line_buffer_keeps_partial_lines_and_utf8() {
-        let mut buf = LineBuffer::default();
-        let text = "data: é\r\nnext";
-        let bytes = text.as_bytes();
-        let split = 7; // inside the two-byte 'é'
-        assert!(buf.push(&bytes[..split]).is_empty());
-        assert_eq!(buf.push(&bytes[split..]), ["data: é"]);
-        assert_eq!(buf.push(b"\n"), ["next"]);
-    }
-
     fn packet() -> ContextPacket {
         ContextPacket {
             app_name: Some("Preview".into()),
@@ -333,13 +345,20 @@ mod tests {
             history: vec![],
         });
 
+        assert_eq!(request.url, "https://api.anthropic.com/v1/messages");
         assert_eq!(request.header("x-api-key"), Some("test-key"));
         assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(
+            request.header("anthropic-beta"),
+            Some("server-side-fallback-2026-07-01")
+        );
 
         let body = &request.body;
         assert_eq!(body["model"], "claude-opus-5-5");
         assert_eq!(body["stream"], true);
         assert!(body.get("thinking").is_none());
+        assert_eq!(body["output_config"]["effort"], "medium");
+        assert_eq!(body["fallbacks"], "default");
 
         let content = body["messages"][0]["content"].as_array().unwrap();
         assert_eq!(content.first().unwrap()["type"], "image");
@@ -347,6 +366,52 @@ mod tests {
         let text = content.last().unwrap()["text"].as_str().unwrap();
         assert!(text.ends_with("Where is this?"));
         assert!(text.contains("app: Preview"));
+    }
+
+    #[test]
+    fn official_endpoint_spellings_keep_the_extensions() {
+        for base_url in [
+            DEFAULT_BASE_URL,
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com/v1/",
+            "https://api.anthropic.com/v1/messages",
+        ] {
+            let provider = AnthropicProvider {
+                base_url: base_url.into(),
+                ..AnthropicProvider::new("k")
+            };
+            assert!(provider.is_official(), "{base_url}");
+        }
+        let relay = AnthropicProvider {
+            base_url: "https://relay.example/v1".into(),
+            ..AnthropicProvider::new("k")
+        };
+        assert!(!relay.is_official());
+    }
+
+    #[test]
+    fn custom_endpoint_gets_only_standard_fields() {
+        let provider = AnthropicProvider {
+            base_url: "https://relay.example/v1".into(),
+            model: "claude-sonnet-5".into(),
+            supports_images: false,
+            ..AnthropicProvider::new("relay-key")
+        };
+        let request = provider.make_request(&AskRequest {
+            question: "What is this?".into(),
+            context: packet(),
+            history: vec![],
+        });
+
+        assert_eq!(request.url, "https://relay.example/v1/messages");
+        assert_eq!(request.header("x-api-key"), Some("relay-key"));
+        assert_eq!(request.header("anthropic-beta"), None);
+        assert_eq!(request.body["model"], "claude-sonnet-5");
+        assert!(request.body.get("output_config").is_none());
+        assert!(request.body.get("fallbacks").is_none());
+        let content = request.body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "text");
     }
 
     #[test]
@@ -366,6 +431,19 @@ mod tests {
         assert!(first.contains("app: Preview"));
         assert_eq!(messages[1]["content"], "A map of Paris.");
         assert_eq!(messages[2]["content"][0]["type"], "image");
+    }
+
+    #[test]
+    fn only_the_official_endpoint_is_called_claude() {
+        let official = AnthropicProvider::new("k");
+        assert_eq!(official.display_name(), "Claude (claude-opus-5-5)");
+
+        let relay = AnthropicProvider {
+            base_url: "https://relay.example".into(),
+            model: "relay-model".into(),
+            ..AnthropicProvider::new("k")
+        };
+        assert_eq!(relay.display_name(), "Anthropic-compatible (relay-model)");
     }
 
     #[test]

@@ -1,9 +1,10 @@
-//! User settings: which agent, which shortcut. Saved as JSON in the app config directory.
+//! User settings: which agent, which model endpoint, which shortcut. Saved as JSON in the app
+//! config directory. API keys are never here; they live in the OS secret store.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tweakie_agent_bridge::api::AgentChoice;
+use tweakie_agent_bridge::api::{AgentChoice, ModelConfig};
 use tweakie_driver::{HotKey, Key, Modifiers};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +12,8 @@ use tweakie_driver::{HotKey, Key, Modifiers};
 pub struct Settings {
     /// `None` until the user picks an agent (first launch opens Settings).
     pub agent: Option<AgentChoice>,
+    /// Base URL, model id and image support for the API choices. Shared by both API providers.
+    pub model: ModelConfig,
     pub hotkey: HotKeyPreset,
 }
 
@@ -97,18 +100,34 @@ mod tests {
 
     #[test]
     fn round_trips_and_defaults() {
-        let path = std::env::temp_dir()
-            .join(format!("tweakie-settings-{}", std::process::id()))
-            .join("settings.json");
+        let dir = std::env::temp_dir().join(format!("tweakie-settings-{}", std::process::id()));
+        // Windows reuses process ids: a previous run may have left its file behind.
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
         assert_eq!(Settings::load(&path), Settings::default());
         let s = Settings {
             agent: Some(AgentChoice::AnthropicApi),
+            model: ModelConfig {
+                base_url: Some("https://api.example.com/v1".into()),
+                model: Some("deepseek-chat".into()),
+                supports_images: false,
+            },
             hotkey: HotKeyPreset::OptBacktick,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
+        assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_without_model_fields_still_load() {
+        let raw = r#"{"agent":"anthropic-api","hotkey":"ctrlOptT"}"#;
+        let settings: Settings = serde_json::from_str(raw).unwrap();
+        assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+        assert_eq!(settings.model, ModelConfig::default());
     }
 
     #[test]
