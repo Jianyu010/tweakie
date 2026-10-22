@@ -11,7 +11,7 @@ implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5
 | `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
 | `crates/tweakie-contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
 | `crates/tweakie-tools` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
-| `crates/tweakie-driver-windows` | `WindowsDriver`: Credential Manager secrets and the global hotkey implemented; capture still stubs | Windows devs |
+| `crates/tweakie-driver-windows` | `WindowsDriver`: focused app, cursor, Credential Manager secrets and the global hotkey implemented; UI Automation and screenshot still stubs | Windows devs |
 | `crates/tweakie-driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
 | `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
 
@@ -39,14 +39,18 @@ screenshot so you can look at it.
 
 ## What to implement, in order
 
-The v0 ask flow needs only the first group. The global hotkey is done (#62); the rest of the
-first group is still stubbed. Each stub in `crates/tweakie-driver-windows/src/lib.rs` has a
-comment with the Windows API to start from.
+The v0 ask flow needs only the first group. The global hotkey (#62), focused app and cursor are
+done; selection, browser URL and screenshot are still stubbed. Each stub in
+`crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API to start from.
 
 1. **Ask flow (parity with macOS v0)**
-   - `focused_app`: name, id, window title (`GetForegroundWindow`, `GetWindowTextW`, process
-     image name, AppUserModelID).
-   - `cursor`: monitor under the cursor, position as fractions of it.
+   - `focused_app`: **done** — `GetForegroundWindow` -> `GetWindowThreadProcessId` -> `OpenProcess`
+     + `QueryFullProcessImageNameW`; the display name comes from the executable's version resource
+     (`FileDescription`, falling back to the file stem); `GetWindowTextW` gives the window title.
+     `id` is the executable path (the contract allows this; AUMID is deferred). UWP apps hosted by
+     `ApplicationFrameHost.exe` resolve to the child process. `document_path` stays `None`.
+   - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
+     per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
    - `screenshot`: Windows.Graphics.Capture of that monitor, Tweakie's windows excluded, long
      edge at most 1568 px, JPEG.
    - `selected_text`: UI Automation `TextPattern` selection.

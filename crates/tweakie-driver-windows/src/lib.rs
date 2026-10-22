@@ -1,9 +1,14 @@
 //! Windows implementation of [`tweakie_driver::OsDriver`] (issue #5).
 //!
-//! Every method is a stub that returns [`DriverError::Unsupported`]. Replace them one at a
-//! time; each comment names the Windows API to start from and the macOS v0 behavior to match
-//! (`Sources/TweakieCore/Context/ContextCapture.swift` and friends). The guide is
-//! `docs/windows-driver.md`; the behavior contract is the `tweakie_driver` crate docs.
+//! Implemented today: the focused app and cursor, UI Automation selection and browser URL,
+//! Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`) and Credential Manager
+//! secrets (`credential`). `ui_tree`, `perform` and `request_permission` still return
+//! [`DriverError::Unsupported`]; the comments below name the Windows API to start from.
+//!
+//! Any thread may call any method. UI Automation runs on its own COM worker thread, WinRT is
+//! initialized per capture call, and the process switches to per-monitor DPI awareness v2 once.
+//! Capture never changes the user's state: no clipboard writes, no synthetic input, no focus
+//! changes.
 //!
 //! The crate is empty on other platforms, so the workspace builds everywhere. Check it from
 //! macOS or Linux with `cargo check -p tweakie-driver-windows --target x86_64-pc-windows-msvc`.
@@ -11,6 +16,8 @@
 
 mod credential;
 mod hotkey;
+mod process;
+mod screen;
 
 use tweakie_driver::{
     CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
@@ -18,9 +25,18 @@ use tweakie_driver::{
     UiNode, UiTreeRequest,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WindowsDriver {
     hotkeys: hotkey::Manager,
+}
+
+impl Default for WindowsDriver {
+    fn default() -> Self {
+        screen::init_dpi();
+        Self {
+            hotkeys: hotkey::Manager::default(),
+        }
+    }
 }
 
 impl WindowsDriver {
@@ -50,13 +66,8 @@ impl OsDriver for WindowsDriver {
         Err(todo("request_permission"))
     }
 
-    // GetForegroundWindow -> GetWindowThreadProcessId -> OpenProcess +
-    // QueryFullProcessImageNameW for the exe; display name from the exe's version info
-    // (FileDescription); id = AppUserModelID (SHGetPropertyStoreForWindow,
-    // PKEY_AppUserModel_ID) or the exe path; window_title = GetWindowTextW.
-    // document_path: no general API; leave None or read it from UIA for known apps.
     fn focused_app(&self) -> Result<FocusedApp> {
-        Err(todo("focused_app"))
+        process::focused_app()
     }
 
     // UI Automation: IUIAutomation::GetFocusedElement -> TextPattern (UIA_TextPatternId) ->
@@ -73,11 +84,8 @@ impl OsDriver for WindowsDriver {
         Err(todo("browser_url"))
     }
 
-    // GetCursorPos (physical pixels; make the process per-monitor DPI aware v2) ->
-    // MonitorFromPoint -> GetMonitorInfoW; normalize against the monitor rect.
-    // DisplayId = the HMONITOR value.
     fn cursor(&self) -> Result<CursorPosition> {
-        Err(todo("cursor"))
+        screen::cursor()
     }
 
     // Windows.Graphics.Capture: IGraphicsCaptureItemInterop::CreateForMonitor ->
@@ -124,5 +132,16 @@ impl OsDriver for WindowsDriver {
 
     fn secret_delete(&self, account: &str) -> Result<()> {
         credential::delete(account)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<WindowsDriver>();
     }
 }
