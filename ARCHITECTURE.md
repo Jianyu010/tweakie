@@ -140,7 +140,8 @@ uses `tweakie-common`, and a platform crate uses the interface it implements
 | L0 | `tweakie-common` | `rfc3339_utc` (clock) |
 | L0 | `tweakie-contracts` | `ContextPacket`: what the user saw, `describe()` and `chip_summary()` |
 | L1 | `tweakie-driver` (+ `-macos`, `-windows`) | the `OsDriver` trait and its platform implementations |
+| L1 | `tweakie-store` | `api::{Conversation, ConversationTurn, ConversationStore}` (the `history` module): past conversations, newest first, capped at 100, in `history.json`; `evidence_cache` and `settings` are empty |
 | L2 | `tweakie-tools` | `api::capture_context(driver) -> ContextPacket` (the `sensors` module, the Quick lane's sensor set); `manifest`, `fetchers`, `media` and `adapters` are empty |
-| L3 | `tweakie-agent` | the Anthropic and Claude Code providers, the prompt, conversation history |
+| L3 | `tweakie-agent` | the Anthropic and Claude Code providers and the prompt |
 | L5 | `tweakie-app` | the Tauri tray app: hotkey, ask panel, Settings, the panel session |
 | L5 | `tweakie-probe` | prints what the current driver captures |

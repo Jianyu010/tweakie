@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tweakie_contracts::ContextPacket;
 
-use crate::ConversationTurn;
+use tweakie_store::api::ConversationTurn;
 
 /// A connected agent that can answer a question given Tweakie's context.
 pub trait AgentProvider: Send + Sync {

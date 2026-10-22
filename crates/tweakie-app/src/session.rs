@@ -2,8 +2,9 @@
 //! Port of `AskModel` in `AskPanel.swift`, without any UI so it can be tested.
 
 use serde::Serialize;
-use tweakie_agent::{AgentOutput, AskRequest, Conversation};
+use tweakie_agent::{AgentOutput, AskRequest};
 use tweakie_contracts::ContextPacket;
+use tweakie_store::api::{Conversation, ConversationTurn};
 
 #[derive(Debug, Default)]
 pub struct Session {
@@ -121,13 +122,11 @@ impl Session {
         }
         let question = self.pending.take().unwrap_or_default();
         let answer = std::mem::take(&mut self.answer);
-        self.conversation
-            .turns
-            .push(tweakie_agent::ConversationTurn::new(
-                question,
-                answer,
-                &self.context.describe(),
-            ));
+        self.conversation.turns.push(ConversationTurn::new(
+            question,
+            answer,
+            &self.context.describe(),
+        ));
         self.clear_pending();
         Some(self.conversation.clone())
     }

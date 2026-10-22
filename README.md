@@ -74,14 +74,14 @@ cargo run -p tweakie-app          # the Tauri tray app (crates/tweakie-app)
 TWEAKIE_LIVE=1 cargo test -p tweakie-agent live   # real call via your Claude login
 ```
 
-`tweakie-app` is the Tauri shell that will replace the Swift app: tray menu, global hotkey
-through the driver, capture before the panel shows, a floating panel that streams answers and
-keeps follow-ups in one conversation, and Settings. The model backends (Anthropic API over SSE,
-Claude Code headless) and the conversation history live in `tweakie-agent`; history is the same
-`history.json` the Swift app writes. While capture on Windows is a stub, the panel shows what
-could not be captured; the global hotkey and the tray's "Ask Tweakie" item work on both
-platforms. The API key is stored through the driver's secret storage; until that exists on
-Windows, set `ANTHROPIC_API_KEY`.
+`tweakie-app` is the Tauri shell that will replace the Swift app: tray menu, global hotkey through
+the driver, capture before the panel shows, a floating panel that streams answers and keeps
+follow-ups in one conversation, and Settings. The model backends (Anthropic API over SSE, Claude
+Code headless) live in `tweakie-agent` and the conversation history in `tweakie-store`; history is
+the same `history.json` the Swift app writes. While capture on Windows is a stub, the panel shows
+what could not be captured; the global hotkey and the tray's "Ask Tweakie" item work on both
+platforms. The API key is stored through the driver's secret storage; until that exists on Windows,
+set `ANTHROPIC_API_KEY`.
 In debug builds, `TWEAKIE_SMOKE_QUESTION="..." cargo run -p tweakie-app` opens the panel, types
 the question and logs the result.
 

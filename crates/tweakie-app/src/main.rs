@@ -19,8 +19,9 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
 };
-use tweakie_agent::{AgentProvider, AnthropicProvider, ConversationStore, ProxySettings};
+use tweakie_agent::{AgentProvider, AnthropicProvider, ProxySettings};
 use tweakie_driver::{HotKeyId, OsDriver};
+use tweakie_store::api::ConversationStore;
 
 use crate::session::Session;
 use crate::settings::Settings;
