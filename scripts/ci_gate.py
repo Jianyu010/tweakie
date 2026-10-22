@@ -160,19 +160,21 @@ class GitHub:
         )
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
-        """Every check run on ``sha``, each tagged with its ``workflow`` path when it is known.
+        """Every check run on ``sha``, each tagged with its ``workflow`` when it is known.
 
         A check run names only its check suite; the head's workflow runs map a suite to the
-        workflow file. If they cannot be read, runs stay untagged and tier 1 counts every one.
+        workflow file and the event that ran it (a ``push`` and a ``pull_request`` run of one file
+        are separate workflows). A re-run attempt keeps its run's check suite. If the workflow
+        runs cannot be read, runs stay untagged and tier 1 counts every one.
         """
         data = self.call("GET", f"/commits/{sha}/check-runs?per_page=100&filter=latest")
         runs = list(data.get("check_runs", []))
         try:
             listed = self.call("GET", f"/actions/runs?head_sha={sha}&per_page=100") or {}
-        except urllib.error.HTTPError:
+        except (urllib.error.URLError, TimeoutError):  # HTTPError is a URLError; BudgetSpent is not
             listed = {}
         workflows = {
-            run.get("check_suite_id"): run.get("path")
+            run.get("check_suite_id"): f"{run['path']} {run.get('event') or ''}".strip()
             for run in listed.get("workflow_runs") or []
             if run.get("path")
         }

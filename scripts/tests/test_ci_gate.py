@@ -376,7 +376,7 @@ def test_check_runs_are_tagged_with_their_workflow() -> None:
     """The check suite of each run maps to the workflow run, whose path names the workflow."""
 
     class Api(GitHub):
-        def __init__(self, runs_fail: bool = False) -> None:
+        def __init__(self, runs_fail: bool | Exception = False) -> None:
             super().__init__("o/r", "t")
             self.runs_fail = runs_fail
 
@@ -389,18 +389,30 @@ def test_check_runs_are_tagged_with_their_workflow() -> None:
                     ]
                 }
             if path.startswith(f"/actions/runs?head_sha={SHA}"):
+                if isinstance(self.runs_fail, Exception):
+                    raise self.runs_fail
                 if self.runs_fail:
                     raise urllib.error.HTTPError(path, 500, "boom", Message(), None)
                 return {
                     "workflow_runs": [
-                        {"check_suite_id": 5, "path": ".github/workflows/hygiene.yml"}
+                        {
+                            "check_suite_id": 5,
+                            "path": ".github/workflows/hygiene.yml",
+                            "event": "pull_request",
+                        }
                     ]
                 }
             raise AssertionError(path)
 
     runs = Api().check_runs(SHA)
-    assert [r.get("workflow") for r in runs] == [".github/workflows/hygiene.yml", None]
+    assert [r.get("workflow") for r in runs] == [".github/workflows/hygiene.yml pull_request", None]
     assert [r.get("workflow") for r in Api(runs_fail=True).check_runs(SHA)] == [None, None]
+    # A network failure (not only an HTTP error) also leaves the runs untagged.
+    for exc in (urllib.error.URLError("reset"), TimeoutError("slow")):
+        assert [r.get("workflow") for r in Api(runs_fail=exc).check_runs(SHA)] == [None, None]
+    # The sweep's budget still stops the job.
+    with pytest.raises(BudgetSpent):
+        Api(runs_fail=BudgetSpent("GET /actions/runs")).check_runs(SHA)
 
 
 def test_a_missing_check_is_a_problem() -> None:
