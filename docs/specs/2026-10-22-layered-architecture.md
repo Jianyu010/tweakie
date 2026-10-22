@@ -1,13 +1,16 @@
 # Layered architecture: Hunter, Tweaker and the session runtime
 
-- Status: Proposed (issue #50)
+- Status: Proposed (issue #50); the crate layout is built (#53), the components are facades only
 - Date: 2026-10-22
 - Decisions: ADR-0003 (rolling attention buffer), ADR-0004 (agents act only through `act`)
 - Feeds: #27 (`area/*` labels follow the component split in §3)
 
 This spec states the target component design: the boxes, the layers they sit in, what each one
 owns, and the APIs between them. `ARCHITECTURE.md` describes the code as built today; it changes
-when the code does. Nothing here is built yet.
+when the code does. The crate layout of §9 is built (#53, PRs #54–#61): every crate exists,
+the moves are done and the layer check runs in `make check`. The new components are facades only:
+each unbuilt method returns an `Unsupported` issue (§6 rule 8), so none of the behavior in §1,
+§5 and §7 exists yet.
 
 ## 1. The workflow
 
@@ -77,9 +80,9 @@ L0 SHARED       ┌ contracts (boundary data types) ┐ ┌ common (errors, ids,
 ### L3 Agent Bridge
 
 Opens a session with the backend, streams its answer, and exposes Tweakie's tools to it:
-`context.expand(handle)`, `context.hunt(goal)` and `act(request)`. It grows out of today's
-`AgentProvider` (`crates/tweakie-agent`). It **never runs those tools itself**: a tool call is
-emitted upward as an `AgentEvent::ToolCall`, and the Runtime routes it.
+`context.expand(handle)`, `context.hunt(goal)` and `act(request)`. It grows out of the
+`AgentProvider` interface, now in `crates/tweakie-agent-bridge`. It **never runs those tools
+itself**: a tool call is emitted upward as an `AgentEvent::ToolCall`, and the Runtime routes it.
 
 ### L3 Tweaker
 
@@ -174,8 +177,13 @@ ActionOutcome::NeedsConfirmation(ticket)
    needs "and also", split it.
 3. **Downward only, no sideways calls.** A box may hold and call boxes below it, never one beside
    or above it. Enforced by the crate graph: Cargo rejects cycles, and a layer check in
-   `make check` compares `cargo metadata` against an allowed-dependency table, so a sideways
-   import fails CI.
+   `make check` (`scripts/ci_layers.py`) reads each crate's `Cargo.toml` directly, with no cargo
+   on the CI runner, and compares every dependency (normal, dev, build, per-target) against the
+   layer table of §9, so a sideways or upward import fails CI. Three same-layer edges are
+   allowed, each an implementation over what it builds on: `tweakie-contracts` → `tweakie-common`,
+   `tweakie-driver-*` → `tweakie-driver` and `tweakie-tool-*` → `tweakie-tools`. One downward
+   edge is forbidden: `tweakie-hunter` → `tweakie-engines` (rule 6). A crate missing from the
+   table fails the check too.
 4. **`contracts` and `common` are separate.** `contracts` holds boundary data types; `common`
    holds utilities with no domain logic. Code moves down into either only when two or more
    components need it.
@@ -228,14 +236,17 @@ free loop: it keeps latency, cost and the audit trail predictable.
 
 ## 9. Mapping onto the crates
 
-| Layer | Crates | From today |
+| Layer | Crates | Moved from (#53) |
 |---|---|---|
-| L0 | `tweakie-contracts`, `tweakie-common` | `ContextPacket` in `tweakie-core` becomes the minimal `ContextBundle` |
-| L1 | `tweakie-driver` (+ `-macos`, `-windows`), `tweakie-guard`, `tweakie-store` | the driver crates as they are; conversation storage moves out of `tweakie-agent` |
-| L2 | `tweakie-recorder`, `tweakie-tools` (+ `tweakie-tool-youtube`, …), `tweakie-inference`, `tweakie-engines` | `capture_context` becomes the Quick lane's sensor set |
-| L3 | `tweakie-hunter`, `tweakie-agent-bridge`, `tweakie-tweaker` | `tweakie-agent` becomes `tweakie-agent-bridge` |
+| L0 | `tweakie-contracts`, `tweakie-common` | `tweakie-core::packet` (`ContextPacket`, the minimal `ContextBundle` until the Hunter is built) and `tweakie-core::time`; the §4 types are new |
+| L1 | `tweakie-driver` (+ `-macos`, `-windows`), `tweakie-guard`, `tweakie-store` | the driver crates as they were; `tweakie-agent::conversation` → `tweakie-store::history`; Guard is a facade |
+| L2 | `tweakie-recorder`, `tweakie-tools` (+ `tweakie-tool-youtube`, …), `tweakie-inference`, `tweakie-engines` | `tweakie-core::capture` → `tweakie-tools::sensors` (the Quick lane's sensor set); the others are facades |
+| L3 | `tweakie-hunter`, `tweakie-agent-bridge`, `tweakie-tweaker` | `tweakie-agent` → `tweakie-agent-bridge`; Hunter and Tweaker are facades with their ports |
 | L4 | `tweakie-runtime` | `crates/tweakie-app/src/session.rs` |
-| L5 | `tweakie-app` (Tauri), `tweakie-mcp-server`, `tweakie-probe` | as they are |
+| L5 | `tweakie-app` (Tauri), `tweakie-mcp-server` (not created yet), `tweakie-probe` | as they were |
+
+`tweakie-core` and `tweakie-agent` no longer exist. `ARCHITECTURE.md` §7 lists what each crate
+holds today.
 
 The Swift app under `Sources/` is unchanged by this spec and keeps working until the Rust app
 reaches parity.
