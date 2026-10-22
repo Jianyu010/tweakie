@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from scripts.ci_gate import REVIEW_RUN_NAME
+
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 
 
@@ -51,15 +53,47 @@ def test_the_review_runs_only_from_main_and_never_runs_pr_code() -> None:
     triggers, jobs = _parts("opencode-review.yml")
     assert triggers == {"workflow_dispatch"}  # the gate starts it; a PR event cannot
     source = (WORKFLOWS / "opencode-review.yml").read_text(encoding="utf-8")
-    # the gate's REVIEW_RUN_NAME reads the PR and head from this
-    assert "run-name: OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}" in source
-    assert "if: github.ref == 'refs/heads/main'" in jobs
-    assert "runs-on: [self-hosted, opencode-review]" in jobs
+    review, wake = jobs.split("\n  wake-gate:\n", 1)
+    assert "if: github.ref == 'refs/heads/main'" in review
+    assert "runs-on: [self-hosted, opencode-review]" in review
     assert "actions/checkout" not in source
     assert "secrets." not in source
-    run = jobs.split("run: |", 1)[1]
-    assert "${{" not in run  # untrusted values reach the script only through env
+    for job in (review, wake):
+        for run in re.findall(r"(?ms)^        run: \|\n(.*?)(?=^      - |\Z)", job):
+            assert "${{" not in run  # untrusted values reach the scripts only through env
     assert "group: opencode-review-${{ github.repository }}-${{ inputs.pr }}" in source
+
+
+def _yaml_scalar(line: str) -> str:
+    """A one-line YAML value as YAML reads it: quotes stripped, or cut at a ` #` comment."""
+    value = line.split(":", 1)[1].strip()
+    if value[:1] in ("'", '"'):
+        return value[1:-1]
+    return value.split(" #", 1)[0]
+
+
+def test_the_review_run_name_names_the_pr_head_the_gate_reads() -> None:
+    """#94: unquoted, ` #${{ inputs.pr }}…` was a YAML comment and every run was nameless."""
+    source = (WORKFLOWS / "opencode-review.yml").read_text(encoding="utf-8")
+    line = next(x for x in source.splitlines() if x.startswith("run-name:"))
+    title = _yaml_scalar(line)
+    assert title == "OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}"
+    rendered = title.replace("${{ inputs.pr }}", "66").replace("${{ inputs.sha }}", "a" * 40)
+    match = REVIEW_RUN_NAME.search(rendered)
+    assert match is not None and match.groups() == ("66", "a" * 40)
+
+
+def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:
+    """#94: a run the gate dispatched starts no `workflow_run`, so the review wakes the gate."""
+    _, jobs = _parts("opencode-review.yml")
+    review, wake = jobs.split("\n  wake-gate:\n", 1)
+    assert "actions: write" not in review  # the reviewer's job never holds it
+    assert "needs: review" in wake
+    assert "if: always() && github.ref == 'refs/heads/main'" in wake
+    assert "runs-on: [self-hosted, tweakie-merge]" in wake
+    assert "actions: write" in wake
+    assert "/actions/workflows/gate-queue.yml/dispatches" in wake
+    assert '*[!0-9]*' in wake  # the PR input is checked to be a number before it is sent
 
 
 def test_gate_jobs_fetch_main_scripts_without_git() -> None:
