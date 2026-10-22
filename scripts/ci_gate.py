@@ -872,17 +872,25 @@ def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP
             if time.monotonic() >= start + budget_s:
                 print(f"auto: sweep budget spent; {len(pulls) - index} PR(s) left over")
                 return
-            if LABEL in {label["name"] for label in pull.get("labels", [])}:
-                continue  # the maintainer route's gate; its events re-judge it
-            description = gh.gate_description(pull["head"]["sha"])
-            # A tier-1 failure is re-judged too: one posted while the head's workflow runs could
-            # not be read may have been superseded. auto keeps it while tier 1 still fails.
-            if (
-                description == AUTO_SUCCESS
-                or description.startswith(AUTO_PENDING)
-                or description.endswith(TIER1_FAILED)
+            sha = pull["head"]["sha"]
+            ready = LABEL in {label["name"] for label in pull.get("labels", [])}
+            description = gh.gate_description(sha)
+            # A tier-1 failure posted while the head's workflow runs could not be read may have
+            # been superseded since: it is re-judged once no tier-1 workflow's latest run failed
+            # (on either route; the maintainer route's other gates are left to its events).
+            failure = description.endswith(TIER1_FAILED) or (
+                ready
+                and description.startswith(OVERRIDE_PENDING)
+                and TIER1_CONCLUDED.match(description.removeprefix(OVERRIDE_PENDING))
+            )
+            if failure:
+                if tier1_workflow_failed(gh, sha):
+                    continue
+            elif ready or not (
+                description == AUTO_SUCCESS or description.startswith(AUTO_PENDING)
             ):
-                auto(gh, int(pull["number"]), required, run_url, wait=False)
+                continue
+            auto(gh, int(pull["number"]), required, run_url, wait=False)
     except BudgetSpent as spent:
         print(f"auto: sweep time is up before {spent}; #{pull['number']} and later left over")
     finally:
@@ -1031,6 +1039,31 @@ def revoke(
         "failure",
         f"{workflow} concluded {conclusion}{TIER1_FAILED}",
         run_url,
+    )
+
+
+def tier1_workflow_failed(gh: GitHub, sha: str) -> bool:
+    """Whether the latest ``pull_request`` run of some workflow on ``sha`` ended without success.
+
+    These are the runs ``revoke`` reacts to; their conclusion covers every job, also one outside
+    the required checks, and a workflow that failed to start. Runs that carry no verdict are left
+    out, and one still running has not failed. True when the runs cannot be read.
+    """
+    try:
+        runs = gh.workflow_runs(sha)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"::warning::workflow runs of {sha} unreadable ({exc}); the failure stands")
+        return True
+    latest: dict[Any, dict[str, Any]] = {}
+    for run in runs:
+        if run.get("event") != "pull_request" or run.get("conclusion") in NO_VERDICT:
+            continue
+        key = run.get("path")
+        if key not in latest or int(run.get("id") or 0) > int(latest[key].get("id") or 0):
+            latest[key] = run
+    return any(
+        run.get("status") == "completed" and run.get("conclusion") != "success"
+        for run in latest.values()
     )
 
 

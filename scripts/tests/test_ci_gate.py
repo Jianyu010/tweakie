@@ -773,6 +773,61 @@ def test_the_sweep_re_checks_a_tier1_failure() -> None:
         assert gh.posted == []  # still failing: the failure stays
 
 
+def test_the_sweep_keeps_a_tier1_failure_no_required_check_shows() -> None:
+    """A workflow whose latest run failed keeps the gate failed, whatever its check runs say."""
+    hygiene = {"path": ".github/workflows/hygiene.yml", "event": "pull_request"}
+    rust = {"path": ".github/workflows/rust.yml", "event": "pull_request"}
+    failed = "Rust concluded startup_failure; fix it and push"
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [{**rust, "id": 3, "status": "completed", "conclusion": "startup_failure"}]
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+    # Superseded by a passing (or running) run of the same workflow: re-judged.
+    for later in ({"status": "completed", "conclusion": "success"}, {"status": "in_progress"}):
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        gh.workflow_run_list = [
+            {**rust, "id": 3, "status": "completed", "conclusion": "failure"},
+            {**rust, "id": 4, **later},
+            {**hygiene, "id": 5, "status": "completed", "conclusion": "success"},
+        ]
+        sweep(gh, REQUIRED, "run")
+        assert gh.posted[-1][1] == "success", later
+    # A cancelled newer run supersedes nothing; unreadable runs keep the failure.
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [
+        {**rust, "id": 3, "status": "completed", "conclusion": "failure"},
+        {**rust, "id": 4, "status": "completed", "conclusion": "cancelled"},
+    ]
+    sweep(gh, REQUIRED, "run")
+    gh.workflow_run_fail = True
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+    # The Gate's own pull_request_target runs are not tier 1.
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [
+        {"path": ".github/workflows/gate.yml", "event": "pull_request_target", "id": 6,
+         "status": "completed", "conclusion": "failure"},
+    ]
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][1] == "success"
+
+
+def test_the_sweep_re_checks_a_ready_prs_tier1_failure() -> None:
+    """The maintainer route stuck on a tier-1 failure that a re-run cleared is re-judged too."""
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.gates[SHA] = f"`{LABEL}`: `hygiene` concluded failure"
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][1:] == ("success", OVERRIDE_SUCCESS)
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.gates[SHA] = f"`{LABEL}`: only a maintainer may add it"  # its events re-judge the rest
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+
+
 def test_the_sweep_leaves_an_uncomputed_mergeable_for_the_next_sweep() -> None:
     gh = FakeGitHub()
     gh.gates[SHA] = AUTO_SUCCESS
