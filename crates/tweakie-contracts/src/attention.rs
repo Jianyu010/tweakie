@@ -18,6 +18,9 @@ pub struct AttentionClip {
     /// Dense and sparse frames of the before part, oldest first.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
+    /// Set by the Runtime, never the Recorder: a post tail before the follow-up turn's hunt (so
+    /// Attention sees it), or a return tail after this turn's hunt started (sent beside the
+    /// bundle, not re-hunted). ADR-0003, spec §5.
     pub tail: Option<AttentionTail>,
     pub issues: Vec<Issue>,
 }

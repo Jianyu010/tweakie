@@ -74,14 +74,18 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 - **Post tail**: if the user is still in Tweakie when the grace ends, the ask is sent without a
   tail. The first time focus leaves Tweakie after that, the Recorder records a 1.5 s tail, which
   is attached to the next follow-up turn of that conversation and dropped with it otherwise.
-- **The grace is hidden**: everything that does not need the tail starts at submit: opening the
-  agent session, the sensors, Attention on the before part, the prompt. At 0.75 s only the send
-  is left. An ask a user is watching never waits on the Recorder beyond the grace.
+- **The grace is hidden**: the hunt and the agent session start at submit, alongside the grace.
+  The question is sent once both the bundle is ready and the tail is settled, so the grace adds
+  latency only when the hunt finishes in under 0.75 s; the Quick lane takes about 1–2 s. An ask a
+  user is watching never waits on the Recorder beyond the grace.
 - **Only one tail per submit**: the first leave counts; each submit starts again.
 - **Who decides**: the Recorder records and selects nothing. The Runtime owns the grace and the
-  tail timing. Hunter's Attention picks the frames that reach the model (3–6) and renders the
-  events as text, with the before part and the return labelled apart: the return window is where
-  the user went *after* asking, not necessarily what they asked about.
+  tail timing, and sets the tail on the clip. Hunter's Attention picks the frames of the before
+  part that reach the model (3–6) and renders the events as text; it also sees a post tail, which
+  is on the clip before the next turn's hunt starts. A return tail arrives while the hunt runs, so
+  it is not re-hunted: the turn carries it beside the bundle and the Agent Bridge renders it as
+  its own labelled block. Either way the return window is labelled as where the user went *after*
+  asking, not necessarily what they asked about.
 
 **Privacy**
 
@@ -110,7 +114,7 @@ windows. The buffer is never written to disk."
 
 - Attention can resolve "this" from what the user did, not only from where focus ended up, and
   can check its guess against where the user went back to.
-- Every watched ask pays the 0.75 s grace unless work started at submit hides it; that needs a
+- A watched ask pays the 0.75 s grace only when its hunt is faster than that; that needs a
   measurement once the Runtime runs it. If it shows, the grace is the first thing to shorten.
 - The return window is logged even when it comes too late for the ask it follows. Comparing it
   with the referent Attention chose gives a local, on-device measure of attention accuracy.

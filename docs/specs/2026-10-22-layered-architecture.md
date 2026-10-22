@@ -167,16 +167,22 @@ ActionOutcome::NeedsConfirmation(ticket)
 
 1. A trigger fires. The Runtime takes `Recorder::snapshot` *before* any Tweakie UI appears, then
    shows the panel.
-2. The user submits a question. The Runtime starts everything that does not need a tail: it opens
-   or continues an `AgentSession`, picks a lane (§7) and calls `Hunter::hunt` on the clip
-   (Attention → Strategist → Executor → Assembler).
-3. The tail (ADR-0003). If focus leaves Tweakie within 0.75 s of submit, the Runtime calls
-   `Recorder::tail` (1.5 s from leaving) and sends it with the question as the return tail;
-   otherwise it sends at 0.75 s without one, and records the first later leave as a post tail for
-   the next follow-up turn. The question goes out with the bundle and any return tail.
-4. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
+2. The user submits a question. The Runtime opens or continues an `AgentSession`, picks a lane
+   (§7) and calls `Hunter::hunt` on the clip (Attention → Strategist → Executor → Assembler), all
+   at once. The clip carries a post tail from the previous turn, if any, so Attention sees it.
+3. At the same time the Runtime settles the tail (ADR-0003): if focus leaves Tweakie within
+   0.75 s of submit, it calls `Recorder::tail` (1.5 s from leaving) and sets the result as the
+   clip's return tail; otherwise there is none, and the first later leave is recorded as a post
+   tail for the next follow-up turn.
+4. The question is sent once **both** the bundle is ready and the tail is settled (the grace
+   passed with no leave, or the tail was recorded). The grace runs alongside the hunt, so in the
+   Quick lane (about 1–2 s) and the Deep lane it adds no wait. The hunt does not wait for a return
+   tail and Attention is not re-run: the turn carries the return tail beside the bundle, and the
+   Agent Bridge renders it as its own labelled block, "where the user went after asking" (the
+   focus target as text plus the tail's last frame).
+5. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
    Tweaker, each with what is left of the session budget.
-5. On `Done` the Runtime saves the turn (question, answer, text description of the context; never
+6. On `Done` the Runtime saves the turn (question, answer, text description of the context; never
    pixels) to the Store.
 
 ## 6. Rules
@@ -268,5 +274,3 @@ reaches parity.
 - Which engines to wrap first for the Tweaker ladder, and their licences (avoid AGPL perception
   bundles).
 - Windows equivalents for the Recorder's event track and for background acting.
-- How a return tail reaches the agent once the hunt has started on the before part: re-run
-  Attention with it, or attach it to the bundle as its own labelled evidence (ADR-0003).
