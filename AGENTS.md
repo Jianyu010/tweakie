@@ -224,9 +224,10 @@ platform evidence comes from the author (§10, ADR-0005).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`
   (the scripts tests and the layer and facade check).
-- `rust.yml` — on PRs and pushes that touch `Cargo.*` or `crates/**`: `cargo fmt --check`, clippy
-  with `-D warnings` and `cargo test` on Linux (without `tweakie-app`, which needs GTK there), and
-  clippy for the Windows and macOS targets (type-check only; `tweakie-app` only for Windows).
+- `rust.yml` — on PRs (drafts skipped) and pushes that touch `Cargo.*` or `crates/**`:
+  `cargo fmt --check`, clippy with `-D warnings` and `cargo test` on Linux (without `tweakie-app`,
+  which needs GTK there), and clippy for the Windows and macOS targets (type-check only;
+  `tweakie-app` only for Windows).
 - `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue and a Conventional Commit
   title. Reproduce locally with `make hygiene`.
 - `label-lint.yml` — issue labels must meet `LABELING.md` (>=1 `type/*` and `source/*`, exactly
