@@ -92,6 +92,8 @@ REVIEW_CLEAN = "**Verdict: ✅ no blocking findings.**"
 # Authors whose PRs the gate dispatches the review for (the reviewer's own rule in PPMA).
 TRUSTED_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 TIER1_CONCLUDED = re.compile(r"`[^`]+` concluded ")  # tier1_problems' failed-run wording
+# The end of every tier-1 failure the gate posts (revoke's, and guard's on a base change).
+TIER1_FAILED = "; fix it and push"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 
 
@@ -850,7 +852,7 @@ SWEEP_SLOT_S = 900  # the schedule's interval; the starting PR moves on by one e
 
 
 def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP_BUDGET_S) -> None:
-    """Re-evaluate every open PR whose ``merge-gate`` the automatic route posted.
+    """Re-evaluate every open PR whose ``merge-gate`` the automatic route or a tier-1 failure set.
 
     A PR comment or a thread change that runs no trusted main code still needs a fallback, so a
     scheduled sweep catches it. The sweep never waits for ``mergeable``, starts no PR after
@@ -873,7 +875,13 @@ def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP
             if LABEL in {label["name"] for label in pull.get("labels", [])}:
                 continue  # the maintainer route's gate; its events re-judge it
             description = gh.gate_description(pull["head"]["sha"])
-            if description == AUTO_SUCCESS or description.startswith(AUTO_PENDING):
+            # A tier-1 failure is re-judged too: one posted while the head's workflow runs could
+            # not be read may have been superseded. auto keeps it while tier 1 still fails.
+            if (
+                description == AUTO_SUCCESS
+                or description.startswith(AUTO_PENDING)
+                or description.endswith(TIER1_FAILED)
+            ):
                 auto(gh, int(pull["number"]), required, run_url, wait=False)
     except BudgetSpent as spent:
         print(f"auto: sweep time is up before {spent}; #{pull['number']} and later left over")
@@ -967,7 +975,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
             # check is complete before revoke runs, so reading it now puts the failure back on top.
             failed = [p for p in tier1_problems(gh.check_runs(sha), required) if "concluded" in p]
             if failed:
-                gh.status(sha, "failure", f"{failed[0]}; fix it and push", run_url)
+                gh.status(sha, "failure", f"{failed[0]}{TIER1_FAILED}", run_url)
         return False
     if action in ("synchronize", "reopened"):
         gh.status(sha, "pending", WAITING)
@@ -1021,7 +1029,7 @@ def revoke(
     gh.status(
         sha,
         "failure",
-        f"{workflow} concluded {conclusion}; fix it and push",
+        f"{workflow} concluded {conclusion}{TIER1_FAILED}",
         run_url,
     )
 

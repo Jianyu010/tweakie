@@ -758,6 +758,21 @@ def test_the_sweep_re_checks_only_what_the_automatic_route_posted() -> None:
     assert gh.posted[-1][1] == "success"
 
 
+def test_the_sweep_re_checks_a_tier1_failure() -> None:
+    """A failure posted while the runs could not be read must not stick once tier 1 passes."""
+    for failed in ("PR hygiene concluded failure; fix it and push",  # revoke
+                   "`hygiene` concluded failure; fix it and push"):  # guard, on a base change
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        sweep(gh, REQUIRED, "run")
+        assert gh.posted[-1][1] == "success"
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
+        sweep(gh, REQUIRED, "run")
+        assert gh.posted == []  # still failing: the failure stays
+
+
 def test_the_sweep_leaves_an_uncomputed_mergeable_for_the_next_sweep() -> None:
     gh = FakeGitHub()
     gh.gates[SHA] = AUTO_SUCCESS
