@@ -4239,10 +4239,10 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tweakie-agent-bridge",
- "tweakie-contracts",
  "tweakie-driver",
  "tweakie-driver-macos",
  "tweakie-driver-windows",
+ "tweakie-runtime",
  "tweakie-store",
  "tweakie-tools",
  "window-vibrancy",
@@ -4297,6 +4297,16 @@ dependencies = [
  "tweakie-driver-macos",
  "tweakie-driver-windows",
  "tweakie-tools",
+]
+
+[[package]]
+name = "tweakie-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tweakie-agent-bridge",
+ "tweakie-contracts",
+ "tweakie-store",
 ]
 
 [[package]]

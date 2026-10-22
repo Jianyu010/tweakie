@@ -7,7 +7,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
-mod session;
 mod settings;
 
 use std::path::PathBuf;
@@ -21,9 +20,9 @@ use tauri::{
 };
 use tweakie_agent_bridge::api::{AgentProvider, AnthropicProvider, ProxySettings};
 use tweakie_driver::{HotKeyId, OsDriver};
+use tweakie_runtime::api::Session;
 use tweakie_store::api::ConversationStore;
 
-use crate::session::Session;
 use crate::settings::Settings;
 
 pub const PANEL: &str = "panel";

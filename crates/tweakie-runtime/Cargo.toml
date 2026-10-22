@@ -1,0 +1,16 @@
+[package]
+name = "tweakie-runtime"
+description = "L4 session runtime: runs one ask end to end; today the ask panel's session model."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tweakie-agent-bridge.workspace = true
+tweakie-contracts.workspace = true
+tweakie-store.workspace = true
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

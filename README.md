@@ -106,7 +106,7 @@ crates/                   # Rust workspace, layered (ARCHITECTURE.md §7): tweak
                           #   tweakie-contracts, tweakie-driver (OsDriver trait), tweakie-tools,
                           #   tweakie-driver-{macos,windows}, tweakie-store (history),
                           #   tweakie-probe, tweakie-agent-bridge (model backends),
-                          #   tweakie-app (Tauri shell, ui/)
+                          #   tweakie-runtime (the panel session), tweakie-app (Tauri shell, ui/)
 docs/idea.md              # product idea and roadmap
 docs/windows-driver.md    # guide for implementing the Windows driver
 ```
