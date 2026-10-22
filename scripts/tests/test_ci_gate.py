@@ -510,8 +510,9 @@ def test_hold_draft_and_conflicts_close_the_route() -> None:
 def test_revoke_skips_a_run_a_newer_run_of_its_workflow_replaced() -> None:
     """An old failed run finishing after its re-run must not re-fail the gate auto greened."""
     hygiene = {"path": ".github/workflows/hygiene.yml", "event": "pull_request"}
+    done = {"status": "completed", "conclusion": "success"}
     gh = FakeGitHub()
-    gh.workflow_run_list = [{**hygiene, "id": 10}, {**hygiene, "id": 11}]
+    gh.workflow_run_list = [{**hygiene, "id": 10}, {**hygiene, "id": 11, **done}]
     revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
     assert gh.posted == []
     # The newest run's failure stands, and so does one from another workflow or trigger.
@@ -519,14 +520,18 @@ def test_revoke_skips_a_run_a_newer_run_of_its_workflow_replaced() -> None:
     gh.workflow_run_list += [{**hygiene, "id": 12, "event": "push"}]
     revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
     assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
-    # A newer run that was cancelled or skipped carries no verdict, so it replaces nothing; one
-    # still running does.
+    # Only a newer run that passed replaces the failure: one that was cancelled or skipped carries
+    # no verdict, and one still running may yet be cancelled (its success re-greens the gate).
     gh = FakeGitHub()
-    for later, posted in (("cancelled", 1), ("skipped", 1), (None, 0)):
+    for later in ("cancelled", "skipped", "failure", None):
         gh.posted.clear()
-        gh.workflow_run_list = [{**hygiene, "id": 10}, {**hygiene, "id": 11, "conclusion": later}]
+        gh.workflow_run_list = [
+            {**hygiene, "id": 10},
+            {**hygiene, "id": 11, "status": "completed" if later else "in_progress",
+             "conclusion": later},
+        ]
         revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
-        assert len(gh.posted) == posted, later
+        assert len(gh.posted) == 1, later
     # Without the runs (a failed lookup, or no run id) the failure stands: fail closed.
     gh = FakeGitHub()
     gh.workflow_run_fail = True
@@ -783,8 +788,11 @@ def test_the_sweep_keeps_a_tier1_failure_no_required_check_shows() -> None:
     gh.workflow_run_list = [{**rust, "id": 3, "status": "completed", "conclusion": "startup_failure"}]
     sweep(gh, REQUIRED, "run")
     assert gh.posted == []
-    # Superseded by a passing (or running) run of the same workflow: re-judged.
-    for later in ({"status": "completed", "conclusion": "success"}, {"status": "in_progress"}):
+    # Superseded by a run of the same workflow that passed: re-judged. One still queued or
+    # running has no verdict yet, so the failure stays until it passes.
+    for later, posted in (({"status": "completed", "conclusion": "success"}, True),
+                          ({"status": "in_progress", "conclusion": None}, False),
+                          ({"status": "queued"}, False)):
         gh = FakeGitHub()
         gh.gates[SHA] = failed
         gh.workflow_run_list = [
@@ -793,7 +801,7 @@ def test_the_sweep_keeps_a_tier1_failure_no_required_check_shows() -> None:
             {**hygiene, "id": 5, "status": "completed", "conclusion": "success"},
         ]
         sweep(gh, REQUIRED, "run")
-        assert gh.posted[-1][1] == "success", later
+        assert (gh.posted[-1][1] == "success" if posted else gh.posted == []), later
     # A cancelled newer run supersedes nothing; unreadable runs keep the failure.
     gh = FakeGitHub()
     gh.gates[SHA] = failed

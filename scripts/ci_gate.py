@@ -1022,8 +1022,8 @@ def revoke(
 ) -> None:
     """Reset ``merge-gate`` on ``sha`` while a tier-1 run there runs or after it failed.
 
-    A failed run (``run_id``) that a newer run of the same workflow and event on ``sha`` has
-    replaced is left alone: tier 1 judges the newer one, and ``auto`` may already have posted
+    A failed run (``run_id``) that a newer passing run of the same workflow and event on ``sha``
+    has replaced is left alone: tier 1 judges the newer one, and ``auto`` may already have posted
     success. If the runs cannot be read, the failure stands.
     """
     if conclusion == "success" or conclusion in NO_VERDICT:
@@ -1043,11 +1043,12 @@ def revoke(
 
 
 def tier1_workflow_failed(gh: GitHub, sha: str) -> bool:
-    """Whether the latest ``pull_request`` run of some workflow on ``sha`` ended without success.
+    """Whether the latest ``pull_request`` run of some workflow on ``sha`` has not passed.
 
     These are the runs ``revoke`` reacts to; their conclusion covers every job, also one outside
     the required checks, and a workflow that failed to start. Runs that carry no verdict are left
-    out, and one still running has not failed. True when the runs cannot be read.
+    out. A latest run still queued or running counts as not passed: it has no verdict yet, and
+    its success re-judges the gate anyway. True when the runs cannot be read.
     """
     try:
         runs = gh.workflow_runs(sha)
@@ -1061,17 +1062,15 @@ def tier1_workflow_failed(gh: GitHub, sha: str) -> bool:
         key = run.get("path")
         if key not in latest or int(run.get("id") or 0) > int(latest[key].get("id") or 0):
             latest[key] = run
-    return any(
-        run.get("status") == "completed" and run.get("conclusion") != "success"
-        for run in latest.values()
-    )
+    return any(run.get("conclusion") != "success" for run in latest.values())
 
 
 def _superseded(gh: GitHub, sha: str, run_id: int) -> bool:
     """Whether a newer run of the same workflow and event as run ``run_id`` exists on ``sha``.
 
-    A newer run that was cancelled or skipped carries no verdict (tier 1 leaves it out too), so
-    it replaces nothing; one still running does.
+    Only a newer run that passed counts. One that was cancelled or skipped carries no verdict
+    (tier 1 leaves it out too), and one still running may yet be: the failure stands until it
+    passes, and its success re-judges the gate.
     """
     try:
         runs = gh.workflow_runs(sha)
@@ -1081,7 +1080,7 @@ def _superseded(gh: GitHub, sha: str, run_id: int) -> bool:
     mine = next((r for r in runs if r.get("id") == run_id), None)
     return mine is not None and any(
         int(r.get("id") or 0) > run_id
-        and r.get("conclusion") not in NO_VERDICT
+        and r.get("conclusion") == "success"
         and (r.get("path"), r.get("event")) == (mine.get("path"), mine.get("event"))
         for r in runs
     )
