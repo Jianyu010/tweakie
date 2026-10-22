@@ -72,9 +72,15 @@ _NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 def parse_protected(text: str, source: str) -> frozenset[int]:
     """The issue numbers in a protected list: one per line, ``#`` starts a comment. A line that
-    is not a number fails the check: a broken list must not quietly protect nothing."""
+    is not a number fails the check: a broken list must not quietly protect nothing. So does
+    ``#82``, which would otherwise read as a comment and protect nothing."""
     numbers = set()
     for lineno, line in enumerate(text.splitlines(), 1):
+        if re.match(r"\s*#\s*\d", line):
+            raise SystemExit(
+                f"hygiene: {source}:{lineno}: write the issue number without `#` (a leading `#` "
+                "starts a comment)"
+            )
         entry = line.split("#", 1)[0].strip()
         if not entry:
             continue
@@ -160,8 +166,9 @@ def check(
     the PR removes from the list; ``repo``: this repository's owner/name."""
     protected = protected_issues() if protected is None else protected
     report = Report()
-    links = (int(m.group(3)) for m in ISSUE_LINK.finditer(body or ""))
-    if not any(n not in protected for n in links):
+    # Any issue link counts except one to our own protected issue (another repo's #81 counts).
+    links = ISSUE_LINK.finditer(body or "")
+    if not any(int(m.group(3)) not in protected or not _ours(m, repo) for m in links):
         report.errors.append(
             "The PR body links no issue. Add `Closes #n` (or `Part of #n`): issue first, PR next."
             + (" A link to a protected issue does not count." if protected else "")

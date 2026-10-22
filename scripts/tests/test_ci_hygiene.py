@@ -136,6 +136,8 @@ def test_a_missing_or_broken_protected_list_fails_closed(tmp_path) -> None:
         protected_issues(tmp_path / "missing.txt")
     with pytest.raises(SystemExit, match=r"list:2: '81, 82' is not an issue number"):
         parse_protected("7\n81, 82\n", "list")
+    with pytest.raises(SystemExit, match="list:2: write the issue number without `#`"):
+        parse_protected("# a comment\n#82\n", "list")
 
 
 def test_the_base_list_is_enforced_and_the_pr_can_only_add(tmp_path) -> None:
@@ -189,3 +191,9 @@ def test_this_repos_full_reference_still_counts() -> None:
     errors = check(GOOD_TITLE, body, [], PROTECTED, repo="Jianyu010/tweakie").errors
     assert any("would close #81" in e for e in errors)
 
+
+
+def test_another_repos_issue_with_a_protected_number_is_an_issue_link() -> None:
+    body = "Closes other/repo#81"
+    assert check(GOOD_TITLE, body, [], PROTECTED, repo="Jianyu010/tweakie").errors == []
+    assert any("links no issue" in e for e in check(GOOD_TITLE, body, [], PROTECTED).errors)

@@ -45,8 +45,11 @@ jobs:
               core.setFailed(`cannot read ${path} on the default branch: ${e.message}`);
               return;
             }
-            const entries = text.split('\n').map(l => l.split('#')[0].trim()).filter(Boolean);
-            const bad = entries.filter(e => !/^\d+$/.test(e));
+            const lines = text.split('\n');
+            const entries = lines.map(l => l.split('#')[0].trim()).filter(Boolean);
+            // `#82` would read as a comment and protect nothing: reject it, as hygiene does.
+            const bad = entries.filter(e => !/^\d+$/.test(e))
+              .concat(lines.filter(l => /^\s*#\s*\d/.test(l)).map(l => l.trim()));
             if (bad.length) {
               core.setFailed(`${path} has entries that are not issue numbers: ${bad.join(', ')}`);
               return;
