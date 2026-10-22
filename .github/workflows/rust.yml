@@ -79,17 +79,20 @@ jobs:
       # does will need clang-cl here. tweakie-app links, but its resources (icon, manifest) are
       # not compiled, as there is no rc.
       - name: Windows link tools
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           if [ "$(cargo xwin --version 2>/dev/null)" != "cargo-xwin 0.23.1" ]; then
             cargo install cargo-xwin --version 0.23.1 --locked
           fi
+          lld="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$lld" || { echo "rust-lld not found at $lld" >&2; exit 1; }
           mkdir -p "$HOME/.local/bin"
-          ln -sf "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" \
-            "$HOME/.local/bin/lld-link"
+          ln -sf "$lld" "$HOME/.local/bin/lld-link"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # The cold CRT/SDK download happens here, inside the first cargo xwin call.
       - name: Windows link
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           cargo xwin build --workspace --locked --target x86_64-pc-windows-msvc
           cargo xwin test --no-run --workspace --locked --target x86_64-pc-windows-msvc

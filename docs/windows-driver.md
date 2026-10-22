@@ -122,6 +122,10 @@ toolchain's `rust-lld` works):
 ```bash
 rustup target add x86_64-pc-windows-msvc
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-cargo install cargo-xwin --locked
+cargo install cargo-xwin --version 0.23.1 --locked   # the version CI uses
+mkdir -p "$HOME/.local/bin"
+ln -sf "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld" \
+  "$HOME/.local/bin/lld-link"
+export PATH="$HOME/.local/bin:$PATH"
 cargo xwin test --no-run --workspace --target x86_64-pc-windows-msvc
 ```
