@@ -92,16 +92,18 @@ def protected_issues(path: Path = PROTECTED_FILE) -> frozenset[int]:
 
 
 def enforced_protected(
-    base_text: str | None, base: str, tree: Path = PROTECTED_FILE
+    base_text: str | None, base: str, changed: list[str], tree: Path = PROTECTED_FILE
 ) -> tuple[frozenset[int], frozenset[int]]:
     """The issues the check enforces, and the base's issues the PR's copy drops. The base's list
     counts, so a PR cannot lift its own protection; the PR's copy adds to it (and stands alone
-    while the base has none). Neither exists: fail closed."""
+    while the base has none). Neither exists: fail closed. Only a PR that changes the list can
+    drop an entry: a branch that predates an entry the base added has not removed it."""
     if base_text is None and not tree.exists():
         raise SystemExit(f"hygiene: no {PROTECTED_PATH} on {base} or in the tree")
     on_base = parse_protected(base_text, f"{base}:{PROTECTED_PATH}") if base_text else frozenset()
     in_tree = protected_issues(tree) if tree.exists() else frozenset()
-    return on_base | in_tree, on_base - in_tree
+    dropped = on_base - in_tree if PROTECTED_PATH in changed else frozenset()
+    return on_base | in_tree, dropped
 
 
 def base_protected(base: str, pr: int | None) -> str | None:
@@ -294,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         parser.error("give --title/--body, --from-gh, or run in a pull_request workflow")
     changed = _api_files(args.pr) if args.pr is not None else changed_files(base)
-    protected, dropped = enforced_protected(base_protected(base, args.pr), base)
+    protected, dropped = enforced_protected(base_protected(base, args.pr), base, changed)
     report = check(title, body, changed, protected, dropped, os.environ.get("GITHUB_REPOSITORY"))
     in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
     for warning in report.warnings:

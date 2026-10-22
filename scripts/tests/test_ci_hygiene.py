@@ -141,11 +141,18 @@ def test_a_missing_or_broken_protected_list_fails_closed(tmp_path) -> None:
 def test_the_base_list_is_enforced_and_the_pr_can_only_add(tmp_path) -> None:
     tree = tmp_path / "protected.txt"
     tree.write_text("7\n", encoding="utf-8")  # the PR dropped 81 and added 7
-    assert enforced_protected("81\n", "origin/main", tree) == ({81, 7}, {81})
-    assert enforced_protected(None, "origin/main", tree) == ({7}, set())  # no base list yet
-    assert enforced_protected("81\n", "origin/main", tmp_path / "gone.txt") == ({81}, {81})
+    edits = [".github/protected-issues.txt"]
+    assert enforced_protected("81\n", "origin/main", edits, tree) == ({81, 7}, {81})
+    assert enforced_protected(None, "origin/main", edits, tree) == ({7}, set())  # no base list
+    assert enforced_protected("81\n", "origin/main", edits, tmp_path / "gone.txt") == ({81}, {81})
     with pytest.raises(SystemExit, match="no .github/protected-issues.txt"):
-        enforced_protected(None, "origin/main", tmp_path / "gone.txt")
+        enforced_protected(None, "origin/main", edits, tmp_path / "gone.txt")
+
+
+def test_a_branch_that_does_not_touch_the_list_drops_nothing(tmp_path) -> None:
+    tree = tmp_path / "protected.txt"
+    tree.write_text("81\n", encoding="utf-8")  # the branch predates #7 on the base
+    assert enforced_protected("81\n7\n", "origin/main", ["docs/a.md"], tree) == ({81, 7}, set())
 
 
 @pytest.mark.parametrize(

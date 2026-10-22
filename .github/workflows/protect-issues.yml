@@ -83,8 +83,10 @@ jobs:
 
             async function reopen(number, closedBy) {
               // Who closed it, and through what: a PR, a commit, or by hand.
-              const actor = (event === undefined ? closedBy : context.payload.sender?.login)
-                || closedBy || 'someone';
+              // Mention only a real login: a bare `@someone` would ping a stranger.
+              const login = (event === undefined ? closedBy : context.payload.sender?.login)
+                || closedBy;
+              const who = login ? `@${login}` : 'Someone';
               let via = '';
               try {
                 const q = `query($owner: String!, $repo: String!, $number: Int!) {
@@ -103,7 +105,7 @@ jobs:
 
               await github.rest.issues.update({owner, repo, issue_number: number, state: 'open'});
               await github.rest.issues.createComment({owner, repo, issue_number: number, body:
-                `@${actor} closed this issue${via}, so it was reopened: it is protected and must ` +
+                `${who} closed this issue${via}, so it was reopened: it is protected and must ` +
                 'stay open (`.github/protected-issues.txt`). To mention it from a PR or commit, ' +
                 `write \`Refs #${number}\`, never a closing keyword (close/fix/resolve).`});
             }
