@@ -21,7 +21,8 @@ impl Recorder {
     }
 
     /// The `length` after focus left Tweakie at `left_at`, returned once it has been recorded or
-    /// `cancel` fires. `kind` says whether the Runtime sends it with this ask or keeps it for the
+    /// `cancel` fires (the Runtime cancels when focus comes back to Tweakie); a cancelled tail
+    /// keeps what was recorded before. `kind` says whether the Runtime sends it with this ask or keeps it for the
     /// next turn (ADR-0003). It blocks for up to `length`: the Runtime calls it on a blocking task
     /// (`spawn_blocking`), never on an async worker. Nothing is recorded yet: the tail is empty
     /// with an `Unsupported` issue.

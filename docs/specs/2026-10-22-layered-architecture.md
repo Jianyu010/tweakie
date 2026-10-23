@@ -107,8 +107,8 @@ It never decides *what* to do; the agent does.
   of changed frames, at most ~2 fps, on the display under the cursor), a sparse tier (the last ~3
   min, only frames tied to an event) and an event track (the last ~10 min: focus changes, clicks
   with the AX element under them, scrolls, selection and URL changes, dwell per window). Each frame
-  is a downscaled JPEG plus a full-resolution crop around the cursor. It also records the 1.5 s
-  tail after the user leaves Tweakie. It records and selects nothing: the Runtime times the tails,
+  is a downscaled JPEG, plus a full-resolution crop around the cursor on the display under it.
+  It also records the tail after the user leaves Tweakie: 1.5 s, or until focus comes back. It records and selects nothing: the Runtime times the tails,
   Attention picks the frames.
 - **Hunt tools**: a registry of `HuntTool`s, each with an MCP-shaped `ToolManifest`. Families:
   sensors (screenshot, region crop, AX tree, DOM, file read), fetchers (web search, URL fetch with

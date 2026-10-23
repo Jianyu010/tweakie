@@ -69,6 +69,8 @@ pub struct Frame {
     pub tier: FrameTier,
     /// The whole display, downscaled.
     pub jpeg: Vec<u8>,
+    /// `Some` only for the display under the cursor; `None` for other displays and when privacy
+    /// rules drop the frame's detail.
     pub cursor_crop: Option<CursorCrop>,
 }
 

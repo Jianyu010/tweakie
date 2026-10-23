@@ -57,8 +57,9 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 | Sparse | the last ~3 min | only the frames tied to an event: a focus change, a scroll that settled, a click |
 | Events | the last ~10 min | focus changes, clicks with the AX element under them, scrolls, selection and URL changes, dwell per window |
 
-- **Frames**: a downscaled JPEG of the display plus a full-resolution crop around the cursor, so
-  small text stays legible without storing full-resolution frames. A frame is kept only when the
+- **Frames**: a downscaled JPEG of the display plus, on the display under the cursor, a
+  full-resolution crop around the cursor, so small text stays legible without storing
+  full-resolution frames. Frames of other displays carry no crop. A frame is kept only when the
   display changed. Other displays get a frame only when they change, at most one every 2 s; their
   frames sit in the same dense and sparse tiers and count against the same cap and budget. Dense frames age into the
   sparse tier only if an event is tied to them; the rest are dropped. The sparse tier is capped
@@ -87,7 +88,9 @@ on. The event track is the backbone; frames are the evidence for what accessibil
   The question is sent once both the bundle is ready and the tail is settled, so the grace adds
   latency only when the hunt finishes in under 0.75 s; the Quick lane takes about 1–2 s. An ask a
   user is watching never waits on the Recorder beyond the grace.
-- **Only one tail per submit**: the first leave counts; each submit starts again.
+- **Only one tail per submit**: the first leave counts; each submit starts again. A tail ends
+  early if focus comes back to Tweakie (the Runtime cancels it): it keeps what was recorded
+  before the return, its last frame is the last one before it, and a return tail is sent at once.
 - **Who decides**: the Recorder records and selects nothing. The Runtime owns the grace and the
   tail timing, and sets the tail on the clip. Hunter's Attention picks the frames of the before
   part that reach the model (3–6) and renders the events as text; it also sees a post tail, which
