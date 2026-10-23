@@ -1,8 +1,8 @@
 //! Windows implementation of [`tweakie_driver::OsDriver`] (issue #5).
 //!
-//! Implemented today: the focused app and cursor, UI Automation selection and browser URL,
-//! Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`) and Credential Manager
-//! secrets (`credential`). `ui_tree`, `perform` and `request_permission` still return
+//! Implemented today: the focused app and cursor, UI Automation selection, browser URL and the
+//! UI tree, Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`) and Credential
+//! Manager secrets (`credential`). `perform` and `request_permission` still return
 //! [`DriverError::Unsupported`]; the comments below name the Windows API to start from.
 //!
 //! Any thread may call any method. UI Automation runs on its own COM worker thread, WinRT is
@@ -104,11 +104,11 @@ impl OsDriver for WindowsDriver {
         screenshot::screenshot(request)
     }
 
-    // UIA from the foreground window's element (ElementFromHandle) with a cache request and
-    // the ControlView walker; map UIA control types to UiRole. Run UIA on a dedicated
-    // MTA thread so calls from any thread work.
-    fn ui_tree(&self, _request: &UiTreeRequest) -> Result<UiNode> {
-        Err(todo("ui_tree"))
+    // UIA from the foreground window's element (ElementFromHandle), then the ControlView's direct
+    // children per node; UIA control types map to UiRole. Runs on the shared MTA worker, so every
+    // caller thread may use it.
+    fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
+        self.uia.ui_tree(*request)
     }
 
     // SendInput for mouse and keyboard (KEYEVENTF_UNICODE for TypeText). Not needed for the

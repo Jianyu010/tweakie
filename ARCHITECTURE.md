@@ -210,4 +210,5 @@ inference and engines are not on this path yet.
   also offers a read-only “Test connection” probe of the provider's models endpoint.
 - **Windows driver.** The ask flow is implemented: secret storage, the global hotkey, the focused
   app, the cursor, UI Automation selection and browser URL, and Windows.Graphics.Capture
-  screenshots with Tweakie's own windows excluded. `ui_tree` and `perform` remain `Unsupported`.
+  screenshots with Tweakie's own windows excluded. The UI Automation tree (`ui_tree`) is
+  implemented for the Tool API; `perform` and `request_permission` remain `Unsupported`.

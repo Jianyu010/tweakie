@@ -9,10 +9,10 @@ use std::mem::size_of;
 use std::sync::Once;
 
 use tweakie_driver::{CursorPosition, DisplayId, DriverError, Result};
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint,
+    MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -89,6 +89,13 @@ pub(crate) fn monitor_rect(display: Option<DisplayId>) -> Option<(HMONITOR, RECT
     // SAFETY: the primary monitor always exists in an interactive session.
     let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     monitor_info(monitor).map(|info| (monitor, info.rcMonitor))
+}
+
+/// The full rect of the monitor that contains `window` (the nearest one when it straddles two).
+pub(crate) fn window_monitor_rect(window: HWND) -> Option<RECT> {
+    // SAFETY: a plain window-to-monitor lookup; no borrowed state.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    monitor_info(monitor).map(|info| info.rcMonitor)
 }
 
 /// The monitor's full rect in physical pixels (`rcMonitor`, not the work area).
