@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 /// `scripts/ci_usecases.py` rejects `tier = "manual"` in a `case.toml`.
 pub const TIERS: [&str; 3] = ["nightly", "weekly", "biweekly"];
 
+/// The most one attempt may take; also the bound in scripts/ci_usecases.py.
+pub const MAX_BUDGET_MINUTES: f64 = 60.0;
+
 /// Every field is read so `deny_unknown_fields` holds the same schema as `scripts/ci_usecases.py`;
 /// the runner itself uses only some of them.
 #[allow(dead_code)]
@@ -176,8 +179,13 @@ pub fn load(root: &Path) -> Result<Vec<Case>, String> {
                 toml::from_str(&case_text).map_err(|e| format!("{}: {e}", case_path.display()))?;
             // The offline check enforces these too; the runner repeats them so a tree loaded with
             // --tree that skipped `make check` can neither panic nor pass everything.
-            numbers(&file).map_err(|e| format!("{}: {e}", case_path.display()))?;
-            let hash = case_hash(&case_dir, &case_text, &scen_text, &file)?;
+            // Only a case that can run is held to the runtime ranges and must have its fixtures,
+            // as in scripts/ci_usecases.py: a documented or retired draft never stops a run.
+            let runnable = matches!(file.status.as_str(), "probation" | "active" | "quarantined");
+            if runnable {
+                numbers(&file).map_err(|e| format!("{}: {e}", case_path.display()))?;
+            }
+            let hash = case_hash(&case_dir, &case_text, &scen_text, &file, runnable)?;
             cases.push(Case {
                 scenario: scenario.id.clone(),
                 dir: case_dir,
@@ -193,8 +201,13 @@ pub fn load(root: &Path) -> Result<Vec<Case>, String> {
 /// The numeric ranges scripts/ci_usecases.py checks: a NaN `min_score` would pass every answer,
 /// and an out-of-range `wait` would panic `Duration::from_secs_f64`.
 fn numbers(file: &CaseFile) -> Result<(), String> {
-    if !(file.budget_minutes.is_finite() && file.budget_minutes > 0.0) {
-        return Err("`budget_minutes` must be a positive number".into());
+    if !(file.budget_minutes.is_finite()
+        && file.budget_minutes > 0.0
+        && file.budget_minutes <= MAX_BUDGET_MINUTES)
+    {
+        return Err(format!(
+            "`budget_minutes` must be in (0, {MAX_BUDGET_MINUTES}]"
+        ));
     }
     if let Some(j) = &file.judge
         && !(j.min_score.is_finite() && j.min_score > 0.0 && j.min_score <= 1.0)
@@ -231,6 +244,7 @@ fn case_hash(
     case_text: &str,
     scen_text: &str,
     file: &CaseFile,
+    strict: bool,
 ) -> Result<String, String> {
     let mut named: Vec<&str> = file.fixtures.iter().map(String::as_str).collect();
     named.extend(file.steps.iter().filter_map(|s| match s {
@@ -243,9 +257,13 @@ fn case_hash(
     h.update(case_text.as_bytes());
     h.update(scen_text.as_bytes());
     for name in named {
-        let bytes = fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
         h.update(name.as_bytes());
-        h.update(&bytes);
+        match fs::read(dir.join(name)) {
+            Ok(bytes) => h.update(&bytes),
+            Err(e) if strict => return Err(format!("{name}: {e}")),
+            // A draft may name a fixture not committed yet; its name still goes into the hash.
+            Err(_) => {}
+        }
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -376,6 +394,9 @@ mod tests {
         assert!(numbers(&with("[[steps]]\nwait = 31.0\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = nan\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = 0.8\n")).is_ok());
+        let mut huge = with("");
+        huge.budget_minutes = 1e18;
+        assert!(numbers(&huge).is_err());
     }
 
     #[test]

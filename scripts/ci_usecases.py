@@ -49,6 +49,24 @@ EXPECT = {
 }
 # Twice the summed nightly minutes (one attempt plus its retry) must fit in this many minutes.
 NIGHTLY_MINUTE_BUDGET = 45
+# The most one attempt may take (MAX_BUDGET_MINUTES in crates/tweakie-usecase/src/tree.rs).
+MAX_BUDGET_MINUTES = 60
+
+# Nested values, typed as the runner's structs (crates/tweakie-usecase/src/tree.rs) read them:
+# "str", "bool", "count" (a non-negative integer) or "strs" (a list of strings).
+NESTED: dict[str, dict[str, str]] = {
+    "expect": {
+        "front_app": "str",
+        "timeline_in_order": "strs",
+        "earlier_screens_at_least": "count",
+        "last_earlier_screen": "strs",
+        "capture_issues": "str",
+        "screenshot": "bool",
+        "history_clean": "bool",
+    },
+    "judge": {"required_facts": "strs", "forbidden_claims": "strs"},
+    "setup": {"recent_activity": "bool"},
+}
 
 SCENARIO_KEYS = {
     "id": True,
@@ -154,6 +172,9 @@ def check_scenario(s: Scenario) -> list[str]:
         for k in ("id", "title", "goal", "family", "owner", "status", "floor")
         if k in d and not isinstance(d[k], str)
     ]
+    issue = d.get("feature_issue")
+    if issue is not None and (not isinstance(issue, int) or isinstance(issue, bool) or issue < 1):
+        wrong.append(f"{where}: `feature_issue` must be an issue number")
     if wrong:
         return out + wrong
     if d.get("id") != s.path.name or not SLUG.match(str(d.get("id", ""))):
@@ -200,6 +221,13 @@ def shapes(where: str, d: dict) -> list[str]:
         if key in d and (not isinstance(d[key], kinds) or isinstance(d[key], bool)):
             names = " or ".join({dict: "a table", list: "a list"}.get(k, k.__name__) for k in kinds)
             out.append(f"{where}: `{key}` must be {names}")
+    for table, fields in NESTED.items():
+        values = d.get(table)
+        if not isinstance(values, dict):
+            continue
+        for name, kind in fields.items():
+            if name in values and not nested_ok(values[name], kind):
+                out.append(f"{where}: `{table}.{name}` must be {NESTED_WORDS[kind]}")
     steps = d.get("steps")
     if isinstance(steps, list) and not all(isinstance(s, dict) for s in steps):
         out.append(f"{where}: every `[[steps]]` entry must be a table")
@@ -208,6 +236,24 @@ def shapes(where: str, d: dict) -> list[str]:
         if isinstance(values, list) and not all(isinstance(v, str) for v in values):
             out.append(f"{where}: `{name}` must list strings")
     return out
+
+
+NESTED_WORDS = {
+    "str": "a string",
+    "bool": "true or false",
+    "count": "a whole number, 0 or more",
+    "strs": "a list of strings",
+}
+
+
+def nested_ok(value: object, kind: str) -> bool:
+    if kind == "str":
+        return isinstance(value, str)
+    if kind == "bool":
+        return isinstance(value, bool)
+    if kind == "count":
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
 def check_case(c: Case) -> list[str]:
@@ -246,8 +292,12 @@ def check_case(c: Case) -> list[str]:
     if not isinstance(repeats, int) or repeats < 1:
         out.append(f"{where}: `repeats` must be a positive integer")
     minutes = d.get("budget_minutes")
-    if not isinstance(minutes, (int, float)) or not math.isfinite(minutes) or minutes <= 0:
-        out.append(f"{where}: `budget_minutes` must be a positive number")
+    if (
+        not isinstance(minutes, (int, float))
+        or not math.isfinite(minutes)
+        or not 0 < minutes <= MAX_BUDGET_MINUTES
+    ):
+        out.append(f"{where}: `budget_minutes` must be in (0, {MAX_BUDGET_MINUTES}]")
     setup = d.get("setup", {})
     if not isinstance(setup, dict) or set(setup) - {"recent_activity"}:
         out.append(f"{where}: `setup` takes only `recent_activity`")

@@ -78,7 +78,10 @@ pub fn parse(reply: &str) -> Result<Score, String> {
     let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
         return Err(format!("no JSON in the judge's reply: {reply}"));
     };
-    let score: Score = serde_json::from_str(&reply[start..=end])
+    let Some(json) = reply.get(start..=end).filter(|_| start <= end) else {
+        return Err(format!("no JSON in the judge's reply: {reply}"));
+    };
+    let score: Score = serde_json::from_str(json)
         .map_err(|e| format!("the judge's JSON does not parse ({e}): {reply}"))?;
     if !(0.0..=1.0).contains(&score.score) {
         return Err(format!(
@@ -140,6 +143,10 @@ mod tests {
         .unwrap();
         assert_eq!(s.score, 1.0);
         assert!(parse("no json here").is_err());
+        assert!(
+            parse("} nope {").is_err(),
+            "a closing brace before the opening one"
+        );
         assert!(parse("{\"score\": 3}").is_err(), "a score outside [0, 1]");
     }
 }

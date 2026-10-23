@@ -136,10 +136,24 @@ def test_wrong_shapes_are_reported_not_raised(tmp_path):
 
 def test_budget_must_be_finite(tmp_path):
     found = problems(tree(tmp_path, ("one", case().replace("budget_minutes = 3", "budget_minutes = nan")), ("two", case(id="two"))))
-    assert any("`budget_minutes` must be a positive number" in p for p in found)
+    assert any("`budget_minutes` must be in (0, 60]" in p for p in found)
 
 
 def test_booleans_are_not_numbers(tmp_path):
     bad = case().replace('[[steps]]\nask = "what is this?"', '[[steps]]\nwait = true\n\n[[steps]]\nask = "what is this?"')
     found = problems(tree(tmp_path, ("one", bad), ("two", case(id="two"))))
     assert any("`wait` takes seconds" in p for p in found)
+
+
+def test_nested_values_are_typed_like_the_runner(tmp_path):
+    bad = case().replace('front_app = "Preview"', 'front_app = "Preview"\ntimeline_in_order = "switched to Preview"\nscreenshot = "yes"')
+    bad = bad.replace("recent_activity = true", 'recent_activity = "yes"')
+    found = problems(tree(tmp_path, ("one", bad), ("two", case(id="two"))))
+    assert any("`expect.timeline_in_order` must be a list of strings" in p for p in found)
+    assert any("`expect.screenshot` must be true or false" in p for p in found)
+    assert any("`setup.recent_activity` must be true or false" in p for p in found)
+
+
+def test_budget_has_an_upper_bound(tmp_path):
+    found = problems(tree(tmp_path, ("one", case(minutes=61)), ("two", case(id="two"))))
+    assert any("`budget_minutes` must be in (0, 60]" in p for p in found)
