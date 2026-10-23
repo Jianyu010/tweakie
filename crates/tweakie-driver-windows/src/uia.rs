@@ -376,6 +376,9 @@ fn scan(automation: &IUIAutomation, window: HWND) -> Result<Option<String>> {
             format!("could not build a UIA condition: {error}"),
         )
     })?;
+    // FindAll returns the window's Edit controls in one provider call; the 256-element cap below
+    // bounds the per-control property reads, not the provider's enumeration. A TreeWalker cap
+    // would stop earlier but can skip the omnibox when web content precedes the browser UI.
     let edits = unsafe { root.FindAll(TreeScope_Descendants, &condition) }.map_err(|error| {
         os(
             "browser_url",

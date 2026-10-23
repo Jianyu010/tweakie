@@ -85,8 +85,9 @@ worker handle to be dropped; the next call starts a fresh one.
   search boxes. Chromium builds its accessibility tree lazily, so the scan retries after 200 ms and
   400 ms; Firefox is best-effort and may return `Ok(None)`. Never fabricate a URL.
 - Work is bounded: geometry is read first, the top half is scanned and a second pass covers bottom
-  address bars only when the first finds nothing, at most 256 controls and 16 candidates are
-  inspected, address-bar values are capped at 8192 characters (not bytes), and selected text is
+  address bars only when the first finds nothing. UIA returns the window's Edit controls in one
+  provider call; the scan reads properties for at most 256 of them and ranks at most 16 candidates.
+  Address-bar values are capped at 8192 characters (not bytes), and selected text is
   capped at 16 KiB. Requests are served one at a time, so a caller's timeout covers only its own
   request, not time queued behind another. A provider that never returns can leave at most one
   replacement worker until it drains; further requests report `UI Automation is busy` instead of
