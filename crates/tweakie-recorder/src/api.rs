@@ -1,31 +1,60 @@
 //! The facade: everything other crates may use from `tweakie-recorder`.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use tweakie_common::Cancel;
 use tweakie_contracts::{AttentionClip, AttentionTail, Issue, TailKind};
+use tweakie_driver::OsDriver;
 
-#[derive(Debug, Default)]
-pub struct Recorder;
+pub use crate::recording::RecorderConfig;
+use crate::recording::Recording;
+
+/// The rolling attention buffer (ADR-0003). Off until [`Recorder::start`]; memory only.
+pub struct Recorder {
+    recording: Recording,
+}
 
 impl Recorder {
-    /// The last `window` of every tier (dense and sparse frames, events), frozen now: the before
-    /// part of an ask. Nothing is
-    /// recorded yet: the clip is empty and carries an `Unsupported` issue.
-    pub fn snapshot(&self, window: Duration) -> AttentionClip {
-        let _ = window;
-        AttentionClip {
-            issues: vec![Issue::unsupported("recorder.snapshot")],
-            ..Default::default()
+    pub fn new(driver: Arc<dyn OsDriver>) -> Self {
+        Self::with_config(driver, RecorderConfig::default())
+    }
+
+    pub fn with_config(driver: Arc<dyn OsDriver>, config: RecorderConfig) -> Self {
+        Self {
+            recording: Recording::new(driver, config),
         }
+    }
+
+    /// Starts recording in the background. Does nothing if it is already recording. What the
+    /// driver cannot do (no click watch, no screen permission) shows up as issues in the
+    /// snapshot; recording goes on with the rest.
+    pub fn start(&self) {
+        self.recording.start();
+    }
+
+    /// Stops recording and forgets everything it had.
+    pub fn stop(&self) {
+        self.recording.stop();
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_running()
+    }
+
+    /// The last `window` of every tier (dense frames, events), frozen now: the before part of an
+    /// ask. Call it before any Tweakie UI appears. When recording is off the clip is empty and
+    /// says so in an issue.
+    pub fn snapshot(&self, window: Duration) -> AttentionClip {
+        self.recording.snapshot(window)
     }
 
     /// The `length` after focus left Tweakie at `left_at`, returned once it has been recorded or
     /// `cancel` fires (the Runtime cancels when focus comes back to Tweakie); a cancelled tail
-    /// keeps what was recorded before. `kind` says whether the Runtime sends it with this ask or keeps it for the
-    /// next turn (ADR-0003). It blocks for up to `length`: the Runtime calls it on a blocking task
-    /// (`spawn_blocking`), never on an async worker. Nothing is recorded yet: the tail is empty
-    /// with an `Unsupported` issue.
+    /// keeps what was recorded before. `kind` says whether the Runtime sends it with this ask or
+    /// keeps it for the next turn (ADR-0003). It blocks for up to `length`: the Runtime calls it
+    /// on a blocking task (`spawn_blocking`), never on an async worker. Not built yet (#100): the
+    /// tail is empty with an `Unsupported` issue.
     pub fn tail(
         &self,
         kind: TailKind,
@@ -48,17 +77,217 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Instant;
+    use tweakie_contracts::{AttentionEventKind, IssueKind};
+    use tweakie_driver::*;
+
+    /// A driver whose screen, focus and pause state the test changes.
+    #[derive(Default)]
+    struct FakeDriver {
+        picture: AtomicU8,
+        app: Mutex<String>,
+        paused: Mutex<Option<PauseReason>>,
+        input: Mutex<Option<InputEventCallback>>,
+    }
+
+    impl FakeDriver {
+        fn click(&self) {
+            let cb = self.input.lock().unwrap().clone().expect("watching");
+            cb(InputEvent::Click {
+                display: DisplayId(1),
+                x: 0.5,
+                y: 0.25,
+                element: Some("AXButton \"Next\"".into()),
+            });
+        }
+    }
+
+    impl OsDriver for FakeDriver {
+        fn platform(&self) -> Platform {
+            Platform::Other
+        }
+        fn permissions(&self) -> Vec<PermissionStatus> {
+            vec![]
+        }
+        fn request_permission(&self, _: Permission) -> Result<()> {
+            Ok(())
+        }
+        fn focused_app(&self) -> Result<FocusedApp> {
+            Ok(FocusedApp {
+                name: Some(self.app.lock().unwrap().clone()),
+                window_title: Some("Doc".into()),
+                pid: Some(1),
+                ..Default::default()
+            })
+        }
+        fn selected_text(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn browser_url(&self, _: &FocusedApp) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn cursor(&self) -> Result<CursorPosition> {
+            Err(DriverError::unsupported("cursor", Platform::Other))
+        }
+        fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
+            assert!(
+                !request.include_cursor,
+                "the cursor is in the event track, not frames"
+            );
+            Ok(Screenshot {
+                jpeg: vec![0xFF, 0xD8, self.picture.load(Ordering::Relaxed)],
+                width: 1,
+                height: 1,
+                display: DisplayId(1),
+            })
+        }
+        fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
+            Err(DriverError::unsupported("ui_tree", Platform::Other))
+        }
+        fn perform(&self, _: &InputAction) -> Result<()> {
+            Ok(())
+        }
+        fn register_hotkey(&self, _: HotKey, _: HotKeyCallback) -> Result<HotKeyId> {
+            Ok(HotKeyId(1))
+        }
+        fn unregister_hotkey(&self, _: HotKeyId) -> Result<()> {
+            Ok(())
+        }
+        fn secret_get(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn secret_set(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn secret_delete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
+            *self.input.lock().unwrap() = Some(on_event);
+            Ok(WatchId(1))
+        }
+        fn capture_pause(&self) -> Result<Option<PauseReason>> {
+            Ok(*self.paused.lock().unwrap())
+        }
+    }
+
+    fn fast() -> RecorderConfig {
+        RecorderConfig {
+            tick: Duration::from_millis(5),
+            frame_interval: Duration::from_millis(5),
+            ..Default::default()
+        }
+    }
+
+    /// Polls `check` until it holds or two seconds pass.
+    fn eventually(mut check: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn window() -> Duration {
+        Duration::from_secs(600)
+    }
 
     #[test]
-    fn snapshot_is_empty_with_a_note() {
-        let clip = Recorder.snapshot(Duration::from_secs(5));
-        assert!(clip.frames.is_empty() && clip.events.is_empty() && clip.tail.is_none());
-        assert_eq!(clip.issues, [Issue::unsupported("recorder.snapshot")]);
+    fn off_by_default_and_says_so() {
+        let r = Recorder::new(Arc::new(FakeDriver::default()));
+        assert!(!r.is_recording());
+        let clip = r.snapshot(window());
+        assert!(clip.frames.is_empty() && clip.events.is_empty());
+        assert_eq!(clip.issues[0].message, "recent activity is off");
+    }
+
+    #[test]
+    fn records_changed_frames_focus_and_clicks() {
+        let driver = Arc::new(FakeDriver::default());
+        *driver.app.lock().unwrap() = "Safari".into();
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
+
+        // The same picture again and again stays one frame; a new picture is a second one.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(r.snapshot(window()).frames.len(), 1);
+        driver.picture.store(1, Ordering::Relaxed);
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 2));
+
+        *driver.app.lock().unwrap() = "Preview".into();
+        driver.click();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            let focus = clip
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, AttentionEventKind::FocusChanged { .. }))
+                .count();
+            let clicked = clip.events.iter().any(|e| {
+                matches!(&e.kind, AttentionEventKind::Click { element: Some(el), .. } if el.contains("Next"))
+            });
+            focus == 2 && clicked
+        }));
+        let clip = r.snapshot(window());
+        assert!(clip.hotkey_at.is_some());
+        assert!(clip.issues.is_empty(), "{:?}", clip.issues);
+    }
+
+    #[test]
+    fn a_pause_clears_the_buffer_and_records_nothing() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.is_empty() && clip.events.is_empty() && !clip.issues.is_empty()
+        }));
+        driver.click();
+        let clip = r.snapshot(window());
+        assert!(clip.events.is_empty(), "input while paused is dropped");
+        assert_eq!(clip.issues[0].kind, IssueKind::PermissionDenied);
+
+        *driver.paused.lock().unwrap() = None;
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+    }
+
+    #[test]
+    fn stop_forgets_everything() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver, fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        r.stop();
+        assert!(!r.is_recording());
+        r.start();
+        // Right after a restart nothing from before is there.
+        let clip = r.snapshot(Duration::ZERO);
+        assert!(clip.events.is_empty() || clip.frames.len() <= 1);
+        r.stop();
+    }
+
+    #[test]
+    fn missing_driver_pieces_become_issues() {
+        // The unsupported driver has no screen, focus or input: recording still runs.
+        let r = Recorder::with_config(Arc::new(UnsupportedDriver), fast());
+        r.start();
+        assert!(eventually(|| r.snapshot(window()).issues.len() >= 3));
+        assert!(r.snapshot(window()).frames.is_empty());
     }
 
     #[test]
     fn tail_is_empty_with_a_note() {
-        let tail = Recorder.tail(
+        let r = Recorder::new(Arc::new(FakeDriver::default()));
+        let tail = r.tail(
             TailKind::Return,
             SystemTime::now(),
             Duration::from_millis(1500),

@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 tweakie-driver.workspace = true
+tweakie-recorder.workspace = true
+tweakie-runtime.workspace = true
 tweakie-tools.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

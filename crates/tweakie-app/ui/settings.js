@@ -11,12 +11,13 @@ const { invoke } = TAURI.core;
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
- *   hotkeyNote: string | null, permissions: PermissionRow[], platform: string }} SettingsState
+ *   hotkeyNote: string | null, recordActivity: boolean, permissions: PermissionRow[], platform: string }} SettingsState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
 const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
+const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
 const baseUrl = /** @type {HTMLInputElement} */ ($("base-url"));
 const modelInput = /** @type {HTMLInputElement} */ ($("model"));
 const supportsImages = /** @type {HTMLInputElement} */ ($("supports-images"));
@@ -95,6 +96,7 @@ async function refresh() {
   const s = await invoke("settings_state");
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
+  recordActivity.checked = s.recordActivity;
   $("claude-code").hidden = s.agent !== "claude-code";
   $("api").hidden = !isApiAgent(s.agent);
   keySaved = s.apiKeySaved;
@@ -157,6 +159,11 @@ agentSelect.onchange = async () => {
   showStatus("connection-status", "", "muted");
   testButton.disabled = false;
   if (agentSelect.value === "claude-code") checkClaudeCode();
+};
+
+recordActivity.onchange = async () => {
+  await invoke("set_record_activity", { enabled: recordActivity.checked }).catch(alert);
+  refresh();
 };
 
 hotkeySelect.onchange = async () => {

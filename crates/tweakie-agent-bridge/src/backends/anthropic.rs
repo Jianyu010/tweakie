@@ -91,9 +91,7 @@ impl AnthropicProvider {
     pub(crate) fn make_request(&self, request: &AskRequest) -> ApiRequest {
         let mut content = Vec::new();
         if self.supports_images {
-            if let Some(image) = image_block(&request.context) {
-                content.push(image);
-            }
+            content.extend(image_blocks(&request.context));
         }
         content.push(json!({
             "type": "text",
@@ -145,16 +143,30 @@ impl AnthropicProvider {
     }
 }
 
-pub(crate) fn image_block(context: &ContextPacket) -> Option<Value> {
-    let jpeg = context.screenshot_jpeg.as_ref()?;
-    Some(json!({
-        "type": "image",
-        "source": {
-            "type": "base64",
-            "media_type": "image/jpeg",
-            "data": base64::engine::general_purpose::STANDARD.encode(jpeg),
-        },
-    }))
+/// The earlier screens, each after a text block naming it, then the current screenshot.
+pub(crate) fn image_blocks(context: &ContextPacket) -> Vec<Value> {
+    let image = |jpeg: &[u8]| {
+        json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": base64::engine::general_purpose::STANDARD.encode(jpeg),
+            },
+        })
+    };
+    let mut blocks = Vec::new();
+    for frame in &context.earlier_frames {
+        blocks.push(json!({ "type": "text", "text": format!("Earlier screen: {}", frame.label) }));
+        blocks.push(image(&frame.jpeg));
+    }
+    if let Some(jpeg) = &context.screenshot_jpeg {
+        if !blocks.is_empty() {
+            blocks.push(json!({ "type": "text", "text": "Current screen:" }));
+        }
+        blocks.push(image(jpeg));
+    }
+    blocks
 }
 
 impl AgentProvider for AnthropicProvider {
@@ -334,6 +346,32 @@ mod tests {
             screenshot_jpeg: Some(vec![0xFF, 0xD8]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn earlier_screens_come_first_with_their_labels() {
+        let context = ContextPacket {
+            earlier_frames: vec![tweakie_contracts::EarlierFrame {
+                label: "Safari — \"Paper\", before switching to Xcode 2.0 s ago".into(),
+                jpeg: vec![1],
+            }],
+            ..packet()
+        };
+        let blocks = image_blocks(&context);
+        let kinds: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["text", "image", "text", "image"]);
+        assert!(
+            blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Earlier screen: Safari")
+        );
+        assert_eq!(blocks[2]["text"], "Current screen:");
+        assert_eq!(
+            image_blocks(&packet()).len(),
+            1,
+            "no label without earlier screens"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@
 mod ax;
 mod browser;
 mod hotkey;
+mod input;
 mod keychain;
 mod screen;
 
@@ -22,8 +23,8 @@ use objc2_core_graphics::CGRequestScreenCaptureAccess;
 use objc2_foundation::{NSString, NSURL};
 use tweakie_driver::{
     CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
-    OsDriver, Permission, PermissionState, PermissionStatus, Platform, Result, Screenshot,
-    ScreenshotRequest, UiNode, UiTreeRequest,
+    InputEventCallback, OsDriver, PauseReason, Permission, PermissionState, PermissionStatus,
+    Platform, Result, Screenshot, ScreenshotRequest, UiNode, UiTreeRequest, WatchId,
 };
 
 #[derive(Debug, Default)]
@@ -189,6 +190,18 @@ impl OsDriver for MacDriver {
 
     fn secret_delete(&self, account: &str) -> Result<()> {
         keychain::delete(account)
+    }
+
+    fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
+        input::watch(on_event)
+    }
+
+    fn unwatch_input(&self, id: WatchId) -> Result<()> {
+        input::unwatch(id)
+    }
+
+    fn capture_pause(&self) -> Result<Option<PauseReason>> {
+        input::pause()
     }
 }
 

@@ -64,7 +64,14 @@ selection and browser URL are done; screenshot is still stubbed. Each stub in
    - `secret_get` / `secret_set` / `secret_delete`: **done** — Credential Manager, target
      `app.tweakie/<account>`. The round-trip test writes one temporary credential:
      `cargo test -p tweakie-driver-windows -- --ignored`.
-2. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action
+2. **Recent activity (ADR-0003)**, optional; both default to `Unsupported`, and the Recorder runs
+   without them:
+   - `watch_input`: a listen-only low-level mouse hook (`SetWindowsHookExW(WH_MOUSE_LL)`) on its
+     own thread; report presses and scrolls, never keys, and name the element under a click with
+     UI Automation `ElementFromPoint` off the hook thread.
+   - `capture_pause`: `ScreenLocked` while the session is locked (`WTSRegisterSessionNotification`);
+     there is no Secure Input equivalent to read.
+3. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action
    ladder, #17), `permissions` / `request_permission` (only if a real block exists).
 
 ## UI Automation

@@ -93,6 +93,27 @@ pub trait OsDriver: Send + Sync {
 
     /// Delete a secret. Missing secrets are not an error.
     fn secret_delete(&self, account: &str) -> Result<()>;
+
+    // ---- attention (ADR-0003) ------------------------------------------------------------
+
+    /// Watch the user's clicks and scrolls without changing them (a listen-only tap).
+    /// `on_event` runs on a driver-owned thread. Key presses are never reported.
+    fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
+        let _ = on_event;
+        Err(DriverError::unsupported("watch_input", self.platform()))
+    }
+
+    /// Stop a watch started by [`OsDriver::watch_input`]. Unknown ids are ignored.
+    fn unwatch_input(&self, id: WatchId) -> Result<()> {
+        let _ = id;
+        Ok(())
+    }
+
+    /// Why recording must pause right now (a password field has Secure Input on, the screen is
+    /// locked), or `None` when it may record.
+    fn capture_pause(&self) -> Result<Option<PauseReason>> {
+        Err(DriverError::unsupported("capture_pause", self.platform()))
+    }
 }
 
 /// Service name secrets are stored under (Keychain service, Credential Manager target prefix).
@@ -435,6 +456,36 @@ pub type HotKeyCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotKeyId(pub u32);
+
+// ---- attention types -------------------------------------------------------------------
+
+/// One input event seen by [`OsDriver::watch_input`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputEvent {
+    /// A mouse-button press, at a point given as fractions of `display`.
+    Click {
+        display: DisplayId,
+        x: f64,
+        y: f64,
+        /// The accessibility element under the point ("AXButton \"Next\""), when known.
+        element: Option<String>,
+    },
+    /// A scroll-wheel or trackpad scroll.
+    Scroll,
+}
+
+pub type InputEventCallback = Arc<dyn Fn(InputEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WatchId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    /// A password field (or another app) turned on Secure Event Input.
+    SecureInput,
+    /// The screen is locked or the session is not on the console.
+    ScreenLocked,
+}
 
 // ---- fallback driver -------------------------------------------------------------------
 

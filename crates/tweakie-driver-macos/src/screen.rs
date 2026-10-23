@@ -39,7 +39,13 @@ pub fn cursor() -> Result<CursorPosition> {
     // Global coordinates in points, origin top-left of the main display.
     let event = CGEvent::new(None).ok_or_else(|| os("cursor", "could not read the cursor"))?;
     let point = CGEvent::location(Some(&event));
-    let display = display_at(point.x, point.y);
+    let (display, x, y) = normalize(point.x, point.y);
+    Ok(CursorPosition { display, x, y })
+}
+
+/// A global point in points as the display it is on and fractions (0..=1) of that display.
+pub fn normalize(x: f64, y: f64) -> (DisplayId, f64, f64) {
+    let display = display_at(x, y);
     let bounds = CGDisplayBounds(display);
     let fraction = |v: f64, origin: f64, len: f64| {
         if len > 0.0 {
@@ -48,11 +54,11 @@ pub fn cursor() -> Result<CursorPosition> {
             0.0
         }
     };
-    Ok(CursorPosition {
-        display: DisplayId(display.into()),
-        x: fraction(point.x, bounds.origin.x, bounds.size.width),
-        y: fraction(point.y, bounds.origin.y, bounds.size.height),
-    })
+    (
+        DisplayId(display.into()),
+        fraction(x, bounds.origin.x, bounds.size.width),
+        fraction(y, bounds.origin.y, bounds.size.height),
+    )
 }
 
 fn display_at(x: f64, y: f64) -> CGDirectDisplayID {

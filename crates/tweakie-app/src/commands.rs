@@ -198,6 +198,7 @@ pub struct SettingsState {
     hotkey: HotKeyPreset,
     hotkeys: Vec<Choice>,
     hotkey_note: Option<String>,
+    record_activity: bool,
     permissions: Vec<PermissionRow>,
     platform: &'static str,
 }
@@ -247,6 +248,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             })
             .collect(),
         hotkey_note: lock(&state.hotkey_note).clone(),
+        record_activity: settings.record_activity,
         permissions: PERMISSIONS
             .iter()
             .filter_map(|(id, p)| {
@@ -392,6 +394,15 @@ pub fn set_hotkey(
 }
 
 #[tauri::command]
+pub fn set_record_activity(
+    app: AppHandle,
+    state: State<'_, App>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.set_recording(&app, enabled)
+}
+
+#[tauri::command]
 pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), String> {
     let (_, permission) = PERMISSIONS
         .iter()
@@ -422,6 +433,7 @@ mod tests {
             hotkey: HotKeyPreset::CtrlOptT,
             hotkeys: Vec::new(),
             hotkey_note: None,
+            record_activity: false,
             permissions: Vec::new(),
             platform: "Windows",
         };

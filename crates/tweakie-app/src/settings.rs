@@ -15,6 +15,8 @@ pub struct Settings {
     /// Base URL, model id and image support for the API choices. Shared by both API providers.
     pub model: ModelConfig,
     pub hotkey: HotKeyPreset,
+    /// Keep the in-memory buffer of recent activity (ADR-0003). Off until the user turns it on.
+    pub record_activity: bool,
 }
 
 impl Settings {
@@ -113,12 +115,14 @@ mod tests {
                 supports_images: false,
             },
             hotkey: HotKeyPreset::OptBacktick,
+            record_activity: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
+        assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -128,6 +132,10 @@ mod tests {
         let settings: Settings = serde_json::from_str(raw).unwrap();
         assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
         assert_eq!(settings.model, ModelConfig::default());
+        assert!(
+            !settings.record_activity,
+            "recent activity is off unless turned on"
+        );
     }
 
     #[test]

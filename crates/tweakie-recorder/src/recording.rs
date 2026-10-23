@@ -1,0 +1,292 @@
+//! The recording loop: one background thread that polls the driver for frames, focus and the
+//! pause state, plus the driver's input watch for clicks and scrolls. Everything lands in one
+//! in-memory buffer; nothing is written anywhere.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+
+use tweakie_contracts::{AttentionClip, AttentionEventKind, Frame, FrameTier, Issue, IssueKind};
+use tweakie_driver::{DriverError, InputEvent, OsDriver, PauseReason, ScreenshotRequest, WatchId};
+
+use crate::events::EventTrack;
+use crate::frames::DenseRing;
+use crate::pause;
+
+/// How the Recorder samples. The defaults are ADR-0003's dense tier and event track.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecorderConfig {
+    /// How often focus and the pause state are polled.
+    pub tick: Duration,
+    /// The least time between two frames (2 fps).
+    pub frame_interval: Duration,
+    /// How long changed frames are kept.
+    pub dense: Duration,
+    /// How long events are kept.
+    pub events: Duration,
+    /// Long edge of a frame in pixels.
+    pub max_dimension: u32,
+}
+
+impl Default for RecorderConfig {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_millis(250),
+            frame_interval: Duration::from_millis(500),
+            dense: Duration::from_secs(10),
+            events: Duration::from_secs(600),
+            max_dimension: 1280,
+        }
+    }
+}
+
+struct Buffer {
+    frames: DenseRing,
+    events: EventTrack,
+    paused: Option<PauseReason>,
+    /// Tweakie itself is frontmost: input then is the user working in Tweakie, not elsewhere.
+    own_front: bool,
+    /// The latest note per kind of failure (frames, focus, input), replaced as it changes.
+    notes: Vec<(&'static str, Issue)>,
+}
+
+impl Buffer {
+    fn new(config: &RecorderConfig) -> Self {
+        Self {
+            frames: DenseRing::new(config.dense),
+            events: EventTrack::new(config.events),
+            paused: None,
+            own_front: false,
+            notes: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.events.clear();
+    }
+
+    fn note(&mut self, key: &'static str, issue: Option<Issue>) {
+        self.notes.retain(|(k, _)| *k != key);
+        if let Some(issue) = issue {
+            self.notes.push((key, issue));
+        }
+    }
+}
+
+pub(crate) struct Recording {
+    driver: Arc<dyn OsDriver>,
+    config: RecorderConfig,
+    buffer: Arc<Mutex<Buffer>>,
+    state: Mutex<Option<Running>>,
+}
+
+struct Running {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    watch: Option<WatchId>,
+}
+
+fn lock(m: &Mutex<Buffer>) -> MutexGuard<'_, Buffer> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Recording {
+    pub(crate) fn new(driver: Arc<dyn OsDriver>, config: RecorderConfig) -> Self {
+        Self {
+            buffer: Arc::new(Mutex::new(Buffer::new(&config))),
+            driver,
+            config,
+            state: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Starts the loop if it is not running.
+    pub(crate) fn start(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_some() {
+            return;
+        }
+        let buffer = self.buffer.clone();
+        let watch = self.driver.watch_input(Arc::new(move |event| {
+            let mut b = lock(&buffer);
+            if b.paused.is_some() || b.own_front {
+                return;
+            }
+            let kind = match event {
+                InputEvent::Click { x, y, element, .. } => {
+                    AttentionEventKind::Click { x, y, element }
+                }
+                InputEvent::Scroll => AttentionEventKind::Scroll,
+            };
+            b.events.push(SystemTime::now(), kind);
+        }));
+        let watch = match watch {
+            Ok(id) => {
+                lock(&self.buffer).note("input", None);
+                Some(id)
+            }
+            Err(e) => {
+                lock(&self.buffer).note("input", Some(driver_issue("clicks", &e)));
+                None
+            }
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (driver, buffer, stop, config) = (
+                self.driver.clone(),
+                self.buffer.clone(),
+                stop.clone(),
+                self.config,
+            );
+            std::thread::Builder::new()
+                .name("tweakie-recorder".into())
+                .spawn(move || run(&*driver, &buffer, &stop, &config))
+                .expect("spawn the recorder thread")
+        };
+        *state = Some(Running {
+            stop,
+            thread,
+            watch,
+        });
+    }
+
+    /// Stops the loop and forgets everything recorded.
+    pub(crate) fn stop(&self) {
+        let running = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(r) = running {
+            r.stop.store(true, Ordering::Relaxed);
+            if let Some(id) = r.watch {
+                let _ = self.driver.unwatch_input(id);
+            }
+            let _ = r.thread.join();
+        }
+        let mut b = lock(&self.buffer);
+        b.clear();
+        b.paused = None;
+        b.notes.clear();
+    }
+
+    pub(crate) fn snapshot(&self, window: Duration) -> AttentionClip {
+        if !self.is_running() {
+            return AttentionClip {
+                issues: vec![Issue::new(IssueKind::Unsupported, "recent activity is off")],
+                ..Default::default()
+            };
+        }
+        let now = SystemTime::now();
+        let cutoff = now.checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH);
+        let b = lock(&self.buffer);
+        let mut issues: Vec<Issue> = b.notes.iter().map(|(_, i)| i.clone()).collect();
+        if let Some(reason) = b.paused {
+            issues.push(pause::issue(reason));
+        }
+        AttentionClip {
+            hotkey_at: Some(now),
+            submitted_at: None,
+            frames: b.frames.since(cutoff),
+            events: b.events.since(cutoff),
+            tail: None,
+            issues,
+        }
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config: &RecorderConfig) {
+    let own_pid = std::process::id();
+    let mut last_frame: Option<Instant> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        let now = SystemTime::now();
+
+        // Pause first: nothing is read while a password field or the lock screen is up.
+        let paused = driver.capture_pause().ok().flatten();
+        {
+            let mut b = lock(buffer);
+            if paused.is_some() && b.paused.is_none() {
+                b.clear();
+            }
+            b.paused = paused;
+        }
+        if paused.is_some() {
+            last_frame = None;
+            sleep_rest(started, config.tick, stop);
+            continue;
+        }
+
+        match driver.focused_app() {
+            Ok(app) => {
+                let own = app.pid == Some(own_pid);
+                let mut b = lock(buffer);
+                b.own_front = own;
+                b.note("focus", None);
+                if !own {
+                    b.events.focus(now, app.name, app.window_title);
+                }
+            }
+            Err(e) => lock(buffer).note("focus", Some(driver_issue("focus", &e))),
+        }
+
+        if last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval) {
+            last_frame = Some(Instant::now());
+            let request = ScreenshotRequest {
+                display: None,
+                max_dimension: config.max_dimension,
+                include_cursor: false,
+            };
+            match driver.screenshot(&request) {
+                Ok(shot) => {
+                    let frame = Frame {
+                        at: now,
+                        display: shot.display.0 as u32,
+                        tier: FrameTier::Dense,
+                        jpeg: shot.jpeg,
+                        cursor_crop: None,
+                    };
+                    let mut b = lock(buffer);
+                    b.frames.push(frame);
+                    b.note("frames", None);
+                }
+                Err(e) => lock(buffer).note("frames", Some(driver_issue("frames", &e))),
+            }
+        }
+
+        {
+            let mut b = lock(buffer);
+            b.frames.prune(now);
+            b.events.prune(now);
+        }
+        sleep_rest(started, config.tick, stop);
+    }
+}
+
+/// Sleeps out the rest of the tick in short steps, so a stop is noticed quickly.
+fn sleep_rest(started: Instant, tick: Duration, stop: &AtomicBool) {
+    let step = Duration::from_millis(20).min(tick);
+    while started.elapsed() < tick && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(step);
+    }
+}
+
+fn driver_issue(what: &str, error: &DriverError) -> Issue {
+    let kind = match error {
+        DriverError::PermissionDenied(_) => IssueKind::PermissionDenied,
+        DriverError::Unsupported { .. } => IssueKind::Unsupported,
+        _ => IssueKind::Failed,
+    };
+    Issue::new(kind, format!("recent activity, {what}: {error}"))
+}

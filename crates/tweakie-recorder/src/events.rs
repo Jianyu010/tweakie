@@ -1,2 +1,142 @@
-//! The event track: focus, clicks with their AX element, scrolls, selection and URL changes.
-//! Not built yet (#53).
+//! The event track (ADR-0003): focus changes, clicks with their AX element, and scrolls of the
+//! last ~10 min. Selection and URL changes come later (#100). Tweakie's own windows never appear:
+//! the loop skips focus on Tweakie and drops input while Tweakie is frontmost.
+
+use std::collections::VecDeque;
+use std::time::{Duration, SystemTime};
+
+use tweakie_contracts::{AttentionEvent, AttentionEventKind};
+
+/// A hard cap on top of the time window, so a click storm cannot grow the track without bound.
+const MAX_EVENTS: usize = 2_000;
+
+#[derive(Debug)]
+pub(crate) struct EventTrack {
+    keep: Duration,
+    events: VecDeque<AttentionEvent>,
+    /// The last focus seen, to emit a change only when it differs.
+    focus: Option<(Option<String>, Option<String>)>,
+}
+
+impl EventTrack {
+    pub(crate) fn new(keep: Duration) -> Self {
+        Self {
+            keep,
+            events: VecDeque::new(),
+            focus: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, at: SystemTime, kind: AttentionEventKind) {
+        self.events.push_back(AttentionEvent { at, kind });
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
+    }
+
+    /// Records a focus change when `app` or `window_title` differ from the last ones seen. A
+    /// title that reads empty in the same app is a failed AX read, not a switch.
+    pub(crate) fn focus(
+        &mut self,
+        at: SystemTime,
+        app: Option<String>,
+        window_title: Option<String>,
+    ) -> bool {
+        if window_title.is_none() && self.focus.as_ref().is_some_and(|(a, _)| *a == app) {
+            return false;
+        }
+        let now = (app, window_title);
+        if self.focus.as_ref() == Some(&now) {
+            return false;
+        }
+        self.focus = Some(now.clone());
+        self.push(
+            at,
+            AttentionEventKind::FocusChanged {
+                app: now.0,
+                window_title: now.1,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn prune(&mut self, now: SystemTime) {
+        if let Some(cutoff) = now.checked_sub(self.keep) {
+            while self.events.front().is_some_and(|e| e.at < cutoff) {
+                self.events.pop_front();
+            }
+        }
+    }
+
+    pub(crate) fn since(&self, cutoff: SystemTime) -> Vec<AttentionEvent> {
+        self.events
+            .iter()
+            .filter(|e| e.at >= cutoff)
+            .cloned()
+            .collect()
+    }
+
+    /// Forgets everything, including the last focus, so the next one is recorded again.
+    pub(crate) fn clear(&mut self) {
+        self.events.clear();
+        self.focus = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn focus_is_recorded_only_when_it_changes() {
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        assert!(track.focus(t(1), Some("Safari".into()), Some("Paper".into())));
+        assert!(!track.focus(t(2), Some("Safari".into()), Some("Paper".into())));
+        assert!(track.focus(t(3), Some("Safari".into()), Some("Docs".into())));
+        assert!(track.focus(t(4), Some("Preview".into()), None));
+        assert_eq!(track.since(t(0)).len(), 3);
+    }
+
+    #[test]
+    fn an_empty_title_in_the_same_app_is_not_a_switch() {
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        assert!(track.focus(t(1), Some("Claude".into()), Some("Claude".into())));
+        assert!(
+            !track.focus(t(2), Some("Claude".into()), None),
+            "AX read failed"
+        );
+        assert!(!track.focus(t(3), Some("Claude".into()), Some("Claude".into())));
+        assert!(
+            track.focus(t(4), Some("Finder".into()), None),
+            "another app counts"
+        );
+    }
+
+    #[test]
+    fn old_events_age_out_and_clear_resets_focus() {
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        track.focus(t(1), Some("Safari".into()), None);
+        track.push(t(700), AttentionEventKind::Scroll);
+        track.prune(t(700));
+        assert_eq!(
+            track.since(t(0)).len(),
+            1,
+            "the focus change is older than 10 min"
+        );
+        track.clear();
+        assert!(track.focus(t(701), Some("Safari".into()), None));
+    }
+
+    #[test]
+    fn the_track_is_capped() {
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        for i in 0..(MAX_EVENTS as u64 + 10) {
+            track.push(t(i / 100), AttentionEventKind::Scroll);
+        }
+        assert_eq!(track.since(t(0)).len(), MAX_EVENTS);
+    }
+}

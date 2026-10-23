@@ -18,6 +18,12 @@ pub struct ContextPacket {
     /// Cursor position as fractions (0..=1) of the screenshot, origin top-left.
     pub cursor_in_screenshot: Option<(f64, f64)>,
     pub screenshot_jpeg: Option<Vec<u8>>,
+    /// What the user did in the last moments before asking, as a short timeline (ADR-0003):
+    /// focus switches, clicks, scrolls. `None` when the Recorder is off.
+    pub recent_activity: Option<String>,
+    /// Screens from just before the user switched windows, oldest first; sent before the current
+    /// screenshot. Never kept in history (invariant 4).
+    pub earlier_frames: Vec<EarlierFrame>,
     /// Why parts of the context are missing (permissions off, capture errors). Shown to the user.
     pub capture_issues: Vec<String>,
 }
@@ -34,6 +40,8 @@ impl Default for ContextPacket {
             selected_text: None,
             cursor_in_screenshot: None,
             screenshot_jpeg: None,
+            recent_activity: None,
+            earlier_frames: Vec::new(),
             capture_issues: Vec::new(),
         }
     }
@@ -44,6 +52,16 @@ impl ContextPacket {
 
     /// Structured, model-readable description of the non-image context.
     pub fn describe(&self) -> String {
+        self.describe_with(true)
+    }
+
+    /// The description kept in history: without the recent activity and earlier screens, which
+    /// come from the in-memory attention buffer and are never written to disk (ADR-0003).
+    pub fn describe_for_history(&self) -> String {
+        self.describe_with(false)
+    }
+
+    fn describe_with(&self, attention: bool) -> String {
         let mut lines = vec![format!("captured_at: {}", rfc3339_utc(self.captured_at))];
         if let Some(app) = &self.app_name {
             let id = self
@@ -73,12 +91,31 @@ impl ContextPacket {
             let clipped: String = text.chars().take(Self::MAX_SELECTED_TEXT_CHARS).collect();
             lines.push(format!("selected_text: |\n{clipped}"));
         }
+        if let Some(activity) = self
+            .recent_activity
+            .as_deref()
+            .filter(|a| attention && !a.is_empty())
+        {
+            lines.push(format!("recent_activity: |\n{activity}"));
+        }
         let shot = if self.screenshot_jpeg.is_some() {
             "attached"
         } else {
             "unavailable"
         };
         lines.push(format!("screenshot: {shot}"));
+        if attention && !self.earlier_frames.is_empty() {
+            let labels: Vec<&str> = self
+                .earlier_frames
+                .iter()
+                .map(|f| f.label.as_str())
+                .collect();
+            lines.push(format!(
+                "earlier_screens: {} attached before the current screenshot: {}",
+                labels.len(),
+                labels.join("; ")
+            ));
+        }
         lines.join("\n")
     }
 
@@ -97,6 +134,9 @@ impl ContextPacket {
         if self.selected_text.as_deref().is_some_and(|t| !t.is_empty()) {
             parts.push("selection".into());
         }
+        if self.recent_activity.is_some() {
+            parts.push("recent activity".into());
+        }
         parts.push(
             if self.screenshot_jpeg.is_some() {
                 "screenshot"
@@ -111,6 +151,14 @@ impl ContextPacket {
         }
         summary
     }
+}
+
+/// One earlier screen sent with the current one, with what it shows in words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EarlierFrame {
+    /// E.g. "before switching to Xcode, 6 s ago: Safari — Paper".
+    pub label: String,
+    pub jpeg: Vec<u8>,
 }
 
 /// Last path component for both `/` and `\` separators.
@@ -192,6 +240,27 @@ mod tests {
             text.matches('é').count(),
             ContextPacket::MAX_SELECTED_TEXT_CHARS
         );
+    }
+
+    #[test]
+    fn recent_activity_and_earlier_screens_are_described() {
+        let packet = ContextPacket {
+            recent_activity: Some("-6 s  switched to Xcode".into()),
+            earlier_frames: vec![EarlierFrame {
+                label: "before switching to Xcode, 6 s ago: Safari".into(),
+                jpeg: vec![1],
+            }],
+            ..Default::default()
+        };
+        let text = packet.describe();
+        assert!(text.contains("recent_activity: |\n-6 s  switched to Xcode"));
+        assert!(text.contains(
+            "earlier_screens: 1 attached before the current screenshot: before switching to Xcode"
+        ));
+        assert!(packet.chip_summary().contains("recent activity"));
+
+        let kept = packet.describe_for_history();
+        assert!(!kept.contains("recent_activity") && !kept.contains("Xcode"));
     }
 
     #[test]
