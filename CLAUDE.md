@@ -291,7 +291,7 @@ comes from the author (§10, ADR-0005).
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
 | merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
 | merge-gate failure | a tier-1 run on the head ended without success | push a fix, or fix the PR body for `hygiene`; the workflow's next run on the head replaces the failed one |
-| merger: 403, no `workflows` permission | the PR changes `.github/workflows/` and `TWEAKIE_MERGE_TOKEN` is not set | a person merges it while `merge-gate` is green, or set `TWEAKIE_MERGE_TOKEN` to a token with the `workflows` permission |
+| merger: 403, no `workflows` permission | the PR changes `.github/workflows/` and the merger's token (`TWEAKIE_MERGE_TOKEN` if set, else the workflow token) lacks the `workflows` permission | a person merges it while `merge-gate` is green, or set `TWEAKIE_MERGE_TOKEN` to a token with the `workflows` permission |
 
 ## 10. Git, PRs, decisions
 
