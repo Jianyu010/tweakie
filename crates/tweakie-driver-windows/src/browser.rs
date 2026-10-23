@@ -204,13 +204,20 @@ fn is_dotted_host(host: &str) -> bool {
     };
     labels.len() >= 2
         && labels.iter().all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '-')
         })
-        // A real top-level domain is at least two letters. This rejects version numbers and
-        // sentence tails typed into the omnibox (`3.14`, `e.g.`). A value such as `node.js` still
-        // looks like a host: the omnibox alone cannot tell a typed search from a bare host.
-        && tld.chars().count() >= 2
-        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && plausible_tld(tld)
+}
+
+/// A bare-host top-level label must be a real-looking TLD, not a version number or a sentence
+/// tail (`3.14`, `e.g.`). ASCII TLDs need two letters; internationalized TLDs are Unicode
+/// letters (`рф`, `中国`) or punycode (`xn--p1ai`). A value such as `node.js` still looks like a
+/// host: the omnibox alone cannot tell a typed search from a bare host.
+fn plausible_tld(tld: &str) -> bool {
+    let ascii = tld.chars().count() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic());
+    let idn = tld.chars().count() >= 2 && !tld.is_ascii() && tld.chars().all(char::is_alphabetic);
+    let punycode = tld.len() > 4 && tld.starts_with("xn--");
+    ascii || idn || punycode
 }
 
 #[cfg(test)]
@@ -263,6 +270,9 @@ mod tests {
             "127.0.0.1:8080",
             "[::1]:3000",
             "[2001:db8::1]:8080",
+            "пример.рф",
+            "xn--e1afmkfd.xn--p1ai",
+            "例子.中国",
         ] {
             assert!(is_url_like(value), "{value}");
         }
