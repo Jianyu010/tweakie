@@ -157,3 +157,8 @@ def test_nested_values_are_typed_like_the_runner(tmp_path):
 def test_budget_has_an_upper_bound(tmp_path):
     found = problems(tree(tmp_path, ("one", case(minutes=61)), ("two", case(id="two"))))
     assert any("`budget_minutes` must be in (0, 60]" in p for p in found)
+
+
+def test_scenario_reasons_are_strings(tmp_path):
+    scen = SCENARIO + "floor_reason = 3\n"
+    assert any("`floor_reason` must be a string" in p for p in problems(tree(tmp_path, ("one", case()), scenario=scen)))

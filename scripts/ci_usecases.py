@@ -169,7 +169,9 @@ def check_scenario(s: Scenario) -> list[str]:
     out = keys(where, d, SCENARIO_KEYS)
     wrong = [
         f"{where}: `{k}` must be a string"
-        for k in ("id", "title", "goal", "family", "owner", "status", "floor")
+        for k in (
+            "id", "title", "goal", "family", "owner", "status", "floor", "retired_reason", "floor_reason"
+        )
         if k in d and not isinstance(d[k], str)
     ]
     issue = d.get("feature_issue")
