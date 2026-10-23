@@ -10,6 +10,10 @@ use std::time::{Duration, SystemTime};
 
 use tweakie_contracts::Frame;
 
+/// A hard cap on top of the time window (10 s at 2 fps is 20 frames), so a wall clock that steps
+/// back, which stops pruning until it catches up, cannot grow the ring without bound.
+const MAX_FRAMES: usize = 64;
+
 #[derive(Debug)]
 pub(crate) struct DenseRing {
     keep: Duration,
@@ -36,6 +40,14 @@ impl DenseRing {
         }
         self.last.insert(frame.display, hash);
         self.frames.push_back(frame);
+        while self.frames.len() > MAX_FRAMES {
+            if let Some(gone) = self.frames.pop_front()
+                && !self.frames.iter().any(|f| f.display == gone.display)
+            {
+                // Its display has no frame left: the same picture must count as new again.
+                self.last.remove(&gone.display);
+            }
+        }
         true
     }
 
@@ -129,6 +141,26 @@ mod tests {
         let kept = ring.since(t0 + Duration::from_secs(75));
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].jpeg[2], 3);
+    }
+
+    #[test]
+    fn the_ring_is_capped_even_when_pruning_cannot_run() {
+        // The clock stepped back: every frame looks newer than `now`, so prune keeps them all.
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut ring = DenseRing::new(Duration::from_secs(10));
+        ring.push(frame(t, 2, 0));
+        for i in 0..200u32 {
+            ring.push(frame(
+                t + Duration::from_secs(i.into()),
+                1,
+                (i % 2) as u8 + 1,
+            ));
+        }
+        ring.prune(SystemTime::UNIX_EPOCH);
+        assert_eq!(ring.len(), MAX_FRAMES);
+        assert_eq!(ring.frames.back().unwrap().at, t + Duration::from_secs(199));
+        // Display 2's only frame went: its picture counts as new again.
+        assert!(ring.push(frame(t, 2, 0)));
     }
 
     #[test]
