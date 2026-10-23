@@ -5,6 +5,9 @@
 //!   screen that has not changed still has a frame.
 //! - **Sparse**: the last ~3 min, only frames tied to an event. A dense frame leaving the 10 s
 //!   window moves here, retagged [`FrameTier::Sparse`], when it is tied; otherwise it is dropped.
+//!   Its extent counts from when the frame stopped being on screen (its display's next frame),
+//!   not from when it was taken: a screen that stayed unchanged for 5 min and was left a second
+//!   ago is the screen the user just left.
 //!
 //! **Tied**: a frame is tied to an event when it is its display's newest frame at or before the
 //! event's moment, so it shows the screen as it was then. The moment of a focus change or a click
@@ -64,27 +67,28 @@ impl Frames {
     /// to the sparse tier, the rest are dropped. Then enforces the sparse tier's extent, cap and
     /// the byte budget.
     pub(crate) fn prune(&mut self, now: SystemTime, moments: &[SystemTime]) {
-        for mut frame in self.dense.prune(now, moments) {
+        for (until, mut frame) in self.dense.prune(now, moments) {
             frame.tier = FrameTier::Sparse;
-            self.sparse.frames.push(frame);
+            self.sparse.frames.push(Shown { until, frame });
         }
         // A display's newest frame can stay dense long after other displays' frames aged out,
         // and the clock can step back: keep the tier oldest first for `thin`.
-        self.sparse.frames.sort_by_key(|f| f.at);
+        self.sparse.frames.sort_by_key(|s| s.frame.at);
         self.sparse.prune(now);
         let room = self.budget.saturating_sub(self.dense.bytes());
         self.sparse.thin(self.dense.main_display(), room);
     }
 
-    /// Both tiers' frames newer than `cutoff`, oldest first, plus each display's newest frame
-    /// when it is older (the screen has not changed since).
+    /// Both tiers' frames on screen at or after `cutoff`, oldest first: dense frames newer than
+    /// it plus each display's newest frame (the screen has not changed since), and sparse frames
+    /// that stopped being on screen at or after it.
     pub(crate) fn since(&self, cutoff: SystemTime) -> Vec<Frame> {
         let mut out: Vec<Frame> = self
             .sparse
             .frames
             .iter()
-            .filter(|f| f.at >= cutoff)
-            .cloned()
+            .filter(|s| s.until >= cutoff)
+            .map(|s| s.frame.clone())
             .chain(self.dense.since(cutoff))
             .collect();
         out.sort_by_key(|f| f.at);
@@ -133,8 +137,8 @@ impl DenseRing {
     }
 
     /// Drops frames older than the tier's extent, except each display's newest, and returns
-    /// those of them tied to one of `moments`, oldest first.
-    fn prune(&mut self, now: SystemTime, moments: &[SystemTime]) -> Vec<Frame> {
+    /// those of them tied to one of `moments`, each with when it stopped being on screen.
+    fn prune(&mut self, now: SystemTime, moments: &[SystemTime]) -> Vec<(SystemTime, Frame)> {
         let Some(cutoff) = now.checked_sub(self.keep) else {
             return Vec::new();
         };
@@ -156,7 +160,7 @@ impl DenseRing {
                 .min()
                 .unwrap_or(now);
             if moments.iter().any(|m| f.at <= *m && *m < next) {
-                tied.push(f.clone());
+                tied.push((next, f.clone()));
             }
         }
         self.frames.retain(|f| stays(f));
@@ -201,8 +205,15 @@ impl DenseRing {
 struct SparseRing {
     keep: Duration,
     cap: usize,
-    /// Oldest first.
-    frames: Vec<Frame>,
+    /// Oldest first, by when each frame was taken.
+    frames: Vec<Shown>,
+}
+
+/// A sparse frame and when it stopped being on screen: its display's next frame.
+#[derive(Debug)]
+struct Shown {
+    until: SystemTime,
+    frame: Frame,
 }
 
 impl SparseRing {
@@ -216,19 +227,23 @@ impl SparseRing {
 
     fn prune(&mut self, now: SystemTime) {
         if let Some(cutoff) = now.checked_sub(self.keep) {
-            self.frames.retain(|f| f.at >= cutoff);
+            self.frames.retain(|s| s.until >= cutoff);
         }
     }
 
     /// Thins the tier until it holds at most `cap` frames in at most `room` bytes.
     fn thin(&mut self, main: Option<u32>, room: usize) {
-        let mut bytes: usize = self.frames.iter().map(size).sum();
+        let mut bytes: usize = self.frames.iter().map(|s| size(&s.frame)).sum();
         while !self.frames.is_empty() && (self.frames.len() > self.cap || bytes > room) {
-            let victim = match self.frames.iter().position(|f| Some(f.display) != main) {
+            let victim = match self
+                .frames
+                .iter()
+                .position(|s| Some(s.frame.display) != main)
+            {
                 Some(other) => other,
                 None => self.evenly(),
             };
-            bytes -= size(&self.frames.remove(victim));
+            bytes -= size(&self.frames.remove(victim).frame);
         }
     }
 
@@ -241,8 +256,9 @@ impl SparseRing {
         (1..self.frames.len() - 1)
             .min_by_key(|&i| {
                 self.frames[i + 1]
+                    .frame
                     .at
-                    .duration_since(self.frames[i - 1].at)
+                    .duration_since(self.frames[i - 1].frame.at)
                     .unwrap_or_default()
             })
             .unwrap_or(0)
@@ -335,11 +351,34 @@ mod tests {
         );
         assert_eq!(f.since(t(0))[0].jpeg[2], 2);
 
-        // It stays for 3 min, then goes.
-        f.prune(t(180), &[switch]);
+        // It stays for 3 min after it was left (3.5 s, when TextEdit's frame came), then goes.
+        f.prune(t(183), &[switch]);
         assert_eq!(shape(&f).len(), 2);
-        f.prune(t(182), &[switch]);
+        f.prune(t(184), &[switch]);
         assert_eq!(shape(&f), [(3, FrameTier::Dense)]);
+    }
+
+    #[test]
+    fn a_screen_left_after_a_long_dwell_counts_from_when_it_was_left() {
+        // Preview unchanged for 4 min (one frame), then a switch to TextEdit.
+        let mut f = frames();
+        f.push(frame(t(0), 1, 1));
+        f.prune(t(239), &[]);
+        f.push(frame(t(241), 1, 2));
+        f.prune(t(260), &[t(240)]);
+        assert_eq!(
+            shape(&f),
+            [(0, FrameTier::Sparse), (241, FrameTier::Dense)],
+            "taken 4 min ago, but left 19 s ago"
+        );
+        assert_eq!(f.since(t(200)).len(), 2, "on screen inside the window");
+        assert_eq!(f.since(t(245)).len(), 1, "left before the window");
+
+        // It goes 3 min after it was left, not after it was taken.
+        f.prune(t(421), &[t(240)]);
+        assert_eq!(shape(&f).len(), 2);
+        f.prune(t(422), &[t(240)]);
+        assert_eq!(shape(&f), [(241, FrameTier::Dense)]);
     }
 
     #[test]
@@ -360,10 +399,12 @@ mod tests {
         f.push(frame(t(50), 1, 2));
         f.push(frame(t(100), 1, 3));
         f.prune(t(120), &[t(1), t(51)]);
+        // The frame taken at 0 s was on screen until 50 s.
+        assert_eq!(f.since(t(40)).len(), 3, "on screen inside the window");
         assert_eq!(
-            f.since(t(40)).len(),
+            f.since(t(60)).len(),
             2,
-            "the frame at 0 s is outside the window"
+            "the frame at 0 s was left before the window"
         );
     }
 
@@ -436,7 +477,12 @@ mod tests {
             .sparse
             .frames
             .iter()
-            .map(|fr| (fr.at.duration_since(t(0)).unwrap().as_secs(), fr.display))
+            .map(|s| {
+                (
+                    s.frame.at.duration_since(t(0)).unwrap().as_secs(),
+                    s.frame.display,
+                )
+            })
             .collect();
         assert_eq!(sparse, [(0, 2), (1, 1)]);
 
@@ -446,7 +492,7 @@ mod tests {
         f.sparse.cap = 1;
         f.prune(t(43), &[]);
         assert_eq!(f.sparse.frames.len(), 1);
-        assert_eq!(f.sparse.frames[0].display, 1);
+        assert_eq!(f.sparse.frames[0].frame.display, 1);
     }
 
     #[test]
@@ -460,7 +506,7 @@ mod tests {
         // the 5 s one pushed after it.
         let tied = ring.prune(t(40), &[t(12)]);
         assert_eq!(tied.len(), 1);
-        assert_eq!(tied[0].at, t(10));
+        assert_eq!((tied[0].0, tied[0].1.at), (t(20), t(10)));
     }
 
     #[test]
