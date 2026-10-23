@@ -57,7 +57,7 @@ fn main() -> ExitCode {
         let recorder = Recorder::new(driver.clone());
         recorder.start();
         println!("recording recent activity for {secs} s…");
-        std::thread::sleep(Duration::from_secs(secs));
+        wait(Duration::from_secs(secs));
         let clip = recorder.snapshot(Duration::from_secs(600));
         let bytes: usize = clip.frames.iter().map(|f| f.jpeg.len()).sum();
         let sparse = clip
@@ -169,4 +169,23 @@ fn print_tree(node: &UiNode, depth: usize) -> usize {
         .iter()
         .map(|child| print_tree(child, depth + 1))
         .sum::<usize>()
+}
+
+/// Waits `for_`. On macOS the main run loop turns meanwhile: without it NSWorkspace never
+/// notices an app switch, and the Recorder would see none.
+#[cfg(target_os = "macos")]
+fn wait(for_: Duration) {
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+    let started = std::time::Instant::now();
+    // SAFETY: reading an immutable framework constant.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    while started.elapsed() < for_ {
+        let left = (for_ - started.elapsed()).as_secs_f64().min(0.05);
+        CFRunLoop::run_in_mode(mode, left, false);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wait(for_: Duration) {
+    std::thread::sleep(for_);
 }

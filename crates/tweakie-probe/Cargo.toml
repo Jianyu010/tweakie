@@ -14,6 +14,7 @@ tweakie-runtime.workspace = true
 tweakie-tools.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = "0.3"
 tweakie-driver-macos.workspace = true
 
 [target.'cfg(windows)'.dependencies]
