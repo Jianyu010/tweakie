@@ -6,10 +6,13 @@
 # The Tauri app (tweakie-app) needs GTK/WebKitGTK headers to build for Linux, and for macOS it
 # compiles Objective-C (objc2-exception-helper, via wry), which the runner's cc cannot target.
 # So only the Windows target check covers it here; build it natively on a Mac before merging.
+#
+# Drafts are skipped, as in ci.yml: mark the PR ready to run it (#84).
 name: Rust
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
     paths: ["Cargo.toml", "Cargo.lock", "crates/**", ".github/workflows/rust.yml"]
   push:
     branches: [main]
@@ -24,6 +27,7 @@ concurrency:
 
 jobs:
   check:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
     timeout-minutes: 20
     env:
