@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tweakie_contracts::{EvidenceContent, EvidenceHandle};
+use tweakie_contracts::{EvidenceContent, EvidenceHandle, FrameTier};
 use tweakie_driver::{OsDriver, UiNode, UiTreeRequest};
 use tweakie_recorder::api::Recorder;
 
@@ -60,9 +60,15 @@ fn main() -> ExitCode {
         std::thread::sleep(Duration::from_secs(secs));
         let clip = recorder.snapshot(Duration::from_secs(600));
         let bytes: usize = clip.frames.iter().map(|f| f.jpeg.len()).sum();
+        let sparse = clip
+            .frames
+            .iter()
+            .filter(|f| f.tier == FrameTier::Sparse)
+            .count();
         println!(
-            "clip: {} frames ({} KB), {} events",
+            "clip: {} frames ({} dense, {sparse} sparse; {} KB), {} events",
             clip.frames.len(),
+            clip.frames.len() - sparse,
             bytes / 1024,
             clip.events.len()
         );
