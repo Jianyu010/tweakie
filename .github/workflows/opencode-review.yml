@@ -17,7 +17,8 @@
 # - The run-name carries the PR head: a dispatched run's own head is main, and the gate ties a
 #   review to the run that produced it through this name.
 name: OpenCode Review
-run-name: OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}
+# Quoted: unquoted, YAML reads ` #…` as a comment and every run is nameless (#94).
+run-name: "OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}"
 
 on:
   workflow_dispatch:
@@ -64,3 +65,30 @@ jobs:
             exit 1
           fi
           exec python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
+
+  # A run the gate dispatched with the workflow token starts no `workflow_run` when it ends, so the
+  # gate would wait for the next sweep (#94). This job re-judges the PR at once. It runs on the
+  # trusted gate runners and is the only job allowed to start workflows; the reviewer's never is.
+  # It cannot fail the run: a lost wake leaves the PR to the next sweep, never the review uncounted
+  # (the gate reads the `review` job, not the run).
+  wake-gate:
+    needs: review
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, tweakie-merge]
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the gate for this PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          case "$PR" in ''|*[!0-9]*) echo "::error::pr input is not a PR number"; exit 1;; esac
+          # No retries: curl's --retry resends after a timeout or a 5xx, when GitHub may already
+          # have taken the dispatch. A lost wake is caught by the next sweep.
+          curl -fsS --connect-timeout 10 --max-time 20 \
+            -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -d "{\"ref\":\"main\",\"inputs\":{\"pr\":\"$PR\"}}" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/gate-queue.yml/dispatches"
