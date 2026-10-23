@@ -111,7 +111,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--judge-model" => o.judge_model = Some(value()?),
             "--repeats" => {
-                o.repeats = Some(value()?.parse().map_err(|_| "--repeats takes a number")?)
+                let n: u32 = value()?.parse().map_err(|_| "--repeats takes a number")?;
+                if n == 0 {
+                    return Err("--repeats must be at least 1".into());
+                }
+                o.repeats = Some(n);
             }
             "--out" => o.out = Some(PathBuf::from(value()?)),
             "--tree" => o.tree = PathBuf::from(value()?),
@@ -437,7 +441,10 @@ mod mac {
             // SAFETY: reading an immutable framework constant.
             let mode = unsafe { kCFRunLoopDefaultMode };
             while started.elapsed() < for_ {
-                let left = (for_ - started.elapsed()).as_secs_f64().min(0.05);
+                let left = for_
+                    .saturating_sub(started.elapsed())
+                    .as_secs_f64()
+                    .min(0.05);
                 CFRunLoop::run_in_mode(mode, left, false);
             }
         }
@@ -465,5 +472,6 @@ mod tests {
         assert_eq!(o.judge, Some(AgentChoice::AnthropicApi));
         assert!(parse(&args("--tier hourly")).is_err());
         assert!(parse(&args("--agent gpt")).is_err());
+        assert!(parse(&args("--repeats 0")).is_err());
     }
 }

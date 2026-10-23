@@ -201,6 +201,9 @@ pub fn load(root: &Path) -> Result<Vec<Case>, String> {
 /// The numeric ranges scripts/ci_usecases.py checks: a NaN `min_score` would pass every answer,
 /// and an out-of-range `wait` would panic `Duration::from_secs_f64`.
 fn numbers(file: &CaseFile) -> Result<(), String> {
+    if file.repeats == 0 {
+        return Err("`repeats` must be at least 1".into());
+    }
     if !(file.budget_minutes.is_finite()
         && file.budget_minutes > 0.0
         && file.budget_minutes <= MAX_BUDGET_MINUTES)
@@ -394,6 +397,9 @@ mod tests {
         assert!(numbers(&with("[[steps]]\nwait = 31.0\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = nan\n")).is_err());
         assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = 0.8\n")).is_ok());
+        let mut none = with("");
+        none.repeats = 0;
+        assert!(numbers(&none).is_err());
         let mut huge = with("");
         huge.budget_minutes = 1e18;
         assert!(numbers(&huge).is_err());
