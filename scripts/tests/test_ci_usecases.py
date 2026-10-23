@@ -113,3 +113,13 @@ def test_uc_aliases_are_unique(tmp_path):
 
 def test_the_repo_tree_is_valid_and_its_index_current():
     assert main(["--tree", str(TREE)]) == 0
+
+
+def test_capture_issues_takes_only_none(tmp_path):
+    text = case().replace('front_app = "Preview"', 'front_app = "Preview"\ncapture_issues = "None"')
+    assert any('takes only "none"' in p for p in problems(tree(tmp_path, ("one", text))))
+
+
+def test_manual_is_not_a_case_tier_yet(tmp_path):
+    found = problems(tree(tmp_path, ("one", case(tier="manual")), ("two", case(id="two"))))
+    assert any("`tier` must be one of" in p for p in found)

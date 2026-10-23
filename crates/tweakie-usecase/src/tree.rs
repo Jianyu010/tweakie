@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub const TIERS: [&str; 4] = ["nightly", "weekly", "biweekly", "manual"];
+/// The tiers an automated case can have. Manual checklists come later as `case.md` (spec §14);
+/// `scripts/ci_usecases.py` rejects `tier = "manual"` in a `case.toml`.
+pub const TIERS: [&str; 3] = ["nightly", "weekly", "biweekly"];
 
 /// Every field is read so `deny_unknown_fields` holds the same schema as `scripts/ci_usecases.py`;
 /// the runner itself uses only some of them.
@@ -237,9 +239,6 @@ pub fn skip_reason(
     if case.file.status == "documented" {
         return Some("NOT_RUN (documented)".into());
     }
-    if case.file.tier == "manual" {
-        return Some("NOT_RUN (manual)".into());
-    }
     if named.is_empty() {
         match (rank(&case.file.tier), rank(tier)) {
             (Some(c), Some(r)) if c <= r => {}
@@ -251,10 +250,10 @@ pub fn skip_reason(
     if !case.file.platforms.iter().any(|p| p == platform) {
         return Some(format!("BLOCKED (platform: {platform})"));
     }
-    if let Some(b) = backend
-        && !case.file.backends.iter().any(|x| x == "any" || x == b)
-    {
-        return Some(format!("BLOCKED (backend: {b})"));
+    if let Some(b) = backend {
+        if !case.file.backends.iter().any(|x| x == "any" || x == b) {
+            return Some(format!("BLOCKED (backend: {b})"));
+        }
     }
     if !case.runnable() {
         return Some(format!("NOT_RUN ({})", case.file.status));

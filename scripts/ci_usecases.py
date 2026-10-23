@@ -27,7 +27,9 @@ TREE = ROOT / "usecases"
 
 SLUG = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 UC = re.compile(r"^UC-\d{3}$")
-TIERS = ["nightly", "weekly", "biweekly", "manual"]
+# A case.toml is automated: manual checklists come later as case.md (spec §14), so "manual" is
+# neither a case tier nor a floor until then.
+TIERS = ["nightly", "weekly", "biweekly"]
 CASE_STATUS = {"documented", "probation", "active", "quarantined", "retired"}
 SCENARIO_STATUS = {"active", "retired"}
 FAMILIES = {"read-screen", "recent-activity"}
@@ -181,6 +183,8 @@ def check_case(c: Case) -> list[str]:
             out.append(f"{where}: a quarantined case needs quarantine.owner/since/until/reason")
     if status == "documented" and not d.get("notes"):
         out.append(f"{where}: a documented case needs `notes` saying what blocks automation")
+    if d.get("expect", {}).get("capture_issues", "none") != "none":
+        out.append(f"{where}: `expect.capture_issues` takes only \"none\"")
     if d.get("differs_by") not in DIFFERS_BY:
         out.append(f"{where}: `differs_by` must be one of {sorted(DIFFERS_BY)}")
     for name, allowed in (("platforms", PLATFORMS), ("backends", BACKENDS)):
@@ -276,12 +280,7 @@ def check_floor(s: Scenario) -> list[str]:
     floor = TIERS.index(s.data["floor"])
     for c in s.cases:
         tier = c.data.get("tier")
-        if tier not in TIERS:
-            continue
-        if floor == TIERS.index("manual"):
-            if tier == "manual" and c.data.get("status") != "retired":
-                return []
-        elif c.runnable and TIERS.index(tier) <= floor:
+        if tier in TIERS and c.runnable and TIERS.index(tier) <= floor:
             return []
     return [
         f"{rel(s.path)}: no runnable case at or below the `{s.data['floor']}` floor "

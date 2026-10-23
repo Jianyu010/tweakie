@@ -61,7 +61,8 @@ pub fn evaluate(expect: &Expect, packet: &ContextPacket) -> Vec<Check> {
     }
     if let Some(want) = &expect.capture_issues {
         let got = packet.capture_issues.join("; ");
-        let pass = want != "none" || packet.capture_issues.is_empty();
+        // "none" is the only value (scripts/ci_usecases.py rejects others); anything else fails.
+        let pass = want == "none" && packet.capture_issues.is_empty();
         out.push(Check::new("capture_issues", pass, got));
     }
     if let Some(want) = expect.screenshot {
@@ -70,10 +71,30 @@ pub fn evaluate(expect: &Expect, packet: &ContextPacket) -> Vec<Check> {
     }
     if expect.history_clean == Some(true) {
         let kept = packet.describe_for_history();
-        let pass = !kept.contains("recent_activity") && !kept.contains("earlier_screens");
-        out.push(Check::new("history_clean", pass, kept));
+        let leaked = leaks(&kept, packet);
+        let got = if leaked.is_empty() {
+            kept
+        } else {
+            format!("kept in history: {}", leaked.join(" | "))
+        };
+        out.push(Check::new("history_clean", leaked.is_empty(), got));
     }
     out
+}
+
+/// The recent-activity lines and earlier-screen labels that appear in `kept`: what ADR-0003
+/// forbids history to hold. It compares the data itself, so it catches a leak however the
+/// description renders it.
+fn leaks(kept: &str, packet: &ContextPacket) -> Vec<String> {
+    let activity = packet.recent_activity.as_deref().unwrap_or_default();
+    let labels = packet.earlier_frames.iter().map(|f| f.label.as_str());
+    activity
+        .lines()
+        .chain(labels)
+        .map(str::trim)
+        .filter(|item| !item.is_empty() && kept.contains(item))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Each needle appears in `haystack`, each after the previous one.
@@ -142,6 +163,34 @@ mod tests {
             .map(|c| c.check)
             .collect();
         assert_eq!(failed, ["front_app", "timeline_in_order", "capture_issues"]);
+    }
+
+    #[test]
+    fn history_leaks_are_found_by_their_content() {
+        let p = packet();
+        assert!(leaks(&p.describe_for_history(), &p).is_empty());
+        // A history text that kept the timeline and a label, rendered as prose.
+        let leaky = format!(
+            "app: TextEdit\n{}\nnote: {}",
+            p.recent_activity.as_deref().unwrap(),
+            p.earlier_frames[0].label
+        );
+        assert_eq!(
+            leaks(&leaky, &p).len(),
+            3,
+            "two timeline lines and one label"
+        );
+    }
+
+    #[test]
+    fn a_capture_issue_value_other_than_none_fails() {
+        let mut e = expect();
+        e.capture_issues = Some("None".into());
+        let check = evaluate(&e, &packet())
+            .into_iter()
+            .find(|c| c.check == "capture_issues")
+            .unwrap();
+        assert!(!check.passed());
     }
 
     #[test]

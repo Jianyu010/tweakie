@@ -199,6 +199,22 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
     };
     let host = host();
 
+    let unknown: Vec<&String> = o
+        .cases
+        .iter()
+        .filter(|id| !cases.iter().any(|c| &c.id() == *id))
+        .collect();
+    if !unknown.is_empty() {
+        eprintln!(
+            "tweakie-usecase: no such case: {} (see `tweakie-usecase list`)",
+            unknown
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return ExitCode::from(2);
+    }
     let mut results: Vec<CaseResult> = Vec::new();
     let mut not_run: Vec<NotRun> = Vec::new();
     for case in cases {

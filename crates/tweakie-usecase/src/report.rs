@@ -72,16 +72,16 @@ pub struct NotRun {
     pub why: String,
 }
 
-/// A case passes when most of its attempts pass; it is blocked when every attempt was.
+/// A case passes when most of its decided attempts pass. A blocked attempt (locked screen, no
+/// judge) abstains: it is the machine's state, not the case's, so it never turns a pass into a
+/// fail. With no decided attempt the case is blocked.
 pub fn case_verdict(attempts: &[Attempt]) -> String {
     let passed = attempts.iter().filter(|a| a.verdict == "PASS").count();
-    let blocked = attempts
-        .iter()
-        .filter(|a| a.verdict.starts_with("BLOCKED"))
-        .count();
-    if attempts.is_empty() || blocked == attempts.len() {
+    let failed = attempts.iter().filter(|a| a.verdict == "FAIL").count();
+    let decided = passed + failed;
+    if decided == 0 {
         "BLOCKED".into()
-    } else if passed * 2 > attempts.len() {
+    } else if passed * 2 > decided {
         "PASS".into()
     } else {
         "FAIL".into()
@@ -181,6 +181,12 @@ mod tests {
         assert_eq!(case_verdict(&a), "PASS");
         assert_eq!(case_verdict(&a[1..2]), "FAIL");
         assert_eq!(case_verdict(&[attempt("BLOCKED (judge)", 0.0)]), "BLOCKED");
+        let locked = attempt("BLOCKED (screen locked)", 0.0);
+        assert_eq!(
+            case_verdict(&[attempt("PASS", 1.0), locked.clone(), locked]),
+            "PASS",
+            "blocked attempts abstain"
+        );
         assert_eq!(medians(&a).answer_seconds, Some(2.0));
     }
 

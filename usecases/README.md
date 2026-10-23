@@ -16,7 +16,7 @@ whether Tweakie got worse as PRs merge. Unit tests and `make check` can't.
 | `nightly` | the fundamental cases: cheap, fast, must never break | every night on `main`, on a Mac |
 | `weekly` | `nightly` + broader cases | once a week |
 | `biweekly` | everything, on every platform and backend | every two weeks |
-| `manual` | checklists a person runs | at the biweekly |
+| `manual` | checklists a person runs (not built yet: they will be `case.md` files) | at the biweekly |
 
 One runner runs every tier:
 

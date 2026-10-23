@@ -51,6 +51,8 @@ pub fn attempt(
     agents: &Agents,
     runtime: &tokio::runtime::Runtime,
 ) -> Attempt {
+    // One wall limit for the whole attempt (spec §5): steps, answer and judge share it.
+    let deadline = Instant::now() + Duration::from_secs_f64(case.file.budget_minutes * 60.0);
     // A locked screen or a password prompt is the machine's state, not the case's: nothing can
     // come to the front, and the Recorder rightly records nothing (ADR-0003).
     if let Some(why) = held(driver.as_ref()) {
@@ -84,9 +86,12 @@ pub fn attempt(
     }
     let _ = std::fs::remove_dir_all(&workdir);
     // The screen locked mid-case: blocked, not failed.
-    if result.is_err()
-        && let Some(why) = held(driver.as_ref())
-    {
+    let locked = if result.is_err() {
+        held(driver.as_ref())
+    } else {
+        None
+    };
+    if let Some(why) = locked {
         let mut blocked = failed(
             repeat,
             &format!("BLOCKED ({why})"),
@@ -96,7 +101,7 @@ pub fn attempt(
         blocked.notes = notes;
         return blocked;
     }
-    let mut done = judge_and_check(case, repeat, result, agents, runtime);
+    let mut done = judge_and_check(case, repeat, result, agents, runtime, deadline);
     done.notes = notes;
     done
 }
@@ -107,6 +112,7 @@ fn judge_and_check(
     result: Result<(ContextPacket, Metrics), String>,
     agents: &Agents,
     runtime: &tokio::runtime::Runtime,
+    deadline: Instant,
 ) -> Attempt {
     let (packet, mut metrics) = match result {
         Ok(done) => done,
@@ -134,8 +140,8 @@ fn judge_and_check(
     };
 
     let question = case.question().unwrap_or_default().to_owned();
-    let limit = Duration::from_secs_f64(case.file.budget_minutes * 60.0);
-    let asked = runtime.block_on(ask(provider.as_ref(), &question, packet, limit));
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let asked = runtime.block_on(ask(provider.as_ref(), &question, packet, left()));
     let (first, answer, total) = match asked {
         Ok(done) => done,
         Err(e) => {
@@ -173,7 +179,7 @@ fn judge_and_check(
             judge_agent.as_ref(),
             &prompt,
             ContextPacket::default(),
-            limit,
+            left(),
         ))
         .and_then(|(_, reply, _)| judge::parse(&reply));
     match graded {
