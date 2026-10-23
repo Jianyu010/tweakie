@@ -30,6 +30,7 @@ from scripts.ci_gate import (
     REVIEW_HEADING,
     REVIEW_WORKFLOW,
     RETRY_BACKOFF_S,
+    UNATTRIBUTED,
     UNTRUSTED,
     SWEEP_SLOT_S,
     UNCHECKED,
@@ -37,7 +38,6 @@ from scripts.ci_gate import (
     BudgetSpent,
     GitHub,
     auto,
-    auto_for_review_run,
     auto_for_sha,
     guard,
     request_review,
@@ -63,8 +63,16 @@ REVIEW_RUN = {
     "status": "completed",
     "conclusion": "success",
     "run_attempt": 1,
+    "created_at": "2026-10-20T03:59:50Z",
     "run_started_at": "2026-10-20T04:00:00Z",
     "updated_at": "2026-10-20T04:06:00Z",
+}
+REVIEW_JOB = {
+    "name": "review",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-10-20T04:01:00Z",
+    "completed_at": "2026-10-20T04:05:30Z",
 }
 
 
@@ -103,6 +111,9 @@ class FakeGitHub(GitHub):
         self.paths = ["crates/x/src/lib.rs"]
         self.review_list: list[dict[str, Any]] = [dict(REVIEW)]
         self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
+        self.review_job_of: dict[int, list[dict[str, Any]]] = {11: [dict(REVIEW_JOB)]}
+        self.job_reads: list[int] = []
+        self.forced: list[bool] = []
         self.thread_list: list[dict[str, Any]] = []
         self.comment_list: list[dict[str, Any]] = []
         self.dispatched: list[tuple[int, str]] = []
@@ -143,8 +154,13 @@ class FakeGitHub(GitHub):
     def review_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.review_run_list
 
-    def dispatch_review(self, number: int, sha: str) -> None:
+    def review_jobs(self, run_id: int) -> list[dict[str, Any]]:
+        self.job_reads.append(run_id)
+        return self.review_job_of.get(run_id, [])
+
+    def dispatch_review(self, number: int, sha: str, force: bool = False) -> None:
         self.dispatched.append((number, sha))
+        self.forced.append(force)
 
     def threads(self, number: int) -> list[dict[str, Any]]:
         return self.thread_list
@@ -1137,6 +1153,31 @@ def test_the_verdict_counts_only_on_its_own_line() -> None:
     assert "has blocking findings" in _reason(gh)
 
 
+def test_a_review_no_run_vouches_for_is_reviewed_again_forced() -> None:
+    """#95 F6: a review from a nameless pre-#94 run is ignored, and a forced review replaces it."""
+    gh = FakeGitHub()
+    gh.review_run_list = []  # the run that posted it is named "OpenCode review of"
+    assert _reason(gh) == f"{AUTO_PENDING}{UNATTRIBUTED}; review requested"
+    assert gh.dispatched == [(7, SHA)] and gh.forced == [True]
+    # a fresh review is not forced
+    gh = FakeGitHub()
+    gh.review_list, gh.review_run_list = [], []
+    _reason(gh)
+    assert gh.forced == [False]
+
+
+def test_a_forced_review_that_left_no_review_is_re_run_by_the_sweep() -> None:
+    """#95 F7: the forced run exists but started after the old review, and posted nothing."""
+    gh = FakeGitHub()
+    after = "2026-10-20T04:30:00Z"  # created after REVIEWED_AT; it ended long before now
+    gh.review_run_list = [{**REVIEW_RUN, "created_at": after, "run_started_at": after}]
+    gh.review_job_of = {11: [{**REVIEW_JOB, "started_at": after, "completed_at": after}]}
+    auto(gh, 7, REQUIRED, "run", wait=False)
+    assert gh.reran == ["/actions/runs/11/rerun"]
+    assert gh.posted[-1][2] == f"{AUTO_PENDING}{UNATTRIBUTED}; review re-run (2/3)"
+    assert gh.dispatched == []  # the run exists: it is re-run, not dispatched again
+
+
 def test_a_review_of_another_commit_or_by_someone_else_does_not_count() -> None:
     gh = FakeGitHub()
     gh.review_list = [
@@ -1151,8 +1192,45 @@ def test_a_review_outside_mains_review_run_does_not_count() -> None:
     gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T05:00:00Z"}]
     assert "did not come from main's review workflow" in _reason(gh)
     gh = FakeGitHub()
-    gh.review_run_list = [{**REVIEW_RUN, "conclusion": "failure"}]
+    gh.review_job_of = {11: [{**REVIEW_JOB, "conclusion": "failure"}]}
     assert "did not come from main's review workflow" in _reason(gh)
+    gh = FakeGitHub()
+    gh.review_job_of = {}  # a run with no review job yet
+    assert "did not come from main's review workflow" in _reason(gh)
+
+
+def test_review_jobs_are_read_only_when_they_can_decide() -> None:
+    """A blocking review needs no job; a run that started after the review cannot have posted it."""
+    gh = FakeGitHub()
+    body = f"{REVIEW_HEADING}\n\n**Verdict: ❌ 1 blocking finding.**\n\n{MARK}"
+    gh.review_list = [{**REVIEW, "body": body}]
+    _reason(gh)
+    assert gh.job_reads == []
+    gh = FakeGitHub()
+    later = {**REVIEW_RUN, "id": 12, "created_at": "2026-10-20T05:00:00Z"}
+    gh.review_run_list = [later, dict(REVIEW_RUN)]
+    assert _state(gh) == "success"
+    assert gh.job_reads == [11]
+
+
+def test_a_re_run_does_not_hide_the_review_an_earlier_attempt_posted() -> None:
+    """#95 F5: the latest attempt's job started after the review; the first attempt's posted it."""
+    gh = FakeGitHub()
+    six = "2026-10-20T06:00:00Z"  # a re-run moves the run's run_started_at; created_at stays
+    rerun = {**REVIEW_JOB, "started_at": six, "completed_at": "2026-10-20T06:01:00Z"}
+    gh.review_run_list = [{**REVIEW_RUN, "run_attempt": 2, "run_started_at": six}]
+    gh.review_job_of = {11: [dict(REVIEW_JOB), rerun]}
+    assert _state(gh) == "success"
+
+
+def test_a_review_counts_while_its_run_is_still_going() -> None:
+    """#94: wake-gate re-judges the PR from inside the review run, which has not ended yet."""
+    gh = FakeGitHub()
+    gh.review_run_list = [
+        {**REVIEW_RUN, "status": "in_progress", "conclusion": None, "updated_at": REVIEWED_AT}
+    ]
+    assert _state(gh) == "success"
+    assert gh.dispatched == []
 
 
 def test_a_review_older_than_a_base_change_does_not_count() -> None:
@@ -1222,12 +1300,6 @@ def test_the_sweep_re_runs_a_review_run_that_left_no_review() -> None:
     assert request_review(gh, pull, sweeping=True, now=ended + 900) == ""  # attempts spent
     gh.review_run_list = [{**REVIEW_RUN, "conclusion": "cancelled"}]
     assert request_review(gh, pull, sweeping=True, now=ended + 900) == ""  # a newer head won
-
-
-def test_a_finished_review_run_wakes_the_route_for_its_pr(autos: list[int]) -> None:
-    auto_for_review_run(FakeGitHub(), f"OpenCode review of #12 at {SHA}", REQUIRED, "run")
-    auto_for_review_run(FakeGitHub(), "OpenCode review of #12 at main", REQUIRED, "run")
-    assert autos == [12]
 
 
 def test_a_model_written_concluded_is_not_a_tier1_failure() -> None:
