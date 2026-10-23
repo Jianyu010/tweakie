@@ -42,9 +42,10 @@ impl Recorder {
         self.recording.is_running()
     }
 
-    /// The last `window` of every tier (dense frames, events), frozen now: the before part of an
-    /// ask. Call it before any Tweakie UI appears. When recording is off the clip is empty and
-    /// says so in an issue.
+    /// The last `window` of every tier (dense and sparse frames, oldest first; events), frozen
+    /// now: the before part of an ask. Each tier keeps only its own extent within `window`. Call
+    /// it before any Tweakie UI appears. When recording is off the clip is empty and says so in
+    /// an issue.
     pub fn snapshot(&self, window: Duration) -> AttentionClip {
         self.recording.snapshot(window)
     }
@@ -80,7 +81,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::Instant;
-    use tweakie_contracts::{AttentionEventKind, IssueKind};
+    use tweakie_contracts::{AttentionEventKind, FrameTier, IssueKind};
     use tweakie_driver::*;
 
     /// A driver whose screen, focus and pause state the test changes.
@@ -353,6 +354,55 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.kind, AttentionEventKind::Click { .. }))
         }));
+    }
+
+    fn sparse(r: &Recorder) -> usize {
+        r.snapshot(window())
+            .frames
+            .iter()
+            .filter(|f| f.tier == FrameTier::Sparse)
+            .count()
+    }
+
+    #[test]
+    fn the_screen_before_a_switch_outlives_the_dense_tier_until_a_pause() {
+        let driver = Arc::new(FakeDriver::default());
+        *driver.app.lock().unwrap() = "Preview".into();
+        let config = RecorderConfig {
+            dense: Duration::from_millis(30),
+            ..fast()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
+
+        // The user switches to TextEdit and stays: Preview's frame is no longer the newest, and
+        // it is tied to the switch, so it moves to the sparse tier instead of going.
+        *driver.app.lock().unwrap() = "TextEdit".into();
+        driver.picture.store(1, Ordering::Relaxed);
+        assert!(eventually(|| sparse(&r) == 1));
+        std::thread::sleep(Duration::from_millis(100));
+        let clip = r.snapshot(window());
+        assert_eq!(clip.frames.len(), 2, "{:?}", clip.frames);
+        assert_eq!(
+            (clip.frames[0].tier, clip.frames[0].jpeg[2]),
+            (FrameTier::Sparse, 0)
+        );
+        assert_eq!(clip.frames[1].tier, FrameTier::Dense, "oldest first");
+
+        // A pause clears the sparse tier with the rest.
+        *driver.paused.lock().unwrap() = Some(PauseReason::ScreenLocked);
+        assert!(eventually(|| r.snapshot(window()).frames.is_empty()));
+        *driver.paused.lock().unwrap() = None;
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        assert_eq!(sparse(&r), 0, "nothing from before the pause comes back");
+
+        // So does a pause check that fails.
+        *driver.app.lock().unwrap() = "Preview".into();
+        driver.picture.store(2, Ordering::Relaxed);
+        assert!(eventually(|| sparse(&r) == 1));
+        driver.pause_fails.store(true, Ordering::Relaxed);
+        assert!(eventually(|| r.snapshot(window()).frames.is_empty()));
     }
 
     #[test]

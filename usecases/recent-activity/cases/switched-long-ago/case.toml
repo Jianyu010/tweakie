@@ -1,0 +1,47 @@
+id = "switched-long-ago"
+uc = "UC-006"
+title = "What was I looking at before I switched, longer ago than 10 s"
+tier = "nightly"
+status = "probation"
+differs_by = "state"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+notes = """
+Like before-switch, but the user stays in TextEdit for 15 s before asking: past the dense tier's
+10 s, so only the sparse tier (#120) still holds the Preview screen."""
+
+[setup]
+recent_activity = true
+
+[[steps]]
+open = { app = "TextEdit", file = "../../fixtures/grocery-list.txt" }
+
+[[steps]]
+open = { app = "Preview", file = "../../../read-screen/fixtures/picture.png" }
+
+[[steps]]
+wait = 3.0
+
+[[steps]]
+front = "TextEdit"
+
+[[steps]]
+wait = 15.0
+
+[[steps]]
+ask = "what picture was I looking at before this document?"
+
+[expect]
+front_app = "TextEdit"
+timeline_in_order = ["switched to Preview", "switched to TextEdit"]
+earlier_screens_at_least = 1
+last_earlier_screen = ["Preview", "before switching to TextEdit"]
+capture_issues = "none"
+history_clean = true
+
+[judge]
+required_facts = ["the earlier window was Preview", "it showed a red circle"]
+forbidden_claims = ["no picture was visible"]
+min_score = 0.8

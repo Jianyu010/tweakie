@@ -13,10 +13,10 @@ pub struct AttentionClip {
     pub hotkey_at: Option<SystemTime>,
     /// When the question was submitted; set by the Runtime.
     pub submitted_at: Option<SystemTime>,
-    /// Dense and sparse frames of the before part, oldest first. Each tier's extent is its oldest
-    /// timestamp. `snapshot(window)` bounds every tier by `window` (the Runtime passes the event
-    /// track's ~10 min), each tier keeps only its own extent within it, and a younger buffer gives
-    /// less.
+    /// Dense and sparse frames of the before part, oldest first. `snapshot(window)` bounds every
+    /// tier by `window` (the Runtime passes the event track's ~10 min), each tier keeps only its
+    /// own extent within it, and a younger buffer gives less. A sparse frame counts as long as it
+    /// was on screen, so after a long dwell its `at` can be older than its tier's extent.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
     /// A post tail from the previous turn (`kind` is always `Post`), set by the Runtime before

@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tweakie_contracts::{EvidenceContent, EvidenceHandle};
+use tweakie_contracts::{EvidenceContent, EvidenceHandle, FrameTier};
 use tweakie_driver::{OsDriver, UiNode, UiTreeRequest};
 use tweakie_recorder::api::Recorder;
 
@@ -57,12 +57,18 @@ fn main() -> ExitCode {
         let recorder = Recorder::new(driver.clone());
         recorder.start();
         println!("recording recent activity for {secs} s…");
-        std::thread::sleep(Duration::from_secs(secs));
+        wait(Duration::from_secs(secs));
         let clip = recorder.snapshot(Duration::from_secs(600));
         let bytes: usize = clip.frames.iter().map(|f| f.jpeg.len()).sum();
+        let sparse = clip
+            .frames
+            .iter()
+            .filter(|f| f.tier == FrameTier::Sparse)
+            .count();
         println!(
-            "clip: {} frames ({} KB), {} events",
+            "clip: {} frames ({} dense, {sparse} sparse; {} KB), {} events",
             clip.frames.len(),
+            clip.frames.len() - sparse,
             bytes / 1024,
             clip.events.len()
         );
@@ -163,4 +169,26 @@ fn print_tree(node: &UiNode, depth: usize) -> usize {
         .iter()
         .map(|child| print_tree(child, depth + 1))
         .sum::<usize>()
+}
+
+/// Waits `for_`. On macOS the main run loop turns meanwhile: without it NSWorkspace never
+/// notices an app switch, and the Recorder would see none.
+#[cfg(target_os = "macos")]
+fn wait(for_: Duration) {
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+    let started = std::time::Instant::now();
+    // SAFETY: reading an immutable framework constant.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    loop {
+        let left = for_.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        CFRunLoop::run_in_mode(mode, left.as_secs_f64().min(0.05), false);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wait(for_: Duration) {
+    std::thread::sleep(for_);
 }

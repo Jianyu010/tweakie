@@ -309,6 +309,34 @@ mod tests {
     }
 
     #[test]
+    fn a_sparse_frame_is_the_screen_before_a_switch_long_ago() {
+        // Preview, then TextEdit for 15 s: the dense tier holds only TextEdit's frame, and the
+        // Preview screen survives as a sparse frame tied to the switch.
+        let sparse = |at, byte| Frame {
+            tier: FrameTier::Sparse,
+            ..frame(at, byte)
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(19)),
+            events: vec![
+                focus(0, "TextEdit", "grocery-list.txt"),
+                focus(1, "Preview", "picture.png"),
+                focus(4, "TextEdit", "grocery-list.txt"),
+            ],
+            frames: vec![sparse(0, 1), sparse(3, 2), frame(4, 3)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        let last = packet.earlier_frames.last().expect("an earlier screen");
+        assert_eq!(last.jpeg, [2]);
+        assert_eq!(
+            last.label,
+            "Preview — \"picture.png\", before switching to TextEdit 15 s ago"
+        );
+    }
+
+    #[test]
     fn scrolls_coalesce_and_issues_become_notes() {
         let scroll = |at| AttentionEvent {
             at: t(at),
