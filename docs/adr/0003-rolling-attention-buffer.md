@@ -53,18 +53,18 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 
 | Tier | Covers | Kept |
 |---|---|---|
-| Dense | the last ~10 s | changed frames, at most ~2 fps, of the display under the cursor |
+| Dense | the last ~10 s | changed frames: at most ~2 fps on the display under the cursor, one every 2 s on the others |
 | Sparse | the last ~3 min | only the frames tied to an event: a focus change, a scroll that settled, a click |
 | Events | the last ~10 min | focus changes, clicks with the AX element under them, scrolls, selection and URL changes, dwell per window |
 
 - **Frames**: a downscaled JPEG of the display plus a full-resolution crop around the cursor, so
   small text stays legible without storing full-resolution frames. A frame is kept only when the
-  display changed. Other displays get a frame only when they change, at most one every 2 s, and
-  their frames sit in the same tiers and count against the same budget; past it, they are thinned
-  before the cursor display's. Dense frames age into the
+  display changed. Other displays get a frame only when they change, at most one every 2 s; their
+  frames sit in the same dense and sparse tiers and count against the same cap and budget. Dense frames age into the
   sparse tier only if an event is tied to them; the rest are dropped. The sparse tier is capped
-  at about 60 frames: past the cap, the oldest are thinned evenly, so a busy 3 min (a click or
-  scroll every second or two) keeps its whole span at a lower density. Budget: about 15 MB.
+  at about 60 frames: past the cap or the budget, other displays' frames are thinned first, then
+  the oldest are thinned evenly, so a busy 3 min (a click or scroll every second or two) keeps its
+  whole span at a lower density. Budget: about 15 MB.
 - **Events**: key presses are counted, never recorded.
 
 **The clip of one ask**
