@@ -118,13 +118,17 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime) -> Vec<EarlierFrame> {
         .collect();
     let mut out: Vec<EarlierFrame> = Vec::new();
     let mut used: Vec<SystemTime> = Vec::new();
-    // Newest switch first; the first focus seen has no window before it.
-    for (n, &(_, switch)) in switches.iter().enumerate().skip(1).rev() {
+    // Newest switch first. The oldest one may have no switch before it in the clip: the user
+    // stayed in one window longer than the event track keeps, or recording had just started.
+    // A frame from before it (each display's newest frame is kept however old) is still the
+    // screen they left; with recording just started there is none, and nothing is attached.
+    for (n, &(_, switch)) in switches.iter().enumerate().rev() {
         if out.len() == MAX_EARLIER {
             break;
         }
         // The frame must be from after the switch before it, or it shows an even older window.
-        let since = switches[n - 1].1.at;
+        let previous = n.checked_sub(1).map(|p| switches[p].1);
+        let since = previous.map_or(SystemTime::UNIX_EPOCH, |e| e.at);
         let Some(frame) = clip
             .frames
             .iter()
@@ -137,11 +141,11 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime) -> Vec<EarlierFrame> {
             continue;
         }
         used.push(frame.at);
-        let shown = match &switches[n - 1].1.kind {
-            AttentionEventKind::FocusChanged { app, window_title } => {
+        let shown = match previous.map(|e| &e.kind) {
+            Some(AttentionEventKind::FocusChanged { app, window_title }) => {
                 window_name(app, window_title)
             }
-            _ => unreachable!("only focus changes are in the list"),
+            _ => "the previous window".to_owned(),
         };
         let to = match &switch.kind {
             AttentionEventKind::FocusChanged { app, .. } => {
@@ -272,6 +276,36 @@ mod tests {
             .map(|f| f.label.as_str())
             .collect();
         assert_eq!(labels, ["A — \"a\", before switching to B 5.0 s ago"]);
+    }
+
+    #[test]
+    fn a_lone_switch_still_gets_the_screen_before_it() {
+        // Ten minutes in one window: its focus event aged out, the frame of it did not.
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus(8, "Xcode", "main.rs")],
+            frames: vec![frame(0, 1), frame(9, 2)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        assert_eq!(packet.earlier_frames.len(), 1);
+        assert_eq!(packet.earlier_frames[0].jpeg, [1]);
+        assert_eq!(
+            packet.earlier_frames[0].label,
+            "the previous window, before switching to Xcode 2.0 s ago"
+        );
+
+        // Recording just started: the first focus has no frame before it, so nothing is attached.
+        let fresh = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus(1, "Safari", "Paper")],
+            frames: vec![frame(2, 1)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &fresh);
+        assert!(packet.earlier_frames.is_empty());
     }
 
     #[test]
