@@ -615,9 +615,12 @@ def test_a_rerun_after_a_base_change_clears_the_stale_evidence() -> None:
     gh.runs = old + new
     assert "predates the PR's base change" in _reason(gh)
     gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T04:30:00Z"}]
-    gh.review_run_list = [
-        {**REVIEW_RUN, "run_started_at": "2026-10-20T04:25:00Z", "updated_at": "2026-10-20T04:31:00Z"}
-    ]
+    gh.review_run_list = [{**REVIEW_RUN, "created_at": "2026-10-20T04:24:00Z"}]
+    gh.review_job_of = {
+        11: [
+            {**REVIEW_JOB, "started_at": "2026-10-20T04:25:00Z", "completed_at": "2026-10-20T04:31:00Z"}
+        ]
+    }
     gh.posted.clear()
     assert _state(gh) == "success"
 
