@@ -151,7 +151,8 @@ Tweaker::confirm(ticket: ConfirmTicket) -> ActionOutcome
 
 The **contracts** crate (L0) holds only the types that cross a boundary: `AttentionClip`,
 `AttentionReport`, `HuntPlan`, `ToolManifest`, `Evidence` (content, provenance, trust, cost,
-handle), `ContextBundle`, `ActionRequest`, `ActionOutcome`, `Budget`, `Issue` and `TraceEvent`.
+handle), `ContextBundle`, `ActionRequest`, `ActionOutcome`, `Budget`, `TargetModel` (image
+capability and per-image token estimate), `Issue` and `TraceEvent`.
 
 A child never calls its parent and siblings never call each other; anything that needs another
 box comes back as a return value or stream event, and the Runtime routes it:
