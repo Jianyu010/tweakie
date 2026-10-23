@@ -179,7 +179,7 @@ inference and engines are not on this path yet.
 | L1 | `tweakie-driver` (+ `-macos`, `-windows`) | the `OsDriver` trait and its platform implementations |
 | L1 | `tweakie-guard` | facade only: `api::Guard::{check, record}` refuse everything with an `Unsupported` issue; `grants`, `budgets`, `confirm`, `audit` are empty |
 | L1 | `tweakie-store` | `api::{Conversation, ConversationTurn, ConversationStore}` (the `history` module): past conversations, newest first, capped at 100, in `history.json`; `evidence_cache` and `settings` are empty |
-| L2 | `tweakie-tools` | `api::capture_context(driver) -> ContextPacket` (the `sensors` module, the Quick lane's sensor set); `manifest`, `fetchers`, `media` and `adapters` are empty |
+| L2 | `tweakie-tools` | `api::capture_context(driver) -> ContextPacket` (the `sensors` module, the Quick lane's sensor set) and `api::ui_tree_evidence(driver, request, handle) -> Evidence` (the UI tree as the compiler's untrusted text tier, #105); `manifest`, `fetchers`, `media` and `adapters` are empty |
 | L2 | `tweakie-recorder` | facade only: `api::Recorder::snapshot(window)` and `api::Recorder::tail(kind, left_at, length, cancel)` return an empty `AttentionClip` / `AttentionTail` with an `Unsupported` issue (ADR-0003: tiers, cursor crops, the tail after submit); `frames`, `events`, `pause` are empty |
 | L2 | `tweakie-inference` | facade only: `api::Inference::infer::<T: Schema>(prompt, images)` returns an `Unsupported` issue; `clients` is empty |
 | L2 | `tweakie-engines` | facade only: the `api::ActionEngine` trait and `api::Engines::invoke`, which returns `ActionOutcome::NotDone` (`Unsupported`); `manifest`, `primitive/*`, `delegated` are empty |

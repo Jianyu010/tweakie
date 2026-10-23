@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+tweakie-contracts.workspace = true
 tweakie-driver.workspace = true
 tweakie-tools.workspace = true
 
