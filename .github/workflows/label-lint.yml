@@ -17,10 +17,10 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
+    runs-on: [self-hosted, tweakie-merge] # trusted hp-laptop runners: write token, never PR code (#89)
     timeout-minutes: 5
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v9
         with:
           script: |
             const marker = '<!-- label-lint -->';

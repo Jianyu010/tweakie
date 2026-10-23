@@ -8,10 +8,13 @@
 # compiles Objective-C (objc2-exception-helper, via wry), which the runner's cc cannot target.
 # So only the Windows target check and link cover it here; build it natively on a Mac before
 # merging.
+#
+# Drafts are skipped, as in ci.yml: mark the PR ready to run it (#84).
 name: Rust
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
     paths: ["Cargo.toml", "Cargo.lock", "crates/**", ".github/workflows/rust.yml"]
   push:
     branches: [main]
@@ -26,6 +29,7 @@ concurrency:
 
 jobs:
   check:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: [self-hosted, tweakie-gate] # hp-laptop; hosted runners are billing-blocked
     timeout-minutes: 30 # the first run on a fresh $HOME downloads ~1 GB of MSVC CRT/SDK
     env:
@@ -51,7 +55,7 @@ jobs:
             --no-same-owner
           rm -f "$RUNNER_TEMP/tree.tar.gz"
       # The runner lives in a bwrap sandbox whose $HOME persists between jobs
-      # (~/gh-runner/state/tweakie/home on the box), so rustup installs once, on the first run.
+      # (~/gh-runner/state/tweakie-gate-<n>/home on the box), so rustup installs once per runner.
       # crates.io and static.rust-lang.org are slow from the box: use the rsproxy mirror.
       - name: Toolchain
         env:

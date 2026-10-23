@@ -216,36 +216,59 @@ make hygiene      # PR rules for the current branch's PR (needs gh)
 ## 9. CI — what runs and how to fix a failure
 
 Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are billing-blocked):
-`tweakie-gate` runs PR code (`ci.yml`, `rust.yml`, `hygiene.yml`, the label bots), and the trusted
-`tweakie-merge` runners run only the gate and merger (`gate.yml`, `gate-queue.yml`), which hold
-write tokens and never run PR code (ADR-0002). Neither has a Swift toolchain, so Swift is checked
-on a Mac with `make check-mac` before a PR is marked ready (ADR-0001).
+`tweakie-gate` (`hp-laptop-tweakie-gate-1`..`-4`) runs PR code (`ci.yml`, `rust.yml`,
+`hygiene.yml`), and the trusted `tweakie-merge` runners run only jobs that hold write tokens and
+never run PR code: the gate and merger (`gate.yml`, `gate-queue.yml`, ADR-0002), the label
+bots (`auto-label.yml`, `label-lint.yml`) and `protect-issues.yml`; the trusted `tweakie-tick`
+runner runs only `gate-tick.yml`; and the `opencode-review` runner runs PPMA's tool-less OpenCode
+reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so platform evidence
+comes from the author (§10, ADR-0005).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`
   (the scripts tests and the layer and facade check).
-- `rust.yml` — on PRs and pushes that touch `Cargo.*` or `crates/**`: `cargo fmt --check`, clippy
-  with `-D warnings` and `cargo test` on Linux (without `tweakie-app`, which needs GTK there), and
-  clippy for the Windows and macOS targets (type-check only; `tweakie-app` only for Windows).
-- `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue and a Conventional Commit
-  title. Reproduce locally with `make hygiene`.
+- `rust.yml` — on PRs (drafts skipped) and pushes that touch `Cargo.*` or `crates/**`:
+  `cargo fmt --check`, clippy with `-D warnings` and `cargo test` on Linux (without `tweakie-app`,
+  which needs GTK there), and clippy for the Windows and macOS targets (type-check only;
+  `tweakie-app` only for Windows).
+- `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue, a Conventional Commit
+  title, and no closing keyword on a protected issue (`.github/protected-issues.txt` on the base,
+  e.g. #81; a PR's copy can only add to it, and a missing or broken list fails).
+  Reproduce locally with `make hygiene`.
 - `label-lint.yml` — issue labels must meet `LABELING.md` (>=1 `type/*` and `source/*`, exactly
   one `priority/*`); a violation adds `status/triage`.
 - `auto-label.yml` — labels a new issue with the model gateway; repository variable
   `AUTOLABEL_MODE=off` disables it.
+- `protect-issues.yml` — reopens a protected issue (`.github/protected-issues.txt` on `main`)
+  that closes anyway, and comments on who or what closed it; a sweep, dispatched hourly by
+  `gate-tick.yml`, catches closes that fire no event (one made with the workflow token).
 - `gate.yml` — `pull_request_target`, one `guard` job running `main`'s `scripts/ci_gate.py`: it
   posts the `merge-gate` commit status pending on a new PR, on new commits and on a base change,
   and re-judges the automatic route on a draft conversion, a ready-for-review or a `pr/hold`
-  change. No PR code runs here (ADR-0002).
+  change. A maintainer's `ready` label turns the gate green without the AI review when tier 1
+  passed; any new push or edit removes it (ADR-0005). No PR code runs here (ADR-0002).
+- `opencode-review.yml` — the AI review of one PR head, dispatched on `main` by the gate once tier
+  1 passed on a member's PR (never on drafts, red PRs, or PRs changing only `docs/` outside
+  `docs/adr/`). It posts a COMMENT review with a verdict and numbered findings (ADR-0005).
 - `gate-queue.yml` — the `revoke`, `auto` and `merge` jobs that follow a tier-1 run, plus a
-  15-minute sweep and a dispatch from `main`. `revoke` fails `merge-gate` after a tier-1 run ends
-  without success; `auto` posts success when every required tier-1 check (`check,hygiene`) passed
-  on the head, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR
-  shares its head; `merge` (`scripts/ci_merge.py`) merges every eligible green PR, oldest first,
-  pinned to its head. It merges with `TWEAKIE_MERGE_TOKEN` when that secret is set, else the
-  workflow token. Either merges PRs that change `.github/workflows/` (#42 was merged with the
+  15-minute sweep and a dispatch from `main` (with `pr`: that PR; without: the sweep). `revoke`
+  fails `merge-gate` after a tier-1 run ends without success, unless a newer passing run of that
+  workflow on the head replaced it; `auto` posts success when the latest run of each workflow of every
+  required tier-1 check (`check,hygiene`) passed on the head, the OpenCode review of the head is
+  clean and each finding it left open is
+  answered, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR shares
+  its head; when only the review is missing it dispatches it, and the sweep re-runs a review run
+  that left none (at most 3 attempts); `merge` (`scripts/ci_merge.py`) merges every eligible
+  green PR, oldest first, pinned to its head. It merges with `TWEAKIE_MERGE_TOKEN` when that
+  secret is set, else the workflow token. Either merges PRs that change `.github/workflows/` (#42 was merged with the
   workflow token), but a merge with the workflow token starts no push workflows, so without the
   secret `main` gets no CI run for the merges the bot makes (#48). The
   repository variable `MERGER=dry-run` makes it only print its steps.
+- `gate-tick.yml` — dispatches the sweep (`gate-queue.yml` without `pr`) every 15 minutes from
+  the `tweakie-tick` runner, because GitHub fires the `*/15` schedule only every few hours (#92).
+  One run ticks for 4 hours, then dispatches its successor; an hourly schedule keeps a run waiting
+  to take over a chain that dies. Two failed dispatches in a row turn the run red. Every fourth
+  tick it also dispatches `protect-issues.yml`'s sweep (a failure there only warns). If PRs wait
+  long for `merge-gate`, check that a `Gate tick` run is in progress and green.
 
 | Step | Fails when | Fix |
 |---|---|---|
@@ -257,9 +280,11 @@ on a Mac with `make check-mac` before a PR is marked ready (ADR-0001).
 | rust: test | a Rust test fails | fix it; `cargo test --workspace` |
 | hygiene: issue link | the PR body has no `Closes #n` | edit the PR body |
 | hygiene: title | the title is not a Conventional Commit | edit the title |
+| hygiene: protected issue | the title or body says `Closes`/`Fixes`/`Resolves` (any form) on a protected issue such as #81, or links only protected issues, or drops one from the list | write `Refs #81` instead, and add `Closes #n` for the PR's own issue; to drop one on purpose, write `Unprotect #n` in the body |
 | label lint | a required label axis is missing | add the label |
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
-| merge-gate failure | a tier-1 run on the head ended without success | push a fix; the next run resets it |
+| merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
+| merge-gate failure | a tier-1 run on the head ended without success | push a fix, or fix the PR body for `hygiene`; the workflow's next run on the head replaces the failed one |
 
 ## 10. Git, PRs, decisions
 
@@ -267,8 +292,14 @@ on a Mac with `make check-mac` before a PR is marked ready (ADR-0001).
 - **Issue first, PR next.** New work starts as an issue; every PR links one (`Closes #n`).
 - Conventional Commits: `type(scope): summary`, types `feat|fix|docs|refactor|test|ci|chore`.
 - Small PRs, one concern each. Open as a draft; mark it ready for review only when it may merge,
-  because a green non-draft PR merges by itself (ADR-0002). Until `make check-mac` passes on a
-  Mac, leave it a draft; add the `pr/hold` label to stop the merger.
+  because a non-draft PR merges by itself once tier 1 and the AI review pass (ADR-0002, ADR-0005).
+  Add the `pr/hold` label to stop the merger.
+- Platform evidence before ready (ADR-0005): `make check-mac` on a Mac when the PR touches
+  `Sources/`, `Tests/`, `Package.swift` or `crates/tweakie-driver-macos`; the `tweakie-probe` output
+  from Windows in the PR body when it touches `crates/tweakie-driver-windows`; neither otherwise.
+  Without the platform, say "not run" in the PR and ask a maintainer, who runs it or adds `ready`.
+- `ready` is a maintainer's deliberate override of the AI review, never the default; agents never
+  add it.
 - A change that changes an invariant, a boundary or the stack gets an ADR in `docs/adr/`.
 - A change worth knowing adds a status entry file in `docs/status/` (§2; never edit §2 by hand).
 
