@@ -186,10 +186,11 @@ impl Recording {
 
     /// Stops the loop and forgets everything recorded.
     pub(crate) fn stop(&self) {
+        // Held to the end, as `start` holds it, so a start and a stop never interleave.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // First, so input reported from here on is dropped even before the watch is removed.
         lock(&self.buffer).recording = false;
-        let running = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(r) = running {
+        if let Some(r) = state.take() {
             r.stop.store(true, Ordering::Relaxed);
             if let Some(id) = r.watch {
                 let _ = self.driver.unwatch_input(id);
@@ -201,6 +202,8 @@ impl Recording {
         b.paused = None;
         b.blind = false;
         b.notes.clear();
+        drop(b);
+        drop(state);
     }
 
     pub(crate) fn snapshot(&self, window: Duration) -> AttentionClip {

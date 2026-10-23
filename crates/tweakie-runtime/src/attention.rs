@@ -42,14 +42,20 @@ pub fn attach_attention(packet: &mut ContextPacket, clip: &AttentionClip) {
     packet.earlier_frames = earlier_frames(clip, now);
 }
 
-/// Runs of scrolls become one line with a count.
+/// Scrolls this close together are one line.
+const SCROLL_RUN: Duration = Duration::from_secs(5);
+
+/// Runs of scrolls, each within a few seconds of the last, become one line with a count.
 fn coalesce<'a>(events: &[&'a AttentionEvent]) -> Vec<(&'a AttentionEvent, usize)> {
     let mut out: Vec<(&AttentionEvent, usize)> = Vec::new();
     for e in events {
         match out.last_mut() {
             Some((last, n))
                 if matches!(last.kind, AttentionEventKind::Scroll)
-                    && matches!(e.kind, AttentionEventKind::Scroll) =>
+                    && matches!(e.kind, AttentionEventKind::Scroll)
+                    && e.at
+                        .duration_since(last.at)
+                        .is_ok_and(|gap| gap <= SCROLL_RUN) =>
             {
                 *last = e;
                 *n += 1;
@@ -294,6 +300,25 @@ mod tests {
             ["recent activity, clicks: Accessibility off"]
         );
         assert!(packet.earlier_frames.is_empty());
+    }
+
+    #[test]
+    fn scrolls_minutes_apart_stay_separate() {
+        let scroll = |at| AttentionEvent {
+            at: t(at),
+            kind: AttentionEventKind::Scroll,
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(100)),
+            events: vec![scroll(10), scroll(12), scroll(90)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some("88 s ago: scrolled (2×)\n10 s ago: scrolled")
+        );
     }
 
     #[test]
