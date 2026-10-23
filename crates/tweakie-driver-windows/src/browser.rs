@@ -85,7 +85,9 @@ pub(crate) fn choose_url(candidates: &[Candidate], window: Rect) -> Option<Strin
 }
 
 fn score(candidate: &Candidate, window: Rect) -> Option<i32> {
-    if candidate.value.trim().is_empty() || !url_like(&candidate.value) || !has_hint(candidate) {
+    // A locale-independent automation id/class is required; a localized Name alone could be a
+    // page form field labelled "URL". The name still adds a small bonus below.
+    if candidate.value.trim().is_empty() || !url_like(&candidate.value) || !has_id_hint(candidate) {
         return None;
     }
 
@@ -124,10 +126,6 @@ fn has_name_hint(candidate: &Candidate) -> bool {
         || name.contains("search or enter")
         || name.contains("enter address")
         || name.contains("search with")
-}
-
-fn has_hint(candidate: &Candidate) -> bool {
-    has_id_hint(candidate) || has_name_hint(candidate)
 }
 
 fn contains_hint(value: &str) -> bool {
@@ -295,6 +293,13 @@ mod tests {
     #[test]
     fn rejects_a_url_in_a_page_field_without_a_hint() {
         let page = candidate("https://example.com", "some-page-field");
+        assert_eq!(choose_url(&[page], window()), None);
+    }
+
+    #[test]
+    fn rejects_a_name_only_page_field() {
+        let mut page = candidate("https://example.com", "");
+        page.name = "URL".into();
         assert_eq!(choose_url(&[page], window()), None);
     }
 

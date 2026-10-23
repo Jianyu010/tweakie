@@ -7,11 +7,13 @@
 //! The worker sets UI Automation's connection and transaction timeouts and turns off
 //! `AutoSetFocus`, so a slow or hung provider cannot focus a control behind the user's back. Each
 //! request runs under `catch_unwind`: a panic replies with an error and the worker keeps serving.
-//! A caller that times out drops the worker handle; the next request starts a fresh one.
+//! A caller that times out drops the worker handle; a later request starts a fresh one, bounded by
+//! a live-worker cap so a provider that never returns cannot leak a thread per capture.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -37,11 +39,24 @@ const BROWSER_URL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Chromium builds its accessibility tree on the first UI Automation query; give it three tries.
 const BROWSER_URL_ATTEMPTS: [(usize, u64); 3] = [(0, 0), (1, 200), (2, 400)];
 const MAX_VALUE_CHARS: usize = 8192;
+/// A selection is sent to the model, so cap it like the URL value instead of forwarding a whole
+/// document from Ctrl+A.
+const MAX_SELECTED_CHARS: usize = 16 * 1024;
+/// Stop looking at Edit controls once the candidate set is this large; address bars rank among the
+/// first controls in the window anyway.
+const MAX_CANDIDATES: usize = 16;
+/// A page can expose thousands of Edit controls. Only the first slice is inspected, and only its
+/// top part, before the expensive per-control reads.
+const MAX_SCAN_ELEMENTS: i32 = 256;
+/// A wedged worker cannot be stopped, so at most one replacement may exist while it drains.
+const MAX_LIVE_WORKERS: usize = 2;
 
 /// The UI Automation worker handle, started on first use.
 #[derive(Debug, Default)]
 pub(crate) struct Uia {
     worker: Mutex<Option<Sender<Request>>>,
+    /// Workers that have not exited yet, including ones abandoned after a timeout.
+    live: Arc<AtomicUsize>,
 }
 
 enum Request {
@@ -91,7 +106,8 @@ impl Uia {
         match reply_rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
-                // A wedged provider must not poison all later captures: start a new worker.
+                // Start over on the next call, but `MAX_LIVE_WORKERS` caps abandoned workers while
+                // the wedged one drains.
                 self.reset();
                 Err(os(operation, "UI Automation did not answer".into()))
             }
@@ -106,11 +122,21 @@ impl Uia {
 
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
+        if self.live.fetch_add(1, Ordering::SeqCst) >= MAX_LIVE_WORKERS {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            return Err("UI Automation is busy with a provider that has not returned".into());
+        }
+        let live = self.live.clone();
         let result = match thread::Builder::new()
             .name("tweakie-uia".into())
-            .spawn(move || worker_main(rx, ready_tx))
-        {
-            Err(error) => Err(format!("could not start the UI Automation thread: {error}")),
+            .spawn(move || {
+                let _guard = LiveGuard(live);
+                worker_main(rx, ready_tx)
+            }) {
+            Err(error) => {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+                Err(format!("could not start the UI Automation thread: {error}"))
+            }
             Ok(_) => match ready_rx.recv_timeout(START_TIMEOUT) {
                 Ok(Ok(())) => Ok(tx),
                 Ok(Err(message)) => Err(message),
@@ -130,6 +156,15 @@ impl Uia {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Keeps the live-worker count accurate when a worker exits for any reason.
+struct LiveGuard(Arc<AtomicUsize>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn worker_main(rx: Receiver<Request>, ready: mpsc::SyncSender<std::result::Result<(), String>>) {
@@ -161,7 +196,9 @@ fn worker_main(rx: Receiver<Request>, ready: mpsc::SyncSender<std::result::Resul
     harden(&automation);
 
     if ready.send(Ok(())).is_err() {
-        // The caller stopped waiting; do not serve requests nobody can send.
+        // The caller stopped waiting; do not serve requests nobody can send. Release the COM
+        // client before uninitializing the apartment.
+        drop(automation);
         // SAFETY: balances CoInitializeEx.
         unsafe { CoUninitialize() };
         return;
@@ -170,6 +207,8 @@ fn worker_main(rx: Receiver<Request>, ready: mpsc::SyncSender<std::result::Resul
     while let Ok(request) = rx.recv() {
         serve(&automation, request);
     }
+    // COM pointers must be released before their apartment is uninitialized.
+    drop(automation);
     // SAFETY: balances CoInitializeEx on this thread.
     unsafe { CoUninitialize() };
 }
@@ -261,12 +300,28 @@ fn text_selection(pattern: &IUIAutomationTextPattern) -> Result<Option<String>> 
 }
 
 fn join_selection(parts: &[String]) -> Option<String> {
-    let text = parts
-        .iter()
-        .map(|part| part.trim())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut text = String::new();
+    let mut used = 0usize;
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if used >= MAX_SELECTED_CHARS {
+            break;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+            used += 1;
+        }
+        for character in part.chars() {
+            if used >= MAX_SELECTED_CHARS {
+                break;
+            }
+            text.push(character);
+            used += 1;
+        }
+    }
     (!text.is_empty()).then_some(text)
 }
 
@@ -317,12 +372,25 @@ fn scan(automation: &IUIAutomation, window: HWND) -> Result<Option<String>> {
     })?;
     let window_rect = rect(unsafe { root.CurrentBoundingRectangle() }.unwrap_or_default());
 
-    let count = unsafe { edits.Length() }.unwrap_or(0);
+    // Browsers put the toolbar at the top of the window; page content (grids, editors, forms) can
+    // expose hundreds of Edit controls. Read the cheap geometry first, skip everything below the
+    // top half, and stop after a small candidate set so the scan fits the caller's timeout.
+    let count = unsafe { edits.Length() }
+        .unwrap_or(0)
+        .min(MAX_SCAN_ELEMENTS);
+    let toolbar_bottom = window_rect.top + window_rect.height() / 2;
     let mut candidates = Vec::new();
     for index in 0..count {
+        if candidates.len() >= MAX_CANDIDATES {
+            break;
+        }
         let Ok(element) = (unsafe { edits.GetElement(index) }) else {
             continue;
         };
+        let bounds = rect(unsafe { element.CurrentBoundingRectangle() }.unwrap_or_default());
+        if window_rect.height() > 0 && bounds.top > toolbar_bottom {
+            continue;
+        }
         if unsafe { element.CurrentIsPassword() }.is_ok_and(|password| password.as_bool()) {
             continue;
         }
@@ -338,7 +406,7 @@ fn scan(automation: &IUIAutomation, window: HWND) -> Result<Option<String>> {
             automation_id: property(unsafe { element.CurrentAutomationId() }),
             class_name: property(unsafe { element.CurrentClassName() }),
             name: property(unsafe { element.CurrentName() }),
-            rect: rect(unsafe { element.CurrentBoundingRectangle() }.unwrap_or_default()),
+            rect: bounds,
         });
     }
     Ok(browser::choose_url(&candidates, window_rect))
@@ -393,6 +461,14 @@ mod tests {
         );
         assert_eq!(join_selection(&[]), None);
         assert_eq!(join_selection(&["  ".into()]), None);
+    }
+
+    #[test]
+    fn truncates_a_large_selection_on_a_char_boundary() {
+        let big = "中".repeat(MAX_SELECTED_CHARS + 100);
+        let text = join_selection(&[big]).expect("selection");
+        assert_eq!(text.chars().count(), MAX_SELECTED_CHARS);
+        assert!(text.chars().all(|character| character == '中'));
     }
 
     #[test]

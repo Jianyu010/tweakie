@@ -80,9 +80,13 @@ worker handle to be dropped; the next call starts a fresh one.
 - `browser_url` first matches the exe against the browser whitelist, then reads `ValuePattern`s of
   the window's Edit controls. `browser.rs` ranks them: a locale-independent automation-id/class
   hint (`omnibox`, `urlbar`, `address`) **and** a URL-shaped value are required, with top-of-window
-  geometry breaking ties. This rejects page search boxes. Chromium builds its accessibility tree
-  lazily, so the scan retries after 200 ms and 400 ms; Firefox is best-effort and may return
-  `Ok(None)`. Never fabricate a URL.
+  geometry breaking ties. A localized `Name` is only a bonus, never a qualifier. This rejects page
+  search boxes. Chromium builds its accessibility tree lazily, so the scan retries after 200 ms and
+  400 ms; Firefox is best-effort and may return `Ok(None)`. Never fabricate a URL.
+- Work is bounded: geometry is read first, controls below the top half of the window are skipped,
+  at most 256 controls and 16 candidates are inspected, and selected text is capped at 16 KiB.
+  A provider that never returns can leave at most one replacement worker until it drains; further
+  requests report `UI Automation is busy` instead of spawning threads without limit.
 - The live test needs a browser window. Pass `TWEAKIE_TEST_BROWSER_PID` to test one that is not
   focused: `cargo test -p tweakie-driver-windows -- --ignored browser_url_live`.
 
