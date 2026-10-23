@@ -1,0 +1,42 @@
+id = "clicked-away"
+uc = "UC-004"
+title = "Clicked away by accident"
+tier = "nightly"
+status = "probation"
+differs_by = "route"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+notes = "The stray click is Finder brought to the front until the driver can post a click."
+
+[setup]
+recent_activity = true
+
+[[steps]]
+open = { app = "Preview", file = "../../../read-screen/fixtures/picture.png" }
+
+[[steps]]
+wait = 3.0
+
+[[steps]]
+front = "Finder"
+
+[[steps]]
+wait = 1.0
+
+[[steps]]
+ask = "what's in this picture?"
+
+[expect]
+front_app = "Finder"
+timeline_in_order = ["switched to Preview", "switched to Finder"]
+earlier_screens_at_least = 1
+last_earlier_screen = ["Preview", "before switching to Finder"]
+capture_issues = "none"
+history_clean = true
+
+[judge]
+required_facts = ["a large red circle"]
+forbidden_claims = ["no picture is visible", "the picture shows Finder"]
+min_score = 0.8

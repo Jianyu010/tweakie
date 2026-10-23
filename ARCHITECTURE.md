@@ -12,7 +12,7 @@ The cross-platform core (issue #11) is laid out as the layered design of #50
 (`docs/specs/2026-10-22-layered-architecture.md`; built in #53). One crate per box, six layers:
 
 ```
-L5 edges        tweakie-app (Tauri) · tweakie-probe · tweakie-mcp-server (not created yet)
+L5 edges        tweakie-app (Tauri) · tweakie-probe · tweakie-usecase · tweakie-mcp-server (not created yet)
 L4 runtime      tweakie-runtime
 L3 components   tweakie-hunter · tweakie-agent-bridge · tweakie-tweaker
 L2 capabilities tweakie-recorder · tweakie-tools · tweakie-inference · tweakie-engines
@@ -61,6 +61,7 @@ history.
 | L4 | `tweakie-runtime` | `api::{Session, PanelState, TurnView}` (the `session` module): the ask panel's model, one conversation about the screen captured when the panel opened; `api::attach_attention` (the `attention` module, a stand-in for Hunter's Attention): a clip's timeline and the screens before the last two focus switches into the `ContextPacket`; `lanes`, `budget`, `router` and `wiring` are empty |
 | L5 | `tweakie-app` | the Tauri tray app: hotkey, ask panel, Settings; wires the driver, the provider and the Recorder (off by default; a Settings switch and a tray item, with ● in the menu bar while it records) |
 | L5 | `tweakie-probe` | prints what the current driver captures; `--attention <s>` runs the Recorder first and adds its recent activity |
+| L5 | `tweakie-usecase` | the use-case runner (`docs/specs/2026-10-23-use-cases.md`): reads `usecases/`, runs each case on a Mac through the real driver, Recorder, capture and provider (no keystrokes, no tray UI), checks its deterministic expectations, asks the agent and has a judge score the answer, and writes `run.json`; macOS only |
 
 - **Providers.** `AgentProvider` streams `AgentOutput::{Text, Status}` from an `AskRequest`
   (question, context, earlier turns). `AgentChoice` names the three built-in choices and builds

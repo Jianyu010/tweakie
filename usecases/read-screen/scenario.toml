@@ -1,0 +1,10 @@
+id = "read-screen"
+title = "Ask anywhere: the agent sees what is on screen and answers"
+goal = """
+Over any app, the hotkey captures the frontmost window, its screenshot and its metadata, and the
+agent's answer is grounded in what is visible."""
+family = "read-screen"
+feature_issue = 11
+owner = "@Jianyu010"
+status = "active"
+floor = "nightly"

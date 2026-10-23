@@ -1,0 +1,28 @@
+[package]
+name = "tweakie-usecase"
+description = "L5 use-case runner: runs the usecases/ tree end to end on a Mac (docs/specs/2026-10-23-use-cases.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tweakie-agent-bridge.workspace = true
+tweakie-common.workspace = true
+tweakie-contracts.workspace = true
+tweakie-driver.workspace = true
+tweakie-recorder.workspace = true
+tweakie-runtime.workspace = true
+tweakie-tools.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+toml = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tweakie-driver-macos.workspace = true
+objc2-core-foundation = "0.3"
+
+[lints]
+workspace = true

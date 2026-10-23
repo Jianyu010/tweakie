@@ -1,0 +1,209 @@
+//! `run.json` (spec §6.3) and how attempts add up to case and run verdicts (spec §6, §12).
+
+use serde::Serialize;
+
+use crate::expect::Check;
+use crate::judge::Score;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Run {
+    pub run_id: String,
+    pub tier: String,
+    pub sha: String,
+    pub platform: String,
+    pub agent: Option<String>,
+    pub judge: Option<JudgeInfo>,
+    pub started_at: String,
+    pub finished_at: String,
+    /// Over counted (active) cases only; `BLOCKED` when none counted.
+    pub verdict: String,
+    pub cases: Vec<CaseResult>,
+    pub not_run: Vec<NotRun>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JudgeInfo {
+    pub agent: String,
+    pub model: Option<String>,
+    pub rubric_version: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseResult {
+    pub id: String,
+    pub uc: Option<String>,
+    pub status: String,
+    pub counted: bool,
+    pub case_hash: String,
+    pub verdict: String,
+    pub attempts: Vec<Attempt>,
+    pub medians: Metrics,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Attempt {
+    pub repeat: u32,
+    pub verdict: String,
+    pub reason: Option<String>,
+    pub expect: Vec<Check>,
+    pub judge: Option<Score>,
+    pub answer: Option<String>,
+    pub metrics: Metrics,
+    /// What went wrong around the case without failing it, e.g. a document left open.
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Metrics {
+    /// Hotkey moment to context ready: snapshot, capture and attention.
+    pub capture_seconds: Option<f64>,
+    pub first_token_seconds: Option<f64>,
+    pub answer_seconds: Option<f64>,
+    pub earlier_screens: Option<usize>,
+    pub clip_frames: Option<usize>,
+    /// `null` until the backends report usage.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotRun {
+    pub id: String,
+    pub why: String,
+}
+
+/// A case passes when most of its decided attempts pass. A blocked attempt (locked screen, no
+/// judge) abstains: it is the machine's state, not the case's, so it never turns a pass into a
+/// fail. With no decided attempt the case is blocked.
+pub fn case_verdict(attempts: &[Attempt]) -> String {
+    let passed = attempts.iter().filter(|a| a.verdict == "PASS").count();
+    let failed = attempts.iter().filter(|a| a.verdict == "FAIL").count();
+    let decided = passed + failed;
+    if decided == 0 {
+        "BLOCKED".into()
+    } else if passed * 2 > decided {
+        "PASS".into()
+    } else {
+        "FAIL".into()
+    }
+}
+
+/// Only active cases count (probation and quarantined ones run but don't count); with none, the
+/// run is `BLOCKED`, never `PASS`.
+pub fn run_verdict(cases: &[CaseResult]) -> String {
+    let counted: Vec<&CaseResult> = cases.iter().filter(|c| c.counted).collect();
+    if counted.is_empty() || counted.iter().all(|c| c.verdict == "BLOCKED") {
+        "BLOCKED".into()
+    } else if counted.iter().any(|c| c.verdict == "FAIL") {
+        "FAIL".into()
+    } else {
+        "PASS".into()
+    }
+}
+
+/// The median of each metric over the attempts that have it.
+pub fn medians(attempts: &[Attempt]) -> Metrics {
+    fn median(mut v: Vec<f64>) -> Option<f64> {
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        let n = v.len();
+        Some(if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        })
+    }
+    let f = |get: fn(&Metrics) -> Option<f64>| {
+        median(attempts.iter().filter_map(|a| get(&a.metrics)).collect())
+    };
+    let u = |get: fn(&Metrics) -> Option<usize>| {
+        median(
+            attempts
+                .iter()
+                .filter_map(|a| get(&a.metrics).map(|n| n as f64))
+                .collect(),
+        )
+        .map(|m| m.round() as usize)
+    };
+    Metrics {
+        capture_seconds: f(|m| m.capture_seconds),
+        first_token_seconds: f(|m| m.first_token_seconds),
+        answer_seconds: f(|m| m.answer_seconds),
+        earlier_screens: u(|m| m.earlier_screens),
+        clip_frames: u(|m| m.clip_frames),
+        input_tokens: None,
+        output_tokens: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attempt(verdict: &str, seconds: f64) -> Attempt {
+        Attempt {
+            repeat: 1,
+            verdict: verdict.into(),
+            reason: None,
+            expect: Vec::new(),
+            judge: None,
+            answer: None,
+            metrics: Metrics {
+                answer_seconds: Some(seconds),
+                ..Default::default()
+            },
+            notes: Vec::new(),
+        }
+    }
+
+    fn case(verdict: &str, counted: bool) -> CaseResult {
+        CaseResult {
+            id: "s/c".into(),
+            uc: None,
+            status: if counted { "active" } else { "probation" }.into(),
+            counted,
+            case_hash: String::new(),
+            verdict: verdict.into(),
+            attempts: Vec::new(),
+            medians: Metrics::default(),
+        }
+    }
+
+    #[test]
+    fn repeats_are_one_vote_by_majority() {
+        let a = [
+            attempt("PASS", 1.0),
+            attempt("FAIL", 2.0),
+            attempt("PASS", 9.0),
+        ];
+        assert_eq!(case_verdict(&a), "PASS");
+        assert_eq!(case_verdict(&a[1..2]), "FAIL");
+        assert_eq!(case_verdict(&[attempt("BLOCKED (judge)", 0.0)]), "BLOCKED");
+        let locked = attempt("BLOCKED (screen locked)", 0.0);
+        assert_eq!(
+            case_verdict(&[attempt("PASS", 1.0), locked.clone(), locked]),
+            "PASS",
+            "blocked attempts abstain"
+        );
+        assert_eq!(medians(&a).answer_seconds, Some(2.0));
+    }
+
+    #[test]
+    fn only_active_cases_count() {
+        assert_eq!(
+            run_verdict(&[case("FAIL", false)]),
+            "BLOCKED",
+            "probation never decides"
+        );
+        assert_eq!(
+            run_verdict(&[case("PASS", true), case("FAIL", false)]),
+            "PASS"
+        );
+        assert_eq!(
+            run_verdict(&[case("PASS", true), case("FAIL", true)]),
+            "FAIL"
+        );
+    }
+}

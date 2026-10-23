@@ -25,6 +25,7 @@ tweakie-runtime = { path = "crates/tweakie-runtime" }
 tweakie-store = { path = "crates/tweakie-store" }
 tweakie-tools = { path = "crates/tweakie-tools" }
 tweakie-tweaker = { path = "crates/tweakie-tweaker" }
+tweakie-usecase = { path = "crates/tweakie-usecase" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
