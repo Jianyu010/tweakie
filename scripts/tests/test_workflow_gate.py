@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from scripts.ci_gate import REVIEW_RUN_NAME
+
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 
 
@@ -27,12 +29,14 @@ def test_the_pr_gate_run_has_no_job_that_can_be_skipped() -> None:
     assert """'["opened","reopened","synchronize","edited"]'""" in jobs
 
 
-def test_the_queue_keeps_its_jobs_and_wakes_on_the_review() -> None:
+def test_the_queue_keeps_its_jobs_and_may_dispatch_the_review() -> None:
     triggers, jobs = _parts("gate-queue.yml")
     assert triggers == {"workflow_run", "workflow_dispatch", "schedule"}
     assert re.findall(r"(?m)^  (\w+):", jobs) == ["revoke", "auto", "merge"]
     source = (WORKFLOWS / "gate-queue.yml").read_text(encoding="utf-8")
-    assert "workflows: [CI, PR hygiene, Rust, Gate, OpenCode Review]" in source
+    # a review run wakes the gate through its wake-gate job, not workflow_run (#94)
+    assert "workflows: [CI, PR hygiene, Rust, Gate]" in source
+    assert "OpenCode Review" not in source
     assert "types: [completed]" in source  # a tier-1 run that starts wakes nothing
     assert "issue_comment" not in source
     assert "ci_pr_relevance" not in source
@@ -42,24 +46,57 @@ def test_the_queue_keeps_its_jobs_and_wakes_on_the_review() -> None:
     assert "actions: write" in auto
     assert "actions: write" not in revoke + merge
     assert "github.event.workflow_run.event == 'pull_request'" in revoke
-    # a review run counts only from main; its run-name names the PR
-    assert "github.event.workflow_run.head_branch == github.event.repository.default_branch" in auto
-    assert 'auto --review-title "$REVIEW_TITLE"' in auto
 
 
 def test_the_review_runs_only_from_main_and_never_runs_pr_code() -> None:
     triggers, jobs = _parts("opencode-review.yml")
     assert triggers == {"workflow_dispatch"}  # the gate starts it; a PR event cannot
     source = (WORKFLOWS / "opencode-review.yml").read_text(encoding="utf-8")
-    # the gate's REVIEW_RUN_NAME reads the PR and head from this
-    assert "run-name: OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}" in source
-    assert "if: github.ref == 'refs/heads/main'" in jobs
-    assert "runs-on: [self-hosted, opencode-review]" in jobs
+    review, wake = jobs.split("\n  wake-gate:\n", 1)
+    assert "if: github.ref == 'refs/heads/main'" in review
+    assert "runs-on: [self-hosted, opencode-review]" in review
     assert "actions/checkout" not in source
     assert "secrets." not in source
-    run = jobs.split("run: |", 1)[1]
-    assert "${{" not in run  # untrusted values reach the script only through env
+    for job in (review, wake):
+        for run in re.findall(r"(?ms)^        run: \|\n(.*?)(?=^      - |\Z)", job):
+            assert "${{" not in run  # untrusted values reach the scripts only through env
     assert "group: opencode-review-${{ github.repository }}-${{ inputs.pr }}" in source
+
+
+def _yaml_scalar(line: str) -> str:
+    """A one-line YAML value as YAML reads it: quotes stripped, or cut at a ` #` comment."""
+    value = line.split(":", 1)[1].strip()
+    if value[:1] in ("'", '"'):
+        return value[1:-1]
+    return value.split(" #", 1)[0]
+
+
+def test_the_review_run_name_names_the_pr_head_the_gate_reads() -> None:
+    """#94: unquoted, ` #${{ inputs.pr }}…` was a YAML comment and every run was nameless."""
+    source = (WORKFLOWS / "opencode-review.yml").read_text(encoding="utf-8")
+    line = next(x for x in source.splitlines() if x.startswith("run-name:"))
+    title = _yaml_scalar(line)
+    assert title == "OpenCode review of #${{ inputs.pr }} at ${{ inputs.sha }}"
+    rendered = title.replace("${{ inputs.pr }}", "66").replace("${{ inputs.sha }}", "a" * 40)
+    match = REVIEW_RUN_NAME.search(rendered)
+    assert match is not None and match.groups() == ("66", "a" * 40)
+
+
+def test_a_finished_review_wakes_the_gate_from_a_trusted_runner() -> None:
+    """#94: a run the gate dispatched starts no `workflow_run`, so the review wakes the gate."""
+    _, jobs = _parts("opencode-review.yml")
+    review, wake = jobs.split("\n  wake-gate:\n", 1)
+    assert "actions: write" not in review  # the reviewer's job never holds it
+    assert "needs: review" in wake
+    assert "if: always() && github.ref == 'refs/heads/main'" in wake
+    assert "runs-on: [self-hosted, tweakie-merge]" in wake
+    assert "actions: write" in wake
+    assert "/actions/workflows/gate-queue.yml/dispatches" in wake
+    assert '*[!0-9]*' in wake  # the PR input is checked to be a number before it is sent
+    assert "continue-on-error: true" in wake  # a lost wake never turns the review run red
+    # a dispatch GitHub may have taken is never sent again
+    curl = re.findall(r"(?m)^\s*curl .*$", wake)
+    assert curl and all("--retry" not in line for line in curl)
 
 
 def test_gate_jobs_fetch_main_scripts_without_git() -> None:
@@ -98,6 +135,16 @@ def test_no_gate_job_runs_pr_code_or_shares_the_pr_code_runner() -> None:
         assert "tweakie-merge" not in (WORKFLOWS / name).read_text()
 
 
+def test_the_label_bots_hold_write_tokens_so_they_run_on_the_trusted_runners() -> None:
+    # auto-label and label-lint can write to issues, and `tweakie-gate` keeps $HOME between jobs,
+    # so a PR job could leave something there for them to pick up (#89).
+    for name in ("auto-label.yml", "label-lint.yml", "protect-issues.yml"):
+        source = (WORKFLOWS / name).read_text(encoding="utf-8")
+        assert source.count("runs-on: [self-hosted, tweakie-merge]") == 1
+        assert "tweakie-gate]" not in source
+        assert "actions/checkout" not in source
+
+
 def test_required_checks_are_the_same_in_every_job() -> None:
     values = []
     for name in ("gate.yml", "gate-queue.yml"):
@@ -118,8 +165,6 @@ def test_queue_jobs_start_only_on_runs_that_can_change_a_gate() -> None:
     assert "github.event.workflow_run.name != 'Gate'" in auto
     group = (
         "gate-auto-${{ github.event.workflow_run.pull_requests[0].number || "
-        # a dispatched review run lists no PR and its head is main: its run-name names the PR
-        "github.event.workflow_run.display_title || "
         "github.event.workflow_run.head_sha || inputs.pr || 'sweep' }}"
     )
     assert f"group: {group}" in auto
@@ -131,3 +176,38 @@ def test_queue_jobs_start_only_on_runs_that_can_change_a_gate() -> None:
     assert gate_ran in merge
     main_moved = "workflow_run.name == 'CI' && github.event.workflow_run.event == 'push'"
     assert main_moved in merge
+
+
+def test_a_dispatch_without_a_pr_runs_the_sweep() -> None:
+    # GitHub fires the `*/15` schedule only every few hours (#92), so gate-tick.yml dispatches the
+    # sweep instead: a dispatch from main with no `pr` must do what the schedule does.
+    source = (WORKFLOWS / "gate-queue.yml").read_text(encoding="utf-8")
+    pr_input = re.search(r"(?ms)^      pr:\n(.*?)^      \w", source)
+    assert pr_input is not None
+    assert "required: false" in pr_input.group(1)
+    assert (
+        "SWEEP: ${{ github.event_name == 'schedule' || "
+        "(github.event_name == 'workflow_dispatch' && !inputs.pr) }}" in source
+    )
+
+
+def test_the_tick_dispatches_the_sweep_from_its_own_trusted_runner() -> None:
+    triggers, jobs = _parts("gate-tick.yml")
+    assert triggers == {"schedule", "workflow_dispatch"}
+    source = (WORKFLOWS / "gate-tick.yml").read_text(encoding="utf-8")
+    # Its own runner: it sleeps between ticks, so it must not hold a tweakie-merge runner, and it
+    # holds actions: write, so never a tweakie-gate one (PR code).
+    assert jobs.count("runs-on: [self-hosted, tweakie-tick]") == 1
+    assert "tweakie-gate]" not in source and "tweakie-merge]" not in source
+    assert "actions/checkout" not in source
+    assert "permissions: {}" in source and "actions: write" in source
+    # One chain: a newer run waits for the running one instead of cancelling it.
+    assert "group: gate-tick" in source and "cancel-in-progress: false" in source
+    # Each tick dispatches the sweep on main; the last one hands over to a fresh run.
+    assert "dispatch gate-queue.yml" in source and "dispatch gate-tick.yml" in source
+    assert '{"ref":"main"}' in source
+    assert "sleep 900" in source
+    # A POST that reached GitHub is never retried, and an outage turns the run red.
+    assert "--retry-all-errors" not in source
+    assert 'if [ "$fails" -ge 2 ]' in source and "exit 1" in source
+    assert 'cron: "7 * * * *"' in source

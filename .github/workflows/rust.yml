@@ -53,7 +53,7 @@ jobs:
             --no-same-owner
           rm -f "$RUNNER_TEMP/tree.tar.gz"
       # The runner lives in a bwrap sandbox whose $HOME persists between jobs
-      # (~/gh-runner/state/tweakie/home on the box), so rustup installs once, on the first run.
+      # (~/gh-runner/state/tweakie-gate-<n>/home on the box), so rustup installs once per runner.
       # crates.io and static.rust-lang.org are slow from the box: use the rsproxy mirror.
       - name: Toolchain
         env:

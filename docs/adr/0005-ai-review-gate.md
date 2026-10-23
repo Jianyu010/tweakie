@@ -26,14 +26,16 @@ can only be built on a Mac (`make check-mac`), and Windows runtime behaviour onl
    PR's head commit reports no blocking findings and every finding it left open was answered (a
    resolved thread, a thread reply, or a conversation comment `F2: <fix or reason>` from the PR's
    author or the repository owner). A review counts only when `github-actions[bot]` posted it
-   with the head's marker during a successful run of main's `opencode-review.yml` for that head.
+   with the head's marker while the successful `review` job of main's `opencode-review.yml` for
+   that head was running.
    A missing, failed, timed-out or unreadable review keeps the gate **pending** (fail closed).
 2. **The gate starts the review, after tier 1.** `opencode-review.yml` has no PR trigger. When tier
    1 passed and only the review is missing, `auto` dispatches it on `main`. The run-name
    `OpenCode review of #<pr> at <sha>` ties the run to the head. So drafts, red PRs and pushes
    that a newer push replaces spend no gateway slots. When a review run ends with no review (the
    gateway was busy), the 15-minute sweep re-runs it after 10 minutes, at most 3 attempts in all.
-   When a review run ends, `gate-queue.yml` runs again for its PR; the sweep is the fallback.
+   When a review run ends, its `wake-gate` job dispatches `gate-queue.yml` for the PR (a run the
+   gate dispatched starts no `workflow_run`, #94); the sweep is the fallback.
 3. **Only members' PRs are reviewed automatically.** A PR whose author is not `OWNER`, `MEMBER` or
    `COLLABORATOR` is not dispatched. It waits for a maintainer's review and `ready`.
 4. **Docs-only PRs skip the review.** A PR that changes only files under `docs/` outside

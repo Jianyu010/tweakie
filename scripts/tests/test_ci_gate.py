@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import time
 import zlib
@@ -18,6 +19,7 @@ from scripts.ci_gate import (
     AUTO_PENDING,
     AUTO_SUCCESS,
     BASE_CHANGED,
+    CALL_RETRIES,
     CHANGED,
     HOLD,
     LABEL,
@@ -26,6 +28,9 @@ from scripts.ci_gate import (
     REVIEW_AUTHOR,
     REVIEW_CLEAN,
     REVIEW_HEADING,
+    REVIEW_WORKFLOW,
+    RETRY_BACKOFF_S,
+    UNATTRIBUTED,
     UNTRUSTED,
     SWEEP_SLOT_S,
     UNCHECKED,
@@ -33,7 +38,6 @@ from scripts.ci_gate import (
     BudgetSpent,
     GitHub,
     auto,
-    auto_for_review_run,
     auto_for_sha,
     guard,
     request_review,
@@ -59,8 +63,16 @@ REVIEW_RUN = {
     "status": "completed",
     "conclusion": "success",
     "run_attempt": 1,
+    "created_at": "2026-10-20T03:59:50Z",
     "run_started_at": "2026-10-20T04:00:00Z",
     "updated_at": "2026-10-20T04:06:00Z",
+}
+REVIEW_JOB = {
+    "name": "review",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-10-20T04:01:00Z",
+    "completed_at": "2026-10-20T04:05:30Z",
 }
 
 
@@ -99,6 +111,9 @@ class FakeGitHub(GitHub):
         self.paths = ["crates/x/src/lib.rs"]
         self.review_list: list[dict[str, Any]] = [dict(REVIEW)]
         self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
+        self.review_job_of: dict[int, list[dict[str, Any]]] = {11: [dict(REVIEW_JOB)]}
+        self.job_reads: list[int] = []
+        self.forced: list[bool] = []
         self.thread_list: list[dict[str, Any]] = []
         self.comment_list: list[dict[str, Any]] = []
         self.dispatched: list[tuple[int, str]] = []
@@ -108,6 +123,8 @@ class FakeGitHub(GitHub):
         self.removed = 0
         self.comments: list[str] = []
         self.runs: list[dict[str, Any]] = list(GREEN)
+        self.workflow_run_list: list[dict[str, Any]] = []
+        self.workflow_run_fail = False
         self.heads = [7]
         self.posted: list[tuple[str, str, str]] = []
         self.base_changed = ""
@@ -137,8 +154,13 @@ class FakeGitHub(GitHub):
     def review_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.review_run_list
 
-    def dispatch_review(self, number: int, sha: str) -> None:
+    def review_jobs(self, run_id: int) -> list[dict[str, Any]]:
+        self.job_reads.append(run_id)
+        return self.review_job_of.get(run_id, [])
+
+    def dispatch_review(self, number: int, sha: str, force: bool = False) -> None:
         self.dispatched.append((number, sha))
+        self.forced.append(force)
 
     def threads(self, number: int) -> list[dict[str, Any]]:
         return self.thread_list
@@ -172,6 +194,11 @@ class FakeGitHub(GitHub):
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.runs
+
+    def workflow_runs(self, sha: str) -> list[dict[str, Any]]:
+        if self.workflow_run_fail:
+            raise urllib.error.HTTPError("x", 500, "boom", Message(), None)
+        return self.workflow_run_list
 
     def open_pulls_with_head(self, sha: str) -> list[int]:
         return self.heads
@@ -337,6 +364,114 @@ def test_cancelled_runs_carry_no_verdict() -> None:
     ]
 
 
+def test_a_rerun_of_the_same_workflow_replaces_its_earlier_run() -> None:
+    """Editing the PR body re-runs hygiene.yml on the same head; its pass replaces the failure."""
+    hygiene = {**GREEN[1], "workflow": ".github/workflows/hygiene.yml"}
+    failed = {**hygiene, "id": 1, "conclusion": "failure", "started_at": "1"}
+    passed = {**hygiene, "id": 2, "started_at": "2"}
+    assert tier1_problems([GREEN[0], failed, passed], REQUIRED) == []
+    assert tier1_problems([GREEN[0], passed, failed], REQUIRED) == []
+    # The other way round, the latest run's failure stands.
+    later_failure = {**failed, "id": 3, "started_at": "3"}
+    assert tier1_problems([GREEN[0], passed, later_failure], REQUIRED) == [
+        "`hygiene` concluded failure"
+    ]
+    # A latest run that is running blocks until it ends.
+    running = {**hygiene, "id": 4, "status": "in_progress", "conclusion": None, "started_at": "4"}
+    assert tier1_problems([GREEN[0], failed, running], REQUIRED) == [
+        "`hygiene` is still in_progress"
+    ]
+
+
+def test_the_newer_workflow_run_wins_whenever_its_job_started() -> None:
+    """Tier 1 orders a workflow's runs as revoke does: by workflow run, not by job start."""
+    hygiene = {**GREEN[1], "workflow": "hygiene.yml pull_request"}
+    older = {**hygiene, "workflow_run_id": 10, "conclusion": "failure", "started_at": "5"}
+    newer = {**hygiene, "workflow_run_id": 11, "started_at": "4"}  # its job started first
+    assert tier1_problems([GREEN[0], older, newer], REQUIRED) == []
+
+
+def test_a_queued_rerun_is_the_latest() -> None:
+    """A queued run has no ``started_at`` yet; it must not lose to the older run it replaces."""
+    hygiene = {**GREEN[1], "workflow": "hygiene.yml pull_request"}
+    passed = {**hygiene, "id": 1, "started_at": "2026-10-22T16:00:00Z"}
+    queued = {**hygiene, "id": 2, "status": "queued", "conclusion": None, "started_at": None}
+    assert tier1_problems([GREEN[0], passed, queued], REQUIRED) == ["`hygiene` is still queued"]
+    assert tier1_problems([GREEN[0], queued, passed], REQUIRED) == ["`hygiene` is still queued"]
+
+
+def test_a_queued_run_after_a_base_change_is_not_stale() -> None:
+    gh = FakeGitHub()
+    gh.base_changed = "2"
+    queued = {**GREEN[1], "status": "queued", "conclusion": None, "started_at": None}
+    gh.runs = [{**GREEN[0], "started_at": "3"}, queued]
+    assert _reason(gh).endswith("`hygiene` is still queued")
+
+
+def test_a_newer_run_of_one_workflow_does_not_hide_another_workflows_failure() -> None:
+    """``check`` from rust.yml failed; a later ``check`` from ci.yml passing must not clear it."""
+    rust = {**GREEN[0], "workflow": ".github/workflows/rust.yml", "conclusion": "failure"}
+    ci = {**GREEN[0], "workflow": ".github/workflows/ci.yml", "started_at": "2"}
+    assert tier1_problems([rust, ci, GREEN[1]], REQUIRED) == ["`check` concluded failure"]
+
+
+def test_runs_of_an_unknown_workflow_all_count() -> None:
+    """Without the workflow (its lookup failed), no run replaces another: every one must pass."""
+    failed = {**GREEN[1], "id": 1, "conclusion": "failure", "started_at": "1"}
+    passed = {**GREEN[1], "id": 2, "started_at": "2"}
+    assert tier1_problems([GREEN[0], failed, passed], REQUIRED) == [
+        "`hygiene` concluded failure"
+    ]
+
+
+def test_check_runs_are_tagged_with_their_workflow(capsys: pytest.CaptureFixture[str]) -> None:
+    """The check suite of each run maps to the workflow run, whose path names the workflow."""
+
+    class Api(GitHub):
+        def __init__(self, runs_fail: bool | Exception = False) -> None:
+            super().__init__("o/r", "t")
+            self.runs_fail = runs_fail
+
+        def call(self, method: str, path: str, body: Any = None) -> Any:
+            if path.startswith(f"/commits/{SHA}/check-runs"):
+                return {
+                    "check_runs": [
+                        {"name": "hygiene", "check_suite": {"id": 5}},
+                        {"name": "other", "check_suite": {"id": 6}},
+                    ]
+                }
+            if path.startswith(f"/actions/runs?head_sha={SHA}"):
+                if "page=1" not in path:
+                    return {"workflow_runs": []}
+                if isinstance(self.runs_fail, Exception):
+                    raise self.runs_fail
+                if self.runs_fail:
+                    raise urllib.error.HTTPError(path, 500, "boom", Message(), None)
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 9,
+                            "check_suite_id": 5,
+                            "path": ".github/workflows/hygiene.yml",
+                            "event": "pull_request",
+                        }
+                    ]
+                }
+            raise AssertionError(path)
+
+    runs = Api().check_runs(SHA)
+    assert [r.get("workflow") for r in runs] == [".github/workflows/hygiene.yml pull_request", None]
+    assert [r.get("workflow_run_id") for r in runs] == [9, None]
+    assert [r.get("workflow") for r in Api(runs_fail=True).check_runs(SHA)] == [None, None]
+    assert "every run counts" in capsys.readouterr().out
+    # A network failure (not only an HTTP error) also leaves the runs untagged.
+    for exc in (urllib.error.URLError("reset"), TimeoutError("slow")):
+        assert [r.get("workflow") for r in Api(runs_fail=exc).check_runs(SHA)] == [None, None]
+    # The sweep's budget still stops the job.
+    with pytest.raises(BudgetSpent):
+        Api(runs_fail=BudgetSpent("GET /actions/runs")).check_runs(SHA)
+
+
 def test_a_missing_check_is_a_problem() -> None:
     assert tier1_problems([GREEN[0]], REQUIRED) == ["`hygiene` has not run on this commit"]
 
@@ -388,6 +523,39 @@ def test_hold_draft_and_conflicts_close_the_route() -> None:
     assert _state(gh) == "pending"
 
 
+def test_revoke_skips_a_run_a_newer_run_of_its_workflow_replaced() -> None:
+    """An old failed run finishing after its re-run must not re-fail the gate auto greened."""
+    hygiene = {"path": ".github/workflows/hygiene.yml", "event": "pull_request"}
+    done = {"status": "completed", "conclusion": "success"}
+    gh = FakeGitHub()
+    gh.workflow_run_list = [{**hygiene, "id": 10}, {**hygiene, "id": 11, **done}]
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+    assert gh.posted == []
+    # The newest run's failure stands, and so does one from another workflow or trigger.
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
+    gh.workflow_run_list += [{**hygiene, "id": 12, "event": "push"}]
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
+    assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
+    # Only a newer run that passed replaces the failure: one that was cancelled or skipped carries
+    # no verdict, and one still running may yet be cancelled (its success re-greens the gate).
+    gh = FakeGitHub()
+    for later in ("cancelled", "skipped", "failure", None):
+        gh.posted.clear()
+        gh.workflow_run_list = [
+            {**hygiene, "id": 10},
+            {**hygiene, "id": 11, "status": "completed" if later else "in_progress",
+             "conclusion": later},
+        ]
+        revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+        assert len(gh.posted) == 1, later
+    # Without the runs (a failed lookup, or no run id) the failure stands: fail closed.
+    gh = FakeGitHub()
+    gh.workflow_run_fail = True
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+    revoke(gh, SHA, "PR hygiene", "failure", "run")
+    assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
+
+
 def test_a_failed_tier1_leaves_the_gate_to_revoke_and_a_running_one_waits() -> None:
     gh = FakeGitHub()
     gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
@@ -426,6 +594,34 @@ def test_a_base_change_makes_earlier_evidence_stale() -> None:
     assert "before the PR's base changed" in _reason(gh)
     gh = FakeGitHub()
     gh.base_changed = "0"
+    assert _state(gh) == "success"
+
+
+def test_a_rerun_after_a_base_change_clears_the_stale_evidence() -> None:
+    """Re-running each workflow on the head counts, though the earlier runs stay listed.
+
+    The review is a separate rule: one submitted before the base change is stale until the
+    review runs again.
+    """
+    gh = FakeGitHub()
+    gh.base_changed = "2026-10-20T04:10:00Z"  # after REVIEWED_AT
+    old = [
+        {**run, "workflow": f"{run['name']}.yml", "id": 1, "started_at": "2026-10-20T03:00:00Z"}
+        for run in GREEN
+    ]
+    new = [{**run, "started_at": "2026-10-20T04:20:00Z", "id": 2} for run in old]
+    gh.runs = old
+    assert "before the PR's base changed" in _reason(gh)
+    gh.runs = old + new
+    assert "predates the PR's base change" in _reason(gh)
+    gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T04:30:00Z"}]
+    gh.review_run_list = [{**REVIEW_RUN, "created_at": "2026-10-20T04:24:00Z"}]
+    gh.review_job_of = {
+        11: [
+            {**REVIEW_JOB, "started_at": "2026-10-20T04:25:00Z", "completed_at": "2026-10-20T04:31:00Z"}
+        ]
+    }
+    gh.posted.clear()
     assert _state(gh) == "success"
 
 
@@ -586,6 +782,79 @@ def test_the_sweep_re_checks_only_what_the_automatic_route_posted() -> None:
     assert gh.posted[-1][1] == "success"
 
 
+def test_the_sweep_re_checks_a_tier1_failure() -> None:
+    """A failure posted while the runs could not be read must not stick once tier 1 passes."""
+    for failed in ("PR hygiene concluded failure; fix it and push",  # revoke
+                   "`hygiene` concluded failure; fix it and push"):  # guard, on a base change
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        sweep(gh, REQUIRED, "run")
+        assert gh.posted[-1][1] == "success"
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
+        sweep(gh, REQUIRED, "run")
+        assert gh.posted == []  # still failing: the failure stays
+
+
+def test_the_sweep_keeps_a_tier1_failure_no_required_check_shows() -> None:
+    """A workflow whose latest run failed keeps the gate failed, whatever its check runs say."""
+    hygiene = {"path": ".github/workflows/hygiene.yml", "event": "pull_request"}
+    rust = {"path": ".github/workflows/rust.yml", "event": "pull_request"}
+    failed = "Rust concluded startup_failure; fix it and push"
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [{**rust, "id": 3, "status": "completed", "conclusion": "startup_failure"}]
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+    # Superseded by a run of the same workflow that passed: re-judged. One still queued or
+    # running has no verdict yet, so the failure stays until it passes.
+    for later, posted in (({"status": "completed", "conclusion": "success"}, True),
+                          ({"status": "in_progress", "conclusion": None}, False),
+                          ({"status": "queued"}, False)):
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        gh.workflow_run_list = [
+            {**rust, "id": 3, "status": "completed", "conclusion": "failure"},
+            {**rust, "id": 4, **later},
+            {**hygiene, "id": 5, "status": "completed", "conclusion": "success"},
+        ]
+        sweep(gh, REQUIRED, "run")
+        assert (gh.posted[-1][1] == "success" if posted else gh.posted == []), later
+    # A cancelled newer run supersedes nothing; unreadable runs keep the failure.
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [
+        {**rust, "id": 3, "status": "completed", "conclusion": "failure"},
+        {**rust, "id": 4, "status": "completed", "conclusion": "cancelled"},
+    ]
+    sweep(gh, REQUIRED, "run")
+    gh.workflow_run_fail = True
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+    # The Gate's own pull_request_target runs are not tier 1.
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [
+        {"path": ".github/workflows/gate.yml", "event": "pull_request_target", "id": 6,
+         "status": "completed", "conclusion": "failure"},
+    ]
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][1] == "success"
+
+
+def test_the_sweep_re_checks_a_ready_prs_tier1_failure() -> None:
+    """The maintainer route stuck on a tier-1 failure that a re-run cleared is re-judged too."""
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.gates[SHA] = f"`{LABEL}`: `hygiene` concluded failure"
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][1:] == ("success", OVERRIDE_SUCCESS)
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.gates[SHA] = f"`{LABEL}`: only a maintainer may add it"  # its events re-judge the rest
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+
+
 def test_the_sweep_leaves_an_uncomputed_mergeable_for_the_next_sweep() -> None:
     gh = FakeGitHub()
     gh.gates[SHA] = AUTO_SUCCESS
@@ -677,6 +946,91 @@ def test_an_http_error_near_the_deadline_stays_an_error(monkeypatch: pytest.Monk
     gh.deadline = time.monotonic() + 0.5
     with pytest.raises(urllib.error.HTTPError):
         gh.call("GET", "/pulls/7")
+
+
+class _Flaky:
+    """``urlopen`` that answers ``codes`` as HTTP errors in turn, then 200 with ``[]``."""
+
+    def __init__(self, *codes: int) -> None:
+        self.codes = list(codes)
+        self.sent: list[str] = []
+
+    def __call__(self, request: urllib.request.Request, timeout: float) -> Any:
+        self.sent.append(f"{request.get_method()} {request.full_url}")
+        if self.codes:
+            code = self.codes.pop(0)
+            raise urllib.error.HTTPError("u", code, "error", Message(), None)
+        return io.BytesIO(b"[]")
+
+
+@pytest.mark.parametrize("code", [429, 500, 502, 503, 504])
+def test_a_transient_server_error_is_retried(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    flaky = _Flaky(code)  # run 39808716894: a 500, then 200 a minute later
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    assert GitHub("o/r", "t").open_pulls_with_head(SHA) == []
+    assert len(flaky.sent) == 2
+
+
+def test_a_server_error_that_persists_stays_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    flaky = _Flaky(*[500] * (CALL_RETRIES + 1))
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    with pytest.raises(urllib.error.HTTPError):
+        GitHub("o/r", "t").call("GET", "/pulls/7")
+    assert len(flaky.sent) == CALL_RETRIES + 1
+
+
+def test_a_client_error_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    flaky = _Flaky(404)
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    with pytest.raises(urllib.error.HTTPError):
+        GitHub("o/r", "t").call("GET", "/pulls/7")
+    assert len(flaky.sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/issues/7/comments", {"body": "hi"}),  # a second comment
+        (f"/actions/workflows/{REVIEW_WORKFLOW}/dispatches", {"ref": "main"}),  # a second run
+        ("/actions/runs/11/rerun", None),
+    ],
+)
+def test_a_write_that_is_not_idempotent_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, path: str, body: Any
+) -> None:
+    flaky = _Flaky(502)  # a 502 may follow a write that landed
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    with pytest.raises(urllib.error.HTTPError):
+        GitHub("o/r", "t").call("POST", path, body)
+    assert len(flaky.sent) == 1
+
+
+def test_idempotent_writes_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    gh = GitHub("o/r", "t")
+    for write in (
+        lambda: gh.status(SHA, "pending", "automatic route: a problem"),
+        lambda: gh.remove_label(7),
+        lambda: gh.call("POST", "https://api.github.com/graphql", {"query": "{viewer{login}}"}),
+    ):
+        flaky = _Flaky(500)
+        monkeypatch.setattr(urllib.request, "urlopen", flaky)
+        write()
+        assert len(flaky.sent) == 2
+
+
+def test_a_retry_never_waits_past_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    flaky = _Flaky(500, 500)
+    monkeypatch.setattr(urllib.request, "urlopen", flaky)
+    gh = GitHub("o/r", "t")
+    gh.deadline = time.monotonic() + RETRY_BACKOFF_S / 2  # no time for the pause
+    with pytest.raises(urllib.error.HTTPError):
+        gh.call("GET", "/pulls/7")
+    assert len(flaky.sent) == 1
+    # A fail-closed write after the deadline still lands once, but is not retried: 150 + 10 < 180.
+    gh.deadline = time.monotonic() - 1
+    with pytest.raises(urllib.error.HTTPError):
+        gh.status(SHA, "pending", "automatic route: a problem")
+    assert len(flaky.sent) == 2
 
 
 def test_a_graphql_read_is_bounded_by_the_deadline() -> None:
@@ -802,6 +1156,31 @@ def test_the_verdict_counts_only_on_its_own_line() -> None:
     assert "has blocking findings" in _reason(gh)
 
 
+def test_a_review_no_run_vouches_for_is_reviewed_again_forced() -> None:
+    """#95 F6: a review from a nameless pre-#94 run is ignored, and a forced review replaces it."""
+    gh = FakeGitHub()
+    gh.review_run_list = []  # the run that posted it is named "OpenCode review of"
+    assert _reason(gh) == f"{AUTO_PENDING}{UNATTRIBUTED}; review requested"
+    assert gh.dispatched == [(7, SHA)] and gh.forced == [True]
+    # a fresh review is not forced
+    gh = FakeGitHub()
+    gh.review_list, gh.review_run_list = [], []
+    _reason(gh)
+    assert gh.forced == [False]
+
+
+def test_a_forced_review_that_left_no_review_is_re_run_by_the_sweep() -> None:
+    """#95 F7: the forced run exists but started after the old review, and posted nothing."""
+    gh = FakeGitHub()
+    after = "2026-10-20T04:30:00Z"  # created after REVIEWED_AT; it ended long before now
+    gh.review_run_list = [{**REVIEW_RUN, "created_at": after, "run_started_at": after}]
+    gh.review_job_of = {11: [{**REVIEW_JOB, "started_at": after, "completed_at": after}]}
+    auto(gh, 7, REQUIRED, "run", wait=False)
+    assert gh.reran == ["/actions/runs/11/rerun"]
+    assert gh.posted[-1][2] == f"{AUTO_PENDING}{UNATTRIBUTED}; review re-run (2/3)"
+    assert gh.dispatched == []  # the run exists: it is re-run, not dispatched again
+
+
 def test_a_review_of_another_commit_or_by_someone_else_does_not_count() -> None:
     gh = FakeGitHub()
     gh.review_list = [
@@ -816,8 +1195,45 @@ def test_a_review_outside_mains_review_run_does_not_count() -> None:
     gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T05:00:00Z"}]
     assert "did not come from main's review workflow" in _reason(gh)
     gh = FakeGitHub()
-    gh.review_run_list = [{**REVIEW_RUN, "conclusion": "failure"}]
+    gh.review_job_of = {11: [{**REVIEW_JOB, "conclusion": "failure"}]}
     assert "did not come from main's review workflow" in _reason(gh)
+    gh = FakeGitHub()
+    gh.review_job_of = {}  # a run with no review job yet
+    assert "did not come from main's review workflow" in _reason(gh)
+
+
+def test_review_jobs_are_read_only_when_they_can_decide() -> None:
+    """A blocking review needs no job; a run that started after the review cannot have posted it."""
+    gh = FakeGitHub()
+    body = f"{REVIEW_HEADING}\n\n**Verdict: ❌ 1 blocking finding.**\n\n{MARK}"
+    gh.review_list = [{**REVIEW, "body": body}]
+    _reason(gh)
+    assert gh.job_reads == []
+    gh = FakeGitHub()
+    later = {**REVIEW_RUN, "id": 12, "created_at": "2026-10-20T05:00:00Z"}
+    gh.review_run_list = [later, dict(REVIEW_RUN)]
+    assert _state(gh) == "success"
+    assert gh.job_reads == [11]
+
+
+def test_a_re_run_does_not_hide_the_review_an_earlier_attempt_posted() -> None:
+    """#95 F5: the latest attempt's job started after the review; the first attempt's posted it."""
+    gh = FakeGitHub()
+    six = "2026-10-20T06:00:00Z"  # a re-run moves the run's run_started_at; created_at stays
+    rerun = {**REVIEW_JOB, "started_at": six, "completed_at": "2026-10-20T06:01:00Z"}
+    gh.review_run_list = [{**REVIEW_RUN, "run_attempt": 2, "run_started_at": six}]
+    gh.review_job_of = {11: [dict(REVIEW_JOB), rerun]}
+    assert _state(gh) == "success"
+
+
+def test_a_review_counts_while_its_run_is_still_going() -> None:
+    """#94: wake-gate re-judges the PR from inside the review run, which has not ended yet."""
+    gh = FakeGitHub()
+    gh.review_run_list = [
+        {**REVIEW_RUN, "status": "in_progress", "conclusion": None, "updated_at": REVIEWED_AT}
+    ]
+    assert _state(gh) == "success"
+    assert gh.dispatched == []
 
 
 def test_a_review_older_than_a_base_change_does_not_count() -> None:
@@ -887,12 +1303,6 @@ def test_the_sweep_re_runs_a_review_run_that_left_no_review() -> None:
     assert request_review(gh, pull, sweeping=True, now=ended + 900) == ""  # attempts spent
     gh.review_run_list = [{**REVIEW_RUN, "conclusion": "cancelled"}]
     assert request_review(gh, pull, sweeping=True, now=ended + 900) == ""  # a newer head won
-
-
-def test_a_finished_review_run_wakes_the_route_for_its_pr(autos: list[int]) -> None:
-    auto_for_review_run(FakeGitHub(), f"OpenCode review of #12 at {SHA}", REQUIRED, "run")
-    auto_for_review_run(FakeGitHub(), "OpenCode review of #12 at main", REQUIRED, "run")
-    assert autos == [12]
 
 
 def test_a_model_written_concluded_is_not_a_tier1_failure() -> None:

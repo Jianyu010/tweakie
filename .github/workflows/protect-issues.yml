@@ -1,0 +1,121 @@
+# Protected issues (.github/protected-issues.txt, e.g. the pinned use case reservoir #81) never
+# stay closed: when one closes, this reopens it and comments on who or what closed it. PR hygiene
+# (scripts/ci_hygiene.py) already fails a PR that would close one; this catches the rest (a
+# commit message, a PR that merged anyway, a click). The list is read from main through the
+# contents API, so a branch cannot change it. Runs no repo code. Reopening with GITHUB_TOKEN
+# starts no workflow, so this cannot retrigger itself. For the same reason a close made with
+# GITHUB_TOKEN (a commit message on a PR the merger merged with the workflow token) fires no
+# `closed` event, so a sweep also reopens any protected issue it finds closed: gate-tick.yml
+# dispatches it hourly, and its own schedule is the fallback. One concurrency group for every
+# run, so an event run and a sweep never both reopen and comment on the same issue.
+name: Protect issues
+
+on:
+  issues:
+    types: [closed]
+  schedule:
+    - cron: "17 * * * *" # a fallback: GitHub fires schedules late; gate-tick.yml dispatches hourly
+  workflow_dispatch:
+
+permissions:
+  contents: read # the protected list on main (the repo is private)
+  issues: write
+  pull-requests: read # name the PR that closed an issue (ClosedEvent.closer)
+
+concurrency:
+  group: protect-issues
+  cancel-in-progress: false
+
+jobs:
+  reopen:
+    runs-on: [self-hosted, tweakie-merge] # trusted hp-laptop runners: write token, never PR code (#89)
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            // Fail loudly, never quietly protect nothing: a missing or broken list fails the job.
+            const path = '.github/protected-issues.txt';
+            let text;
+            try {
+              const {data: file} = await github.rest.repos.getContent({owner, repo, path,
+                ref: context.payload.repository.default_branch});
+              text = Buffer.from(file.content, 'base64').toString('utf8');
+            } catch (e) {
+              core.setFailed(`cannot read ${path} on the default branch: ${e.message}`);
+              return;
+            }
+            const lines = text.split('\n');
+            const entries = lines.map(l => l.split('#')[0].trim()).filter(Boolean);
+            // `#82` would read as a comment and protect nothing: reject it, as hygiene does.
+            const bad = entries.filter(e => !/^\d+$/.test(e))
+              .concat(lines.filter(l => /^\s*#\s*\d/.test(l)).map(l => l.trim()));
+            if (bad.length) {
+              core.setFailed(`${path} has entries that are not issue numbers: ${bad.join(', ')}`);
+              return;
+            }
+            const protectedIssues = entries.map(Number);
+            // The closed issue on an `issues` event; every protected issue on a sweep.
+            const event = context.payload.issue?.number;
+            const targets = event === undefined ? protectedIssues
+              : protectedIssues.filter(n => n === event);
+            if (!targets.length) {
+              core.info(`#${event} is not protected`);
+              return;
+            }
+            // One number GitHub cannot return (a typo, a deleted or transferred issue) must not
+            // stop the others from being checked; it fails the run at the end.
+            const failed = [];
+            for (const number of targets) {
+              try {
+                const {data: issue} = await github.rest.issues.get({owner, repo,
+                  issue_number: number});
+                if (issue.pull_request) {
+                  // Issues and PRs share numbers: never reopen a PR listed by mistake.
+                  core.warning(`#${number} is a pull request, not an issue`);
+                  failed.push(number);
+                  continue;
+                }
+                if (issue.state === 'open') {
+                  core.info(`#${number} is open`);
+                  continue;
+                }
+                await reopen(number, issue.closed_by?.login);
+              } catch (e) {
+                core.warning(`#${number}: ${e.message}`);
+                failed.push(number);
+              }
+            }
+            if (failed.length) {
+              core.setFailed(`could not check or reopen ${failed.map(n => '#' + n).join(', ')}`);
+            }
+
+            async function reopen(number, closedBy) {
+              // Who closed it, and through what: a PR, a commit, or by hand.
+              // Mention only a real login: a bare `@someone` would ping a stranger.
+              const login = (event === undefined ? closedBy : context.payload.sender?.login)
+                || closedBy;
+              const who = login ? `@${login}` : 'Someone';
+              let via = '';
+              try {
+                const q = `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) { issue(number: $number) {
+                    timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent {
+                      closer { __typename
+                        ... on PullRequest { number }
+                        ... on Commit { oid } } } } } } } }`;
+                const r = await github.graphql(q, {owner, repo, number});
+                const closer = r.repository.issue.timelineItems.nodes[0]?.closer;
+                if (closer?.__typename === 'PullRequest') via = ` by merging #${closer.number}`;
+                if (closer?.__typename === 'Commit') via = ` through commit ${closer.oid}`;
+              } catch (e) {
+                core.warning(`could not read the closing event: ${e.message}`);
+              }
+
+              await github.rest.issues.update({owner, repo, issue_number: number, state: 'open'});
+              await github.rest.issues.createComment({owner, repo, issue_number: number, body:
+                `${who} closed this issue${via}, so it was reopened: it is protected and must ` +
+                'stay open (`.github/protected-issues.txt`). To mention it from a PR or commit, ' +
+                `write \`Refs #${number}\`, never a closing keyword (close/fix/resolve).`});
+            }
