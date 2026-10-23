@@ -47,11 +47,11 @@ release pieces. An accepted, non-draft PR merges itself once its tier-1 checks p
   merge; Dependabot PRs fail hygiene (no linked issue) so they never auto-merge.
 - Without `TWEAKIE_MERGE_TOKEN` the merger's merges start no push workflows, so `main` gets no CI
   run for them (after the bot merged #46 and #42, CI and Rust did not run on `main`; after a hand
-  merge they did). Workflow changes are not a reason for the token: the workflow token merged #42,
-  which changes `ci.yml`, `hygiene.yml` and `rust.yml`. (Corrected 2026-10-21, #48; this said
-  the workflow token could not merge workflow changes, which PPMA's notes claimed.) But it cannot
-  be counted on: on 2026-10-23 GitHub refused its merge of #66, which changes `rust.yml`, for want
-  of the `workflows` permission. Such a PR needs the token or a hand merge (#98).
+  merge they did). Workflow changes are a reason for the token too: the workflow token did merge
+  #42, which changes `ci.yml`, `hygiene.yml` and `rust.yml` (a 2026-10-21 correction, #48, said
+  so), but on 2026-10-23 GitHub refused its merge of #66, which changes `rust.yml`, for want of the
+  `workflows` permission. Such a PR needs `TWEAKIE_MERGE_TOKEN` set to a token with the
+  `workflows` permission, or a hand merge (#98).
 - The gate jobs hold write tokens, so like PPMA's `ppma-gate` runners they run on their own
   trusted runners, `tweakie-merge` (`hp-laptop-tweakie-merge-1` and `-2`), which never run PR code.
   PR code runs only on `tweakie-gate` (`ci.yml`, `rust.yml`, `hygiene.yml`). Each runner is its own
