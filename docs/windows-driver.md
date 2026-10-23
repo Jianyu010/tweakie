@@ -96,15 +96,41 @@ cargo test --workspace
 cargo run -p tweakie-probe
 ```
 
-Paste the probe output into the PR (redact anything private on your screen). CI runs on a
-Linux runner and checks the Windows target with `cargo check --target x86_64-pc-windows-msvc`,
-which type-checks but does not link or run your code, so the probe run on a real Windows
-machine is the only runtime evidence. If you change the `OsDriver` trait, update the macOS stub
-and the `FakeDriver` in `tweakie-tools` (`src/sensors.rs`) in the same PR.
+Paste the probe output into the PR (redact anything private on your screen). If you change the
+`OsDriver` trait, update the macOS stub and the `FakeDriver` in `tweakie-tools` (`src/sensors.rs`)
+in the same PR.
 
-Contributors on macOS or Linux can type-check the Windows crate too:
+### What CI proves, and what needs a Windows machine
+
+CI runs on a Linux runner (`rust.yml`), so it never runs Windows code.
+
+| Proved by CI | How |
+|---|---|
+| The Windows code type-checks and is clippy-clean | `cargo clippy --target x86_64-pc-windows-msvc` |
+| Every crate, binary (`tweakie-probe.exe`, `tweakie.exe`) and test binary links against the MSVC CRT and Windows SDK import libraries | `cargo xwin build` and `cargo xwin test --no-run` (#65) |
+
+| Needs a real Windows machine | How | Why CI cannot |
+|---|---|---|
+| Driver methods return the right thing | `cargo run -p tweakie-probe`, output pasted into the PR | nothing Windows runs in CI: no Wine on the runner |
+| Windows unit tests pass | `cargo test --workspace` | the test binaries are linked, not run |
+| The app shows its icon and manifest | a native `cargo build -p tweakie-app` (it runs the resource compiler) | the runner has no resource compiler, so `tweakie.exe` links without them |
+| A dependency that compiles C or C++ builds | any native build | the runner has no `clang-cl`; such a dependency fails the link step until one is added |
+
+So a PR that touches `crates/tweakie-driver-windows` still runs the tests and pastes the probe
+output (see "Before opening a PR"): the link step catches a missing import library or a broken
+test binary, not wrong behavior.
+
+Contributors on macOS or Linux can type-check the Windows crate too, and link it with
+[cargo-xwin](https://github.com/rust-cross/cargo-xwin) (it needs `lld-link`; a symlink to the
+toolchain's `rust-lld` works):
 
 ```bash
 rustup target add x86_64-pc-windows-msvc
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo install cargo-xwin --version 0.23.1 --locked   # the version CI uses
+mkdir -p "$HOME/.local/bin"
+ln -sf "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld" \
+  "$HOME/.local/bin/lld-link"
+export PATH="$HOME/.local/bin:$PATH"
+cargo xwin test --no-run --workspace --target x86_64-pc-windows-msvc
 ```
