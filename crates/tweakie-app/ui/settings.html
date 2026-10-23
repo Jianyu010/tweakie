@@ -58,7 +58,8 @@
   <section id="recent-activity" hidden>
     <h2>Recent activity</h2>
     <label class="row check"><input id="record-activity" type="checkbox"> Remember the last few seconds of what I do</label>
-    <div class="small muted">Keeps a short buffer of recent screens, window switches and clicks, so Tweakie knows what you were looking at even if you clicked somewhere else just before asking. Memory only: nothing is saved to disk or history. It pauses while a password field is active or the screen is locked, and the tray shows ● while it records. Needs Screen Recording; clicks need Accessibility.</div>
+    <div class="small muted">Keeps a short buffer of recent screens, window switches and clicks, so Tweakie knows what you were looking at even if you clicked somewhere else just before asking. Memory only: nothing is saved to disk or history. It pauses while a password field is active or the screen is locked, and the tray shows ● while it records. Needs Screen Recording; clicks need Accessibility.<span id="record-mac"> When you turn it on, macOS asks whether Tweakie may access your screen directly instead of through the system window picker: click “Allow”.</span></div>
+    <div id="record-prompt" class="small warn" hidden>Because Tweakie keeps watching, macOS repeats this question from time to time. Click “Allow” each time to keep recent activity working.</div>
   </section>
 
   <section>

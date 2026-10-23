@@ -116,11 +116,20 @@ impl App {
         if on && !self.can_record() {
             return Err("Recent activity is not available on this platform yet.".into());
         }
-        let before = std::mem::replace(&mut lock(&self.settings).record_activity, on);
+        let before = {
+            let mut settings = lock(&self.settings);
+            let before = (settings.record_activity, settings.record_notice_shown);
+            settings.record_activity = on;
+            settings.record_notice_shown |= on;
+            before
+        };
         if let Err(e) = self.save_settings() {
             // Not saved: keep what was on before, and put the tray item back if the click
             // already toggled it.
-            lock(&self.settings).record_activity = before;
+            {
+                let mut settings = lock(&self.settings);
+                (settings.record_activity, settings.record_notice_shown) = before;
+            }
             self.apply_recording(app);
             return Err(e);
         }
@@ -170,7 +179,9 @@ impl App {
             let _ = item.set_checked(on);
         }
         if let Some(tray) = app.tray_by_id(TRAY) {
-            let tooltip = if on {
+            let tooltip = if on && cfg!(target_os = "macos") {
+                "Tweakie: recording recent activity (memory only). Click Allow when macOS asks about screen access."
+            } else if on {
                 "Tweakie: recording recent activity (memory only)"
             } else {
                 "Tweakie"
@@ -360,7 +371,8 @@ fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
     let _ = panel.set_position(PhysicalPosition::new(x, y));
 }
 
-pub fn open_settings(app: &AppHandle) {
+/// Shows Settings, building the window if needed. False when it could not be built.
+pub fn open_settings(app: &AppHandle) -> bool {
     let state = app.state::<App>();
     {
         // Persist the default choice on first open, like the Swift app.
@@ -374,7 +386,7 @@ pub fn open_settings(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(SETTINGS) {
         let _ = w.show();
         let _ = w.set_focus();
-        return;
+        return true;
     }
     let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
         .title("Tweakie Settings")
@@ -387,8 +399,12 @@ pub fn open_settings(app: &AppHandle) {
     match built {
         Ok(w) => {
             let _ = w.set_focus();
+            true
         }
-        Err(e) => eprintln!("tweakie: could not open Settings: {e}"),
+        Err(e) => {
+            eprintln!("tweakie: could not open Settings: {e}");
+            false
+        }
     }
 }
 
@@ -431,12 +447,28 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "ask" => ask(app.clone()),
             "record" => {
                 let state = app.state::<App>();
-                let on = !lock(&state.settings).record_activity;
+                let (on, first) = {
+                    let settings = lock(&state.settings);
+                    (!settings.record_activity, !settings.record_notice_shown)
+                };
+                // The first time, open Settings instead and leave the switch to the user there:
+                // they read the note on the macOS screen-access prompt before it appears.
+                if cfg!(target_os = "macos")
+                    && on
+                    && first
+                    && state.can_record()
+                    && open_settings(app)
+                {
+                    state.sync_tray(app, false);
+                    return;
+                }
                 if let Err(e) = state.set_recording(app, on) {
                     eprintln!("tweakie: {e}");
                 }
             }
-            "settings" => open_settings(app),
+            "settings" => {
+                open_settings(app);
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -499,6 +531,16 @@ fn main() {
             build_tray(handle)?;
             let state = handle.state::<App>();
             state.reload_provider();
+            // Recording turned on before the note existed: show it once, since macOS repeats
+            // its screen-access prompt.
+            if cfg!(target_os = "macos")
+                && state.recording_wanted()
+                && !lock(&state.settings).record_notice_shown
+                && open_settings(handle)
+            {
+                lock(&state.settings).record_notice_shown = true;
+                let _ = state.save_settings();
+            }
             state.apply_recording(handle);
             if let Some(note) = state.register_hotkey(handle) {
                 eprintln!("tweakie: {note}");
