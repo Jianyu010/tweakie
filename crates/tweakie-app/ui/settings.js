@@ -98,7 +98,10 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
-  $("record-prompt").hidden = !s.recordActivity;
+  // The screen-access prompt is macOS's; other platforms don't ask.
+  const mac = s.platform === "macOS";
+  $("record-mac").hidden = !mac;
+  $("record-prompt").hidden = !(mac && s.recordActivity);
   $("recent-activity").hidden = !s.recordSupported;
   $("claude-code").hidden = s.agent !== "claude-code";
   $("api").hidden = !isApiAgent(s.agent);

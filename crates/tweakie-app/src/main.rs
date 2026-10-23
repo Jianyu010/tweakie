@@ -179,8 +179,10 @@ impl App {
             let _ = item.set_checked(on);
         }
         if let Some(tray) = app.tray_by_id(TRAY) {
-            let tooltip = if on {
+            let tooltip = if on && cfg!(target_os = "macos") {
                 "Tweakie: recording recent activity (memory only). Click Allow when macOS asks about screen access."
+            } else if on {
+                "Tweakie: recording recent activity (memory only)"
             } else {
                 "Tweakie"
             };
@@ -451,7 +453,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 };
                 // The first time, open Settings instead and leave the switch to the user there:
                 // they read the note on the macOS screen-access prompt before it appears.
-                if on && first && state.can_record() && open_settings(app) {
+                if cfg!(target_os = "macos")
+                    && on
+                    && first
+                    && state.can_record()
+                    && open_settings(app)
+                {
                     state.sync_tray(app, false);
                     return;
                 }
@@ -526,7 +533,8 @@ fn main() {
             state.reload_provider();
             // Recording turned on before the note existed: show it once, since macOS repeats
             // its screen-access prompt.
-            if state.recording_wanted()
+            if cfg!(target_os = "macos")
+                && state.recording_wanted()
                 && !lock(&state.settings).record_notice_shown
                 && open_settings(handle)
             {
