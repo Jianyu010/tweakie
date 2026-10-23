@@ -1,6 +1,6 @@
 # ADR-0001: CI runs `make check` and nothing else
 
-- Status: Accepted
+- Status: Accepted; amended by ADR-0006 (no Swift: `make check-mac` is `check` plus `rust`)
 - Date: 2026-10-21
 
 ## Context
@@ -16,6 +16,8 @@ with a small set of Python helper scripts under `scripts/`.
 - The Swift build and tests are the `swift` target (`swift build && swift test`); `make check-mac`
   runs `check` plus `swift`. It is run on a Mac before a PR is marked ready.
 - Until a macOS runner exists, Swift is verified on a Mac by hand, not in CI.
+- *Amended by ADR-0006: the Swift app and the `swift` target are removed; `make check-mac` runs
+  `check` plus `rust`, the full Rust build with `tweakie-app`.*
 
 ## Consequences
 - If `make check` passes locally, CI passes. A CI-only failure is a bug in the CI setup.

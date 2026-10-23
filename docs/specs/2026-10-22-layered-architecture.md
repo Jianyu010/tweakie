@@ -266,11 +266,10 @@ free loop: it keeps latency, cost and the audit trail predictable.
 | L4 | `tweakie-runtime` | `crates/tweakie-app/src/session.rs` |
 | L5 | `tweakie-app` (Tauri), `tweakie-mcp-server` (not created yet), `tweakie-probe` | as they were |
 
-`tweakie-core` and `tweakie-agent` no longer exist. `ARCHITECTURE.md` §7 lists what each crate
+`tweakie-core` and `tweakie-agent` no longer exist. `ARCHITECTURE.md` §1 lists what each crate
 holds today.
 
-The Swift app under `Sources/` is unchanged by this spec and keeps working until the Rust app
-reaches parity.
+The Swift app this spec left in place was removed later (ADR-0006).
 
 ## 10. Open questions
 

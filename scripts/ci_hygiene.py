@@ -11,7 +11,7 @@ Errors (fail the check):
 - the title is not a Conventional Commit (``type(scope): summary``, AGENTS.md §10).
 
 Warnings (shown on the PR, never fail):
-- CI-sensitive files changed (workflows, Makefile, the CI scripts, the Swift package manifest):
+- CI-sensitive files changed (workflows, Makefile, the CI scripts):
   they decide what the gate runs, so the reviewer reads them first.
 
 In CI it reads the ``pull_request`` event (``GITHUB_EVENT_PATH``). Locally:
@@ -61,8 +61,6 @@ CI_SENSITIVE = (
     "Makefile",
     "scripts/ci_",
     "scripts/sync-labels.sh",
-    "Package.swift",
-    "Package.resolved",
 )
 ATTEMPTS = 5
 TIMEOUT_S = 30
