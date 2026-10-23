@@ -60,13 +60,17 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 - **Frames**: a downscaled JPEG of the display plus a full-resolution crop around the cursor, so
   small text stays legible without storing full-resolution frames. A frame is kept only when the
   display changed; other displays get a frame only when they change. Dense frames age into the
-  sparse tier only if an event is tied to them; the rest are dropped. Budget: about 15 MB.
+  sparse tier only if an event is tied to them; the rest are dropped. The sparse tier is capped
+  at about 60 frames: past the cap, the oldest are thinned evenly, so a busy 3 min (a click or
+  scroll every second or two) keeps its whole span at a lower density. Budget: about 15 MB.
 - **Events**: key presses are counted, never recorded.
 
 **The clip of one ask**
 
 - **Before**: on the hotkey, `Recorder::snapshot` copies the buffer into an `AttentionClip`
-  *before* any Tweakie UI appears. The snapshot is a copy of memory, so it adds no latency.
+  *before* any Tweakie UI appears. Its `window` is an upper bound on every tier: the Runtime
+  passes the event track's extent (~10 min) to get the whole buffer, and each tier still keeps
+  only its own extent within it (dense ~10 s, sparse ~3 min). The snapshot is a copy of memory, so it adds no latency.
 - **Return tail**: after the user submits a question, the Runtime waits a grace of **0.75 s**. If
   focus leaves Tweakie inside the grace, the Recorder records a **1.5 s** tail from the moment it
   left, and the ask is sent with it. The user is back at work and does not see the wait (at most
@@ -115,7 +119,7 @@ keeps its single screenshot until the Rust app replaces it.
 Invariant 6 now reads: "**Attention up to the hotkey is captured before any Tweakie
 UI appears**: from the in-memory rolling buffer when the user has it on (ADR-0003), else on
 demand. A short tail after the question is submitted may be added, never including Tweakie's
-windows. The buffer is never written to disk."
+windows. The buffer and its tails are never written to disk."
 
 ## Consequences
 

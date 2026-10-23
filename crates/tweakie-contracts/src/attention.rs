@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::Issue;
 
 /// What the user did around one ask (ADR-0003): the part of the rolling buffer before the hotkey,
-/// plus a tail recorded after the user left Tweakie. Memory only: never written to disk or
-/// history.
+/// plus the previous turn's post tail. This turn's return tail is not here: it goes in
+/// `ContextBundle::return_tail`. Memory only: never written to disk or history.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttentionClip {
     /// When the before part was frozen; `None` when nothing was recorded.
@@ -14,12 +14,14 @@ pub struct AttentionClip {
     /// When the question was submitted; set by the Runtime.
     pub submitted_at: Option<SystemTime>,
     /// Dense and sparse frames of the before part, oldest first. Each tier's extent is its oldest
-    /// timestamp: `snapshot(window)` cuts every tier to `window`, and a younger buffer gives less.
+    /// timestamp. `snapshot(window)` bounds every tier by `window` (the Runtime passes the event
+    /// track's ~10 min), each tier keeps only its own extent within it, and a younger buffer gives
+    /// less.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
-    /// A post tail from the previous turn, set by the Runtime before this turn's hunt so
-    /// Attention sees it. A return tail goes in `ContextBundle::return_tail` instead (ADR-0003,
-    /// spec §5).
+    /// A post tail from the previous turn (`kind` is always `Post`), set by the Runtime before
+    /// this turn's hunt so Attention sees it, and cleared after that turn. A return tail goes in
+    /// `ContextBundle::return_tail` instead (ADR-0003, spec §5).
     pub tail: Option<AttentionTail>,
     pub issues: Vec<Issue>,
 }

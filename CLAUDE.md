@@ -78,7 +78,7 @@ below is visible in the file named with it.
 6. **Attention up to the hotkey is captured before any Tweakie UI appears**, so the frontmost app
    is still the one the user was looking at: from the in-memory rolling buffer when the user has it
    on (ADR-0003), else on demand. A short tail after the question is submitted may be added, never
-   including Tweakie's windows. The buffer is never written to disk.
+   including Tweakie's windows. The buffer and its tails are never written to disk.
    (`Sources/TweakieCore/Context/ContextCapture.swift`; `ask` in `tweakie-app/src/main.rs`;
    `tweakie-recorder/src/api.rs`.)
 7. **The Claude Code provider is read-only**: only `WebSearch`/`WebFetch`, no file or command
