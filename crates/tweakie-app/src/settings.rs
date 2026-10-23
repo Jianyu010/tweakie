@@ -17,8 +17,9 @@ pub struct Settings {
     pub hotkey: HotKeyPreset,
     /// Keep the in-memory buffer of recent activity (ADR-0003). Off until the user turns it on.
     pub record_activity: bool,
-    /// Set once recent activity has been turned on, so the tray opens Settings (and its note on
-    /// the macOS screen-access prompt) only the first time.
+    /// Set once recent activity has been turned on (or its note shown at launch). Until then the
+    /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
+    /// the switch.
     pub record_notice_shown: bool,
 }
 
