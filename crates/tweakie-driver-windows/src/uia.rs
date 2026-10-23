@@ -29,7 +29,7 @@ use windows::Win32::UI::Accessibility::{
     TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_TextPattern2Id,
     UIA_TextPatternId, UIA_ValuePatternId,
 };
-use windows::core::{IUnknown, Interface};
+use windows::core::{BOOL, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
 
@@ -55,6 +55,9 @@ const MAX_LIVE_WORKERS: usize = 2;
 #[derive(Debug, Default)]
 pub(crate) struct Uia {
     worker: Mutex<Option<Sender<Request>>>,
+    /// Serves one request at a time: the single COM worker handles them in order, and a caller
+    /// must not count time spent queued behind an earlier request against its own timeout.
+    gate: Mutex<()>,
     /// Workers that have not exited yet, including ones abandoned after a timeout.
     live: Arc<AtomicUsize>,
 }
@@ -94,6 +97,10 @@ impl Uia {
         timeout: Duration,
         operation: &'static str,
     ) -> Result<Option<String>> {
+        // Serialize callers so the timeout below starts when this request can actually run, not
+        // while it waits behind another one. A wedged request still releases the gate after its
+        // own timeout, when the caller resets the worker.
+        let _gate = lock(&self.gate);
         let worker = self.worker().map_err(|message| os(operation, message))?;
         let (reply_tx, reply_rx) = mpsc::channel();
         if worker.send(make(reply_tx)).is_err() {
@@ -261,7 +268,7 @@ fn selected_text(automation: &IUIAutomation) -> Result<Option<String>> {
     };
 
     // A password selection must never reach the model, even if the provider exposes TextPattern.
-    if unsafe { focused.CurrentIsPassword() }.is_ok_and(|password| password.as_bool()) {
+    if is_password(&focused) {
         return Ok(None);
     }
 
@@ -369,6 +376,9 @@ fn scan(automation: &IUIAutomation, window: HWND) -> Result<Option<String>> {
             format!("could not build a UIA condition: {error}"),
         )
     })?;
+    // FindAll returns the window's Edit controls in one provider call; the 256-element cap below
+    // bounds the per-control property reads, not the provider's enumeration. A TreeWalker cap
+    // would stop earlier but can skip the omnibox when web content precedes the browser UI.
     let edits = unsafe { root.FindAll(TreeScope_Descendants, &condition) }.map_err(|error| {
         os(
             "browser_url",
@@ -422,14 +432,14 @@ fn collect_candidates(
         if !browser::has_id_hint_text(&automation_id, &class_name) {
             continue;
         }
-        if unsafe { element.CurrentIsPassword() }.is_ok_and(|password| password.as_bool()) {
+        if is_password(&element) {
             continue;
         }
         if unsafe { element.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
             continue;
         }
         let value = read_value(&element);
-        if value.is_empty() || value.len() > MAX_VALUE_CHARS || !browser::is_url_like(&value) {
+        if value.is_empty() || !value_within_cap(&value) || !browser::is_url_like(&value) {
             continue;
         }
         candidates.push(Candidate {
@@ -466,6 +476,26 @@ fn property(value: windows::core::Result<windows::core::BSTR>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
 }
 
+/// Whether a control is a password field. A failed property read counts as a password: text we
+/// cannot prove is safe must never reach the model.
+fn is_password(element: &IUIAutomationElement) -> bool {
+    // SAFETY: reads a property; no state is changed.
+    password_guard(unsafe { element.CurrentIsPassword() })
+}
+
+fn password_guard(result: windows::core::Result<BOOL>) -> bool {
+    match result {
+        Ok(password) => password.as_bool(),
+        Err(_) => true,
+    }
+}
+
+/// The value cap is a character count; `str::len` would measure UTF-8 bytes and reject long
+/// non-ASCII URLs early.
+fn value_within_cap(value: &str) -> bool {
+    value.chars().count() <= MAX_VALUE_CHARS
+}
+
 fn rect(value: RECT) -> browser::Rect {
     browser::Rect {
         left: value.left,
@@ -492,6 +522,21 @@ mod tests {
         );
         assert_eq!(join_selection(&[]), None);
         assert_eq!(join_selection(&["  ".into()]), None);
+    }
+
+    #[test]
+    fn password_guard_fails_closed() {
+        use windows::Win32::Foundation::E_FAIL;
+
+        assert!(!password_guard(Ok(BOOL::from(false))));
+        assert!(password_guard(Ok(BOOL::from(true))));
+        assert!(password_guard(Err(windows::core::Error::from(E_FAIL))));
+    }
+
+    #[test]
+    fn value_cap_counts_characters_not_bytes() {
+        assert!(value_within_cap(&"中".repeat(MAX_VALUE_CHARS)));
+        assert!(!value_within_cap(&"中".repeat(MAX_VALUE_CHARS + 1)));
     }
 
     #[test]

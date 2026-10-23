@@ -76,16 +76,20 @@ capture for long and reading a control never moves focus. A request that times o
 worker handle to be dropped; the next call starts a fresh one.
 
 - `selected_text` asks for the focused element and its `TextPattern` (or `TextPattern2`). A
-  password field, a provider without the pattern, or an empty selection is `Ok(None)`.
+  password field, a provider without the pattern, or an empty selection is `Ok(None)`. A failed
+  `IsPassword` read is treated as a password (fail closed), so unreadable text is never forwarded.
 - `browser_url` first matches the exe against the browser whitelist, then reads `ValuePattern`s of
   the window's Edit controls. `browser.rs` ranks them: a locale-independent automation-id/class
   hint (`omnibox`, `urlbar`, `address`) **and** a URL-shaped value are required, with top-of-window
   geometry breaking ties. A localized `Name` is only a bonus, never a qualifier. This rejects page
   search boxes. Chromium builds its accessibility tree lazily, so the scan retries after 200 ms and
   400 ms; Firefox is best-effort and may return `Ok(None)`. Never fabricate a URL.
-- Work is bounded: geometry is read first, the top half is scanned and a second bounded pass covers
-  browsers with a bottom address bar, at most 256 controls and 16 qualifying candidates per pass,
-  and selected text is capped at 16 KiB. A provider that never returns can leave at most one
+- Work is bounded: geometry is read first, the top half is scanned and a second pass covers bottom
+  address bars only when the first finds nothing. UIA returns the window's Edit controls in one
+  provider call; the scan reads properties for at most 256 of them and ranks at most 16 candidates.
+  Address-bar values are capped at 8192 characters (not bytes), and selected text is
+  capped at 16 KiB. Requests are served one at a time, so a caller's timeout covers only its own
+  request, not time queued behind another. A provider that never returns can leave at most one
   replacement worker until it drains; further requests report `UI Automation is busy` instead of
   spawning threads without limit.
 - The live test needs a browser window. Pass `TWEAKIE_TEST_BROWSER_PID` to test one that is not
@@ -141,15 +145,41 @@ cargo test --workspace
 cargo run -p tweakie-probe
 ```
 
-Paste the probe output into the PR (redact anything private on your screen). CI runs on a
-Linux runner and checks the Windows target with `cargo check --target x86_64-pc-windows-msvc`,
-which type-checks but does not link or run your code, so the probe run on a real Windows
-machine is the only runtime evidence. If you change the `OsDriver` trait, update the macOS stub
-and the `FakeDriver` in `tweakie-tools` (`src/sensors.rs`) in the same PR.
+Paste the probe output into the PR (redact anything private on your screen). If you change the
+`OsDriver` trait, update the macOS stub and the `FakeDriver` in `tweakie-tools` (`src/sensors.rs`)
+in the same PR.
 
-Contributors on macOS or Linux can type-check the Windows crate too:
+### What CI proves, and what needs a Windows machine
+
+CI runs on a Linux runner (`rust.yml`), so it never runs Windows code.
+
+| Proved by CI | How |
+|---|---|
+| The Windows code type-checks and is clippy-clean | `cargo clippy --target x86_64-pc-windows-msvc` |
+| Every crate, binary (`tweakie-probe.exe`, `tweakie.exe`) and test binary links against the MSVC CRT and Windows SDK import libraries | `cargo xwin build` and `cargo xwin test --no-run` (#65) |
+
+| Needs a real Windows machine | How | Why CI cannot |
+|---|---|---|
+| Driver methods return the right thing | `cargo run -p tweakie-probe`, output pasted into the PR | nothing Windows runs in CI: no Wine on the runner |
+| Windows unit tests pass | `cargo test --workspace` | the test binaries are linked, not run |
+| The app shows its icon and manifest | a native `cargo build -p tweakie-app` (it runs the resource compiler) | the runner has no resource compiler, so `tweakie.exe` links without them |
+| A dependency that compiles C or C++ builds | any native build | the runner has no `clang-cl`; such a dependency fails the link step until one is added |
+
+So a PR that touches `crates/tweakie-driver-windows` still runs the tests and pastes the probe
+output (see "Before opening a PR"): the link step catches a missing import library or a broken
+test binary, not wrong behavior.
+
+Contributors on macOS or Linux can type-check the Windows crate too, and link it with
+[cargo-xwin](https://github.com/rust-cross/cargo-xwin) (it needs `lld-link`; a symlink to the
+toolchain's `rust-lld` works):
 
 ```bash
 rustup target add x86_64-pc-windows-msvc
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo install cargo-xwin --version 0.23.1 --locked   # the version CI uses
+mkdir -p "$HOME/.local/bin"
+ln -sf "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld" \
+  "$HOME/.local/bin/lld-link"
+export PATH="$HOME/.local/bin:$PATH"
+cargo xwin test --no-run --workspace --target x86_64-pc-windows-msvc
 ```

@@ -123,6 +123,12 @@ history.
   status from `main` (`gate.yml`), and `scripts/ci_merge.py` merges every eligible green PR,
   oldest first (`gate-queue.yml`). Both run on the trusted `tweakie-merge` runners (never on
   `tweakie-gate`, which runs PR code) and fetch their scripts from `main`, so no PR code judges or merges a PR; a draft or a `pr/hold` PR never merges.
+  `gate-tick.yml` dispatches the 15-minute sweep from its own `tweakie-tick` runner, because
+  GitHub's schedule fires only every few hours (#92).
+- The AI review is part of that gate (ADR-0005): once tier 1 passed, the gate dispatches
+  `opencode-review.yml` on `main`, which runs PPMA's tool-less OpenCode reviewer on the PR's diff
+  on hp-laptop's `opencode-review` runner. `merge-gate` goes green only on a clean review of the
+  head with every finding answered, or on a maintainer's `ready` override.
 
 ## 6. Permissions, in one table
 
@@ -174,7 +180,7 @@ inference and engines are not on this path yet.
 | L1 | `tweakie-guard` | facade only: `api::Guard::{check, record}` refuse everything with an `Unsupported` issue; `grants`, `budgets`, `confirm`, `audit` are empty |
 | L1 | `tweakie-store` | `api::{Conversation, ConversationTurn, ConversationStore}` (the `history` module): past conversations, newest first, capped at 100, in `history.json`; `evidence_cache` and `settings` are empty |
 | L2 | `tweakie-tools` | `api::capture_context(driver) -> ContextPacket` (the `sensors` module, the Quick lane's sensor set); `manifest`, `fetchers`, `media` and `adapters` are empty |
-| L2 | `tweakie-recorder` | facade only: `api::Recorder::snapshot(window)` returns an empty `AttentionClip` with an `Unsupported` issue; `frames`, `events`, `pause` are empty |
+| L2 | `tweakie-recorder` | facade only: `api::Recorder::snapshot(window)` and `api::Recorder::tail(kind, left_at, length, cancel)` return an empty `AttentionClip` / `AttentionTail` with an `Unsupported` issue (ADR-0003: tiers, cursor crops, the tail after submit); `frames`, `events`, `pause` are empty |
 | L2 | `tweakie-inference` | facade only: `api::Inference::infer::<T: Schema>(prompt, images)` returns an `Unsupported` issue; `clients` is empty |
 | L2 | `tweakie-engines` | facade only: the `api::ActionEngine` trait and `api::Engines::invoke`, which returns `ActionOutcome::NotDone` (`Unsupported`); `manifest`, `primitive/*`, `delegated` are empty |
 | L3 | `tweakie-agent-bridge` | `api`: `AgentProvider`, `AskRequest`, `AgentError`, `AgentChoice`, `ModelConfig`, `test_connection`; `backends` (Anthropic API over SSE, OpenAI-compatible chat completions, Claude Code headless), `model` (endpoints), `http`, `prompt`, `stream` (`AgentOutput`, `AnswerStream`); `tools` is empty |

@@ -175,6 +175,16 @@ pub(crate) fn is_url_like(value: &str) -> bool {
         .rsplit('@')
         .next()
         .unwrap_or(value);
+
+    // A bare IPv6 literal is bracketed (`[::1]:3000`); split(':') below would truncate it to `[`.
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        return (tail.is_empty() || tail.starts_with(':'))
+            && ip.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+
     let host = host.split(':').next().unwrap_or(host);
     if host.eq_ignore_ascii_case("localhost") {
         return true;
@@ -189,10 +199,25 @@ fn is_ipv4(host: &str) -> bool {
 
 fn is_dotted_host(host: &str) -> bool {
     let labels: Vec<&str> = host.split('.').collect();
+    let Some(tld) = labels.last() else {
+        return false;
+    };
     labels.len() >= 2
         && labels.iter().all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '-')
         })
+        && plausible_tld(tld)
+}
+
+/// A bare-host top-level label must be a real-looking TLD, not a version number or a sentence
+/// tail (`3.14`, `e.g.`). ASCII TLDs need two letters; internationalized TLDs are Unicode
+/// letters (`рф`, `中国`) or punycode (`xn--p1ai`). A value such as `node.js` still looks like a
+/// host: the omnibox alone cannot tell a typed search from a bare host.
+fn plausible_tld(tld: &str) -> bool {
+    let ascii = tld.chars().count() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic());
+    let idn = tld.chars().count() >= 2 && !tld.is_ascii() && tld.chars().all(char::is_alphabetic);
+    let punycode = tld.len() > 4 && tld.starts_with("xn--");
+    ascii || idn || punycode
 }
 
 #[cfg(test)]
@@ -243,10 +268,22 @@ mod tests {
             "github.com/Jianyu010/tweakie",
             "LOCALHOST:5173",
             "127.0.0.1:8080",
+            "[::1]:3000",
+            "[2001:db8::1]:8080",
+            "пример.рф",
+            "xn--e1afmkfd.xn--p1ai",
+            "例子.中国",
         ] {
             assert!(is_url_like(value), "{value}");
         }
         for value in ["hello world", "hello", "how to build a rust app", ""] {
+            assert!(!is_url_like(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn rejects_dotted_tokens_that_are_not_hosts() {
+        for value in ["3.14", "v1.2", "e.g.", "[not-ipv6]:3000", "[::1"] {
             assert!(!is_url_like(value), "{value}");
         }
     }

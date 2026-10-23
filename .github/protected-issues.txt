@@ -1,0 +1,4 @@
+# Issues that must never close: one number per line, `#` starts a comment.
+# Read by scripts/ci_hygiene.py (a PR that would close one fails) and by
+# .github/workflows/protect-issues.yml (one that closes anyway is reopened).
+81 # use case reservoir: end-to-end use cases and regression metrics
