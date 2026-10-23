@@ -75,9 +75,12 @@ below is visible in the file named with it.
    `tweakie-store/src/history.rs`.)
 5. **Capture stays on the device**, and a screenshot never includes Tweakie's own windows.
    (`docs/idea.md` principle 4; `Sources/TweakieCore/Context/ContextCapture.swift`.)
-6. **Capture on demand, before any Tweakie UI appears**, so the frontmost app is still the one the
-   user was looking at. (`Sources/TweakieCore/Context/ContextCapture.swift`; `ask` in
-   `tweakie-app/src/main.rs`.)
+6. **Attention up to the hotkey is captured before any Tweakie UI appears**, so the frontmost app
+   is still the one the user was looking at: from the in-memory rolling buffer when the user has it
+   on (ADR-0003), else on demand. A short tail after the question is submitted may be added, never
+   including Tweakie's windows. The buffer and its tails are never written to disk.
+   (`Sources/TweakieCore/Context/ContextCapture.swift`; `ask` in `tweakie-app/src/main.rs`;
+   `tweakie-recorder/src/api.rs`.)
 7. **The Claude Code provider is read-only**: only `WebSearch`/`WebFetch`, no file or command
    tools, no user settings, no session persistence. (`Agent/ClaudeCodeProvider.swift`;
    `tweakie-agent-bridge/src/backends/claude_code.rs`.)
@@ -327,7 +330,7 @@ comes from the author (§10, ADR-0005).
 
 ## 12. Open questions — ask, don't guess
 
-Accepting ADR-0003 and ADR-0004, which change invariants 6 and 7 · the spec's own open questions
+Accepting ADR-0004, which changes invariant 7 · the spec's own open questions
 (`docs/specs/2026-10-22-layered-architecture.md` §10) · `area/*` label values (none defined yet; #27
 can take them from the component split) · the YouTube and PDF adapters, the ambient timeline and
 jobs in `docs/idea.md` · how much to capture and retain · Windows support · the name check.

@@ -4,20 +4,93 @@ use serde::{Deserialize, Serialize};
 
 use crate::Issue;
 
-/// The last few seconds the Recorder kept (ADR-0003): diff-gated frames plus an event track.
-/// Memory only: never written to disk or history.
+/// What the user did around one ask (ADR-0003): the part of the rolling buffer before the hotkey,
+/// plus the previous turn's post tail. This turn's return tail is not here: it goes in
+/// `ContextBundle::return_tail`. Memory only: never written to disk or history.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttentionClip {
+    /// When the before part was frozen; `None` when nothing was recorded.
+    pub hotkey_at: Option<SystemTime>,
+    /// When the question was submitted; set by the Runtime.
+    pub submitted_at: Option<SystemTime>,
+    /// Dense and sparse frames of the before part, oldest first. Each tier's extent is its oldest
+    /// timestamp. `snapshot(window)` bounds every tier by `window` (the Runtime passes the event
+    /// track's ~10 min), each tier keeps only its own extent within it, and a younger buffer gives
+    /// less.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
+    /// A post tail from the previous turn (`kind` is always `Post`), set by the Runtime before
+    /// this turn's hunt so Attention sees it, and cleared after that turn. A return tail goes in
+    /// `ContextBundle::return_tail` instead (ADR-0003, spec §5).
+    pub tail: Option<AttentionTail>,
     pub issues: Vec<Issue>,
+}
+
+/// The seconds after focus left Tweakie: which window the user went back to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionTail {
+    pub kind: TailKind,
+    pub left_at: SystemTime,
+    /// The window focus went to when it left Tweakie, when known. `None` for a denied app or a
+    /// Secure Input target (ADR-0003, Privacy), with an issue saying why.
+    pub returned_to: Option<FocusTarget>,
+    /// Empty when focus went to a private browser window or a denied app (ADR-0003, Privacy).
+    pub frames: Vec<Frame>,
+    /// No URL, selection or click events from a private browser window; none at all from a
+    /// denied app.
+    pub events: Vec<AttentionEvent>,
+    pub issues: Vec<Issue>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TailKind {
+    /// Focus left within the grace after submit; sent with this ask.
+    Return,
+    /// Focus left after the grace, with no return tail; attached to the next follow-up turn.
+    Post,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocusTarget {
+    pub app: Option<String>,
+    /// `None` for a private browser window: its title is never recorded.
+    pub window_title: Option<String>,
+    /// The accessibility element that took focus, when known; `None` for a private browser
+    /// window.
+    pub element: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
     pub at: SystemTime,
+    /// The display it shows, as the driver numbers them.
+    pub display: u32,
+    pub tier: FrameTier,
+    /// The whole display, downscaled.
     pub jpeg: Vec<u8>,
-    pub keyframe: bool,
+    /// `Some` only for the display under the cursor; `None` for other displays and when privacy
+    /// rules drop the frame's detail.
+    pub cursor_crop: Option<CursorCrop>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FrameTier {
+    /// The last ~10 s: every changed frame.
+    Dense,
+    /// The last ~3 min: only frames tied to an event.
+    Sparse,
+    /// Recorded in a tail.
+    Tail,
+}
+
+/// A full-resolution crop around the cursor, so small text stays legible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CursorCrop {
+    pub jpeg: Vec<u8>,
+    /// Region of the display as fractions (0..=1), origin top-left: `(x, y, width, height)`.
+    pub region: (f64, f64, f64, f64),
 }
 
 /// One entry of the event track (spec §3, Recorder).

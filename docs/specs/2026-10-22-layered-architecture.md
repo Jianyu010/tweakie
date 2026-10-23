@@ -18,8 +18,11 @@ Tweakie has two halves. The **Hunter** finds out what the user means; the **Twea
 things on screen. The thinking stays with the agent backend (Claude Code, Codex, the Anthropic
 API, any MCP client): Tweakie owns context and hands.
 
-1. **Attention.** A rolling, in-memory buffer of the last few seconds (frames plus an event track)
-   is turned into a report of what the user was looking at and what "this" refers to. One
+1. **Attention.** A rolling, in-memory buffer of the last seconds to minutes (frames plus an event
+   track) is turned into a report of what the user was looking at and what "this" refers to; on a
+   follow-up it also sees where the user went after the previous answer (a post tail). Where the
+   user goes right after asking (a return tail) arrives while the hunt runs, so it is not hunted:
+   it reaches the agent as its own labelled block beside the bundle (§5, ADR-0003). One
    screenshot of the frontmost window is not enough: the last click may have been incidental, and
    five Safari windows look alike.
 2. **Strategy.** A model turns the attention report and the question into a hunt plan, choosing
@@ -100,9 +103,13 @@ It never decides *what* to do; the agent does.
 
 ### L2 capabilities
 
-- **Recorder**: the rolling attention buffer (ADR-0003). About 5–10 s of diff-gated frames at
-  about 2 fps, keyframes kept, plus an event track: focus changes, clicks with the AX element under
-  them, scrolls, selection and URL changes, dwell per window. Memory only.
+- **Recorder**: the rolling attention buffer (ADR-0003), memory only. A dense tier (the last ~10 s
+  of changed frames, at most ~2 fps, on the display under the cursor), a sparse tier (the last ~3
+  min, only frames tied to an event) and an event track (the last ~10 min: focus changes, clicks
+  with the AX element under them, scrolls, selection and URL changes, dwell per window). Each frame
+  is a downscaled JPEG, plus a full-resolution crop around the cursor on the display under it.
+  It also records the tail after the user leaves Tweakie: 1.5 s, or until focus comes back. It records and selects nothing: the Runtime times the tails,
+  Attention picks the frames.
 - **Hunt tools**: a registry of `HuntTool`s, each with an MCP-shaped `ToolManifest`. Families:
   sensors (screenshot, region crop, AX tree, DOM, file read), fetchers (web search, URL fetch with
   the user's session), media (transcript, speech recognition, keyframes) and app adapters
@@ -131,7 +138,8 @@ Each component crate exposes one facade, its only `pub` surface; everything else
 These facades are the whole API between components:
 
 ```rust
-Recorder::snapshot(window: Duration) -> AttentionClip
+Recorder::snapshot(window: Duration) -> AttentionClip   // the before part, frozen at the hotkey
+Recorder::tail(kind: TailKind, left_at: SystemTime, length: Duration, cancel: Cancel) -> AttentionTail
 Hunter::hunt(req: HuntRequest, budget: Budget, cancel: Cancel) -> HuntOutcome  // bundle, issues, trace
 Hunter::expand(handle: EvidenceHandle, budget: Budget) -> HuntOutcome
 AgentBridge::open(spec: SessionSpec) -> AgentSession
@@ -162,12 +170,23 @@ ActionOutcome::NeedsConfirmation(ticket)
 
 1. A trigger fires. The Runtime takes `Recorder::snapshot` *before* any Tweakie UI appears, then
    shows the panel.
-2. The Runtime picks a lane (§7) and calls `Hunter::hunt`. Inside: Attention → Strategist →
-   Executor → Assembler.
-3. The Runtime opens or continues an `AgentSession` and sends the question with the bundle.
-4. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
+2. The user submits a question. The Runtime opens or continues an `AgentSession`, picks a lane
+   (§7) and calls `Hunter::hunt` on the clip (Attention → Strategist → Executor → Assembler), all
+   at once. The clip carries a post tail from the previous turn, if any, so Attention sees it.
+3. At the same time the Runtime settles the tail (ADR-0003): if focus leaves Tweakie within
+   0.75 s of submit, it calls `Recorder::tail` (1.5 s from leaving) on a blocking task, so the
+   hunt keeps running; otherwise there is none, and the first later leave is recorded as a post
+   tail for the next follow-up turn.
+4. The question is sent once **both** the bundle is ready and the tail is settled (the grace
+   passed with no leave, or the tail was recorded). The grace runs alongside the hunt, so in the
+   Quick lane (about 1–2 s) and the Deep lane it adds no wait. The hunt does not wait for a return
+   tail and Attention is not re-run: the Runtime sets the tail as the bundle's `return_tail`, and
+   the Agent Bridge renders it as its own labelled block, "where the user went after asking" (the
+   focus target as text plus the tail's last frame), fenced as untrusted data (§6 rule 10) and
+   counted against the bundle's budget.
+5. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
    Tweaker, each with what is left of the session budget.
-5. On `Done` the Runtime saves the turn (question, answer, text description of the context; never
+6. On `Done` the Runtime saves the turn (question, answer, text description of the context; never
    pixels) to the Store.
 
 ## 6. Rules

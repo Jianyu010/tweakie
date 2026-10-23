@@ -4337,6 +4337,7 @@ dependencies = [
 name = "tweakie-recorder"
 version = "0.1.0"
 dependencies = [
+ "tweakie-common",
  "tweakie-contracts",
 ]
 
