@@ -1,15 +1,18 @@
-//! `cargo run -p tweakie-probe [-- --screenshot out.jpg] [--ui-tree] [--attention <seconds>]`
+//! `cargo run -p tweakie-probe [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
+//! [--attention <seconds>]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
-//! plus the capture notes. `--ui-tree` also prints the focused window's UI tree. With
-//! `--attention`, it first runs the Recorder for that many seconds (switch windows and click
-//! around meanwhile) and adds its recent activity, as an ask would. The quickest way to check a
-//! driver while writing it.
+//! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
+//! `--ui-tree-evidence` prints the tree the way the context compiler would hand it over, as one
+//! untrusted text evidence item. With `--attention`, it first runs the Recorder for that many
+//! seconds (switch windows and click around meanwhile) and adds its recent activity, as an ask
+//! would. The quickest way to check a driver while writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tweakie_contracts::{EvidenceContent, EvidenceHandle};
 use tweakie_driver::{OsDriver, UiNode, UiTreeRequest};
 use tweakie_recorder::api::Recorder;
 
@@ -26,6 +29,7 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut screenshot_path = None;
     let mut show_tree = false;
+    let mut show_evidence = false;
     let mut attention: Option<u64> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -34,6 +38,7 @@ fn main() -> ExitCode {
                 None => return usage(),
             },
             "--ui-tree" => show_tree = true,
+            "--ui-tree-evidence" => show_evidence = true,
             "--attention" => match args.next().and_then(|s| s.parse().ok()) {
                 Some(secs) => attention = Some(secs),
                 None => return usage(),
@@ -84,6 +89,33 @@ fn main() -> ExitCode {
         }
     }
 
+    if show_evidence {
+        let handle = EvidenceHandle("probe-ui-tree".into());
+        match tweakie_tools::api::ui_tree_evidence(
+            driver.as_ref(),
+            &UiTreeRequest::default(),
+            handle,
+        ) {
+            Ok(evidence) => {
+                println!("--- ui tree evidence ---");
+                println!("tool: {}", evidence.provenance.tool);
+                if let Some(source) = &evidence.provenance.source {
+                    println!("source: {source}");
+                }
+                println!("trusted: {}", evidence.trusted);
+                if let Some(time) = evidence.cost.time {
+                    println!("cost: {} ms", time.as_millis());
+                }
+                if let EvidenceContent::Text(text) = evidence.content {
+                    println!("chars: {}", text.chars().count());
+                    print!("{text}");
+                }
+                println!("---");
+            }
+            Err(issue) => println!("note: {issue}"),
+        }
+    }
+
     if let (Some(path), Some(jpeg)) = (screenshot_path, &packet.screenshot_jpeg) {
         if let Err(e) = std::fs::write(&path, jpeg) {
             eprintln!("could not write {path}: {e}");
@@ -95,7 +127,10 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--attention <seconds>]");
+    eprintln!(
+        "usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
+         [--attention <seconds>]"
+    );
     ExitCode::from(2)
 }
 

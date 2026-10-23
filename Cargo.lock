@@ -4331,6 +4331,7 @@ dependencies = [
 name = "tweakie-probe"
 version = "0.1.0"
 dependencies = [
+ "tweakie-contracts",
  "tweakie-driver",
  "tweakie-driver-macos",
  "tweakie-driver-windows",
