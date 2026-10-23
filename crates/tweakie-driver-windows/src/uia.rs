@@ -24,10 +24,10 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId,
-    UIA_ValuePatternId,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationElementArray,
+    IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_TextPattern2Id,
+    UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::core::{IUnknown, Interface};
 
@@ -40,8 +40,8 @@ const BROWSER_URL_TIMEOUT: Duration = Duration::from_secs(10);
 const BROWSER_URL_ATTEMPTS: [(usize, u64); 3] = [(0, 0), (1, 200), (2, 400)];
 const MAX_VALUE_CHARS: usize = 8192;
 /// A selection is sent to the model, so cap it like the URL value instead of forwarding a whole
-/// document from Ctrl+A.
-const MAX_SELECTED_CHARS: usize = 16 * 1024;
+/// document from Ctrl+A. The budget is bytes, not characters.
+const MAX_SELECTED_BYTES: usize = 16 * 1024;
 /// Stop looking at Edit controls once the candidate set is this large; address bars rank among the
 /// first controls in the window anyway.
 const MAX_CANDIDATES: usize = 16;
@@ -260,6 +260,11 @@ fn selected_text(automation: &IUIAutomation) -> Result<Option<String>> {
         }
     };
 
+    // A password selection must never reach the model, even if the provider exposes TextPattern.
+    if unsafe { focused.CurrentIsPassword() }.is_ok_and(|password| password.as_bool()) {
+        return Ok(None);
+    }
+
     // SAFETY: pattern lookups on a live element. A provider may expose only one of the two.
     if let Ok(pattern) =
         unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
@@ -288,7 +293,7 @@ fn text_selection(pattern: &IUIAutomationTextPattern) -> Result<Option<String>> 
         let Ok(range) = (unsafe { ranges.GetElement(index) }) else {
             continue;
         };
-        let Ok(text) = (unsafe { range.GetText(-1) }) else {
+        let Ok(text) = (unsafe { range.GetText(MAX_SELECTED_BYTES as i32) }) else {
             continue;
         };
         let text = text.to_string();
@@ -301,25 +306,25 @@ fn text_selection(pattern: &IUIAutomationTextPattern) -> Result<Option<String>> 
 
 fn join_selection(parts: &[String]) -> Option<String> {
     let mut text = String::new();
-    let mut used = 0usize;
     for part in parts {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
-        if used >= MAX_SELECTED_CHARS {
+        if text.len() >= MAX_SELECTED_BYTES {
             break;
         }
         if !text.is_empty() {
+            if text.len() + 1 > MAX_SELECTED_BYTES {
+                break;
+            }
             text.push('\n');
-            used += 1;
         }
         for character in part.chars() {
-            if used >= MAX_SELECTED_CHARS {
+            if text.len() + character.len_utf8() > MAX_SELECTED_BYTES {
                 break;
             }
             text.push(character);
-            used += 1;
         }
     }
     (!text.is_empty()).then_some(text)
@@ -372,9 +377,27 @@ fn scan(automation: &IUIAutomation, window: HWND) -> Result<Option<String>> {
     })?;
     let window_rect = rect(unsafe { root.CurrentBoundingRectangle() }.unwrap_or_default());
 
-    // Browsers put the toolbar at the top of the window; page content (grids, editors, forms) can
-    // expose hundreds of Edit controls. Read the cheap geometry first, skip everything below the
-    // top half, and stop after a small candidate set so the scan fits the caller's timeout.
+    // Browsers put the toolbar at the top of the window; page content can expose hundreds of Edit
+    // controls. Read geometry first and only collect controls that already pass the
+    // locale-independent hint and URL-shape gate, so page fields cannot exhaust the candidate cap.
+    // The second pass covers browsers configured with a bottom address bar (e.g. Vivaldi).
+    for top_half in [true, false] {
+        let candidates = collect_candidates(&edits, window_rect, top_half);
+        if let Some(url) = browser::choose_url(&candidates, window_rect) {
+            return Ok(Some(url));
+        }
+    }
+    Ok(None)
+}
+
+fn collect_candidates(
+    edits: &IUIAutomationElementArray,
+    window_rect: browser::Rect,
+    top_half: bool,
+) -> Vec<Candidate> {
+    if window_rect.height() == 0 && !top_half {
+        return Vec::new();
+    }
     let count = unsafe { edits.Length() }
         .unwrap_or(0)
         .min(MAX_SCAN_ELEMENTS);
@@ -388,7 +411,15 @@ fn scan(automation: &IUIAutomation, window: HWND) -> Result<Option<String>> {
             continue;
         };
         let bounds = rect(unsafe { element.CurrentBoundingRectangle() }.unwrap_or_default());
-        if window_rect.height() > 0 && bounds.top > toolbar_bottom {
+        if window_rect.height() > 0 {
+            let in_top = bounds.top <= toolbar_bottom;
+            if in_top != top_half {
+                continue;
+            }
+        }
+        let automation_id = property(unsafe { element.CurrentAutomationId() });
+        let class_name = property(unsafe { element.CurrentClassName() });
+        if !browser::has_id_hint_text(&automation_id, &class_name) {
             continue;
         }
         if unsafe { element.CurrentIsPassword() }.is_ok_and(|password| password.as_bool()) {
@@ -398,18 +429,18 @@ fn scan(automation: &IUIAutomation, window: HWND) -> Result<Option<String>> {
             continue;
         }
         let value = read_value(&element);
-        if value.is_empty() || value.len() > MAX_VALUE_CHARS {
+        if value.is_empty() || value.len() > MAX_VALUE_CHARS || !browser::is_url_like(&value) {
             continue;
         }
         candidates.push(Candidate {
             value,
-            automation_id: property(unsafe { element.CurrentAutomationId() }),
-            class_name: property(unsafe { element.CurrentClassName() }),
+            automation_id,
+            class_name,
             name: property(unsafe { element.CurrentName() }),
             rect: bounds,
         });
     }
-    Ok(browser::choose_url(&candidates, window_rect))
+    candidates
 }
 
 fn read_value(element: &IUIAutomationElement) -> String {
@@ -424,7 +455,7 @@ fn read_value(element: &IUIAutomationElement) -> String {
     if let Ok(pattern) =
         unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
         && let Ok(range) = unsafe { pattern.DocumentRange() }
-        && let Ok(text) = unsafe { range.GetText(-1) }
+        && let Ok(text) = unsafe { range.GetText(MAX_VALUE_CHARS as i32) }
     {
         return text.to_string();
     }
@@ -465,9 +496,11 @@ mod tests {
 
     #[test]
     fn truncates_a_large_selection_on_a_char_boundary() {
-        let big = "中".repeat(MAX_SELECTED_CHARS + 100);
+        let big = "中".repeat(MAX_SELECTED_BYTES);
         let text = join_selection(&[big]).expect("selection");
-        assert_eq!(text.chars().count(), MAX_SELECTED_CHARS);
+        assert!(text.len() <= MAX_SELECTED_BYTES);
+        // 16 KiB is not divisible by the three bytes of '中', so the last character is dropped.
+        assert!(text.len() > MAX_SELECTED_BYTES - 4);
         assert!(text.chars().all(|character| character == '中'));
     }
 
