@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::api::{AgentError, AgentProvider, AskRequest};
-use crate::backends::anthropic::image_block;
+use crate::backends::anthropic::image_blocks;
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
 
@@ -156,9 +156,7 @@ impl ClaudeCodeProvider {
     /// a text block.
     pub(crate) fn input_line(request: &AskRequest) -> Vec<u8> {
         let mut content = Vec::new();
-        if let Some(image) = image_block(&request.context) {
-            content.push(image);
-        }
+        content.extend(image_blocks(&request.context));
         if let Some(past) = TweakiePrompt::history_text(&request.history) {
             content.push(json!({ "type": "text", "text": past }));
         }

@@ -70,6 +70,14 @@ to start from.
      (#6) and the UI-tree tier of the context compiler (#4). See the UI tree section below.
    - `perform`: later — `SendInput` for the action ladder (#17).
    - `permissions` / `request_permission`: only if a real block exists.
+3. **Recent activity (ADR-0003)**; both default to `Unsupported`:
+   - `capture_pause`: needed before the Recorder records on Windows. Without it the Recorder
+     fails closed and records nothing. Report `ScreenLocked` while the session is locked
+     (`WTSRegisterSessionNotification`); there is no Secure Input equivalent to read.
+   - `watch_input`: optional (without it there are no clicks or scrolls). A listen-only low-level
+     mouse hook (`SetWindowsHookExW(WH_MOUSE_LL)`) on its own thread; report presses and scrolls
+     with the time they happened, never keys, and name the element under a click with UI
+     Automation `ElementFromPoint` off the hook thread.
 
 ## UI Automation
 

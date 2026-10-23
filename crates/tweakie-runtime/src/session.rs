@@ -125,7 +125,7 @@ impl Session {
         self.conversation.turns.push(ConversationTurn::new(
             question,
             answer,
-            &self.context.describe(),
+            &self.context.describe_for_history(),
         ));
         self.clear_pending();
         Some(self.conversation.clone())

@@ -2,10 +2,13 @@
 //! frames, ~3 min of frames tied to events, ~10 min of events, and the tail after the user leaves
 //! Tweakie. [`api`] is the only public surface.
 //!
-//! Facade only (#53): no frames or events are recorded yet.
+//! Built so far (#100): the dense tier and the event track (focus, clicks, scrolls) through the
+//! OS driver, with the Secure Input and lock pauses. Not yet: the sparse tier, cursor crops,
+//! other displays, tails and the deny list.
 
 pub mod api;
 
 mod events;
 mod frames;
 mod pause;
+mod recording;

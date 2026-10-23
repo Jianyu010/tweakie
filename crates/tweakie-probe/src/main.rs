@@ -1,22 +1,28 @@
-//! `cargo run -p tweakie-probe [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]`
+//! `cargo run -p tweakie-probe [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
+//! [--attention <seconds>]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
 //! `--ui-tree-evidence` prints the tree the way the context compiler would hand it over, as one
-//! untrusted text evidence item. The quickest way to check a driver while writing it.
+//! untrusted text evidence item. With `--attention`, it first runs the Recorder for that many
+//! seconds (switch windows and click around meanwhile) and adds its recent activity, as an ask
+//! would. The quickest way to check a driver while writing it.
 
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tweakie_contracts::{EvidenceContent, EvidenceHandle};
 use tweakie_driver::{OsDriver, UiNode, UiTreeRequest};
+use tweakie_recorder::api::Recorder;
 
-fn current_driver() -> Box<dyn OsDriver> {
+fn current_driver() -> Arc<dyn OsDriver> {
     #[cfg(target_os = "macos")]
-    return Box::new(tweakie_driver_macos::MacDriver::new());
+    return Arc::new(tweakie_driver_macos::MacDriver::new());
     #[cfg(windows)]
-    return Box::new(tweakie_driver_windows::WindowsDriver::new());
+    return Arc::new(tweakie_driver_windows::WindowsDriver::new());
     #[allow(unreachable_code)]
-    Box::new(tweakie_driver::UnsupportedDriver)
+    Arc::new(tweakie_driver::UnsupportedDriver)
 }
 
 fn main() -> ExitCode {
@@ -24,17 +30,20 @@ fn main() -> ExitCode {
     let mut screenshot_path = None;
     let mut show_tree = false;
     let mut show_evidence = false;
+    let mut attention: Option<u64> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--screenshot" => screenshot_path = args.next(),
+            "--screenshot" => match args.next() {
+                Some(path) => screenshot_path = Some(path),
+                None => return usage(),
+            },
             "--ui-tree" => show_tree = true,
             "--ui-tree-evidence" => show_evidence = true,
-            _ => {
-                eprintln!(
-                    "usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence]"
-                );
-                return ExitCode::from(2);
-            }
+            "--attention" => match args.next().and_then(|s| s.parse().ok()) {
+                Some(secs) => attention = Some(secs),
+                None => return usage(),
+            },
+            _ => return usage(),
         }
     }
 
@@ -44,7 +53,26 @@ fn main() -> ExitCode {
         println!("permission: {:?} = {:?}", p.permission, p.state);
     }
 
-    let packet = tweakie_tools::api::capture_context(driver.as_ref());
+    let clip = attention.map(|secs| {
+        let recorder = Recorder::new(driver.clone());
+        recorder.start();
+        println!("recording recent activity for {secs} s…");
+        std::thread::sleep(Duration::from_secs(secs));
+        let clip = recorder.snapshot(Duration::from_secs(600));
+        let bytes: usize = clip.frames.iter().map(|f| f.jpeg.len()).sum();
+        println!(
+            "clip: {} frames ({} KB), {} events",
+            clip.frames.len(),
+            bytes / 1024,
+            clip.events.len()
+        );
+        clip
+    });
+
+    let mut packet = tweakie_tools::api::capture_context(driver.as_ref());
+    if let Some(clip) = &clip {
+        tweakie_runtime::api::attach_attention(&mut packet, clip);
+    }
     println!("---\n{}\n---", packet.describe());
     println!("chip: {}", packet.chip_summary());
     for issue in &packet.capture_issues {
@@ -96,6 +124,14 @@ fn main() -> ExitCode {
         println!("screenshot written to {path}");
     }
     ExitCode::SUCCESS
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
+         [--attention <seconds>]"
+    );
+    ExitCode::from(2)
 }
 
 /// Print one node per line, indented by depth; returns the number of nodes printed.

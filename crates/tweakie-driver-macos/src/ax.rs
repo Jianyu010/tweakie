@@ -77,6 +77,45 @@ pub fn document_path(window: &AXUIElement) -> Result<Option<String>> {
     Ok(url.to_file_path().map(|p| p.to_string_lossy().into_owned()))
 }
 
+/// The element under a global point, as its role and name: `AXButton "Next"`.
+pub fn element_at(x: f64, y: f64) -> Result<Option<String>> {
+    // SAFETY: no arguments; the system-wide element.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    // SAFETY: valid element; failure only means the default timeout stays.
+    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_SECS) };
+    let mut hit: *const AXUIElement = ptr::null();
+    // SAFETY: `hit` is a valid out-pointer; on success it holds a +1 reference we adopt.
+    let err =
+        unsafe { system.copy_element_at_position(x as f32, y as f32, NonNull::from(&mut hit)) };
+    if err == AXError::APIDisabled {
+        return Err(DriverError::PermissionDenied(Permission::Accessibility));
+    }
+    let Some(hit) = NonNull::new(hit.cast_mut()) else {
+        return Ok(None);
+    };
+    // SAFETY: Copy rule: we own the returned reference.
+    let hit = unsafe { CFRetained::from_raw(hit) };
+    let role = string(&hit, "AXRole")?;
+    let name = match string(&hit, "AXTitle")?.filter(|t| !t.is_empty()) {
+        Some(t) => Some(t),
+        None => string(&hit, "AXDescription")?.filter(|t| !t.is_empty()),
+    };
+    Ok(match (role, name) {
+        (Some(r), Some(n)) => Some(format!("{r} \"{}\"", clip(&n, 80))),
+        (Some(r), None) => Some(r),
+        (None, Some(n)) => Some(format!("\"{}\"", clip(&n, 80))),
+        (None, None) => None,
+    })
+}
+
+fn clip(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
 pub fn selected_text(root: &AXUIElement) -> Result<Option<String>> {
     let Some(focused) = element(root, "AXFocusedUIElement")? else {
         return Ok(None);

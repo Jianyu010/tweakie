@@ -11,16 +11,18 @@ mod settings;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
 };
 use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ProxySettings};
-use tweakie_driver::{HotKeyId, OsDriver};
-use tweakie_runtime::api::Session;
+use tweakie_driver::{DriverError, HotKeyId, OsDriver};
+use tweakie_recorder::api::Recorder;
+use tweakie_runtime::api::{Session, attach_attention};
 use tweakie_store::api::ConversationStore;
 
 use crate::settings::Settings;
@@ -28,6 +30,9 @@ use crate::settings::Settings;
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
 const PANEL_WIDTH: f64 = 460.0;
+const TRAY: &str = "tweakie";
+/// How far back an ask reads the recent-activity buffer: all of it (the event track's extent).
+const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
 #[cfg(target_os = "macos")]
 const PANEL_RADIUS: f64 = 12.0;
 
@@ -49,10 +54,16 @@ pub struct App {
     pub store: Mutex<ConversationStore>,
     pub session: Mutex<Session>,
     pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// The in-memory recent-activity buffer (ADR-0003); runs only while the setting is on.
+    pub recorder: Recorder,
+    /// Held while the recorder and tray are brought in line with the setting, so overlapping
+    /// toggles take turns and the last one decides.
+    recorder_control: Mutex<()>,
     hotkey_id: Mutex<Option<HotKeyId>>,
     /// Why the hotkey is not registered, shown in the panel and Settings.
     pub hotkey_note: Mutex<Option<String>>,
     ask_item: OnceLock<MenuItem<Wry>>,
+    record_item: OnceLock<CheckMenuItem<Wry>>,
 }
 
 /// Locks a mutex, ignoring poisoning: state stays usable after a panicked command.
@@ -97,6 +108,77 @@ impl App {
             .iter()
             .map(|note| format!("{note}. Open the panel from the tray menu instead."))
             .collect()
+    }
+
+    /// Turns the recent-activity buffer on or off, saves the choice and updates the tray: a
+    /// checked menu item and, on macOS, a dot next to the icon while it records.
+    pub fn set_recording(&self, app: &AppHandle, on: bool) -> Result<(), String> {
+        if on && !self.can_record() {
+            return Err("Recent activity is not available on this platform yet.".into());
+        }
+        let before = std::mem::replace(&mut lock(&self.settings).record_activity, on);
+        if let Err(e) = self.save_settings() {
+            // Not saved: keep what was on before, and put the tray item back if the click
+            // already toggled it.
+            lock(&self.settings).record_activity = before;
+            self.apply_recording(app);
+            return Err(e);
+        }
+        self.apply_recording(app);
+        Ok(())
+    }
+
+    /// Brings the recorder and the tray in line with the setting. The work runs off the calling
+    /// (often main) thread, since stopping waits for a capture in flight. Each run holds
+    /// `recorder_control` and reads the setting under it, and every toggle starts a run after
+    /// changing the setting, so the last run sees the last value and quick toggles converge.
+    fn apply_recording(&self, app: &AppHandle) {
+        self.sync_tray(app, self.recording_wanted());
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<App>();
+            let _turn = lock(&state.recorder_control);
+            let on = state.recording_wanted();
+            if on {
+                state.recorder.start();
+            } else {
+                state.recorder.stop();
+            }
+            state.sync_tray(&handle, on);
+        });
+    }
+
+    /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
+    /// closed and records nothing, so recent activity is not offered at all.
+    pub fn can_record(&self) -> bool {
+        !matches!(
+            self.driver.capture_pause(),
+            Err(DriverError::Unsupported { .. })
+        )
+    }
+
+    /// The setting, unless this platform cannot record (a setting saved on another build).
+    fn recording_wanted(&self) -> bool {
+        lock(&self.settings).record_activity && self.can_record()
+    }
+
+    /// The tray's checked item and, on macOS, the dot next to the icon while it records. An open
+    /// Settings page is told too, so its switch follows a toggle made from the tray.
+    fn sync_tray(&self, app: &AppHandle, on: bool) {
+        let _ = app.emit("recording-changed", on);
+        if let Some(item) = self.record_item.get() {
+            let _ = item.set_checked(on);
+        }
+        if let Some(tray) = app.tray_by_id(TRAY) {
+            let tooltip = if on {
+                "Tweakie: recording recent activity (memory only)"
+            } else {
+                "Tweakie"
+            };
+            let _ = tray.set_tooltip(Some(tooltip));
+            #[cfg(target_os = "macos")]
+            let _ = tray.set_title(on.then_some("●"));
+        }
     }
 
     /// (Re-)registers the chosen shortcut. Returns why it could not be registered.
@@ -145,13 +227,21 @@ pub fn ask(app: AppHandle) {
             }
             return;
         }
-        // Capture before any Tweakie UI appears, so we see what the user saw.
+        // Capture before any Tweakie UI appears, so we see what the user saw. The recent-activity
+        // snapshot is a copy of memory, taken first.
+        let clip = state
+            .recorder
+            .is_recording()
+            .then(|| state.recorder.snapshot(ATTENTION_WINDOW));
         let driver = state.driver.clone();
-        let context = tauri::async_runtime::spawn_blocking(move || {
+        let mut context = tauri::async_runtime::spawn_blocking(move || {
             tweakie_tools::api::capture_context(&*driver)
         })
         .await
         .unwrap_or_default();
+        if let Some(clip) = clip {
+            attach_attention(&mut context, &clip);
+        }
         commands::abort_task(&state);
         lock(&state.session).reset(context);
         show_panel(&app);
@@ -305,18 +395,32 @@ pub fn open_settings(app: &AppHandle) {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<App>();
     let ask_item = MenuItem::with_id(app, "ask", "Ask Tweakie", true, None::<&str>)?;
-    let menu = Menu::with_items(
+    let record_item = CheckMenuItem::with_id(
         app,
-        &[
-            &ask_item,
-            &MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?,
-            &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "quit", "Quit Tweakie", true, None::<&str>)?,
-        ],
+        "record",
+        "Record Recent Activity",
+        true,
+        state.recording_wanted(),
+        None::<&str>,
     )?;
+    let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Tweakie", true, None::<&str>)?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&ask_item];
+    // Only where the driver can pause recording: elsewhere it would record nothing.
+    if state.can_record() {
+        items.push(&record_item);
+    }
+    items.extend([
+        &settings_item as &dyn tauri::menu::IsMenuItem<Wry>,
+        &separator,
+        &quit_item,
+    ]);
+    let menu = Menu::with_items(app, &items)?;
     let _ = state.ask_item.set(ask_item);
+    let _ = state.record_item.set(record_item);
 
-    TrayIconBuilder::with_id("tweakie")
+    TrayIconBuilder::with_id(TRAY)
         .icon(tauri::image::Image::from_bytes(include_bytes!(
             "../icons/tray.png"
         ))?)
@@ -325,6 +429,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "ask" => ask(app.clone()),
+            "record" => {
+                let state = app.state::<App>();
+                let on = !lock(&state.settings).record_activity;
+                if let Err(e) = state.set_recording(app, on) {
+                    eprintln!("tweakie: {e}");
+                }
+            }
             "settings" => open_settings(app),
             "quit" => app.exit(0),
             _ => {}
@@ -335,6 +446,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn main() {
     let driver = current_driver();
+    let recorder = Recorder::new(driver.clone());
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::panel_state,
@@ -354,6 +466,7 @@ fn main() {
             commands::save_api_key,
             commands::claude_code_status,
             commands::set_hotkey,
+            commands::set_record_activity,
             commands::request_permission,
         ])
         .setup(move |app| {
@@ -374,15 +487,19 @@ fn main() {
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::default()),
                 task: Mutex::new(None),
+                recorder,
+                recorder_control: Mutex::new(()),
                 hotkey_id: Mutex::new(None),
                 hotkey_note: Mutex::new(None),
                 ask_item: OnceLock::new(),
+                record_item: OnceLock::new(),
             });
 
             let handle = app.handle();
             build_tray(handle)?;
             let state = handle.state::<App>();
             state.reload_provider();
+            state.apply_recording(handle);
             if let Some(note) = state.register_hotkey(handle) {
                 eprintln!("tweakie: {note}");
             }

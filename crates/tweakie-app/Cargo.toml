@@ -14,6 +14,7 @@ path = "src/main.rs"
 tweakie-driver.workspace = true
 tweakie-tools.workspace = true
 tweakie-agent-bridge.workspace = true
+tweakie-recorder.workspace = true
 tweakie-runtime.workspace = true
 tweakie-store.workspace = true
 serde = { version = "1", features = ["derive"] }

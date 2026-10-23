@@ -65,14 +65,22 @@ impl OpenAiProvider {
         }));
         messages.extend(Self::history_messages(&request.history));
 
-        let text = TweakiePrompt::user_text(&request.question, &request.context);
-        let content = if self.supports_images {
-            match image_part(&request.context) {
-                Some(image) => json!([image, { "type": "text", "text": text }]),
-                None => json!(text),
-            }
+        let text = if self.supports_images {
+            TweakiePrompt::user_text(&request.question, &request.context)
         } else {
+            TweakiePrompt::user_text_without_images(&request.question, &request.context)
+        };
+        let images = if self.supports_images {
+            image_parts(&request.context)
+        } else {
+            Vec::new()
+        };
+        let content = if images.is_empty() {
             json!(text)
+        } else {
+            let mut parts = images;
+            parts.push(json!({ "type": "text", "text": text }));
+            Value::Array(parts)
         };
         messages.push(json!({ "role": "user", "content": content }));
 
@@ -112,13 +120,27 @@ impl OpenAiProvider {
     }
 }
 
-fn image_part(context: &ContextPacket) -> Option<Value> {
-    let jpeg = context.screenshot_jpeg.as_ref()?;
-    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-    Some(json!({
-        "type": "image_url",
-        "image_url": { "url": format!("data:image/jpeg;base64,{data}") },
-    }))
+/// The earlier screens, each after a text part naming it, then the current screenshot.
+fn image_parts(context: &ContextPacket) -> Vec<Value> {
+    let image = |jpeg: &[u8]| {
+        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:image/jpeg;base64,{data}") },
+        })
+    };
+    let mut parts = Vec::new();
+    for frame in &context.earlier_frames {
+        parts.push(json!({ "type": "text", "text": format!("Earlier screen: {}", frame.label) }));
+        parts.push(image(&frame.jpeg));
+    }
+    if let Some(jpeg) = &context.screenshot_jpeg {
+        if !parts.is_empty() {
+            parts.push(json!({ "type": "text", "text": "Current screen:" }));
+        }
+        parts.push(image(jpeg));
+    }
+    parts
 }
 
 impl AgentProvider for OpenAiProvider {

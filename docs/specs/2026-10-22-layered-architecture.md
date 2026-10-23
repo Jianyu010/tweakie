@@ -138,6 +138,7 @@ Each component crate exposes one facade, its only `pub` surface; everything else
 These facades are the whole API between components:
 
 ```rust
+Recorder::new(driver: Arc<dyn OsDriver>) -> Recorder; start(); stop(); is_recording() -> bool
 Recorder::snapshot(window: Duration) -> AttentionClip   // the before part, frozen at the hotkey
 Recorder::tail(kind: TailKind, left_at: SystemTime, length: Duration, cancel: Cancel) -> AttentionTail
 Hunter::hunt(req: HuntRequest, budget: Budget, cancel: Cancel) -> HuntOutcome  // bundle, issues, trace

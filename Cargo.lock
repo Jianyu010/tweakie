@@ -4244,6 +4244,7 @@ dependencies = [
  "tweakie-driver",
  "tweakie-driver-macos",
  "tweakie-driver-windows",
+ "tweakie-recorder",
  "tweakie-runtime",
  "tweakie-store",
  "tweakie-tools",
@@ -4334,6 +4335,8 @@ dependencies = [
  "tweakie-driver",
  "tweakie-driver-macos",
  "tweakie-driver-windows",
+ "tweakie-recorder",
+ "tweakie-runtime",
  "tweakie-tools",
 ]
 
@@ -4343,6 +4346,7 @@ version = "0.1.0"
 dependencies = [
  "tweakie-common",
  "tweakie-contracts",
+ "tweakie-driver",
 ]
 
 [[package]]
