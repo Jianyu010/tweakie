@@ -76,17 +76,21 @@ capture for long and reading a control never moves focus. A request that times o
 worker handle to be dropped; the next call starts a fresh one.
 
 - `selected_text` asks for the focused element and its `TextPattern` (or `TextPattern2`). A
-  provider without the pattern, or an empty selection, is `Ok(None)`.
+  password field, a provider without the pattern, or an empty selection is `Ok(None)`. A failed
+  `IsPassword` read is treated as a password (fail closed), so unreadable text is never forwarded.
 - `browser_url` first matches the exe against the browser whitelist, then reads `ValuePattern`s of
   the window's Edit controls. `browser.rs` ranks them: a locale-independent automation-id/class
   hint (`omnibox`, `urlbar`, `address`) **and** a URL-shaped value are required, with top-of-window
   geometry breaking ties. A localized `Name` is only a bonus, never a qualifier. This rejects page
   search boxes. Chromium builds its accessibility tree lazily, so the scan retries after 200 ms and
   400 ms; Firefox is best-effort and may return `Ok(None)`. Never fabricate a URL.
-- Work is bounded: geometry is read first, controls below the top half of the window are skipped,
-  at most 256 controls and 16 candidates are inspected, and selected text is capped at 16 KiB.
-  A provider that never returns can leave at most one replacement worker until it drains; further
-  requests report `UI Automation is busy` instead of spawning threads without limit.
+- Work is bounded: geometry is read first, the top half is scanned and a second pass covers bottom
+  address bars only when the first finds nothing, at most 256 controls and 16 candidates are
+  inspected, address-bar values are capped at 8192 characters (not bytes), and selected text is
+  capped at 16 KiB. Requests are served one at a time, so a caller's timeout covers only its own
+  request, not time queued behind another. A provider that never returns can leave at most one
+  replacement worker until it drains; further requests report `UI Automation is busy` instead of
+  spawning threads without limit.
 - The live test needs a browser window. Pass `TWEAKIE_TEST_BROWSER_PID` to test one that is not
   focused: `cargo test -p tweakie-driver-windows -- --ignored browser_url_live`.
 
