@@ -172,13 +172,33 @@ fn line_for(node: &UiNode) -> Option<String> {
     Some(line)
 }
 
-/// A Rust-quoted string, clipped to `cap` characters (newlines and quotes are escaped).
+/// A Rust-quoted string, clipped to `cap` **escaped** characters: control characters expand
+/// under `escape_debug`, so capping the raw input first would not bound the emitted string.
 fn quoted(text: &str, cap: usize) -> String {
-    let mut clipped: String = text.chars().take(cap).collect();
-    if text.chars().count() > cap {
-        clipped.push('…');
+    let mut out = String::with_capacity(cap + 3);
+    out.push('"');
+    let mut emitted = 0;
+    let mut clipped = false;
+    for character in text.chars() {
+        let mut buffer = [0; 4];
+        let escaped = character.encode_utf8(&mut buffer).escape_debug();
+        for character in escaped {
+            if emitted == cap {
+                clipped = true;
+                break;
+            }
+            out.push(character);
+            emitted += 1;
+        }
+        if clipped {
+            break;
+        }
     }
-    format!("{clipped:?}")
+    if clipped {
+        out.push('…');
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -257,6 +277,23 @@ mod tests {
         );
         assert!(text.contains('…'), "the cap is marked: {text}");
         assert_eq!(text.matches('"').count(), 4, "two quoted strings: {text}");
+    }
+
+    #[test]
+    fn the_cap_counts_escaped_characters() {
+        // Each ESC renders as `\u{1b}` (six characters), so a raw 160-character name would emit
+        // 960 characters if the cap were applied before escaping.
+        let mut root = node(UiRole::Button, &"\u{1b}".repeat(MAX_NAME_CHARS));
+        root.name = Some("\u{1b}".repeat(MAX_NAME_CHARS));
+        let text = render(&root);
+        let line = text.lines().next().expect("one line");
+        let quoted = &line[line.find('"').expect("a quoted name")..];
+        assert!(
+            quoted.chars().count() <= MAX_NAME_CHARS + 3,
+            "{} chars: {quoted}",
+            quoted.chars().count()
+        );
+        assert!(quoted.ends_with("…\""), "{quoted}");
     }
 
     #[test]
