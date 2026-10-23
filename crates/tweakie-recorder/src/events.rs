@@ -96,6 +96,17 @@ impl EventTrack {
             .collect()
     }
 
+    /// Drops the clicks and scrolls stamped after `t`, keeping focus changes.
+    pub(crate) fn drop_input_after(&mut self, t: SystemTime) {
+        self.events.retain(|e| {
+            e.at <= t
+                || !matches!(
+                    e.kind,
+                    AttentionEventKind::Click { .. } | AttentionEventKind::Scroll
+                )
+        });
+    }
+
     /// Forgets everything, including the last focus, so the next one is recorded again.
     pub(crate) fn clear(&mut self) {
         self.events.clear();

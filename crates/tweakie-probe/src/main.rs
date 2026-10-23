@@ -29,7 +29,10 @@ fn main() -> ExitCode {
     let mut attention: Option<u64> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--screenshot" => screenshot_path = args.next(),
+            "--screenshot" => match args.next() {
+                Some(path) => screenshot_path = Some(path),
+                None => return usage(),
+            },
             "--ui-tree" => show_tree = true,
             "--attention" => match args.next().and_then(|s| s.parse().ok()) {
                 Some(secs) => attention = Some(secs),

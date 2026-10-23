@@ -96,6 +96,8 @@ mod tests {
         /// The next capture happens while this pause begins.
         pause_during_capture: Mutex<Option<PauseReason>>,
         captures: std::sync::atomic::AtomicUsize,
+        /// Tweakie itself is frontmost.
+        own_front: std::sync::atomic::AtomicBool,
         input: Mutex<Option<InputEventCallback>>,
     }
 
@@ -130,7 +132,11 @@ mod tests {
             Ok(FocusedApp {
                 name: Some(self.app.lock().unwrap().clone()),
                 window_title: Some("Doc".into()),
-                pid: Some(1),
+                pid: Some(if self.own_front.load(Ordering::Relaxed) {
+                    std::process::id()
+                } else {
+                    1
+                }),
                 ..Default::default()
             })
         }
@@ -325,6 +331,28 @@ mod tests {
         // The pause is over before the ask, and the loop has not ticked since.
         *driver.paused.lock().unwrap() = None;
         assert!(r.snapshot(window()).frames.is_empty());
+    }
+
+    #[test]
+    fn a_click_just_before_tweakie_is_seen_in_front_is_dropped() {
+        let driver = Arc::new(FakeDriver::default());
+        let config = RecorderConfig {
+            tick: Duration::from_millis(200),
+            ..fast()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        // The panel opens and is clicked before the next poll sees Tweakie in front.
+        driver.own_front.store(true, Ordering::Relaxed);
+        driver.click();
+        assert!(eventually(|| {
+            !r.snapshot(window())
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, AttentionEventKind::Click { .. }))
+        }));
     }
 
     #[test]

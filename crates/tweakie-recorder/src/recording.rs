@@ -250,6 +250,8 @@ impl Drop for Recording {
 fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config: &RecorderConfig) {
     let own_pid = std::process::id();
     let mut last_frame: Option<Instant> = None;
+    // The last poll that saw another app in front: input after it may already be on Tweakie.
+    let mut last_other = SystemTime::now();
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         let now = SystemTime::now();
@@ -267,6 +269,14 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 let front = (app.pid, app.name.clone(), app.window_title.clone());
                 let mut b = lock(buffer);
                 let was = b.listening();
+                // Input since the last poll was judged with the old answer: once Tweakie is
+                // found in front, it may have been clicks on Tweakie's own panel.
+                if own && !b.own_front {
+                    b.events.drop_input_after(last_other);
+                }
+                if !own {
+                    last_other = now;
+                }
                 b.own_front = own;
                 if !was && b.listening() {
                     b.active_since = now;
