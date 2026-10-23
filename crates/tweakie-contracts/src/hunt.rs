@@ -2,12 +2,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, TraceEvent};
 
-/// What the Runtime asks the Hunter for: the question and the clip taken before any Tweakie UI
-/// appeared.
+/// What the Runtime asks the Hunter for: the question, the clip taken before any Tweakie UI
+/// appeared, and what the model that receives the bundle can take.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HuntRequest {
     pub question: String,
     pub clip: AttentionClip,
+    pub target: TargetModel,
+}
+
+/// The model receiving the assembled bundle (#4). The assembler drops tiers the model cannot
+/// take and counts an image against the token budget with `image_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetModel {
+    /// Text-only models get no image evidence: crop and screenshot items are dropped.
+    pub supports_images: bool,
+    /// Conservative estimate of what one image costs, in tokens.
+    pub image_tokens: u64,
+}
+
+impl Default for TargetModel {
+    fn default() -> Self {
+        Self {
+            supports_images: true,
+            image_tokens: 1_600,
+        }
+    }
 }
 
 /// The Strategist's plan: a small DAG of catalog steps. Data, validated before anything runs.
