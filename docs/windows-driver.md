@@ -106,7 +106,10 @@ worker handle to be dropped; the next call starts a fresh one.
 node (`ControlViewCondition` + `FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the
 real hierarchy instead of a flat list and stays bounded by `max_depth` / `max_nodes` (hard caps:
 16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
-only add noise and provider calls.
+only add noise and provider calls. The walk also stops after 8 s, before the 10 s caller timeout,
+so a slow provider yields a partial tree instead of an error and releases the worker; each node
+inspects at most the remaining node budget plus 256 offscreen or unreadable children, so one very
+wide node cannot cause thousands of cross-process calls.
 
 Each node maps its UIA control type to a shared `UiRole` (the platform's own name stays in
 `platform_role`), reads `Name`, `IsEnabled` and `HasKeyboardFocus`, and a `ValuePattern` only for
@@ -115,10 +118,11 @@ Edit controls. A password field never exposes its value. Bounds come from
 normalized to 0..=1 fractions like the cursor. Names are capped at 512 characters and values at
 2048.
 
-The root is whatever owns the foreground window, so call before showing Tweakie's own panel. A
-request that takes longer than 10 s times out like any other UIA request. `tweakie-probe
---ui-tree` prints the tree with indentation, roles, names, bounds and values; a live test needs an
-interactive desktop: `cargo test -p tweakie-driver-windows -- --ignored ui_tree_live`.
+The root is whatever owns the foreground window, so call before showing Tweakie's own panel. An
+empty bounding rectangle (a provider that does not report geometry) is `None`, not a position at
+the monitor's corner. `tweakie-probe --ui-tree` prints the tree with indentation, roles, names,
+bounds and values; a live test needs an interactive desktop: `cargo test -p
+tweakie-driver-windows -- --ignored ui_tree_live`.
 
 ## Windows Graphics Capture
 

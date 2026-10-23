@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tweakie_driver::{DriverError, Rect, Result, UiNode, UiRole, UiTreeRequest};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -46,10 +46,17 @@ const START_TIMEOUT: Duration = Duration::from_secs(3);
 const SELECTED_TEXT_TIMEOUT: Duration = Duration::from_secs(5);
 const BROWSER_URL_TIMEOUT: Duration = Duration::from_secs(10);
 const UI_TREE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Stop walking before the caller's timeout, so a slow provider yields a partial tree instead of
+/// an error and the worker is free again for the next request.
+const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
 /// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
 /// node costs provider calls.
 const MAX_TREE_DEPTH: u32 = 16;
 const MAX_TREE_NODES: u32 = 4_000;
+/// A node can report many direct children that are offscreen or unreadable. Inspect at most this
+/// many beyond the node budget before giving up, so one wide node cannot spend thousands of
+/// cross-process calls.
+const MAX_OFFSCREEN_SCAN: u32 = 256;
 const MAX_NODE_NAME_CHARS: usize = 512;
 const MAX_NODE_VALUE_CHARS: usize = 2_048;
 /// Chromium builds its accessibility tree on the first UI Automation query; give it three tries.
@@ -517,6 +524,7 @@ fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest) -> Result<UiNode>
         condition: &condition,
         display,
         max_depth,
+        deadline: Instant::now() + UI_TREE_WALK_BUDGET,
     };
     let mut remaining = max_nodes.saturating_sub(1);
     Ok(walk.node(&root, 0, &mut remaining))
@@ -534,12 +542,13 @@ struct Walk<'a> {
     condition: &'a IUIAutomationCondition,
     display: Option<RECT>,
     max_depth: u32,
+    deadline: Instant,
 }
 
 impl Walk<'_> {
     fn node(&self, element: &IUIAutomationElement, depth: u32, remaining: &mut u32) -> UiNode {
         let mut node = node_from(element, self.display);
-        if depth >= self.max_depth || *remaining == 0 {
+        if depth >= self.max_depth || *remaining == 0 || Instant::now() >= self.deadline {
             return node;
         }
         // SAFETY: reads the element's direct children; no state is changed.
@@ -547,8 +556,8 @@ impl Walk<'_> {
             return node;
         };
         let count = unsafe { children.Length() }.unwrap_or(0);
-        for index in 0..count {
-            if *remaining == 0 {
+        for index in 0..children_to_scan(count, *remaining) {
+            if *remaining == 0 || Instant::now() >= self.deadline {
                 break;
             }
             let Ok(child) = (unsafe { children.GetElement(index) }) else {
@@ -563,6 +572,16 @@ impl Walk<'_> {
         }
         node
     }
+}
+
+/// How many direct children to inspect: the node budget plus a bounded allowance for offscreen or
+/// unreadable children. Offscreen ones are skipped without consuming the node budget, so the
+/// budget alone would not bound the provider calls one very wide node can cause.
+fn children_to_scan(count: i32, remaining: u32) -> i32 {
+    let budget = remaining
+        .saturating_add(MAX_OFFSCREEN_SCAN)
+        .min(i32::MAX as u32) as i32;
+    count.clamp(0, budget)
 }
 
 fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
@@ -656,6 +675,11 @@ fn normalize_rect(rect: RECT, display: RECT) -> Option<Rect> {
     let width = f64::from(display.right - display.left);
     let height = f64::from(display.bottom - display.top);
     if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    // A provider that does not implement the bounding rectangle returns an empty rect. Reporting
+    // it as a real position would make an unknown location look like the monitor's corner.
+    if rect.right <= rect.left || rect.bottom <= rect.top {
         return None;
     }
     let left = rect.left.clamp(display.left, display.right);
@@ -842,6 +866,9 @@ mod tests {
                 height: 10.0 / 1080.0,
             })
         );
+        // An empty rect means the provider did not report a location.
+        assert_eq!(normalize_rect(rect(0, 0, 0, 0), left_monitor), None);
+        assert_eq!(normalize_rect(rect(10, 10, 10, 20), display), None);
         assert_eq!(normalize_rect(rect(0, 0, 100, 100), rect(0, 0, 0, 0)), None);
     }
 
@@ -864,6 +891,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bounds_the_children_inspected_per_node() {
+        assert_eq!(children_to_scan(10_000, 4_000), 4_256);
+        assert_eq!(children_to_scan(10, 3), 10);
+        assert_eq!(children_to_scan(0, 3), 0);
+        assert_eq!(children_to_scan(-1, 3), 0);
+        assert!(UI_TREE_WALK_BUDGET < UI_TREE_TIMEOUT);
+    }
+
     fn count_nodes(node: &UiNode) -> usize {
         1 + node.children.iter().map(count_nodes).sum::<usize>()
     }
@@ -874,8 +910,16 @@ mod tests {
         let driver = crate::WindowsDriver::new();
         let tree = driver.ui_tree(&UiTreeRequest::default()).expect("ui tree");
         let count = count_nodes(&tree);
-        println!("ui_tree: {count} nodes, root {:?}", tree.role);
-        assert!(count > 0);
+        println!(
+            "ui_tree: {count} nodes, root {:?}/{}",
+            tree.role, tree.platform_role
+        );
+        assert!(
+            count > 1,
+            "the foreground window should expose at least one child, got {count} nodes"
+        );
+        assert!(!tree.children.is_empty());
+        assert_ne!(tree.platform_role, "Unknown");
     }
 
     #[test]
