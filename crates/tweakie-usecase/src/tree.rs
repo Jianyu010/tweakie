@@ -174,12 +174,9 @@ pub fn load(root: &Path) -> Result<Vec<Case>, String> {
             let case_text = read(&case_path)?;
             let file: CaseFile =
                 toml::from_str(&case_text).map_err(|e| format!("{}: {e}", case_path.display()))?;
-            if !(file.budget_minutes.is_finite() && file.budget_minutes > 0.0) {
-                return Err(format!(
-                    "{}: `budget_minutes` must be a positive number",
-                    case_path.display()
-                ));
-            }
+            // The offline check enforces these too; the runner repeats them so a tree loaded with
+            // --tree that skipped `make check` can neither panic nor pass everything.
+            numbers(&file).map_err(|e| format!("{}: {e}", case_path.display()))?;
             let hash = case_hash(&case_dir, &case_text, &scen_text, &file)?;
             cases.push(Case {
                 scenario: scenario.id.clone(),
@@ -191,6 +188,27 @@ pub fn load(root: &Path) -> Result<Vec<Case>, String> {
         }
     }
     Ok(cases)
+}
+
+/// The numeric ranges scripts/ci_usecases.py checks: a NaN `min_score` would pass every answer,
+/// and an out-of-range `wait` would panic `Duration::from_secs_f64`.
+fn numbers(file: &CaseFile) -> Result<(), String> {
+    if !(file.budget_minutes.is_finite() && file.budget_minutes > 0.0) {
+        return Err("`budget_minutes` must be a positive number".into());
+    }
+    if let Some(j) = &file.judge {
+        if !(j.min_score.is_finite() && j.min_score > 0.0 && j.min_score <= 1.0) {
+            return Err("`judge.min_score` must be in (0, 1]".into());
+        }
+    }
+    for (i, step) in file.steps.iter().enumerate() {
+        if let Step::Wait(s) = step {
+            if !(s.is_finite() && *s > 0.0 && *s <= 30.0) {
+                return Err(format!("step {}: `wait` must be in (0, 30] seconds", i + 1));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -337,6 +355,27 @@ mod tests {
             .as_deref(),
             Some("NOT_RUN (not selected)")
         );
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_rejected_at_load() {
+        let base = r#"
+            id = "x"
+            title = "x"
+            tier = "nightly"
+            status = "probation"
+            differs_by = "route"
+            platforms = ["macos"]
+            backends = ["any"]
+            budget_minutes = 1
+            [setup]
+            "#;
+        let with = |extra: &str| -> CaseFile { toml::from_str(&format!("{base}{extra}")).unwrap() };
+        assert!(numbers(&with("[[steps]]\nwait = 2.0\n")).is_ok());
+        assert!(numbers(&with("[[steps]]\nwait = nan\n")).is_err());
+        assert!(numbers(&with("[[steps]]\nwait = 31.0\n")).is_err());
+        assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = nan\n")).is_err());
+        assert!(numbers(&with("[judge]\nrequired_facts = []\nmin_score = 0.8\n")).is_ok());
     }
 
     #[test]

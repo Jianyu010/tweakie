@@ -263,7 +263,12 @@ def check_case(c: Case) -> list[str]:
     if judge is not None:
         out += keys(f"{where} [judge]", judge, {"required_facts": True, "forbidden_claims": False, "min_score": True})
         score = judge.get("min_score")
-        if not isinstance(score, (int, float)) or not 0 < score <= 1:
+        if (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score)
+            or not 0 < score <= 1
+        ):
             out.append(f"{where}: `judge.min_score` must be in (0, 1]")
     return out
 
@@ -292,7 +297,10 @@ def check_steps(where: str, c: Case) -> list[str]:
         elif kind == "front" and not isinstance(value, str):
             out.append(f"{where}: step {i} `front` takes an app name")
         elif kind == "wait" and (
-            not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 30
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not 0 < value <= 30
         ):
             out.append(f"{where}: step {i} `wait` takes seconds in (0, 30]")
         elif kind == "ask" and (not isinstance(value, str) or not value.strip()):

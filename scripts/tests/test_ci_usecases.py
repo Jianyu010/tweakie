@@ -137,3 +137,9 @@ def test_wrong_shapes_are_reported_not_raised(tmp_path):
 def test_budget_must_be_finite(tmp_path):
     found = problems(tree(tmp_path, ("one", case().replace("budget_minutes = 3", "budget_minutes = nan")), ("two", case(id="two"))))
     assert any("`budget_minutes` must be a positive number" in p for p in found)
+
+
+def test_booleans_are_not_numbers(tmp_path):
+    bad = case().replace('[[steps]]\nask = "what is this?"', '[[steps]]\nwait = true\n\n[[steps]]\nask = "what is this?"')
+    found = problems(tree(tmp_path, ("one", bad), ("two", case(id="two"))))
+    assert any("`wait` takes seconds" in p for p in found)
