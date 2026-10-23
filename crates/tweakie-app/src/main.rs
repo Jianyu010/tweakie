@@ -110,19 +110,32 @@ impl App {
     /// Turns the recent-activity buffer on or off, saves the choice and updates the tray: a
     /// checked menu item and, on macOS, a dot next to the icon while it records.
     pub fn set_recording(&self, app: &AppHandle, on: bool) -> Result<(), String> {
-        lock(&self.settings).record_activity = on;
-        self.save_settings()?;
+        let before = std::mem::replace(&mut lock(&self.settings).record_activity, on);
+        if let Err(e) = self.save_settings() {
+            // Not saved: keep what was on before, and put the tray item back if the click
+            // already toggled it.
+            lock(&self.settings).record_activity = before;
+            self.apply_recording(app);
+            return Err(e);
+        }
         self.apply_recording(app);
         Ok(())
     }
 
+    /// Brings the recorder and the tray in line with the setting. Starting and stopping run off
+    /// the calling (often main) thread: stopping waits for a capture in flight, which can take
+    /// seconds. The task reads the setting when it runs, so quick toggles end in the last state.
     fn apply_recording(&self, app: &AppHandle) {
         let on = lock(&self.settings).record_activity;
-        if on {
-            self.recorder.start();
-        } else {
-            self.recorder.stop();
-        }
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<App>();
+            if lock(&state.settings).record_activity {
+                state.recorder.start();
+            } else {
+                state.recorder.stop();
+            }
+        });
         if let Some(item) = self.record_item.get() {
             let _ = item.set_checked(on);
         }

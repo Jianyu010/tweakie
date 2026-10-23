@@ -93,10 +93,12 @@ impl AnthropicProvider {
         if self.supports_images {
             content.extend(image_blocks(&request.context));
         }
-        content.push(json!({
-            "type": "text",
-            "text": TweakiePrompt::user_text(&request.question, &request.context),
-        }));
+        let text = if self.supports_images {
+            TweakiePrompt::user_text(&request.question, &request.context)
+        } else {
+            TweakiePrompt::user_text_without_images(&request.question, &request.context)
+        };
+        content.push(json!({ "type": "text", "text": text }));
         let mut messages = Self::messages(&request.history);
         messages.push(json!({ "role": "user", "content": content }));
 

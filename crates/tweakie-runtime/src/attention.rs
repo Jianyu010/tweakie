@@ -117,10 +117,12 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime) -> Vec<EarlierFrame> {
         if out.len() == MAX_EARLIER {
             break;
         }
+        // The frame must be from after the switch before it, or it shows an even older window.
+        let since = switches[n - 1].1.at;
         let Some(frame) = clip
             .frames
             .iter()
-            .filter(|f| f.at < switch.at)
+            .filter(|f| f.at < switch.at && f.at >= since)
             .max_by_key(|f| f.at)
         else {
             continue;
@@ -245,6 +247,25 @@ mod tests {
             [2, 3],
             "the screens before the switches to C and D, oldest first"
         );
+    }
+
+    #[test]
+    fn a_frame_older_than_the_previous_switch_is_not_used() {
+        // A, then B and C within one frame interval: the only frame before C shows A, not B.
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus(0, "A", "a"), focus(5, "B", "b"), focus(5, "C", "c")],
+            frames: vec![frame(2, 1)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        let labels: Vec<&str> = packet
+            .earlier_frames
+            .iter()
+            .map(|f| f.label.as_str())
+            .collect();
+        assert_eq!(labels, ["A — \"a\", before switching to B 5.0 s ago"]);
     }
 
     #[test]

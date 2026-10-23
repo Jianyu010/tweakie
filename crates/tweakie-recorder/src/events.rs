@@ -34,15 +34,22 @@ impl EventTrack {
         }
     }
 
-    /// Records a focus change when `app` or `window_title` differ from the last ones seen. A
-    /// title that reads empty in the same app is a failed AX read, not a switch.
+    /// Records a focus change when `app` or `window_title` differ from the last ones seen. In the
+    /// same app, a title that reads empty on either side is a failed AX read, not a switch: an
+    /// empty read is ignored, and a title that reads again after one only fills it in.
     pub(crate) fn focus(
         &mut self,
         at: SystemTime,
         app: Option<String>,
         window_title: Option<String>,
     ) -> bool {
-        if window_title.is_none() && self.focus.as_ref().is_some_and(|(a, _)| *a == app) {
+        if let Some((last_app, last_title)) = &mut self.focus
+            && *last_app == app
+            && (window_title.is_none() || last_title.is_none())
+        {
+            if window_title.is_some() {
+                *last_title = window_title;
+            }
             return false;
         }
         let now = (app, window_title);
@@ -110,6 +117,14 @@ mod tests {
             "AX read failed"
         );
         assert!(!track.focus(t(3), Some("Claude".into()), Some("Claude".into())));
+        // The other direction: the first read after a switch is empty, the next one is not.
+        assert!(track.focus(t(5), Some("Xcode".into()), None));
+        assert!(
+            !track.focus(t(6), Some("Xcode".into()), Some("main.rs".into())),
+            "a title that reads again is the same window"
+        );
+        assert!(!track.focus(t(7), Some("Xcode".into()), Some("main.rs".into())));
+        assert!(track.focus(t(8), Some("Xcode".into()), Some("lib.rs".into())));
         assert!(
             track.focus(t(4), Some("Finder".into()), None),
             "another app counts"

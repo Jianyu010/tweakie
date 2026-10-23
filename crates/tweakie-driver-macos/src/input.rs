@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFString, CFType,
@@ -29,16 +29,20 @@ use crate::{ax, screen};
 /// Scroll bursts arrive at display rate; one note per this interval is enough.
 const SCROLL_INTERVAL: Duration = Duration::from_millis(500);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Events waiting for the worker; past this, new ones are dropped rather than queued behind slow
+/// AX hit-tests.
+const QUEUE: usize = 256;
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
-/// What the tap thread hands to the worker: a point in global display coordinates, or a scroll.
+/// What the tap thread hands to the worker: a point in global display coordinates, or a scroll,
+/// stamped when the tap saw it.
 enum Raw {
-    Click { x: f64, y: f64 },
-    Scroll,
+    Click { at: SystemTime, x: f64, y: f64 },
+    Scroll { at: SystemTime },
 }
 
 struct Watchers {
@@ -54,13 +58,20 @@ fn watchers() -> &'static Watchers {
     })
 }
 
-/// The tap's sender, set once the tap thread is running.
-static TAP: OnceLock<std::result::Result<Mutex<Sender<Raw>>, DriverError>> = OnceLock::new();
+/// Whether the tap is running. Only a successful start is kept: a start that failed (the tap was
+/// refused while Accessibility was off) is tried again on the next watch.
+static STARTED: Mutex<bool> = Mutex::new(false);
 /// The tap's mach port, to re-enable it after the system disables it.
 static TAP_PORT: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
 
 pub fn watch(on_event: InputEventCallback) -> Result<WatchId> {
-    TAP.get_or_init(start).as_ref().map_err(Clone::clone)?;
+    {
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !*started {
+            start()?;
+            *started = true;
+        }
+    }
     let w = watchers();
     let id = w.next.fetch_add(1, Ordering::Relaxed);
     w.callbacks
@@ -80,13 +91,12 @@ pub fn unwatch(id: WatchId) -> Result<()> {
     Ok(())
 }
 
-fn start() -> std::result::Result<Mutex<Sender<Raw>>, DriverError> {
-    let (raw_tx, raw_rx) = mpsc::channel::<Raw>();
+fn start() -> Result<()> {
+    let (raw_tx, raw_rx) = mpsc::sync_channel::<Raw>(QUEUE);
     let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), DriverError>>();
-    let tap_tx = raw_tx.clone();
     std::thread::Builder::new()
         .name("tweakie-input-tap".into())
-        .spawn(move || run_tap(tap_tx, ready_tx))
+        .spawn(move || run_tap(raw_tx, ready_tx))
         .map_err(|e| os(&e.to_string()))?;
     match ready_rx.recv_timeout(START_TIMEOUT) {
         Ok(Ok(())) => {}
@@ -97,10 +107,10 @@ fn start() -> std::result::Result<Mutex<Sender<Raw>>, DriverError> {
         .name("tweakie-input-worker".into())
         .spawn(move || run_worker(raw_rx))
         .map_err(|e| os(&e.to_string()))?;
-    Ok(Mutex::new(raw_tx))
+    Ok(())
 }
 
-fn run_tap(tx: Sender<Raw>, ready: Sender<std::result::Result<(), DriverError>>) {
+fn run_tap(tx: SyncSender<Raw>, ready: Sender<std::result::Result<(), DriverError>>) {
     let mask: CGEventMask = [
         CGEventType::LeftMouseDown,
         CGEventType::RightMouseDown,
@@ -152,8 +162,8 @@ unsafe extern "C-unwind" fn callback(
     event: NonNull<CGEvent>,
     user_info: *mut c_void,
 ) -> *mut CGEvent {
-    // SAFETY: set in `run_tap` to a leaked Sender<Raw> that is never freed.
-    let tx = unsafe { &*user_info.cast::<Sender<Raw>>() };
+    // SAFETY: set in `run_tap` to a leaked SyncSender<Raw> that is never freed.
+    let tx = unsafe { &*user_info.cast::<SyncSender<Raw>>() };
     match kind {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
             let port = TAP_PORT.load(Ordering::Acquire);
@@ -163,12 +173,15 @@ unsafe extern "C-unwind" fn callback(
             }
         }
         CGEventType::ScrollWheel => {
-            let _ = tx.send(Raw::Scroll);
+            let _ = tx.try_send(Raw::Scroll {
+                at: SystemTime::now(),
+            });
         }
         _ => {
             // SAFETY: the system passes a valid event for the duration of the callback.
             let point = CGEvent::location(Some(unsafe { event.as_ref() }));
-            let _ = tx.send(Raw::Click {
+            let _ = tx.try_send(Raw::Click {
+                at: SystemTime::now(),
                 x: point.x,
                 y: point.y,
             });
@@ -182,14 +195,14 @@ fn run_worker(rx: Receiver<Raw>) {
     let mut last_scroll: Option<Instant> = None;
     for raw in rx {
         let event = match raw {
-            Raw::Scroll => {
+            Raw::Scroll { at } => {
                 if last_scroll.is_some_and(|t| t.elapsed() < SCROLL_INTERVAL) {
                     continue;
                 }
                 last_scroll = Some(Instant::now());
-                InputEvent::Scroll
+                InputEvent::Scroll { at }
             }
-            Raw::Click { x, y } => {
+            Raw::Click { at, x, y } => {
                 let (display, fx, fy) = screen::normalize(x, y);
                 let element = if ax::trusted() {
                     ax::element_at(x, y).ok().flatten()
@@ -197,6 +210,7 @@ fn run_worker(rx: Receiver<Raw>) {
                     None
                 };
                 InputEvent::Click {
+                    at,
                     display,
                     x: fx,
                     y: fy,

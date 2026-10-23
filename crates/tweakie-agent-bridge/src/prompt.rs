@@ -39,6 +39,17 @@ impl TweakiePrompt {
         Self::user_text_with(question, &context.describe())
     }
 
+    /// The question and context for a model that is sent no images: the description then says
+    /// the screenshot is unavailable and lists no earlier screens, matching what was sent.
+    pub fn user_text_without_images(question: &str, context: &ContextPacket) -> String {
+        let text_only = ContextPacket {
+            screenshot_jpeg: None,
+            earlier_frames: Vec::new(),
+            ..context.clone()
+        };
+        Self::user_text(question, &text_only)
+    }
+
     pub(crate) fn user_text_with(question: &str, context_description: &str) -> String {
         format!("<context>\n{context_description}\n</context>\n\n{question}")
     }
@@ -68,6 +79,28 @@ impl TweakiePrompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_without_images_claims_none() {
+        let context = ContextPacket {
+            screenshot_jpeg: Some(vec![1]),
+            earlier_frames: vec![tweakie_contracts::EarlierFrame {
+                label: "Safari, before switching to Xcode 2.0 s ago".into(),
+                jpeg: vec![2],
+            }],
+            recent_activity: Some("2.0 s ago: switched to Xcode".into()),
+            ..Default::default()
+        };
+        let with = TweakiePrompt::user_text("q", &context);
+        assert!(with.contains("screenshot: attached") && with.contains("earlier_screens: 1"));
+        let without = TweakiePrompt::user_text_without_images("q", &context);
+        assert!(without.contains("screenshot: unavailable"));
+        assert!(!without.contains("earlier_screens"));
+        assert!(
+            without.contains("switched to Xcode"),
+            "the timeline is text and stays"
+        );
+    }
 
     #[test]
     fn no_history_no_block() {

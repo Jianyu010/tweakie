@@ -459,11 +459,13 @@ pub struct HotKeyId(pub u32);
 
 // ---- attention types -------------------------------------------------------------------
 
-/// One input event seen by [`OsDriver::watch_input`].
+/// One input event seen by [`OsDriver::watch_input`]. `at` is when it happened, not when it was
+/// reported: naming the element under a click can take a while.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
     /// A mouse-button press, at a point given as fractions of `display`.
     Click {
+        at: std::time::SystemTime,
         display: DisplayId,
         x: f64,
         y: f64,
@@ -471,7 +473,7 @@ pub enum InputEvent {
         element: Option<String>,
     },
     /// A scroll-wheel or trackpad scroll.
-    Scroll,
+    Scroll { at: std::time::SystemTime },
 }
 
 pub type InputEventCallback = Arc<dyn Fn(InputEvent) + Send + Sync>;

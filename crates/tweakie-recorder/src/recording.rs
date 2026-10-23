@@ -45,6 +45,9 @@ struct Buffer {
     frames: DenseRing,
     events: EventTrack,
     paused: Option<PauseReason>,
+    /// The driver cannot say when to pause: recording holds off, since it cannot keep the promise
+    /// to stop for password fields and the lock screen.
+    blind: bool,
     /// Tweakie itself is frontmost: input then is the user working in Tweakie, not elsewhere.
     own_front: bool,
     /// The latest note per kind of failure (frames, focus, input), replaced as it changes.
@@ -57,6 +60,7 @@ impl Buffer {
             frames: DenseRing::new(config.dense),
             events: EventTrack::new(config.events),
             paused: None,
+            blind: false,
             own_front: false,
             notes: Vec::new(),
         }
@@ -118,16 +122,16 @@ impl Recording {
         let buffer = self.buffer.clone();
         let watch = self.driver.watch_input(Arc::new(move |event| {
             let mut b = lock(&buffer);
-            if b.paused.is_some() || b.own_front {
+            if b.paused.is_some() || b.blind || b.own_front {
                 return;
             }
-            let kind = match event {
-                InputEvent::Click { x, y, element, .. } => {
-                    AttentionEventKind::Click { x, y, element }
-                }
-                InputEvent::Scroll => AttentionEventKind::Scroll,
+            let (at, kind) = match event {
+                InputEvent::Click {
+                    at, x, y, element, ..
+                } => (at, AttentionEventKind::Click { x, y, element }),
+                InputEvent::Scroll { at } => (at, AttentionEventKind::Scroll),
             };
-            b.events.push(SystemTime::now(), kind);
+            b.events.push(at, kind);
         }));
         let watch = match watch {
             Ok(id) => {
@@ -172,6 +176,7 @@ impl Recording {
         let mut b = lock(&self.buffer);
         b.clear();
         b.paused = None;
+        b.blind = false;
         b.notes.clear();
     }
 
@@ -213,33 +218,43 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
         let started = Instant::now();
         let now = SystemTime::now();
 
-        // Pause first: nothing is read while a password field or the lock screen is up.
-        let paused = driver.capture_pause().ok().flatten();
+        // Pause first: nothing is read while a password field or the lock screen is up. A driver
+        // that cannot tell fails closed: nothing is recorded at all.
+        let pause = driver.capture_pause();
+        let hold = !matches!(pause, Ok(None));
         {
             let mut b = lock(buffer);
-            if paused.is_some() && b.paused.is_none() {
+            if hold && b.paused.is_none() && !b.blind {
                 b.clear();
             }
-            b.paused = paused;
+            b.paused = pause.as_ref().ok().copied().flatten();
+            b.blind = pause.is_err();
+            let note = pause.as_ref().err().map(pause::unavailable);
+            b.note("pause", note);
         }
-        if paused.is_some() {
+        if hold {
             last_frame = None;
             sleep_rest(started, config.tick, stop);
             continue;
         }
 
-        match driver.focused_app() {
+        let front = match driver.focused_app() {
             Ok(app) => {
                 let own = app.pid == Some(own_pid);
+                let front = (app.pid, app.name.clone(), app.window_title.clone());
                 let mut b = lock(buffer);
                 b.own_front = own;
                 b.note("focus", None);
                 if !own {
                     b.events.focus(now, app.name, app.window_title);
                 }
+                Some(front)
             }
-            Err(e) => lock(buffer).note("focus", Some(driver_issue("focus", &e))),
-        }
+            Err(e) => {
+                lock(buffer).note("focus", Some(driver_issue("focus", &e)));
+                None
+            }
+        };
 
         if last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval) {
             last_frame = Some(Instant::now());
@@ -249,9 +264,13 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 include_cursor: false,
             };
             match driver.screenshot(&request) {
+                // A frame taken while focus moved may show the next window: dropped, so it is
+                // never picked as the screen before that switch.
+                Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
                 Ok(shot) => {
                     let frame = Frame {
-                        at: now,
+                        // Stamped once the capture is done: it shows the screen up to then.
+                        at: SystemTime::now(),
                         display: shot.display.0 as u32,
                         tier: FrameTier::Dense,
                         jpeg: shot.jpeg,
@@ -271,6 +290,19 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             b.events.prune(now);
         }
         sleep_rest(started, config.tick, stop);
+    }
+}
+
+type Front = (Option<u32>, Option<String>, Option<String>);
+
+/// Whether the frontmost window changed since `before` (the pid, app and title read before a
+/// capture).
+fn moved(driver: &dyn OsDriver, before: Option<&Front>) -> bool {
+    match (driver.focused_app(), before) {
+        (Ok(app), Some((pid, name, title))) => {
+            app.pid != *pid || app.name != *name || app.window_title != *title
+        }
+        _ => false,
     }
 }
 

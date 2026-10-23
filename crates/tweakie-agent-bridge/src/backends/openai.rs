@@ -65,7 +65,11 @@ impl OpenAiProvider {
         }));
         messages.extend(Self::history_messages(&request.history));
 
-        let text = TweakiePrompt::user_text(&request.question, &request.context);
+        let text = if self.supports_images {
+            TweakiePrompt::user_text(&request.question, &request.context)
+        } else {
+            TweakiePrompt::user_text_without_images(&request.question, &request.context)
+        };
         let images = if self.supports_images {
             image_parts(&request.context)
         } else {

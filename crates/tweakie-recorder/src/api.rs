@@ -89,13 +89,22 @@ mod tests {
         picture: AtomicU8,
         app: Mutex<String>,
         paused: Mutex<Option<PauseReason>>,
+        /// The pause check fails, as on a driver that cannot read it.
+        pause_fails: std::sync::atomic::AtomicBool,
+        /// The next capture happens while the user switches to this app.
+        switch_during_capture: Mutex<Option<String>>,
         input: Mutex<Option<InputEventCallback>>,
     }
 
     impl FakeDriver {
         fn click(&self) {
+            self.click_at(SystemTime::now());
+        }
+
+        fn click_at(&self, at: SystemTime) {
             let cb = self.input.lock().unwrap().clone().expect("watching");
             cb(InputEvent::Click {
+                at,
                 display: DisplayId(1),
                 x: 0.5,
                 y: 0.25,
@@ -136,6 +145,9 @@ mod tests {
                 !request.include_cursor,
                 "the cursor is in the event track, not frames"
             );
+            if let Some(app) = self.switch_during_capture.lock().unwrap().take() {
+                *self.app.lock().unwrap() = app;
+            }
             Ok(Screenshot {
                 jpeg: vec![0xFF, 0xD8, self.picture.load(Ordering::Relaxed)],
                 width: 1,
@@ -169,6 +181,12 @@ mod tests {
             Ok(WatchId(1))
         }
         fn capture_pause(&self) -> Result<Option<PauseReason>> {
+            if self.pause_fails.load(Ordering::Relaxed) {
+                return Err(DriverError::Os {
+                    operation: "capture_pause",
+                    message: "no answer".into(),
+                });
+            }
             Ok(*self.paused.lock().unwrap())
         }
     }
@@ -261,6 +279,67 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_check_that_fails_records_nothing() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.pause_fails.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| r
+            .snapshot(window())
+            .issues
+            .iter()
+            .any(|i| i.message.contains("not recording"))));
+        driver.click();
+        std::thread::sleep(Duration::from_millis(50));
+        let clip = r.snapshot(window());
+        assert!(
+            clip.frames.is_empty() && clip.events.is_empty(),
+            "fails closed"
+        );
+    }
+
+    #[test]
+    fn a_frame_taken_while_focus_moves_is_dropped() {
+        let driver = Arc::new(FakeDriver::default());
+        *driver.app.lock().unwrap() = "Safari".into();
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
+        driver.picture.store(1, Ordering::Relaxed);
+        *driver.switch_during_capture.lock().unwrap() = Some("Xcode".into());
+        // The capture that saw the switch is dropped; the next one, in Xcode, is kept.
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 2));
+        let clip = r.snapshot(window());
+        let switched = clip
+            .events
+            .iter()
+            .find(|e| matches!(&e.kind, AttentionEventKind::FocusChanged { app: Some(a), .. } if a == "Xcode"))
+            .expect("the switch")
+            .at;
+        assert!(
+            clip.frames[1].at >= switched,
+            "no frame of Xcode before the switch to it"
+        );
+    }
+
+    #[test]
+    fn clicks_keep_the_time_they_happened() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| driver.input.lock().unwrap().is_some()));
+        let when = SystemTime::now() - Duration::from_secs(3);
+        driver.click_at(when);
+        let clip = r.snapshot(window());
+        let click = clip
+            .events
+            .iter()
+            .find(|e| matches!(e.kind, AttentionEventKind::Click { .. }))
+            .expect("the click");
+        assert_eq!(click.at, when);
+    }
+
+    #[test]
     fn stop_forgets_everything() {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver, fast());
@@ -277,11 +356,19 @@ mod tests {
 
     #[test]
     fn missing_driver_pieces_become_issues() {
-        // The unsupported driver has no screen, focus or input: recording still runs.
+        // The unsupported driver has no input watch and no pause check: the recorder says so,
+        // and without a pause check it records nothing.
         let r = Recorder::with_config(Arc::new(UnsupportedDriver), fast());
         r.start();
-        assert!(eventually(|| r.snapshot(window()).issues.len() >= 3));
-        assert!(r.snapshot(window()).frames.is_empty());
+        assert!(eventually(|| r.snapshot(window()).issues.len() >= 2));
+        let clip = r.snapshot(window());
+        assert!(clip.issues.iter().any(|i| i.message.contains("clicks")));
+        assert!(
+            clip.issues
+                .iter()
+                .any(|i| i.message.contains("not recording"))
+        );
+        assert!(clip.frames.is_empty() && clip.events.is_empty());
     }
 
     #[test]

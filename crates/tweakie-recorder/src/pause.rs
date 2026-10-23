@@ -2,7 +2,7 @@
 //! is cleared and nothing is recorded. The deny list comes later (#100).
 
 use tweakie_contracts::{Issue, IssueKind};
-use tweakie_driver::PauseReason;
+use tweakie_driver::{DriverError, PauseReason};
 
 /// The note a snapshot carries while recording is paused.
 pub(crate) fn issue(reason: PauseReason) -> Issue {
@@ -13,6 +13,21 @@ pub(crate) fn issue(reason: PauseReason) -> Issue {
     Issue::new(
         IssueKind::PermissionDenied,
         format!("recent activity paused: {why}"),
+    )
+}
+
+/// The note while the driver cannot say when to pause, so nothing is recorded.
+pub(crate) fn unavailable(error: &DriverError) -> Issue {
+    let kind = match error {
+        DriverError::Unsupported { .. } => IssueKind::Unsupported,
+        _ => IssueKind::Failed,
+    };
+    Issue::new(
+        kind,
+        format!(
+            "recent activity is not recording: it cannot tell when a password field or the lock \
+             screen is up ({error})"
+        ),
     )
 }
 
