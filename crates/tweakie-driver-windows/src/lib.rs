@@ -1,9 +1,9 @@
 //! Windows implementation of [`tweakie_driver::OsDriver`] (issue #5).
 //!
-//! Implemented today: the focused app and cursor, UI Automation selection and browser URL, the
-//! global hotkey (`hotkey`) and Credential Manager secrets (`credential`). `screenshot`,
-//! `ui_tree`, `perform` and `request_permission` still return [`DriverError::Unsupported`]; the
-//! comments below name the Windows API to start from.
+//! Implemented today: the focused app and cursor, UI Automation selection and browser URL,
+//! Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`) and Credential Manager
+//! secrets (`credential`). `ui_tree`, `perform` and `request_permission` still return
+//! [`DriverError::Unsupported`]; the comments below name the Windows API to start from.
 //!
 //! Any thread may call any method. UI Automation runs on its own COM worker thread, WinRT is
 //! initialized per capture call, and the process switches to per-monitor DPI awareness v2 once.
@@ -19,6 +19,7 @@ mod credential;
 mod hotkey;
 mod process;
 mod screen;
+mod screenshot;
 mod uia;
 
 use tweakie_driver::{
@@ -99,13 +100,8 @@ impl OsDriver for WindowsDriver {
         screen::cursor()
     }
 
-    // Windows.Graphics.Capture: IGraphicsCaptureItemInterop::CreateForMonitor ->
-    // Direct3D11CaptureFramePool, one frame. Exclude Tweakie's windows by calling
-    // SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) on them when they are created.
-    // Fallback: DXGI Desktop Duplication. Scale to max_dimension, encode JPEG (quality ~0.8,
-    // as v0) with WIC or an image crate.
-    fn screenshot(&self, _request: &ScreenshotRequest) -> Result<Screenshot> {
-        Err(todo("screenshot"))
+    fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
+        screenshot::screenshot(request)
     }
 
     // UIA from the foreground window's element (ElementFromHandle) with a cache request and

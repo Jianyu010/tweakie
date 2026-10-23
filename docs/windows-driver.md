@@ -11,7 +11,7 @@ implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5
 | `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
 | `crates/tweakie-contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
 | `crates/tweakie-tools` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
-| `crates/tweakie-driver-windows` | `WindowsDriver`: focused app, cursor, UI Automation selection and browser URL, Credential Manager secrets and the global hotkey implemented; screenshot still a stub | Windows devs |
+| `crates/tweakie-driver-windows` | `WindowsDriver`: the full ask-flow capture (focused app, cursor, selection, browser URL, screenshot), Credential Manager secrets and the global hotkey | Windows devs |
 | `crates/tweakie-driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
 | `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
 
@@ -39,8 +39,8 @@ screenshot so you can look at it.
 
 ## What to implement, in order
 
-The v0 ask flow needs only the first group. The global hotkey (#62), focused app, cursor,
-selection and browser URL are done; screenshot is still stubbed. Each stub in
+The v0 ask flow needs only the first group. The global hotkey (#62) and the whole ask-flow
+capture are done; `ui_tree`, `perform` and `request_permission` remain stubs. Each stub in
 `crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API to start from.
 
 1. **Ask flow (parity with macOS v0)**
@@ -51,11 +51,11 @@ selection and browser URL are done; screenshot is still stubbed. Each stub in
      `ApplicationFrameHost.exe` resolve to the child process. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
-   - `screenshot`: Windows.Graphics.Capture of that monitor, Tweakie's windows excluded, long
-     edge at most 1568 px, JPEG.
+   - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows excluded,
+     long edge at most 1568 px, JPEG. See the Windows Graphics Capture section below.
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
-     -> `GetSelection` -> `GetText(-1)`. No pattern or no selection is `Ok(None)`; the driver never
-     sends Ctrl+C or touches the clipboard.
+     -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. Password fields, no pattern or no
+     selection are `Ok(None)`; the driver never sends Ctrl+C or touches the clipboard.
    - `browser_url`: **done** — UI Automation address bar of Chromium browsers
      (Chrome/Chromium/Edge/Brave/Vivaldi/Arc) and Firefox. Non-browsers return `Ok(None)` before
      UI Automation starts. See the UI Automation section below.
@@ -94,6 +94,23 @@ worker handle to be dropped; the next call starts a fresh one.
   spawning threads without limit.
 - The live test needs a browser window. Pass `TWEAKIE_TEST_BROWSER_PID` to test one that is not
   focused: `cargo test -p tweakie-driver-windows -- --ignored browser_url_live`.
+
+## Windows Graphics Capture
+
+`screenshot.rs` creates the item with `IGraphicsCaptureItemInterop::CreateForMonitor`, a
+`Direct3D11CaptureFramePool::CreateFreeThreaded` (no dispatcher queue, so any thread can capture),
+polls `TryGetNextFrame` for up to 2 s, copies the texture to a staging texture, converts BGRA to
+RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG at quality 80.
+
+- The D3D11 device is hardware first with a WARP fallback. `E_ACCESSDENIED` maps to
+  `PermissionDenied(ScreenCapture)`; other failures are short `Os` notes.
+- Tweakie's visible top-level windows get `WDA_EXCLUDEFROMCAPTURE` before the capture. That needs
+  Windows 10 2004 or later and is best effort; the ask flow also captures before showing the panel.
+  There is no DXGI Desktop Duplication fallback.
+- `SetIsCursorCaptureEnabled` and `SetIsBorderRequired(false)` are best effort: older builds do not
+  implement the border setter.
+- Live check: `cargo test -p tweakie-driver-windows -- --ignored screenshot_live` prints the JPEG
+  size and dimensions without saving the image.
 
 ## Rules every driver follows
 
