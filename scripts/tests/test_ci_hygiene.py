@@ -81,10 +81,16 @@ def test_pr_files_reads_every_page_and_both_names_of_a_rename() -> None:
             b'[{"filename": "docs/a.md"}]',
             f'<{page2}>; rel="next", <{page2}>; rel="last"',
         ),
-        page2: (b'[{"filename": "ci/new.yml", "previous_filename": ".github/old.yml"}]', ""),
+        page2: (
+            b'[{"filename": "ci/new.yml", "previous_filename": ".github/old.yml"},'
+            b' {"filename": "docs/b.md", "status": "added"}]',
+            "",
+        ),
     }
-    files = pr_files(7, pages.__getitem__, "https://api.example/", "o/r")
-    assert files == ["docs/a.md", "ci/new.yml", ".github/old.yml"]
+    added: set[str] = set()
+    files = pr_files(7, pages.__getitem__, "https://api.example/", "o/r", added)
+    assert files == ["docs/a.md", "ci/new.yml", ".github/old.yml", "docs/b.md"]
+    assert added == {"docs/b.md"}
     assert check(GOOD_TITLE, GOOD_BODY, files).warnings  # the renamed workflow still warns
 
 
@@ -145,10 +151,14 @@ def test_the_base_list_is_enforced_and_the_pr_can_only_add(tmp_path) -> None:
     tree.write_text("7\n", encoding="utf-8")  # the PR dropped 81 and added 7
     edits = [".github/protected-issues.txt"]
     assert enforced_protected("81\n", "origin/main", edits, tree) == ({81, 7}, {81})
-    assert enforced_protected(None, "origin/main", edits, tree) == ({7}, set())  # no base list
+    # No base list: fine only while the PR adds the file, else the base read failed.
+    assert enforced_protected(None, "origin/main", edits, tree, frozenset(edits)) == ({7}, set())
+    with pytest.raises(SystemExit, match="could not read .* this PR changes it"):
+        enforced_protected(None, "origin/main", edits, tree)
+    assert enforced_protected(None, "origin/main", [], tree) == ({7}, set())
     assert enforced_protected("81\n", "origin/main", edits, tmp_path / "gone.txt") == ({81}, {81})
     with pytest.raises(SystemExit, match="no .github/protected-issues.txt"):
-        enforced_protected(None, "origin/main", edits, tmp_path / "gone.txt")
+        enforced_protected(None, "origin/main", [], tmp_path / "gone.txt")
 
 
 def test_a_branch_that_does_not_touch_the_list_drops_nothing(tmp_path) -> None:

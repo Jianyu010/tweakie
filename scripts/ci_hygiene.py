@@ -98,14 +98,24 @@ def protected_issues(path: Path = PROTECTED_FILE) -> frozenset[int]:
 
 
 def enforced_protected(
-    base_text: str | None, base: str, changed: list[str], tree: Path = PROTECTED_FILE
+    base_text: str | None,
+    base: str,
+    changed: list[str],
+    tree: Path = PROTECTED_FILE,
+    added: frozenset[str] = frozenset(),
 ) -> tuple[frozenset[int], frozenset[int]]:
     """The issues the check enforces, and the base's issues the PR's copy drops. The base's list
     counts, so a PR cannot lift its own protection; the PR's copy adds to it (and stands alone
     while the base has none). Neither exists: fail closed. Only a PR that changes the list can
     drop an entry: a branch that predates an entry the base added has not removed it. In CI the
     tree is the PR's merge commit, which holds the base's newer entries; a local run on a stale
-    head can still report one, and the error says to merge the base first."""
+    head can still report one, and the error says to merge the base first. No base list while
+    the PR changes one it did not add means the base's could not be read: fail closed, since
+    the tree alone would let the PR drop an entry unseen. ``added``: paths the PR creates."""
+    if base_text is None and PROTECTED_PATH in changed and PROTECTED_PATH not in added:
+        raise SystemExit(
+            f"hygiene: could not read {PROTECTED_PATH} on {base}, and this PR changes it"
+        )
     if base_text is None and not tree.exists():
         raise SystemExit(f"hygiene: no {PROTECTED_PATH} on {base} or in the tree")
     on_base = parse_protected(base_text, f"{base}:{PROTECTED_PATH}") if base_text else frozenset()
@@ -204,10 +214,12 @@ def check(
     return report
 
 
-def changed_files(base: str) -> list[str]:
-    """Paths changed on this branch since it left ``base`` (three-dot diff)."""
+def changed_files(base: str, only: str = "") -> list[str]:
+    """Paths changed on this branch since it left ``base`` (three-dot diff); ``only`` is a
+    ``--diff-filter`` (``A``: the paths it adds)."""
     result = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
+        ["git", "diff", "--name-only", *([f"--diff-filter={only}"] if only else []),
+         f"{base}...HEAD"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -242,16 +254,23 @@ def api_get(url: str, token: str, missing_ok: bool = False) -> tuple[bytes, str]
 
 
 def pr_files(
-    pr: int, get: Callable[[str], tuple[bytes, str]], base: str, repo: str
+    pr: int,
+    get: Callable[[str], tuple[bytes, str]],
+    base: str,
+    repo: str,
+    added: set[str] | None = None,
 ) -> list[str]:
     """Paths the PR changes, from every page of ``pulls/N/files``. A rename lists both names,
-    so moving a CI-sensitive file out of its place still warns."""
+    so moving a CI-sensitive file out of its place still warns. ``added`` collects the paths
+    the PR creates."""
     url: str | None = f"{base.rstrip('/')}/repos/{repo}/pulls/{pr}/files?per_page={PER_PAGE}"
     paths: list[str] = []
     while url:
         body, link = get(url)
         for item in json.loads(body):
             paths.append(item["filename"])
+            if added is not None and item.get("status") == "added":
+                added.add(item["filename"])
             if item.get("previous_filename"):
                 paths.append(item["previous_filename"])
         found = _NEXT.search(link)
@@ -259,13 +278,13 @@ def pr_files(
     return paths
 
 
-def _api_files(pr: int) -> list[str]:
+def _api_files(pr: int, added: set[str]) -> list[str]:
     token = os.environ.get("GH_TOKEN")
     repo = os.environ.get("GITHUB_REPOSITORY")
     if not token or not repo:
         raise SystemExit("hygiene: --pr needs GH_TOKEN and GITHUB_REPOSITORY")
     base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-    return pr_files(pr, lambda url: api_get(url, token), base, repo)
+    return pr_files(pr, lambda url: api_get(url, token), base, repo, added)
 
 
 def _from_event(path: str) -> tuple[str, str, str]:
@@ -305,8 +324,14 @@ def main(argv: list[str] | None = None) -> int:
         title, body, base = _from_event(os.environ["GITHUB_EVENT_PATH"])
     else:
         parser.error("give --title/--body, --from-gh, or run in a pull_request workflow")
-    changed = _api_files(args.pr) if args.pr is not None else changed_files(base)
-    protected, dropped = enforced_protected(base_protected(base, args.pr), base, changed)
+    added: set[str] = set()
+    if args.pr is not None:
+        changed = _api_files(args.pr, added)
+    else:
+        changed, added = changed_files(base), set(changed_files(base, only="A"))
+    protected, dropped = enforced_protected(
+        base_protected(base, args.pr), base, changed, added=frozenset(added)
+    )
     report = check(title, body, changed, protected, dropped, os.environ.get("GITHUB_REPOSITORY"))
     in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
     for warning in report.warnings:

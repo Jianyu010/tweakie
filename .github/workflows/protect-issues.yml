@@ -20,6 +20,7 @@ on:
 permissions:
   contents: read # the protected list on main (the repo is private)
   issues: write
+  pull-requests: read # name the PR that closed an issue (ClosedEvent.closer)
 
 concurrency:
   group: protect-issues
@@ -70,6 +71,12 @@ jobs:
               try {
                 const {data: issue} = await github.rest.issues.get({owner, repo,
                   issue_number: number});
+                if (issue.pull_request) {
+                  // Issues and PRs share numbers: never reopen a PR listed by mistake.
+                  core.warning(`#${number} is a pull request, not an issue`);
+                  failed.push(number);
+                  continue;
+                }
                 if (issue.state === 'open') {
                   core.info(`#${number} is open`);
                   continue;
