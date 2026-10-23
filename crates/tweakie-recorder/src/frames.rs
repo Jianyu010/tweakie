@@ -67,6 +67,9 @@ impl Frames {
             frame.tier = FrameTier::Sparse;
             self.sparse.frames.push(frame);
         }
+        // A display's newest frame can stay dense long after other displays' frames aged out,
+        // and the clock can step back: keep the tier oldest first for `thin`.
+        self.sparse.frames.sort_by_key(|f| f.at);
         self.sparse.prune(now);
         let room = self.budget.saturating_sub(self.dense.bytes());
         self.sparse.thin(self.dense.main_display(), room);
@@ -138,17 +141,19 @@ impl DenseRing {
         let stays = |f: &Frame| f.at >= cutoff || newest.get(&f.display) == Some(&f.at);
         // Only the tied frames are copied; the rest stay in place or are dropped.
         let mut tied = Vec::new();
-        for (i, f) in self.frames.iter().enumerate() {
+        for f in &self.frames {
             if stays(f) {
                 continue;
             }
-            // Not its display's newest, so a later frame of that display exists.
+            // Not its display's newest, so a later frame of that display exists. Found by time,
+            // not position: after a clock step back the deque is not in time order.
             let next = self
                 .frames
                 .iter()
-                .skip(i + 1)
-                .find(|g| g.display == f.display)
-                .map_or(now, |g| g.at);
+                .filter(|g| g.display == f.display && g.at > f.at)
+                .map(|g| g.at)
+                .min()
+                .unwrap_or(now);
             if moments.iter().any(|m| f.at <= *m && *m < next) {
                 tied.push(f.clone());
             }
@@ -413,6 +418,48 @@ mod tests {
         assert_eq!(shape.len(), 4, "{shape:?}");
         assert_eq!(shape[0].0, 0, "the oldest stays");
         assert_eq!(shape[3], (30, FrameTier::Dense));
+    }
+
+    #[test]
+    fn the_sparse_tier_stays_oldest_first_across_displays() {
+        // Display 2's frame stays dense as its newest while display 1's frames age into the
+        // sparse tier; once replaced, it must go in before them, not after.
+        let mut f = frames();
+        f.push(frame(t(0), 2, 0));
+        f.push(frame(t(1), 1, 1));
+        f.push(frame(t(2), 1, 2));
+        f.prune(t(20), &[t(0), t(1)]);
+        f.push(frame(t(25), 2, 9));
+        f.prune(t(40), &[t(0), t(1)]);
+        let sparse: Vec<(u64, u32)> = f
+            .sparse
+            .frames
+            .iter()
+            .map(|fr| (fr.at.duration_since(t(0)).unwrap().as_secs(), fr.display))
+            .collect();
+        assert_eq!(sparse, [(0, 2), (1, 1)]);
+
+        // Thinning then drops the oldest other-display frame, whatever order frames came in.
+        f.push(frame(t(41), 2, 10));
+        f.push(frame(t(42), 1, 3));
+        f.sparse.cap = 1;
+        f.prune(t(43), &[]);
+        assert_eq!(f.sparse.frames.len(), 1);
+        assert_eq!(f.sparse.frames[0].display, 1);
+    }
+
+    #[test]
+    fn a_clock_step_back_does_not_mis_tie_frames() {
+        // Pushed in this order after the clock stepped back: 10 s, then 5 s, then 20 s.
+        let mut ring = DenseRing::new(Duration::from_secs(10));
+        ring.push(frame(t(10), 1, 1));
+        ring.push(frame(t(5), 1, 2));
+        ring.push(frame(t(20), 1, 3));
+        // A click at 12 s shows the 10 s frame: the next frame in time is the 20 s one, not
+        // the 5 s one pushed after it.
+        let tied = ring.prune(t(40), &[t(12)]);
+        assert_eq!(tied.len(), 1);
+        assert_eq!(tied[0].at, t(10));
     }
 
     #[test]
