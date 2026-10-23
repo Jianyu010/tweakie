@@ -215,10 +215,20 @@ impl Recording {
         }
         let now = SystemTime::now();
         let cutoff = now.checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH);
+        // Asked again here, not taken from the loop's last tick: a pause that began since then
+        // (or while the loop was blocked in a capture) clears the buffer before anything leaves.
+        let hold = check_pause(&*self.driver, &self.buffer, now);
         let b = lock(&self.buffer);
         let mut issues: Vec<Issue> = b.notes.iter().map(|(_, i)| i.clone()).collect();
         if let Some(reason) = b.paused {
             issues.push(pause::issue(reason));
+        }
+        if hold {
+            return AttentionClip {
+                hotkey_at: Some(now),
+                issues,
+                ..Default::default()
+            };
         }
         AttentionClip {
             hotkey_at: Some(now),
@@ -244,25 +254,8 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
         let started = Instant::now();
         let now = SystemTime::now();
 
-        // Pause first: nothing is read while a password field or the lock screen is up. A driver
-        // that cannot tell fails closed: nothing is recorded at all.
-        let pause = driver.capture_pause();
-        let hold = !matches!(pause, Ok(None));
-        {
-            let mut b = lock(buffer);
-            if hold && b.paused.is_none() && !b.blind {
-                b.clear();
-            }
-            let was = b.listening();
-            b.paused = pause.as_ref().ok().copied().flatten();
-            b.blind = pause.is_err();
-            if !was && b.listening() {
-                b.active_since = now;
-            }
-            let note = pause.as_ref().err().map(pause::unavailable);
-            b.note("pause", note);
-        }
-        if hold {
+        // Pause first: nothing is read while a password field or the lock screen is up.
+        if check_pause(driver, buffer, now) {
             last_frame = None;
             sleep_rest(started, config.tick, stop);
             continue;
@@ -301,6 +294,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 // A frame taken while focus moved may show the next window: dropped, so it is
                 // never picked as the screen before that switch.
                 Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
+                // A pause that began during the capture: the frame may show the password field
+                // or the lock screen, so it is dropped with everything else.
+                Ok(_) if check_pause(driver, buffer, SystemTime::now()) => last_frame = None,
                 Ok(shot) => {
                     let frame = Frame {
                         // Stamped once the capture is done: it shows the screen up to then.
@@ -325,6 +321,27 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
         }
         sleep_rest(started, config.tick, stop);
     }
+}
+
+/// Asks the driver whether to pause and records the answer; true while recording must hold off.
+/// Going into a pause clears the buffer. A driver that cannot tell fails closed: nothing is
+/// recorded at all.
+fn check_pause(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, now: SystemTime) -> bool {
+    let pause = driver.capture_pause();
+    let hold = !matches!(pause, Ok(None));
+    let mut b = lock(buffer);
+    if hold && b.paused.is_none() && !b.blind {
+        b.clear();
+    }
+    let was = b.listening();
+    b.paused = pause.as_ref().ok().copied().flatten();
+    b.blind = pause.is_err();
+    if !was && b.listening() {
+        b.active_since = now;
+    }
+    let note = pause.as_ref().err().map(pause::unavailable);
+    b.note("pause", note);
+    hold
 }
 
 type Front = (Option<u32>, Option<String>, Option<String>);

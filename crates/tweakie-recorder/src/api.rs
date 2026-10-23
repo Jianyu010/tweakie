@@ -93,6 +93,9 @@ mod tests {
         pause_fails: std::sync::atomic::AtomicBool,
         /// The next capture happens while the user switches to this app.
         switch_during_capture: Mutex<Option<String>>,
+        /// The next capture happens while this pause begins.
+        pause_during_capture: Mutex<Option<PauseReason>>,
+        captures: std::sync::atomic::AtomicUsize,
         input: Mutex<Option<InputEventCallback>>,
     }
 
@@ -148,6 +151,10 @@ mod tests {
             if let Some(app) = self.switch_during_capture.lock().unwrap().take() {
                 *self.app.lock().unwrap() = app;
             }
+            if let Some(reason) = self.pause_during_capture.lock().unwrap().take() {
+                *self.paused.lock().unwrap() = Some(reason);
+            }
+            self.captures.fetch_add(1, Ordering::Relaxed);
             Ok(Screenshot {
                 jpeg: vec![0xFF, 0xD8, self.picture.load(Ordering::Relaxed)],
                 width: 1,
@@ -276,6 +283,48 @@ mod tests {
 
         *driver.paused.lock().unwrap() = None;
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+    }
+
+    #[test]
+    fn a_snapshot_asks_about_a_pause_itself() {
+        // The loop ticks rarely: only the snapshot's own check can see the pause in time.
+        let driver = Arc::new(FakeDriver::default());
+        let config = RecorderConfig {
+            tick: Duration::from_secs(60),
+            ..fast()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        driver.click();
+
+        *driver.paused.lock().unwrap() = Some(PauseReason::ScreenLocked);
+        let clip = r.snapshot(window());
+        assert!(clip.frames.is_empty() && clip.events.is_empty());
+        assert_eq!(clip.issues[0].kind, IssueKind::PermissionDenied);
+
+        // Cleared, not only hidden: nothing from before the pause comes back after it.
+        *driver.paused.lock().unwrap() = None;
+        let clip = r.snapshot(window());
+        assert!(clip.frames.is_empty() && clip.events.is_empty());
+    }
+
+    #[test]
+    fn a_frame_taken_as_a_pause_begins_is_dropped() {
+        let driver = Arc::new(FakeDriver::default());
+        *driver.pause_during_capture.lock().unwrap() = Some(PauseReason::SecureInput);
+        let config = RecorderConfig {
+            tick: Duration::from_secs(60),
+            ..fast()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| driver.captures.load(Ordering::Relaxed) == 1));
+        std::thread::sleep(Duration::from_millis(50));
+
+        // The pause is over before the ask, and the loop has not ticked since.
+        *driver.paused.lock().unwrap() = None;
+        assert!(r.snapshot(window()).frames.is_empty());
     }
 
     #[test]

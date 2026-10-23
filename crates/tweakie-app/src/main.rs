@@ -20,7 +20,7 @@ use tauri::{
     WebviewWindowBuilder, WindowEvent, Wry,
 };
 use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ProxySettings};
-use tweakie_driver::{HotKeyId, OsDriver};
+use tweakie_driver::{DriverError, HotKeyId, OsDriver};
 use tweakie_recorder::api::Recorder;
 use tweakie_runtime::api::{Session, attach_attention};
 use tweakie_store::api::ConversationStore;
@@ -113,6 +113,9 @@ impl App {
     /// Turns the recent-activity buffer on or off, saves the choice and updates the tray: a
     /// checked menu item and, on macOS, a dot next to the icon while it records.
     pub fn set_recording(&self, app: &AppHandle, on: bool) -> Result<(), String> {
+        if on && !self.can_record() {
+            return Err("Recent activity is not available on this platform yet.".into());
+        }
         let before = std::mem::replace(&mut lock(&self.settings).record_activity, on);
         if let Err(e) = self.save_settings() {
             // Not saved: keep what was on before, and put the tray item back if the click
@@ -130,12 +133,12 @@ impl App {
     /// `recorder_control` and reads the setting under it, and every toggle starts a run after
     /// changing the setting, so the last run sees the last value and quick toggles converge.
     fn apply_recording(&self, app: &AppHandle) {
-        self.sync_tray(app, lock(&self.settings).record_activity);
+        self.sync_tray(app, self.recording_wanted());
         let handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let state = handle.state::<App>();
             let _turn = lock(&state.recorder_control);
-            let on = lock(&state.settings).record_activity;
+            let on = state.recording_wanted();
             if on {
                 state.recorder.start();
             } else {
@@ -145,8 +148,24 @@ impl App {
         });
     }
 
-    /// The tray's checked item and, on macOS, the dot next to the icon while it records.
+    /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
+    /// closed and records nothing, so recent activity is not offered at all.
+    pub fn can_record(&self) -> bool {
+        !matches!(
+            self.driver.capture_pause(),
+            Err(DriverError::Unsupported { .. })
+        )
+    }
+
+    /// The setting, unless this platform cannot record (a setting saved on another build).
+    fn recording_wanted(&self) -> bool {
+        lock(&self.settings).record_activity && self.can_record()
+    }
+
+    /// The tray's checked item and, on macOS, the dot next to the icon while it records. An open
+    /// Settings page is told too, so its switch follows a toggle made from the tray.
     fn sync_tray(&self, app: &AppHandle, on: bool) {
+        let _ = app.emit("recording-changed", on);
         if let Some(item) = self.record_item.get() {
             let _ = item.set_checked(on);
         }
@@ -381,19 +400,23 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         "record",
         "Record Recent Activity",
         true,
-        lock(&state.settings).record_activity,
+        state.recording_wanted(),
         None::<&str>,
     )?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &ask_item,
-            &record_item,
-            &MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?,
-            &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "quit", "Quit Tweakie", true, None::<&str>)?,
-        ],
-    )?;
+    let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Tweakie", true, None::<&str>)?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&ask_item];
+    // Only where the driver can pause recording: elsewhere it would record nothing.
+    if state.can_record() {
+        items.push(&record_item);
+    }
+    items.extend([
+        &settings_item as &dyn tauri::menu::IsMenuItem<Wry>,
+        &separator,
+        &quit_item,
+    ]);
+    let menu = Menu::with_items(app, &items)?;
     let _ = state.ask_item.set(ask_item);
     let _ = state.record_item.set(record_item);
 

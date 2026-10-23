@@ -4,6 +4,7 @@
 /** @type {any} */
 const TAURI = /** @type {any} */ (window).__TAURI__;
 const { invoke } = TAURI.core;
+const { listen } = TAURI.event;
 
 /**
  * @typedef {{ id: string, title: string }} Choice
@@ -11,7 +12,7 @@ const { invoke } = TAURI.core;
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
- *   hotkeyNote: string | null, recordActivity: boolean, permissions: PermissionRow[], platform: string }} SettingsState
+ *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean, permissions: PermissionRow[], platform: string }} SettingsState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -97,6 +98,7 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
+  $("recent-activity").hidden = !s.recordSupported;
   $("claude-code").hidden = s.agent !== "claude-code";
   $("api").hidden = !isApiAgent(s.agent);
   keySaved = s.apiKeySaved;
@@ -239,6 +241,8 @@ for (const input of [baseUrl, modelInput]) {
 
 $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
+// The tray toggles recording too; keep the switch in step with it.
+listen("recording-changed", () => refresh());
 
 refresh().then(() => {
   if (agentSelect.value === "claude-code") checkClaudeCode();

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -59,18 +59,20 @@ fn watchers() -> &'static Watchers {
 }
 
 /// Whether the tap is running. Only a successful start is kept: a start that failed (the tap was
-/// refused while Accessibility was off) is tried again on the next watch.
+/// refused while Accessibility was off) is tried again on the next watch. Held across a whole
+/// watch or unwatch, so enabling and disabling the tap never interleave.
 static STARTED: Mutex<bool> = Mutex::new(false);
-/// The tap's mach port, to re-enable it after the system disables it.
+/// The tap's mach port, to enable and disable it.
 static TAP_PORT: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
+/// Whether anyone is watching: the tap is enabled only then, and re-enabled after the system
+/// disables it only then.
+static WANTED: AtomicBool = AtomicBool::new(false);
 
 pub fn watch(on_event: InputEventCallback) -> Result<WatchId> {
-    {
-        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
-        if !*started {
-            start()?;
-            *started = true;
-        }
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*started {
+        start()?;
+        *started = true;
     }
     let w = watchers();
     let id = w.next.fetch_add(1, Ordering::Relaxed);
@@ -78,18 +80,32 @@ pub fn watch(on_event: InputEventCallback) -> Result<WatchId> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, on_event);
+    set_enabled(true);
     Ok(WatchId(id))
 }
 
-/// The tap keeps running for the process; with no watchers the worker drops its events before
-/// any work.
+/// The tap thread lives for the process, but the last unwatch disables the tap, so no click or
+/// scroll reaches Tweakie while nobody is recording.
 pub fn unwatch(id: WatchId) -> Result<()> {
-    watchers()
+    let _started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut callbacks = watchers()
         .callbacks
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id.0);
+        .unwrap_or_else(|e| e.into_inner());
+    callbacks.remove(&id.0);
+    if callbacks.is_empty() {
+        set_enabled(false);
+    }
     Ok(())
+}
+
+fn set_enabled(on: bool) {
+    WANTED.store(on, Ordering::Release);
+    let port = TAP_PORT.load(Ordering::Acquire);
+    // SAFETY: the port was stored by the tap thread and is never released.
+    if let Some(port) = unsafe { port.as_ref() } {
+        CGEvent::tap_enable(port, on);
+    }
 }
 
 fn start() -> Result<()> {
@@ -167,6 +183,9 @@ unsafe extern "C-unwind" fn callback(
     let tx = unsafe { &*user_info.cast::<SyncSender<Raw>>() };
     match kind {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
+            if !WANTED.load(Ordering::Acquire) {
+                return event.as_ptr();
+            }
             let port = TAP_PORT.load(Ordering::Acquire);
             // SAFETY: the port was stored by the tap thread and is never released.
             if let Some(port) = unsafe { port.as_ref() } {

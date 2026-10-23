@@ -199,6 +199,8 @@ pub struct SettingsState {
     hotkeys: Vec<Choice>,
     hotkey_note: Option<String>,
     record_activity: bool,
+    /// False where the driver cannot pause recording; Settings then hides the switch.
+    record_supported: bool,
     permissions: Vec<PermissionRow>,
     platform: &'static str,
 }
@@ -248,7 +250,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             })
             .collect(),
         hotkey_note: lock(&state.hotkey_note).clone(),
-        record_activity: settings.record_activity,
+        record_activity: settings.record_activity && state.can_record(),
+        record_supported: state.can_record(),
         permissions: PERMISSIONS
             .iter()
             .filter_map(|(id, p)| {
@@ -434,6 +437,7 @@ mod tests {
             hotkeys: Vec::new(),
             hotkey_note: None,
             record_activity: false,
+            record_supported: false,
             permissions: Vec::new(),
             platform: "Windows",
         };
