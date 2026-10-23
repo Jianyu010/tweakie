@@ -3,7 +3,7 @@
 Turn anything on your screen into context for your agent. See [docs/idea.md](docs/idea.md).
 
 **Status:** early. A tray (menu-bar) app for macOS and Windows, written in Rust with Tauri. Press
-**⌃⌥T** (configurable) anywhere and ask a question. Tweakie captures what you were looking at
+**⌃⌥T** (Ctrl+Alt+T on Windows; configurable) anywhere and ask a question. Tweakie captures what you were looking at
 and streams an answer from your agent in a floating panel.
 
 Follow-up questions in the open panel continue the same conversation. Past conversations are
@@ -24,13 +24,16 @@ saved, without screenshots, in `history.json` under the platform's data director
 
 ## Run
 
-Build and install the app as `/Applications/Tweakie.app`:
+On Windows, run the app from the repo root with `cargo run -p tweakie-app` (setup:
+[docs/windows-driver.md](docs/windows-driver.md)). On macOS, build and install it as
+`/Applications/Tweakie.app`:
 
 ```bash
 ./scripts/bundle-app.sh --install
 ```
 
-On first launch Settings asks you to connect an agent and lists the permissions to grant:
+On first launch Settings asks you to connect an agent and, on macOS, lists the permissions to
+grant:
 
 | Permission | Used for | Without it |
 |------------|----------|------------|

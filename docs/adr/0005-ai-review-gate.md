@@ -55,7 +55,8 @@ can only be built on a Mac (`make check-mac`), and Windows runtime behaviour onl
 7. **Platform evidence follows the files a PR touches. CI enforces none of it; the author
    attests in the PR template.**
    - A PR that touches `Sources/`, `Tests/`, `Package.swift` or `crates/tweakie-driver-macos`
-     needs `make check-mac` on a Mac before it is marked ready.
+     needs `make check-mac` on a Mac before it is marked ready. *Amended by ADR-0006: the Swift
+     paths are gone; the rule now covers `crates/tweakie-driver-macos` and `crates/tweakie-app`.*
    - A PR that touches `crates/tweakie-driver-windows` needs the `tweakie-probe` output from a
      Windows machine in the PR body (`docs/windows-driver.md`).
    - Any other PR (Rust outside the platform drivers, scripts, CI, docs) needs neither: the

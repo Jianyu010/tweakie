@@ -6,10 +6,10 @@ and current; put depth in `docs/`.
 
 ## 1. What this repo is
 
-**Tweakie** — a macOS menu-bar app that turns anything on your screen into context for your agent.
-Press a global hotkey anywhere and ask a question; Tweakie captures what you were looking at (the
-frontmost app, window title, browser URL, selected text, cursor position and a screenshot) and
-streams an answer from the connected agent in a floating panel. Tweakie owns context; agent
+**Tweakie** — a tray (menu-bar) app for macOS and Windows that turns anything on your screen
+into context for your agent. Press a global hotkey anywhere and ask a question; Tweakie captures
+what you were looking at (the frontmost app, window title, browser URL, selected text, cursor
+position and a screenshot) and streams an answer from the connected agent in a floating panel. Tweakie owns context; agent
 providers own the thinking (`tweakie-agent-bridge/src/api/provider.rs`).
 
 The product idea and roadmap are `docs/idea.md`. The code is one Rust workspace (`crates/`,
@@ -289,13 +289,13 @@ comes from the author (§10, ADR-0005).
 |---|---|
 | context packet | `ContextPacket`: what the user saw — app, title, URL, selection, cursor |
 | capture issue | why context is missing (permission off, capture error); shown to the user |
-| ask panel | the floating Tauri window (⌃⌥T) where the question is typed and the answer streams |
+| ask panel | the floating Tauri window (⌃⌥T; Ctrl+Alt+T on Windows) where the question is typed and the answer streams |
 | agent provider | `AgentProvider`: an agent the user asks; Claude Code, the Anthropic API or an OpenAI-compatible endpoint |
 | agent output | one streamed item: `AgentOutput::Text` (answer text) or `::Status` (e.g. "Searching the web…") |
 | conversation | the turns in the open panel; follow-ups are sent with the earlier turns |
 | conversation turn | one finished exchange: question, answer, context description, time |
 | conversation store | `ConversationStore`: `history.json` in the data directory; newest first, capped at 100 |
-| hotkey preset | the global shortcut choices; default ⌃⌥T |
+| hotkey preset | the global shortcut choices; default ⌃⌥T (Ctrl+Alt+T on Windows) |
 | bundle | `Tweakie.app`, built by `scripts/bundle-app.sh`; required for privacy permissions |
 | layer | L0–L5 of the layered design; a crate depends only on lower layers |
 | facade | a component crate's `api` module, its only public surface |
