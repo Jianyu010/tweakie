@@ -59,7 +59,9 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 
 - **Frames**: a downscaled JPEG of the display plus a full-resolution crop around the cursor, so
   small text stays legible without storing full-resolution frames. A frame is kept only when the
-  display changed; other displays get a frame only when they change. Dense frames age into the
+  display changed. Other displays get a frame only when they change, at most one every 2 s, and
+  their frames sit in the same tiers and count against the same budget; past it, they are thinned
+  before the cursor display's. Dense frames age into the
   sparse tier only if an event is tied to them; the rest are dropped. The sparse tier is capped
   at about 60 frames: past the cap, the oldest are thinned evenly, so a busy 3 min (a click or
   scroll every second or two) keeps its whole span at a lower density. Budget: about 15 MB.
