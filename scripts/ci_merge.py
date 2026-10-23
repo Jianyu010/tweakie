@@ -125,8 +125,10 @@ def still_mergeable(
     One run merges several PRs, so the snapshot ``facts`` read can be old by the time a later
     PR's turn comes. Any of these since then stops that merge: a ``pr/hold`` or a draft conversion,
     a base other than ``main``, a new push, a gate that is no longer green, or a ``required`` tier-1
-    check on the head that is running again or failed (read with ``checks``, as ``facts`` does).
+    check on the head that is running again or failed (the gate and the check runs are read with
+    ``checks``, as ``facts`` does).
     """
+    checks = checks or gh
     pull = gh.call("GET", f"/pulls/{number}") or {}
     labels = {label.get("name") for label in pull.get("labels") or []}
     if pull.get("state", "open") != "open":
@@ -139,10 +141,10 @@ def still_mergeable(
         return f"`{HOLD}` added"
     if (pull.get("head") or {}).get("sha", sha) != sha:
         return "pushed since"
-    gate = gate_state(gh, sha)
+    gate = gate_state(checks, sha)
     if gate != "success":
         return f"`{CONTEXT}` is {gate} now"
-    problems = tier1_problems((checks or gh).check_runs(sha), required) if required else []
+    problems = tier1_problems(checks.check_runs(sha), required) if required else []
     if problems:
         return problems[0]
     return None
@@ -153,9 +155,9 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
 
     A green ``merge-gate`` reads as ``pending`` while a ``required`` tier-1 check on the head is
     running again or did not pass: ``revoke`` only reacts to a run that ended without success.
-    ``checks`` reads the check runs and their workflows (the workflow's token, which has
-    ``checks: read`` and ``actions: read``; the merge token is not granted the Checks
-    permission); ``gh`` when not given.
+    ``checks`` reads the ``merge-gate`` status, the check runs and their workflows (the workflow's
+    token, which has ``statuses: read``, ``checks: read`` and ``actions: read``; the merge token is
+    granted neither the Commit statuses nor the Checks permission, #112); ``gh`` when not given.
     """
     checks = checks or gh
     pulls: list[Pull] = []
@@ -165,7 +167,7 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
         if item.get("draft") or HOLD_NAMES & labels:
             pulls.append(Pull(number, sha, labels, bool(item.get("draft")), "skipped"))
             continue
-        gate = gate_state(gh, sha)
+        gate = gate_state(checks, sha)
         if gate == "success" and tier1_problems(checks.check_runs(sha), required):
             gate = "pending"
         if gate != "success":

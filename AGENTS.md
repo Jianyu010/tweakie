@@ -262,7 +262,9 @@ comes from the author (§10, ADR-0005).
   its head; when only the review is missing it dispatches it, and the sweep re-runs a review run
   that left none (at most 3 attempts); `merge` (`scripts/ci_merge.py`) merges every eligible
   green PR, oldest first, pinned to its head. It merges with `TWEAKIE_MERGE_TOKEN` when that
-  secret is set, else the workflow token. A merge with the workflow token starts no push
+  secret is set, else the workflow token; it reads the `merge-gate` status and the check runs
+  with the workflow token (`CHECKS_TOKEN`), so the merge token needs neither the Commit statuses
+  nor the Checks permission (#112). A merge with the workflow token starts no push
   workflows, so without the secret `main` gets no CI run for the merges the bot makes (#48), and
   it cannot be counted on for a PR that changes `.github/workflows/`: it merged #42, but GitHub
   refused #66 (403, no `workflows` permission), so such a PR needs a `TWEAKIE_MERGE_TOKEN` with
