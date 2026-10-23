@@ -11,7 +11,7 @@ implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5
 | `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
 | `crates/tweakie-contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
 | `crates/tweakie-tools` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
-| `crates/tweakie-driver-windows` | `WindowsDriver`: focused app, cursor, Credential Manager secrets and the global hotkey implemented; UI Automation and screenshot still stubs | Windows devs |
+| `crates/tweakie-driver-windows` | `WindowsDriver`: focused app, cursor, UI Automation selection and browser URL, Credential Manager secrets and the global hotkey implemented; screenshot still a stub | Windows devs |
 | `crates/tweakie-driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
 | `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
 
@@ -39,8 +39,8 @@ screenshot so you can look at it.
 
 ## What to implement, in order
 
-The v0 ask flow needs only the first group. The global hotkey (#62), focused app and cursor are
-done; selection, browser URL and screenshot are still stubbed. Each stub in
+The v0 ask flow needs only the first group. The global hotkey (#62), focused app, cursor,
+selection and browser URL are done; screenshot is still stubbed. Each stub in
 `crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API to start from.
 
 1. **Ask flow (parity with macOS v0)**
@@ -53,8 +53,12 @@ done; selection, browser URL and screenshot are still stubbed. Each stub in
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
    - `screenshot`: Windows.Graphics.Capture of that monitor, Tweakie's windows excluded, long
      edge at most 1568 px, JPEG.
-   - `selected_text`: UI Automation `TextPattern` selection.
-   - `browser_url`: UI Automation address bar of Chromium browsers and Firefox.
+   - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
+     -> `GetSelection` -> `GetText(-1)`. No pattern or no selection is `Ok(None)`; the driver never
+     sends Ctrl+C or touches the clipboard.
+   - `browser_url`: **done** — UI Automation address bar of Chromium browsers
+     (Chrome/Chromium/Edge/Brave/Vivaldi/Arc) and Firefox. Non-browsers return `Ok(None)` before
+     UI Automation starts. See the UI Automation section below.
    - `register_hotkey` / `unregister_hotkey`: **done** (#62) with `RegisterHotKey` on a
      message-only-window thread; default Ctrl+Alt+T.
    - `secret_get` / `secret_set` / `secret_delete`: **done** — Credential Manager, target
@@ -62,6 +66,34 @@ done; selection, browser URL and screenshot are still stubbed. Each stub in
      `cargo test -p tweakie-driver-windows -- --ignored`.
 2. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action
    ladder, #17), `permissions` / `request_permission` (only if a real block exists).
+
+## UI Automation
+
+`uia.rs` starts one lazily created MTA worker thread that owns the `IUIAutomation` client; every
+method may be called from any thread and only sends it a request. The worker sets UI Automation's
+connection and transaction timeouts and turns off `AutoSetFocus`, so a hung provider cannot stall
+capture for long and reading a control never moves focus. A request that times out causes the
+worker handle to be dropped; the next call starts a fresh one.
+
+- `selected_text` asks for the focused element and its `TextPattern` (or `TextPattern2`). A
+  password field, a provider without the pattern, or an empty selection is `Ok(None)`. A failed
+  `IsPassword` read is treated as a password (fail closed), so unreadable text is never forwarded.
+- `browser_url` first matches the exe against the browser whitelist, then reads `ValuePattern`s of
+  the window's Edit controls. `browser.rs` ranks them: a locale-independent automation-id/class
+  hint (`omnibox`, `urlbar`, `address`) **and** a URL-shaped value are required, with top-of-window
+  geometry breaking ties. A localized `Name` is only a bonus, never a qualifier. This rejects page
+  search boxes. Chromium builds its accessibility tree lazily, so the scan retries after 200 ms and
+  400 ms; Firefox is best-effort and may return `Ok(None)`. Never fabricate a URL.
+- Work is bounded: geometry is read first, the top half is scanned and a second pass covers bottom
+  address bars only when the first finds nothing. UIA returns the window's Edit controls in one
+  provider call; the scan reads properties for at most 256 of them and ranks at most 16 candidates.
+  Address-bar values are capped at 8192 characters (not bytes), and selected text is
+  capped at 16 KiB. Requests are served one at a time, so a caller's timeout covers only its own
+  request, not time queued behind another. A provider that never returns can leave at most one
+  replacement worker until it drains; further requests report `UI Automation is busy` instead of
+  spawning threads without limit.
+- The live test needs a browser window. Pass `TWEAKIE_TEST_BROWSER_PID` to test one that is not
+  focused: `cargo test -p tweakie-driver-windows -- --ignored browser_url_live`.
 
 ## Rules every driver follows
 
