@@ -61,11 +61,11 @@ pub fn attempt(
             Metrics::default(),
         );
     }
-    let workdir = std::env::temp_dir().join(format!(
-        "tweakie-usecase-{}-{}-{repeat}",
-        std::process::id(),
-        case.file.id
-    ));
+    // A neutral name: the path shows up in the captured context (the document path, window
+    // titles), and naming the case there would hint at the answer.
+    static ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let workdir = std::env::temp_dir().join(format!("files-{}-{n}", std::process::id()));
     let recorder = case.file.setup.recent_activity.then(|| {
         let r = Recorder::new(driver.clone());
         r.start();
