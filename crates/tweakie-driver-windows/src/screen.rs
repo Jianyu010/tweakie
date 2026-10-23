@@ -66,6 +66,31 @@ pub(crate) fn display_id(monitor: HMONITOR) -> DisplayId {
     DisplayId(monitor.0 as usize as u64)
 }
 
+/// The monitor to capture: the requested one when it still exists, otherwise the one under the
+/// cursor, otherwise the primary. Returns the monitor and its full rect in physical pixels.
+pub(crate) fn monitor_rect(display: Option<DisplayId>) -> Option<(HMONITOR, RECT)> {
+    if let Some(DisplayId(id)) = display {
+        let monitor = HMONITOR(id as usize as *mut std::ffi::c_void);
+        if let Some(info) = monitor_info(monitor) {
+            return Some((monitor, info.rcMonitor));
+        }
+    }
+
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid out-pointer.
+    if unsafe { GetCursorPos(&mut point) }.is_ok() {
+        // SAFETY: a plain point-to-monitor lookup; no borrowed state.
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        if let Some(info) = monitor_info(monitor) {
+            return Some((monitor, info.rcMonitor));
+        }
+    }
+
+    // SAFETY: the primary monitor always exists in an interactive session.
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    monitor_info(monitor).map(|info| (monitor, info.rcMonitor))
+}
+
 /// The monitor's full rect in physical pixels (`rcMonitor`, not the work area).
 pub(crate) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
