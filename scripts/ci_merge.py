@@ -26,9 +26,10 @@ One run looks at every open PR into ``main``; the job's concurrency group keeps 
   for ``main`` to be merged in, whatever its gate says.
 
 A merge with the workflow's token starts no push workflow on ``main`` (so no CI run there); a
-merge with the merge token (``TWEAKIE_MERGE_TOKEN``, ``MERGE_WITH_TOKEN``) does start them. Both
-can merge a PR that changes ``.github/workflows/`` (#42 was merged with the workflow token). If
-GitHub ever refuses a merge, the refusal is commented once per head and a person merges.
+merge with the merge token (``TWEAKIE_MERGE_TOKEN``, ``MERGE_WITH_TOKEN``) does start them. The
+workflow token cannot be counted on for a PR that changes ``.github/workflows/``: it merged #42,
+but GitHub refused #66 for want of the ``workflows`` permission (#98). When GitHub refuses a
+merge, the refusal is commented once per head and a person merges.
 
 ``--dry-run`` reads everything and prints the steps it would take, writing nothing. ``plan`` is a
 pure function of the PRs' facts, so the rules are tested without GitHub.
