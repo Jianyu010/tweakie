@@ -74,7 +74,15 @@ pub fn attempt(
         r
     });
     let mut opened: Vec<(String, PathBuf)> = Vec::new();
-    let result = steps(case, driver, host, &workdir, &mut opened, recorder.as_ref());
+    let result = steps(
+        case,
+        driver,
+        host,
+        &workdir,
+        &mut opened,
+        recorder.as_ref(),
+        deadline,
+    );
     if let Some(r) = &recorder {
         r.stop();
     }
@@ -184,16 +192,11 @@ fn judge_and_check(
         .and_then(|(_, reply, _)| judge::parse(&reply));
     match graded {
         Ok(score) => {
-            let pass = score.score >= rubric.min_score;
+            let failed_why = judge::failure(&score, rubric);
             Attempt {
                 repeat,
-                verdict: if pass { "PASS" } else { "FAIL" }.into(),
-                reason: (!pass).then(|| {
-                    format!(
-                        "judge scored {:.2} < {:.2}: {}",
-                        score.score, rubric.min_score, score.reason
-                    )
-                }),
+                verdict: if failed_why.is_none() { "PASS" } else { "FAIL" }.into(),
+                reason: failed_why,
                 expect: checks,
                 judge: Some(score),
                 answer: Some(answer),
@@ -244,14 +247,25 @@ fn steps(
     workdir: &Path,
     opened: &mut Vec<(String, PathBuf)>,
     recorder: Option<&Recorder>,
+    deadline: Instant,
 ) -> Result<(ContextPacket, Metrics), String> {
     std::fs::create_dir_all(workdir).map_err(|e| format!("temp dir: {e}"))?;
-    for step in &case.file.steps {
+    let budget = case.file.budget_minutes;
+    for (i, step) in case.file.steps.iter().enumerate() {
+        // The steps share the attempt's wall limit with the answer and the judge.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("the {budget} min budget ran out at step {}", i + 1));
+        }
         match step {
             Step::Open { app, file } => {
                 let source = case.dir.join(file);
                 let name = source.file_name().ok_or("fixture has no file name")?;
-                let copy = workdir.join(name);
+                // One directory per step, so two fixtures with the same name never collide;
+                // the file keeps its name, which is what the window title shows.
+                let dir = workdir.join(format!("{}", i + 1));
+                std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
+                let copy = dir.join(name);
                 std::fs::copy(&source, &copy).map_err(|e| format!("copy {file}: {e}"))?;
                 host.open(app, &copy)?;
                 opened.push((app.clone(), copy));
@@ -261,7 +275,7 @@ fn steps(
                 host.front(app)?;
                 wait_front(driver, host, app)?;
             }
-            Step::Wait(seconds) => host.pump(Duration::from_secs_f64(*seconds)),
+            Step::Wait(seconds) => host.pump(Duration::from_secs_f64(*seconds).min(left)),
             Step::Ask(_) => {
                 let started = Instant::now();
                 let clip = recorder.map(|r| r.snapshot(ATTENTION_WINDOW));

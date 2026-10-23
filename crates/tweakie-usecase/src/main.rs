@@ -282,7 +282,11 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
     });
     match written {
         Ok(()) => eprintln!("run.json written to {}", out.join("run.json").display()),
-        Err(e) => eprintln!("tweakie-usecase: could not write run.json: {e}"),
+        Err(e) => {
+            // No results is a setup error, whatever the cases did.
+            eprintln!("tweakie-usecase: could not write run.json: {e}");
+            return ExitCode::from(2);
+        }
     }
     for c in &run.cases {
         eprintln!(

@@ -49,6 +49,30 @@ pub fn prompt(judge: &Judge, question: &str, answer: &str) -> String {
     )
 }
 
+/// Why a graded answer fails, or `None` when it passes. The score must reach `min_score`, and
+/// the judge's own lists must be empty: a reply that names a missing fact or a forbidden claim
+/// fails even when its number is high (an inconsistent judge, or an answer that talked it round).
+pub fn failure(score: &Score, judge: &Judge) -> Option<String> {
+    if !score.forbidden_found.is_empty() {
+        return Some(format!(
+            "judge found forbidden claims: {}",
+            score.forbidden_found.join("; ")
+        ));
+    }
+    if !score.missing_facts.is_empty() {
+        return Some(format!(
+            "judge found missing facts: {}",
+            score.missing_facts.join("; ")
+        ));
+    }
+    (score.score < judge.min_score).then(|| {
+        format!(
+            "judge scored {:.2} < {:.2}: {}",
+            score.score, judge.min_score, score.reason
+        )
+    })
+}
+
 /// The judge's JSON, from the first `{` to the last `}` of its reply.
 pub fn parse(reply: &str) -> Result<Score, String> {
     let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else {
@@ -83,6 +107,29 @@ mod tests {
         assert!(p.contains("- a large red circle"));
         assert!(p.contains("- a person is shown"));
         assert!(p.contains("<answer>\nA big red circle.\n</answer>"));
+    }
+
+    #[test]
+    fn listed_problems_fail_whatever_the_score() {
+        let ok = Score {
+            score: 0.95,
+            missing_facts: vec![],
+            forbidden_found: vec![],
+            reason: String::new(),
+        };
+        assert_eq!(failure(&ok, &judge()), None);
+        let forbidden = Score {
+            forbidden_found: vec!["a person is shown".into()],
+            ..ok.clone()
+        };
+        assert!(failure(&forbidden, &judge()).unwrap().contains("forbidden"));
+        let missing = Score {
+            missing_facts: vec!["a large red circle".into()],
+            ..ok.clone()
+        };
+        assert!(failure(&missing, &judge()).unwrap().contains("missing"));
+        let low = Score { score: 0.5, ..ok };
+        assert!(failure(&low, &judge()).unwrap().contains("0.50 < 0.80"));
     }
 
     #[test]

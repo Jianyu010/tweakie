@@ -123,3 +123,17 @@ def test_capture_issues_takes_only_none(tmp_path):
 def test_manual_is_not_a_case_tier_yet(tmp_path):
     found = problems(tree(tmp_path, ("one", case(tier="manual")), ("two", case(id="two"))))
     assert any("`tier` must be one of" in p for p in found)
+
+
+def test_wrong_shapes_are_reported_not_raised(tmp_path):
+    bad = case().replace('[expect]\nfront_app = "Preview"', "")
+    bad = bad.replace("budget_minutes = 3", 'budget_minutes = 3\nexpect = "everything"')
+    bad = bad.replace('status = "probation"', 'status = ["probation"]')
+    found = problems(tree(tmp_path, ("one", bad), ("two", case(id="two"))))
+    assert any("`expect` must be a table" in p for p in found)
+    assert any("`status` must be str" in p for p in found)
+
+
+def test_budget_must_be_finite(tmp_path):
+    found = problems(tree(tmp_path, ("one", case().replace("budget_minutes = 3", "budget_minutes = nan")), ("two", case(id="two"))))
+    assert any("`budget_minutes` must be a positive number" in p for p in found)

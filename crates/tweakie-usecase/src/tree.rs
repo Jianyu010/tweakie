@@ -150,6 +150,9 @@ impl Case {
 
 /// Every case under `root`, in path order.
 pub fn load(root: &Path) -> Result<Vec<Case>, String> {
+    if !root.is_dir() {
+        return Err(format!("{}: no use-case tree here", root.display()));
+    }
     let mut scenario_dirs: Vec<PathBuf> = read_dirs(root)?
         .into_iter()
         .filter(|d| d.join("scenario.toml").is_file())
@@ -171,6 +174,12 @@ pub fn load(root: &Path) -> Result<Vec<Case>, String> {
             let case_text = read(&case_path)?;
             let file: CaseFile =
                 toml::from_str(&case_text).map_err(|e| format!("{}: {e}", case_path.display()))?;
+            if !(file.budget_minutes.is_finite() && file.budget_minutes > 0.0) {
+                return Err(format!(
+                    "{}: `budget_minutes` must be a positive number",
+                    case_path.display()
+                ));
+            }
             let hash = case_hash(&case_dir, &case_text, &scen_text, &file)?;
             cases.push(Case {
                 scenario: scenario.id.clone(),
@@ -328,6 +337,12 @@ mod tests {
             .as_deref(),
             Some("NOT_RUN (not selected)")
         );
+    }
+
+    #[test]
+    fn a_missing_tree_is_an_error_not_an_empty_run() {
+        let err = load(Path::new("/nonexistent/usecases")).unwrap_err();
+        assert!(err.contains("no use-case tree"));
     }
 
     #[test]

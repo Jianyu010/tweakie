@@ -16,6 +16,7 @@ Run: `python3 scripts/ci_usecases.py [--write]`. Part of `make check`.
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import sys
 import tomllib
@@ -98,7 +99,8 @@ class Case:
 
     @property
     def runnable(self) -> bool:
-        return self.data.get("status") in {"probation", "active", "quarantined"}
+        status = self.data.get("status")
+        return isinstance(status, str) and status in {"probation", "active", "quarantined"}
 
 
 @dataclass
@@ -147,6 +149,13 @@ def check_scenario(s: Scenario) -> list[str]:
     where = rel(s.path / "scenario.toml")
     d = s.data
     out = keys(where, d, SCENARIO_KEYS)
+    wrong = [
+        f"{where}: `{k}` must be a string"
+        for k in ("id", "title", "goal", "family", "owner", "status", "floor")
+        if k in d and not isinstance(d[k], str)
+    ]
+    if wrong:
+        return out + wrong
     if d.get("id") != s.path.name or not SLUG.match(str(d.get("id", ""))):
         out.append(f"{where}: `id` must be a slug equal to the directory name `{s.path.name}`")
     if d.get("family") not in FAMILIES:
@@ -162,9 +171,51 @@ def check_scenario(s: Scenario) -> list[str]:
     return out
 
 
+# The TOML shape each case key must have; a wrong shape is reported, never a traceback.
+CASE_SHAPES: dict[str, tuple[type, ...]] = {
+    "id": (str,),
+    "uc": (str,),
+    "title": (str,),
+    "tier": (str,),
+    "status": (str,),
+    "retired_reason": (str,),
+    "quarantine": (dict,),
+    "differs_by": (str,),
+    "platforms": (list,),
+    "backends": (list,),
+    "repeats": (int,),
+    "budget_minutes": (int, float),
+    "notes": (str,),
+    "fixtures": (list,),
+    "setup": (dict,),
+    "steps": (list,),
+    "expect": (dict,),
+    "judge": (dict,),
+}
+
+
+def shapes(where: str, d: dict) -> list[str]:
+    out = []
+    for key, kinds in CASE_SHAPES.items():
+        if key in d and (not isinstance(d[key], kinds) or isinstance(d[key], bool)):
+            names = " or ".join({dict: "a table", list: "a list"}.get(k, k.__name__) for k in kinds)
+            out.append(f"{where}: `{key}` must be {names}")
+    steps = d.get("steps")
+    if isinstance(steps, list) and not all(isinstance(s, dict) for s in steps):
+        out.append(f"{where}: every `[[steps]]` entry must be a table")
+    for name in ("platforms", "backends", "fixtures"):
+        values = d.get(name)
+        if isinstance(values, list) and not all(isinstance(v, str) for v in values):
+            out.append(f"{where}: `{name}` must list strings")
+    return out
+
+
 def check_case(c: Case) -> list[str]:
     where = rel(c.path / "case.toml")
     d = c.data
+    wrong = shapes(where, d)
+    if wrong:
+        return keys(where, d, CASE_KEYS) + wrong
     out = keys(where, d, CASE_KEYS)
     if d.get("id") != c.path.name or not SLUG.match(c.id):
         out.append(f"{where}: `id` must be a slug equal to the directory name `{c.path.name}`")
@@ -195,7 +246,7 @@ def check_case(c: Case) -> list[str]:
     if not isinstance(repeats, int) or repeats < 1:
         out.append(f"{where}: `repeats` must be a positive integer")
     minutes = d.get("budget_minutes")
-    if not isinstance(minutes, (int, float)) or minutes <= 0:
+    if not isinstance(minutes, (int, float)) or not math.isfinite(minutes) or minutes <= 0:
         out.append(f"{where}: `budget_minutes` must be a positive number")
     setup = d.get("setup", {})
     if not isinstance(setup, dict) or set(setup) - {"recent_activity"}:
@@ -230,13 +281,19 @@ def check_steps(where: str, c: Case) -> list[str]:
             continue
         kind, value = next(iter(step.items()))
         if kind == "open":
-            if not isinstance(value, dict) or set(value) != {"app", "file"}:
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"app", "file"}
+                or not all(isinstance(v, str) for v in value.values())
+            ):
                 out.append(f"{where}: step {i} `open` needs exactly `app` and `file`")
             elif not (c.path / value["file"]).is_file():
                 out.append(f"{where}: step {i} fixture `{value['file']}` does not exist")
         elif kind == "front" and not isinstance(value, str):
             out.append(f"{where}: step {i} `front` takes an app name")
-        elif kind == "wait" and (not isinstance(value, (int, float)) or not 0 < value <= 30):
+        elif kind == "wait" and (
+            not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 30
+        ):
             out.append(f"{where}: step {i} `wait` takes seconds in (0, 30]")
         elif kind == "ask" and (not isinstance(value, str) or not value.strip()):
             out.append(f"{where}: step {i} `ask` takes the question")
@@ -257,13 +314,13 @@ def check_tree(scenarios: list[Scenario]) -> list[str]:
         for c in s.cases:
             out += check_case(c)
             uc = c.data.get("uc")
-            if uc:
+            if isinstance(uc, str) and uc:
                 if uc in seen_uc:
                     out.append(f"{rel(c.path)}: {uc} is already {seen_uc[uc]}")
                 seen_uc[uc] = f"{s.path.name}/{c.id}"
             if c.runnable and c.data.get("tier") == "nightly":
                 minutes = c.data.get("budget_minutes")
-                if isinstance(minutes, (int, float)):
+                if isinstance(minutes, (int, float)) and math.isfinite(minutes):
                     nightly_minutes += minutes
         out += check_floor(s)
     if 2 * nightly_minutes > NIGHTLY_MINUTE_BUDGET:
