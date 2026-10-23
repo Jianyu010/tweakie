@@ -1,10 +1,10 @@
 # `make check` is the full gate and is exactly what CI runs (ADR-0001).
 # It runs the Linux-runnable checks (the Python helper-script tests and the Rust layer and facade
 # check). Rust is linted and tested on its own runner job (`rust.yml`), which skips tweakie-app;
-# `make check-mac` runs everything on a Mac, where Swift and tweakie-app build.
+# `make check-mac` runs everything on a Mac, where tweakie-app builds.
 
 .DEFAULT_GOAL := check
-.PHONY: check scripts-test layers rust swift check-mac bundle hygiene
+.PHONY: check scripts-test layers rust check-mac bundle hygiene
 
 check: scripts-test layers ## Full gate = CI (Linux; the scripts tests, the layer check)
 scripts-test: ## pytest for scripts/ (ci_autolabel, ci_hygiene, ci_layers, …)
@@ -15,10 +15,8 @@ rust: ## What rust.yml runs, plus tweakie-app: fmt, clippy -D warnings, tests
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	cargo test --workspace --locked
-swift: ## Build and test the Swift package (Mac only)
-	swift build && swift test
-check-mac: check rust swift ## Full gate plus Rust and Swift (Mac only; run before opening a PR)
-bundle: ## Build build/Tweakie.app
-	./scripts/bundle.sh
+check-mac: check rust ## Full gate plus the full Rust build (Mac only; run before opening a PR)
+bundle: ## Build target/release/bundle/macos/Tweakie.app (needs the Tauri CLI)
+	./scripts/bundle-app.sh
 hygiene: ## PR rules for the current branch's PR (needs gh)
 	python3 scripts/ci_hygiene.py --from-gh

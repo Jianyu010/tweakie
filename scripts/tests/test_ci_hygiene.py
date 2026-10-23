@@ -17,7 +17,7 @@ GOOD_BODY = "Closes #92\n\nWhat and why."
 
 
 def test_a_clean_pr_passes() -> None:
-    report = check(GOOD_TITLE, GOOD_BODY, ["Sources/TweakieCore/Agent/X.swift"])
+    report = check(GOOD_TITLE, GOOD_BODY, ["crates/tweakie-store/src/history.rs"])
     assert report.errors == []
     assert report.warnings == []
 
@@ -62,7 +62,7 @@ def test_ci_sensitive_files_warn() -> None:
 
 
 @pytest.mark.parametrize(
-    "path", ["scripts/ci_hygiene.py", "scripts/sync-labels.sh", "Package.swift"]
+    "path", ["scripts/ci_hygiene.py", "scripts/sync-labels.sh"]
 )
 def test_other_ci_sensitive_paths_warn(path: str) -> None:
     report = check(GOOD_TITLE, GOOD_BODY, [path])

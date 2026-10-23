@@ -1,6 +1,6 @@
 # ADR-0001: CI runs `make check` and nothing else
 
-- Status: Accepted
+- Status: Accepted; amended by ADR-0006 (no Swift: `make check-mac` is `check` plus `rust`)
 - Date: 2026-10-21
 
 ## Context

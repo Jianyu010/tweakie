@@ -10,17 +10,13 @@ and current; put depth in `docs/`.
 Press a global hotkey anywhere and ask a question; Tweakie captures what you were looking at (the
 frontmost app, window title, browser URL, selected text, cursor position and a screenshot) and
 streams an answer from the connected agent in a floating panel. Tweakie owns context; agent
-providers own the thinking (`Sources/TweakieCore/Agent/AgentProvider.swift`).
+providers own the thinking (`tweakie-agent-bridge/src/api/provider.rs`).
 
-The product idea and roadmap are `docs/idea.md`. Two codebases live here:
-
-- **The Swift app** (`Sources/`, macOS only): the v0 that users run today. One agent at a time,
-  chosen in Settings, and screenshots plus basic metadata for context.
-- **The Rust workspace** (`crates/`, macOS and Windows): the cross-platform core and a Tauri app
-  (`tweakie-app`) that replaces the Swift app once it reaches parity. It follows the layered
-  architecture of `docs/specs/2026-10-22-layered-architecture.md` (§6.2 below): the ask flow works
-  end to end, and the Hunter, Tweaker, Guard, Recorder, inference and engines exist as facades
-  that are not built yet.
+The product idea and roadmap are `docs/idea.md`. The code is one Rust workspace (`crates/`,
+macOS and Windows): the cross-platform core and a Tauri tray app (`tweakie-app`). It follows the
+layered architecture of `docs/specs/2026-10-22-layered-architecture.md` (§6.2 below): the ask
+flow works end to end, and the Hunter, Tweaker, Guard, inference and engines exist as facades
+that are not built yet. The Swift v0 was removed (ADR-0006); `git log -- Sources/` has it.
 
 The YouTube and PDF adapters, the ambient timeline and async jobs described in `docs/idea.md` are
 planned, not built.
@@ -48,7 +44,7 @@ the ADRs and the specs say what is true now.
 | Task | Read |
 |---|---|
 | Anything | this file, `ARCHITECTURE.md` |
-| Rust code (`crates/`) | §6.2 below, `ARCHITECTURE.md` §7, `docs/specs/2026-10-22-layered-architecture.md` |
+| Rust code (`crates/`) | §6.2 below, `ARCHITECTURE.md` §1, `docs/specs/2026-10-22-layered-architecture.md` |
 | A platform driver | `docs/windows-driver.md` |
 | Product intent ("why") | `docs/idea.md` |
 | A decision | `docs/adr/` (index in `adr/README.md`), `docs/adr/template.md` |
@@ -63,32 +59,27 @@ create it as specified here, or ask.
 If a task seems to require breaking one, **stop and ask**, or propose a superseding ADR. Each rule
 below is visible in the file named with it.
 
-1. **TweakieCore has no UI and is unit-tested.** The app target is the only UI. (`Package.swift`;
-   `README.md`.)
+1. **Only `tweakie-app` has UI, and the code below it is unit-tested.** Capture, providers and
+   storage run off-screen. (§6.2; `crates/tweakie-app`.)
 2. **Tweakie owns context; providers own the thinking.** A provider answers a question given a
-   `ContextPacket`; it never captures context itself (`Agent/AgentProvider.swift`).
-3. **API keys live in the Keychain**, never in a file or the repo. (`Support/Keychain.swift`,
-   `Agent/AnthropicProvider.swift`, `README.md`; in Rust, the driver's secret storage:
-   `OsDriver::secret_get`, `tweakie-driver-macos/src/keychain.rs`.)
+   `ContextPacket`; it never captures context itself (`tweakie-agent-bridge/src/api/provider.rs`).
+3. **API keys live in the OS secret store** (macOS Keychain, Windows Credential Manager), never in
+   a file or the repo. (`OsDriver::secret_get`, `tweakie-driver-macos/src/keychain.rs`.)
 4. **Screenshots are never saved in history.** Only the question, the answer and a text description
-   of the context are kept. (`Agent/Conversation.swift`, `README.md`;
-   `tweakie-store/src/history.rs`.)
+   of the context are kept. (`tweakie-store/src/history.rs`, `README.md`.)
 5. **Capture stays on the device**, and a screenshot never includes Tweakie's own windows.
-   (`docs/idea.md` principle 4; `Sources/TweakieCore/Context/ContextCapture.swift`.)
+   (`docs/idea.md` principle 4; `tweakie-driver-macos/src/screen.rs`.)
 6. **Attention up to the hotkey is captured before any Tweakie UI appears**, so the frontmost app
    is still the one the user was looking at: from the in-memory rolling buffer when the user has it
    on (ADR-0003), else on demand. A short tail after the question is submitted may be added, never
    including Tweakie's windows. The buffer and its tails are never written to disk.
-   (`Sources/TweakieCore/Context/ContextCapture.swift`; `ask` in `tweakie-app/src/main.rs`;
-   `tweakie-recorder/src/api.rs`.)
+   (`ask` in `tweakie-app/src/main.rs`; `tweakie-recorder/src/api.rs`.)
 7. **The Claude Code provider is read-only**: only `WebSearch`/`WebFetch`, no file or command
-   tools, no user settings, no session persistence. (`Agent/ClaudeCodeProvider.swift`;
-   `tweakie-agent-bridge/src/backends/claude_code.rs`.)
+   tools, no user settings, no session persistence.
+   (`tweakie-agent-bridge/src/backends/claude_code.rs`.)
 8. **A missing permission degrades, never fails.** Capture records the reason in
-   `ContextPacket.captureIssues` and continues. (`Support/Permissions.swift`,
-   `Context/ContextCapture.swift`; `tweakie-tools/src/sensors.rs`.)
-9. **macOS 14+ and full Xcode.** SwiftUI macros need full Xcode, not just the Command Line Tools.
-   (`Package.swift`; `README.md`; `scripts/bundle.sh`.)
+   `ContextPacket.capture_issues` and continues. (`tweakie-tools/src/sensors.rs`.)
+9. **macOS 14+.** (`crates/tweakie-app/tauri.conf.json`.)
 
 ## 5. Repo map
 
@@ -96,18 +87,10 @@ below is visible in the file named with it.
 AGENTS.md            this file (CLAUDE.md is a byte-identical copy)
 ARCHITECTURE.md      the components and the ask flow, as built today
 Makefile             make check = exactly what CI runs
-Package.swift        Swift package: TweakieCore, Tweakie, TweakieCoreTests (macOS 14+)
 Cargo.toml           Rust workspace: members crates/*, shared versions and lints
 LABELING.md          the binding issue/PR label standard
 .editorconfig        editor defaults (4 spaces; 2 for yml/json/md/toml)
-.gitignore           build output, Xcode derived data, Python caches
-Sources/
-  TweakieCore/       no UI, unit-testable
-    Agent/           AgentProvider protocol; Claude Code and Anthropic providers; conversations
-    Context/         ContextPacket + on-demand capture (AX, AppleScript, ScreenCaptureKit)
-    Support/         Keychain, permissions
-  Tweakie/           menu-bar app: hotkey, ask panel, settings
-Tests/TweakieCoreTests/  Swift Testing tests for TweakieCore
+.gitignore           build output, Python caches
 crates/              Rust workspace, one crate per box of the layered design (§6.2):
   L0 tweakie-contracts (boundary types), tweakie-common (utilities)
   L1 tweakie-driver (+ -macos, -windows), tweakie-guard, tweakie-store
@@ -122,35 +105,27 @@ docs/
   windows-driver.md  how to implement an OS driver
   status/            one-file status entries; status-log.md is the folded history
   ops/               runbooks and operational notes
-scripts/             bundle.sh; ci_*.py (labels, hygiene, gate, merger, layers) and their tests
+scripts/             bundle-app.sh; ci_*.py (labels, hygiene, gate, merger, layers) and their tests
 .github/             workflows/ (ci, rust, hygiene, gate, label bots), PR template, dependabot
 ```
 
 ## 6. Working on the code
 
-### 6.1 The Swift app (`Sources/`)
+### 6.1 Building and running the app
 
-- Swift 6 tools, language mode v5; macOS 14+; full Xcode required (`README.md`).
-- `Sources/TweakieCore` is a plain target with no UI. Add context capture or provider code there
-  and unit-test it. AppKit/SwiftUI and the panel live in `Sources/Tweakie`.
-- Add a provider by implementing `AgentProvider`, then wire it into `AgentChoice.makeProvider()`
-  and the Settings picker (`Sources/TweakieCore/Agent/AgentChoice.swift`,
-  `Sources/Tweakie/SettingsView.swift`). Keep new tools read-only until acting is designed
-  (`docs/idea.md` principle 5).
-- Build and launch the bundle, not `swift run`: macOS ties privacy permissions to an app bundle
-  and its signature. `./scripts/bundle.sh && open build/Tweakie.app` (`README.md`).
+- Build and launch the bundle, not a bare binary, when you need privacy permissions: macOS ties
+  them to an app bundle and its signature. `./scripts/bundle-app.sh --install` builds
+  `Tweakie.app` with the Tauri CLI and copies it to `/Applications` (`README.md`).
 - Create a self-signed code-signing certificate named `Tweakie Dev` to keep permission grants
-  across rebuilds; `bundle.sh` uses it and falls back to ad-hoc signing (`README.md`,
-  `scripts/bundle.sh`).
-- There is no Swift toolchain on the CI runner. Build and test on a Mac (§9).
-- `xcode-select -p` must point at Xcode, not `/Library/Developer/CommandLineTools`: with the CLT,
-  `make swift` fails on the SwiftUI macros. Without changing it, run
-  `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer make check-mac`.
+  across rebuilds; `bundle-app.sh` uses it and falls back to ad-hoc signing (`README.md`).
+- Add a provider by implementing `AgentProvider` in `tweakie-agent-bridge`, then wire it into
+  `AgentChoice` and the Settings UI (`crates/tweakie-app/ui/settings.js`). Keep new tools
+  read-only until acting is designed (`docs/idea.md` principle 5, ADR-0004).
 
 ### 6.2 The Rust workspace (`crates/`)
 
 The layout and its rules come from `docs/specs/2026-10-22-layered-architecture.md` (§2–§6, §9);
-`ARCHITECTURE.md` §7 says what each crate holds today. `make check` enforces the first two rules.
+`ARCHITECTURE.md` §1 says what each crate holds today. `make check` enforces the first two rules.
 
 - **Downward only.** Layers: L0 `contracts`, `common` · L1 `driver*`, `guard`, `store` · L2
   `recorder`, `tools`, `inference`, `engines` · L3 `hunter`, `agent-bridge`, `tweaker` · L4
@@ -183,7 +158,7 @@ The layout and its rules come from `docs/specs/2026-10-22-layered-architecture.m
   boundary: update the spec in the same PR.
 - **A new crate**: `crates/tweakie-<name>`, a row in `[workspace.dependencies]` (`Cargo.toml`),
   its layer in `LAYERS` (`scripts/ci_layers.py`), an `api` facade if it is a component, and a row
-  in `ARCHITECTURE.md` §7.
+  in `ARCHITECTURE.md` §1.
 - Edition 2024, workspace lints, `-D warnings` in CI. Run the app with `cargo run -p tweakie-app`
   and check a driver with `cargo run -p tweakie-probe`. CI does not build `tweakie-app` for
   Linux or macOS (§9), so `make check-mac` (which runs `make rust`) on a Mac is the only full
@@ -191,13 +166,10 @@ The layout and its rules come from `docs/specs/2026-10-22-layered-architecture.m
 
 ## 7. Tests
 
-- `swift test` on a Mac (Swift Testing: `@Test`, `#expect`). The live tests need `TWEAKIE_LIVE=1`
-  and a logged-in Claude Code CLI: `TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests`
-  (`README.md`).
 - `cargo test --workspace` for the Rust crates (in `make rust`); unit tests sit beside the code in
   `#[cfg(test)] mod tests`, and an L3 component is tested through fake ports. The live Claude Code
   test: `TWEAKIE_LIVE=1 cargo test -p tweakie-agent-bridge live`.
-- `python3 -m pytest -q scripts/tests` for the CI helper scripts (Linux, no Swift).
+- `python3 -m pytest -q scripts/tests` for the CI helper scripts (Linux).
 - A bug fix starts with a failing test.
 
 ## 8. Dev workflow
@@ -207,13 +179,12 @@ make check        # the full gate, exactly what CI runs (Linux; the scripts test
 make scripts-test # pytest for scripts/
 make layers       # Rust crates depend only downward; components are one `api` facade
 make rust         # cargo fmt --check, clippy -D warnings, cargo test --workspace
-make swift        # swift build && swift test (Mac only)
-make check-mac    # check + rust + swift (Mac only; run before opening a PR)
-make bundle       # ./scripts/bundle.sh -> build/Tweakie.app
+make check-mac    # check + rust (Mac only, where tweakie-app builds; run before opening a PR)
+make bundle       # ./scripts/bundle-app.sh -> target/release/bundle/macos/Tweakie.app
 make hygiene      # PR rules for the current branch's PR (needs gh)
 ```
 
-`make check` passes on the Linux runner; Swift and the full Rust build are checked by
+`make check` passes on the Linux runner; the full Rust build, with `tweakie-app`, is checked by
 `make check-mac` on a Mac (ADR-0001).
 
 ## 9. CI — what runs and how to fix a failure
@@ -224,7 +195,7 @@ Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are bil
 never run PR code: the gate and merger (`gate.yml`, `gate-queue.yml`, ADR-0002), the label
 bots (`auto-label.yml`, `label-lint.yml`) and `protect-issues.yml`; the trusted `tweakie-tick`
 runner runs only `gate-tick.yml`; and the `opencode-review` runner runs PPMA's tool-less OpenCode
-reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so platform evidence
+reviewer on a PR's diff (ADR-0005). None is a Mac or Windows, so platform evidence
 comes from the author (§10, ADR-0005).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`
@@ -304,7 +275,7 @@ comes from the author (§10, ADR-0005).
   because a non-draft PR merges by itself once tier 1 and the AI review pass (ADR-0002, ADR-0005).
   Add the `pr/hold` label to stop the merger.
 - Platform evidence before ready (ADR-0005): `make check-mac` on a Mac when the PR touches
-  `Sources/`, `Tests/`, `Package.swift` or `crates/tweakie-driver-macos`; the `tweakie-probe` output
+  `crates/tweakie-driver-macos` or `crates/tweakie-app`; the `tweakie-probe` output
   from Windows in the PR body when it touches `crates/tweakie-driver-windows`; neither otherwise.
   Without the platform, say "not run" in the PR and ask a maintainer, who runs it or adds `ready`.
 - `ready` is a maintainer's deliberate override of the AI review, never the default; agents never
@@ -318,20 +289,19 @@ comes from the author (§10, ADR-0005).
 |---|---|
 | context packet | `ContextPacket`: what the user saw — app, title, URL, selection, cursor |
 | capture issue | why context is missing (permission off, capture error); shown to the user |
-| ask panel | the floating `NSPanel` (⌃⌥T) where the question is typed and the answer streams |
-| agent provider | `AgentProvider`: an agent the user asks; Claude Code or the Anthropic API |
-| agent output | one streamed item: `.text` (answer text) or `.status` (e.g. "Searching the web…") |
+| ask panel | the floating Tauri window (⌃⌥T) where the question is typed and the answer streams |
+| agent provider | `AgentProvider`: an agent the user asks; Claude Code, the Anthropic API or an OpenAI-compatible endpoint |
+| agent output | one streamed item: `AgentOutput::Text` (answer text) or `::Status` (e.g. "Searching the web…") |
 | conversation | the turns in the open panel; follow-ups are sent with the earlier turns |
 | conversation turn | one finished exchange: question, answer, context description, time |
-| conversation store | `history.json` under Application Support; newest first, capped at 100 |
+| conversation store | `ConversationStore`: `history.json` in the data directory; newest first, capped at 100 |
 | hotkey preset | the global shortcut choices; default ⌃⌥T |
-| TweakieCore | the no-UI target: context capture, providers, support |
-| bundle | `build/Tweakie.app`, built by `scripts/bundle.sh`; required for privacy permissions |
+| bundle | `Tweakie.app`, built by `scripts/bundle-app.sh`; required for privacy permissions |
 | layer | L0–L5 of the layered design; a crate depends only on lower layers |
 | facade | a component crate's `api` module, its only public surface |
 | port | a trait in an L3 component's `ports` module, through which the runtime injects L2 pieces |
 | contract type | a boundary value in `tweakie-contracts` (`Issue`, `Budget`, `Evidence`, `ActionRequest`, …) |
-| issue (Rust) | `tweakie_contracts::Issue`: why part of a result is missing; the Rust capture issue |
+| issue (Rust) | `tweakie_contracts::Issue`: why part of a result is missing |
 | Hunter / Tweaker | the L3 components that gather context (read-only) and act on screen (behind Guard) |
 
 ## 12. Open questions — ask, don't guess

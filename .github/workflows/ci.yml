@@ -1,7 +1,7 @@
 # `make check` is the full gate and is exactly what CI runs (ADR-0001). One job so a failure is
 # obvious. Drafts are skipped; mark the PR ready to run it. PR hygiene is its own workflow,
-# .github/workflows/hygiene.yml. The runner is a Linux box on hp-laptop with no Swift toolchain,
-# so Swift is checked on a Mac with `make check-mac` before a PR is marked ready.
+# .github/workflows/hygiene.yml. The runner is a Linux box on hp-laptop, so the macOS build of
+# tweakie-app is checked on a Mac with `make check-mac` before a PR is marked ready.
 name: CI
 
 on:

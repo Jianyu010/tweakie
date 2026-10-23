@@ -1,6 +1,7 @@
 # ADR-0005: The AI review gates the automatic merge
 
-- Status: Accepted
+- Status: Accepted; amended by ADR-0006 (the macOS evidence paths are now
+  `crates/tweakie-driver-macos` and `crates/tweakie-app`)
 - Date: 2026-10-22
 - Amends: ADR-0002 ("A merge gate and an automatic merger"): its port left out PPMA's AI review
 

@@ -2,19 +2,19 @@
 
 Turn anything on your screen into context for your agent. See [docs/idea.md](docs/idea.md).
 
-**Status:** v0 scaffold. A menu-bar app. Press **⌃⌥T** (configurable) anywhere and ask a
-question. Tweakie captures what you were looking at and streams an answer from
-Claude in a floating panel.
+**Status:** early. A tray (menu-bar) app for macOS and Windows, written in Rust with Tauri. Press
+**⌃⌥T** (configurable) anywhere and ask a question. Tweakie captures what you were looking at
+and streams an answer from your agent in a floating panel.
 
-Follow-up questions in the open panel continue the same conversation. The panel
-stays up while an answer is coming, even if you click elsewhere; Esc or ✕ closes it.
-Past conversations are under the clock button (pick one to continue it) and are
-saved, without screenshots, in `~/Library/Application Support/Tweakie/history.json`.
+Follow-up questions in the open panel continue the same conversation. Past conversations are
+saved, without screenshots, in `history.json` under the platform's data directory
+(`~/Library/Application Support/Tweakie/` on macOS).
 
 ## Requirements
 
-- macOS 14+
-- Xcode (full Xcode, not just the Command Line Tools: SwiftUI macros need it)
+- macOS 14+ or Windows (see [docs/windows-driver.md](docs/windows-driver.md))
+- Rust (the workspace's `rust-version`) and, to build the app bundle, the Tauri CLI:
+  `cargo install tauri-cli --version "^2" --locked`
 - One of:
   - a Claude subscription, with the [Claude Code](https://claude.com/claude-code) CLI
     installed and logged in (`claude auth login`), or
@@ -24,13 +24,13 @@ saved, without screenshots, in `~/Library/Application Support/Tweakie/history.js
 
 ## Run
 
+Build and install the app as `/Applications/Tweakie.app`:
+
 ```bash
-./scripts/bundle.sh && open build/Tweakie.app
+./scripts/bundle-app.sh --install
 ```
 
-On first launch the Settings window asks you to connect an agent (your Claude
-subscription via Claude Code, or an API key stored in the Keychain) and lists the
-permissions to grant:
+On first launch Settings asks you to connect an agent and lists the permissions to grant:
 
 | Permission | Used for | Without it |
 |------------|----------|------------|
@@ -41,34 +41,13 @@ permissions to grant:
 macOS ties permissions to the app's signature. To keep them across rebuilds, create
 a self-signed code-signing certificate named `Tweakie Dev` (Keychain Access ›
 Certificate Assistant › Create a Certificate…, Self Signed Root, Code Signing);
-`bundle.sh` uses it automatically and falls back to ad-hoc signing otherwise.
+`bundle-app.sh` uses it automatically and falls back to ad-hoc signing otherwise.
 
 ## Develop
 
-```bash
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-swift build
-swift test
-TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Claude login
-```
-
-## Cross-platform core (Rust, in progress)
-
-The Rust workspace at the repo root (`Cargo.toml`, `crates/`) is the start of the
-cross-platform core (issue #11): one `OsDriver` trait with a macOS and a Windows
-implementation, and shared logic above it. The macOS driver is ported from the Swift v0; the
-Windows driver covers the ask flow: secret storage, the global hotkey, the focused app, the
-cursor, UI Automation context and screenshots.
-The Swift app above stays until the Rust app has replaced it. Windows contributors: start with
-[docs/windows-driver.md](docs/windows-driver.md).
-
-Build and install the Rust app as `/Applications/Tweakie.app` (needs the Tauri CLI,
-`cargo install tauri-cli --version "^2" --locked`; signs with the `Tweakie Dev` certificate
-described above when it exists):
-
-```bash
-./scripts/bundle-app.sh --install
-```
+The workspace (`Cargo.toml`, `crates/`) is layered (ARCHITECTURE.md §1): one `OsDriver` trait
+with a macOS and a Windows implementation, and shared logic above it. Windows contributors: start
+with [docs/windows-driver.md](docs/windows-driver.md).
 
 ```bash
 cargo test --workspace
@@ -77,18 +56,16 @@ cargo run -p tweakie-app          # the Tauri tray app (crates/tweakie-app)
 TWEAKIE_LIVE=1 cargo test -p tweakie-agent-bridge live   # real call via your Claude login
 ```
 
-`tweakie-app` is the Tauri shell that will replace the Swift app: tray menu, global hotkey through
-the driver, capture before the panel shows, a floating panel that streams answers and keeps
-follow-ups in one conversation, and Settings. Settings chooses the agent and, for the API
-choices, the base URL, model id and whether the model accepts screenshots. “Test connection”
-probes the endpoint's models listing with the values currently in the form (and the entered or
-saved key) without saving anything, so a wrong URL or key is visible before asking a question.
-The model backends (Anthropic Messages API, any OpenAI-compatible chat-completions endpoint,
-Claude Code headless) live in `tweakie-agent-bridge` and the conversation history in
-`tweakie-store`; history is the same `history.json` the Swift app writes. Where a platform is
-missing part of capture, the panel shows what could not be captured; the global hotkey and the
-tray's "Ask Tweakie" item work on both platforms. API keys are stored through the driver's secret
-storage (macOS Keychain, Windows Credential Manager); `ANTHROPIC_API_KEY`, Claude Code's
+`tweakie-app` is the tray menu, the global hotkey through the driver, capture before the panel
+shows, a floating panel that streams answers and keeps follow-ups in one conversation, and
+Settings. Settings chooses the agent and, for the API choices, the base URL, model id and whether
+the model accepts screenshots. “Test connection” probes the endpoint's models listing with the
+values currently in the form (and the entered or saved key) without saving anything, so a wrong
+URL or key is visible before asking a question. The model backends (Anthropic Messages API, any
+OpenAI-compatible chat-completions endpoint, Claude Code headless) live in `tweakie-agent-bridge`
+and the conversation history in `tweakie-store`. Where a platform is missing part of capture, the
+panel shows what could not be captured. API keys are stored through the driver's secret storage
+(macOS Keychain, Windows Credential Manager); `ANTHROPIC_API_KEY`, Claude Code's
 `ANTHROPIC_AUTH_TOKEN` and `OPENAI_API_KEY` are development fallbacks when nothing is saved.
 Settings states whether a key is saved, comes from the environment, or is missing; a saved key
 is never shown in the field again. In debug builds,
@@ -106,13 +83,7 @@ run on the trusted self-hosted `tweakie-merge` runners on hp-laptop, which never
 ## Layout
 
 ```
-Sources/TweakieCore/      # no UI, unit-tested
-  Context/                # ContextPacket + on-demand capture (AX, AppleScript, ScreenCaptureKit)
-  Agent/                  # AgentProvider protocol; Claude Code (subscription) and Anthropic API providers
-  Support/                # Keychain, permissions
-Sources/Tweakie/          # menu-bar app: hotkey, ask panel, settings
-Tests/TweakieCoreTests/
-crates/                   # Rust workspace, layered (ARCHITECTURE.md §7): tweakie-common,
+crates/                   # Rust workspace, layered (ARCHITECTURE.md §1): tweakie-common,
                           #   tweakie-contracts, tweakie-driver (OsDriver trait), tweakie-tools,
                           #   tweakie-driver-{macos,windows}, tweakie-store (history),
                           #   tweakie-probe, tweakie-agent-bridge (model backends),
@@ -139,5 +110,5 @@ API keys (or Anthropic's sanctioned auth); check Anthropic's terms first.
 
 ## Contributing
 
-See [AGENTS.md](AGENTS.md) for the repo's guide. Run `make check-mac` (on a Mac: the scripts tests
-plus `swift build && swift test`) before opening a PR.
+See [AGENTS.md](AGENTS.md) for the repo's guide. Run `make check-mac` (on a Mac: the scripts tests,
+the layer check and the full Rust build) before opening a PR.
