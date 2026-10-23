@@ -1,6 +1,6 @@
 # Writing the Windows driver
 
-Tweakie is moving from the Swift-only v0 to a Rust workspace that builds on macOS and Windows
+Tweakie is a Rust workspace that builds on macOS and Windows
 (issue #11). Everything above the OS is shared. The Windows port therefore comes down to
 implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5).
 
@@ -16,9 +16,8 @@ implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5
 | `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
 
 The rest of the workspace (the Tauri app, the agent backends, the runtime and the layered
-components) is platform-independent: see AGENTS.md §6.2 and `ARCHITECTURE.md` §7. None of it
+components) is platform-independent: see AGENTS.md §6.2 and `ARCHITECTURE.md` §1. None of it
 needs Windows-specific code beyond the driver.
-The Swift app under `Sources/` keeps working until the Rust app reaches parity.
 
 ## Set up on Windows
 

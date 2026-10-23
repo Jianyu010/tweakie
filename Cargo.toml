@@ -1,5 +1,4 @@
-# Cross-platform core (issue #11). The Swift app under Sources/ keeps working until the
-# macOS app built from this workspace reaches parity with it.
+# Tweakie: the cross-platform core and the Tauri app (issue #11). The only codebase (ADR-0006).
 [workspace]
 resolver = "3"
 members = ["crates/*"]
