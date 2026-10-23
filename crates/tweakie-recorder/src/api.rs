@@ -366,6 +366,26 @@ mod tests {
     }
 
     #[test]
+    fn a_callback_after_stop_does_not_refill_the_buffer() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| driver.input.lock().unwrap().is_some()));
+        r.stop();
+        // The driver was already delivering this click when recording stopped.
+        driver.click();
+        r.start();
+        let clicks = r
+            .snapshot(window())
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, AttentionEventKind::Click { .. }))
+            .count();
+        assert_eq!(clicks, 0, "nothing from before the restart");
+        r.stop();
+    }
+
+    #[test]
     fn stop_forgets_everything() {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver, fast());

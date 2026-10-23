@@ -54,6 +54,9 @@ struct Buffer {
     /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
     /// reports late can then never land in a stretch that was not being recorded.
     active_since: SystemTime,
+    /// Between `start` and `stop`. A callback the driver was already running when recording
+    /// stopped checks it, so it cannot refill the buffer `stop` just cleared.
+    recording: bool,
     /// The latest note per kind of failure (frames, focus, input), replaced as it changes.
     notes: Vec<(&'static str, Issue)>,
 }
@@ -67,6 +70,7 @@ impl Buffer {
             blind: false,
             own_front: false,
             active_since: SystemTime::UNIX_EPOCH,
+            recording: false,
             notes: Vec::new(),
         }
     }
@@ -78,7 +82,7 @@ impl Buffer {
 
     /// Whether input may be recorded right now.
     fn listening(&self) -> bool {
-        self.paused.is_none() && !self.blind && !self.own_front
+        self.recording && self.paused.is_none() && !self.blind && !self.own_front
     }
 
     fn note(&mut self, key: &'static str, issue: Option<Issue>) {
@@ -129,7 +133,13 @@ impl Recording {
         if state.is_some() {
             return;
         }
-        lock(&self.buffer).active_since = SystemTime::now();
+        {
+            // Whatever a late callback slipped in since the last stop is not this session's.
+            let mut b = lock(&self.buffer);
+            b.clear();
+            b.recording = true;
+            b.active_since = SystemTime::now();
+        }
         let buffer = self.buffer.clone();
         let watch = self.driver.watch_input(Arc::new(move |event| {
             let mut b = lock(&buffer);
@@ -176,6 +186,8 @@ impl Recording {
 
     /// Stops the loop and forgets everything recorded.
     pub(crate) fn stop(&self) {
+        // First, so input reported from here on is dropped even before the watch is removed.
+        lock(&self.buffer).recording = false;
         let running = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(r) = running {
             r.stop.store(true, Ordering::Relaxed);
