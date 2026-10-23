@@ -1,4 +1,4 @@
-//! UI Automation: the selected text and the browser address bar.
+//! UI Automation: the selected text, the browser address bar and the UI tree.
 //!
 //! COM objects are apartment-bound, so one lazily started worker thread owns the
 //! `IUIAutomation` client; callers only send it a request and wait for an owned value. This keeps
@@ -17,18 +17,27 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use tweakie_driver::{DriverError, Result};
+use tweakie_driver::{DriverError, Rect, Result, UiNode, UiRole, UiTreeRequest};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationElementArray,
-    IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationValuePattern,
-    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_ValuePatternId,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationElementArray, IUIAutomationTextPattern, IUIAutomationTextPattern2,
+    IUIAutomationValuePattern, TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_PaneControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id,
+    UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BOOL, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
@@ -36,6 +45,13 @@ use crate::browser::{self, Candidate};
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const SELECTED_TEXT_TIMEOUT: Duration = Duration::from_secs(5);
 const BROWSER_URL_TIMEOUT: Duration = Duration::from_secs(10);
+const UI_TREE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard caps even when a caller asks for more: an accessibility tree can be enormous and every
+/// node costs provider calls.
+const MAX_TREE_DEPTH: u32 = 16;
+const MAX_TREE_NODES: u32 = 4_000;
+const MAX_NODE_NAME_CHARS: usize = 512;
+const MAX_NODE_VALUE_CHARS: usize = 2_048;
 /// Chromium builds its accessibility tree on the first UI Automation query; give it three tries.
 const BROWSER_URL_ATTEMPTS: [(usize, u64); 3] = [(0, 0), (1, 200), (2, 400)];
 const MAX_VALUE_CHARS: usize = 8192;
@@ -68,6 +84,10 @@ enum Request {
         window: isize,
         reply: Sender<Result<Option<String>>>,
     },
+    UiTree {
+        request: UiTreeRequest,
+        reply: Sender<Result<UiNode>>,
+    },
 }
 
 impl Uia {
@@ -91,12 +111,20 @@ impl Uia {
         )
     }
 
-    fn request(
+    pub(crate) fn ui_tree(&self, request: UiTreeRequest) -> Result<UiNode> {
+        self.request(
+            |reply| Request::UiTree { request, reply },
+            UI_TREE_TIMEOUT,
+            "ui_tree",
+        )
+    }
+
+    fn request<T: Send + 'static>(
         &self,
-        make: impl FnOnce(Sender<Result<Option<String>>>) -> Request,
+        make: impl FnOnce(Sender<Result<T>>) -> Request,
         timeout: Duration,
         operation: &'static str,
-    ) -> Result<Option<String>> {
+    ) -> Result<T> {
         // Serialize callers so the timeout below starts when this request can actually run, not
         // while it waits behind another one. A wedged request still releases the gate after its
         // own timeout, when the caller resets the worker.
@@ -244,6 +272,11 @@ fn serve(automation: &IUIAutomation, request: Request) {
         Request::BrowserUrl { window, reply } => {
             let result = catch_unwind(AssertUnwindSafe(|| browser_url(automation, window)))
                 .unwrap_or_else(|_| Err(os("browser_url", "UI Automation panicked".into())));
+            let _ = reply.send(result);
+        }
+        Request::UiTree { request, reply } => {
+            let result = catch_unwind(AssertUnwindSafe(|| ui_tree(automation, request)))
+                .unwrap_or_else(|_| Err(os("ui_tree", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
     }
@@ -453,6 +486,190 @@ fn collect_candidates(
     candidates
 }
 
+// ---- UI tree ---------------------------------------------------------------------------
+
+/// Walk the foreground window's control view. The root is the window's element; children follow
+/// in tree order until `max_depth` or `max_nodes` stops the walk.
+fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest) -> Result<UiNode> {
+    let (max_depth, max_nodes) = tree_limits(&request);
+    // SAFETY: reads the process's foreground window; no state is changed.
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() {
+        return Ok(UiNode::default());
+    }
+    // SAFETY: reads the foreground window's element from a live client.
+    let root = unsafe { automation.ElementFromHandle(window) }.map_err(|error| {
+        os(
+            "ui_tree",
+            format!("could not open the foreground window: {error}"),
+        )
+    })?;
+    let display = crate::screen::window_monitor_rect(window);
+    // SAFETY: builds the control-view condition on a live client.
+    let condition = unsafe { automation.ControlViewCondition() }.map_err(|error| {
+        os(
+            "ui_tree",
+            format!("could not build the control view: {error}"),
+        )
+    })?;
+
+    let walk = Walk {
+        condition: &condition,
+        display,
+        max_depth,
+    };
+    let mut remaining = max_nodes.saturating_sub(1);
+    Ok(walk.node(&root, 0, &mut remaining))
+}
+
+/// The caps a caller asked for, clamped to what the driver is willing to spend.
+fn tree_limits(request: &UiTreeRequest) -> (u32, u32) {
+    (
+        request.max_depth.min(MAX_TREE_DEPTH),
+        request.max_nodes.clamp(1, MAX_TREE_NODES),
+    )
+}
+
+struct Walk<'a> {
+    condition: &'a IUIAutomationCondition,
+    display: Option<RECT>,
+    max_depth: u32,
+}
+
+impl Walk<'_> {
+    fn node(&self, element: &IUIAutomationElement, depth: u32, remaining: &mut u32) -> UiNode {
+        let mut node = node_from(element, self.display);
+        if depth >= self.max_depth || *remaining == 0 {
+            return node;
+        }
+        // SAFETY: reads the element's direct children; no state is changed.
+        let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, self.condition) }) else {
+            return node;
+        };
+        let count = unsafe { children.Length() }.unwrap_or(0);
+        for index in 0..count {
+            if *remaining == 0 {
+                break;
+            }
+            let Ok(child) = (unsafe { children.GetElement(index) }) else {
+                continue;
+            };
+            // Offscreen elements (virtualized lists, hidden menus) only add noise and cost.
+            if unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
+                continue;
+            }
+            *remaining -= 1;
+            node.children.push(self.node(&child, depth + 1, remaining));
+        }
+        node
+    }
+}
+
+fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
+    let control_type = unsafe { element.CurrentControlType() }
+        .map(|kind| kind.0)
+        .ok();
+    let (role, platform_role) = control_type
+        .map(classify)
+        .unwrap_or_else(|| (UiRole::Unknown, "Unknown".to_string()));
+    let name = non_empty(bounded(
+        &property(unsafe { element.CurrentName() }),
+        MAX_NODE_NAME_CHARS,
+    ));
+    // A password field never exposes its value, even if its provider offers ValuePattern.
+    let value = if role == UiRole::TextField && !is_password(element) {
+        non_empty(bounded(&read_value(element), MAX_NODE_VALUE_CHARS))
+    } else {
+        None
+    };
+    let bounds = display.and_then(|display| {
+        unsafe { element.CurrentBoundingRectangle() }
+            .ok()
+            .and_then(|rect| normalize_rect(rect, display))
+    });
+    UiNode {
+        role,
+        platform_role,
+        name,
+        value,
+        bounds,
+        focused: unsafe { element.CurrentHasKeyboardFocus() }
+            .is_ok_and(|focused| focused.as_bool()),
+        enabled: unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool()),
+        children: Vec::new(),
+    }
+}
+
+/// Map a UIA control type to the shared role and keep the platform's own name.
+fn classify(control_type: i32) -> (UiRole, String) {
+    match role_name(control_type) {
+        Some((role, name)) => (role, name.to_string()),
+        None => (UiRole::Unknown, format!("UIA {control_type}")),
+    }
+}
+
+fn role_name(control_type: i32) -> Option<(UiRole, &'static str)> {
+    Some(match control_type {
+        id if id == UIA_WindowControlTypeId.0 => (UiRole::Window, "Window"),
+        id if id == UIA_ButtonControlTypeId.0 => (UiRole::Button, "Button"),
+        id if id == UIA_SplitButtonControlTypeId.0 => (UiRole::Button, "SplitButton"),
+        id if id == UIA_EditControlTypeId.0 => (UiRole::TextField, "Edit"),
+        id if id == UIA_TextControlTypeId.0 => (UiRole::StaticText, "Text"),
+        id if id == UIA_ToolTipControlTypeId.0 => (UiRole::StaticText, "ToolTip"),
+        id if id == UIA_HyperlinkControlTypeId.0 => (UiRole::Link, "Hyperlink"),
+        id if id == UIA_ListControlTypeId.0 => (UiRole::List, "List"),
+        id if id == UIA_TreeControlTypeId.0 => (UiRole::List, "Tree"),
+        id if id == UIA_TableControlTypeId.0 => (UiRole::List, "Table"),
+        id if id == UIA_DataGridControlTypeId.0 => (UiRole::List, "DataGrid"),
+        id if id == UIA_ListItemControlTypeId.0 => (UiRole::ListItem, "ListItem"),
+        id if id == UIA_DataItemControlTypeId.0 => (UiRole::ListItem, "DataItem"),
+        id if id == UIA_TreeItemControlTypeId.0 => (UiRole::ListItem, "TreeItem"),
+        id if id == UIA_TabItemControlTypeId.0 => (UiRole::ListItem, "TabItem"),
+        id if id == UIA_MenuControlTypeId.0 => (UiRole::Menu, "Menu"),
+        id if id == UIA_MenuBarControlTypeId.0 => (UiRole::Menu, "MenuBar"),
+        id if id == UIA_MenuItemControlTypeId.0 => (UiRole::MenuItem, "MenuItem"),
+        id if id == UIA_CheckBoxControlTypeId.0 => (UiRole::CheckBox, "CheckBox"),
+        id if id == UIA_ImageControlTypeId.0 => (UiRole::Image, "Image"),
+        id if id == UIA_GroupControlTypeId.0 => (UiRole::Group, "Group"),
+        id if id == UIA_PaneControlTypeId.0 => (UiRole::Group, "Pane"),
+        id if id == UIA_CustomControlTypeId.0 => (UiRole::Group, "Custom"),
+        id if id == UIA_TabControlTypeId.0 => (UiRole::Group, "Tab"),
+        id if id == UIA_ToolBarControlTypeId.0 => (UiRole::Group, "ToolBar"),
+        id if id == UIA_DocumentControlTypeId.0 => (UiRole::Document, "Document"),
+        _ => return None,
+    })
+}
+
+/// Keep at most `max_chars` characters. Names and values go to a model eventually, so the cap
+/// counts characters, not UTF-8 bytes.
+fn bounded(text: &str, max_chars: usize) -> String {
+    text.trim().chars().take(max_chars).collect()
+}
+
+fn non_empty(text: String) -> Option<String> {
+    (!text.is_empty()).then_some(text)
+}
+
+/// Element bounds as fractions of the display, clamped so an element that straddles or leaves the
+/// monitor cannot report coordinates outside 0..=1.
+fn normalize_rect(rect: RECT, display: RECT) -> Option<Rect> {
+    let width = f64::from(display.right - display.left);
+    let height = f64::from(display.bottom - display.top);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let left = rect.left.clamp(display.left, display.right);
+    let top = rect.top.clamp(display.top, display.bottom);
+    let right = rect.right.clamp(display.left, display.right);
+    let bottom = rect.bottom.clamp(display.top, display.bottom);
+    Some(Rect {
+        x: f64::from(left - display.left) / width,
+        y: f64::from(top - display.top) / height,
+        width: (f64::from(right - left) / width).max(0.0),
+        height: (f64::from(bottom - top) / height).max(0.0),
+    })
+}
+
 fn read_value(element: &IUIAutomationElement) -> String {
     // SAFETY: reads the Edit's value; the address bar exposes it through ValuePattern.
     if let Ok(pattern) =
@@ -547,6 +764,118 @@ mod tests {
         // 16 KiB is not divisible by the three bytes of '中', so the last character is dropped.
         assert!(text.len() > MAX_SELECTED_BYTES - 4);
         assert!(text.chars().all(|character| character == '中'));
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn maps_common_control_types_to_roles() {
+        assert_eq!(classify(UIA_WindowControlTypeId.0).0, UiRole::Window);
+        assert_eq!(
+            classify(UIA_EditControlTypeId.0),
+            (UiRole::TextField, "Edit".to_string())
+        );
+        assert_eq!(classify(UIA_SplitButtonControlTypeId.0).0, UiRole::Button);
+        assert_eq!(classify(UIA_PaneControlTypeId.0).0, UiRole::Group);
+        assert_eq!(
+            classify(UIA_TabControlTypeId.0),
+            (UiRole::Group, "Tab".to_string())
+        );
+        assert_eq!(
+            classify(UIA_TabItemControlTypeId.0),
+            (UiRole::ListItem, "TabItem".to_string())
+        );
+        let (role, platform) = classify(31_337);
+        assert_eq!(role, UiRole::Unknown);
+        assert_eq!(platform, "UIA 31337");
+    }
+
+    #[test]
+    fn caps_node_text_by_characters() {
+        assert_eq!(bounded("  hello  ", MAX_NODE_NAME_CHARS), "hello");
+        let long = "中".repeat(MAX_NODE_NAME_CHARS + 50);
+        assert_eq!(
+            bounded(&long, MAX_NODE_NAME_CHARS).chars().count(),
+            MAX_NODE_NAME_CHARS
+        );
+        assert_eq!(non_empty(String::new()), None);
+        assert_eq!(non_empty("x".to_string()), Some("x".to_string()));
+    }
+
+    #[test]
+    fn normalizes_and_clamps_element_bounds() {
+        let display = rect(0, 0, 1920, 1080);
+        assert_eq!(
+            normalize_rect(rect(960, 540, 1440, 810), display),
+            Some(Rect {
+                x: 0.5,
+                y: 0.5,
+                width: 0.25,
+                height: 0.25,
+            })
+        );
+        // A monitor left of the primary uses negative virtual coordinates.
+        let left_monitor = rect(-1920, 0, 0, 1080);
+        assert_eq!(
+            normalize_rect(rect(-960, 540, 0, 1080), left_monitor),
+            Some(Rect {
+                x: 0.5,
+                y: 0.5,
+                width: 0.5,
+                height: 0.5,
+            })
+        );
+        // An element entirely outside the display does not produce negative coordinates.
+        assert_eq!(
+            normalize_rect(rect(-100, 10, -10, 20), display),
+            Some(Rect {
+                x: 0.0,
+                y: 10.0 / 1080.0,
+                width: 0.0,
+                height: 10.0 / 1080.0,
+            })
+        );
+        assert_eq!(normalize_rect(rect(0, 0, 100, 100), rect(0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn clamps_tree_limits() {
+        assert_eq!(tree_limits(&UiTreeRequest::default()), (12, 2_000));
+        assert_eq!(
+            tree_limits(&UiTreeRequest {
+                max_depth: 100,
+                max_nodes: 0,
+            }),
+            (MAX_TREE_DEPTH, 1)
+        );
+        assert_eq!(
+            tree_limits(&UiTreeRequest {
+                max_depth: 0,
+                max_nodes: u32::MAX,
+            }),
+            (0, MAX_TREE_NODES)
+        );
+    }
+
+    fn count_nodes(node: &UiNode) -> usize {
+        1 + node.children.iter().map(count_nodes).sum::<usize>()
+    }
+
+    #[test]
+    #[ignore = "needs an interactive desktop with a foreground window"]
+    fn ui_tree_live() {
+        let driver = crate::WindowsDriver::new();
+        let tree = driver.ui_tree(&UiTreeRequest::default()).expect("ui tree");
+        let count = count_nodes(&tree);
+        println!("ui_tree: {count} nodes, root {:?}", tree.role);
+        assert!(count > 0);
     }
 
     #[test]

@@ -39,9 +39,10 @@ screenshot so you can look at it.
 
 ## What to implement, in order
 
-The v0 ask flow needs only the first group. The global hotkey (#62) and the whole ask-flow
-capture are done; `ui_tree`, `perform` and `request_permission` remain stubs. Each stub in
-`crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API to start from.
+The v0 ask flow needs only the first group. The global hotkey (#62), the whole ask-flow capture
+and the read side of the UI tree (#102) are done; `perform` and `request_permission` remain
+stubs. Each stub in `crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API
+to start from.
 
 1. **Ask flow (parity with macOS v0)**
    - `focused_app`: **done** — `GetForegroundWindow` -> `GetWindowThreadProcessId` -> `OpenProcess`
@@ -64,8 +65,11 @@ capture are done; `ui_tree`, `perform` and `request_permission` remain stubs. Ea
    - `secret_get` / `secret_set` / `secret_delete`: **done** — Credential Manager, target
      `app.tweakie/<account>`. The round-trip test writes one temporary credential:
      `cargo test -p tweakie-driver-windows -- --ignored`.
-2. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action
-   ladder, #17), `permissions` / `request_permission` (only if a real block exists).
+2. **Tool API and actions** (not needed by the v0 ask flow)
+   - `ui_tree`: **done** (#102) — the foreground window's UI Automation tree, for the Tool API
+     (#6) and the UI-tree tier of the context compiler (#4). See the UI tree section below.
+   - `perform`: later — `SendInput` for the action ladder (#17).
+   - `permissions` / `request_permission`: only if a real block exists.
 
 ## UI Automation
 
@@ -94,6 +98,27 @@ worker handle to be dropped; the next call starts a fresh one.
   spawning threads without limit.
 - The live test needs a browser window. Pass `TWEAKIE_TEST_BROWSER_PID` to test one that is not
   focused: `cargo test -p tweakie-driver-windows -- --ignored browser_url_live`.
+
+### UI tree
+
+`ui_tree` runs on the same worker and reads the foreground window's element
+(`GetForegroundWindow` -> `ElementFromHandle`). It walks the control view's direct children per
+node (`ControlViewCondition` + `FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the
+real hierarchy instead of a flat list and stays bounded by `max_depth` / `max_nodes` (hard caps:
+16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
+only add noise and provider calls.
+
+Each node maps its UIA control type to a shared `UiRole` (the platform's own name stays in
+`platform_role`), reads `Name`, `IsEnabled` and `HasKeyboardFocus`, and a `ValuePattern` only for
+Edit controls. A password field never exposes its value. Bounds come from
+`CurrentBoundingRectangle`, are clamped to the monitor that contains the window, and are
+normalized to 0..=1 fractions like the cursor. Names are capped at 512 characters and values at
+2048.
+
+The root is whatever owns the foreground window, so call before showing Tweakie's own panel. A
+request that takes longer than 10 s times out like any other UIA request. `tweakie-probe
+--ui-tree` prints the tree with indentation, roles, names, bounds and values; a live test needs an
+interactive desktop: `cargo test -p tweakie-driver-windows -- --ignored ui_tree_live`.
 
 ## Windows Graphics Capture
 
