@@ -4387,6 +4387,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tweakie-usecase"
+version = "0.1.0"
+dependencies = [
+ "objc2-core-foundation",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tweakie-agent-bridge",
+ "tweakie-common",
+ "tweakie-contracts",
+ "tweakie-driver",
+ "tweakie-driver-macos",
+ "tweakie-recorder",
+ "tweakie-runtime",
+ "tweakie-tools",
+]
+
+[[package]]
 name = "typeid"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

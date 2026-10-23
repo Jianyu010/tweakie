@@ -1,0 +1,18 @@
+id = "paused-password"
+uc = "UC-005"
+title = "Nothing is recorded while a password field is up"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 3
+notes = """
+Needs a fixture window with a secure text field that takes focus (Secure Event Input on). Pass,
+deterministic only: no frame or event between the field taking focus and it closing; a snapshot
+while it is up carries the "recent activity paused" note; events before and after are present."""
+fixtures = ["../../fixtures/grocery-list.txt"]
+
+[setup]
+recent_activity = true

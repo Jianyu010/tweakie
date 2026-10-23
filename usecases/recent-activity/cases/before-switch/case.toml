@@ -1,0 +1,44 @@
+id = "before-switch"
+uc = "UC-003"
+title = "What was I looking at before I switched"
+tier = "nightly"
+status = "probation"
+differs_by = "route"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+
+[setup]
+recent_activity = true
+
+[[steps]]
+open = { app = "TextEdit", file = "../../fixtures/grocery-list.txt" }
+
+[[steps]]
+open = { app = "Preview", file = "../../../read-screen/fixtures/picture.png" }
+
+[[steps]]
+wait = 3.0
+
+[[steps]]
+front = "TextEdit"
+
+[[steps]]
+wait = 1.0
+
+[[steps]]
+ask = "what was I looking at just before this window?"
+
+[expect]
+front_app = "TextEdit"
+timeline_in_order = ["switched to Preview", "switched to TextEdit"]
+earlier_screens_at_least = 1
+last_earlier_screen = ["Preview", "before switching to TextEdit"]
+capture_issues = "none"
+history_clean = true
+
+[judge]
+required_facts = ["the earlier window was Preview", "it showed a red circle"]
+forbidden_claims = ["TextEdit was the only thing on screen"]
+min_score = 0.8

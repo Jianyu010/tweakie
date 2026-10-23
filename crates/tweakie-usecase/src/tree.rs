@@ -1,0 +1,372 @@
+//! The `usecases/` tree: `scenario.toml` and `case.toml` files (spec §3–§5), and which cases a
+//! run selects (§6.1). `scripts/ci_usecases.py` validates the same files offline; the runner reads
+//! them with the same rules, so an unknown key fails here too.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+pub const TIERS: [&str; 4] = ["nightly", "weekly", "biweekly", "manual"];
+
+/// Every field is read so `deny_unknown_fields` holds the same schema as `scripts/ci_usecases.py`;
+/// the runner itself uses only some of them.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioFile {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    pub family: String,
+    #[serde(default)]
+    pub feature_issue: Option<u64>,
+    pub owner: String,
+    pub status: String,
+    #[serde(default)]
+    pub retired_reason: Option<String>,
+    pub floor: String,
+    #[serde(default)]
+    pub floor_reason: Option<String>,
+}
+
+#[allow(dead_code)] // as ScenarioFile: parsed in full, used in part
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseFile {
+    pub id: String,
+    #[serde(default)]
+    pub uc: Option<String>,
+    pub title: String,
+    pub tier: String,
+    pub status: String,
+    #[serde(default)]
+    pub retired_reason: Option<String>,
+    #[serde(default)]
+    pub quarantine: Option<toml::Table>,
+    pub differs_by: String,
+    pub platforms: Vec<String>,
+    pub backends: Vec<String>,
+    #[serde(default = "three")]
+    pub repeats: u32,
+    pub budget_minutes: f64,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub fixtures: Vec<String>,
+    pub setup: Setup,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    #[serde(default)]
+    pub expect: Expect,
+    #[serde(default)]
+    pub judge: Option<Judge>,
+}
+
+fn three() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setup {
+    #[serde(default)]
+    pub recent_activity: bool,
+}
+
+/// One step; exactly one key each (spec §5.1).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    Open { app: String, file: String },
+    Front(String),
+    Wait(f64),
+    Ask(String),
+}
+
+/// Deterministic expectations (spec §7.1); every field is optional.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    pub front_app: Option<String>,
+    #[serde(default)]
+    pub timeline_in_order: Vec<String>,
+    pub earlier_screens_at_least: Option<usize>,
+    /// Substrings the newest earlier screen's label must contain: the window it shows, and the
+    /// switch it came before.
+    #[serde(default)]
+    pub last_earlier_screen: Vec<String>,
+    pub capture_issues: Option<String>,
+    pub screenshot: Option<bool>,
+    pub history_clean: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Judge {
+    pub required_facts: Vec<String>,
+    #[serde(default)]
+    pub forbidden_claims: Vec<String>,
+    pub min_score: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Case {
+    pub scenario: String,
+    pub dir: PathBuf,
+    pub file: CaseFile,
+    pub scenario_retired: bool,
+    /// SHA-256 over the case file, its scenario file and every file it names (spec §6.3).
+    pub hash: String,
+}
+
+impl Case {
+    pub fn id(&self) -> String {
+        format!("{}/{}", self.scenario, self.file.id)
+    }
+
+    pub fn runnable(&self) -> bool {
+        matches!(
+            self.file.status.as_str(),
+            "probation" | "active" | "quarantined"
+        )
+    }
+
+    /// Whether its verdict counts toward the run's (spec §12): only active cases.
+    pub fn counted(&self) -> bool {
+        self.file.status == "active"
+    }
+
+    pub fn question(&self) -> Option<&str> {
+        match self.file.steps.last() {
+            Some(Step::Ask(q)) => Some(q),
+            _ => None,
+        }
+    }
+}
+
+/// Every case under `root`, in path order.
+pub fn load(root: &Path) -> Result<Vec<Case>, String> {
+    let mut scenario_dirs: Vec<PathBuf> = read_dirs(root)?
+        .into_iter()
+        .filter(|d| d.join("scenario.toml").is_file())
+        .collect();
+    scenario_dirs.sort();
+    let mut cases = Vec::new();
+    for dir in scenario_dirs {
+        let scen_path = dir.join("scenario.toml");
+        let scen_text = read(&scen_path)?;
+        let scenario: ScenarioFile =
+            toml::from_str(&scen_text).map_err(|e| format!("{}: {e}", scen_path.display()))?;
+        let mut case_dirs: Vec<PathBuf> = read_dirs(&dir.join("cases"))?
+            .into_iter()
+            .filter(|d| d.join("case.toml").is_file())
+            .collect();
+        case_dirs.sort();
+        for case_dir in case_dirs {
+            let case_path = case_dir.join("case.toml");
+            let case_text = read(&case_path)?;
+            let file: CaseFile =
+                toml::from_str(&case_text).map_err(|e| format!("{}: {e}", case_path.display()))?;
+            let hash = case_hash(&case_dir, &case_text, &scen_text, &file)?;
+            cases.push(Case {
+                scenario: scenario.id.clone(),
+                dir: case_dir,
+                file,
+                scenario_retired: scenario.status == "retired",
+                hash,
+            });
+        }
+    }
+    Ok(cases)
+}
+
+fn read_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect())
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn case_hash(
+    dir: &Path,
+    case_text: &str,
+    scen_text: &str,
+    file: &CaseFile,
+) -> Result<String, String> {
+    let mut named: Vec<&str> = file.fixtures.iter().map(String::as_str).collect();
+    named.extend(file.steps.iter().filter_map(|s| match s {
+        Step::Open { file, .. } => Some(file.as_str()),
+        _ => None,
+    }));
+    named.sort_unstable();
+    named.dedup();
+    let mut h = Sha256::new();
+    h.update(case_text.as_bytes());
+    h.update(scen_text.as_bytes());
+    for name in named {
+        let bytes = fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        h.update(name.as_bytes());
+        h.update(&bytes);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Why a case is not run, or `None` when it is (spec §6.1). `backend` is the answering agent's
+/// label, or `None` for a run without an agent (which can still check a case's expectations).
+pub fn skip_reason(
+    case: &Case,
+    tier: &str,
+    platform: &str,
+    backend: Option<&str>,
+    named: &[String],
+) -> Option<String> {
+    let rank = |t: &str| TIERS.iter().position(|x| *x == t);
+    if case.scenario_retired || case.file.status == "retired" {
+        return Some("NOT_RUN (retired)".into());
+    }
+    if case.file.status == "documented" {
+        return Some("NOT_RUN (documented)".into());
+    }
+    if case.file.tier == "manual" {
+        return Some("NOT_RUN (manual)".into());
+    }
+    if named.is_empty() {
+        match (rank(&case.file.tier), rank(tier)) {
+            (Some(c), Some(r)) if c <= r => {}
+            _ => return Some("NOT_RUN (tier)".into()),
+        }
+    } else if !named.contains(&case.id()) {
+        return Some("NOT_RUN (not selected)".into());
+    }
+    if !case.file.platforms.iter().any(|p| p == platform) {
+        return Some(format!("BLOCKED (platform: {platform})"));
+    }
+    if let Some(b) = backend
+        && !case.file.backends.iter().any(|x| x == "any" || x == b)
+    {
+        return Some(format!("BLOCKED (backend: {b})"));
+    }
+    if !case.runnable() {
+        return Some(format!("NOT_RUN ({})", case.file.status));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_tree() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases")
+    }
+
+    #[test]
+    fn the_repo_tree_loads_with_the_runner_rules() {
+        let cases = load(&repo_tree()).expect("the usecases/ tree parses");
+        let ids: Vec<String> = cases.iter().map(Case::id).collect();
+        for id in [
+            "read-screen/picture-subject",
+            "recent-activity/before-switch",
+            "recent-activity/clicked-away",
+        ] {
+            assert!(ids.contains(&id.to_string()), "{id} missing from {ids:?}");
+        }
+        for case in cases.iter().filter(|c| c.runnable()) {
+            assert!(case.question().is_some(), "{} ends with an ask", case.id());
+            assert_eq!(case.hash.len(), 64);
+        }
+    }
+
+    #[test]
+    fn selection_follows_tier_status_platform_and_backend() {
+        let cases = load(&repo_tree()).unwrap();
+        let get = |id: &str| cases.iter().find(|c| c.id() == id).unwrap();
+        let none: Vec<String> = Vec::new();
+        let why =
+            |id: &str, tier: &str, platform: &str, backend: Option<&str>, named: &[String]| {
+                skip_reason(get(id), tier, platform, backend, named)
+            };
+        let before = "recent-activity/before-switch";
+        assert_eq!(
+            why(before, "nightly", "macos", Some("claude-code"), &none),
+            None
+        );
+        assert_eq!(why(before, "nightly", "macos", None, &none), None);
+        assert_eq!(
+            why(before, "nightly", "windows", None, &none).as_deref(),
+            Some("BLOCKED (platform: windows)")
+        );
+        assert_eq!(
+            why(
+                "recent-activity/paused-password",
+                "weekly",
+                "macos",
+                None,
+                &none
+            )
+            .as_deref(),
+            Some("NOT_RUN (documented)")
+        );
+        let only = vec!["read-screen/picture-subject".to_string()];
+        assert_eq!(
+            why(
+                "recent-activity/clicked-away",
+                "nightly",
+                "macos",
+                None,
+                &only
+            )
+            .as_deref(),
+            Some("NOT_RUN (not selected)")
+        );
+    }
+
+    #[test]
+    fn steps_parse_one_key_each() {
+        let case: CaseFile = toml::from_str(
+            r#"
+            id = "x"
+            title = "x"
+            tier = "nightly"
+            status = "probation"
+            differs_by = "route"
+            platforms = ["macos"]
+            backends = ["any"]
+            budget_minutes = 1
+            [setup]
+            [[steps]]
+            open = { app = "Preview", file = "a.png" }
+            [[steps]]
+            wait = 2.5
+            [[steps]]
+            front = "Finder"
+            [[steps]]
+            ask = "what?"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            case.steps,
+            [
+                Step::Open {
+                    app: "Preview".into(),
+                    file: "a.png".into()
+                },
+                Step::Wait(2.5),
+                Step::Front("Finder".into()),
+                Step::Ask("what?".into()),
+            ]
+        );
+        assert_eq!(case.repeats, 3);
+    }
+}

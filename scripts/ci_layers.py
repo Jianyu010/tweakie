@@ -50,6 +50,7 @@ LAYERS: dict[str, int] = {
     # L5 edges
     "tweakie-app": 5,
     "tweakie-probe": 5,
+    "tweakie-usecase": 5,
     "tweakie-mcp-server": 5,
 }
 

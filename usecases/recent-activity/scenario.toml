@@ -1,0 +1,11 @@
+id = "recent-activity"
+title = "An ask knows what the user did just before it"
+goal = """
+With recent activity on, an ask carries what the user did in the moments before the hotkey (the
+windows they left, clicks, scrolls) as a timeline and earlier screens, keeps none of it in
+history, and records nothing while a password field is up (ADR-0003)."""
+family = "recent-activity"
+feature_issue = 100
+owner = "@Jianyu010"
+status = "active"
+floor = "nightly"

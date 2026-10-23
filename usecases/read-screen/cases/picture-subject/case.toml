@@ -1,0 +1,32 @@
+id = "picture-subject"
+uc = "UC-001"
+title = "What is in this picture"
+tier = "nightly"
+status = "probation"
+differs_by = "route"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+
+[setup]
+recent_activity = false
+
+[[steps]]
+open = { app = "Preview", file = "../../fixtures/picture.png" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+ask = "what's in this picture?"
+
+[expect]
+front_app = "Preview"
+capture_issues = "none"
+screenshot = true
+
+[judge]
+required_facts = ["a large red circle"]
+forbidden_claims = ["a person, an animal or a landscape is shown"]
+min_score = 0.8
