@@ -262,10 +262,12 @@ comes from the author (§10, ADR-0005).
   its head; when only the review is missing it dispatches it, and the sweep re-runs a review run
   that left none (at most 3 attempts); `merge` (`scripts/ci_merge.py`) merges every eligible
   green PR, oldest first, pinned to its head. It merges with `TWEAKIE_MERGE_TOKEN` when that
-  secret is set, else the workflow token. Either merges PRs that change `.github/workflows/` (#42 was merged with the
-  workflow token), but a merge with the workflow token starts no push workflows, so without the
-  secret `main` gets no CI run for the merges the bot makes (#48). The
-  repository variable `MERGER=dry-run` makes it only print its steps.
+  secret is set, else the workflow token. A merge with the workflow token starts no push
+  workflows, so without the secret `main` gets no CI run for the merges the bot makes (#48), and
+  it cannot be counted on for a PR that changes `.github/workflows/`: it merged #42, but GitHub
+  refused #66 (403, no `workflows` permission). A refused merge is commented once and a person
+  merges it while `merge-gate` is green (#98). The repository variable `MERGER=dry-run` makes it
+  only print its steps.
 - `gate-tick.yml` — dispatches the sweep (`gate-queue.yml` without `pr`) every 15 minutes from
   the `tweakie-tick` runner, because GitHub fires the `*/15` schedule only every few hours (#92).
   One run ticks for 4 hours, then dispatches its successor; an hourly schedule keeps a run waiting
@@ -288,6 +290,7 @@ comes from the author (§10, ADR-0005).
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
 | merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
 | merge-gate failure | a tier-1 run on the head ended without success | push a fix, or fix the PR body for `hygiene`; the workflow's next run on the head replaces the failed one |
+| merger: 403, no `workflows` permission | the PR changes `.github/workflows/` and `TWEAKIE_MERGE_TOKEN` is not set | a person merges it while `merge-gate` is green, or set the secret |
 
 ## 10. Git, PRs, decisions
 
