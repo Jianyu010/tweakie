@@ -218,23 +218,28 @@ make hygiene      # PR rules for the current branch's PR (needs gh)
 Workflows run on self-hosted runners on hp-laptop (GitHub hosted runners are billing-blocked):
 `tweakie-gate` (`hp-laptop-tweakie-gate-1`..`-4`) runs PR code (`ci.yml`, `rust.yml`,
 `hygiene.yml`), and the trusted `tweakie-merge` runners run only jobs that hold write tokens and
-never run PR code: the gate and merger (`gate.yml`, `gate-queue.yml`, ADR-0002) and the label
-bots (`auto-label.yml`, `label-lint.yml`); the trusted `tweakie-tick` runner runs only
-`gate-tick.yml`; and the `opencode-review` runner runs PPMA's
-tool-less OpenCode reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so
-platform evidence comes from the author (§10, ADR-0005).
+never run PR code: the gate and merger (`gate.yml`, `gate-queue.yml`, ADR-0002), the label
+bots (`auto-label.yml`, `label-lint.yml`) and `protect-issues.yml`; the trusted `tweakie-tick`
+runner runs only `gate-tick.yml`; and the `opencode-review` runner runs PPMA's tool-less OpenCode
+reviewer on a PR's diff (ADR-0005). None has a Swift toolchain or Windows, so platform evidence
+comes from the author (§10, ADR-0005).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`
   (the scripts tests and the layer and facade check).
 - `rust.yml` — on PRs and pushes that touch `Cargo.*` or `crates/**`: `cargo fmt --check`, clippy
   with `-D warnings` and `cargo test` on Linux (without `tweakie-app`, which needs GTK there), and
   clippy for the Windows and macOS targets (type-check only; `tweakie-app` only for Windows).
-- `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue and a Conventional Commit
-  title. Reproduce locally with `make hygiene`.
+- `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue, a Conventional Commit
+  title, and no closing keyword on a protected issue (`.github/protected-issues.txt` on the base,
+  e.g. #81; a PR's copy can only add to it, and a missing or broken list fails).
+  Reproduce locally with `make hygiene`.
 - `label-lint.yml` — issue labels must meet `LABELING.md` (>=1 `type/*` and `source/*`, exactly
   one `priority/*`); a violation adds `status/triage`.
 - `auto-label.yml` — labels a new issue with the model gateway; repository variable
   `AUTOLABEL_MODE=off` disables it.
+- `protect-issues.yml` — reopens a protected issue (`.github/protected-issues.txt` on `main`)
+  that closes anyway, and comments on who or what closed it; a sweep, dispatched hourly by
+  `gate-tick.yml`, catches closes that fire no event (one made with the workflow token).
 - `gate.yml` — `pull_request_target`, one `guard` job running `main`'s `scripts/ci_gate.py`: it
   posts the `merge-gate` commit status pending on a new PR, on new commits and on a base change,
   and re-judges the automatic route on a draft conversion, a ready-for-review or a `pr/hold`
@@ -260,8 +265,9 @@ platform evidence comes from the author (§10, ADR-0005).
 - `gate-tick.yml` — dispatches the sweep (`gate-queue.yml` without `pr`) every 15 minutes from
   the `tweakie-tick` runner, because GitHub fires the `*/15` schedule only every few hours (#92).
   One run ticks for 4 hours, then dispatches its successor; an hourly schedule keeps a run waiting
-  to take over a chain that dies. Two failed dispatches in a row turn the run red. If PRs wait long
-  for `merge-gate`, check that a `Gate tick` run is in progress and green.
+  to take over a chain that dies. Two failed dispatches in a row turn the run red. Every fourth
+  tick it also dispatches `protect-issues.yml`'s sweep (a failure there only warns). If PRs wait
+  long for `merge-gate`, check that a `Gate tick` run is in progress and green.
 
 | Step | Fails when | Fix |
 |---|---|---|
@@ -273,6 +279,7 @@ platform evidence comes from the author (§10, ADR-0005).
 | rust: test | a Rust test fails | fix it; `cargo test --workspace` |
 | hygiene: issue link | the PR body has no `Closes #n` | edit the PR body |
 | hygiene: title | the title is not a Conventional Commit | edit the title |
+| hygiene: protected issue | the title or body says `Closes`/`Fixes`/`Resolves` (any form) on a protected issue such as #81, or links only protected issues, or drops one from the list | write `Refs #81` instead, and add `Closes #n` for the PR's own issue; to drop one on purpose, write `Unprotect #n` in the body |
 | label lint | a required label axis is missing | add the label |
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
 | merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
