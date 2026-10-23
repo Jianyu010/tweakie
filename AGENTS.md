@@ -244,9 +244,11 @@ platform evidence comes from the author (§10, ADR-0005).
   1 passed on a member's PR (never on drafts, red PRs, or PRs changing only `docs/` outside
   `docs/adr/`). It posts a COMMENT review with a verdict and numbered findings (ADR-0005).
 - `gate-queue.yml` — the `revoke`, `auto` and `merge` jobs that follow a tier-1 run, plus a
-  15-minute sweep and a dispatch from `main` (with `pr`: that PR; without: the sweep). `revoke` fails `merge-gate` after a tier-1 run ends
-  without success; `auto` posts success when every required tier-1 check (`check,hygiene`) passed
-  on the head, the OpenCode review of the head is clean and each finding it left open is
+  15-minute sweep and a dispatch from `main` (with `pr`: that PR; without: the sweep). `revoke`
+  fails `merge-gate` after a tier-1 run ends without success, unless a newer passing run of that
+  workflow on the head replaced it; `auto` posts success when the latest run of each workflow of every
+  required tier-1 check (`check,hygiene`) passed on the head, the OpenCode review of the head is
+  clean and each finding it left open is
   answered, the PR is not a draft, has no `pr/hold`, does not conflict and no other open PR shares
   its head; when only the review is missing it dispatches it, and the sweep re-runs a review run
   that left none (at most 3 attempts); `merge` (`scripts/ci_merge.py`) merges every eligible
@@ -274,7 +276,7 @@ platform evidence comes from the author (§10, ADR-0005).
 | label lint | a required label axis is missing | add the label |
 | merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
 | merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
-| merge-gate failure | a tier-1 run on the head ended without success | push a fix; the next run resets it |
+| merge-gate failure | a tier-1 run on the head ended without success | push a fix, or fix the PR body for `hygiene`; the workflow's next run on the head replaces the failed one |
 
 ## 10. Git, PRs, decisions
 

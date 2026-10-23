@@ -96,6 +96,8 @@ REVIEW_CLEAN = "**Verdict: ✅ no blocking findings.**"
 # Authors whose PRs the gate dispatches the review for (the reviewer's own rule in PPMA).
 TRUSTED_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 TIER1_CONCLUDED = re.compile(r"`[^`]+` concluded ")  # tier1_problems' failed-run wording
+# The end of every tier-1 failure the gate posts (revoke's, and guard's on a base change).
+TIER1_FAILED = "; fix it and push"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 
 
@@ -199,9 +201,37 @@ class GitHub:
         )
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
-        """Every check run on ``sha``."""
+        """Every check run on ``sha``, each tagged with its ``workflow`` when it is known.
+
+        A check run names only its check suite; the head's workflow runs map a suite to the
+        workflow file and the event that ran it (a ``push`` and a ``pull_request`` run of one file
+        are separate workflows). A re-run attempt keeps its run's check suite. If the workflow
+        runs cannot be read, runs stay untagged and tier 1 counts every one.
+        """
         data = self.call("GET", f"/commits/{sha}/check-runs?per_page=100&filter=latest")
-        return list(data.get("check_runs", []))
+        runs = list(data.get("check_runs", []))
+        try:
+            listed = self.workflow_runs(sha)
+        except (urllib.error.URLError, TimeoutError) as exc:  # HTTPError is one; BudgetSpent not
+            print(f"::warning::workflow runs of {sha} unreadable ({exc}); every run counts")
+            listed = []
+        workflows = {
+            run.get("check_suite_id"): (
+                f"{run['path']} {run.get('event') or ''}".strip(),
+                run.get("id"),
+            )
+            for run in listed
+            if run.get("path")
+        }
+        tagged = []
+        for run in runs:
+            workflow, run_id = workflows.get((run.get("check_suite") or {}).get("id"), (None, None))
+            tagged.append({**run, "workflow": workflow, "workflow_run_id": run_id})
+        return tagged
+
+    def workflow_runs(self, sha: str) -> list[dict[str, Any]]:
+        """Every Actions workflow run on head ``sha``."""
+        return self.pages(f"/actions/runs?head_sha={sha}", key="workflow_runs", limit=5)
 
     def pages(self, path: str, key: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         """Every item of a paginated list (``key`` when the list sits inside an object)."""
@@ -378,20 +408,18 @@ class GitHub:
 def tier1_problems(runs: list[dict[str, Any]], required: list[str]) -> list[str]:
     """Which required tier-1 checks have not passed (missing, running, or not successful).
 
-    Every run of a required name must be completed and successful. A PR can carry several runs
-    with one name (``check`` comes from both ``ci.yml`` and ``rust.yml``), so keeping only the
-    latest per name would let one workflow's passing ``check`` hide the other's failure. A run
-    that concluded ``skipped`` carries no verdict (the jobs skip drafts, and a PR keeps those runs
-    after it is marked ready), and neither does a ``cancelled`` run superseded by concurrency, so
-    both are left out; at least one other run of the name must exist.
+    The latest run of each (workflow, name) must be completed and successful. A PR can carry
+    several runs with one name (``check`` comes from both ``ci.yml`` and ``rust.yml``), so keeping
+    only the latest per name would let one workflow's passing ``check`` hide the other's failure.
+    A newer run of the same workflow replaces its earlier one (``hygiene.yml`` re-runs when the PR
+    body is edited); a run whose workflow is unknown replaces nothing. A run that concluded
+    ``skipped`` carries no verdict (the jobs skip drafts, and a PR keeps those runs after it is
+    marked ready), and neither does a ``cancelled`` run superseded by concurrency, so both are
+    left out; at least one other run of the name must exist.
     """
     problems = []
     for name in required:
-        matching = [
-            run
-            for run in runs
-            if run.get("name") == name and run.get("conclusion") not in NO_VERDICT
-        ]
+        matching = latest_runs(runs, name)
         if not matching:
             problems.append(f"`{name}` has not run on this commit")
             continue
@@ -403,6 +431,32 @@ def tier1_problems(runs: list[dict[str, Any]], required: list[str]) -> list[str]
         if failed:
             problems.append(f"`{name}` concluded {failed[0].get('conclusion')}")
     return problems
+
+
+def latest_runs(runs: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+    """The latest run of ``name`` from each workflow, leaving out runs with no verdict.
+
+    A run whose workflow is unknown is its own group, so it is always kept.
+    """
+    latest: dict[Any, dict[str, Any]] = {}
+    for i, run in enumerate(runs):
+        if run.get("name") != name or run.get("conclusion") in NO_VERDICT:
+            continue
+        key = run.get("workflow") or ("unknown", i)
+        if key not in latest or _started(run) >= _started(latest[key]):
+            latest[key] = run
+    return list(latest.values())
+
+
+def _started(run: dict[str, Any]) -> tuple[int, bool, str, int]:
+    """How recent a check run is: its workflow run first, as ``revoke`` orders them.
+
+    Workflow runs are numbered in the order they were created, whenever their jobs started.
+    Within one workflow run (or without one), a run that has not started (queued, no
+    ``started_at``) is newer than every run that has, and the check run's id breaks a tie.
+    """
+    started = str(run.get("started_at") or "")
+    return int(run.get("workflow_run_id") or 0), not started, started, int(run.get("id") or 0)
 
 
 def ready_problems(
@@ -681,7 +735,9 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     since = gh.base_changed_at(number)
     runs = gh.check_runs(sha)
     if since and any(
-        r.get("name") in required and str(r.get("started_at") or "") < since for r in runs
+        r.get("started_at") and str(r["started_at"]) < since
+        for n in required
+        for r in latest_runs(runs, n)
     ):
         return ["tier 1 ran before the PR's base changed; push to run it again"]
     problems = tier1_problems(runs, required)
@@ -843,7 +899,7 @@ SWEEP_SLOT_S = 900  # the schedule's interval; the starting PR moves on by one e
 
 
 def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP_BUDGET_S) -> None:
-    """Re-evaluate every open PR whose ``merge-gate`` the automatic route posted.
+    """Re-evaluate every open PR whose ``merge-gate`` the automatic route or a tier-1 failure set.
 
     A PR comment or a thread change that runs no trusted main code still needs a fallback, so a
     scheduled sweep catches it. The sweep never waits for ``mergeable``, starts no PR after
@@ -863,11 +919,25 @@ def sweep(gh: GitHub, required: list[str], run_url: str, budget_s: float = SWEEP
             if time.monotonic() >= start + budget_s:
                 print(f"auto: sweep budget spent; {len(pulls) - index} PR(s) left over")
                 return
-            if LABEL in {label["name"] for label in pull.get("labels", [])}:
-                continue  # the maintainer route's gate; its events re-judge it
-            description = gh.gate_description(pull["head"]["sha"])
-            if description == AUTO_SUCCESS or description.startswith(AUTO_PENDING):
-                auto(gh, int(pull["number"]), required, run_url, wait=False)
+            sha = pull["head"]["sha"]
+            ready = LABEL in {label["name"] for label in pull.get("labels", [])}
+            description = gh.gate_description(sha)
+            # A tier-1 failure posted while the head's workflow runs could not be read may have
+            # been superseded since: it is re-judged once no tier-1 workflow's latest run failed
+            # (on either route; the maintainer route's other gates are left to its events).
+            failure = description.endswith(TIER1_FAILED) or (
+                ready
+                and description.startswith(OVERRIDE_PENDING)
+                and TIER1_CONCLUDED.match(description.removeprefix(OVERRIDE_PENDING))
+            )
+            if failure:
+                if tier1_workflow_failed(gh, sha):
+                    continue
+            elif ready or not (
+                description == AUTO_SUCCESS or description.startswith(AUTO_PENDING)
+            ):
+                continue
+            auto(gh, int(pull["number"]), required, run_url, wait=False)
     except BudgetSpent as spent:
         print(f"auto: sweep time is up before {spent}; #{pull['number']} and later left over")
     finally:
@@ -951,7 +1021,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
             # check is complete before revoke runs, so reading it now puts the failure back on top.
             failed = [p for p in tier1_problems(gh.check_runs(sha), required) if "concluded" in p]
             if failed:
-                gh.status(sha, "failure", f"{failed[0]}; fix it and push", run_url)
+                gh.status(sha, "failure", f"{failed[0]}{TIER1_FAILED}", run_url)
         return False
     if action in ("synchronize", "reopened"):
         gh.status(sha, "pending", WAITING)
@@ -985,18 +1055,72 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
     return False
 
 
-def revoke(gh: GitHub, sha: str, workflow: str, conclusion: str, run_url: str) -> None:
-    """Reset ``merge-gate`` on ``sha`` while a tier-1 run there runs or after it failed."""
+def revoke(
+    gh: GitHub, sha: str, workflow: str, conclusion: str, run_url: str, run_id: int = 0
+) -> None:
+    """Reset ``merge-gate`` on ``sha`` while a tier-1 run there runs or after it failed.
+
+    A failed run (``run_id``) that a newer passing run of the same workflow and event on ``sha``
+    has replaced is left alone: tier 1 judges the newer one, and ``auto`` may already have posted
+    success. If the runs cannot be read, the failure stands.
+    """
     if conclusion == "success" or conclusion in NO_VERDICT:
         return
     if conclusion == "in_progress":
         gh.status(sha, "pending", f"{workflow} is running again")
         return
+    if run_id and _superseded(gh, sha, run_id):
+        print(f"revoke: run {run_id} of {workflow} is superseded on {sha}; gate left as it is")
+        return
     gh.status(
         sha,
         "failure",
-        f"{workflow} concluded {conclusion}; fix it and push",
+        f"{workflow} concluded {conclusion}{TIER1_FAILED}",
         run_url,
+    )
+
+
+def tier1_workflow_failed(gh: GitHub, sha: str) -> bool:
+    """Whether the latest ``pull_request`` run of some workflow on ``sha`` has not passed.
+
+    These are the runs ``revoke`` reacts to; their conclusion covers every job, also one outside
+    the required checks, and a workflow that failed to start. Runs that carry no verdict are left
+    out. A latest run still queued or running counts as not passed: it has no verdict yet, and
+    its success re-judges the gate anyway. True when the runs cannot be read.
+    """
+    try:
+        runs = gh.workflow_runs(sha)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"::warning::workflow runs of {sha} unreadable ({exc}); the failure stands")
+        return True
+    latest: dict[Any, dict[str, Any]] = {}
+    for run in runs:
+        if run.get("event") != "pull_request" or run.get("conclusion") in NO_VERDICT:
+            continue
+        key = run.get("path")
+        if key not in latest or int(run.get("id") or 0) > int(latest[key].get("id") or 0):
+            latest[key] = run
+    return any(run.get("conclusion") != "success" for run in latest.values())
+
+
+def _superseded(gh: GitHub, sha: str, run_id: int) -> bool:
+    """Whether a newer run of the same workflow and event as run ``run_id`` exists on ``sha``.
+
+    Only a newer run that passed counts. One that was cancelled or skipped carries no verdict
+    (tier 1 leaves it out too), and one still running may yet be: the failure stands until it
+    passes, and its success re-judges the gate.
+    """
+    try:
+        runs = gh.workflow_runs(sha)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"::warning::workflow runs of {sha} unreadable ({exc}); the failure stands")
+        return False
+    mine = next((r for r in runs if r.get("id") == run_id), None)
+    return mine is not None and any(
+        int(r.get("id") or 0) > run_id
+        and r.get("conclusion") == "success"
+        and (r.get("path"), r.get("event")) == (mine.get("path"), mine.get("event"))
+        for r in runs
     )
 
 
@@ -1013,6 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
     rev.add_argument("--sha", required=True)
     rev.add_argument("--workflow", required=True)
     rev.add_argument("--conclusion", required=True)
+    rev.add_argument("--run-id", type=int, default=0, help="the workflow run that ended")
     args = parser.parse_args(argv)
     gh = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
@@ -1035,7 +1160,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             parser.error("auto needs --pr or --sha")
         return 0
-    revoke(gh, args.sha, args.workflow, args.conclusion, run_url)
+    revoke(gh, args.sha, args.workflow, args.conclusion, run_url, args.run_id)
     return 0
 
 

@@ -123,6 +123,8 @@ class FakeGitHub(GitHub):
         self.removed = 0
         self.comments: list[str] = []
         self.runs: list[dict[str, Any]] = list(GREEN)
+        self.workflow_run_list: list[dict[str, Any]] = []
+        self.workflow_run_fail = False
         self.heads = [7]
         self.posted: list[tuple[str, str, str]] = []
         self.base_changed = ""
@@ -192,6 +194,11 @@ class FakeGitHub(GitHub):
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
         return self.runs
+
+    def workflow_runs(self, sha: str) -> list[dict[str, Any]]:
+        if self.workflow_run_fail:
+            raise urllib.error.HTTPError("x", 500, "boom", Message(), None)
+        return self.workflow_run_list
 
     def open_pulls_with_head(self, sha: str) -> list[int]:
         return self.heads
@@ -357,6 +364,114 @@ def test_cancelled_runs_carry_no_verdict() -> None:
     ]
 
 
+def test_a_rerun_of_the_same_workflow_replaces_its_earlier_run() -> None:
+    """Editing the PR body re-runs hygiene.yml on the same head; its pass replaces the failure."""
+    hygiene = {**GREEN[1], "workflow": ".github/workflows/hygiene.yml"}
+    failed = {**hygiene, "id": 1, "conclusion": "failure", "started_at": "1"}
+    passed = {**hygiene, "id": 2, "started_at": "2"}
+    assert tier1_problems([GREEN[0], failed, passed], REQUIRED) == []
+    assert tier1_problems([GREEN[0], passed, failed], REQUIRED) == []
+    # The other way round, the latest run's failure stands.
+    later_failure = {**failed, "id": 3, "started_at": "3"}
+    assert tier1_problems([GREEN[0], passed, later_failure], REQUIRED) == [
+        "`hygiene` concluded failure"
+    ]
+    # A latest run that is running blocks until it ends.
+    running = {**hygiene, "id": 4, "status": "in_progress", "conclusion": None, "started_at": "4"}
+    assert tier1_problems([GREEN[0], failed, running], REQUIRED) == [
+        "`hygiene` is still in_progress"
+    ]
+
+
+def test_the_newer_workflow_run_wins_whenever_its_job_started() -> None:
+    """Tier 1 orders a workflow's runs as revoke does: by workflow run, not by job start."""
+    hygiene = {**GREEN[1], "workflow": "hygiene.yml pull_request"}
+    older = {**hygiene, "workflow_run_id": 10, "conclusion": "failure", "started_at": "5"}
+    newer = {**hygiene, "workflow_run_id": 11, "started_at": "4"}  # its job started first
+    assert tier1_problems([GREEN[0], older, newer], REQUIRED) == []
+
+
+def test_a_queued_rerun_is_the_latest() -> None:
+    """A queued run has no ``started_at`` yet; it must not lose to the older run it replaces."""
+    hygiene = {**GREEN[1], "workflow": "hygiene.yml pull_request"}
+    passed = {**hygiene, "id": 1, "started_at": "2026-10-22T16:00:00Z"}
+    queued = {**hygiene, "id": 2, "status": "queued", "conclusion": None, "started_at": None}
+    assert tier1_problems([GREEN[0], passed, queued], REQUIRED) == ["`hygiene` is still queued"]
+    assert tier1_problems([GREEN[0], queued, passed], REQUIRED) == ["`hygiene` is still queued"]
+
+
+def test_a_queued_run_after_a_base_change_is_not_stale() -> None:
+    gh = FakeGitHub()
+    gh.base_changed = "2"
+    queued = {**GREEN[1], "status": "queued", "conclusion": None, "started_at": None}
+    gh.runs = [{**GREEN[0], "started_at": "3"}, queued]
+    assert _reason(gh).endswith("`hygiene` is still queued")
+
+
+def test_a_newer_run_of_one_workflow_does_not_hide_another_workflows_failure() -> None:
+    """``check`` from rust.yml failed; a later ``check`` from ci.yml passing must not clear it."""
+    rust = {**GREEN[0], "workflow": ".github/workflows/rust.yml", "conclusion": "failure"}
+    ci = {**GREEN[0], "workflow": ".github/workflows/ci.yml", "started_at": "2"}
+    assert tier1_problems([rust, ci, GREEN[1]], REQUIRED) == ["`check` concluded failure"]
+
+
+def test_runs_of_an_unknown_workflow_all_count() -> None:
+    """Without the workflow (its lookup failed), no run replaces another: every one must pass."""
+    failed = {**GREEN[1], "id": 1, "conclusion": "failure", "started_at": "1"}
+    passed = {**GREEN[1], "id": 2, "started_at": "2"}
+    assert tier1_problems([GREEN[0], failed, passed], REQUIRED) == [
+        "`hygiene` concluded failure"
+    ]
+
+
+def test_check_runs_are_tagged_with_their_workflow(capsys: pytest.CaptureFixture[str]) -> None:
+    """The check suite of each run maps to the workflow run, whose path names the workflow."""
+
+    class Api(GitHub):
+        def __init__(self, runs_fail: bool | Exception = False) -> None:
+            super().__init__("o/r", "t")
+            self.runs_fail = runs_fail
+
+        def call(self, method: str, path: str, body: Any = None) -> Any:
+            if path.startswith(f"/commits/{SHA}/check-runs"):
+                return {
+                    "check_runs": [
+                        {"name": "hygiene", "check_suite": {"id": 5}},
+                        {"name": "other", "check_suite": {"id": 6}},
+                    ]
+                }
+            if path.startswith(f"/actions/runs?head_sha={SHA}"):
+                if "page=1" not in path:
+                    return {"workflow_runs": []}
+                if isinstance(self.runs_fail, Exception):
+                    raise self.runs_fail
+                if self.runs_fail:
+                    raise urllib.error.HTTPError(path, 500, "boom", Message(), None)
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 9,
+                            "check_suite_id": 5,
+                            "path": ".github/workflows/hygiene.yml",
+                            "event": "pull_request",
+                        }
+                    ]
+                }
+            raise AssertionError(path)
+
+    runs = Api().check_runs(SHA)
+    assert [r.get("workflow") for r in runs] == [".github/workflows/hygiene.yml pull_request", None]
+    assert [r.get("workflow_run_id") for r in runs] == [9, None]
+    assert [r.get("workflow") for r in Api(runs_fail=True).check_runs(SHA)] == [None, None]
+    assert "every run counts" in capsys.readouterr().out
+    # A network failure (not only an HTTP error) also leaves the runs untagged.
+    for exc in (urllib.error.URLError("reset"), TimeoutError("slow")):
+        assert [r.get("workflow") for r in Api(runs_fail=exc).check_runs(SHA)] == [None, None]
+    # The sweep's budget still stops the job.
+    with pytest.raises(BudgetSpent):
+        Api(runs_fail=BudgetSpent("GET /actions/runs")).check_runs(SHA)
+
+
 def test_a_missing_check_is_a_problem() -> None:
     assert tier1_problems([GREEN[0]], REQUIRED) == ["`hygiene` has not run on this commit"]
 
@@ -408,6 +523,39 @@ def test_hold_draft_and_conflicts_close_the_route() -> None:
     assert _state(gh) == "pending"
 
 
+def test_revoke_skips_a_run_a_newer_run_of_its_workflow_replaced() -> None:
+    """An old failed run finishing after its re-run must not re-fail the gate auto greened."""
+    hygiene = {"path": ".github/workflows/hygiene.yml", "event": "pull_request"}
+    done = {"status": "completed", "conclusion": "success"}
+    gh = FakeGitHub()
+    gh.workflow_run_list = [{**hygiene, "id": 10}, {**hygiene, "id": 11, **done}]
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+    assert gh.posted == []
+    # The newest run's failure stands, and so does one from another workflow or trigger.
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
+    gh.workflow_run_list += [{**hygiene, "id": 12, "event": "push"}]
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
+    assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
+    # Only a newer run that passed replaces the failure: one that was cancelled or skipped carries
+    # no verdict, and one still running may yet be cancelled (its success re-greens the gate).
+    gh = FakeGitHub()
+    for later in ("cancelled", "skipped", "failure", None):
+        gh.posted.clear()
+        gh.workflow_run_list = [
+            {**hygiene, "id": 10},
+            {**hygiene, "id": 11, "status": "completed" if later else "in_progress",
+             "conclusion": later},
+        ]
+        revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+        assert len(gh.posted) == 1, later
+    # Without the runs (a failed lookup, or no run id) the failure stands: fail closed.
+    gh = FakeGitHub()
+    gh.workflow_run_fail = True
+    revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=10)
+    revoke(gh, SHA, "PR hygiene", "failure", "run")
+    assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
+
+
 def test_a_failed_tier1_leaves_the_gate_to_revoke_and_a_running_one_waits() -> None:
     gh = FakeGitHub()
     gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
@@ -446,6 +594,34 @@ def test_a_base_change_makes_earlier_evidence_stale() -> None:
     assert "before the PR's base changed" in _reason(gh)
     gh = FakeGitHub()
     gh.base_changed = "0"
+    assert _state(gh) == "success"
+
+
+def test_a_rerun_after_a_base_change_clears_the_stale_evidence() -> None:
+    """Re-running each workflow on the head counts, though the earlier runs stay listed.
+
+    The review is a separate rule: one submitted before the base change is stale until the
+    review runs again.
+    """
+    gh = FakeGitHub()
+    gh.base_changed = "2026-10-20T04:10:00Z"  # after REVIEWED_AT
+    old = [
+        {**run, "workflow": f"{run['name']}.yml", "id": 1, "started_at": "2026-10-20T03:00:00Z"}
+        for run in GREEN
+    ]
+    new = [{**run, "started_at": "2026-10-20T04:20:00Z", "id": 2} for run in old]
+    gh.runs = old
+    assert "before the PR's base changed" in _reason(gh)
+    gh.runs = old + new
+    assert "predates the PR's base change" in _reason(gh)
+    gh.review_list = [{**REVIEW, "submitted_at": "2026-10-20T04:30:00Z"}]
+    gh.review_run_list = [{**REVIEW_RUN, "created_at": "2026-10-20T04:24:00Z"}]
+    gh.review_job_of = {
+        11: [
+            {**REVIEW_JOB, "started_at": "2026-10-20T04:25:00Z", "completed_at": "2026-10-20T04:31:00Z"}
+        ]
+    }
+    gh.posted.clear()
     assert _state(gh) == "success"
 
 
@@ -604,6 +780,79 @@ def test_the_sweep_re_checks_only_what_the_automatic_route_posted() -> None:
     gh.gates[SHA] = AUTO_PENDING + "a problem solved since"
     sweep(gh, REQUIRED, "run")  # nothing is wrong now
     assert gh.posted[-1][1] == "success"
+
+
+def test_the_sweep_re_checks_a_tier1_failure() -> None:
+    """A failure posted while the runs could not be read must not stick once tier 1 passes."""
+    for failed in ("PR hygiene concluded failure; fix it and push",  # revoke
+                   "`hygiene` concluded failure; fix it and push"):  # guard, on a base change
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        sweep(gh, REQUIRED, "run")
+        assert gh.posted[-1][1] == "success"
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        gh.runs = [GREEN[0], {**GREEN[1], "conclusion": "failure"}]
+        sweep(gh, REQUIRED, "run")
+        assert gh.posted == []  # still failing: the failure stays
+
+
+def test_the_sweep_keeps_a_tier1_failure_no_required_check_shows() -> None:
+    """A workflow whose latest run failed keeps the gate failed, whatever its check runs say."""
+    hygiene = {"path": ".github/workflows/hygiene.yml", "event": "pull_request"}
+    rust = {"path": ".github/workflows/rust.yml", "event": "pull_request"}
+    failed = "Rust concluded startup_failure; fix it and push"
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [{**rust, "id": 3, "status": "completed", "conclusion": "startup_failure"}]
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+    # Superseded by a run of the same workflow that passed: re-judged. One still queued or
+    # running has no verdict yet, so the failure stays until it passes.
+    for later, posted in (({"status": "completed", "conclusion": "success"}, True),
+                          ({"status": "in_progress", "conclusion": None}, False),
+                          ({"status": "queued"}, False)):
+        gh = FakeGitHub()
+        gh.gates[SHA] = failed
+        gh.workflow_run_list = [
+            {**rust, "id": 3, "status": "completed", "conclusion": "failure"},
+            {**rust, "id": 4, **later},
+            {**hygiene, "id": 5, "status": "completed", "conclusion": "success"},
+        ]
+        sweep(gh, REQUIRED, "run")
+        assert (gh.posted[-1][1] == "success" if posted else gh.posted == []), later
+    # A cancelled newer run supersedes nothing; unreadable runs keep the failure.
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [
+        {**rust, "id": 3, "status": "completed", "conclusion": "failure"},
+        {**rust, "id": 4, "status": "completed", "conclusion": "cancelled"},
+    ]
+    sweep(gh, REQUIRED, "run")
+    gh.workflow_run_fail = True
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
+    # The Gate's own pull_request_target runs are not tier 1.
+    gh = FakeGitHub()
+    gh.gates[SHA] = failed
+    gh.workflow_run_list = [
+        {"path": ".github/workflows/gate.yml", "event": "pull_request_target", "id": 6,
+         "status": "completed", "conclusion": "failure"},
+    ]
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][1] == "success"
+
+
+def test_the_sweep_re_checks_a_ready_prs_tier1_failure() -> None:
+    """The maintainer route stuck on a tier-1 failure that a re-run cleared is re-judged too."""
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.gates[SHA] = f"`{LABEL}`: `hygiene` concluded failure"
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted[-1][1:] == ("success", OVERRIDE_SUCCESS)
+    gh = FakeGitHub({"labels": [{"name": LABEL}]})
+    gh.gates[SHA] = f"`{LABEL}`: only a maintainer may add it"  # its events re-judge the rest
+    sweep(gh, REQUIRED, "run")
+    assert gh.posted == []
 
 
 def test_the_sweep_leaves_an_uncomputed_mergeable_for_the_next_sweep() -> None:

@@ -152,8 +152,9 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
 
     A green ``merge-gate`` reads as ``pending`` while a ``required`` tier-1 check on the head is
     running again or did not pass: ``revoke`` only reacts to a run that ended without success.
-    ``checks`` reads the check runs (the workflow's token, which has ``checks: read``; the merge
-    token is not granted the Checks permission); ``gh`` when not given.
+    ``checks`` reads the check runs and their workflows (the workflow's token, which has
+    ``checks: read`` and ``actions: read``; the merge token is not granted the Checks
+    permission); ``gh`` when not given.
     """
     checks = checks or gh
     pulls: list[Pull] = []
