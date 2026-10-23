@@ -196,16 +196,16 @@ fn numbers(file: &CaseFile) -> Result<(), String> {
     if !(file.budget_minutes.is_finite() && file.budget_minutes > 0.0) {
         return Err("`budget_minutes` must be a positive number".into());
     }
-    if let Some(j) = &file.judge {
-        if !(j.min_score.is_finite() && j.min_score > 0.0 && j.min_score <= 1.0) {
-            return Err("`judge.min_score` must be in (0, 1]".into());
-        }
+    if let Some(j) = &file.judge
+        && !(j.min_score.is_finite() && j.min_score > 0.0 && j.min_score <= 1.0)
+    {
+        return Err("`judge.min_score` must be in (0, 1]".into());
     }
     for (i, step) in file.steps.iter().enumerate() {
-        if let Step::Wait(s) = step {
-            if !(s.is_finite() && *s > 0.0 && *s <= 30.0) {
-                return Err(format!("step {}: `wait` must be in (0, 30] seconds", i + 1));
-            }
+        if let Step::Wait(s) = step
+            && !(s.is_finite() && *s > 0.0 && *s <= 30.0)
+        {
+            return Err(format!("step {}: `wait` must be in (0, 30] seconds", i + 1));
         }
     }
     Ok(())
@@ -277,10 +277,10 @@ pub fn skip_reason(
     if !case.file.platforms.iter().any(|p| p == platform) {
         return Some(format!("BLOCKED (platform: {platform})"));
     }
-    if let Some(b) = backend {
-        if !case.file.backends.iter().any(|x| x == "any" || x == b) {
-            return Some(format!("BLOCKED (backend: {b})"));
-        }
+    if let Some(b) = backend
+        && !case.file.backends.iter().any(|x| x == "any" || x == b)
+    {
+        return Some(format!("BLOCKED (backend: {b})"));
     }
     if !case.runnable() {
         return Some(format!("NOT_RUN ({})", case.file.status));
