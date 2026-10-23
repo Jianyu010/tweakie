@@ -96,7 +96,7 @@ Paste the probe output into the PR (redact anything private on your screen). If 
 `OsDriver` trait, update the macOS stub and the `FakeDriver` in `tweakie-tools` (`src/sensors.rs`)
 in the same PR.
 
-### What CI proves, and what only the probe proves
+### What CI proves, and what needs a Windows machine
 
 CI runs on a Linux runner (`rust.yml`), so it never runs Windows code.
 
@@ -105,15 +105,16 @@ CI runs on a Linux runner (`rust.yml`), so it never runs Windows code.
 | The Windows code type-checks and is clippy-clean | `cargo clippy --target x86_64-pc-windows-msvc` |
 | Every crate, binary (`tweakie-probe.exe`, `tweakie.exe`) and test binary links against the MSVC CRT and Windows SDK import libraries | `cargo xwin build` and `cargo xwin test --no-run` (#65) |
 
-| Needs the `tweakie-probe` run on a real Windows machine | Why |
-|---|---|
-| Any driver method returns the right thing | nothing Windows runs in CI: no Wine on the runner |
-| Windows unit tests pass | the test binaries are linked, not run |
-| The app's icon and manifest | the runner has no resource compiler, so `tweakie.exe` links without them |
-| A dependency that compiles C or C++ | the runner has no `clang-cl`; such a dependency fails the link step until one is added |
+| Needs a real Windows machine | How | Why CI cannot |
+|---|---|---|
+| Driver methods return the right thing | `cargo run -p tweakie-probe`, output pasted into the PR | nothing Windows runs in CI: no Wine on the runner |
+| Windows unit tests pass | `cargo test --workspace` | the test binaries are linked, not run |
+| The app shows its icon and manifest | a native `cargo build -p tweakie-app` (it runs the resource compiler) | the runner has no resource compiler, so `tweakie.exe` links without them |
+| A dependency that compiles C or C++ builds | any native build | the runner has no `clang-cl`; such a dependency fails the link step until one is added |
 
-So a PR that touches `crates/tweakie-driver-windows` still pastes the probe output: the link
-step catches a missing import library or a broken test binary, not wrong behavior.
+So a PR that touches `crates/tweakie-driver-windows` still runs the tests and pastes the probe
+output (see "Before opening a PR"): the link step catches a missing import library or a broken
+test binary, not wrong behavior.
 
 Contributors on macOS or Linux can type-check the Windows crate too, and link it with
 [cargo-xwin](https://github.com/rust-cross/cargo-xwin) (it needs `lld-link`; a symlink to the
