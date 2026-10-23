@@ -85,7 +85,12 @@ pub(crate) fn choose_url(candidates: &[Candidate], window: Rect) -> Option<Strin
 }
 
 fn score(candidate: &Candidate, window: Rect) -> Option<i32> {
-    if candidate.value.trim().is_empty() || !url_like(&candidate.value) || !has_hint(candidate) {
+    // A locale-independent automation id/class is required; a localized Name alone could be a
+    // page form field labelled "URL". The name still adds a small bonus below.
+    if candidate.value.trim().is_empty()
+        || !is_url_like(&candidate.value)
+        || !has_id_hint(candidate)
+    {
         return None;
     }
 
@@ -109,11 +114,15 @@ fn score(candidate: &Candidate, window: Rect) -> Option<i32> {
     Some(score)
 }
 
-/// A locale-independent hint from the control's automation id or class name.
+/// A locale-independent hint from a control's automation id or class name. `uia` uses this to
+/// discard page fields before they consume the candidate budget.
+pub(crate) fn has_id_hint_text(automation_id: &str, class_name: &str) -> bool {
+    contains_hint(&automation_id.to_ascii_lowercase())
+        || contains_hint(&class_name.to_ascii_lowercase())
+}
+
 fn has_id_hint(candidate: &Candidate) -> bool {
-    let id = candidate.automation_id.to_ascii_lowercase();
-    let class = candidate.class_name.to_ascii_lowercase();
-    contains_hint(&id) || contains_hint(&class)
+    has_id_hint_text(&candidate.automation_id, &candidate.class_name)
 }
 
 /// A best-effort hint from the (localized) accessible name.
@@ -124,10 +133,6 @@ fn has_name_hint(candidate: &Candidate) -> bool {
         || name.contains("search or enter")
         || name.contains("enter address")
         || name.contains("search with")
-}
-
-fn has_hint(candidate: &Candidate) -> bool {
-    has_id_hint(candidate) || has_name_hint(candidate)
 }
 
 fn contains_hint(value: &str) -> bool {
@@ -152,8 +157,9 @@ fn has_scheme(value: &str) -> bool {
     SCHEMES.iter().any(|scheme| value.starts_with(scheme))
 }
 
-/// Whether a value looks like a URL or bare host rather than a search phrase.
-fn url_like(value: &str) -> bool {
+/// Whether a value looks like a URL or bare host rather than a search phrase. `uia` uses this to
+/// keep page fields out of the candidate budget.
+pub(crate) fn is_url_like(value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() || value.chars().any(char::is_whitespace) {
         return false;
@@ -238,10 +244,10 @@ mod tests {
             "LOCALHOST:5173",
             "127.0.0.1:8080",
         ] {
-            assert!(url_like(value), "{value}");
+            assert!(is_url_like(value), "{value}");
         }
         for value in ["hello world", "hello", "how to build a rust app", ""] {
-            assert!(!url_like(value), "{value}");
+            assert!(!is_url_like(value), "{value}");
         }
     }
 
@@ -295,6 +301,13 @@ mod tests {
     #[test]
     fn rejects_a_url_in_a_page_field_without_a_hint() {
         let page = candidate("https://example.com", "some-page-field");
+        assert_eq!(choose_url(&[page], window()), None);
+    }
+
+    #[test]
+    fn rejects_a_name_only_page_field() {
+        let mut page = candidate("https://example.com", "");
+        page.name = "URL".into();
         assert_eq!(choose_url(&[page], window()), None);
     }
 
