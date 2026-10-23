@@ -11,7 +11,7 @@ implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5
 | `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
 | `crates/tweakie-contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
 | `crates/tweakie-tools` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
-| `crates/tweakie-driver-windows` | `WindowsDriver`: focused app, cursor, UI Automation selection and browser URL, Credential Manager secrets and the global hotkey implemented; screenshot still a stub | Windows devs |
+| `crates/tweakie-driver-windows` | `WindowsDriver`: the full ask-flow capture (focused app, cursor, selection, browser URL, screenshot), Credential Manager secrets and the global hotkey | Windows devs |
 | `crates/tweakie-driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
 | `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
 
@@ -39,9 +39,10 @@ screenshot so you can look at it.
 
 ## What to implement, in order
 
-The v0 ask flow needs only the first group. The global hotkey (#62), focused app, cursor,
-selection and browser URL are done; screenshot is still stubbed. Each stub in
-`crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API to start from.
+The v0 ask flow needs only the first group. The global hotkey (#62), the whole ask-flow capture
+and the read side of the UI tree (#102) are done; `perform` and `request_permission` remain
+stubs. Each stub in `crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API
+to start from.
 
 1. **Ask flow (parity with macOS v0)**
    - `focused_app`: **done** — `GetForegroundWindow` -> `GetWindowThreadProcessId` -> `OpenProcess`
@@ -51,11 +52,11 @@ selection and browser URL are done; screenshot is still stubbed. Each stub in
      `ApplicationFrameHost.exe` resolve to the child process. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
-   - `screenshot`: Windows.Graphics.Capture of that monitor, Tweakie's windows excluded, long
-     edge at most 1568 px, JPEG.
+   - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows excluded,
+     long edge at most 1568 px, JPEG. See the Windows Graphics Capture section below.
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
-     -> `GetSelection` -> `GetText(-1)`. No pattern or no selection is `Ok(None)`; the driver never
-     sends Ctrl+C or touches the clipboard.
+     -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. Password fields, no pattern or no
+     selection are `Ok(None)`; the driver never sends Ctrl+C or touches the clipboard.
    - `browser_url`: **done** — UI Automation address bar of Chromium browsers
      (Chrome/Chromium/Edge/Brave/Vivaldi/Arc) and Firefox. Non-browsers return `Ok(None)` before
      UI Automation starts. See the UI Automation section below.
@@ -64,15 +65,19 @@ selection and browser URL are done; screenshot is still stubbed. Each stub in
    - `secret_get` / `secret_set` / `secret_delete`: **done** — Credential Manager, target
      `app.tweakie/<account>`. The round-trip test writes one temporary credential:
      `cargo test -p tweakie-driver-windows -- --ignored`.
-2. **Recent activity (ADR-0003)**, optional; both default to `Unsupported`, and the Recorder runs
-   without them:
-   - `watch_input`: a listen-only low-level mouse hook (`SetWindowsHookExW(WH_MOUSE_LL)`) on its
-     own thread; report presses and scrolls, never keys, and name the element under a click with
-     UI Automation `ElementFromPoint` off the hook thread.
-   - `capture_pause`: `ScreenLocked` while the session is locked (`WTSRegisterSessionNotification`);
-     there is no Secure Input equivalent to read.
-3. **Later**: `ui_tree` (UIA tree for the Tool API, #6), `perform` (`SendInput`, the action
-   ladder, #17), `permissions` / `request_permission` (only if a real block exists).
+2. **Tool API and actions** (not needed by the v0 ask flow)
+   - `ui_tree`: **done** (#102) — the foreground window's UI Automation tree, for the Tool API
+     (#6) and the UI-tree tier of the context compiler (#4). See the UI tree section below.
+   - `perform`: later — `SendInput` for the action ladder (#17).
+   - `permissions` / `request_permission`: only if a real block exists.
+3. **Recent activity (ADR-0003)**; both default to `Unsupported`:
+   - `capture_pause`: needed before the Recorder records on Windows. Without it the Recorder
+     fails closed and records nothing. Report `ScreenLocked` while the session is locked
+     (`WTSRegisterSessionNotification`); there is no Secure Input equivalent to read.
+   - `watch_input`: optional (without it there are no clicks or scrolls). A listen-only low-level
+     mouse hook (`SetWindowsHookExW(WH_MOUSE_LL)`) on its own thread; report presses and scrolls
+     with the time they happened, never keys, and name the element under a click with UI
+     Automation `ElementFromPoint` off the hook thread.
 
 ## UI Automation
 
@@ -101,6 +106,48 @@ worker handle to be dropped; the next call starts a fresh one.
   spawning threads without limit.
 - The live test needs a browser window. Pass `TWEAKIE_TEST_BROWSER_PID` to test one that is not
   focused: `cargo test -p tweakie-driver-windows -- --ignored browser_url_live`.
+
+### UI tree
+
+`ui_tree` runs on the same worker and reads the foreground window's element
+(`GetForegroundWindow` -> `ElementFromHandle`). It walks the control view's direct children per
+node (`ControlViewCondition` + `FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the
+real hierarchy instead of a flat list and stays bounded by `max_depth` / `max_nodes` (hard caps:
+16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
+only add noise and provider calls. The walk also stops after 8 s, before the 10 s caller timeout,
+so a slow provider yields a partial tree instead of an error and releases the worker; each node
+inspects at most the remaining node budget plus 256 offscreen or unreadable children, so one very
+wide node cannot cause thousands of cross-process calls.
+
+Each node maps its UIA control type to a shared `UiRole` (the platform's own name stays in
+`platform_role`), reads `Name`, `IsEnabled` and `HasKeyboardFocus`, and a `ValuePattern` only for
+Edit controls. A password field never exposes its value. Bounds come from
+`CurrentBoundingRectangle`, are clamped to the monitor that contains the window, and are
+normalized to 0..=1 fractions like the cursor. Names are capped at 512 characters and values at
+2048.
+
+The root is whatever owns the foreground window, so call before showing Tweakie's own panel. An
+empty bounding rectangle (a provider that does not report geometry) is `None`, not a position at
+the monitor's corner. `tweakie-probe --ui-tree` prints the tree with indentation, roles, names,
+bounds and values; a live test needs an interactive desktop: `cargo test -p
+tweakie-driver-windows -- --ignored ui_tree_live`.
+
+## Windows Graphics Capture
+
+`screenshot.rs` creates the item with `IGraphicsCaptureItemInterop::CreateForMonitor`, a
+`Direct3D11CaptureFramePool::CreateFreeThreaded` (no dispatcher queue, so any thread can capture),
+polls `TryGetNextFrame` for up to 2 s, copies the texture to a staging texture, converts BGRA to
+RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG at quality 80.
+
+- The D3D11 device is hardware first with a WARP fallback. `E_ACCESSDENIED` maps to
+  `PermissionDenied(ScreenCapture)`; other failures are short `Os` notes.
+- Tweakie's visible top-level windows get `WDA_EXCLUDEFROMCAPTURE` before the capture. That needs
+  Windows 10 2004 or later and is best effort; the ask flow also captures before showing the panel.
+  There is no DXGI Desktop Duplication fallback.
+- `SetIsCursorCaptureEnabled` and `SetIsBorderRequired(false)` are best effort: older builds do not
+  implement the border setter.
+- Live check: `cargo test -p tweakie-driver-windows -- --ignored screenshot_live` prints the JPEG
+  size and dimensions without saving the image.
 
 ## Rules every driver follows
 

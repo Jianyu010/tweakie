@@ -57,8 +57,8 @@ TWEAKIE_LIVE=1 swift test --filter ClaudeCodeLiveTests   # real call via your Cl
 The Rust workspace at the repo root (`Cargo.toml`, `crates/`) is the start of the
 cross-platform core (issue #11): one `OsDriver` trait with a macOS and a Windows
 implementation, and shared logic above it. The macOS driver is ported from the Swift v0; the
-Windows driver has secret storage, the global hotkey, the focused app, the cursor and UI
-Automation context, with screenshots still to come.
+Windows driver covers the ask flow: secret storage, the global hotkey, the focused app, the
+cursor, UI Automation context and screenshots.
 The Swift app above stays until the Rust app has replaced it. Windows contributors: start with
 [docs/windows-driver.md](docs/windows-driver.md).
 
@@ -85,8 +85,8 @@ probes the endpoint's models listing with the values currently in the form (and 
 saved key) without saving anything, so a wrong URL or key is visible before asking a question.
 The model backends (Anthropic Messages API, any OpenAI-compatible chat-completions endpoint,
 Claude Code headless) live in `tweakie-agent-bridge` and the conversation history in
-`tweakie-store`; history is the same `history.json` the Swift app writes. While parts of capture
-are still missing on Windows, the panel shows what could not be captured; the global hotkey and the
+`tweakie-store`; history is the same `history.json` the Swift app writes. Where a platform is
+missing part of capture, the panel shows what could not be captured; the global hotkey and the
 tray's "Ask Tweakie" item work on both platforms. API keys are stored through the driver's secret
 storage (macOS Keychain, Windows Credential Manager); `ANTHROPIC_API_KEY`, Claude Code's
 `ANTHROPIC_AUTH_TOKEN` and `OPENAI_API_KEY` are development fallbacks when nothing is saved.

@@ -1,9 +1,9 @@
 //! Windows implementation of [`tweakie_driver::OsDriver`] (issue #5).
 //!
-//! Implemented today: the focused app and cursor, UI Automation selection and browser URL, the
-//! global hotkey (`hotkey`) and Credential Manager secrets (`credential`). `screenshot`,
-//! `ui_tree`, `perform` and `request_permission` still return [`DriverError::Unsupported`]; the
-//! comments below name the Windows API to start from.
+//! Implemented today: the focused app and cursor, UI Automation selection, browser URL and the
+//! UI tree, Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`) and Credential
+//! Manager secrets (`credential`). `perform` and `request_permission` still return
+//! [`DriverError::Unsupported`]; the comments below name the Windows API to start from.
 //!
 //! Any thread may call any method. UI Automation runs on its own COM worker thread, WinRT is
 //! initialized per capture call, and the process switches to per-monitor DPI awareness v2 once.
@@ -19,6 +19,7 @@ mod credential;
 mod hotkey;
 mod process;
 mod screen;
+mod screenshot;
 mod uia;
 
 use tweakie_driver::{
@@ -99,20 +100,15 @@ impl OsDriver for WindowsDriver {
         screen::cursor()
     }
 
-    // Windows.Graphics.Capture: IGraphicsCaptureItemInterop::CreateForMonitor ->
-    // Direct3D11CaptureFramePool, one frame. Exclude Tweakie's windows by calling
-    // SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) on them when they are created.
-    // Fallback: DXGI Desktop Duplication. Scale to max_dimension, encode JPEG (quality ~0.8,
-    // as v0) with WIC or an image crate.
-    fn screenshot(&self, _request: &ScreenshotRequest) -> Result<Screenshot> {
-        Err(todo("screenshot"))
+    fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
+        screenshot::screenshot(request)
     }
 
-    // UIA from the foreground window's element (ElementFromHandle) with a cache request and
-    // the ControlView walker; map UIA control types to UiRole. Run UIA on a dedicated
-    // MTA thread so calls from any thread work.
-    fn ui_tree(&self, _request: &UiTreeRequest) -> Result<UiNode> {
-        Err(todo("ui_tree"))
+    // UIA from the foreground window's element (ElementFromHandle), then the ControlView's direct
+    // children per node; UIA control types map to UiRole. Runs on the shared MTA worker, so every
+    // caller thread may use it.
+    fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
+        self.uia.ui_tree(*request)
     }
 
     // SendInput for mouse and keyboard (KEYEVENTF_UNICODE for TypeText). Not needed for the
