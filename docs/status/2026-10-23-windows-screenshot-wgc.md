@@ -1,4 +1,4 @@
-- 2026-10-22 — **Windows screenshot (#75)**: the Windows driver captures the monitor under the
+- 2026-10-23 — **Windows screenshot (#75)**: the Windows driver captures the monitor under the
   cursor with Windows.Graphics.Capture through a free-threaded `Direct3D11CaptureFramePool`,
   copies the frame to a staging texture, converts BGRA to RGB, scales the long edge to at most
   1568 px and encodes JPEG at quality 0.8. Tweakie's own windows are excluded with
