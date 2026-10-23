@@ -98,6 +98,7 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
+  $("record-prompt").hidden = !s.recordActivity;
   $("recent-activity").hidden = !s.recordSupported;
   $("claude-code").hidden = s.agent !== "claude-code";
   $("api").hidden = !isApiAgent(s.agent);

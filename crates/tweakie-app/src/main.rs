@@ -116,11 +116,20 @@ impl App {
         if on && !self.can_record() {
             return Err("Recent activity is not available on this platform yet.".into());
         }
-        let before = std::mem::replace(&mut lock(&self.settings).record_activity, on);
+        let before = {
+            let mut settings = lock(&self.settings);
+            let before = (settings.record_activity, settings.record_notice_shown);
+            settings.record_activity = on;
+            settings.record_notice_shown |= on;
+            before
+        };
         if let Err(e) = self.save_settings() {
             // Not saved: keep what was on before, and put the tray item back if the click
             // already toggled it.
-            lock(&self.settings).record_activity = before;
+            {
+                let mut settings = lock(&self.settings);
+                (settings.record_activity, settings.record_notice_shown) = before;
+            }
             self.apply_recording(app);
             return Err(e);
         }
@@ -171,7 +180,7 @@ impl App {
         }
         if let Some(tray) = app.tray_by_id(TRAY) {
             let tooltip = if on {
-                "Tweakie: recording recent activity (memory only)"
+                "Tweakie: recording recent activity (memory only). Click Allow when macOS asks about screen access."
             } else {
                 "Tweakie"
             };
@@ -431,7 +440,15 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "ask" => ask(app.clone()),
             "record" => {
                 let state = app.state::<App>();
-                let on = !lock(&state.settings).record_activity;
+                let (on, first) = {
+                    let settings = lock(&state.settings);
+                    (!settings.record_activity, !settings.record_notice_shown)
+                };
+                // The first time, show Settings before recording starts, so its note on the
+                // macOS screen-access prompt is on screen when that prompt appears.
+                if on && first && state.can_record() {
+                    open_settings(app);
+                }
                 if let Err(e) = state.set_recording(app, on) {
                     eprintln!("tweakie: {e}");
                 }

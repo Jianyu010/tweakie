@@ -17,6 +17,9 @@ pub struct Settings {
     pub hotkey: HotKeyPreset,
     /// Keep the in-memory buffer of recent activity (ADR-0003). Off until the user turns it on.
     pub record_activity: bool,
+    /// Set once recent activity has been turned on, so the tray opens Settings (and its note on
+    /// the macOS screen-access prompt) only the first time.
+    pub record_notice_shown: bool,
 }
 
 impl Settings {
@@ -116,6 +119,7 @@ mod tests {
             },
             hotkey: HotKeyPreset::OptBacktick,
             record_activity: true,
+            record_notice_shown: true,
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -135,6 +139,10 @@ mod tests {
         assert!(
             !settings.record_activity,
             "recent activity is off unless turned on"
+        );
+        assert!(
+            !settings.record_notice_shown,
+            "the tray explains the macOS prompt the first time recording is turned on"
         );
     }
 
