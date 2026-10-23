@@ -31,13 +31,11 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "--screenshot" => screenshot_path = args.next(),
             "--ui-tree" => show_tree = true,
-            "--attention" => attention = args.next().and_then(|s| s.parse().ok()),
-            _ => {
-                eprintln!(
-                    "usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--attention <seconds>]"
-                );
-                return ExitCode::from(2);
-            }
+            "--attention" => match args.next().and_then(|s| s.parse().ok()) {
+                Some(secs) => attention = Some(secs),
+                None => return usage(),
+            },
+            _ => return usage(),
         }
     }
 
@@ -91,6 +89,11 @@ fn main() -> ExitCode {
         println!("screenshot written to {path}");
     }
     ExitCode::SUCCESS
+}
+
+fn usage() -> ExitCode {
+    eprintln!("usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--attention <seconds>]");
+    ExitCode::from(2)
 }
 
 /// Print one node per line, indented by depth; returns the number of nodes printed.
