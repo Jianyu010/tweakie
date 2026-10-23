@@ -135,16 +135,16 @@ impl DenseRing {
             return Vec::new();
         };
         let newest = self.newest_per_display();
+        let stays = |f: &Frame| f.at >= cutoff || newest.get(&f.display) == Some(&f.at);
+        // Only the tied frames are copied; the rest stay in place or are dropped.
         let mut tied = Vec::new();
-        let mut kept = VecDeque::with_capacity(self.frames.len());
-        let frames = std::mem::take(&mut self.frames);
-        for (i, f) in frames.iter().enumerate() {
-            if f.at >= cutoff || newest.get(&f.display) == Some(&f.at) {
-                kept.push_back(f.clone());
+        for (i, f) in self.frames.iter().enumerate() {
+            if stays(f) {
                 continue;
             }
             // Not its display's newest, so a later frame of that display exists.
-            let next = frames
+            let next = self
+                .frames
                 .iter()
                 .skip(i + 1)
                 .find(|g| g.display == f.display)
@@ -153,7 +153,7 @@ impl DenseRing {
                 tied.push(f.clone());
             }
         }
-        self.frames = kept;
+        self.frames.retain(|f| stays(f));
         tied
     }
 

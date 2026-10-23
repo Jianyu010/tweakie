@@ -179,9 +179,12 @@ fn wait(for_: Duration) {
     let started = std::time::Instant::now();
     // SAFETY: reading an immutable framework constant.
     let mode = unsafe { kCFRunLoopDefaultMode };
-    while started.elapsed() < for_ {
-        let left = (for_ - started.elapsed()).as_secs_f64().min(0.05);
-        CFRunLoop::run_in_mode(mode, left, false);
+    loop {
+        let left = for_.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        CFRunLoop::run_in_mode(mode, left.as_secs_f64().min(0.05), false);
     }
 }
 
