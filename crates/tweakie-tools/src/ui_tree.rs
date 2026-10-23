@@ -181,18 +181,15 @@ fn quoted(text: &str, cap: usize) -> String {
     let mut clipped = false;
     for character in text.chars() {
         let mut buffer = [0; 4];
-        let escaped = character.encode_utf8(&mut buffer).escape_debug();
-        for character in escaped {
-            if emitted == cap {
-                clipped = true;
-                break;
-            }
-            out.push(character);
-            emitted += 1;
-        }
-        if clipped {
+        let escaped: String = character.encode_utf8(&mut buffer).escape_debug().collect();
+        let width = escaped.chars().count();
+        // A source character's escape is atomic: never emit `\u{1` without its `b}`.
+        if emitted + width > cap {
+            clipped = true;
             break;
         }
+        out.push_str(&escaped);
+        emitted += width;
     }
     if clipped {
         out.push('…');
@@ -294,6 +291,18 @@ mod tests {
             quoted.chars().count()
         );
         assert!(quoted.ends_with("…\""), "{quoted}");
+        // Every escape before the ellipsis is complete: each is `\u{1b}` (six characters).
+        let body = quoted
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix("…\""))
+            .expect("quoted with an ellipsis");
+        assert_eq!(body.chars().count() % 6, 0, "split escape: {quoted}");
+    }
+
+    #[test]
+    fn the_cap_never_splits_an_escape_sequence() {
+        // The second ESC does not fit, so it is dropped whole instead of emitting `\u{1`.
+        assert_eq!(quoted("\u{1b}\u{1b}", 8), "\"\\u{1b}…\"");
     }
 
     #[test]
