@@ -328,7 +328,9 @@ mod tests {
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
         assert!(eventually(|| driver.input.lock().unwrap().is_some()));
-        let when = SystemTime::now() - Duration::from_secs(3);
+        // Reported late (after a slow element lookup), but made after recording started.
+        let when = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(30));
         driver.click_at(when);
         let clip = r.snapshot(window());
         let click = clip
@@ -337,6 +339,30 @@ mod tests {
             .find(|e| matches!(e.kind, AttentionEventKind::Click { .. }))
             .expect("the click");
         assert_eq!(click.at, when);
+    }
+
+    #[test]
+    fn a_late_click_from_a_pause_is_dropped() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| driver.input.lock().unwrap().is_some()));
+        *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
+        assert!(eventually(|| !r.snapshot(window()).issues.is_empty()));
+        let during_pause = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        *driver.paused.lock().unwrap() = None;
+        assert!(eventually(|| r.snapshot(window()).issues.is_empty()));
+        // The driver reports a click from the pause only now, after recording came back.
+        driver.click_at(during_pause);
+        driver.click();
+        let clicks = r
+            .snapshot(window())
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind, AttentionEventKind::Click { .. }))
+            .count();
+        assert_eq!(clicks, 1, "only the click made after the pause");
     }
 
     #[test]

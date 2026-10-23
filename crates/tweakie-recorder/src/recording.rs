@@ -50,6 +50,10 @@ struct Buffer {
     blind: bool,
     /// Tweakie itself is frontmost: input then is the user working in Tweakie, not elsewhere.
     own_front: bool,
+    /// Input from before this moment is dropped: it is when recording started or last came back
+    /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
+    /// reports late can then never land in a stretch that was not being recorded.
+    active_since: SystemTime,
     /// The latest note per kind of failure (frames, focus, input), replaced as it changes.
     notes: Vec<(&'static str, Issue)>,
 }
@@ -62,6 +66,7 @@ impl Buffer {
             paused: None,
             blind: false,
             own_front: false,
+            active_since: SystemTime::UNIX_EPOCH,
             notes: Vec::new(),
         }
     }
@@ -69,6 +74,11 @@ impl Buffer {
     fn clear(&mut self) {
         self.frames.clear();
         self.events.clear();
+    }
+
+    /// Whether input may be recorded right now.
+    fn listening(&self) -> bool {
+        self.paused.is_none() && !self.blind && !self.own_front
     }
 
     fn note(&mut self, key: &'static str, issue: Option<Issue>) {
@@ -119,18 +129,19 @@ impl Recording {
         if state.is_some() {
             return;
         }
+        lock(&self.buffer).active_since = SystemTime::now();
         let buffer = self.buffer.clone();
         let watch = self.driver.watch_input(Arc::new(move |event| {
             let mut b = lock(&buffer);
-            if b.paused.is_some() || b.blind || b.own_front {
-                return;
-            }
             let (at, kind) = match event {
                 InputEvent::Click {
                     at, x, y, element, ..
                 } => (at, AttentionEventKind::Click { x, y, element }),
                 InputEvent::Scroll { at } => (at, AttentionEventKind::Scroll),
             };
+            if !b.listening() || at < b.active_since {
+                return;
+            }
             b.events.push(at, kind);
         }));
         let watch = match watch {
@@ -227,8 +238,12 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             if hold && b.paused.is_none() && !b.blind {
                 b.clear();
             }
+            let was = b.listening();
             b.paused = pause.as_ref().ok().copied().flatten();
             b.blind = pause.is_err();
+            if !was && b.listening() {
+                b.active_since = now;
+            }
             let note = pause.as_ref().err().map(pause::unavailable);
             b.note("pause", note);
         }
@@ -243,7 +258,11 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 let own = app.pid == Some(own_pid);
                 let front = (app.pid, app.name.clone(), app.window_title.clone());
                 let mut b = lock(buffer);
+                let was = b.listening();
                 b.own_front = own;
+                if !was && b.listening() {
+                    b.active_since = now;
+                }
                 b.note("focus", None);
                 if !own {
                     b.events.focus(now, app.name, app.window_title);

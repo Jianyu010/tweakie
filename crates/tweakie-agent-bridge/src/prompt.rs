@@ -45,6 +45,7 @@ impl TweakiePrompt {
         let text_only = ContextPacket {
             screenshot_jpeg: None,
             earlier_frames: Vec::new(),
+            cursor_in_screenshot: None,
             ..context.clone()
         };
         Self::user_text(question, &text_only)
@@ -89,6 +90,7 @@ mod tests {
                 jpeg: vec![2],
             }],
             recent_activity: Some("2.0 s ago: switched to Xcode".into()),
+            cursor_in_screenshot: Some((0.5, 0.5)),
             ..Default::default()
         };
         let with = TweakiePrompt::user_text("q", &context);
@@ -96,6 +98,10 @@ mod tests {
         let without = TweakiePrompt::user_text_without_images("q", &context);
         assert!(without.contains("screenshot: unavailable"));
         assert!(!without.contains("earlier_screens"));
+        assert!(
+            !without.contains("cursor:"),
+            "no cursor on a screenshot that was not sent"
+        );
         assert!(
             without.contains("switched to Xcode"),
             "the timeline is text and stays"

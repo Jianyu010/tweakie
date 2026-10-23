@@ -81,7 +81,8 @@ pub fn watch(on_event: InputEventCallback) -> Result<WatchId> {
     Ok(WatchId(id))
 }
 
-/// The tap keeps running for the process; with no watchers its events are dropped.
+/// The tap keeps running for the process; with no watchers the worker drops its events before
+/// any work.
 pub fn unwatch(id: WatchId) -> Result<()> {
     watchers()
         .callbacks
@@ -191,9 +192,23 @@ unsafe extern "C-unwind" fn callback(
     event.as_ptr()
 }
 
+fn callbacks() -> Vec<InputEventCallback> {
+    watchers()
+        .callbacks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect()
+}
+
 fn run_worker(rx: Receiver<Raw>) {
     let mut last_scroll: Option<Instant> = None;
     for raw in rx {
+        // Nobody watching (recording is off): drop it before any AX call to another app.
+        if callbacks().is_empty() {
+            continue;
+        }
         let event = match raw {
             Raw::Scroll { at } => {
                 if last_scroll.is_some_and(|t| t.elapsed() < SCROLL_INTERVAL) {
@@ -218,14 +233,7 @@ fn run_worker(rx: Receiver<Raw>) {
                 }
             }
         };
-        let callbacks: Vec<InputEventCallback> = watchers()
-            .callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for cb in callbacks {
+        for cb in callbacks() {
             cb(event.clone());
         }
     }

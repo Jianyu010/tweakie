@@ -56,6 +56,9 @@ pub struct App {
     pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// The in-memory recent-activity buffer (ADR-0003); runs only while the setting is on.
     pub recorder: Recorder,
+    /// Held while the recorder and tray are brought in line with the setting, so overlapping
+    /// toggles take turns and the last one decides.
+    recorder_control: Mutex<()>,
     hotkey_id: Mutex<Option<HotKeyId>>,
     /// Why the hotkey is not registered, shown in the panel and Settings.
     pub hotkey_note: Mutex<Option<String>>,
@@ -122,20 +125,28 @@ impl App {
         Ok(())
     }
 
-    /// Brings the recorder and the tray in line with the setting. Starting and stopping run off
-    /// the calling (often main) thread: stopping waits for a capture in flight, which can take
-    /// seconds. The task reads the setting when it runs, so quick toggles end in the last state.
+    /// Brings the recorder and the tray in line with the setting. The work runs off the calling
+    /// (often main) thread, since stopping waits for a capture in flight. Each run holds
+    /// `recorder_control` and reads the setting under it, and every toggle starts a run after
+    /// changing the setting, so the last run sees the last value and quick toggles converge.
     fn apply_recording(&self, app: &AppHandle) {
-        let on = lock(&self.settings).record_activity;
+        self.sync_tray(app, lock(&self.settings).record_activity);
         let handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let state = handle.state::<App>();
-            if lock(&state.settings).record_activity {
+            let _turn = lock(&state.recorder_control);
+            let on = lock(&state.settings).record_activity;
+            if on {
                 state.recorder.start();
             } else {
                 state.recorder.stop();
             }
+            state.sync_tray(&handle, on);
         });
+    }
+
+    /// The tray's checked item and, on macOS, the dot next to the icon while it records.
+    fn sync_tray(&self, app: &AppHandle, on: bool) {
         if let Some(item) = self.record_item.get() {
             let _ = item.set_checked(on);
         }
@@ -454,6 +465,7 @@ fn main() {
                 session: Mutex::new(Session::default()),
                 task: Mutex::new(None),
                 recorder,
+                recorder_control: Mutex::new(()),
                 hotkey_id: Mutex::new(None),
                 hotkey_note: Mutex::new(None),
                 ask_item: OnceLock::new(),

@@ -47,8 +47,21 @@ impl EventTrack {
             && *last_app == app
             && (window_title.is_none() || last_title.is_none())
         {
-            if window_title.is_some() {
-                *last_title = window_title;
+            if window_title.is_some() && last_title.is_none() {
+                // The title reads again: fill it into the switch already recorded.
+                *last_title = window_title.clone();
+                if let Some(AttentionEventKind::FocusChanged {
+                    window_title: title,
+                    ..
+                }) = self
+                    .events
+                    .iter_mut()
+                    .rev()
+                    .map(|e| &mut e.kind)
+                    .find(|k| matches!(k, AttentionEventKind::FocusChanged { .. }))
+                {
+                    *title = window_title;
+                }
             }
             return false;
         }
@@ -122,6 +135,15 @@ mod tests {
         assert!(
             !track.focus(t(6), Some("Xcode".into()), Some("main.rs".into())),
             "a title that reads again is the same window"
+        );
+        let last = track.since(t(0)).pop().expect("the switch to Xcode");
+        assert_eq!(
+            last.kind,
+            AttentionEventKind::FocusChanged {
+                app: Some("Xcode".into()),
+                window_title: Some("main.rs".into()),
+            },
+            "the recorded switch gets the title once it reads"
         );
         assert!(!track.focus(t(7), Some("Xcode".into()), Some("main.rs".into())));
         assert!(track.focus(t(8), Some("Xcode".into()), Some("lib.rs".into())));
