@@ -1,21 +1,100 @@
-//! The dense tier (ADR-0003): changed frames of the last ~10 s. A frame identical to the previous
-//! one of its display is dropped, and the newest frame of each display is kept however old it is,
-//! so a screen that has not changed still has a frame. The sparse tier and cursor crops come
-//! later (#100).
+//! The frame tiers (ADR-0003). Cursor crops and other displays come later (#103).
+//!
+//! - **Dense**: changed frames of the last ~10 s. A frame identical to the previous one of its
+//!   display is dropped, and the newest frame of each display is kept however old it is, so a
+//!   screen that has not changed still has a frame.
+//! - **Sparse**: the last ~3 min, only frames tied to an event. A dense frame leaving the 10 s
+//!   window moves here, retagged [`FrameTier::Sparse`], when it is tied; otherwise it is dropped.
+//!
+//! **Tied**: a frame is tied to an event when it is its display's newest frame at or before the
+//! event's moment, so it shows the screen as it was then. The moment of a focus change or a click
+//! is when it happened. The moment of a run of scrolls is when it settled: 1 s after its last
+//! scroll, with no scroll in that second, so the frame shows where the scrolling stopped; a run
+//! that has not settled yet has no moment (its frame is still its display's newest, so nothing
+//! is lost). Selection and URL changes tie nothing.
+//!
+//! **Cap and budget**: the sparse tier holds at most ~60 frames, and all frames of both tiers
+//! fit ~15 MB (the dense tier first). Past either, the sparse tier is thinned: other displays'
+//! frames first, oldest first ("the main display" is the one of the newest frame), then the main
+//! display's frames evenly: the frame whose removal leaves the smallest gap goes, the oldest on
+//! a tie, and the oldest and newest stay, so a busy 3 min keeps its whole span.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, SystemTime};
 
-use tweakie_contracts::Frame;
+use tweakie_contracts::{Frame, FrameTier};
 
 /// A hard cap on top of the time window (10 s at 2 fps is 20 frames), so a wall clock that steps
 /// back, which stops pruning until it catches up, cannot grow the ring without bound.
 const MAX_FRAMES: usize = 64;
 
+/// The most frames the sparse tier holds.
+const SPARSE_CAP: usize = 60;
+
+/// The bytes all frames of both tiers may take.
+const BUDGET: usize = 15 * 1024 * 1024;
+
+/// Both tiers. Each display's newest frame is always dense.
 #[derive(Debug)]
-pub(crate) struct DenseRing {
+pub(crate) struct Frames {
+    dense: DenseRing,
+    sparse: SparseRing,
+    budget: usize,
+}
+
+impl Frames {
+    pub(crate) fn new(dense: Duration, sparse: Duration) -> Self {
+        Self {
+            dense: DenseRing::new(dense),
+            sparse: SparseRing::new(sparse, SPARSE_CAP),
+            budget: BUDGET,
+        }
+    }
+
+    /// Adds `frame` to the dense tier unless it is identical to its display's previous frame.
+    /// Returns whether it was kept.
+    pub(crate) fn push(&mut self, frame: Frame) -> bool {
+        self.dense.push(frame)
+    }
+
+    /// Ages dense frames out at `now`: those tied to one of `moments` (see the module docs) move
+    /// to the sparse tier, the rest are dropped. Then enforces the sparse tier's extent, cap and
+    /// the byte budget.
+    pub(crate) fn prune(&mut self, now: SystemTime, moments: &[SystemTime]) {
+        for mut frame in self.dense.prune(now, moments) {
+            frame.tier = FrameTier::Sparse;
+            self.sparse.frames.push(frame);
+        }
+        self.sparse.prune(now);
+        let room = self.budget.saturating_sub(self.dense.bytes());
+        self.sparse.thin(self.dense.main_display(), room);
+    }
+
+    /// Both tiers' frames newer than `cutoff`, oldest first, plus each display's newest frame
+    /// when it is older (the screen has not changed since).
+    pub(crate) fn since(&self, cutoff: SystemTime) -> Vec<Frame> {
+        let mut out: Vec<Frame> = self
+            .sparse
+            .frames
+            .iter()
+            .filter(|f| f.at >= cutoff)
+            .cloned()
+            .chain(self.dense.since(cutoff))
+            .collect();
+        out.sort_by_key(|f| f.at);
+        out
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.dense.clear();
+        self.sparse.frames.clear();
+    }
+}
+
+#[derive(Debug)]
+struct DenseRing {
     keep: Duration,
     frames: VecDeque<Frame>,
     /// Hash of the newest frame of each display, to drop unchanged ones.
@@ -23,7 +102,7 @@ pub(crate) struct DenseRing {
 }
 
 impl DenseRing {
-    pub(crate) fn new(keep: Duration) -> Self {
+    fn new(keep: Duration) -> Self {
         Self {
             keep,
             frames: VecDeque::new(),
@@ -31,9 +110,7 @@ impl DenseRing {
         }
     }
 
-    /// Adds `frame` unless it is identical to its display's previous frame. Returns whether it
-    /// was kept.
-    pub(crate) fn push(&mut self, frame: Frame) -> bool {
+    fn push(&mut self, frame: Frame) -> bool {
         let hash = digest(&frame.jpeg);
         if self.last.get(&frame.display) == Some(&hash) {
             return false;
@@ -51,35 +128,55 @@ impl DenseRing {
         true
     }
 
-    /// Drops frames older than the tier's extent, except each display's newest.
-    pub(crate) fn prune(&mut self, now: SystemTime) {
+    /// Drops frames older than the tier's extent, except each display's newest, and returns
+    /// those of them tied to one of `moments`, oldest first.
+    fn prune(&mut self, now: SystemTime, moments: &[SystemTime]) -> Vec<Frame> {
         let Some(cutoff) = now.checked_sub(self.keep) else {
-            return;
+            return Vec::new();
         };
         let newest = self.newest_per_display();
-        self.frames
-            .retain(|f| f.at >= cutoff || newest.get(&f.display) == Some(&f.at));
+        let mut tied = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.frames.len());
+        let frames = std::mem::take(&mut self.frames);
+        for (i, f) in frames.iter().enumerate() {
+            if f.at >= cutoff || newest.get(&f.display) == Some(&f.at) {
+                kept.push_back(f.clone());
+                continue;
+            }
+            // Not its display's newest, so a later frame of that display exists.
+            let next = frames
+                .iter()
+                .skip(i + 1)
+                .find(|g| g.display == f.display)
+                .map_or(now, |g| g.at);
+            if moments.iter().any(|m| f.at <= *m && *m < next) {
+                tied.push(f.clone());
+            }
+        }
+        self.frames = kept;
+        tied
     }
 
-    /// Frames newer than `cutoff`, oldest first, plus each display's newest frame when it is
-    /// older (the screen has not changed since).
-    pub(crate) fn since(&self, cutoff: SystemTime) -> Vec<Frame> {
+    fn since(&self, cutoff: SystemTime) -> impl Iterator<Item = Frame> + '_ {
         let newest = self.newest_per_display();
         self.frames
             .iter()
-            .filter(|f| f.at >= cutoff || newest.get(&f.display) == Some(&f.at))
+            .filter(move |f| f.at >= cutoff || newest.get(&f.display) == Some(&f.at))
             .cloned()
-            .collect()
     }
 
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.frames.clear();
         self.last.clear();
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.frames.len()
+    fn bytes(&self) -> usize {
+        self.frames.iter().map(size).sum()
+    }
+
+    /// The display of the newest frame: the one under the cursor most recently.
+    fn main_display(&self) -> Option<u32> {
+        self.frames.iter().max_by_key(|f| f.at).map(|f| f.display)
     }
 
     fn newest_per_display(&self) -> HashMap<u32, SystemTime> {
@@ -94,6 +191,62 @@ impl DenseRing {
     }
 }
 
+#[derive(Debug)]
+struct SparseRing {
+    keep: Duration,
+    cap: usize,
+    /// Oldest first.
+    frames: Vec<Frame>,
+}
+
+impl SparseRing {
+    fn new(keep: Duration, cap: usize) -> Self {
+        Self {
+            keep,
+            cap,
+            frames: Vec::new(),
+        }
+    }
+
+    fn prune(&mut self, now: SystemTime) {
+        if let Some(cutoff) = now.checked_sub(self.keep) {
+            self.frames.retain(|f| f.at >= cutoff);
+        }
+    }
+
+    /// Thins the tier until it holds at most `cap` frames in at most `room` bytes.
+    fn thin(&mut self, main: Option<u32>, room: usize) {
+        let mut bytes: usize = self.frames.iter().map(size).sum();
+        while !self.frames.is_empty() && (self.frames.len() > self.cap || bytes > room) {
+            let victim = match self.frames.iter().position(|f| Some(f.display) != main) {
+                Some(other) => other,
+                None => self.evenly(),
+            };
+            bytes -= size(&self.frames.remove(victim));
+        }
+    }
+
+    /// The frame whose removal leaves the smallest gap, the oldest on a tie; never the oldest or
+    /// the newest while there are more than two.
+    fn evenly(&self) -> usize {
+        if self.frames.len() <= 2 {
+            return 0;
+        }
+        (1..self.frames.len() - 1)
+            .min_by_key(|&i| {
+                self.frames[i + 1]
+                    .at
+                    .duration_since(self.frames[i - 1].at)
+                    .unwrap_or_default()
+            })
+            .unwrap_or(0)
+    }
+}
+
+fn size(frame: &Frame) -> usize {
+    frame.jpeg.len() + frame.cursor_crop.as_ref().map_or(0, |c| c.jpeg.len())
+}
+
 fn digest(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     bytes.hash(&mut h);
@@ -103,7 +256,10 @@ fn digest(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tweakie_contracts::FrameTier;
+
+    fn t(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + secs)
+    }
 
     fn frame(at: SystemTime, display: u32, byte: u8) -> Frame {
         Frame {
@@ -115,62 +271,176 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unchanged_frames_are_dropped_per_display() {
-        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
-        let mut ring = DenseRing::new(Duration::from_secs(10));
-        assert!(ring.push(frame(t, 1, 1)));
-        assert!(!ring.push(frame(t, 1, 1)), "same picture, same display");
-        assert!(ring.push(frame(t, 2, 1)), "same picture, other display");
-        assert!(ring.push(frame(t, 1, 2)));
-        assert_eq!(ring.len(), 3);
+    fn frames() -> Frames {
+        Frames::new(Duration::from_secs(10), Duration::from_secs(180))
+    }
+
+    /// (seconds after t(0), tier) of every frame in the buffer, oldest first.
+    fn shape(f: &Frames) -> Vec<(u64, FrameTier)> {
+        f.since(SystemTime::UNIX_EPOCH)
+            .iter()
+            .map(|f| (f.at.duration_since(t(0)).unwrap().as_secs(), f.tier))
+            .collect()
     }
 
     #[test]
-    fn old_frames_go_but_the_newest_of_each_display_stays() {
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    fn unchanged_frames_are_dropped_per_display() {
         let mut ring = DenseRing::new(Duration::from_secs(10));
-        ring.push(frame(t0, 1, 1));
-        ring.push(frame(t0 + Duration::from_secs(1), 1, 2));
-        ring.push(frame(t0 + Duration::from_secs(12), 1, 3));
-        ring.prune(t0 + Duration::from_secs(13));
-        assert_eq!(ring.len(), 1, "only the frame inside the last 10 s");
+        assert!(ring.push(frame(t(0), 1, 1)));
+        assert!(!ring.push(frame(t(0), 1, 1)), "same picture, same display");
+        assert!(ring.push(frame(t(0), 2, 1)), "same picture, other display");
+        assert!(ring.push(frame(t(0), 1, 2)));
+        assert_eq!(ring.frames.len(), 3);
+    }
+
+    #[test]
+    fn old_untied_frames_go_but_the_newest_of_each_display_stays() {
+        let mut f = frames();
+        f.push(frame(t(0), 1, 1));
+        f.push(frame(t(1), 1, 2));
+        f.push(frame(t(12), 1, 3));
+        f.prune(t(13), &[]);
+        assert_eq!(
+            shape(&f),
+            [(12, FrameTier::Dense)],
+            "no event, no sparse frame"
+        );
 
         // A static screen: nothing new for a minute, the last frame is still there.
-        ring.prune(t0 + Duration::from_secs(80));
-        let kept = ring.since(t0 + Duration::from_secs(75));
+        f.prune(t(80), &[]);
+        let kept = f.since(t(75));
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].jpeg[2], 3);
     }
 
     #[test]
-    fn the_ring_is_capped_even_when_pruning_cannot_run() {
-        // The clock stepped back: every frame looks newer than `now`, so prune keeps them all.
-        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let mut ring = DenseRing::new(Duration::from_secs(10));
-        ring.push(frame(t, 2, 0));
-        for i in 0..200u32 {
-            ring.push(frame(
-                t + Duration::from_secs(i.into()),
-                1,
-                (i % 2) as u8 + 1,
-            ));
-        }
-        ring.prune(SystemTime::UNIX_EPOCH);
-        assert_eq!(ring.len(), MAX_FRAMES);
-        assert_eq!(ring.frames.back().unwrap().at, t + Duration::from_secs(199));
-        // Display 2's only frame went: its picture counts as new again.
-        assert!(ring.push(frame(t, 2, 0)));
+    fn a_tied_frame_ages_into_the_sparse_tier() {
+        // Preview from 0 s, a switch to TextEdit at 3 s, TextEdit's frame at 3.5 s.
+        let mut f = frames();
+        f.push(frame(t(0), 1, 1));
+        f.push(frame(t(1), 1, 2));
+        f.push(frame(t(3) + Duration::from_millis(500), 1, 3));
+        let switch = t(3);
+        f.prune(t(18), &[switch]);
+        assert_eq!(
+            shape(&f),
+            [(1, FrameTier::Sparse), (3, FrameTier::Dense)],
+            "the newest frame before the switch is kept, the one before it is not"
+        );
+        assert_eq!(f.since(t(0))[0].jpeg[2], 2);
+
+        // It stays for 3 min, then goes.
+        f.prune(t(180), &[switch]);
+        assert_eq!(shape(&f).len(), 2);
+        f.prune(t(182), &[switch]);
+        assert_eq!(shape(&f), [(3, FrameTier::Dense)]);
     }
 
     #[test]
-    fn clear_forgets_the_last_picture_too() {
-        let t = SystemTime::UNIX_EPOCH;
-        let mut ring = DenseRing::new(Duration::from_secs(10));
-        ring.push(frame(t, 1, 1));
-        ring.clear();
+    fn a_moment_after_the_next_frame_ties_that_frame_instead() {
+        let mut f = frames();
+        f.push(frame(t(0), 1, 1));
+        f.push(frame(t(2), 1, 2));
+        f.push(frame(t(4), 1, 3));
+        // A click exactly when the second frame was taken: the screen then is that frame.
+        f.prune(t(20), &[t(2)]);
+        assert_eq!(shape(&f), [(2, FrameTier::Sparse), (4, FrameTier::Dense)]);
+    }
+
+    #[test]
+    fn the_snapshot_window_bounds_the_sparse_tier() {
+        let mut f = frames();
+        f.push(frame(t(0), 1, 1));
+        f.push(frame(t(50), 1, 2));
+        f.push(frame(t(100), 1, 3));
+        f.prune(t(120), &[t(1), t(51)]);
+        assert_eq!(
+            f.since(t(40)).len(),
+            2,
+            "the frame at 0 s is outside the window"
+        );
+    }
+
+    #[test]
+    fn the_cap_thins_other_displays_first_then_evenly() {
+        let mut f = frames();
+        f.sparse.cap = 4;
+        // Display 2 got one frame early on; display 1 a frame every second.
+        f.push(frame(t(0), 2, 0));
+        for i in 0..8u64 {
+            f.push(frame(t(1 + i), 1, i as u8 + 1));
+        }
+        f.push(frame(t(30), 2, 9));
+        f.push(frame(t(40), 1, 99));
+        // Every frame is tied.
+        let moments: Vec<SystemTime> = (0..10).map(|i| t(i) + Duration::from_millis(500)).collect();
+        f.prune(t(45), &moments);
+        // Display 1 is the main one (it has the newest frame): display 2's old frame went first,
+        // then display 1's evenly, keeping the oldest and the newest.
+        let sparse: Vec<u64> = shape(&f)
+            .into_iter()
+            .filter(|(_, tier)| *tier == FrameTier::Sparse)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            sparse,
+            [1, 3, 5, 8],
+            "the span 1..8 s survives at a lower density"
+        );
         assert!(
-            ring.push(frame(t, 1, 1)),
+            f.since(t(0))
+                .iter()
+                .any(|fr| fr.display == 2 && fr.at == t(30)),
+            "display 2's newest frame is still kept"
+        );
+    }
+
+    #[test]
+    fn the_byte_budget_thins_the_sparse_tier() {
+        let mut f = frames();
+        let big = |at, byte| Frame {
+            jpeg: vec![byte; 100],
+            ..frame(at, 1, byte)
+        };
+        for i in 0..6u64 {
+            f.push(big(t(i), i as u8));
+        }
+        f.push(big(t(30), 50));
+        f.budget = 450; // the dense frame (100 bytes) and three sparse ones
+        let moments: Vec<SystemTime> = (0..6).map(t).collect();
+        f.prune(t(35), &moments);
+        let shape = shape(&f);
+        assert_eq!(shape.len(), 4, "{shape:?}");
+        assert_eq!(shape[0].0, 0, "the oldest stays");
+        assert_eq!(shape[3], (30, FrameTier::Dense));
+    }
+
+    #[test]
+    fn the_ring_is_capped_even_when_pruning_cannot_run() {
+        // The clock stepped back: every frame looks newer than `now`, so prune keeps them all.
+        let mut ring = DenseRing::new(Duration::from_secs(10));
+        ring.push(frame(t(0), 2, 0));
+        for i in 0..200u64 {
+            ring.push(frame(t(i), 1, (i % 2) as u8 + 1));
+        }
+        assert!(ring.prune(SystemTime::UNIX_EPOCH, &[]).is_empty());
+        assert_eq!(ring.frames.len(), MAX_FRAMES);
+        assert_eq!(ring.frames.back().unwrap().at, t(199));
+        // Display 2's only frame went: its picture counts as new again.
+        assert!(ring.push(frame(t(0), 2, 0)));
+    }
+
+    #[test]
+    fn clear_empties_both_tiers_and_forgets_the_last_picture() {
+        let mut f = frames();
+        f.push(frame(t(0), 1, 1));
+        f.push(frame(t(5), 1, 2));
+        f.prune(t(20), &[t(1)]);
+        assert_eq!(shape(&f).len(), 2);
+        f.clear();
+        assert!(shape(&f).is_empty());
+        assert!(
+            f.push(frame(t(21), 1, 2)),
             "after a pause the same picture counts again"
         );
     }

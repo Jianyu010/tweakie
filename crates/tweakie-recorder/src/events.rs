@@ -10,6 +10,9 @@ use tweakie_contracts::{AttentionEvent, AttentionEventKind};
 /// A hard cap on top of the time window, so a click storm cannot grow the track without bound.
 const MAX_EVENTS: usize = 2_000;
 
+/// A run of scrolls has settled once this passes with no scroll.
+const SETTLE: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 pub(crate) struct EventTrack {
     keep: Duration,
@@ -96,6 +99,31 @@ impl EventTrack {
             .collect()
     }
 
+    /// The moments frames are tied to (`frames.rs`): every focus change and click, and each
+    /// run of scrolls once it has settled, `SETTLE` after its last scroll, up to `now`.
+    pub(crate) fn moments(&self, now: SystemTime) -> Vec<SystemTime> {
+        let mut out = Vec::new();
+        let mut scrolls = Vec::new();
+        for e in &self.events {
+            match e.kind {
+                AttentionEventKind::FocusChanged { .. } | AttentionEventKind::Click { .. } => {
+                    out.push(e.at)
+                }
+                AttentionEventKind::Scroll => scrolls.push(e.at),
+                _ => {}
+            }
+        }
+        scrolls.sort();
+        for (i, at) in scrolls.iter().enumerate() {
+            let settled = *at + SETTLE;
+            let next = scrolls.get(i + 1);
+            if settled <= now && next.is_none_or(|n| *n > settled) {
+                out.push(settled);
+            }
+        }
+        out
+    }
+
     /// Drops the clicks and scrolls stamped after `t`, keeping focus changes.
     pub(crate) fn drop_input_after(&mut self, t: SystemTime) {
         self.events.retain(|e| {
@@ -177,6 +205,32 @@ mod tests {
         );
         track.clear();
         assert!(track.focus(t(701), Some("Safari".into()), None));
+    }
+
+    #[test]
+    fn moments_are_focus_clicks_and_settled_scrolls() {
+        let ms = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        track.focus(ms(1_000), Some("Safari".into()), None);
+        // A run of scrolls 400 ms apart settles 1 s after its last one.
+        for at in [2_000, 2_400, 2_800] {
+            track.push(ms(at), AttentionEventKind::Scroll);
+        }
+        track.push(
+            ms(5_000),
+            AttentionEventKind::Click {
+                x: 0.0,
+                y: 0.0,
+                element: None,
+            },
+        );
+        track.push(ms(5_000), AttentionEventKind::SelectionChanged);
+        // Still scrolling at `now`: not settled yet.
+        track.push(ms(5_600), AttentionEventKind::Scroll);
+        let mut moments = track.moments(ms(6_000));
+        moments.sort();
+        assert_eq!(moments, [ms(1_000), ms(3_800), ms(5_000)]);
+        assert!(track.moments(ms(6_600)).contains(&ms(6_600)), "now it has");
     }
 
     #[test]

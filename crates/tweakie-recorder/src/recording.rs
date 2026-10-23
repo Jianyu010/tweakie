@@ -11,7 +11,7 @@ use tweakie_contracts::{AttentionClip, AttentionEventKind, Frame, FrameTier, Iss
 use tweakie_driver::{DriverError, InputEvent, OsDriver, PauseReason, ScreenshotRequest, WatchId};
 
 use crate::events::EventTrack;
-use crate::frames::DenseRing;
+use crate::frames::Frames;
 use crate::pause;
 
 /// How the Recorder samples. The defaults are ADR-0003's dense tier and event track.
@@ -23,6 +23,8 @@ pub struct RecorderConfig {
     pub frame_interval: Duration,
     /// How long changed frames are kept.
     pub dense: Duration,
+    /// How long frames tied to an event are kept once they leave the dense tier.
+    pub sparse: Duration,
     /// How long events are kept.
     pub events: Duration,
     /// Long edge of a frame in pixels.
@@ -35,6 +37,7 @@ impl Default for RecorderConfig {
             tick: Duration::from_millis(250),
             frame_interval: Duration::from_millis(500),
             dense: Duration::from_secs(10),
+            sparse: Duration::from_secs(180),
             events: Duration::from_secs(600),
             max_dimension: 1280,
         }
@@ -42,7 +45,7 @@ impl Default for RecorderConfig {
 }
 
 struct Buffer {
-    frames: DenseRing,
+    frames: Frames,
     events: EventTrack,
     paused: Option<PauseReason>,
     /// The driver cannot say when to pause: recording holds off, since it cannot keep the promise
@@ -64,7 +67,7 @@ struct Buffer {
 impl Buffer {
     fn new(config: &RecorderConfig) -> Self {
         Self {
-            frames: DenseRing::new(config.dense),
+            frames: Frames::new(config.dense, config.sparse),
             events: EventTrack::new(config.events),
             paused: None,
             blind: false,
@@ -326,8 +329,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
 
         {
             let mut b = lock(buffer);
-            b.frames.prune(now);
             b.events.prune(now);
+            let moments = b.events.moments(now);
+            b.frames.prune(now, &moments);
         }
         sleep_rest(started, config.tick, stop);
     }
