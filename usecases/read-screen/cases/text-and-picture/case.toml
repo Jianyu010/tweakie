@@ -1,0 +1,19 @@
+id = "text-and-picture"
+uc = "UC-002"
+title = "How does this text relate to this picture"
+tier = "nightly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+notes = """
+Needs both windows visible side by side, with the text window in front. The runner has no step
+that arranges windows yet. Pass: the answer says the text describes the picture and ties at least
+one detail of the text (the red circle, the small blue square) to what the picture shows; it never
+says they are unrelated."""
+fixtures = ["../../fixtures/picture.png", "../../fixtures/relation.txt"]
+
+[setup]
+recent_activity = false

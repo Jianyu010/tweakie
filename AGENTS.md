@@ -97,7 +97,8 @@ crates/              Rust workspace, one crate per box of the layered design (§
   L2 tweakie-recorder, tweakie-tools, tweakie-inference, tweakie-engines
   L3 tweakie-hunter, tweakie-agent-bridge, tweakie-tweaker
   L4 tweakie-runtime
-  L5 tweakie-app (Tauri tray app, ui/), tweakie-probe (prints what the driver captures)
+  L5 tweakie-app (Tauri tray app, ui/), tweakie-probe (prints what the driver captures),
+     tweakie-usecase (runs the use cases under usecases/)
 docs/
   idea.md            product idea and roadmap
   adr/               decision records — index in adr/README.md
@@ -105,7 +106,8 @@ docs/
   windows-driver.md  how to implement an OS driver
   status/            one-file status entries; status-log.md is the folded history
   ops/               runbooks and operational notes
-scripts/             bundle-app.sh; ci_*.py (labels, hygiene, gate, merger, layers) and their tests
+usecases/            the end-to-end use cases, one directory per feature; README.md is the catalogue
+scripts/             bundle-app.sh; ci_*.py (labels, hygiene, gate, merger, layers, use cases) and their tests
 .github/             workflows/ (ci, rust, hygiene, gate, label bots), PR template, dependabot
 ```
 
@@ -170,6 +172,10 @@ The layout and its rules come from `docs/specs/2026-10-22-layered-architecture.m
   `#[cfg(test)] mod tests`, and an L3 component is tested through fake ports. The live Claude Code
   test: `TWEAKIE_LIVE=1 cargo test -p tweakie-agent-bridge live`.
 - `python3 -m pytest -q scripts/tests` for the CI helper scripts (Linux).
+- **Use cases** (`usecases/`, spec `docs/specs/2026-10-23-use-cases.md`): end-to-end runs of the
+  real flow, nightly to biweekly. `make check` validates the tree (`scripts/ci_usecases.py`); a
+  Mac runs them: `cargo run -p tweakie-usecase -- run --tier nightly`. A new feature adds or
+  updates a case. #81 is the pinned pointer to the tree and never closes.
 - A bug fix starts with a failing test.
 
 ## 8. Dev workflow

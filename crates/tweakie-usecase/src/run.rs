@@ -1,0 +1,520 @@
+//! Running one attempt of a case (spec §6.2): fixtures copied to a temp directory, apps opened and
+//! brought forward through a [`Host`], the Recorder running through the OS driver, and at `ask`
+//! exactly what the hotkey does (`snapshot` → `capture_context` → `attach_attention`), then the
+//! agent and the judge. No keystrokes, no tray UI.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tweakie_agent_bridge::api::{AgentOutput, AgentProvider, AskRequest};
+use tweakie_contracts::ContextPacket;
+use tweakie_driver::{OsDriver, PauseReason};
+use tweakie_recorder::api::Recorder;
+use tweakie_runtime::api::attach_attention;
+
+use crate::expect;
+use crate::judge;
+use crate::report::{Attempt, Metrics};
+use crate::tree::{Case, Step};
+
+/// How far back an ask reads the recent-activity buffer: all of it, as the app does.
+const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
+/// How long a step waits for its app to come to the front.
+const FRONT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The apps and the event loop: macOS's `open` and AppleScript in the binary, a fake in tests.
+pub trait Host {
+    /// Opens `file` in `app` and brings it to the front.
+    fn open(&self, app: &str, file: &Path) -> Result<(), String>;
+    /// Brings a running app to the front.
+    fn front(&self, app: &str) -> Result<(), String>;
+    /// Closes the documents of `app` at `file`, nothing else of the app. An error is a note on
+    /// the attempt, never a hang: macOS asks once for Automation permission before an app can be
+    /// told to close a document, and an unanswered prompt must not stall the run.
+    fn close(&self, app: &str, file: &Path) -> Result<(), String>;
+    /// Waits `for_` while the main run loop turns, so workspace focus changes register.
+    fn pump(&self, for_: Duration);
+}
+
+/// The agent that answers and the one that judges; `None` means the run stops before them.
+pub struct Agents {
+    pub answer: Option<Arc<dyn AgentProvider>>,
+    pub judge: Option<Arc<dyn AgentProvider>>,
+}
+
+pub fn attempt(
+    case: &Case,
+    repeat: u32,
+    driver: &Arc<dyn OsDriver>,
+    host: &dyn Host,
+    agents: &Agents,
+    runtime: &tokio::runtime::Runtime,
+) -> Attempt {
+    // One wall limit for the whole attempt (spec §5): steps, answer and judge share it.
+    let deadline = Instant::now() + Duration::from_secs_f64(case.file.budget_minutes * 60.0);
+    // A locked screen or a password prompt is the machine's state, not the case's: nothing can
+    // come to the front, and the Recorder rightly records nothing (ADR-0003).
+    if let Some(why) = held(driver.as_ref()) {
+        return failed(
+            repeat,
+            &format!("BLOCKED ({why})"),
+            None::<String>,
+            Metrics::default(),
+        );
+    }
+    // A neutral name: the path shows up in the captured context (the document path, window
+    // titles), and naming the case there would hint at the answer.
+    static ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let workdir = std::env::temp_dir().join(format!("files-{}-{n}", std::process::id()));
+    let recorder = case.file.setup.recent_activity.then(|| {
+        let r = Recorder::new(driver.clone());
+        r.start();
+        r
+    });
+    let mut opened: Vec<(String, PathBuf)> = Vec::new();
+    let result = steps(
+        case,
+        driver,
+        host,
+        &workdir,
+        &mut opened,
+        recorder.as_ref(),
+        deadline,
+    );
+    if let Some(r) = &recorder {
+        r.stop();
+    }
+    let mut notes = Vec::new();
+    for (app, file) in &opened {
+        if let Err(e) = host.close(app, file) {
+            notes.push(format!("could not close the {app} document: {e}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&workdir);
+    // The screen locked mid-case: blocked, not failed.
+    let locked = if result.is_err() {
+        held(driver.as_ref())
+    } else {
+        None
+    };
+    if let Some(why) = locked {
+        let mut blocked = failed(
+            repeat,
+            &format!("BLOCKED ({why})"),
+            result.err(),
+            Metrics::default(),
+        );
+        blocked.notes = notes;
+        return blocked;
+    }
+    let mut done = judge_and_check(case, repeat, result, agents, runtime, deadline);
+    done.notes = notes;
+    done
+}
+
+fn judge_and_check(
+    case: &Case,
+    repeat: u32,
+    result: Result<(ContextPacket, Metrics), String>,
+    agents: &Agents,
+    runtime: &tokio::runtime::Runtime,
+    deadline: Instant,
+) -> Attempt {
+    let (packet, mut metrics) = match result {
+        Ok(done) => done,
+        Err(reason) => return failed(repeat, "FAIL", reason, Metrics::default()),
+    };
+
+    let checks = expect::evaluate(&case.file.expect, &packet);
+    if let Some(bad) = checks.iter().find(|c| !c.passed()) {
+        let reason = format!("expect.{} failed", bad.check);
+        return Attempt {
+            expect: checks,
+            ..failed(repeat, "FAIL", reason, metrics)
+        };
+    }
+    let Some(provider) = &agents.answer else {
+        let verdict = if case.file.judge.is_some() {
+            "BLOCKED (no agent)"
+        } else {
+            "PASS"
+        };
+        return Attempt {
+            expect: checks,
+            ..failed(repeat, verdict, None::<String>, metrics)
+        };
+    };
+
+    let question = case.question().unwrap_or_default().to_owned();
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let asked = runtime.block_on(ask(provider.as_ref(), &question, packet, left()));
+    let (first, answer, total) = match asked {
+        Ok(done) => done,
+        Err(e) => {
+            return Attempt {
+                expect: checks,
+                ..failed(repeat, "FAIL", format!("agent: {e}"), metrics)
+            };
+        }
+    };
+    metrics.first_token_seconds = first.map(|d| d.as_secs_f64());
+    metrics.answer_seconds = Some(total.as_secs_f64());
+
+    let Some(rubric) = &case.file.judge else {
+        return Attempt {
+            repeat,
+            verdict: "PASS".into(),
+            reason: None,
+            expect: checks,
+            judge: None,
+            answer: Some(answer),
+            metrics,
+            notes: Vec::new(),
+        };
+    };
+    let Some(judge_agent) = &agents.judge else {
+        return Attempt {
+            expect: checks,
+            answer: Some(answer),
+            ..failed(repeat, "BLOCKED (judge)", None::<String>, metrics)
+        };
+    };
+    let prompt = judge::prompt(rubric, &question, &answer);
+    let graded = runtime
+        .block_on(ask(
+            judge_agent.as_ref(),
+            &prompt,
+            ContextPacket::default(),
+            left(),
+        ))
+        .and_then(|(_, reply, _)| judge::parse(&reply));
+    match graded {
+        Ok(score) => {
+            let failed_why = judge::failure(&score, rubric);
+            Attempt {
+                repeat,
+                verdict: if failed_why.is_none() { "PASS" } else { "FAIL" }.into(),
+                reason: failed_why,
+                expect: checks,
+                judge: Some(score),
+                answer: Some(answer),
+                metrics,
+                notes: Vec::new(),
+            }
+        }
+        Err(e) => Attempt {
+            expect: checks,
+            answer: Some(answer),
+            ..failed(repeat, "FAIL", format!("judge: {e}"), metrics)
+        },
+    }
+}
+
+/// Why this machine cannot run a case right now, if it can't.
+fn held(driver: &dyn OsDriver) -> Option<&'static str> {
+    match driver.capture_pause() {
+        Ok(Some(PauseReason::ScreenLocked)) => Some("screen locked"),
+        Ok(Some(PauseReason::SecureInput)) => Some("a password field is active"),
+        _ => None,
+    }
+}
+
+fn failed(
+    repeat: u32,
+    verdict: &str,
+    reason: impl Into<Option<String>>,
+    metrics: Metrics,
+) -> Attempt {
+    Attempt {
+        repeat,
+        verdict: verdict.into(),
+        reason: reason.into(),
+        expect: Vec::new(),
+        judge: None,
+        answer: None,
+        metrics,
+        notes: Vec::new(),
+    }
+}
+
+/// Runs the steps up to and including `ask`'s capture; returns the context the ask built.
+fn steps(
+    case: &Case,
+    driver: &Arc<dyn OsDriver>,
+    host: &dyn Host,
+    workdir: &Path,
+    opened: &mut Vec<(String, PathBuf)>,
+    recorder: Option<&Recorder>,
+    deadline: Instant,
+) -> Result<(ContextPacket, Metrics), String> {
+    std::fs::create_dir_all(workdir).map_err(|e| format!("temp dir: {e}"))?;
+    let budget = case.file.budget_minutes;
+    for (i, step) in case.file.steps.iter().enumerate() {
+        // The steps share the attempt's wall limit with the answer and the judge.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("the {budget} min budget ran out at step {}", i + 1));
+        }
+        match step {
+            Step::Open { app, file } => {
+                let source = case.dir.join(file);
+                let name = source.file_name().ok_or("fixture has no file name")?;
+                // One directory per step, so two fixtures with the same name never collide;
+                // the file keeps its name, which is what the window title shows.
+                let dir = workdir.join(format!("{}", i + 1));
+                std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
+                let copy = dir.join(name);
+                std::fs::copy(&source, &copy).map_err(|e| format!("copy {file}: {e}"))?;
+                host.open(app, &copy)?;
+                opened.push((app.clone(), copy));
+                wait_front(driver, host, app)?;
+            }
+            Step::Front(app) => {
+                host.front(app)?;
+                wait_front(driver, host, app)?;
+            }
+            Step::Wait(seconds) => host.pump(Duration::from_secs_f64(*seconds).min(left)),
+            Step::Ask(_) => {
+                let started = Instant::now();
+                let clip = recorder.map(|r| r.snapshot(ATTENTION_WINDOW));
+                let mut packet = tweakie_tools::api::capture_context(driver.as_ref());
+                if let Some(clip) = &clip {
+                    attach_attention(&mut packet, clip);
+                }
+                let metrics = Metrics {
+                    capture_seconds: Some(started.elapsed().as_secs_f64()),
+                    earlier_screens: Some(packet.earlier_frames.len()),
+                    clip_frames: clip.as_ref().map(|c| c.frames.len()),
+                    ..Default::default()
+                };
+                return Ok((packet, metrics));
+            }
+        }
+    }
+    Err("the case has no `ask` step".into())
+}
+
+fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        if driver
+            .focused_app()
+            .ok()
+            .and_then(|a| a.name)
+            .is_some_and(|n| n == app)
+        {
+            return Ok(());
+        }
+        if started.elapsed() > FRONT_TIMEOUT {
+            return Err(format!("{app} did not come to the front"));
+        }
+        host.pump(Duration::from_millis(100));
+    }
+}
+
+/// Sends one question; returns time to first text, the whole answer, and total time.
+async fn ask(
+    provider: &dyn AgentProvider,
+    question: &str,
+    context: ContextPacket,
+    limit: Duration,
+) -> Result<(Option<Duration>, String, Duration), String> {
+    let started = Instant::now();
+    let request = AskRequest {
+        question: question.to_owned(),
+        context,
+        history: Vec::new(),
+    };
+    let collect = async {
+        let mut stream = provider.ask(request);
+        let mut first = None;
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            match item.map_err(|e| e.to_string())? {
+                AgentOutput::Text(chunk) => {
+                    first.get_or_insert_with(|| started.elapsed());
+                    text += &chunk;
+                }
+                AgentOutput::Status(_) => {}
+            }
+        }
+        Ok::<_, String>((first, text))
+    };
+    let (first, text) = tokio::time::timeout(limit, collect)
+        .await
+        .map_err(|_| format!("no full answer within {} s", limit.as_secs()))??;
+    if text.trim().is_empty() {
+        return Err("the answer was empty".into());
+    }
+    Ok((first, text, started.elapsed()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tweakie_driver::*;
+
+    /// A screen where `open`/`front` change the frontmost app, as macOS would.
+    #[derive(Default)]
+    struct FakeMac {
+        front: Mutex<String>,
+        opened: Mutex<Vec<String>>,
+        closed: Mutex<Vec<String>>,
+    }
+
+    impl Host for FakeMac {
+        fn open(&self, app: &str, file: &Path) -> std::result::Result<(), String> {
+            assert!(file.is_file(), "opens the copy");
+            self.opened.lock().unwrap().push(app.into());
+            *self.front.lock().unwrap() = app.into();
+            Ok(())
+        }
+        fn front(&self, app: &str) -> std::result::Result<(), String> {
+            *self.front.lock().unwrap() = app.into();
+            Ok(())
+        }
+        fn close(&self, app: &str, _: &Path) -> std::result::Result<(), String> {
+            self.closed.lock().unwrap().push(app.into());
+            Ok(())
+        }
+        fn pump(&self, for_: Duration) {
+            std::thread::sleep(for_);
+        }
+    }
+
+    struct FakeDriver(Arc<FakeMac>, bool);
+
+    impl OsDriver for FakeDriver {
+        fn platform(&self) -> Platform {
+            Platform::MacOs
+        }
+        fn permissions(&self) -> Vec<PermissionStatus> {
+            vec![]
+        }
+        fn request_permission(&self, _: Permission) -> Result<()> {
+            Ok(())
+        }
+        fn focused_app(&self) -> Result<FocusedApp> {
+            let app = self.0.front.lock().unwrap().clone();
+            Ok(FocusedApp {
+                window_title: Some(format!("{app} window")),
+                name: Some(app),
+                pid: Some(7),
+                ..Default::default()
+            })
+        }
+        fn selected_text(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn browser_url(&self, _: &FocusedApp) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn cursor(&self) -> Result<CursorPosition> {
+            Ok(CursorPosition {
+                display: DisplayId(1),
+                x: 0.5,
+                y: 0.5,
+            })
+        }
+        fn screenshot(&self, _: &ScreenshotRequest) -> Result<Screenshot> {
+            let app = self.0.front.lock().unwrap().clone();
+            Ok(Screenshot {
+                jpeg: app.into_bytes(),
+                width: 1,
+                height: 1,
+                display: DisplayId(1),
+            })
+        }
+        fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
+            Err(DriverError::unsupported("ui_tree", Platform::MacOs))
+        }
+        fn perform(&self, _: &InputAction) -> Result<()> {
+            Ok(())
+        }
+        fn register_hotkey(&self, _: HotKey, _: HotKeyCallback) -> Result<HotKeyId> {
+            Ok(HotKeyId(1))
+        }
+        fn unregister_hotkey(&self, _: HotKeyId) -> Result<()> {
+            Ok(())
+        }
+        fn secret_get(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn secret_set(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn secret_delete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn capture_pause(&self) -> Result<Option<PauseReason>> {
+            Ok(self.1.then_some(PauseReason::ScreenLocked))
+        }
+        fn watch_input(&self, _: InputEventCallback) -> Result<WatchId> {
+            Ok(WatchId(1))
+        }
+    }
+
+    #[test]
+    fn before_switch_passes_its_deterministic_checks_without_an_agent() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+        let case = crate::tree::load(&root)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id() == "recent-activity/before-switch")
+            .unwrap();
+        let mac = Arc::new(FakeMac::default());
+        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), false));
+        let agents = Agents {
+            answer: None,
+            judge: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let a = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
+        assert!(
+            a.expect.iter().all(|c| c.passed()) && !a.expect.is_empty(),
+            "{:#?}",
+            a.expect
+        );
+        assert_eq!(
+            a.verdict, "BLOCKED (no agent)",
+            "it has a judge, which needs an agent"
+        );
+        // One or two: the switch to Preview has an earlier screen only when the recorder's tick
+        // caught a TextEdit frame first, which depends on timing. The case's own checks (at
+        // least one, and the newest shows Preview) passed above.
+        assert!(
+            matches!(a.metrics.earlier_screens, Some(1 | 2)),
+            "{:?}",
+            a.metrics.earlier_screens
+        );
+        assert_eq!(*mac.opened.lock().unwrap(), ["TextEdit", "Preview"]);
+        assert_eq!(
+            *mac.closed.lock().unwrap(),
+            ["TextEdit", "Preview"],
+            "only what it opened"
+        );
+    }
+
+    #[test]
+    fn a_locked_screen_blocks_the_case_instead_of_failing_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+        let case = crate::tree::load(&root)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id() == "read-screen/picture-subject")
+            .unwrap();
+        let mac = Arc::new(FakeMac::default());
+        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), true));
+        let agents = Agents {
+            answer: None,
+            judge: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let a = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
+        assert_eq!(a.verdict, "BLOCKED (screen locked)");
+        assert!(mac.opened.lock().unwrap().is_empty(), "nothing is opened");
+    }
+}
