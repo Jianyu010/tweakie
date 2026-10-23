@@ -78,10 +78,12 @@ class FakeGitHub(GitHub):
         pulls: list[dict[str, Any]],
         *,
         refuse_merge: bytes = b"",
+        refuse_status: bool = False,
     ) -> None:
         super().__init__("o/r", "t")
         self.pulls = {int(p["number"]): p for p in pulls}
         self.refuse_merge = refuse_merge  # the 405's body for every merge, when set
+        self.refuse_status = refuse_status  # a 403 on commit statuses, like the merge token
         self.comments: dict[int, list[str]] = {}
         self.writes: list[tuple[str, str, Any]] = []
 
@@ -112,6 +114,8 @@ class FakeGitHub(GitHub):
         if path.startswith("/actions/runs?head_sha="):
             return {"workflow_runs": []}  # no workflow known: every check run counts
         if path.startswith("/commits/") and "/status?" in path:
+            if self.refuse_status:
+                raise urllib.error.HTTPError(path, 403, "Forbidden", Message(), None)
             sha = path.split("/")[2]
             pull = next(p for p in self.pulls.values() if p["head"]["sha"] == sha)
             default = [{"context": "merge-gate", "state": pull["gate"]}]
@@ -264,6 +268,16 @@ def test_each_merge_rereads_its_pr_first(pull: dict[str, Any], why: str) -> None
     assert ci_merge.still_mergeable(gh, 5, _sha(5)) == why
     apply(gh, [Step("merge", 5, _sha(5), "green")], "run")
     assert gh.writes == []
+
+
+def test_the_gate_status_is_read_with_the_checks_token() -> None:
+    """The merge token has no Commit statuses permission (403): ``checks`` reads the gate (#112)."""
+    gh = FakeGitHub([_api_pull(5)], refuse_status=True)
+    reader = FakeGitHub([_api_pull(5)])
+    assert _actions(plan(facts(gh, REQUIRED, reader))) == [("merge", 5)]
+    assert ci_merge.still_mergeable(gh, 5, _sha(5), required=REQUIRED, checks=reader) is None
+    apply(gh, [Step("merge", 5, _sha(5), "green")], "run", required=REQUIRED, checks=reader)
+    assert [w[1] for w in gh.writes] == ["/pulls/5/merge"]
 
 
 def test_a_pr_pushed_since_the_plan_is_not_merged() -> None:

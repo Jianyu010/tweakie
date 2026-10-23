@@ -186,7 +186,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.TWEAKIE_MERGE_TOKEN || github.token }}
           MERGE_WITH_TOKEN: ${{ secrets.TWEAKIE_MERGE_TOKEN != '' }}
           REQUIRED_CHECKS: check,hygiene
-          CHECKS_TOKEN: ${{ github.token }} # check runs: the merge token has no Checks permission
+          CHECKS_TOKEN: ${{ github.token }} # gate status, check runs: the merge token lacks those permissions
           DRY_RUN: ${{ (inputs.merge_dry_run || vars.MERGER == 'dry-run') && 'true' || 'false' }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
