@@ -124,6 +124,14 @@ the monitor's corner. `tweakie-probe --ui-tree` prints the tree with indentation
 bounds and values; a live test needs an interactive desktop: `cargo test -p
 tweakie-driver-windows -- --ignored ui_tree_live`.
 
+The context compiler takes the tree through `tweakie_tools::api::ui_tree_evidence`: one compact
+line per element (indented children, role, name, bounds, a text field's value, focus and disabled
+state), wrapped as `Evidence` with `tool: "ui_tree"`, the window title as its source and the
+capture time as its cost. The text is `trusted: false` because names and values come from other
+apps, and the tools crate caps it at 20,000 characters (names 160, values 320) so one huge tree
+stays bounded. `tweakie-probe --ui-tree-evidence` prints exactly that block. The handle is minted
+by the caller; resolving it belongs to the evidence cache (#6).
+
 ## Windows Graphics Capture
 
 `screenshot.rs` creates the item with `IGraphicsCaptureItemInterop::CreateForMonitor`, a
