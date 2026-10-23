@@ -9,7 +9,8 @@
 //! **Tied**: a frame is tied to an event when it is its display's newest frame at or before the
 //! event's moment, so it shows the screen as it was then. The moment of a focus change or a click
 //! is when it happened. The moment of a run of scrolls is when it settled: 1 s after its last
-//! scroll, with no scroll in that second, so the frame shows where the scrolling stopped; a run
+//! scroll, with no scroll, focus change or click in that second, so the frame shows where the
+//! scrolling stopped (a switch or click inside the second ties its own frame instead); a run
 //! that has not settled yet has no moment (its frame is still its display's newest, so nothing
 //! is lost). Selection and URL changes tie nothing.
 //!

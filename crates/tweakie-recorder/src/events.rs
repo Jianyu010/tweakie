@@ -100,7 +100,8 @@ impl EventTrack {
     }
 
     /// The moments frames are tied to (`frames.rs`): every focus change and click, and each
-    /// run of scrolls once it has settled, `SETTLE` after its last scroll, up to `now`.
+    /// run of scrolls once it has settled, `SETTLE` after its last scroll with no scroll, focus
+    /// change or click in between, up to `now`.
     pub(crate) fn moments(&self, now: SystemTime) -> Vec<SystemTime> {
         let mut out = Vec::new();
         let mut scrolls = Vec::new();
@@ -114,10 +115,18 @@ impl EventTrack {
             }
         }
         scrolls.sort();
+        let mut others = out.clone();
+        others.sort();
         for (i, at) in scrolls.iter().enumerate() {
             let settled = *at + SETTLE;
             let next = scrolls.get(i + 1);
-            if settled <= now && next.is_none_or(|n| *n > settled) {
+            // A switch or click inside the second ends the run there and ties its own frame;
+            // the frame at the settle moment could already show the next window.
+            let first_after = others.get(others.partition_point(|o| o <= at));
+            if settled <= now
+                && next.is_none_or(|n| *n > settled)
+                && first_after.is_none_or(|o| *o > settled)
+            {
                 out.push(settled);
             }
         }
@@ -231,6 +240,28 @@ mod tests {
         moments.sort();
         assert_eq!(moments, [ms(1_000), ms(3_800), ms(5_000)]);
         assert!(track.moments(ms(6_600)).contains(&ms(6_600)), "now it has");
+    }
+
+    #[test]
+    fn a_scroll_run_cut_short_by_a_switch_or_click_does_not_settle() {
+        let ms = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        track.push(ms(1_000), AttentionEventKind::Scroll);
+        // The user leaves within the second: the frame at 2 s would show the next window, and
+        // the switch already ties the screen they left.
+        track.focus(ms(1_500), Some("TextEdit".into()), None);
+        track.push(ms(5_000), AttentionEventKind::Scroll);
+        track.push(
+            ms(5_800),
+            AttentionEventKind::Click {
+                x: 0.0,
+                y: 0.0,
+                element: None,
+            },
+        );
+        let mut moments = track.moments(ms(10_000));
+        moments.sort();
+        assert_eq!(moments, [ms(1_500), ms(5_800)]);
     }
 
     #[test]
