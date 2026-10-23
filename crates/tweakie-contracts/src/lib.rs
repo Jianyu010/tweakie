@@ -20,7 +20,7 @@ pub use attention::{
 };
 pub use budget::Budget;
 pub use evidence::{Evidence, EvidenceContent, EvidenceHandle, Provenance};
-pub use hunt::{ContextBundle, HuntOutcome, HuntPlan, HuntRequest, HuntStep};
+pub use hunt::{ContextBundle, HuntOutcome, HuntPlan, HuntRequest, HuntStep, TargetModel};
 pub use issue::{Issue, IssueKind};
 pub use packet::ContextPacket;
 pub use tool::{SideEffect, ToolManifest};
