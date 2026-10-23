@@ -286,7 +286,12 @@ fn copy_frame(
 
 /// Convert one tightly packed BGRA row to RGB, dropping alpha.
 fn bgra_row_to_rgb(row: &[u8], rgb: &mut [u8]) {
-    for (pixel, out) in row.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+    for (pixel, out) in row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb.as_chunks_mut::<3>().0.iter_mut())
+    {
         out[0] = pixel[2];
         out[1] = pixel[1];
         out[2] = pixel[0];

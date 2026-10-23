@@ -291,10 +291,10 @@ fn env_present(names: &[&str]) -> bool {
 }
 
 fn validate_model(agent: AgentChoice, config: &ModelConfig) -> Result<(), String> {
-    if let Some(url) = config.base_url() {
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err("The base URL must start with https:// or http://.".into());
-        }
+    if let Some(url) = config.base_url()
+        && !(url.starts_with("https://") || url.starts_with("http://"))
+    {
+        return Err("The base URL must start with https:// or http://.".into());
     }
     if agent == AgentChoice::OpenAiCompatible && config.model().is_none() {
         return Err("Enter the model id for this OpenAI-compatible endpoint.".into());

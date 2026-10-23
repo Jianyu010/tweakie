@@ -223,30 +223,29 @@ fn fit(
             kept.push(evidence);
             continue;
         }
-        if available > 0 {
-            if let EvidenceContent::Text(text) = &mut evidence.content {
-                let original = text.chars().count();
-                let keep =
-                    usize::try_from(available.saturating_mul(CHARS_PER_TOKEN).saturating_sub(1))
-                        .unwrap_or(usize::MAX);
-                let mut truncated: String = text.chars().take(keep).collect();
-                truncated.push(TRUNCATION);
-                *text = truncated;
-                let reduced = text_tokens(text);
-                debug_assert!(reduced <= available);
-                left = Some(available - reduced);
-                used += reduced;
-                issues.push(Issue::new(
-                    IssueKind::OverBudget,
-                    format!(
-                        "truncated {} from {original} to {} characters to fit the token budget",
-                        evidence.handle.0,
-                        keep.saturating_add(1)
-                    ),
-                ));
-                kept.push(evidence);
-                continue;
-            }
+        if available > 0
+            && let EvidenceContent::Text(text) = &mut evidence.content
+        {
+            let original = text.chars().count();
+            let keep = usize::try_from(available.saturating_mul(CHARS_PER_TOKEN).saturating_sub(1))
+                .unwrap_or(usize::MAX);
+            let mut truncated: String = text.chars().take(keep).collect();
+            truncated.push(TRUNCATION);
+            *text = truncated;
+            let reduced = text_tokens(text);
+            debug_assert!(reduced <= available);
+            left = Some(available - reduced);
+            used += reduced;
+            issues.push(Issue::new(
+                IssueKind::OverBudget,
+                format!(
+                    "truncated {} from {original} to {} characters to fit the token budget",
+                    evidence.handle.0,
+                    keep.saturating_add(1)
+                ),
+            ));
+            kept.push(evidence);
+            continue;
         }
         issues.push(Issue::new(
             IssueKind::OverBudget,
