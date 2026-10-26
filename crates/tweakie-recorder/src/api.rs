@@ -44,9 +44,10 @@ impl Recorder {
 
     /// Replaces the apps the user asked to keep out of recent activity (ADR-0003). Entries match
     /// the stable app id (bundle id on macOS, AppUserModelID or executable path on Windows) or the
-    /// app name, case-insensitively. When the app in front is denied, the buffer clears at once
-    /// and the snapshot and tails stay empty with an issue saying why; the list itself is kept
-    /// across [`Recorder::stop`] and [`Recorder::start`].
+    /// app name, case-insensitively. Any change clears the buffer, since it may already hold
+    /// frames or events from an app just denied; a denied app in front keeps it clear, and the
+    /// snapshot and tails stay empty with an issue. The list is kept across [`Recorder::stop`]
+    /// and [`Recorder::start`].
     pub fn set_denied_apps(&self, apps: Vec<String>) {
         self.recording.set_denied_apps(apps);
     }
@@ -94,6 +95,8 @@ mod tests {
         paused: Mutex<Option<PauseReason>>,
         /// The pause check fails, as on a driver that cannot read it.
         pause_fails: std::sync::atomic::AtomicBool,
+        /// The focus check fails, as on a transient driver or permission error.
+        focus_fails: std::sync::atomic::AtomicBool,
         /// The next capture happens while the user switches to this app.
         switch_during_capture: Mutex<Option<String>>,
         /// The next capture happens while this pause begins.
@@ -137,6 +140,12 @@ mod tests {
             Ok(())
         }
         fn focused_app(&self) -> Result<FocusedApp> {
+            if self.focus_fails.load(Ordering::Relaxed) {
+                return Err(DriverError::Os {
+                    operation: "focused_app",
+                    message: "no answer".into(),
+                });
+            }
             Ok(FocusedApp {
                 name: Some(self.app.lock().unwrap().clone()),
                 id: self.app_id.lock().unwrap().clone(),
@@ -367,6 +376,89 @@ mod tests {
         assert!(tail.returned_to.is_none(), "a denied app is never named");
         assert!(tail.frames.is_empty() && tail.events.is_empty());
         assert!(tail.issues.iter().any(|i| i.message.contains("deny list")));
+    }
+
+    #[test]
+    fn changing_the_deny_list_scrubs_data_from_a_newly_denied_app() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Bank", "com.bank.app");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            !clip.frames.is_empty()
+                && clip.events.iter().any(|e| {
+                    matches!(
+                        &e.kind,
+                        AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
+                    )
+                })
+        }));
+
+        // Bank is no longer in front when it is added to the list: its old frames and events
+        // must still go.
+        driver.switch_to("Mail", "com.apple.mail");
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        r.set_denied_apps(vec!["com.bank.app".into()]);
+        let clip = r.snapshot(window());
+        assert!(
+            clip.frames.is_empty(),
+            "the buffer is cleared on a list change"
+        );
+        assert!(clip.events.is_empty(), "no Bank title or click survives");
+    }
+
+    #[test]
+    fn a_tail_drops_a_window_denied_while_it_was_recording() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        let r = Arc::new(Recorder::with_config(driver.clone(), fast()));
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.switch_to("Bank", "com.bank.app");
+        let changer = r.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            changer.set_denied_apps(vec!["com.bank.app".into()]);
+        });
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_millis(200),
+            Cancel::default(),
+        );
+        assert!(
+            tail.returned_to.is_none(),
+            "the newly denied app is not named"
+        );
+        assert!(tail.frames.is_empty() && tail.events.is_empty());
+        assert!(tail.issues.iter().any(|i| i.message.contains("deny list")));
+    }
+
+    #[test]
+    fn an_unreadable_focus_holds_recording_off() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.focus_fails.store(true, Ordering::Relaxed);
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.is_empty()
+                && clip.events.is_empty()
+                && clip.issues.iter().any(|i| i.message.contains("focus"))
+        }));
+        driver.click();
+        assert!(
+            r.snapshot(window()).events.is_empty(),
+            "input is dropped too"
+        );
+
+        driver.focus_fails.store(false, Ordering::Relaxed);
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
     }
 
     #[test]
