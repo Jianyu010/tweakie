@@ -8,7 +8,7 @@ use tweakie_agent_bridge::api::{AgentChoice, AgentError, ClaudeCodeProvider, Mod
 use tweakie_driver::{Permission, PermissionState};
 use tweakie_runtime::api::{Cancel, PanelState};
 
-use crate::settings::HotKeyPreset;
+use crate::settings::{HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS};
 use crate::{App, PANEL, PANEL_WIDTH, lock};
 
 // ---- panel ---------------------------------------------------------------------------------
@@ -475,10 +475,6 @@ pub fn set_denied_apps(state: State<'_, App>, apps: Vec<String>) -> Result<Vec<S
     state.apply_denied_apps();
     Ok(apps)
 }
-
-/// Keep the list and its entries small: the Recorder checks them on every focus poll.
-const MAX_DENIED_APPS: usize = 100;
-const MAX_DENIED_APP_CHARS: usize = 1024;
 
 /// Trims, drops blanks, removes case-insensitive duplicates and then enforces the caps. Filtering
 /// comes first so blanks or duplicates cannot use up the entry cap; an entry that cannot be kept

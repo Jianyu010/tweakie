@@ -26,12 +26,18 @@ pub struct Settings {
     pub denied_apps: Vec<String>,
 }
 
+/// Keep the list and its entries small: the Recorder checks them on every focus poll.
+pub(crate) const MAX_DENIED_APPS: usize = 100;
+pub(crate) const MAX_DENIED_APP_CHARS: usize = 1024;
+
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
+        let mut settings: Self = std::fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.denied_apps = clean_denied_apps(settings.denied_apps);
+        settings
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -44,6 +50,26 @@ impl Settings {
     pub fn path(config_dir: PathBuf) -> PathBuf {
         config_dir.join("settings.json")
     }
+}
+
+/// A hand-edited file cannot be rejected at load: trim, drop blanks and duplicates, and cap it
+/// instead, so a later edit does not silently lose entries that were already there.
+fn clean_denied_apps(apps: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for app in apps {
+        let app = app.trim();
+        if app.is_empty() || app.chars().count() > MAX_DENIED_APP_CHARS {
+            continue;
+        }
+        if out.iter().any(|seen| seen.eq_ignore_ascii_case(app)) {
+            continue;
+        }
+        if out.len() == MAX_DENIED_APPS {
+            break;
+        }
+        out.push(app.to_owned());
+    }
+    out
 }
 
 /// The shortcuts offered in Settings. Same choices as the Swift app's `HotKeyPreset`, with
@@ -155,6 +181,15 @@ mod tests {
             "the tray explains the macOS prompt the first time recording is turned on"
         );
         assert!(settings.denied_apps.is_empty());
+    }
+
+    #[test]
+    fn a_loaded_deny_list_is_cleaned_and_capped() {
+        let mut apps = vec![" Mail ".into(), String::new(), "mail".into(), "Bank".into()];
+        apps.extend((0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")));
+        let cleaned = clean_denied_apps(apps);
+        assert_eq!(cleaned.len(), MAX_DENIED_APPS);
+        assert_eq!(&cleaned[..2], ["Mail", "Bank"]);
     }
 
     #[test]
