@@ -94,7 +94,10 @@ impl App {
         if let Some(old) = slot.take() {
             old.cancel();
         }
-        *slot = Some(self.tails.start_post(Cancel::default()));
+        match self.tails.start_post(Cancel::default()) {
+            Some(post) => *slot = Some(post),
+            None => eprintln!("tweakie: could not start the post-tail watcher"),
+        }
     }
 
     /// Stops a return tail that is still being recorded for the current submit.
