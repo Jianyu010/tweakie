@@ -80,6 +80,9 @@ artifacts — not on the popup UI alone.
 
 ## Roadmap
 
+The order of work now lives in `docs/plans/2026-10-26-milestones.md`; the versions below
+are the original sketch.
+
 - **v0 — Ask:** menu-bar app, global hotkey, floating ask panel, on-demand
   context capture, Claude API with streaming answers, API key in Keychain
   *(scaffold done)*; then the YouTube and PDF adapters.
