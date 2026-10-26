@@ -94,7 +94,7 @@ impl App {
         if let Some(old) = slot.take() {
             old.cancel();
         }
-        match self.tails.start_post(Cancel::default()) {
+        match self.tails.start_post() {
             Some(post) => *slot = Some(post),
             None => eprintln!("tweakie: could not start the post-tail watcher"),
         }
