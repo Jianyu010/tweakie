@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use tweakie_agent_bridge::api::{AgentOutput, AskRequest};
-use tweakie_contracts::ContextPacket;
+use tweakie_contracts::{AttentionTail, ContextPacket, TailKind};
 use tweakie_store::api::{Conversation, ConversationTurn};
 
 #[derive(Debug, Default)]
@@ -61,6 +61,20 @@ impl Session {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    /// Records a tail attached to run `run`, so the panel chip shows it. Returns false when that
+    /// run was abandoned (cancelled, closed, replaced by a new conversation or resume), in which
+    /// case the caller must not send the tail.
+    pub fn attach_tail(&mut self, run: u64, tail: AttentionTail) -> bool {
+        if run != self.run || !self.busy {
+            return false;
+        }
+        match tail.kind {
+            TailKind::Return => self.context.return_tail = Some(tail),
+            TailKind::Post => self.context.post_tail = Some(tail),
+        }
+        true
     }
 
     /// Abandons the running answer, if any.
@@ -219,6 +233,28 @@ mod tests {
         );
         s.finish(run).unwrap();
         assert!(s.context.return_tail.is_none() && s.context.post_tail.is_none());
+    }
+
+    #[test]
+    fn tails_attached_to_the_running_ask_show_in_the_chip() {
+        let tail = |kind| AttentionTail {
+            kind,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let mut s = session();
+        let run = s.begin("What?").unwrap().0;
+        // A tail from an abandoned run is refused and does not reach the chip.
+        assert!(!s.attach_tail(run + 1, tail(TailKind::Return)));
+        assert!(!s.snapshot(vec![]).chip.contains("after asking"));
+
+        assert!(s.attach_tail(run, tail(TailKind::Post)));
+        assert!(s.snapshot(vec![]).chip.contains("previous tail"));
+        assert!(s.attach_tail(run, tail(TailKind::Return)));
+        assert!(s.snapshot(vec![]).chip.contains("after asking"));
     }
 
     #[test]

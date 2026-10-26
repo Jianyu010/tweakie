@@ -61,8 +61,8 @@ pub struct App {
     pub tails: Tails,
     /// The post-tail watcher for this conversation; dropping it cancels the watch.
     pub post_tail: Mutex<Option<PostTail>>,
-    /// The token that stops a return tail being recorded for the current submit.
-    pub return_tail_cancel: Mutex<Option<Cancel>>,
+    /// The run and token that stop a return tail being recorded for the current submit.
+    pub return_tail_cancel: Mutex<Option<(u64, Cancel)>>,
     /// Held while the recorder and tray are brought in line with the setting, so overlapping
     /// toggles take turns and the last one decides.
     recorder_control: Mutex<()>,
@@ -102,9 +102,27 @@ impl App {
 
     /// Stops a return tail that is still being recorded for the current submit.
     pub fn cancel_return_tail(&self) {
-        if let Some(cancel) = lock(&self.return_tail_cancel).take() {
+        if let Some((_, cancel)) = lock(&self.return_tail_cancel).take() {
             cancel.cancel();
         }
+    }
+
+    /// Ends the return-tail wait for `run`, optionally arming the post watcher for the next turn
+    /// when the user stayed. Returns false when the run no longer owns the token: a cancel,
+    /// close, reset or a newer submit took it first, or recording was turned off. The token slot
+    /// is held while the post watcher is armed, so [`Self::cancel_tails`] cannot miss a watcher
+    /// armed just after it ran.
+    pub fn settle_return_tail(&self, run: u64, arm_post: bool) -> bool {
+        let mut slot = lock(&self.return_tail_cancel);
+        match slot.as_ref() {
+            Some((owner, cancel)) if *owner == run && !cancel.is_cancelled() => {}
+            _ => return false,
+        }
+        *slot = None;
+        if arm_post {
+            self.start_post_tail();
+        }
+        true
     }
 
     /// Drops every tail that is in flight or waiting for the next turn.

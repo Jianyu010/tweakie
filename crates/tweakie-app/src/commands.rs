@@ -58,12 +58,15 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     };
     // The tail captured after the previous turn belongs to this one.
     request.context.post_tail = state.take_post_tail();
+    if let Some(tail) = &request.context.post_tail {
+        lock(&state.session).attach_tail(run, tail.clone());
+    }
     emit_panel(&app);
 
     let recording = state.recorder.is_recording();
     let tails = state.tails.clone();
     let tail_cancel = Cancel::default();
-    *lock(&state.return_tail_cancel) = Some(tail_cancel.clone());
+    *lock(&state.return_tail_cancel) = Some((run, tail_cancel.clone()));
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let state = handle.state::<App>();
@@ -77,15 +80,27 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         } else {
             None
         };
-        if tail_cancel.is_cancelled() {
+        // The user stayed in Tweakie: the first departure after this turn goes to the next.
+        let stay = recording && tail.is_none();
+        if !state.settle_return_tail(run, stay) {
+            // A cancel, close, new conversation or resume already ended the run, so `fail` is a
+            // no-op there. Turning recording off only cancels the tail, so end the run here
+            // instead of leaving the panel busy with no answer.
+            let ended = lock(&state.session).fail(
+                run,
+                "Recent activity was turned off while waiting for the after-asking tail.".into(),
+            );
+            if ended {
+                emit_panel(&handle);
+            }
             return;
         }
-        *lock(&state.return_tail_cancel) = None;
-        match tail {
-            Some(tail) => request.context.return_tail = Some(tail),
-            // The user stayed in Tweakie: the first departure after this turn goes to the next.
-            None if recording => state.start_post_tail(),
-            None => {}
+        if let Some(tail) = tail {
+            if !lock(&state.session).attach_tail(run, tail.clone()) {
+                return;
+            }
+            request.context.return_tail = Some(tail);
+            emit_panel(&handle);
         }
 
         let mut stream = provider.ask(request);

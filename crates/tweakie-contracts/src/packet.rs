@@ -74,8 +74,10 @@ impl ContextPacket {
 
     /// The description kept in history: without the recent activity, earlier screens and tails,
     /// which come from the in-memory attention buffer and are never written to disk (ADR-0003).
+    /// Unlike a text-only ask, history keeps the screenshot and cursor facts: they describe what
+    /// that turn captured, not images a later request attaches.
     pub fn describe_for_history(&self) -> String {
-        self.describe_with(false, false)
+        self.describe_with(false, true)
     }
 
     fn describe_with(&self, attention: bool, images: bool) -> String {
@@ -305,6 +307,11 @@ mod tests {
         assert!(text.contains("screenshot: unavailable"));
         assert!(!text.contains("window_title"));
         assert!(!text.contains("selected_text"));
+
+        // History keeps the image facts: only the attention-buffer parts are dropped.
+        let kept = packet.describe_for_history();
+        assert!(kept.contains("cursor: 25% from left, 50% from top"));
+        assert!(kept.contains("screenshot: unavailable"));
     }
 
     #[test]
@@ -433,6 +440,8 @@ mod tests {
         let kept = packet.describe_for_history();
         assert!(!kept.contains("after_asking") && !kept.contains("after_previous_question"));
         assert!(!kept.contains("Xcode"));
+        // The screenshot did go with this turn, so history still records it.
+        assert!(kept.contains("screenshot: attached"));
     }
 
     #[test]
