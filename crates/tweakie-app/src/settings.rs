@@ -61,7 +61,10 @@ fn clean_denied_apps(apps: Vec<String>) -> Vec<String> {
         if app.is_empty() || app.chars().count() > MAX_DENIED_APP_CHARS {
             continue;
         }
-        if out.iter().any(|seen| seen.eq_ignore_ascii_case(app)) {
+        if out
+            .iter()
+            .any(|seen| seen.to_lowercase() == app.to_lowercase())
+        {
             continue;
         }
         if out.len() == MAX_DENIED_APPS {
@@ -190,6 +193,12 @@ mod tests {
         let cleaned = clean_denied_apps(apps);
         assert_eq!(cleaned.len(), MAX_DENIED_APPS);
         assert_eq!(&cleaned[..2], ["Mail", "Bank"]);
+    }
+
+    #[test]
+    fn a_loaded_deny_list_uses_unicode_case_folding() {
+        let cleaned = clean_denied_apps(vec!["Café".into(), "CAFÉ".into()]);
+        assert_eq!(cleaned, ["Café"]);
     }
 
     #[test]

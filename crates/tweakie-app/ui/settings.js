@@ -176,8 +176,8 @@ function renderDeniedApps(apps) {
   }));
 }
 
-/** @param {string[]} apps */
-async function saveDeniedApps(apps) {
+/** @param {string[]} apps @param {string} submitted */
+async function saveDeniedApps(apps, submitted = "") {
   const note = $("denied-app-note");
   note.className = "small muted";
   note.textContent = "";
@@ -190,7 +190,8 @@ async function saveDeniedApps(apps) {
   }
   try {
     renderDeniedApps(await invoke("set_denied_apps", { apps }));
-    deniedAppInput.value = "";
+    // Keep text typed for the next entry while this save was in flight.
+    if (submitted && deniedAppInput.value.trim() === submitted) deniedAppInput.value = "";
   } catch (e) {
     note.className = "small warn";
     note.textContent = String(e);
@@ -230,7 +231,7 @@ recordActivity.onchange = async () => {
 
 $("denied-app-add").onclick = () => {
   const value = deniedAppInput.value.trim();
-  if (value) saveDeniedApps([...deniedApps, value]);
+  if (value) saveDeniedApps([...deniedApps, value], value);
 };
 
 deniedAppInput.addEventListener("keydown", (event) => {

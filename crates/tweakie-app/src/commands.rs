@@ -488,7 +488,7 @@ fn normalize_denied_apps(apps: Vec<String>) -> Result<Vec<String>, String> {
         }
         if app.chars().count() > MAX_DENIED_APP_CHARS {
             return Err(format!(
-                "\"{app}\" is longer than {MAX_DENIED_APP_CHARS} characters."
+                "Entry is longer than {MAX_DENIED_APP_CHARS} characters."
             ));
         }
         let key = app.to_lowercase();
@@ -573,8 +573,9 @@ mod tests {
 
     #[test]
     fn an_entry_that_cannot_be_kept_is_an_error() {
-        let long = "x".repeat(MAX_DENIED_APP_CHARS + 1);
-        assert!(normalize_denied_apps(vec![long]).is_err());
+        let long = "secret".repeat(MAX_DENIED_APP_CHARS);
+        let error = normalize_denied_apps(vec![long.clone()]).unwrap_err();
+        assert!(!error.contains(&long), "the value is not echoed back");
 
         let too_many: Vec<String> = (0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")).collect();
         assert!(normalize_denied_apps(too_many).is_err());
