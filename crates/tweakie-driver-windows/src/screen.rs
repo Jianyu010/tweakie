@@ -110,6 +110,18 @@ pub(crate) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
         .then_some(info)
 }
 
+/// The display under a screen point and the point as fractions of that display.
+///
+/// Used by the input watch: a click's `MSLLHOOKSTRUCT` point is in physical screen coordinates,
+/// while the driver contract carries the display id and fractions.
+pub(crate) fn point_fractions(point: POINT) -> Option<(DisplayId, f64, f64)> {
+    // SAFETY: a plain point-to-monitor lookup; no borrowed state.
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let info = monitor_info(monitor)?;
+    let (x, y) = normalize(point, info.rcMonitor);
+    Some((display_id(monitor), x, y))
+}
+
 /// Normalize `point` against `rect` to 0..=1 fractions, origin top-left, clamped to the monitor.
 ///
 /// Split out so the arithmetic (including negative virtual coordinates on a left-hand monitor) is
