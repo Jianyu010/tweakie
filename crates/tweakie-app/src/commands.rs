@@ -45,11 +45,13 @@ pub fn panel_state(state: State<'_, App>) -> PanelState {
 
 #[tauri::command]
 pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
-    // A stale return tail from an abandoned submit must not keep recording.
-    state.cancel_return_tail();
     let Some((run, mut request)) = lock(&state.session).begin(&question) else {
         return;
     };
+    // A stale return tail from an abandoned submit must not keep recording. Do this only after
+    // `begin` accepted the question: a second submit while one is running must not cancel the
+    // first one's tail.
+    state.cancel_return_tail();
     let Some(provider) = lock(&state.provider).clone() else {
         lock(&state.session).fail(run, AgentError::NotConfigured.to_string());
         return emit_panel(&app);
