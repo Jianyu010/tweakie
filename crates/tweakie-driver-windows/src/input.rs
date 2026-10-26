@@ -10,8 +10,10 @@
 //! must suppress the events Tweakie itself injects, rather than the watch dropping all of them.
 //!
 //! The worker coalesces scroll bursts the same way the macOS driver does, normalizes points to the
-//! display they are on, names the element under a click through the shared UI Automation worker,
-//! and only then calls the Recorder's callback.
+//! display they are on, names the element under a click through the driver's dedicated hit-test
+//! UI Automation client, and only then calls the Recorder's callback. That callback must not call
+//! back into the driver (`unwatch_input`/`watch_input`): stop waits for an in-flight callback,
+//! and std's mutex is not reentrant.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -159,12 +161,17 @@ impl Manager {
             return Ok(());
         };
         registration.alive.store(false, Ordering::Release);
-        // Wait for a callback already in flight. A worker that is still naming an element holds
-        // no lock; when it is done it takes this one, sees `alive == false`, and drops the event.
-        // Once this returns, no callback can start.
-        drop(lock(&registration.delivery));
+        // Stop the hook first, so no new event is queued while an in-flight callback finishes.
         let posted =
             unsafe { PostThreadMessageW(registration.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        // Wait for a callback already in flight, bounded: a callback that blocks or re-enters the
+        // driver must not hang stop. `alive == false` prevents a new one from starting.
+        if !wait_for_delivery(&registration.delivery, RELEASE_TIMEOUT) {
+            return Err(DriverError::Os {
+                operation: "unwatch_input",
+                message: "a callback is still running".into(),
+            });
+        }
         if posted.is_err() {
             // The hook thread is already gone; Windows released its hook with the thread.
             return Ok(());
@@ -193,6 +200,33 @@ impl Drop for Manager {
             // already gone, and Windows released its hook with it.
             unsafe {
                 let _ = PostThreadMessageW(registration.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Whether no callback holds `delivery`, waiting at most `timeout`. A callback that has already
+/// started cannot be interrupted; stop fails rather than hanging forever on it.
+fn wait_for_delivery(delivery: &Mutex<()>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match delivery.try_lock() {
+            Ok(guard) => {
+                drop(guard);
+                return true;
+            }
+            // A panicking callback poisons the gate; `catch_unwind` already contained it, and no
+            // thread is in the callback any more.
+            Err(std::sync::TryLockError::Poisoned(guard)) => {
+                drop(guard);
+                return true;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10).min(left));
             }
         }
     }
@@ -275,25 +309,26 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 }
 
 fn forward(wparam: WPARAM, lparam: LPARAM) {
+    // The hook sees every mouse message, including thousands of moves a second; filter before
+    // touching the thread-local, the clock or the hook struct.
+    let message = wparam.0 as u32;
+    let click = is_click(message);
+    if !click && !is_scroll(message) {
+        return;
+    }
     let Some(context) = HOOK.with(|slot| slot.borrow().clone()) else {
         return;
     };
-    if !context.alive.load(Ordering::Acquire) {
-        return;
-    }
-    if lparam.0 == 0 {
+    if !context.alive.load(Ordering::Acquire) || lparam.0 == 0 {
         return;
     }
     // SAFETY: for code >= 0 a low-level mouse hook's lparam points to an MSLLHOOKSTRUCT.
     let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
     let at = SystemTime::now();
-    let message = wparam.0 as u32;
-    let _ = if is_click(message) {
+    let _ = if click {
         context.tx.try_send(Raw::Click { at, point: info.pt })
-    } else if is_scroll(message) {
-        context.tx.try_send(Raw::Scroll { at })
     } else {
-        return;
+        context.tx.try_send(Raw::Scroll { at })
     };
 }
 
@@ -369,6 +404,15 @@ mod tests {
         assert!(!is_click(WM_LBUTTONUP));
         assert!(!is_click(WM_XBUTTONDOWN));
         assert!(!is_click(WM_MOUSEMOVE));
+    }
+
+    #[test]
+    fn the_delivery_wait_is_bounded() {
+        let gate = Mutex::new(());
+        let held = gate.lock().unwrap();
+        assert!(!wait_for_delivery(&gate, Duration::from_millis(20)));
+        drop(held);
+        assert!(wait_for_delivery(&gate, Duration::from_millis(20)));
     }
 
     #[test]
