@@ -21,8 +21,12 @@ pub const GRACE: Duration = Duration::from_millis(750);
 pub const TAIL_LENGTH: Duration = Duration::from_millis(1_500);
 /// How long a post-tail watcher waits for the first departure.
 pub const WATCH_LIMIT: Duration = Duration::from_secs(600);
-/// How often the Runtime checks focus.
+/// How often the Runtime checks focus during the grace and the first second of a post watch.
 const POLL: Duration = Duration::from_millis(50);
+/// After that, the post watcher backs off: a user may read an answer for minutes.
+const SLOW_POLL: Duration = Duration::from_millis(500);
+/// How long the post watcher keeps the fast poll before backing off.
+const FAST_WINDOW: Duration = Duration::from_secs(1);
 
 /// The Recorder operations tails need. The real [`Recorder`] implements it; tests use a fake.
 pub trait TailSource: Send + Sync {
@@ -73,8 +77,9 @@ impl Tails {
 
     /// Arms the post-tail watcher for the next turn. The returned handle owns the watcher's
     /// cancellation: dropping it (or calling [`PostTail::cancel`]) stops the watch, and
-    /// [`PostTail::take`] removes a tail that has been captured.
-    pub fn start_post(&self, cancel: Cancel) -> PostTail {
+    /// [`PostTail::take`] removes a tail that has been captured. `None` when the watcher thread
+    /// cannot start, so the caller can report the missing tail instead of assuming one is armed.
+    pub fn start_post(&self, cancel: Cancel) -> Option<PostTail> {
         self.start_post_with(WATCH_LIMIT, TAIL_LENGTH, POLL, cancel)
     }
 
@@ -84,21 +89,23 @@ impl Tails {
         length: Duration,
         poll: Duration,
         cancel: Cancel,
-    ) -> PostTail {
+    ) -> Option<PostTail> {
         let slot = Arc::new(Mutex::new(None));
         let tails = self.clone();
+        let stopped = cancel.clone();
         let thread_cancel = cancel.clone();
         let thread_slot = slot.clone();
-        let _ = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("tweakie-post-tail".into())
             .spawn(move || {
                 if let Some(tail) = tails.post_with(limit, length, poll, thread_cancel)
+                    && !stopped.is_cancelled()
                     && let Ok(mut slot) = thread_slot.lock()
                 {
                     *slot = Some(tail);
                 }
             });
-        PostTail { cancel, slot }
+        spawned.ok().map(|_| PostTail { cancel, slot })
     }
 
     fn settle_return_with(
@@ -116,6 +123,8 @@ impl Tails {
             process::id(),
             grace,
             poll,
+            poll,
+            grace,
             &cancel,
         )?;
         useful(
@@ -139,9 +148,13 @@ impl Tails {
             process::id(),
             limit,
             poll,
+            SLOW_POLL,
+            FAST_WINDOW,
             &cancel,
         )?;
-        useful(self.recorder.tail(TailKind::Post, left_at, length, cancel))
+        let stopped = cancel.clone();
+        let tail = useful(self.recorder.tail(TailKind::Post, left_at, length, cancel));
+        if stopped.is_cancelled() { None } else { tail }
     }
 }
 
@@ -178,13 +191,16 @@ fn useful(tail: AttentionTail) -> Option<AttentionTail> {
 }
 
 /// Waits until `focus` reports a pid other than `own`, then returns the moment it was seen.
+/// Polls every `fast` for `fast_for`, then every `slow`, so a long post watch costs little.
 /// `None` on cancel or after `limit`. A pid the driver cannot read (`None`) is not a departure:
 /// it would otherwise start a tail on a driver that is simply failing.
 fn wait_for_leave_with(
     mut focus: impl FnMut() -> Option<u32>,
     own: u32,
     limit: Duration,
-    poll: Duration,
+    fast: Duration,
+    slow: Duration,
+    fast_for: Duration,
     cancel: &Cancel,
 ) -> Option<SystemTime> {
     let started = Instant::now();
@@ -198,6 +214,11 @@ fn wait_for_leave_with(
         if started.elapsed() >= limit {
             return None;
         }
+        let poll = if started.elapsed() < fast_for {
+            fast
+        } else {
+            slow
+        };
         let left = limit.saturating_sub(started.elapsed());
         thread::sleep(poll.min(left));
     }
@@ -223,6 +244,8 @@ mod tests {
                 own,
                 Duration::from_secs(1),
                 Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_secs(1),
                 &cancel
             )
             .is_some()
@@ -236,6 +259,8 @@ mod tests {
                 own,
                 Duration::from_secs(1),
                 Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_secs(1),
                 &cancel
             )
             .is_none(),
@@ -252,6 +277,8 @@ mod tests {
                 7,
                 Duration::from_millis(30),
                 Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(30),
                 &cancel
             )
             .is_none()
@@ -437,12 +464,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             driver.pid.store(own + 1, Ordering::Relaxed);
         });
-        let post = f.tails_api.start_post_with(
-            Duration::from_millis(500),
-            Duration::from_millis(10),
-            Duration::from_millis(5),
-            Cancel::default(),
-        );
+        let post = f
+            .tails_api
+            .start_post_with(
+                Duration::from_millis(500),
+                Duration::from_millis(10),
+                Duration::from_millis(5),
+                Cancel::default(),
+            )
+            .expect("the post watcher starts");
         let start = Instant::now();
         let mut got = None;
         while got.is_none() && start.elapsed() < Duration::from_secs(1) {
@@ -452,6 +482,59 @@ mod tests {
         assert_eq!(got.expect("a post tail").kind, TailKind::Post);
         // `take` consumed it; a second call has nothing.
         assert!(post.take().is_none());
+    }
+
+    struct SlowTail;
+
+    impl TailSource for SlowTail {
+        fn is_recording(&self) -> bool {
+            true
+        }
+
+        fn tail(
+            &self,
+            kind: TailKind,
+            left_at: SystemTime,
+            _: Duration,
+            _: Cancel,
+        ) -> AttentionTail {
+            std::thread::sleep(Duration::from_millis(50));
+            AttentionTail {
+                kind,
+                left_at,
+                returned_to: Some(FocusTarget {
+                    app: Some("Xcode".into()),
+                    window_title: None,
+                    element: None,
+                }),
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues: Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_post_watcher_keeps_nothing() {
+        let driver = Arc::new(FakeFocus::new(process::id() + 1));
+        let tails = Tails::new(driver, Arc::new(SlowTail));
+        let cancel = Cancel::default();
+        let token = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            token.cancel();
+        });
+        assert!(
+            tails
+                .post_with(
+                    Duration::from_secs(1),
+                    Duration::from_millis(10),
+                    Duration::from_millis(5),
+                    cancel
+                )
+                .is_none(),
+            "a tail recorded after cancel is dropped"
+        );
     }
 
     #[test]
@@ -464,6 +547,8 @@ mod tests {
                 7,
                 Duration::from_millis(40),
                 Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(40),
                 &cancel
             )
             .is_none()

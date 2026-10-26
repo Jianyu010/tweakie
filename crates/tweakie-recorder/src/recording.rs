@@ -441,8 +441,13 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                         cursor_crop: None,
                     };
                     let mut b = lock(buffer);
-                    b.frames.push(frame);
-                    b.note("frames", None);
+                    // A frame taken while Tweakie is in front is its own panel (or what the panel
+                    // covers). Never buffer it: a tail could otherwise ship it as the window the
+                    // user returned to, which the privacy rule excludes.
+                    if !b.own_front {
+                        b.frames.push(frame);
+                        b.note("frames", None);
+                    }
                 }
                 Err(e) => lock(buffer).note("frames", Some(driver_issue("frames", &e))),
             }

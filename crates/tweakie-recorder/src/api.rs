@@ -551,6 +551,20 @@ mod tests {
     }
 
     #[test]
+    fn frames_are_not_kept_while_tweakie_is_in_front() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.own_front.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            r.snapshot(window()).frames.is_empty(),
+            "the panel's own frames never enter the buffer"
+        );
+        r.stop();
+    }
+
+    #[test]
     fn a_tail_keeps_only_what_happened_after_focus_left() {
         let driver = Arc::new(FakeDriver::default());
         *driver.app.lock().unwrap() = "Preview".into();
