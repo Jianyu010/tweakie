@@ -120,7 +120,8 @@ impl OpenAiProvider {
     }
 }
 
-/// The earlier screens, each after a text part naming it, then the current screenshot.
+/// Every image, each after a text part naming it: the previous turn's tail, the earlier screens,
+/// the current screen, then this turn's return tail.
 fn image_parts(context: &ContextPacket) -> Vec<Value> {
     let image = |jpeg: &[u8]| {
         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
@@ -130,14 +131,8 @@ fn image_parts(context: &ContextPacket) -> Vec<Value> {
         })
     };
     let mut parts = Vec::new();
-    for frame in &context.earlier_frames {
-        parts.push(json!({ "type": "text", "text": format!("Earlier screen: {}", frame.label) }));
-        parts.push(image(&frame.jpeg));
-    }
-    if let Some(jpeg) = &context.screenshot_jpeg {
-        if !parts.is_empty() {
-            parts.push(json!({ "type": "text", "text": "Current screen:" }));
-        }
+    for (label, jpeg) in TweakiePrompt::labelled_images(context) {
+        parts.push(json!({ "type": "text", "text": label }));
         parts.push(image(jpeg));
     }
     parts
@@ -288,12 +283,13 @@ mod tests {
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[1]["role"], "user");
         let content = messages[1]["content"].as_array().unwrap();
-        assert_eq!(content[0]["type"], "image_url");
+        assert_eq!(content[0]["text"], "Current screen:");
+        assert_eq!(content[1]["type"], "image_url");
         assert_eq!(
-            content[0]["image_url"]["url"],
+            content[1]["image_url"]["url"],
             "data:image/jpeg;base64,/9g="
         );
-        let text = content[1]["text"].as_str().unwrap();
+        let text = content[2]["text"].as_str().unwrap();
         assert!(text.ends_with("Where is this?"));
         assert!(text.contains("app: Preview"));
     }

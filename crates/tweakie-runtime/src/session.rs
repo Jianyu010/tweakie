@@ -77,6 +77,10 @@ impl Session {
         self.status = None;
         self.error = None;
         self.busy = false;
+        // Tails belong to one turn: a return tail to the ask that captured it, a post tail to
+        // the turn that consumes it. Neither carries into a later request.
+        self.context.return_tail = None;
+        self.context.post_tail = None;
     }
 
     /// Starts answering `question`. Returns the run id and the request to send, or `None` when
@@ -166,6 +170,10 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
+    use tweakie_contracts::{AttentionTail, TailKind};
+
     use super::*;
 
     fn session() -> Session {
@@ -175,6 +183,42 @@ mod tests {
             ..Default::default()
         });
         s
+    }
+
+    #[test]
+    fn a_tail_never_carries_into_the_next_request() {
+        let tail = AttentionTail {
+            kind: TailKind::Return,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let mut s = session();
+        s.context.return_tail = Some(tail.clone());
+        s.context.post_tail = Some(tail);
+        let (_, req) = s.begin("Next?").unwrap();
+        assert!(req.context.return_tail.is_none());
+        assert!(req.context.post_tail.is_none());
+        s.cancel();
+
+        // The finish path clears them from the session too.
+        s.context.return_tail = Some(AttentionTail {
+            kind: TailKind::Return,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        });
+        let run = s.begin("One more?").unwrap().0;
+        s.apply(
+            run,
+            tweakie_agent_bridge::api::AgentOutput::Text("ok".into()),
+        );
+        s.finish(run).unwrap();
+        assert!(s.context.return_tail.is_none() && s.context.post_tail.is_none());
     }
 
     #[test]

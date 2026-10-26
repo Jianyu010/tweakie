@@ -145,7 +145,8 @@ impl AnthropicProvider {
     }
 }
 
-/// The earlier screens, each after a text block naming it, then the current screenshot.
+/// Every image, each after a text block naming it: the previous turn's tail, the earlier screens,
+/// the current screen, then this turn's return tail.
 pub(crate) fn image_blocks(context: &ContextPacket) -> Vec<Value> {
     let image = |jpeg: &[u8]| {
         json!({
@@ -158,14 +159,8 @@ pub(crate) fn image_blocks(context: &ContextPacket) -> Vec<Value> {
         })
     };
     let mut blocks = Vec::new();
-    for frame in &context.earlier_frames {
-        blocks.push(json!({ "type": "text", "text": format!("Earlier screen: {}", frame.label) }));
-        blocks.push(image(&frame.jpeg));
-    }
-    if let Some(jpeg) = &context.screenshot_jpeg {
-        if !blocks.is_empty() {
-            blocks.push(json!({ "type": "text", "text": "Current screen:" }));
-        }
+    for (label, jpeg) in TweakiePrompt::labelled_images(context) {
+        blocks.push(json!({ "type": "text", "text": label }));
         blocks.push(image(jpeg));
     }
     blocks
@@ -369,11 +364,9 @@ mod tests {
                 .starts_with("Earlier screen: Safari")
         );
         assert_eq!(blocks[2]["text"], "Current screen:");
-        assert_eq!(
-            image_blocks(&packet()).len(),
-            1,
-            "no label without earlier screens"
-        );
+        let current_only = image_blocks(&packet());
+        assert_eq!(current_only.len(), 2, "the current screen is labelled too");
+        assert_eq!(current_only[0]["text"], "Current screen:");
     }
 
     #[test]
@@ -401,8 +394,9 @@ mod tests {
         assert_eq!(body["fallbacks"], "default");
 
         let content = body["messages"][0]["content"].as_array().unwrap();
-        assert_eq!(content.first().unwrap()["type"], "image");
-        assert_eq!(content.first().unwrap()["source"]["data"], "/9g=");
+        assert_eq!(content[0]["text"], "Current screen:");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["data"], "/9g=");
         let text = content.last().unwrap()["text"].as_str().unwrap();
         assert!(text.ends_with("Where is this?"));
         assert!(text.contains("app: Preview"));
@@ -470,7 +464,8 @@ mod tests {
         assert!(first.ends_with("What is this?"));
         assert!(first.contains("app: Preview"));
         assert_eq!(messages[1]["content"], "A map of Paris.");
-        assert_eq!(messages[2]["content"][0]["type"], "image");
+        assert_eq!(messages[2]["content"][0]["text"], "Current screen:");
+        assert_eq!(messages[2]["content"][1]["type"], "image");
     }
 
     #[test]

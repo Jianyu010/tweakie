@@ -4241,6 +4241,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tweakie-agent-bridge",
+ "tweakie-contracts",
  "tweakie-driver",
  "tweakie-driver-macos",
  "tweakie-driver-windows",

@@ -20,9 +20,10 @@ use tauri::{
     WebviewWindowBuilder, WindowEvent, Wry,
 };
 use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ProxySettings};
+use tweakie_contracts::AttentionTail;
 use tweakie_driver::{DriverError, HotKeyId, OsDriver};
 use tweakie_recorder::api::Recorder;
-use tweakie_runtime::api::{Session, attach_attention};
+use tweakie_runtime::api::{Cancel, PostTail, Session, Tails, attach_attention};
 use tweakie_store::api::ConversationStore;
 
 use crate::settings::Settings;
@@ -55,7 +56,13 @@ pub struct App {
     pub session: Mutex<Session>,
     pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// The in-memory recent-activity buffer (ADR-0003); runs only while the setting is on.
-    pub recorder: Recorder,
+    pub recorder: Arc<Recorder>,
+    /// The grace, return tail and post-tail watcher (ADR-0003).
+    pub tails: Tails,
+    /// The post-tail watcher for this conversation; dropping it cancels the watch.
+    pub post_tail: Mutex<Option<PostTail>>,
+    /// The token that stops a return tail being recorded for the current submit.
+    pub return_tail_cancel: Mutex<Option<Cancel>>,
     /// Held while the recorder and tray are brought in line with the setting, so overlapping
     /// toggles take turns and the last one decides.
     recorder_control: Mutex<()>,
@@ -72,6 +79,37 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl App {
+    /// The tail recorded after the previous turn, if it has settled; taking it stops the watcher.
+    pub fn take_post_tail(&self) -> Option<AttentionTail> {
+        let post = lock(&self.post_tail).take()?;
+        post.take()
+    }
+
+    /// Starts watching for the first departure after this turn. Recording off means no watcher.
+    pub fn start_post_tail(&self) {
+        if !self.recorder.is_recording() {
+            return;
+        }
+        let mut slot = lock(&self.post_tail);
+        if let Some(old) = slot.take() {
+            old.cancel();
+        }
+        *slot = Some(self.tails.start_post(Cancel::default()));
+    }
+
+    /// Stops a return tail that is still being recorded for the current submit.
+    pub fn cancel_return_tail(&self) {
+        if let Some(cancel) = lock(&self.return_tail_cancel).take() {
+            cancel.cancel();
+        }
+    }
+
+    /// Drops every tail that is in flight or waiting for the next turn.
+    pub fn cancel_tails(&self) {
+        self.cancel_return_tail();
+        drop(lock(&self.post_tail).take());
+    }
+
     pub fn save_settings(&self) -> Result<(), String> {
         lock(&self.settings)
             .save(&self.settings_path)
@@ -151,6 +189,7 @@ impl App {
             if on {
                 state.recorder.start();
             } else {
+                state.cancel_tails();
                 state.recorder.stop();
             }
             state.sync_tray(&handle, on);
@@ -238,6 +277,8 @@ pub fn ask(app: AppHandle) {
             }
             return;
         }
+        // A new ask starts a new conversation: no tail from the previous one carries over.
+        state.cancel_tails();
         // Capture before any Tweakie UI appears, so we see what the user saw. The recent-activity
         // snapshot is a copy of memory, taken first.
         let clip = state
@@ -342,6 +383,7 @@ fn show_panel(app: &AppHandle) {
 
 pub fn hide_panel(app: &AppHandle) {
     let state = app.state::<App>();
+    state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
     if let Some(panel) = app.get_webview_window(PANEL) {
@@ -478,7 +520,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn main() {
     let driver = current_driver();
-    let recorder = Recorder::new(driver.clone());
+    let recorder = Arc::new(Recorder::new(driver.clone()));
+    let tails = Tails::new(driver.clone(), recorder.clone());
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::panel_state,
@@ -520,6 +563,9 @@ fn main() {
                 session: Mutex::new(Session::default()),
                 task: Mutex::new(None),
                 recorder,
+                tails,
+                post_tail: Mutex::new(None),
+                return_tail_cancel: Mutex::new(None),
                 recorder_control: Mutex::new(()),
                 hotkey_id: Mutex::new(None),
                 hotkey_note: Mutex::new(None),
