@@ -91,8 +91,13 @@ impl Session {
         self.status = None;
         self.error = None;
         self.busy = false;
-        // Tails belong to one turn: a return tail to the ask that captured it, a post tail to
-        // the turn that consumes it. Neither carries into a later request.
+        self.clear_tails();
+    }
+
+    /// Tails belong to one turn: a return tail to the ask that captured it, a post tail to the
+    /// turn that consumes it. Neither carries into a later request, and neither stays in memory
+    /// once the turn ends, failed or not.
+    fn clear_tails(&mut self) {
         self.context.return_tail = None;
         self.context.post_tail = None;
     }
@@ -157,6 +162,9 @@ impl Session {
         self.busy = false;
         self.status = None;
         self.error = Some(message);
+        // A failed turn is over too: drop the tails and their frames so a later cancel/close
+        // does not have to, and the chip stops advertising them.
+        self.clear_tails();
         true
     }
 
@@ -199,6 +207,17 @@ mod tests {
         s
     }
 
+    fn tail(kind: TailKind) -> AttentionTail {
+        AttentionTail {
+            kind,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        }
+    }
+
     #[test]
     fn a_tail_never_carries_into_the_next_request() {
         let tail = AttentionTail {
@@ -237,14 +256,6 @@ mod tests {
 
     #[test]
     fn tails_attached_to_the_running_ask_show_in_the_chip() {
-        let tail = |kind| AttentionTail {
-            kind,
-            left_at: SystemTime::now(),
-            returned_to: None,
-            frames: Vec::new(),
-            events: Vec::new(),
-            issues: Vec::new(),
-        };
         let mut s = session();
         let run = s.begin("What?").unwrap().0;
         // A tail from an abandoned run is refused and does not reach the chip.
@@ -255,6 +266,20 @@ mod tests {
         assert!(s.snapshot(vec![]).chip.contains("previous tail"));
         assert!(s.attach_tail(run, tail(TailKind::Return)));
         assert!(s.snapshot(vec![]).chip.contains("after asking"));
+    }
+
+    #[test]
+    fn a_failed_turn_drops_its_tails() {
+        let mut s = session();
+        let run = s.begin("What?").unwrap().0;
+        assert!(s.attach_tail(run, tail(TailKind::Return)));
+        assert!(s.attach_tail(run, tail(TailKind::Post)));
+        assert!(s.snapshot(vec![]).chip.contains("after asking"));
+
+        assert!(s.fail(run, "the agent failed".into()));
+        assert!(s.context.return_tail.is_none() && s.context.post_tail.is_none());
+        assert!(!s.snapshot(vec![]).chip.contains("after asking"));
+        assert!(!s.snapshot(vec![]).chip.contains("previous tail"));
     }
 
     #[test]
