@@ -10,7 +10,7 @@ use std::mem::size_of;
 
 use tweakie_driver::{DriverError, PauseReason, Result};
 use windows::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory,
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
     WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
 };
 use windows::core::PWSTR;
@@ -84,9 +84,10 @@ unsafe fn lock_state(buffer: PWSTR, bytes: u32) -> std::result::Result<bool, Str
     Ok(level_locked(info.Level, level1.SessionFlags))
 }
 
-/// The pure part: `WTS_SESSIONSTATE_LOCK` is the only flag that pauses recording.
+/// The pure part: only an explicit `WTS_SESSIONSTATE_UNLOCK` resumes recording. `LOCK`,
+/// `UNKNOWN` and any value this driver does not know pause, so an unreadable state fails closed.
 fn level_locked(level: u32, flags: i32) -> bool {
-    level == 1 && flags as u32 == WTS_SESSIONSTATE_LOCK
+    level == 1 && flags as u32 != WTS_SESSIONSTATE_UNLOCK
 }
 
 #[cfg(test)]
@@ -94,10 +95,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_lock_flag_pauses() {
+    fn everything_but_an_explicit_unlock_pauses() {
+        use windows::Win32::System::RemoteDesktop::{
+            WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNKNOWN,
+        };
+
         assert!(level_locked(1, WTS_SESSIONSTATE_LOCK as i32));
-        assert!(!level_locked(1, 1)); // WTS_SESSIONSTATE_UNLOCK
-        assert!(!level_locked(1, -1)); // WTS_SESSIONSTATE_UNKNOWN
+        assert!(!level_locked(1, WTS_SESSIONSTATE_UNLOCK as i32));
+        assert!(level_locked(1, WTS_SESSIONSTATE_UNKNOWN as i32));
+        assert!(level_locked(1, 123), "an unknown flag fails closed");
         assert!(!level_locked(0, WTS_SESSIONSTATE_LOCK as i32));
     }
 }

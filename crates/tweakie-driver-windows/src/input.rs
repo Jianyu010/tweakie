@@ -76,6 +76,8 @@ impl Default for Manager {
 struct Registration {
     thread_id: u32,
     alive: Arc<AtomicBool>,
+    /// Held while a callback runs; `unwatch` takes it so no callback can start after it returns.
+    delivery: Arc<Mutex<()>>,
     /// Signalled when the hook thread has unhooked and exited.
     released: Receiver<()>,
 }
@@ -93,10 +95,11 @@ impl Manager {
         let raw = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel::<Raw>(QUEUE);
         let alive = Arc::new(AtomicBool::new(true));
-        let worker_alive = alive.clone();
+        let delivery = Arc::new(Mutex::new(()));
+        let (worker_alive, worker_delivery) = (alive.clone(), delivery.clone());
         spawn(
             "tweakie-input-worker",
-            move || run_worker(rx, on_event, uia, worker_alive),
+            move || run_worker(rx, on_event, uia, worker_alive, worker_delivery),
             "watch_input",
         )?;
 
@@ -121,6 +124,7 @@ impl Manager {
                     Registration {
                         thread_id,
                         alive,
+                        delivery,
                         released: released_rx,
                     },
                 );
@@ -151,8 +155,11 @@ impl Manager {
         let Some(registration) = lock(&self.watches).remove(&id.0) else {
             return Ok(());
         };
-        // The worker checks this before naming an element or calling back.
         registration.alive.store(false, Ordering::Release);
+        // Wait for a callback already in flight. A worker that is still naming an element holds
+        // no lock; when it is done it takes this one, sees `alive == false`, and drops the event.
+        // Once this returns, no callback can start.
+        drop(lock(&registration.delivery));
         let posted =
             unsafe { PostThreadMessageW(registration.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         if posted.is_err() {
@@ -195,19 +202,28 @@ fn run_hook(
     }
     let thread_id = unsafe { GetCurrentThreadId() };
     context.thread_id.store(thread_id, Ordering::Release);
+    // The start timed out before this thread reached here (and could not post WM_QUIT yet).
+    if !context.alive.load(Ordering::Acquire) {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+        let _ = released.send(());
+        return;
+    }
 
     // SAFETY: a global low-level mouse hook; `hmod` must be None for WH_MOUSE_LL and the thread
     // id 0. The callback matches HOOKPROC and only touches this thread's `HOOK` slot.
     match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0) } {
         Ok(hook) => {
-            let _ = ready.send(Ok(thread_id));
-            loop {
-                // SAFETY: pumps this thread's queue; the hook callback runs from here.
-                let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-                if result.0 <= 0 {
-                    break;
+            if ready.send(Ok(thread_id)).is_ok() {
+                loop {
+                    // SAFETY: pumps this thread's queue; the hook callback runs from here.
+                    let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+                    if result.0 <= 0 {
+                        break;
+                    }
                 }
             }
+            // Either the caller timed out (nobody will ever post WM_QUIT) or the loop ended:
+            // unhook on this thread before leaving.
             // SAFETY: the hook was installed above on this thread and is unhooked once.
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);
@@ -276,6 +292,7 @@ fn run_worker(
     on_event: InputEventCallback,
     uia: Arc<Uia>,
     alive: Arc<AtomicBool>,
+    delivery: Arc<Mutex<()>>,
 ) {
     let mut last_scroll: Option<Instant> = None;
     while let Ok(raw) = rx.recv() {
@@ -305,7 +322,14 @@ fn run_worker(
                 }
             }
         };
+        // The callback starts only under this gate and after the stop flag is checked there, so
+        // `unwatch_input` can wait for an in-flight callback and guarantee none follows it.
+        let gate = lock(&delivery);
+        if !alive.load(Ordering::Acquire) {
+            break;
+        }
         let _ = catch_unwind(AssertUnwindSafe(|| on_event(event)));
+        drop(gate);
     }
 }
 

@@ -71,11 +71,12 @@ to start from.
    - `permissions` / `request_permission`: only if a real block exists.
 3. **Recent activity (ADR-0003)** — both **done** (#124):
    - `capture_pause`: **done** — `WTSQuerySessionInformationW(WTSSessionInfoEx)` reads the current
-     session's `SessionFlags`; `WTS_SESSIONSTATE_LOCK` returns `ScreenLocked` and
-     `WTS_SESSIONSTATE_UNLOCK` resumes. The Recorder polls it each tick, so no hidden window or
-     session-notification subscription is kept. A failed query or an unreadable session record is
-     an error, and the Recorder fails closed. Windows has no Secure Input equivalent, so a
-     password field alone does not pause recording.
+     session's `SessionFlags`; only `WTS_SESSIONSTATE_UNLOCK` resumes. `LOCK`, `UNKNOWN` and any
+     value this driver does not know return `ScreenLocked`, so an unreadable state fails closed.
+     The Recorder polls it each tick, so no hidden window or session-notification subscription is
+     kept. A failed query or an unreadable session record is an error, and the Recorder fails
+     closed. Windows has no Secure Input equivalent, so a password field alone does not pause
+     recording.
    - `watch_input`: **done** — a listen-only `SetWindowsHookExW(WH_MOUSE_LL)` hook on its own
      message-loop thread. The callback only stamps the event and queues the point; a worker
      coalesces scroll bursts (one per 500 ms, as on macOS), normalizes the point to its display,
