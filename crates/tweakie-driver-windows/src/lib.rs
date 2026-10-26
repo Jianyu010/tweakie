@@ -37,6 +37,9 @@ use tweakie_driver::{
 pub struct WindowsDriver {
     hotkeys: hotkey::Manager,
     uia: Arc<uia::Uia>,
+    /// A second UI Automation client only for click hit-tests: a slow app clicked during
+    /// recording cannot block the ask flow's worker or consume its abandoned-worker budget.
+    hit_test: Arc<uia::Uia>,
     input: input::Manager,
 }
 
@@ -46,6 +49,7 @@ impl Default for WindowsDriver {
         Self {
             hotkeys: hotkey::Manager::default(),
             uia: Arc::new(uia::Uia::new()),
+            hit_test: Arc::new(uia::Uia::new()),
             input: input::Manager::default(),
         }
     }
@@ -151,7 +155,7 @@ impl OsDriver for WindowsDriver {
     // WH_MOUSE_LL on its own message-loop thread; raw points go to a worker that names the
     // element under a click through UI Automation. Keys are never seen, injected events skipped.
     fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
-        self.input.watch(on_event, self.uia.clone())
+        self.input.watch(on_event, self.hit_test.clone())
     }
 
     // Posts WM_QUIT to that thread, which unhooks and exits.

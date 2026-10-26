@@ -80,10 +80,13 @@ to start from.
    - `watch_input`: **done** — a listen-only `SetWindowsHookExW(WH_MOUSE_LL)` hook on its own
      message-loop thread. The callback only stamps the event and queues the point; a worker
      coalesces scroll bursts (one per 500 ms, as on macOS), normalizes the point to its display,
-     and names the element under a click through the shared UI Automation worker
-     (`ElementFromPoint`, password-field names withheld, 80-character cap). Keys are never in the
-     hook's message set, and `LLMHF_INJECTED` events are skipped so Tweakie cannot record itself.
-     `unwatch_input` posts `WM_QUIT`, which unhooks and stops the threads.
+     and names the element under a click through its own UI Automation worker (`ElementFromPoint`,
+     password-field names withheld, 80-character cap), so a slow app clicked during recording
+     cannot block the ask flow's worker. Keys are never in the hook's message set. Every mouse
+     event is reported, including one another tool injects (an on-screen keyboard, automation,
+     remote desktop); once `perform` exists it must suppress the events Tweakie itself injects
+     (#17). `unwatch_input` posts `WM_QUIT`, which unhooks and stops the threads, and dropping the
+     driver stops any watch that was never unwatched.
 
 ## UI Automation
 

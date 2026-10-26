@@ -3,8 +3,11 @@
 //! One low-level mouse hook (`WH_MOUSE_LL`) runs on its own thread with a message loop. The hook
 //! callback only stamps the event and hands a raw point to a worker: naming the element under a
 //! click is a UI Automation call into another process and must not run inside the hook, where a
-//! slow callback would make Windows remove the hook. Keys are never in the hook's messages, and
-//! synthetic (injected) mouse events are ignored so Tweakie cannot record itself.
+//! slow callback would make Windows remove the hook. Keys are never in the hook's messages.
+//!
+//! Every mouse event is reported, including one another tool injects (an on-screen keyboard,
+//! automation, remote desktop): those are still what the user did. Once `perform` exists (#17) it
+//! must suppress the events Tweakie itself injects, rather than the watch dropping all of them.
 //!
 //! The worker coalesces scroll bursts the same way the macOS driver does, normalizes points to the
 //! display they are on, names the element under a click through the shared UI Automation worker,
@@ -22,7 +25,7 @@ use tweakie_driver::{DriverError, InputEvent, InputEventCallback, Result, WatchI
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    CallNextHookEx, GetMessageW, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
     PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN,
     WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
 };
@@ -176,6 +179,25 @@ impl Manager {
     }
 }
 
+impl Drop for Manager {
+    fn drop(&mut self) {
+        let watches = self
+            .watches
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        // No caller is left to unwatch: stop every hook thread and let its worker's channel
+        // close. No waiting here, so a driver drop cannot stall on a UI Automation call.
+        for (_, registration) in watches.drain() {
+            registration.alive.store(false, Ordering::Release);
+            // SAFETY: the thread id belongs to a live hook thread; a failed post means it is
+            // already gone, and Windows released its hook with it.
+            unsafe {
+                let _ = PostThreadMessageW(registration.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static, operation: &'static str) -> Result<()> {
     thread::Builder::new()
         .name(name.into())
@@ -264,9 +286,6 @@ fn forward(wparam: WPARAM, lparam: LPARAM) {
     }
     // SAFETY: for code >= 0 a low-level mouse hook's lparam points to an MSLLHOOKSTRUCT.
     let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-    if info.flags & LLMHF_INJECTED != 0 {
-        return;
-    }
     let at = SystemTime::now();
     let message = wparam.0 as u32;
     let _ = if is_click(message) {

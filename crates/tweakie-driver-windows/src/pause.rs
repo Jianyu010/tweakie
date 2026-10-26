@@ -84,10 +84,11 @@ unsafe fn lock_state(buffer: PWSTR, bytes: u32) -> std::result::Result<bool, Str
     Ok(level_locked(info.Level, level1.SessionFlags))
 }
 
-/// The pure part: only an explicit `WTS_SESSIONSTATE_UNLOCK` resumes recording. `LOCK`,
-/// `UNKNOWN` and any value this driver does not know pause, so an unreadable state fails closed.
+/// The pure part: only a level-1 record with an explicit `WTS_SESSIONSTATE_UNLOCK` resumes
+/// recording. `LOCK`, `UNKNOWN`, another level and any value this driver does not know pause, so
+/// an unreadable state fails closed.
 fn level_locked(level: u32, flags: i32) -> bool {
-    level == 1 && flags as u32 != WTS_SESSIONSTATE_UNLOCK
+    level != 1 || flags as u32 != WTS_SESSIONSTATE_UNLOCK
 }
 
 #[cfg(test)]
@@ -104,6 +105,9 @@ mod tests {
         assert!(!level_locked(1, WTS_SESSIONSTATE_UNLOCK as i32));
         assert!(level_locked(1, WTS_SESSIONSTATE_UNKNOWN as i32));
         assert!(level_locked(1, 123), "an unknown flag fails closed");
-        assert!(!level_locked(0, WTS_SESSIONSTATE_LOCK as i32));
+        assert!(
+            level_locked(0, WTS_SESSIONSTATE_UNLOCK as i32),
+            "another level fails closed too"
+        );
     }
 }
