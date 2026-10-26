@@ -462,6 +462,50 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_focus_read_after_a_capture_drops_the_frame() {
+        let driver = FakeDriver::default();
+        driver.switch_to("Mail", "com.apple.mail");
+        let before: crate::recording::Front = (Some(1), Some("Mail".into()), Some("Doc".into()));
+        assert!(!crate::recording::moved(&driver, Some(&before)));
+
+        driver.focus_fails.store(true, Ordering::Relaxed);
+        assert!(
+            crate::recording::moved(&driver, Some(&before)),
+            "an unreadable focus cannot rule out a denied app"
+        );
+    }
+
+    #[test]
+    fn a_click_in_a_denied_app_between_polls_is_dropped() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        // The loop sleeps for ten seconds after its first frame, so it never sees the visit.
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                tick: Duration::from_secs(10),
+                frame_interval: Duration::from_secs(10),
+                ..Default::default()
+            },
+        );
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        r.set_denied_apps(vec!["com.bank.app".into()]);
+
+        driver.switch_to("Bank", "com.bank.app");
+        driver.click_at(SystemTime::now() + Duration::from_millis(5));
+        driver.switch_to("Mail", "com.apple.mail");
+        let clip = r.snapshot(window());
+        assert!(
+            !clip
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, AttentionEventKind::Click { .. })),
+            "a click in a denied app leaves no event"
+        );
+    }
+
+    #[test]
     fn a_snapshot_asks_about_a_pause_itself() {
         // The loop ticks rarely: only the snapshot's own check can see the pause in time.
         let driver = Arc::new(FakeDriver::default());

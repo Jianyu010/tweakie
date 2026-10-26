@@ -209,16 +209,27 @@ impl Recording {
             }
         }
         let buffer = self.buffer.clone();
+        let input_driver = self.driver.clone();
+        let own = std::process::id();
         let watch = self.driver.watch_input(Arc::new(move |event| {
-            let mut b = lock(&buffer);
             let (at, kind) = match event {
                 InputEvent::Click {
                     at, x, y, element, ..
                 } => (at, AttentionEventKind::Click { x, y, element }),
                 InputEvent::Scroll { at } => (at, AttentionEventKind::Scroll),
             };
+            // Re-read focus when input happens: a visit to a denied app shorter than one poll
+            // must not leave a click (with its element text) or scroll behind. Focus is read
+            // before the buffer lock, as the loop does.
+            let front = input_driver.focused_app();
+            let mut b = lock(&buffer);
             if !b.listening() || at < b.active_since {
                 return;
+            }
+            match front {
+                Ok(app) if app.pid == Some(own) || is_denied(&app, &b.deny) => return,
+                Err(_) => return,
+                _ => {}
             }
             b.events.push(at, kind);
         }));
@@ -669,15 +680,18 @@ fn check_pause(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, now: SystemTime) -
     hold
 }
 
-type Front = (Option<u32>, Option<String>, Option<String>);
+pub(crate) type Front = (Option<u32>, Option<String>, Option<String>);
 
 /// Whether the frontmost window changed since `before` (the pid, app and title read before a
 /// capture).
-fn moved(driver: &dyn OsDriver, before: Option<&Front>) -> bool {
+pub(crate) fn moved(driver: &dyn OsDriver, before: Option<&Front>) -> bool {
     match (driver.focused_app(), before) {
         (Ok(app), Some((pid, name, title))) => {
             app.pid != *pid || app.name != *name || app.window_title != *title
         }
+        // A focus read that fails cannot tie the frame to the window before the capture: drop
+        // it, since it may show a denied app that the next poll no longer sees.
+        (Err(_), Some(_)) => true,
         _ => false,
     }
 }
