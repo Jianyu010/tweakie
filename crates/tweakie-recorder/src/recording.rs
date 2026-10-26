@@ -12,7 +12,9 @@ use tweakie_contracts::{
     AttentionClip, AttentionEventKind, AttentionTail, FocusTarget, Frame, FrameTier, Issue,
     IssueKind, TailKind,
 };
-use tweakie_driver::{DriverError, InputEvent, OsDriver, PauseReason, ScreenshotRequest, WatchId};
+use tweakie_driver::{
+    DriverError, FocusedApp, InputEvent, OsDriver, PauseReason, ScreenshotRequest, WatchId,
+};
 
 use crate::events::EventTrack;
 use crate::frames::Frames;
@@ -60,6 +62,11 @@ struct Buffer {
     blind: bool,
     /// Tweakie itself is frontmost: input then is the user working in Tweakie, not elsewhere.
     own_front: bool,
+    /// The frontmost app is on the user's deny list (ADR-0003): it leaves no frame, event,
+    /// input or tail detail.
+    denied: bool,
+    /// Lowercased stable ids and names the user asked to keep out of recent activity.
+    deny: Vec<String>,
     /// Input from before this moment is dropped: it is when recording started or last came back
     /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
     /// reports late can then never land in a stretch that was not being recorded.
@@ -79,6 +86,8 @@ impl Buffer {
             paused: None,
             blind: false,
             own_front: false,
+            denied: false,
+            deny: Vec::new(),
             active_since: SystemTime::UNIX_EPOCH,
             recording: false,
             notes: Vec::new(),
@@ -92,7 +101,7 @@ impl Buffer {
 
     /// Whether input may be recorded right now.
     fn listening(&self) -> bool {
-        self.recording && self.paused.is_none() && !self.blind && !self.own_front
+        self.recording && self.paused.is_none() && !self.blind && !self.own_front && !self.denied
     }
 
     fn note(&mut self, key: &'static str, issue: Option<Issue>) {
@@ -137,6 +146,29 @@ impl Recording {
             .is_some()
     }
 
+    pub(crate) fn set_denied_apps(&self, apps: Vec<String>) {
+        let deny: Vec<String> = apps
+            .into_iter()
+            .map(|app| app.trim().to_lowercase())
+            .filter(|app| !app.is_empty())
+            .collect();
+        let front = self.driver.focused_app().ok();
+        let now = SystemTime::now();
+        let mut b = lock(&self.buffer);
+        let was = b.denied;
+        b.deny = deny;
+        if b.deny.is_empty() {
+            b.denied = false;
+            b.note("deny", None);
+            if was {
+                b.active_since = now;
+            }
+        } else if let Some(app) = front {
+            // Clear at once if the app in front is now denied; otherwise the next tick sees it.
+            update_denied(&mut b, &app, now);
+        }
+    }
+
     /// Starts the loop if it is not running.
     pub(crate) fn start(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,9 +178,14 @@ impl Recording {
         {
             // Whatever a late callback slipped in since the last stop is not this session's.
             let mut b = lock(&self.buffer);
+            let now = SystemTime::now();
             b.clear();
             b.recording = true;
-            b.active_since = SystemTime::now();
+            b.active_since = now;
+            // A denied app already in front is known before the first tick.
+            if let Ok(app) = self.driver.focused_app() {
+                update_denied(&mut b, &app, now);
+            }
         }
         let buffer = self.buffer.clone();
         let watch = self.driver.watch_input(Arc::new(move |event| {
@@ -228,12 +265,14 @@ impl Recording {
         // Asked again here, not taken from the loop's last tick: a pause that began since then
         // (or while the loop was blocked in a capture) clears the buffer before anything leaves.
         let hold = check_pause(&*self.driver, &self.buffer, now);
+        // The frontmost app may have become denied since the last tick; check it before reading.
+        let denied = !hold && check_denied(&*self.driver, &self.buffer, now);
         let b = lock(&self.buffer);
         let mut issues: Vec<Issue> = b.notes.iter().map(|(_, i)| i.clone()).collect();
         if let Some(reason) = b.paused {
             issues.push(pause::issue(reason));
         }
-        if hold {
+        if hold || denied {
             return AttentionClip {
                 hotkey_at: Some(now),
                 issues,
@@ -275,7 +314,10 @@ impl Recording {
         // before the tail ends, and the window read during the pause must never resurface as
         // `returned_to`.
         let paused_at_start = check_pause(&*self.driver, &self.buffer, SystemTime::now());
-        if paused_at_start {
+        // Likewise a denied app in front at the start leaves no `returned_to` or detail.
+        let denied_at_start =
+            !paused_at_start && check_denied(&*self.driver, &self.buffer, SystemTime::now());
+        if paused_at_start || denied_at_start {
             let b = lock(&self.buffer);
             let mut issues: Vec<Issue> = b.notes.iter().map(|(_, issue)| issue.clone()).collect();
             if let Some(reason) = b.paused {
@@ -319,10 +361,10 @@ impl Recording {
                 break;
             }
             {
-                // The recorder loop clears the buffer when it notices a pause; stop reading
-                // focus while it says so, rather than polling the driver behind the pause.
+                // The recorder loop clears the buffer when it notices a pause or a denied app;
+                // stop reading focus while either holds, rather than polling behind it.
                 let b = lock(&self.buffer);
-                if b.paused.is_some() || b.blind {
+                if b.paused.is_some() || b.blind || b.denied {
                     break;
                 }
             }
@@ -350,15 +392,16 @@ impl Recording {
         }
 
         let now = SystemTime::now();
-        // Asked again here, so a pause that began during the tail clears the buffer before any
-        // of it leaves; a tail obeys the same privacy rules as the rolling buffer.
+        // Asked again here, so a pause or a denied app that began during the tail clears the
+        // buffer before any of it leaves; a tail obeys the same privacy rules as the buffer.
         let hold = check_pause(&*self.driver, &self.buffer, now);
+        let denied = !hold && check_denied(&*self.driver, &self.buffer, now);
         let b = lock(&self.buffer);
         issues.extend(b.notes.iter().map(|(_, issue)| issue.clone()));
         if let Some(reason) = b.paused {
             issues.push(pause::issue(reason));
         }
-        if hold {
+        if hold || denied {
             // A pause clears the tail completely: frames, events and the window name the focus
             // read before the pause. Keeping `returned_to` would still deliver the sensitive
             // app/window title through `Tails::useful`.
@@ -433,11 +476,13 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     last_other = now;
                 }
                 b.own_front = own;
+                let denied = update_denied(&mut b, &app, now);
                 if !was && b.listening() {
                     b.active_since = now;
                 }
                 b.note("focus", None);
-                if !own {
+                // A denied app leaves no trace, not even a focus event.
+                if !own && !denied {
                     b.events.focus(now, app.name, app.window_title);
                 }
                 Some(front)
@@ -447,6 +492,13 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 None
             }
         };
+
+        // A denied app is not captured, and the buffer was cleared on entry.
+        if lock(buffer).denied {
+            last_frame = None;
+            sleep_rest(started, config.tick, stop);
+            continue;
+        }
 
         if last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval) {
             last_frame = Some(Instant::now());
@@ -474,8 +526,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     let mut b = lock(buffer);
                     // A frame taken while Tweakie is in front is its own panel (or what the panel
                     // covers). Never buffer it: a tail could otherwise ship it as the window the
-                    // user returned to, which the privacy rule excludes.
-                    if !b.own_front {
+                    // user returned to, which the privacy rule excludes. A denied app is dropped
+                    // the same way when the deny list changed during the capture.
+                    if !b.own_front && !b.denied {
                         b.frames.push(frame);
                         b.note("frames", None);
                     }
@@ -491,6 +544,54 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             b.frames.prune(now, &moments);
         }
         sleep_rest(started, config.tick, stop);
+    }
+}
+
+/// Whether `app` is on the user's deny list, matching the stable id or the display name,
+/// case-insensitively. Tweakie itself is never matched: its own windows are already excluded.
+fn is_denied(app: &FocusedApp, deny: &[String]) -> bool {
+    if app.pid == Some(std::process::id()) {
+        return false;
+    }
+    let listed = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some_and(|value| {
+                let value = value.to_lowercase();
+                deny.iter().any(|entry| entry == &value)
+            })
+    };
+    listed(app.id.as_deref()) || listed(app.name.as_deref())
+}
+
+/// Records whether the frontmost app is denied; going in clears the buffer, coming out starts a
+/// new stretch so no late input from the denied app lands in it. Returns the new answer.
+fn update_denied(b: &mut Buffer, app: &FocusedApp, now: SystemTime) -> bool {
+    let denied = is_denied(app, &b.deny);
+    let was = b.denied;
+    b.denied = denied;
+    if denied && !was {
+        b.clear();
+    } else if !denied && was {
+        b.active_since = now;
+    }
+    b.note(
+        "deny",
+        denied.then(|| pause::denied(app.name.as_deref(), app.id.as_deref())),
+    );
+    denied
+}
+
+/// Asks the frontmost app whether it is denied and records the answer; true while recording must
+/// hold off. An unreadable focus keeps the last answer: a denied app stays denied.
+fn check_denied(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, now: SystemTime) -> bool {
+    match driver.focused_app() {
+        Ok(app) => {
+            let mut b = lock(buffer);
+            update_denied(&mut b, &app, now)
+        }
+        Err(_) => lock(buffer).denied,
     }
 }
 

@@ -42,6 +42,15 @@ impl Recorder {
         self.recording.is_running()
     }
 
+    /// Replaces the apps the user asked to keep out of recent activity (ADR-0003). Entries match
+    /// the stable app id (bundle id on macOS, AppUserModelID or executable path on Windows) or the
+    /// app name, case-insensitively. When the app in front is denied, the buffer clears at once
+    /// and the snapshot and tails stay empty with an issue saying why; the list itself is kept
+    /// across [`Recorder::stop`] and [`Recorder::start`].
+    pub fn set_denied_apps(&self, apps: Vec<String>) {
+        self.recording.set_denied_apps(apps);
+    }
+
     /// The last `window` of every tier (dense and sparse frames, oldest first; events), frozen
     /// now: the before part of an ask. Each tier keeps only its own extent within `window`. Call
     /// it before any Tweakie UI appears. When recording is off the clip is empty and says so in
@@ -81,6 +90,7 @@ mod tests {
     struct FakeDriver {
         picture: AtomicU8,
         app: Mutex<String>,
+        app_id: Mutex<Option<String>>,
         paused: Mutex<Option<PauseReason>>,
         /// The pause check fails, as on a driver that cannot read it.
         pause_fails: std::sync::atomic::AtomicBool,
@@ -109,6 +119,11 @@ mod tests {
                 element: Some("AXButton \"Next\"".into()),
             });
         }
+
+        fn switch_to(&self, name: &str, id: &str) {
+            *self.app.lock().unwrap() = name.into();
+            *self.app_id.lock().unwrap() = Some(id.into());
+        }
     }
 
     impl OsDriver for FakeDriver {
@@ -124,6 +139,7 @@ mod tests {
         fn focused_app(&self) -> Result<FocusedApp> {
             Ok(FocusedApp {
                 name: Some(self.app.lock().unwrap().clone()),
+                id: self.app_id.lock().unwrap().clone(),
                 window_title: Some("Doc".into()),
                 pid: Some(if self.own_front.load(Ordering::Relaxed) {
                     std::process::id()
@@ -282,6 +298,75 @@ mod tests {
 
         *driver.paused.lock().unwrap() = None;
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+    }
+
+    #[test]
+    fn a_denied_app_clears_the_buffer_and_records_nothing() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.set_denied_apps(vec![" COM.BANK.APP ".into()]);
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.switch_to("Bank", "com.bank.app");
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.is_empty()
+                && clip.events.is_empty()
+                && clip.issues.iter().any(|i| i.message.contains("deny list"))
+        }));
+        driver.click();
+        assert!(
+            r.snapshot(window()).events.is_empty(),
+            "input while a denied app is in front is dropped"
+        );
+
+        driver.switch_to("Mail", "com.apple.mail");
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        assert!(
+            !r.snapshot(window())
+                .issues
+                .iter()
+                .any(|i| i.message.contains("deny list"))
+        );
+    }
+
+    #[test]
+    fn setting_the_deny_list_clears_at_once_when_the_app_is_already_in_front() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.switch_to("Bank", "com.bank.app");
+        // The name matches case-insensitively; the buffer clears without waiting for a tick.
+        r.set_denied_apps(vec![" bank ".into()]);
+        let clip = r.snapshot(window());
+        assert!(clip.frames.is_empty() && clip.events.is_empty());
+        assert!(clip.issues.iter().any(|i| i.message.contains("deny list")));
+    }
+
+    #[test]
+    fn a_tail_into_a_denied_app_is_empty_and_says_why() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.switch_to("Bank", "com.bank.app");
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_millis(50),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_none(), "a denied app is never named");
+        assert!(tail.frames.is_empty() && tail.events.is_empty());
+        assert!(tail.issues.iter().any(|i| i.message.contains("deny list")));
     }
 
     #[test]
