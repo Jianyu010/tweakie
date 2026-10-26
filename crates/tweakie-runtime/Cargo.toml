@@ -8,7 +8,10 @@ publish.workspace = true
 
 [dependencies]
 tweakie-agent-bridge.workspace = true
+tweakie-common.workspace = true
 tweakie-contracts.workspace = true
+tweakie-driver.workspace = true
+tweakie-recorder.workspace = true
 tweakie-store.workspace = true
 serde = { version = "1", features = ["derive"] }
 

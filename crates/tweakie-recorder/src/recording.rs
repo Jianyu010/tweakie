@@ -7,12 +7,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use tweakie_contracts::{AttentionClip, AttentionEventKind, Frame, FrameTier, Issue, IssueKind};
+use tweakie_common::Cancel;
+use tweakie_contracts::{
+    AttentionClip, AttentionEventKind, AttentionTail, FocusTarget, Frame, FrameTier, Issue,
+    IssueKind, TailKind,
+};
 use tweakie_driver::{DriverError, InputEvent, OsDriver, PauseReason, ScreenshotRequest, WatchId};
 
 use crate::events::EventTrack;
 use crate::frames::Frames;
 use crate::pause;
+
+/// How often a tail checks whether focus came back to Tweakie or the caller cancelled.
+const TAIL_POLL: Duration = Duration::from_millis(25);
 
 /// How the Recorder samples. The defaults are ADR-0003's dense tier and event track.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -242,6 +249,120 @@ impl Recording {
             issues,
         }
     }
+
+    /// The `length` after focus left Tweakie at `left_at` (ADR-0003). Blocks for at most
+    /// `length`, stops early when focus comes back or `cancel` fires, and returns what was
+    /// recorded up to that point. Frames from before `left_at` are never included.
+    pub(crate) fn tail(
+        &self,
+        kind: TailKind,
+        left_at: SystemTime,
+        length: Duration,
+        cancel: Cancel,
+    ) -> AttentionTail {
+        if !self.is_running() {
+            return AttentionTail {
+                kind,
+                left_at,
+                returned_to: None,
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues: vec![Issue::new(IssueKind::Unsupported, "recent activity is off")],
+            };
+        }
+
+        let own = std::process::id();
+        let mut issues = Vec::new();
+        let returned_to = match self.driver.focused_app() {
+            // Focus did not leave, or came back before the tail started: nothing to keep.
+            Ok(app) if app.pid == Some(own) => {
+                return AttentionTail {
+                    kind,
+                    left_at,
+                    returned_to: None,
+                    frames: Vec::new(),
+                    events: Vec::new(),
+                    issues: vec![Issue::new(IssueKind::Cancelled, "focus stayed in Tweakie")],
+                };
+            }
+            Ok(app) => focus_target(app),
+            Err(error) => {
+                issues.push(driver_issue("focus", &error));
+                None
+            }
+        };
+
+        // The Recorder loop keeps capturing; this only waits for the tail to be long enough.
+        let started = Instant::now();
+        while started.elapsed() < length {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if self
+                .driver
+                .focused_app()
+                .is_ok_and(|app| app.pid == Some(own))
+            {
+                break;
+            }
+            let left = length.saturating_sub(started.elapsed());
+            std::thread::sleep(TAIL_POLL.min(left));
+        }
+
+        if !self.is_running() {
+            issues.push(Issue::new(IssueKind::Unsupported, "recent activity is off"));
+            return AttentionTail {
+                kind,
+                left_at,
+                returned_to,
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues,
+            };
+        }
+
+        let now = SystemTime::now();
+        // Asked again here, so a pause that began during the tail clears the buffer before any
+        // of it leaves; a tail obeys the same privacy rules as the rolling buffer.
+        let hold = check_pause(&*self.driver, &self.buffer, now);
+        let b = lock(&self.buffer);
+        issues.extend(b.notes.iter().map(|(_, issue)| issue.clone()));
+        if let Some(reason) = b.paused {
+            issues.push(pause::issue(reason));
+        }
+        if hold {
+            return AttentionTail {
+                kind,
+                left_at,
+                returned_to,
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues,
+            };
+        }
+        AttentionTail {
+            kind,
+            left_at,
+            returned_to,
+            frames: b
+                .frames
+                .since(left_at)
+                .into_iter()
+                .filter(|frame| frame.at >= left_at)
+                .collect(),
+            events: b.events.since(left_at),
+            issues,
+        }
+    }
+}
+
+/// The window the user went back to, when the driver can name it.
+fn focus_target(app: tweakie_driver::FocusedApp) -> Option<FocusTarget> {
+    (app.name.is_some() || app.window_title.is_some()).then_some(FocusTarget {
+        app: app.name,
+        window_title: app.window_title,
+        element: None,
+    })
 }
 
 impl Drop for Recording {

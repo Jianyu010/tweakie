@@ -1,6 +1,6 @@
 [package]
 name = "tweakie-recorder"
-description = "L2 Recorder: the in-memory rolling attention buffer and tails of ADR-0003 (frames, focus and clicks on macOS; tails not built)."
+description = "L2 Recorder: the in-memory rolling attention buffer and tails of ADR-0003 (frames, focus and clicks)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

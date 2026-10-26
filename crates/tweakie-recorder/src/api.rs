@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use tweakie_common::Cancel;
-use tweakie_contracts::{AttentionClip, AttentionTail, Issue, TailKind};
+use tweakie_contracts::{AttentionClip, AttentionTail, TailKind};
 use tweakie_driver::OsDriver;
 
 pub use crate::recording::RecorderConfig;
@@ -51,11 +51,11 @@ impl Recorder {
     }
 
     /// The `length` after focus left Tweakie at `left_at`, returned once it has been recorded or
-    /// `cancel` fires (the Runtime cancels when focus comes back to Tweakie); a cancelled tail
-    /// keeps what was recorded before. `kind` says whether the Runtime sends it with this ask or
-    /// keeps it for the next turn (ADR-0003). It blocks for up to `length`: the Runtime calls it
-    /// on a blocking task (`spawn_blocking`), never on an async worker. Not built yet (#100): the
-    /// tail is empty with an `Unsupported` issue.
+    /// `cancel` fires (or focus comes back to Tweakie); a cancelled tail keeps what was recorded
+    /// before. `kind` says whether the Runtime sends it with this ask or keeps it for the next
+    /// turn (ADR-0003). It blocks for up to `length`: the Runtime calls it on a blocking task
+    /// (`spawn_blocking`), never on an async worker. When recording is off the tail is empty with
+    /// an `Unsupported` issue.
     pub fn tail(
         &self,
         kind: TailKind,
@@ -63,15 +63,7 @@ impl Recorder {
         length: Duration,
         cancel: Cancel,
     ) -> AttentionTail {
-        let _ = (length, cancel);
-        AttentionTail {
-            kind,
-            left_at,
-            returned_to: None,
-            frames: Vec::new(),
-            events: Vec::new(),
-            issues: vec![Issue::unsupported("recorder.tail")],
-        }
+        self.recording.tail(kind, left_at, length, cancel)
     }
 }
 
@@ -545,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_is_empty_with_a_note() {
+    fn a_tail_while_off_is_empty_with_a_note() {
         let r = Recorder::new(Arc::new(FakeDriver::default()));
         let tail = r.tail(
             TailKind::Return,
@@ -554,6 +546,123 @@ mod tests {
             Cancel::default(),
         );
         assert!(tail.frames.is_empty() && tail.events.is_empty() && tail.returned_to.is_none());
-        assert_eq!(tail.issues, [Issue::unsupported("recorder.tail")]);
+        assert_eq!(tail.issues[0].message, "recent activity is off");
+        assert_eq!(tail.issues[0].kind, IssueKind::Unsupported);
+    }
+
+    #[test]
+    fn a_tail_keeps_only_what_happened_after_focus_left() {
+        let driver = Arc::new(FakeDriver::default());
+        *driver.app.lock().unwrap() = "Preview".into();
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
+
+        let left_at = SystemTime::now();
+        *driver.app.lock().unwrap() = "Xcode".into();
+        driver.picture.store(2, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            left_at,
+            Duration::from_millis(100),
+            Cancel::default(),
+        );
+
+        assert_eq!(tail.kind, TailKind::Return);
+        assert_eq!(
+            tail.returned_to.as_ref().and_then(|f| f.app.as_deref()),
+            Some("Xcode"),
+            "the window the user went back to"
+        );
+        assert!(!tail.frames.is_empty(), "frames of the returning window");
+        assert!(
+            tail.frames.iter().all(|f| f.at >= left_at),
+            "no frame from before the switch"
+        );
+        assert!(tail.events.iter().any(|e| matches!(
+            &e.kind,
+            AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Xcode"
+        )));
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_stops_when_focus_comes_back_to_tweakie() {
+        let driver = Arc::new(FakeDriver::default());
+        *driver.app.lock().unwrap() = "Preview".into();
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
+
+        let back = driver.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            back.own_front.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_secs(1),
+            Cancel::default(),
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "the tail stopped early: {:?}",
+            started.elapsed()
+        );
+        assert!(tail.returned_to.is_some(), "focus had left when it started");
+        r.stop();
+    }
+
+    #[test]
+    fn a_cancelled_tail_stops_early() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        let cancel = Cancel::default();
+        let token = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            token.cancel();
+        });
+        let started = Instant::now();
+        let _ = r.tail(
+            TailKind::Post,
+            SystemTime::now(),
+            Duration::from_secs(1),
+            cancel,
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "the tail stopped early: {:?}",
+            started.elapsed()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_records_nothing_while_paused() {
+        let driver = Arc::new(FakeDriver::default());
+        *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_millis(50),
+            Cancel::default(),
+        );
+        assert!(tail.frames.is_empty() && tail.events.is_empty());
+        assert!(
+            tail.issues
+                .iter()
+                .any(|i| i.message.contains("paused") || i.message.contains("Secure Input")),
+            "the pause is reported: {:?}",
+            tail.issues
+        );
+        r.stop();
     }
 }
