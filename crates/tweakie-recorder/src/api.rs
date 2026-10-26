@@ -671,6 +671,10 @@ mod tests {
         );
         assert!(tail.frames.is_empty() && tail.events.is_empty());
         assert!(
+            tail.returned_to.is_none(),
+            "a pause also clears the sensitive window name"
+        );
+        assert!(
             tail.issues
                 .iter()
                 .any(|i| i.message.contains("paused") || i.message.contains("Secure Input")),

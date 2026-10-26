@@ -23,10 +23,10 @@ pub const TAIL_LENGTH: Duration = Duration::from_millis(1_500);
 pub const WATCH_LIMIT: Duration = Duration::from_secs(600);
 /// How often the Runtime checks focus during the grace and the first second of a post watch.
 const POLL: Duration = Duration::from_millis(50);
-/// After that, the post watcher backs off: a user may read an answer for minutes.
-const SLOW_POLL: Duration = Duration::from_millis(500);
+/// After that, the post watcher backs off, but not so far that it misses a brief departure.
+const SLOW_POLL: Duration = Duration::from_millis(150);
 /// How long the post watcher keeps the fast poll before backing off.
-const FAST_WINDOW: Duration = Duration::from_secs(1);
+const FAST_WINDOW: Duration = Duration::from_secs(2);
 
 /// The Recorder operations tails need. The real [`Recorder`] implements it; tests use a fake.
 pub trait TailSource: Send + Sync {

@@ -314,7 +314,7 @@ impl Recording {
             return AttentionTail {
                 kind,
                 left_at,
-                returned_to,
+                returned_to: None,
                 frames: Vec::new(),
                 events: Vec::new(),
                 issues,
@@ -331,10 +331,13 @@ impl Recording {
             issues.push(pause::issue(reason));
         }
         if hold {
+            // A pause clears the tail completely: frames, events and the window name the focus
+            // read before the pause. Keeping `returned_to` would still deliver the sensitive
+            // app/window title through `Tails::useful`.
             return AttentionTail {
                 kind,
                 left_at,
-                returned_to,
+                returned_to: None,
                 frames: Vec::new(),
                 events: Vec::new(),
                 issues,
