@@ -4,6 +4,7 @@
 - Design: `docs/specs/2026-10-22-layered-architecture.md` (the boxes); ADR-0003 (attention
   buffer), ADR-0004 (acting through `act`)
 - Replaces the version list in `docs/idea.md` § Roadmap as the order of work
+- Tracked on GitHub: one milestone per week (M1–M5, plus Later) and the tracking issue #25
 
 Tweakie has two halves. The **Observer** works out what the user is doing and gathers clean
 context for it. The **Commander** hands that context to an agent that gets the work done. The
@@ -66,6 +67,9 @@ The core exists (#107): ranking, dedupe, budget.
 ### M4 · Commander: Dispatch: week of 2026-11-16
 
 - [ ] A JiuwenSwarm backend in `tweakie-agent-bridge`, beside Claude Code and the APIs.
+- [ ] DeepSeek Harness: Tweakie as its external tool (#20) and DSH as a model backend over ACP
+      (#22).
+- [ ] The PPMA connector (#7).
 - [ ] The Job lane: a detached run, progress shown in the panel or tray, the result written out,
       and the user notified.
 - [ ] `tweakie-mcp-server`, so a dispatched agent can call `context.expand` and `context.hunt`.
@@ -78,10 +82,11 @@ The core exists (#107): ranking, dedupe, budget.
 - [ ] Tweaker: the router over one or two borrowed engines (spec §10: licences), the inline and
       background executors, and the verifier.
 - [ ] Inline helper: co-writing in the user's own editor through `act`, behind Guard.
+- [ ] The DSH plugin and its plugin-market listing (#21).
 - **Done when** an inline edit is proposed, confirmed, applied and verified, and it is in the
   audit log.
 
 ## Not in these five weeks
 
-The ambient timeline (`docs/idea.md` v1), voice input, more app adapters, Windows parity beyond
+The ambient timeline (`docs/idea.md` v1, #18) and watch subscriptions (#19), voice input, more app adapters, Windows parity beyond
 the Recorder, and action engines beyond the first ones.
