@@ -204,10 +204,15 @@ impl Manager {
         }
         match registration.released.recv_timeout(RELEASE_TIMEOUT) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => Ok(()),
-            Err(RecvTimeoutError::Timeout) => Err(DriverError::Os {
-                operation: "unwatch_input",
-                message: "timed out while releasing the mouse hook".into(),
-            }),
+            Err(RecvTimeoutError::Timeout) => {
+                // Same retry contract as a delivery timeout: keep the id so a retry waits for
+                // this thread to report its release instead of returning Ok unobserved.
+                lock(&self.watches).insert(id.0, registration);
+                Err(DriverError::Os {
+                    operation: "unwatch_input",
+                    message: "timed out while releasing the mouse hook".into(),
+                })
+            }
         }
     }
 }
