@@ -271,6 +271,26 @@ impl Recording {
             };
         }
 
+        // A pause active when the tail starts must keep the focused app out too: it may clear
+        // before the tail ends, and the window read during the pause must never resurface as
+        // `returned_to`.
+        let paused_at_start = check_pause(&*self.driver, &self.buffer, SystemTime::now());
+        if paused_at_start {
+            let b = lock(&self.buffer);
+            let mut issues: Vec<Issue> = b.notes.iter().map(|(_, issue)| issue.clone()).collect();
+            if let Some(reason) = b.paused {
+                issues.push(pause::issue(reason));
+            }
+            return AttentionTail {
+                kind,
+                left_at,
+                returned_to: None,
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues,
+            };
+        }
+
         let own = std::process::id();
         let mut issues = Vec::new();
         let returned_to = match self.driver.focused_app() {
@@ -297,6 +317,14 @@ impl Recording {
         while started.elapsed() < length {
             if cancel.is_cancelled() {
                 break;
+            }
+            {
+                // The recorder loop clears the buffer when it notices a pause; stop reading
+                // focus while it says so, rather than polling the driver behind the pause.
+                let b = lock(&self.buffer);
+                if b.paused.is_some() || b.blind {
+                    break;
+                }
             }
             if self
                 .driver

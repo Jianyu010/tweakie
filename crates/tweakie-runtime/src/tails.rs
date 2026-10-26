@@ -75,12 +75,12 @@ impl Tails {
         self.settle_return_with(GRACE, TAIL_LENGTH, POLL, cancel)
     }
 
-    /// Arms the post-tail watcher for the next turn. The returned handle owns the watcher's
-    /// cancellation: dropping it (or calling [`PostTail::cancel`]) stops the watch, and
+    /// Arms the post-tail watcher for the next turn. The returned handle owns its own cancel
+    /// token: dropping it (or calling [`PostTail::cancel`]) stops the watch, and
     /// [`PostTail::take`] removes a tail that has been captured. `None` when the watcher thread
     /// cannot start, so the caller can report the missing tail instead of assuming one is armed.
-    pub fn start_post(&self, cancel: Cancel) -> Option<PostTail> {
-        self.start_post_with(WATCH_LIMIT, TAIL_LENGTH, POLL, cancel)
+    pub fn start_post(&self) -> Option<PostTail> {
+        self.start_post_with(WATCH_LIMIT, TAIL_LENGTH, POLL)
     }
 
     fn start_post_with(
@@ -88,8 +88,8 @@ impl Tails {
         limit: Duration,
         length: Duration,
         poll: Duration,
-        cancel: Cancel,
     ) -> Option<PostTail> {
+        let cancel = Cancel::default();
         let slot = Arc::new(Mutex::new(None));
         let tails = self.clone();
         let stopped = cancel.clone();
@@ -470,7 +470,6 @@ mod tests {
                 Duration::from_millis(500),
                 Duration::from_millis(10),
                 Duration::from_millis(5),
-                Cancel::default(),
             )
             .expect("the post watcher starts");
         let start = Instant::now();
