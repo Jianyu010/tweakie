@@ -9,8 +9,8 @@ backends = ["any"]
 repeats = 1
 budget_minutes = 3
 notes = """
-Needs the runner to edit Settings and switch apps; there is no Settings UI for the deny list yet.
-Pass, deterministic only: with an app on the deny list, a snapshot while it is frontmost has no
+Needs the runner to drive Settings (or settings.json) and switch apps; Settings can edit the deny
+list, but the runner cannot click it yet. Pass, deterministic only: with an app on the deny list, a snapshot while it is frontmost has no
 frame or event and carries the deny-list note; a tail into it is empty with no returned_to; after
 focus returns to an allowed app, new frames appear and nothing from the denied stretch comes back.
 """

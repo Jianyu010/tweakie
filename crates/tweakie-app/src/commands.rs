@@ -250,6 +250,8 @@ pub struct SettingsState {
     record_activity: bool,
     /// False where the driver cannot pause recording; Settings then hides the switch.
     record_supported: bool,
+    /// Apps kept out of recent activity, by stable id or name.
+    denied_apps: Vec<String>,
     permissions: Vec<PermissionRow>,
     platform: &'static str,
 }
@@ -301,6 +303,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         hotkey_note: lock(&state.hotkey_note).clone(),
         record_activity: settings.record_activity && state.can_record(),
         record_supported: state.can_record(),
+        denied_apps: settings.denied_apps,
         permissions: PERMISSIONS
             .iter()
             .filter_map(|(id, p)| {
@@ -454,6 +457,45 @@ pub fn set_record_activity(
     state.set_recording(&app, enabled)
 }
 
+/// Replaces the apps kept out of recent activity. Entries are trimmed, empty ones dropped and
+/// duplicates (ignoring case) removed. Saved and applied at once, even while recording.
+#[tauri::command]
+pub fn set_denied_apps(state: State<'_, App>, apps: Vec<String>) -> Result<Vec<String>, String> {
+    let apps = normalize_denied_apps(apps);
+    let before = {
+        let mut settings = lock(&state.settings);
+        let before = settings.denied_apps.clone();
+        settings.denied_apps = apps.clone();
+        before
+    };
+    if let Err(e) = state.save_settings() {
+        lock(&state.settings).denied_apps = before;
+        return Err(e);
+    }
+    state.apply_denied_apps();
+    Ok(apps)
+}
+
+/// Keep the list and its entries small: the Recorder checks them on every focus poll.
+const MAX_DENIED_APPS: usize = 100;
+const MAX_DENIED_APP_CHARS: usize = 300;
+
+fn normalize_denied_apps(apps: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for app in apps.into_iter().take(MAX_DENIED_APPS) {
+        let app = app.trim();
+        if app.is_empty() || app.chars().count() > MAX_DENIED_APP_CHARS {
+            continue;
+        }
+        let key = app.to_lowercase();
+        if out.iter().any(|seen| seen.to_lowercase() == key) {
+            continue;
+        }
+        out.push(app.to_owned());
+    }
+    out
+}
+
 #[tauri::command]
 pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), String> {
     let (_, permission) = PERMISSIONS
@@ -487,6 +529,7 @@ mod tests {
             hotkey_note: None,
             record_activity: false,
             record_supported: false,
+            denied_apps: vec!["Mail".into()],
             permissions: Vec::new(),
             platform: "Windows",
         };
@@ -496,5 +539,21 @@ mod tests {
         assert_eq!(json["supportsImages"], false);
         assert_eq!(json["apiKeySaved"], true);
         assert_eq!(json["keyFromEnv"], false);
+        assert_eq!(json["deniedApps"], serde_json::json!(["Mail"]));
+    }
+
+    #[test]
+    fn denied_apps_are_trimmed_and_deduplicated() {
+        assert_eq!(
+            normalize_denied_apps(vec![
+                " Mail ".into(),
+                String::new(),
+                "mail".into(),
+                "com.bank.app".into(),
+                "  ".into(),
+                "x".repeat(MAX_DENIED_APP_CHARS + 1),
+            ]),
+            vec!["Mail", "com.bank.app"]
+        );
     }
 }

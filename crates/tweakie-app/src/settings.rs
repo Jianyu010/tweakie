@@ -21,6 +21,9 @@ pub struct Settings {
     /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
     /// the switch.
     pub record_notice_shown: bool,
+    /// Apps kept out of recent activity, by stable id (bundle id, AppUserModelID or executable
+    /// path) or name. Matched case-insensitively (ADR-0003).
+    pub denied_apps: Vec<String>,
 }
 
 impl Settings {
@@ -121,6 +124,7 @@ mod tests {
             hotkey: HotKeyPreset::OptBacktick,
             record_activity: true,
             record_notice_shown: true,
+            denied_apps: vec!["com.bank.app".into(), "Mail".into()],
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -128,6 +132,11 @@ mod tests {
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
+        assert!(raw.contains(r#""deniedApps""#), "{raw}");
+        assert!(
+            raw.contains(r#""com.bank.app""#) && raw.contains(r#""Mail""#),
+            "{raw}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -145,6 +154,7 @@ mod tests {
             !settings.record_notice_shown,
             "the tray explains the macOS prompt the first time recording is turned on"
         );
+        assert!(settings.denied_apps.is_empty());
     }
 
     #[test]
