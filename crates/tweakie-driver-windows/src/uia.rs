@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tweakie_driver::{DriverError, Rect, Result, UiNode, UiRole, UiTreeRequest};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -46,6 +46,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(3);
 const SELECTED_TEXT_TIMEOUT: Duration = Duration::from_secs(5);
 const BROWSER_URL_TIMEOUT: Duration = Duration::from_secs(10);
 const UI_TREE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Naming the element under a click must not hold the input worker for long.
+const ELEMENT_AT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Stop walking before the caller's timeout, so a slow provider yields a partial tree instead of
 /// an error and the worker is free again for the next request.
 const UI_TREE_WALK_BUDGET: Duration = Duration::from_secs(8);
@@ -95,6 +97,10 @@ enum Request {
         request: UiTreeRequest,
         reply: Sender<Result<UiNode>>,
     },
+    ElementAt {
+        point: POINT,
+        reply: Sender<Result<Option<String>>>,
+    },
 }
 
 impl Uia {
@@ -123,6 +129,16 @@ impl Uia {
             |reply| Request::UiTree { request, reply },
             UI_TREE_TIMEOUT,
             "ui_tree",
+        )
+    }
+
+    /// A short label for the element at a physical screen point (`Button "Next"`), for a click
+    /// event. `Ok(None)` when nothing is there or the point is outside every window.
+    pub(crate) fn element_from_point(&self, point: POINT) -> Result<Option<String>> {
+        self.request(
+            |reply| Request::ElementAt { point, reply },
+            ELEMENT_AT_TIMEOUT,
+            "element_from_point",
         )
     }
 
@@ -286,7 +302,64 @@ fn serve(automation: &IUIAutomation, request: Request) {
                 .unwrap_or_else(|_| Err(os("ui_tree", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
+        Request::ElementAt { point, reply } => {
+            let result = catch_unwind(AssertUnwindSafe(|| element_at(automation, point)))
+                .unwrap_or_else(|_| Err(os("element_from_point", "UI Automation panicked".into())));
+            let _ = reply.send(result);
+        }
     }
+}
+
+/// The element under a physical screen point, as a short label. An unavailable element is
+/// `Ok(None)`; any other failure is an error, which the input worker ignores (the click still
+/// counts, it just cannot be named).
+fn element_at(automation: &IUIAutomation, point: POINT) -> Result<Option<String>> {
+    // SAFETY: a hit-test on a live client; it reads geometry and does not change focus.
+    let element = match unsafe { automation.ElementFromPoint(point) } {
+        Ok(element) => element,
+        Err(error)
+            if error.code().0 as u32
+                == windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTAVAILABLE =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(os(
+                "element_from_point",
+                format!("ElementFromPoint failed: {error}"),
+            ));
+        }
+    };
+    let role = unsafe { element.CurrentControlType() }
+        .ok()
+        .map(|control_type| classify(control_type.0).1)
+        .filter(|role| !role.is_empty());
+    // A password field's name must not be recorded, even if a provider exposes one.
+    let name = if is_password(&element) {
+        String::new()
+    } else {
+        property(unsafe { element.CurrentName() })
+    };
+    Ok(element_label(role, name))
+}
+
+/// `Role "Name"`, one of the two, or nothing. Names come from another app, so they are clipped.
+fn element_label(role: Option<String>, name: String) -> Option<String> {
+    let name = non_empty(name.trim().to_owned()).map(|name| clip(&name, 80));
+    match (role, name) {
+        (Some(role), Some(name)) => Some(format!("{role} \"{name}\"")),
+        (Some(role), None) => Some(role),
+        (None, Some(name)) => Some(format!("\"{name}\"")),
+        (None, None) => None,
+    }
+}
+
+fn clip(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
 }
 
 fn selected_text(automation: &IUIAutomation) -> Result<Option<String>> {
@@ -902,6 +975,27 @@ mod tests {
 
     fn count_nodes(node: &UiNode) -> usize {
         1 + node.children.iter().map(count_nodes).sum::<usize>()
+    }
+
+    #[test]
+    fn click_labels_keep_role_and_a_clipped_name() {
+        assert_eq!(
+            element_label(Some("Button".into()), "Next".into()).as_deref(),
+            Some("Button \"Next\"")
+        );
+        assert_eq!(
+            element_label(Some("Edit".into()), String::new()).as_deref(),
+            Some("Edit")
+        );
+        assert_eq!(
+            element_label(None, "Save".into()).as_deref(),
+            Some("\"Save\"")
+        );
+        assert_eq!(element_label(None, "   ".into()), None);
+        let long = "x".repeat(100);
+        let label = element_label(Some("Text".into()), long).unwrap();
+        assert_eq!(label.chars().count(), "Text \"\"".len() + 81);
+        assert!(label.contains('…'));
     }
 
     #[test]

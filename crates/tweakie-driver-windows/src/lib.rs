@@ -1,9 +1,10 @@
 //! Windows implementation of [`tweakie_driver::OsDriver`] (issue #5).
 //!
 //! Implemented today: the focused app and cursor, UI Automation selection, browser URL and the
-//! UI tree, Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`) and Credential
-//! Manager secrets (`credential`). `perform` and `request_permission` still return
-//! [`DriverError::Unsupported`]; the comments below name the Windows API to start from.
+//! UI tree, Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`), Credential
+//! Manager secrets (`credential`), and the Recorder's `watch_input`/`capture_pause` (`input`,
+//! `pause`). `perform` and `request_permission` still return [`DriverError::Unsupported`]; the
+//! comments below name the Windows API to start from.
 //!
 //! Any thread may call any method. UI Automation runs on its own COM worker thread, WinRT is
 //! initialized per capture call, and the process switches to per-monitor DPI awareness v2 once.
@@ -17,21 +18,26 @@
 mod browser;
 mod credential;
 mod hotkey;
+mod input;
+mod pause;
 mod process;
 mod screen;
 mod screenshot;
 mod uia;
 
+use std::sync::Arc;
+
 use tweakie_driver::{
     CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
-    OsDriver, Permission, PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest,
-    UiNode, UiTreeRequest,
+    InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform, Result,
+    Screenshot, ScreenshotRequest, UiNode, UiTreeRequest, WatchId,
 };
 
 #[derive(Debug)]
 pub struct WindowsDriver {
     hotkeys: hotkey::Manager,
-    uia: uia::Uia,
+    uia: Arc<uia::Uia>,
+    input: input::Manager,
 }
 
 impl Default for WindowsDriver {
@@ -39,7 +45,8 @@ impl Default for WindowsDriver {
         screen::init_dpi();
         Self {
             hotkeys: hotkey::Manager::default(),
-            uia: uia::Uia::new(),
+            uia: Arc::new(uia::Uia::new()),
+            input: input::Manager::default(),
         }
     }
 }
@@ -139,6 +146,22 @@ impl OsDriver for WindowsDriver {
 
     fn secret_delete(&self, account: &str) -> Result<()> {
         credential::delete(account)
+    }
+
+    // WH_MOUSE_LL on its own message-loop thread; raw points go to a worker that names the
+    // element under a click through UI Automation. Keys are never seen, injected events skipped.
+    fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
+        self.input.watch(on_event, self.uia.clone())
+    }
+
+    // Posts WM_QUIT to that thread, which unhooks and exits.
+    fn unwatch_input(&self, id: WatchId) -> Result<()> {
+        self.input.unwatch(id)
+    }
+
+    // The current session's lock state from WTS; Windows has no Secure Input equivalent.
+    fn capture_pause(&self) -> Result<Option<PauseReason>> {
+        pause::pause()
     }
 }
 

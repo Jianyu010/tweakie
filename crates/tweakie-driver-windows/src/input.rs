@@ -1,0 +1,338 @@
+//! A listen-only watch of the user's clicks and scrolls (ADR-0003's event track).
+//!
+//! One low-level mouse hook (`WH_MOUSE_LL`) runs on its own thread with a message loop. The hook
+//! callback only stamps the event and hands a raw point to a worker: naming the element under a
+//! click is a UI Automation call into another process and must not run inside the hook, where a
+//! slow callback would make Windows remove the hook. Keys are never in the hook's messages, and
+//! synthetic (injected) mouse events are ignored so Tweakie cannot record itself.
+//!
+//! The worker coalesces scroll bursts the same way the macOS driver does, normalizes points to the
+//! display they are on, names the element under a click through the shared UI Automation worker,
+//! and only then calls the Recorder's callback.
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use tweakie_driver::{DriverError, InputEvent, InputEventCallback, Result, WatchId};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetMessageW, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+};
+
+use crate::screen;
+use crate::uia::Uia;
+
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Raw events waiting for the worker; past this, new ones are dropped rather than queued behind
+/// slow UI Automation hit-tests.
+const QUEUE: usize = 256;
+/// Scroll bursts arrive at display rate; one note per this interval is enough (as on macOS).
+const SCROLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the hook thread hands to the worker. The point is in physical screen coordinates.
+enum Raw {
+    Click { at: SystemTime, point: POINT },
+    Scroll { at: SystemTime },
+}
+
+struct Context {
+    tx: SyncSender<Raw>,
+    alive: Arc<AtomicBool>,
+    /// Set by the hook thread before installing the hook, so a start timeout can still stop it.
+    thread_id: AtomicU32,
+}
+
+thread_local! {
+    /// The hook callback runs on the thread that installed the hook, so this is its context.
+    static HOOK: std::cell::RefCell<Option<Arc<Context>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Watches owned by this driver. The Recorder creates one; the map keeps the contract's
+/// "unknown ids are ignored" and lets a test or a second caller watch without interference.
+#[derive(Debug)]
+pub(crate) struct Manager {
+    watches: Mutex<HashMap<u32, Registration>>,
+    next_id: AtomicU32,
+}
+
+impl Default for Manager {
+    fn default() -> Self {
+        Self {
+            watches: Mutex::new(HashMap::new()),
+            next_id: AtomicU32::new(1),
+        }
+    }
+}
+
+struct Registration {
+    thread_id: u32,
+    alive: Arc<AtomicBool>,
+    /// Signalled when the hook thread has unhooked and exited.
+    released: Receiver<()>,
+}
+
+impl std::fmt::Debug for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registration")
+            .field("thread_id", &self.thread_id)
+            .finish()
+    }
+}
+
+impl Manager {
+    pub(crate) fn watch(&self, on_event: InputEventCallback, uia: Arc<Uia>) -> Result<WatchId> {
+        let raw = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel::<Raw>(QUEUE);
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker_alive = alive.clone();
+        spawn(
+            "tweakie-input-worker",
+            move || run_worker(rx, on_event, uia, worker_alive),
+            "watch_input",
+        )?;
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (released_tx, released_rx) = mpsc::channel();
+        let context = Arc::new(Context {
+            tx,
+            alive: alive.clone(),
+            thread_id: AtomicU32::new(0),
+        });
+        let hook_context = context.clone();
+        spawn(
+            "tweakie-input-hook",
+            move || run_hook(hook_context, ready_tx, released_tx),
+            "watch_input",
+        )?;
+
+        match ready_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(thread_id)) => {
+                lock(&self.watches).insert(
+                    raw,
+                    Registration {
+                        thread_id,
+                        alive,
+                        released: released_rx,
+                    },
+                );
+                Ok(WatchId(raw))
+            }
+            Ok(Err(error)) => {
+                alive.store(false, Ordering::Release);
+                Err(error)
+            }
+            Err(_) => {
+                alive.store(false, Ordering::Release);
+                let thread_id = context.thread_id.load(Ordering::Acquire);
+                if thread_id != 0 {
+                    // The thread started but did not report in time; stop its message loop too.
+                    unsafe {
+                        let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                Err(DriverError::Os {
+                    operation: "watch_input",
+                    message: "timed out while starting the mouse hook".into(),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn unwatch(&self, id: WatchId) -> Result<()> {
+        let Some(registration) = lock(&self.watches).remove(&id.0) else {
+            return Ok(());
+        };
+        // The worker checks this before naming an element or calling back.
+        registration.alive.store(false, Ordering::Release);
+        let posted =
+            unsafe { PostThreadMessageW(registration.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if posted.is_err() {
+            // The hook thread is already gone; Windows released its hook with the thread.
+            return Ok(());
+        }
+        match registration.released.recv_timeout(RELEASE_TIMEOUT) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => Ok(()),
+            Err(RecvTimeoutError::Timeout) => Err(DriverError::Os {
+                operation: "unwatch_input",
+                message: "timed out while releasing the mouse hook".into(),
+            }),
+        }
+    }
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static, operation: &'static str) -> Result<()> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(run)
+        .map(|_| ())
+        .map_err(|error| DriverError::Os {
+            operation,
+            message: format!("could not start the {name} thread: {error}"),
+        })
+}
+
+/// The hook thread: install the mouse hook, pump messages until `WM_QUIT`, then unhook.
+fn run_hook(
+    context: Arc<Context>,
+    ready: SyncSender<std::result::Result<u32, DriverError>>,
+    released: mpsc::Sender<()>,
+) {
+    HOOK.with(|slot| *slot.borrow_mut() = Some(context.clone()));
+    // Force the thread's message queue now, so PostThreadMessageW can reach it once ready.
+    let mut message = MSG::default();
+    // SAFETY: a message peek on this thread's queue; `message` is a valid out-pointer.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
+    let thread_id = unsafe { GetCurrentThreadId() };
+    context.thread_id.store(thread_id, Ordering::Release);
+
+    // SAFETY: a global low-level mouse hook; `hmod` must be None for WH_MOUSE_LL and the thread
+    // id 0. The callback matches HOOKPROC and only touches this thread's `HOOK` slot.
+    match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0) } {
+        Ok(hook) => {
+            let _ = ready.send(Ok(thread_id));
+            loop {
+                // SAFETY: pumps this thread's queue; the hook callback runs from here.
+                let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+                if result.0 <= 0 {
+                    break;
+                }
+            }
+            // SAFETY: the hook was installed above on this thread and is unhooked once.
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+        Err(error) => {
+            let _ = ready.send(Err(DriverError::Os {
+                operation: "watch_input",
+                message: format!("SetWindowsHookExW failed: {error}"),
+            }));
+        }
+    }
+
+    HOOK.with(|slot| *slot.borrow_mut() = None);
+    let _ = released.send(());
+}
+
+/// Runs on the hook thread for every mouse event. It must stay fast: a slow low-level hook is
+/// silently removed by Windows.
+unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        // A panic must not unwind across the Windows callback boundary.
+        let _ = catch_unwind(AssertUnwindSafe(|| forward(wparam, lparam)));
+    }
+    // SAFETY: passing the event on is required; a listen-only hook never changes it.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn forward(wparam: WPARAM, lparam: LPARAM) {
+    let Some(context) = HOOK.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    if !context.alive.load(Ordering::Acquire) {
+        return;
+    }
+    if lparam.0 == 0 {
+        return;
+    }
+    // SAFETY: for code >= 0 a low-level mouse hook's lparam points to an MSLLHOOKSTRUCT.
+    let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+    if info.flags & LLMHF_INJECTED != 0 {
+        return;
+    }
+    let at = SystemTime::now();
+    let message = wparam.0 as u32;
+    let _ = if is_click(message) {
+        context.tx.try_send(Raw::Click { at, point: info.pt })
+    } else if is_scroll(message) {
+        context.tx.try_send(Raw::Scroll { at })
+    } else {
+        return;
+    };
+}
+
+/// A button press; releases and double-click messages would duplicate it.
+fn is_click(message: u32) -> bool {
+    matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+}
+
+fn is_scroll(message: u32) -> bool {
+    matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+}
+
+fn run_worker(
+    rx: Receiver<Raw>,
+    on_event: InputEventCallback,
+    uia: Arc<Uia>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut last_scroll: Option<Instant> = None;
+    while let Ok(raw) = rx.recv() {
+        if !alive.load(Ordering::Acquire) {
+            break;
+        }
+        let event = match raw {
+            Raw::Scroll { at } => {
+                if last_scroll.is_some_and(|t| t.elapsed() < SCROLL_INTERVAL) {
+                    continue;
+                }
+                last_scroll = Some(Instant::now());
+                InputEvent::Scroll { at }
+            }
+            Raw::Click { at, point } => {
+                let Some((display, x, y)) = screen::point_fractions(point) else {
+                    continue;
+                };
+                // A failed hit-test puts no element in the event; the click itself still counts.
+                let element = uia.element_from_point(point).ok().flatten();
+                InputEvent::Click {
+                    at,
+                    display,
+                    x,
+                    y,
+                    element,
+                }
+            }
+        };
+        let _ = catch_unwind(AssertUnwindSafe(|| on_event(event)));
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE, WM_XBUTTONDOWN};
+
+    #[test]
+    fn only_button_presses_are_clicks() {
+        assert!(is_click(WM_LBUTTONDOWN));
+        assert!(is_click(WM_RBUTTONDOWN));
+        assert!(is_click(WM_MBUTTONDOWN));
+        assert!(!is_click(WM_LBUTTONUP));
+        assert!(!is_click(WM_XBUTTONDOWN));
+        assert!(!is_click(WM_MOUSEMOVE));
+    }
+
+    #[test]
+    fn only_wheel_messages_are_scrolls() {
+        assert!(is_scroll(WM_MOUSEWHEEL));
+        assert!(is_scroll(WM_MOUSEHWHEEL));
+        assert!(!is_scroll(WM_LBUTTONDOWN));
+        assert!(!is_scroll(WM_MOUSEMOVE));
+    }
+}

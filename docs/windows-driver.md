@@ -11,7 +11,7 @@ implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5
 | `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
 | `crates/tweakie-contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
 | `crates/tweakie-tools` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
-| `crates/tweakie-driver-windows` | `WindowsDriver`: the full ask-flow capture (focused app, cursor, selection, browser URL, screenshot), Credential Manager secrets and the global hotkey | Windows devs |
+| `crates/tweakie-driver-windows` | `WindowsDriver`: the full ask-flow capture (focused app, cursor, selection, browser URL, screenshot), Credential Manager secrets, the global hotkey and the Recorder's input watch/lock pause | Windows devs |
 | `crates/tweakie-driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
 | `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
 
@@ -38,9 +38,9 @@ screenshot so you can look at it.
 
 ## What to implement, in order
 
-The v0 ask flow needs only the first group. The global hotkey (#62), the whole ask-flow capture
-and the read side of the UI tree (#102) are done; `perform` and `request_permission` remain
-stubs. Each stub in `crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API
+The v0 ask flow needs only the first group. The global hotkey (#62), the whole ask-flow capture,
+the read side of the UI tree (#102) and recent activity (#124) are done; `perform` and
+`request_permission` remain stubs. Each stub in `crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API
 to start from.
 
 1. **Ask flow (parity with macOS v0)**
@@ -69,14 +69,20 @@ to start from.
      (#6) and the UI-tree tier of the context compiler (#4). See the UI tree section below.
    - `perform`: later — `SendInput` for the action ladder (#17).
    - `permissions` / `request_permission`: only if a real block exists.
-3. **Recent activity (ADR-0003)**; both default to `Unsupported`:
-   - `capture_pause`: needed before the Recorder records on Windows. Without it the Recorder
-     fails closed and records nothing. Report `ScreenLocked` while the session is locked
-     (`WTSRegisterSessionNotification`); there is no Secure Input equivalent to read.
-   - `watch_input`: optional (without it there are no clicks or scrolls). A listen-only low-level
-     mouse hook (`SetWindowsHookExW(WH_MOUSE_LL)`) on its own thread; report presses and scrolls
-     with the time they happened, never keys, and name the element under a click with UI
-     Automation `ElementFromPoint` off the hook thread.
+3. **Recent activity (ADR-0003)** — both **done** (#124):
+   - `capture_pause`: **done** — `WTSQuerySessionInformationW(WTSSessionInfoEx)` reads the current
+     session's `SessionFlags`; `WTS_SESSIONSTATE_LOCK` returns `ScreenLocked` and
+     `WTS_SESSIONSTATE_UNLOCK` resumes. The Recorder polls it each tick, so no hidden window or
+     session-notification subscription is kept. A failed query or an unreadable session record is
+     an error, and the Recorder fails closed. Windows has no Secure Input equivalent, so a
+     password field alone does not pause recording.
+   - `watch_input`: **done** — a listen-only `SetWindowsHookExW(WH_MOUSE_LL)` hook on its own
+     message-loop thread. The callback only stamps the event and queues the point; a worker
+     coalesces scroll bursts (one per 500 ms, as on macOS), normalizes the point to its display,
+     and names the element under a click through the shared UI Automation worker
+     (`ElementFromPoint`, password-field names withheld, 80-character cap). Keys are never in the
+     hook's message set, and `LLMHF_INJECTED` events are skipped so Tweakie cannot record itself.
+     `unwatch_input` posts `WM_QUIT`, which unhooks and stops the threads.
 
 ## UI Automation
 
