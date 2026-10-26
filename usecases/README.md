@@ -80,6 +80,7 @@ Family `recent-activity` · floor `nightly` · status `active` · guards #100
 |---|---|---|---|---|---|---|
 | [`before-switch`](recent-activity/cases/before-switch/case.toml) | UC-003 | What was I looking at before I switched | nightly | probation | macos | yes |
 | [`clicked-away`](recent-activity/cases/clicked-away/case.toml) | UC-004 | Clicked away by accident | nightly | probation | macos | yes |
+| [`denied-app`](recent-activity/cases/denied-app/case.toml) | UC-008 | A denied app leaves no trace | weekly | documented | macos | no |
 | [`paused-password`](recent-activity/cases/paused-password/case.toml) | UC-005 | Nothing is recorded while a password field is up | weekly | documented | macos | no |
 | [`return-tail`](recent-activity/cases/return-tail/case.toml) | UC-007 | What did I go back to after asking | weekly | documented | macos | no |
 | [`switched-long-ago`](recent-activity/cases/switched-long-ago/case.toml) | UC-006 | What was I looking at before I switched, longer ago than 10 s | nightly | probation | macos | yes |
