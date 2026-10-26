@@ -9,15 +9,17 @@
 //! automation, remote desktop): those are still what the user did. Once `perform` exists (#17) it
 //! must suppress the events Tweakie itself injects, rather than the watch dropping all of them.
 //!
-//! The worker coalesces scroll bursts the same way the macOS driver does, normalizes points to the
-//! display they are on, names the element under a click through the driver's dedicated hit-test
-//! UI Automation client, and only then calls the Recorder's callback. That callback must not call
-//! back into the driver (`unwatch_input`/`watch_input`): stop waits for an in-flight callback,
-//! and std's mutex is not reentrant.
+//! Scroll bursts are coalesced at the hook (one per 500 ms) so a wheel burst cannot fill the queue
+//! while a click's hit-test is slow, and again in the worker as the macOS driver does. The worker
+//! normalizes points to the display they are on, names the element under a click through the
+//! driver's dedicated hit-test UI Automation client, and only then calls the Recorder's callback.
+//! That callback must not call back into the driver (`unwatch_input`/`watch_input`): stop waits for
+//! an in-flight callback, and std's mutex is not reentrant. A stop that times out keeps the watch
+//! id, so a retry waits for the same callback instead of reporting success too early.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -42,6 +44,8 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUEUE: usize = 256;
 /// Scroll bursts arrive at display rate; one note per this interval is enough (as on macOS).
 const SCROLL_INTERVAL: Duration = Duration::from_millis(500);
+/// The same interval in milliseconds, applied before the queue (see `Context::scroll_allowed`).
+const SCROLL_MS: u64 = 500;
 
 /// What the hook thread hands to the worker. The point is in physical screen coordinates.
 enum Raw {
@@ -54,6 +58,23 @@ struct Context {
     alive: Arc<AtomicBool>,
     /// Set by the hook thread before installing the hook, so a start timeout can still stop it.
     thread_id: AtomicU32,
+    started: Instant,
+    /// Monotonic milliseconds of the last scroll sent to the queue; `u64::MAX` before the first.
+    last_scroll: AtomicU64,
+}
+
+impl Context {
+    /// Coalesce scrolls here, not only in the worker: while a click's UI Automation hit-test is
+    /// slow, a wheel burst could otherwise fill the queue and evict the next click.
+    fn scroll_allowed(&self) -> bool {
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_scroll.load(Ordering::Relaxed);
+        if last != u64::MAX && now.saturating_sub(last) < SCROLL_MS {
+            return false;
+        }
+        self.last_scroll.store(now, Ordering::Relaxed);
+        true
+    }
 }
 
 thread_local! {
@@ -114,6 +135,8 @@ impl Manager {
             tx,
             alive: alive.clone(),
             thread_id: AtomicU32::new(0),
+            started: Instant::now(),
+            last_scroll: AtomicU64::new(u64::MAX),
         });
         let hook_context = context.clone();
         spawn(
@@ -167,6 +190,9 @@ impl Manager {
         // Wait for a callback already in flight, bounded: a callback that blocks or re-enters the
         // driver must not hang stop. `alive == false` prevents a new one from starting.
         if !wait_for_delivery(&registration.delivery, RELEASE_TIMEOUT) {
+            // Keep the id so a retry waits for the same callback instead of returning Ok while
+            // one is still running. The hook itself is already stopping.
+            lock(&self.watches).insert(id.0, registration);
             return Err(DriverError::Os {
                 operation: "unwatch_input",
                 message: "a callback is still running".into(),
@@ -325,8 +351,10 @@ fn forward(message: u32, lparam: LPARAM) {
     let at = SystemTime::now();
     let _ = if is_click(message) {
         context.tx.try_send(Raw::Click { at, point: info.pt })
-    } else {
+    } else if context.scroll_allowed() {
         context.tx.try_send(Raw::Scroll { at })
+    } else {
+        Ok(())
     };
 }
 
@@ -402,6 +430,22 @@ mod tests {
         assert!(!is_click(WM_LBUTTONUP));
         assert!(!is_click(WM_XBUTTONDOWN));
         assert!(!is_click(WM_MOUSEMOVE));
+    }
+
+    #[test]
+    fn scroll_bursts_are_coalesced_before_the_queue() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let context = Context {
+            tx,
+            alive: Arc::new(AtomicBool::new(true)),
+            thread_id: AtomicU32::new(0),
+            started: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("a second ago"),
+            last_scroll: AtomicU64::new(u64::MAX),
+        };
+        assert!(context.scroll_allowed(), "the first scroll is sent");
+        assert!(!context.scroll_allowed(), "a burst is coalesced");
     }
 
     #[test]
