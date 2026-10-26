@@ -23,6 +23,8 @@ const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
 const deniedAppInput = /** @type {HTMLInputElement} */ ($("denied-app-input"));
 /** @type {string[]} */
 let deniedApps = [];
+/** A save is in flight: ignore another Add/Remove so a stale list cannot overwrite it. */
+let savingDeniedApps = false;
 const baseUrl = /** @type {HTMLInputElement} */ ($("base-url"));
 const modelInput = /** @type {HTMLInputElement} */ ($("model"));
 const supportsImages = /** @type {HTMLInputElement} */ ($("supports-images"));
@@ -102,7 +104,7 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
-  renderDeniedApps(s.deniedApps);
+  if (!savingDeniedApps) renderDeniedApps(s.deniedApps);
   // The screen-access prompt is macOS's; other platforms don't ask.
   const mac = s.platform === "macOS";
   $("record-mac").hidden = !mac;
@@ -179,12 +181,25 @@ async function saveDeniedApps(apps) {
   const note = $("denied-app-note");
   note.className = "small muted";
   note.textContent = "";
+  if (savingDeniedApps) return;
+  savingDeniedApps = true;
+  const add = /** @type {HTMLButtonElement} */ ($("denied-app-add"));
+  add.disabled = true;
+  for (const button of document.querySelectorAll("#denied-apps button")) {
+    /** @type {HTMLButtonElement} */ (button).disabled = true;
+  }
   try {
     renderDeniedApps(await invoke("set_denied_apps", { apps }));
     deniedAppInput.value = "";
   } catch (e) {
     note.className = "small warn";
     note.textContent = String(e);
+  } finally {
+    savingDeniedApps = false;
+    add.disabled = false;
+    for (const button of document.querySelectorAll("#denied-apps button")) {
+      /** @type {HTMLButtonElement} */ (button).disabled = false;
+    }
   }
 }
 

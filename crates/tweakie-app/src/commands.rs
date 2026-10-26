@@ -461,7 +461,7 @@ pub fn set_record_activity(
 /// duplicates (ignoring case) removed. Saved and applied at once, even while recording.
 #[tauri::command]
 pub fn set_denied_apps(state: State<'_, App>, apps: Vec<String>) -> Result<Vec<String>, String> {
-    let apps = normalize_denied_apps(apps);
+    let apps = normalize_denied_apps(apps)?;
     let before = {
         let mut settings = lock(&state.settings);
         let before = settings.denied_apps.clone();
@@ -478,14 +478,22 @@ pub fn set_denied_apps(state: State<'_, App>, apps: Vec<String>) -> Result<Vec<S
 
 /// Keep the list and its entries small: the Recorder checks them on every focus poll.
 const MAX_DENIED_APPS: usize = 100;
-const MAX_DENIED_APP_CHARS: usize = 300;
+const MAX_DENIED_APP_CHARS: usize = 1024;
 
-fn normalize_denied_apps(apps: Vec<String>) -> Vec<String> {
+/// Trims, drops blanks, removes case-insensitive duplicates and then enforces the caps. Filtering
+/// comes first so blanks or duplicates cannot use up the entry cap; an entry that cannot be kept
+/// is an error, never silently dropped, since the app would keep being recorded.
+fn normalize_denied_apps(apps: Vec<String>) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
-    for app in apps.into_iter().take(MAX_DENIED_APPS) {
+    for app in apps {
         let app = app.trim();
-        if app.is_empty() || app.chars().count() > MAX_DENIED_APP_CHARS {
+        if app.is_empty() {
             continue;
+        }
+        if app.chars().count() > MAX_DENIED_APP_CHARS {
+            return Err(format!(
+                "\"{app}\" is longer than {MAX_DENIED_APP_CHARS} characters."
+            ));
         }
         let key = app.to_lowercase();
         if out.iter().any(|seen| seen.to_lowercase() == key) {
@@ -493,7 +501,10 @@ fn normalize_denied_apps(apps: Vec<String>) -> Vec<String> {
         }
         out.push(app.to_owned());
     }
-    out
+    if out.len() > MAX_DENIED_APPS {
+        return Err(format!("At most {MAX_DENIED_APPS} apps can be denied."));
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -551,9 +562,25 @@ mod tests {
                 "mail".into(),
                 "com.bank.app".into(),
                 "  ".into(),
-                "x".repeat(MAX_DENIED_APP_CHARS + 1),
-            ]),
+            ])
+            .unwrap(),
             vec!["Mail", "com.bank.app"]
         );
+    }
+
+    #[test]
+    fn blanks_cannot_use_up_the_deny_list_cap() {
+        let mut apps = vec![String::new(); MAX_DENIED_APPS];
+        apps.push("Mail".into());
+        assert_eq!(normalize_denied_apps(apps).unwrap(), vec!["Mail"]);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_kept_is_an_error() {
+        let long = "x".repeat(MAX_DENIED_APP_CHARS + 1);
+        assert!(normalize_denied_apps(vec![long]).is_err());
+
+        let too_many: Vec<String> = (0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")).collect();
+        assert!(normalize_denied_apps(too_many).is_err());
     }
 }
