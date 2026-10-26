@@ -153,7 +153,9 @@ impl OsDriver for WindowsDriver {
     }
 
     // WH_MOUSE_LL on its own message-loop thread; raw points go to a worker that names the
-    // element under a click through UI Automation. Keys are never seen, injected events skipped.
+    // element under a click through UI Automation. Keys are never seen. Injected events are
+    // forwarded: they may be the user's on-screen keyboard, automation or remote desktop; when
+    // `perform` lands (#17) it must suppress Tweakie's own synthetic events.
     fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
         self.input.watch(on_event, self.hit_test.clone())
     }
