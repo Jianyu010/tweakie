@@ -4356,7 +4356,10 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tweakie-agent-bridge",
+ "tweakie-common",
  "tweakie-contracts",
+ "tweakie-driver",
+ "tweakie-recorder",
  "tweakie-store",
 ]
 
