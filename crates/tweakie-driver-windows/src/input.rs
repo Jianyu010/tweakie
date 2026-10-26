@@ -300,32 +300,30 @@ fn run_hook(
 /// Runs on the hook thread for every mouse event. It must stay fast: a slow low-level hook is
 /// silently removed by Windows.
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
+    let message = wparam.0 as u32;
+    // The hook sees every mouse message, including thousands of moves a second; only clicks and
+    // scrolls get past this check, so a move costs two comparisons and nothing else.
+    if code >= 0 && (is_click(message) || is_scroll(message)) {
         // A panic must not unwind across the Windows callback boundary.
-        let _ = catch_unwind(AssertUnwindSafe(|| forward(wparam, lparam)));
+        let _ = catch_unwind(AssertUnwindSafe(|| forward(message, lparam)));
     }
     // SAFETY: passing the event on is required; a listen-only hook never changes it.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn forward(wparam: WPARAM, lparam: LPARAM) {
-    // The hook sees every mouse message, including thousands of moves a second; filter before
-    // touching the thread-local, the clock or the hook struct.
-    let message = wparam.0 as u32;
-    let click = is_click(message);
-    if !click && !is_scroll(message) {
-        return;
-    }
+/// Only called for a click or scroll message.
+fn forward(message: u32, lparam: LPARAM) {
     let Some(context) = HOOK.with(|slot| slot.borrow().clone()) else {
         return;
     };
     if !context.alive.load(Ordering::Acquire) || lparam.0 == 0 {
         return;
     }
-    // SAFETY: for code >= 0 a low-level mouse hook's lparam points to an MSLLHOOKSTRUCT.
+    // SAFETY: for a click or scroll message a low-level mouse hook's lparam points to an
+    // MSLLHOOKSTRUCT.
     let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
     let at = SystemTime::now();
-    let _ = if click {
+    let _ = if is_click(message) {
         context.tx.try_send(Raw::Click { at, point: info.pt })
     } else {
         context.tx.try_send(Raw::Scroll { at })
