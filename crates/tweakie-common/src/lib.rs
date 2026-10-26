@@ -3,6 +3,8 @@
 
 mod cancel;
 mod clock;
+mod text;
 
 pub use cancel::Cancel;
 pub use clock::rfc3339_utc;
+pub use text::one_line;
