@@ -6,7 +6,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 use tweakie_agent_bridge::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
 use tweakie_driver::{Permission, PermissionState};
-use tweakie_runtime::api::PanelState;
+use tweakie_runtime::api::{Cancel, PanelState};
 
 use crate::settings::HotKeyPreset;
 use crate::{App, PANEL, PANEL_WIDTH, lock};
@@ -45,18 +45,64 @@ pub fn panel_state(state: State<'_, App>) -> PanelState {
 
 #[tauri::command]
 pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
-    let Some((run, request)) = lock(&state.session).begin(&question) else {
+    let Some((run, mut request)) = lock(&state.session).begin(&question) else {
         return;
     };
+    // A stale return tail from an abandoned submit must not keep recording. Do this only after
+    // `begin` accepted the question: a second submit while one is running must not cancel the
+    // first one's tail.
+    state.cancel_return_tail();
     let Some(provider) = lock(&state.provider).clone() else {
         lock(&state.session).fail(run, AgentError::NotConfigured.to_string());
         return emit_panel(&app);
     };
+    // The tail captured after the previous turn belongs to this one.
+    request.context.post_tail = state.take_post_tail();
+    if let Some(tail) = &request.context.post_tail {
+        lock(&state.session).attach_tail(run, tail.clone());
+    }
     emit_panel(&app);
 
+    let recording = state.recorder.is_recording();
+    let tails = state.tails.clone();
+    let tail_cancel = Cancel::default();
+    *lock(&state.return_tail_cancel) = Some((run, tail_cancel.clone()));
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let state = handle.state::<App>();
+        // The grace and the tail block; keep them off the async workers.
+        let tail = if recording {
+            let cancel = tail_cancel.clone();
+            tauri::async_runtime::spawn_blocking(move || tails.settle_return(cancel))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        // The user stayed in Tweakie: the first departure after this turn goes to the next.
+        let stay = recording && tail.is_none();
+        if !state.settle_return_tail(run, stay) {
+            // A cancel, close, new conversation or resume already ended the run, so `fail` is a
+            // no-op there. Turning recording off only cancels the tail, so end the run here
+            // instead of leaving the panel busy with no answer.
+            let ended = lock(&state.session).fail(
+                run,
+                "Recent activity was turned off while waiting for the after-asking tail.".into(),
+            );
+            if ended {
+                emit_panel(&handle);
+            }
+            return;
+        }
+        if let Some(tail) = tail {
+            if !lock(&state.session).attach_tail(run, tail.clone()) {
+                return;
+            }
+            request.context.return_tail = Some(tail);
+            emit_panel(&handle);
+        }
+
         let mut stream = provider.ask(request);
         while let Some(item) = stream.next().await {
             let mut session = lock(&state.session);
@@ -86,6 +132,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
 
 #[tauri::command]
 pub fn cancel(app: AppHandle, state: State<'_, App>) {
+    state.cancel_tails();
     abort_task(&state);
     lock(&state.session).cancel();
     emit_panel(&app);
@@ -98,6 +145,7 @@ pub fn close_panel(app: AppHandle) {
 
 #[tauri::command]
 pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
+    state.cancel_tails();
     abort_task(&state);
     lock(&state.session).new_conversation();
     emit_panel(&app);
@@ -138,6 +186,7 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
         .find(|c| c.id.to_string().eq_ignore_ascii_case(&id))
         .cloned()
         .ok_or("That conversation is no longer in history.")?;
+    state.cancel_tails();
     abort_task(&state);
     lock(&state.session).resume(past);
     emit_panel(&app);

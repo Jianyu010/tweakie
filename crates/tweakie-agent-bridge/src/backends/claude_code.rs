@@ -439,7 +439,7 @@ mod tests {
             .iter()
             .map(|c| c["type"].as_str())
             .collect();
-        assert_eq!(types, [Some("image"), Some("text")]);
+        assert_eq!(types, [Some("text"), Some("image"), Some("text")]);
     }
 
     #[test]

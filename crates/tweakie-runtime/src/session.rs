@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use tweakie_agent_bridge::api::{AgentOutput, AskRequest};
-use tweakie_contracts::ContextPacket;
+use tweakie_contracts::{AttentionTail, ContextPacket, TailKind};
 use tweakie_store::api::{Conversation, ConversationTurn};
 
 #[derive(Debug, Default)]
@@ -63,6 +63,20 @@ impl Session {
         self.busy
     }
 
+    /// Records a tail attached to run `run`, so the panel chip shows it. Returns false when that
+    /// run was abandoned (cancelled, closed, replaced by a new conversation or resume), in which
+    /// case the caller must not send the tail.
+    pub fn attach_tail(&mut self, run: u64, tail: AttentionTail) -> bool {
+        if run != self.run || !self.busy {
+            return false;
+        }
+        match tail.kind {
+            TailKind::Return => self.context.return_tail = Some(tail),
+            TailKind::Post => self.context.post_tail = Some(tail),
+        }
+        true
+    }
+
     /// Abandons the running answer, if any.
     pub fn cancel(&mut self) {
         self.run += 1;
@@ -77,6 +91,15 @@ impl Session {
         self.status = None;
         self.error = None;
         self.busy = false;
+        self.clear_tails();
+    }
+
+    /// Tails belong to one turn: a return tail to the ask that captured it, a post tail to the
+    /// turn that consumes it. Neither carries into a later request, and neither stays in memory
+    /// once the turn ends, failed or not.
+    fn clear_tails(&mut self) {
+        self.context.return_tail = None;
+        self.context.post_tail = None;
     }
 
     /// Starts answering `question`. Returns the run id and the request to send, or `None` when
@@ -139,6 +162,9 @@ impl Session {
         self.busy = false;
         self.status = None;
         self.error = Some(message);
+        // A failed turn is over too: drop the tails and their frames so a later cancel/close
+        // does not have to, and the chip stops advertising them.
+        self.clear_tails();
         true
     }
 
@@ -166,6 +192,10 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
+    use tweakie_contracts::{AttentionTail, TailKind};
+
     use super::*;
 
     fn session() -> Session {
@@ -175,6 +205,81 @@ mod tests {
             ..Default::default()
         });
         s
+    }
+
+    fn tail(kind: TailKind) -> AttentionTail {
+        AttentionTail {
+            kind,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_tail_never_carries_into_the_next_request() {
+        let tail = AttentionTail {
+            kind: TailKind::Return,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let mut s = session();
+        s.context.return_tail = Some(tail.clone());
+        s.context.post_tail = Some(tail);
+        let (_, req) = s.begin("Next?").unwrap();
+        assert!(req.context.return_tail.is_none());
+        assert!(req.context.post_tail.is_none());
+        s.cancel();
+
+        // The finish path clears them from the session too.
+        s.context.return_tail = Some(AttentionTail {
+            kind: TailKind::Return,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        });
+        let run = s.begin("One more?").unwrap().0;
+        s.apply(
+            run,
+            tweakie_agent_bridge::api::AgentOutput::Text("ok".into()),
+        );
+        s.finish(run).unwrap();
+        assert!(s.context.return_tail.is_none() && s.context.post_tail.is_none());
+    }
+
+    #[test]
+    fn tails_attached_to_the_running_ask_show_in_the_chip() {
+        let mut s = session();
+        let run = s.begin("What?").unwrap().0;
+        // A tail from an abandoned run is refused and does not reach the chip.
+        assert!(!s.attach_tail(run + 1, tail(TailKind::Return)));
+        assert!(!s.snapshot(vec![]).chip.contains("after asking"));
+
+        assert!(s.attach_tail(run, tail(TailKind::Post)));
+        assert!(s.snapshot(vec![]).chip.contains("previous tail"));
+        assert!(s.attach_tail(run, tail(TailKind::Return)));
+        assert!(s.snapshot(vec![]).chip.contains("after asking"));
+    }
+
+    #[test]
+    fn a_failed_turn_drops_its_tails() {
+        let mut s = session();
+        let run = s.begin("What?").unwrap().0;
+        assert!(s.attach_tail(run, tail(TailKind::Return)));
+        assert!(s.attach_tail(run, tail(TailKind::Post)));
+        assert!(s.snapshot(vec![]).chip.contains("after asking"));
+
+        assert!(s.fail(run, "the agent failed".into()));
+        assert!(s.context.return_tail.is_none() && s.context.post_tail.is_none());
+        assert!(!s.snapshot(vec![]).chip.contains("after asking"));
+        assert!(!s.snapshot(vec![]).chip.contains("previous tail"));
     }
 
     #[test]

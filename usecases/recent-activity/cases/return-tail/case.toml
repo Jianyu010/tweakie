@@ -1,0 +1,20 @@
+id = "return-tail"
+uc = "UC-007"
+title = "What did I go back to after asking"
+tier = "weekly"
+status = "documented"
+differs_by = "route"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 3
+notes = """
+Needs the runner to simulate the ask panel and a focus change during the grace; the runner has
+no panel yet. When it does: submit, switch to Preview within 0.75 s, and the answer should name
+Preview as the window the user went back to, with its screen as the after-asking image and the
+panel chip naming the after-asking tail. Turning recent activity off while the panel waits for
+the tail must end the ask with an error, not leave the panel busy."""
+fixtures = ["../../fixtures/grocery-list.txt"]
+
+[setup]
+recent_activity = true
