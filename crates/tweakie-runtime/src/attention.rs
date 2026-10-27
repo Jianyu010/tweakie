@@ -215,8 +215,9 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
         .collect()
 }
 
-/// The label of one picked visit. The window the track never knew (before the first focus
-/// change) stays "the previous window"; the others say how long they were on screen.
+/// The label of one picked visit. Only the pre-track visit — the window the track never knew —
+/// is "the previous window"; a seen window whose name is missing stays "another window". The
+/// dwell is said only when the visit has one.
 fn visit_label(now: SystemTime, visit: &Visit, displays: &Displays) -> String {
     let to = visit
         .switched_to
@@ -224,20 +225,19 @@ fn visit_label(now: SystemTime, visit: &Visit, displays: &Displays) -> String {
         .and_then(untrusted)
         .unwrap_or_else(|| "another window".into());
     let when = ago(now, visit.ended_at);
-    match (&visit.app, &visit.window_title) {
-        (None, None) => format!("the previous window, before switching to {to} {when} ago"),
-        (app, title) => {
-            let dwell = visit
-                .dwell
-                .map(|d| format!("on screen {:.0} s", d.as_secs_f64()))
-                .unwrap_or_default();
-            format!(
-                "{}{}, {dwell}, before switching to {to} {when} ago",
-                window_name(app, title),
-                displays.suffix(visit.frame.display.into()),
-            )
-        }
+    if visit.implicit {
+        return format!("the previous window, before switching to {to} {when} ago");
     }
+    let dwell = visit
+        .dwell
+        .map(|d| format!(", on screen {:.0} s", d.as_secs_f64()))
+        .unwrap_or_default();
+    format!(
+        "{}{}{}, before switching to {to} {when} ago",
+        window_name(&visit.app, &visit.window_title),
+        displays.suffix(visit.frame.display.into()),
+        dwell,
+    )
 }
 
 #[cfg(test)]
@@ -705,6 +705,34 @@ mod tests {
         assert_eq!(
             packet.recent_activity.as_deref(),
             Some("88 s ago: scrolled (2×)\n10 s ago: scrolled")
+        );
+    }
+
+    #[test]
+    fn a_seen_window_with_no_name_is_not_the_previous_window() {
+        // Accessibility read nothing: the window is seen but unnamed. It is not the pre-track
+        // visit, so it keeps its time on screen instead of "the previous window".
+        let unnamed = |at| AttentionEvent {
+            at: t(at),
+            kind: AttentionEventKind::FocusChanged {
+                display: None,
+                display_since: Some(t(at)),
+                app: None,
+                window_title: None,
+            },
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![unnamed(0), focus(8, "Xcode", "main.rs")],
+            frames: vec![frame(2, 1)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        assert_eq!(packet.earlier_frames.len(), 1);
+        assert_eq!(
+            packet.earlier_frames[0].label,
+            "another window, on screen 8 s, before switching to Xcode 2.0 s ago"
         );
     }
 

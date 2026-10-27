@@ -4,6 +4,7 @@
 //! A vision-model resolver for an ambiguous "this" comes later; the step stays read-only over
 //! the clip.
 
+use std::cmp::Reverse;
 use std::time::{Duration, SystemTime};
 
 use tweakie_contracts::{AttentionClip, AttentionEvent, AttentionEventKind, Frame};
@@ -20,13 +21,16 @@ pub struct Visit {
     pub window_title: Option<String>,
     /// The display the window was on; `None` when the driver could not tell.
     pub display: Option<u64>,
-    /// How long the window was in front. `None` for the visit before the track's first focus
-    /// change: the track does not say when that window was reached.
+    /// How long the window was in front. `None` for a pre-track visit: the track does not say
+    /// when that window was reached.
     pub dwell: Option<Duration>,
     /// The app focus went to when the visit ended, when known.
     pub switched_to: Option<String>,
     /// When the visit ended: the next focus change.
     pub ended_at: SystemTime,
+    /// The visit before the track's first focus change. Its window is unknown because the track
+    /// never saw it — not because the driver could not name a window the track did see.
+    pub implicit: bool,
     /// The screen to show for this visit: its newest frame on its display within its bounds,
     /// never predating a mid-visit move of the window to that display. A visit with no such
     /// frame — an unplugged display, or a visit shorter than a frame interval — is not
@@ -34,15 +38,20 @@ pub struct Visit {
     pub frame: Frame,
 }
 
-/// The clip's completed window visits with their screens, oldest first, at most
-/// [`MAX_FRAMES`]. The screens the user dwelled on win over the recent ones; a visit may share
-/// its screen with a later visit on the same display when no frame was taken in between, and
-/// then the later visit keeps it.
+/// The clip's completed window visits with their screens, oldest first, at most [`MAX_FRAMES`].
+/// The screens the user dwelled on win over the recent ones. A visit with no usable screen is
+/// dropped before the ranking, so it never wastes a slot.
 pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
+    // Events after the hotkey are not what the user was looking at when they asked; the track
+    // stops there.
+    let hotkey_at = clip.hotkey_at;
     let switches: Vec<&AttentionEvent> = clip
         .events
         .iter()
-        .filter(|e| matches!(e.kind, AttentionEventKind::FocusChanged { .. }))
+        .filter(|e| {
+            matches!(e.kind, AttentionEventKind::FocusChanged { .. })
+                && hotkey_at.is_none_or(|h| e.at <= h)
+        })
         .collect();
     if switches.is_empty() {
         return Vec::new();
@@ -58,6 +67,7 @@ pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
         start: SystemTime::UNIX_EPOCH,
         ended_at: switches[0].at,
         switched_to: visit_app(switches[0]),
+        implicit: true,
     }];
     for (n, &switch) in switches.iter().enumerate() {
         // The visit the switch starts is final when no switch follows it: that window is what
@@ -80,13 +90,10 @@ pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
                 start: switch.at,
                 ended_at: next.at,
                 switched_to: visit_app(next),
+                implicit: false,
             });
         }
     }
-
-    // The dwelled-on visits win, newest first among equal dwells.
-    raw.sort_by_key(|r| (std::cmp::Reverse(r.dwell()), std::cmp::Reverse(r.start)));
-    let mut picked: Vec<Raw> = raw.into_iter().take(MAX_FRAMES).collect();
 
     // The displays in play, in id order. The attached list is preferred: old events can name a
     // monitor that was unplugged since. Empty when the driver cannot list them, so the frames
@@ -109,31 +116,44 @@ pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
     ids.sort_unstable();
     ids.dedup();
 
-    // Newest visit first, so a screen shared by two visits goes to the later one.
-    picked.sort_by_key(|r| std::cmp::Reverse(r.start));
-    let mut used: Vec<SystemTime> = Vec::new();
-    let mut out: Vec<Visit> = Vec::new();
-    for raw in picked {
-        let dwell = raw.dwell();
-        let Some(frame) = raw.screen(clip, &ids) else {
+    // Newest visit first, so a frame two visits could claim belongs to the later one. A visit
+    // with no usable screen is dropped here, before the ranking, so it never wastes a cap slot.
+    // The used key carries the display: one tick's captures share a timestamp across displays.
+    raw.sort_by_key(|r| Reverse(r.start));
+    let mut used: Vec<(u64, SystemTime)> = Vec::new();
+    let mut picked: Vec<(Raw, Frame)> = Vec::new();
+    for r in raw {
+        let Some(frame) = r.screen(clip, &ids) else {
             continue;
         };
-        if used.contains(&frame.at) {
+        if used.contains(&(frame.display, frame.at)) {
             continue;
         }
-        used.push(frame.at);
-        out.push(Visit {
-            app: raw.app,
-            window_title: raw.window_title,
-            display: raw.display,
-            dwell,
-            switched_to: raw.switched_to,
-            ended_at: raw.ended_at,
-            frame,
-        });
+        used.push((frame.display, frame.at));
+        picked.push((r, frame));
     }
-    out.reverse();
-    out
+
+    // The dwelled-on visits win, newest first among equal dwells; at most MAX_FRAMES leave.
+    picked.sort_by_key(|(r, _)| (Reverse(r.dwell()), Reverse(r.start)));
+    picked.truncate(MAX_FRAMES);
+    // Output oldest first.
+    picked.sort_by_key(|(r, _)| r.start);
+    picked
+        .into_iter()
+        .map(|(r, frame)| {
+            let dwell = r.dwell();
+            Visit {
+                app: r.app,
+                window_title: r.window_title,
+                display: r.display,
+                dwell,
+                switched_to: r.switched_to,
+                ended_at: r.ended_at,
+                implicit: r.implicit,
+                frame,
+            }
+        })
+        .collect()
 }
 
 /// A visit before its screen is chosen.
@@ -145,6 +165,7 @@ struct Raw {
     start: SystemTime,
     ended_at: SystemTime,
     switched_to: Option<String>,
+    implicit: bool,
 }
 
 impl Raw {
@@ -192,6 +213,18 @@ mod tests {
             at: t(at),
             kind: AttentionEventKind::FocusChanged {
                 display: None,
+                display_since: Some(t(at)),
+                app: Some(app.into()),
+                window_title: None,
+            },
+        }
+    }
+
+    fn focus_on(at: u64, display: u64, app: &str) -> AttentionEvent {
+        AttentionEvent {
+            at: t(at),
+            kind: AttentionEventKind::FocusChanged {
+                display: Some(display),
                 display_since: Some(t(at)),
                 app: Some(app.into()),
                 window_title: None,
@@ -319,6 +352,48 @@ mod tests {
     #[test]
     fn an_empty_clip_has_no_visits() {
         assert!(visits(&AttentionClip::default()).is_empty());
+    }
+
+    #[test]
+    fn a_visit_without_a_screen_never_wastes_a_cap_slot() {
+        // Seven completed visits would fill the cap, but the top-ranked one is on an unplugged
+        // display whose frames are gone: the six that can show a screen all leave the buffer.
+        let mut events = vec![focus_on(0, 2, "Gone")];
+        let mut frames = Vec::new();
+        for n in 1..=7u64 {
+            events.push(focus(10 * n, "Here"));
+            frames.push(frame(10 * n + 1, n as u8));
+        }
+        let clip = AttentionClip {
+            hotkey_at: Some(t(80)),
+            events,
+            frames,
+            displays: vec![1],
+            ..Default::default()
+        };
+        let visits = visits(&clip);
+        assert_eq!(visits.len(), MAX_FRAMES);
+        assert!(
+            visits.iter().all(|v| v.app.as_deref() != Some("Gone")),
+            "{:?}",
+            names(&visits)
+        );
+        let screens: Vec<u8> = visits.iter().map(|v| v.frame.jpeg[0]).collect();
+        assert_eq!(screens, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn events_after_the_hotkey_are_not_visits() {
+        // A focus change raced past the hotkey (Tweakie's own panel taking focus, say): the
+        // window the user asked from stays the final visit, not a completed one.
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus(5, "A"), focus(12, "B")],
+            frames: vec![frame(6, 1), frame(13, 2)],
+            ..Default::default()
+        };
+        // A's visit is final now; the pre-track visit has no frame before 5 s.
+        assert!(visits(&clip).is_empty());
     }
 
     #[test]
