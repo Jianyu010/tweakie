@@ -209,7 +209,7 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
         .iter()
         .map(|visit| EarlierFrame {
             display: visit.frame.display,
-            label: visit_label(now, visit, &displays),
+            label: visit_label(now, visit, displays),
             jpeg: visit.frame.jpeg.clone(),
         })
         .collect()

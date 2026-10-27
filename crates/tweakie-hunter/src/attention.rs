@@ -85,11 +85,7 @@ pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
     }
 
     // The dwelled-on visits win, newest first among equal dwells.
-    raw.sort_by(|a, b| {
-        b.dwell()
-            .cmp(&a.dwell())
-            .then_with(|| b.start.cmp(&a.start))
-    });
+    raw.sort_by_key(|r| (std::cmp::Reverse(r.dwell()), std::cmp::Reverse(r.start)));
     let mut picked: Vec<Raw> = raw.into_iter().take(MAX_FRAMES).collect();
 
     // The displays in play, in id order. The attached list is preferred: old events can name a
@@ -114,7 +110,7 @@ pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
     ids.dedup();
 
     // Newest visit first, so a screen shared by two visits goes to the later one.
-    picked.sort_by(|a, b| b.start.cmp(&a.start));
+    picked.sort_by_key(|r| std::cmp::Reverse(r.start));
     let mut used: Vec<SystemTime> = Vec::new();
     let mut out: Vec<Visit> = Vec::new();
     for raw in picked {
