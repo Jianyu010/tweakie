@@ -235,6 +235,8 @@ $("denied-app-add").onclick = () => {
 };
 
 deniedAppInput.addEventListener("keydown", (event) => {
+  // Enter also confirms an IME candidate; only a plain Enter adds the entry.
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key === "Enter") $("denied-app-add").click();
 });
 

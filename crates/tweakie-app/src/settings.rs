@@ -52,13 +52,14 @@ impl Settings {
     }
 }
 
-/// A hand-edited file cannot be rejected at load: trim, drop blanks and duplicates, and cap it
-/// instead, so a later edit does not silently lose entries that were already there.
+/// A hand-edited file cannot be rejected at load: trim and drop blanks and duplicates, but keep
+/// every entry. Dropping an over-long or over-cap entry here would silently stop denying that app,
+/// and `open_settings` would write the loss back.
 fn clean_denied_apps(apps: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for app in apps {
         let app = app.trim();
-        if app.is_empty() || app.chars().count() > MAX_DENIED_APP_CHARS {
+        if app.is_empty() {
             continue;
         }
         if out
@@ -66,9 +67,6 @@ fn clean_denied_apps(apps: Vec<String>) -> Vec<String> {
             .any(|seen| seen.to_lowercase() == app.to_lowercase())
         {
             continue;
-        }
-        if out.len() == MAX_DENIED_APPS {
-            break;
         }
         out.push(app.to_owned());
     }
@@ -187,12 +185,18 @@ mod tests {
     }
 
     #[test]
-    fn a_loaded_deny_list_is_cleaned_and_capped() {
+    fn a_loaded_deny_list_is_cleaned_but_not_truncated() {
         let mut apps = vec![" Mail ".into(), String::new(), "mail".into(), "Bank".into()];
         apps.extend((0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")));
         let cleaned = clean_denied_apps(apps);
-        assert_eq!(cleaned.len(), MAX_DENIED_APPS);
+        assert_eq!(cleaned.len(), MAX_DENIED_APPS + 3);
         assert_eq!(&cleaned[..2], ["Mail", "Bank"]);
+    }
+
+    #[test]
+    fn a_loaded_over_long_entry_is_kept() {
+        let long = "x".repeat(MAX_DENIED_APP_CHARS + 1);
+        assert_eq!(clean_denied_apps(vec![long.clone()]), [long]);
     }
 
     #[test]

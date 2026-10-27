@@ -461,7 +461,8 @@ pub fn set_record_activity(
 /// duplicates (ignoring case) removed. Saved and applied at once, even while recording.
 #[tauri::command]
 pub fn set_denied_apps(state: State<'_, App>, apps: Vec<String>) -> Result<Vec<String>, String> {
-    let apps = normalize_denied_apps(apps)?;
+    let previous = lock(&state.settings).denied_apps.clone();
+    let apps = normalize_denied_apps(apps, &previous)?;
     let before = {
         let mut settings = lock(&state.settings);
         let before = settings.denied_apps.clone();
@@ -479,7 +480,7 @@ pub fn set_denied_apps(state: State<'_, App>, apps: Vec<String>) -> Result<Vec<S
 /// Trims, drops blanks, removes case-insensitive duplicates and then enforces the caps. Filtering
 /// comes first so blanks or duplicates cannot use up the entry cap; an entry that cannot be kept
 /// is an error, never silently dropped, since the app would keep being recorded.
-fn normalize_denied_apps(apps: Vec<String>) -> Result<Vec<String>, String> {
+fn normalize_denied_apps(apps: Vec<String>, previous: &[String]) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for app in apps {
         let app = app.trim();
@@ -497,8 +498,12 @@ fn normalize_denied_apps(apps: Vec<String>) -> Result<Vec<String>, String> {
         }
         out.push(app.to_owned());
     }
-    if out.len() > MAX_DENIED_APPS {
-        return Err(format!("At most {MAX_DENIED_APPS} apps can be denied."));
+    // A loaded list that is already over the cap must still be editable down; only a change that
+    // grows it is rejected.
+    if out.len() > MAX_DENIED_APPS && out.len() > previous.len() {
+        return Err(format!(
+            "At most {MAX_DENIED_APPS} apps can be denied; remove one first."
+        ));
     }
     Ok(out)
 }
@@ -552,13 +557,16 @@ mod tests {
     #[test]
     fn denied_apps_are_trimmed_and_deduplicated() {
         assert_eq!(
-            normalize_denied_apps(vec![
-                " Mail ".into(),
-                String::new(),
-                "mail".into(),
-                "com.bank.app".into(),
-                "  ".into(),
-            ])
+            normalize_denied_apps(
+                vec![
+                    " Mail ".into(),
+                    String::new(),
+                    "mail".into(),
+                    "com.bank.app".into(),
+                    "  ".into(),
+                ],
+                &[]
+            )
             .unwrap(),
             vec!["Mail", "com.bank.app"]
         );
@@ -568,16 +576,27 @@ mod tests {
     fn blanks_cannot_use_up_the_deny_list_cap() {
         let mut apps = vec![String::new(); MAX_DENIED_APPS];
         apps.push("Mail".into());
-        assert_eq!(normalize_denied_apps(apps).unwrap(), vec!["Mail"]);
+        assert_eq!(normalize_denied_apps(apps, &[]).unwrap(), vec!["Mail"]);
     }
 
     #[test]
     fn an_entry_that_cannot_be_kept_is_an_error() {
         let long = "secret".repeat(MAX_DENIED_APP_CHARS);
-        let error = normalize_denied_apps(vec![long.clone()]).unwrap_err();
+        let error = normalize_denied_apps(vec![long.clone()], &[]).unwrap_err();
         assert!(!error.contains(&long), "the value is not echoed back");
 
         let too_many: Vec<String> = (0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")).collect();
-        assert!(normalize_denied_apps(too_many).is_err());
+        assert!(normalize_denied_apps(too_many, &[]).is_err());
+    }
+
+    #[test]
+    fn a_loaded_list_over_the_cap_can_shrink() {
+        let previous: Vec<String> = (0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")).collect();
+        let mut shrinking = previous.clone();
+        shrinking.remove(0);
+        assert!(normalize_denied_apps(shrinking, &previous).is_ok());
+        let mut growing = previous.clone();
+        growing.push("another".into());
+        assert!(normalize_denied_apps(growing, &previous).is_err());
     }
 }
