@@ -1,22 +1,21 @@
-//! The Quick lane's stand-in for Hunter's Attention (#100) until that is built: turns the
-//! Recorder's clip into what the agent reads, a short timeline of the last focus switches,
-//! clicks and scrolls, and the screen from just before each of the last two switches. That is
-//! the case a single screenshot misses: the user looked at one window, then clicked another
-//! before asking.
+//! The Quick lane's attention rendering: the hunter's attention step (#139) picks the frames the
+//! user dwelled on from the Recorder's clip, and this module turns them into what the agent
+//! reads — a short timeline of the last focus switches, clicks and scrolls, and the screens of
+//! the picked visits, each labelled with its window. That is the case a single screenshot
+//! misses: the user looked at several windows, then asked.
 
 use std::time::{Duration, SystemTime};
 
 use tweakie_common::one_line;
 use tweakie_contracts::{
-    AttentionClip, AttentionEvent, AttentionEventKind, ContextPacket, EarlierFrame, Frame,
+    AttentionClip, AttentionEvent, AttentionEventKind, ContextPacket, EarlierFrame,
 };
+use tweakie_hunter::api::{self, Visit};
 
 /// How far back the timeline reaches.
 const TIMELINE: Duration = Duration::from_secs(120);
 /// At most this many timeline lines, the newest kept.
 const MAX_LINES: usize = 12;
-/// At most this many earlier screens.
-const MAX_EARLIER: usize = 2;
 /// Longest window name, element name or URL rendered from an untrusted source.
 const MAX_UNTRUSTED_CHARS: usize = 200;
 
@@ -203,104 +202,42 @@ fn ago(now: SystemTime, at: SystemTime) -> String {
     }
 }
 
-/// The newest frame before each of the last focus switches, from the display the user left,
-/// labelled with the window it shows.
+/// The screens of the window visits the hunter's attention picked, oldest first, each labelled
+/// with its window, how long it was on screen and where focus went next.
 fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) -> Vec<EarlierFrame> {
-    let switches: Vec<(usize, &AttentionEvent)> = clip
-        .events
+    api::visits(clip)
         .iter()
-        .enumerate()
-        .filter(|(_, e)| matches!(e.kind, AttentionEventKind::FocusChanged { .. }))
-        .collect();
-    let mut out: Vec<EarlierFrame> = Vec::new();
-    let mut used: Vec<SystemTime> = Vec::new();
-    // Newest switch first. The oldest one may have no switch before it in the clip: the user
-    // stayed in one window longer than the event track keeps, or recording had just started.
-    // A frame from before it (each display's newest frame is kept however old) is still the
-    // screen they left; with recording just started there is none, and nothing is attached.
-    for (n, &(_, switch)) in switches.iter().enumerate().rev() {
-        if out.len() == MAX_EARLIER {
-            break;
-        }
-        // The frame must be from after the switch before it, or it shows an even older window.
-        let previous = n.checked_sub(1).map(|p| switches[p].1);
-        let mut since = previous.map_or(SystemTime::UNIX_EPOCH, |e| e.at);
-        if let Some(moved_at) = previous.and_then(focus_display_since) {
-            since = since.max(moved_at);
-        }
-        // The previous focus change's display is where the user was before this switch. A click
-        // on another monitor may be the newest frame, but it is not the screen they left.
-        let left_on = previous.and_then(focus_display);
-        let frame = left_on
-            .and_then(|display| newest_before(clip, switch.at, since, Some(display)))
-            .or_else(|| {
-                // Only when the previous focus names no display at all: then the remaining one is
-                // the only place the user could have been. A known display (even one unplugged
-                // since, whose frames are gone) must attach nothing rather than another monitor.
-                (left_on.is_none() && displays.ids.len() == 1)
-                    .then(|| newest_before(clip, switch.at, since, displays.ids.first().copied()))
-                    .flatten()
-            });
-        let Some(frame) = frame else {
-            continue;
-        };
-        if used.contains(&frame.at) {
-            continue;
-        }
-        used.push(frame.at);
-        let shown = match previous.map(|e| &e.kind) {
-            Some(AttentionEventKind::FocusChanged {
-                app, window_title, ..
-            }) => window_name(app, window_title),
-            _ => "the previous window".to_owned(),
-        };
-        let to = match &switch.kind {
-            AttentionEventKind::FocusChanged { app, .. } => app
-                .as_deref()
-                .and_then(untrusted)
-                .unwrap_or_else(|| "another window".into()),
-            _ => unreachable!("only focus changes are in the list"),
-        };
-        out.push(EarlierFrame {
-            display: frame.display,
-            label: format!(
-                "{shown}{}, before switching to {to} {} ago",
-                displays.suffix(Some(frame.display)),
-                ago(now, switch.at)
-            ),
-            jpeg: frame.jpeg.clone(),
-        });
-    }
-    out.reverse();
-    out
-}
-
-fn focus_display(event: &AttentionEvent) -> Option<u64> {
-    match &event.kind {
-        AttentionEventKind::FocusChanged { display, .. } => *display,
-        _ => None,
-    }
-}
-
-fn focus_display_since(event: &AttentionEvent) -> Option<SystemTime> {
-    match &event.kind {
-        AttentionEventKind::FocusChanged { display_since, .. } => *display_since,
-        _ => None,
-    }
-}
-
-fn newest_before(
-    clip: &AttentionClip,
-    before: SystemTime,
-    since: SystemTime,
-    display: Option<u64>,
-) -> Option<&Frame> {
-    clip.frames
-        .iter()
-        .filter(|f| {
-            f.at < before && f.at >= since && display.is_none_or(|display| f.display == display)
+        .map(|visit| EarlierFrame {
+            display: visit.frame.display,
+            label: visit_label(now, visit, displays),
+            jpeg: visit.frame.jpeg.clone(),
         })
-        .max_by_key(|f| f.at)
+        .collect()
+}
+
+/// The label of one picked visit. Only the pre-track visit — the window the track never knew —
+/// is "the previous window"; a seen window whose name is missing stays "another window". The
+/// dwell is said only when the visit has one.
+fn visit_label(now: SystemTime, visit: &Visit, displays: &Displays) -> String {
+    let to = visit
+        .switched_to
+        .as_deref()
+        .and_then(untrusted)
+        .unwrap_or_else(|| "another window".into());
+    let when = ago(now, visit.ended_at);
+    if visit.implicit {
+        return format!("the previous window, before switching to {to} {when} ago");
+    }
+    let dwell = visit
+        .dwell
+        .map(|d| format!(", on screen {:.0} s", d.as_secs_f64()))
+        .unwrap_or_default();
+    format!(
+        "{}{}{}, before switching to {to} {when} ago",
+        window_name(&visit.app, &visit.window_title),
+        displays.suffix(visit.frame.display.into()),
+        dwell,
+    )
 }
 
 #[cfg(test)]
@@ -389,7 +326,7 @@ mod tests {
         );
         assert_eq!(
             packet.earlier_frames[0].label,
-            "Safari — \"Paper\", before switching to Xcode 2.0 s ago"
+            "Safari — \"Paper\", on screen 8 s, before switching to Xcode 2.0 s ago"
         );
     }
 
@@ -414,7 +351,7 @@ mod tests {
         assert_eq!(packet.earlier_frames[0].jpeg, [1]);
         assert_eq!(
             packet.earlier_frames[0].label,
-            "Safari — \"Paper\" (display 1), before switching to Xcode 2.0 s ago"
+            "Safari — \"Paper\" (display 1), on screen 8 s, before switching to Xcode 2.0 s ago"
         );
         assert!(
             packet
@@ -590,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn at_most_two_earlier_screens_newest_switches_first() {
+    fn every_completed_visit_attaches_its_screen_oldest_first() {
         let clip = AttentionClip {
             hotkey_at: Some(t(20)),
             events: vec![
@@ -607,8 +544,8 @@ mod tests {
         let shown: Vec<u8> = packet.earlier_frames.iter().map(|f| f.jpeg[0]).collect();
         assert_eq!(
             shown,
-            [2, 3],
-            "the screens before the switches to C and D, oldest first"
+            [1, 2, 3],
+            "the screens of the visits before the final one (D), oldest first"
         );
     }
 
@@ -628,7 +565,10 @@ mod tests {
             .iter()
             .map(|f| f.label.as_str())
             .collect();
-        assert_eq!(labels, ["A — \"a\", before switching to B 5.0 s ago"]);
+        assert_eq!(
+            labels,
+            ["A — \"a\", on screen 5 s, before switching to B 5.0 s ago"]
+        );
     }
 
     #[test]
@@ -681,12 +621,21 @@ mod tests {
         };
         let mut packet = ContextPacket::default();
         attach_attention(&mut packet, &clip);
-        let last = packet.earlier_frames.last().expect("an earlier screen");
-        assert_eq!(last.jpeg, [2]);
+        let labels: Vec<&str> = packet
+            .earlier_frames
+            .iter()
+            .map(|f| f.label.as_str())
+            .collect();
         assert_eq!(
-            last.label,
-            "Preview — \"picture.png\", before switching to TextEdit 15 s ago"
+            labels,
+            [
+                // The brief TextEdit visit before Preview keeps its screen too.
+                "TextEdit — \"grocery-list.txt\", on screen 1 s, before switching to Preview 18 s ago",
+                "Preview — \"picture.png\", on screen 3 s, before switching to TextEdit 15 s ago",
+            ]
         );
+        assert_eq!(packet.earlier_frames[0].jpeg, [1]);
+        assert_eq!(packet.earlier_frames[1].jpeg, [2]);
     }
 
     #[test]
@@ -756,6 +705,34 @@ mod tests {
         assert_eq!(
             packet.recent_activity.as_deref(),
             Some("88 s ago: scrolled (2×)\n10 s ago: scrolled")
+        );
+    }
+
+    #[test]
+    fn a_seen_window_with_no_name_is_not_the_previous_window() {
+        // Accessibility read nothing: the window is seen but unnamed. It is not the pre-track
+        // visit, so it keeps its time on screen instead of "the previous window".
+        let unnamed = |at| AttentionEvent {
+            at: t(at),
+            kind: AttentionEventKind::FocusChanged {
+                display: None,
+                display_since: Some(t(at)),
+                app: None,
+                window_title: None,
+            },
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![unnamed(0), focus(8, "Xcode", "main.rs")],
+            frames: vec![frame(2, 1)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        assert_eq!(packet.earlier_frames.len(), 1);
+        assert_eq!(
+            packet.earlier_frames[0].label,
+            "another window, on screen 8 s, before switching to Xcode 2.0 s ago"
         );
     }
 

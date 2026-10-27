@@ -1,0 +1,55 @@
+id = "dwelled-on-windows"
+title = "An ask carries the screens of the windows I dwelled on"
+tier = "weekly"
+status = "probation"
+differs_by = "state"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+notes = """
+Four short visits before asking: TextEdit with a grocery list, Preview, TextEdit with another
+document, Preview again. Attention picks the earlier screens by dwell (#139), so more than the
+last two switches fit: the packet must carry at least three earlier screens, one per completed
+visit, each named for the window it shows. Only the window in front at the hotkey has no earlier
+screen of its own — the packet's screenshot shows it. Before #139 only the two most recent
+switches got a screen, so this case fails on the old selection."""
+
+[setup]
+recent_activity = true
+
+[[steps]]
+open = { app = "TextEdit", file = "../../fixtures/grocery-list.txt" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+open = { app = "Preview", file = "../../../read-screen/fixtures/picture.png" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+open = { app = "TextEdit", file = "../../../read-screen/fixtures/relation.txt" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+open = { app = "Preview", file = "../../../read-screen/fixtures/picture.png" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+ask = "what was I looking at before this window?"
+
+[expect]
+front_app = "Preview"
+timeline_in_order = [
+    "switched to Preview",
+    "switched to TextEdit",
+    "switched to Preview",
+]
+earlier_screens_at_least = 3

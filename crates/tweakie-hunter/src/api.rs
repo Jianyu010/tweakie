@@ -3,6 +3,7 @@
 use tweakie_common::Cancel;
 use tweakie_contracts::{Budget, EvidenceHandle, HuntOutcome, HuntRequest, Issue};
 
+pub use crate::attention::{MAX_FRAMES, Visit, visits};
 pub use crate::ports::{ModelPort, Ports, RecorderPort, ToolRegistryPort};
 
 pub struct Hunter {
