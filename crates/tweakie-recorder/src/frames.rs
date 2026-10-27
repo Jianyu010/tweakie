@@ -102,6 +102,15 @@ impl Frames {
         self.dense.clear();
         self.sparse.frames.clear();
     }
+
+    /// Drops every frame of a display that is no longer attached. Its last frame would otherwise
+    /// stay newest forever, keep its display label alive and could be sent as an earlier screen.
+    pub(crate) fn retain_displays(&mut self, displays: &[u64]) {
+        self.dense.retain_displays(displays);
+        self.sparse
+            .frames
+            .retain(|shown| displays.contains(&shown.frame.display));
+    }
 }
 
 #[derive(Debug)]
@@ -181,6 +190,12 @@ impl DenseRing {
     fn clear(&mut self) {
         self.frames.clear();
         self.last.clear();
+    }
+
+    fn retain_displays(&mut self, displays: &[u64]) {
+        self.frames
+            .retain(|frame| displays.contains(&frame.display));
+        self.last.retain(|display, _| displays.contains(display));
     }
 
     fn bytes(&self) -> usize {
@@ -552,6 +567,23 @@ mod tests {
         assert_eq!(ring.frames.back().unwrap().at, t(199));
         // Display 2's only frame went: its picture counts as new again.
         assert!(ring.push(frame(t(0), 2, 0)));
+    }
+
+    #[test]
+    fn an_unplugged_display_is_evicted() {
+        let mut f = frames();
+        f.push(frame(t(0), 1, 1));
+        f.push(frame(t(1), 2, 2));
+        f.retain_displays(&[1]);
+        assert!(
+            f.since(SystemTime::UNIX_EPOCH)
+                .iter()
+                .all(|fr| fr.display == 1)
+        );
+        assert!(
+            f.push(frame(t(2), 2, 2)),
+            "the display is new again after replugging"
+        );
     }
 
     #[test]

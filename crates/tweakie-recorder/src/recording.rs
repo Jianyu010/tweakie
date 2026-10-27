@@ -475,24 +475,23 @@ impl Recording {
                 issues,
             };
         }
-        // The tail is one window: attach the returned window's display, not whichever display
-        // changed last. If that display has no frame (it may be static), fall back to all frames.
-        let mut frames: Vec<Frame> = b
-            .frames
-            .since(left_at)
-            .into_iter()
-            .filter(|frame| frame.at >= left_at)
-            .collect();
-        if let Some(display) = returned.as_ref().and_then(|app| app.display) {
-            let on_display: Vec<Frame> = frames
-                .iter()
+        // The tail is one window. Keep only the returned window's display: if its screen did not
+        // change during the tail, `since` still carries that display's newest frame (it can be
+        // older than `left_at`). Never fall back to another display's image under this label.
+        let frames: Vec<Frame> = match returned.as_ref().and_then(|app| app.display) {
+            Some(display) => b
+                .frames
+                .since(left_at)
+                .into_iter()
                 .filter(|frame| frame.display == display.0)
-                .cloned()
-                .collect();
-            if !on_display.is_empty() {
-                frames = on_display;
-            }
-        }
+                .collect(),
+            None => b
+                .frames
+                .since(left_at)
+                .into_iter()
+                .filter(|frame| frame.at >= left_at)
+                .collect(),
+        };
         AttentionTail {
             kind,
             left_at,
@@ -595,6 +594,10 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
         if scan_displays && displays_at.is_none_or(|t| t.elapsed() >= DISPLAYS_REFRESH) {
             match driver.displays() {
                 Ok(list) => {
+                    if !list.is_empty() {
+                        let ids: Vec<u64> = list.iter().map(|display| display.0).collect();
+                        lock(buffer).frames.retain_displays(&ids);
+                    }
                     displays = list;
                     displays_at = Some(Instant::now());
                     next_other.retain(|id, _| displays.iter().any(|display| display.0 == *id));

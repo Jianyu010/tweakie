@@ -5,6 +5,8 @@
   64-bit), and an earlier screen is chosen from the display the user left, so switching windows
   across monitors no longer attaches the other monitor. Timeline lines and earlier-screen labels name
   the display only when more than one is in play. Focus changes use the focused window's display
-  from the driver (not the cursor), and a tail keeps only the returned window's display. The deny
-  list still applies to the frontmost app; a denied app left open on another display can appear
-  in that display's frames. UC-010 `across-displays` documents the manual two-monitor check.
+  from the driver (not the cursor; on macOS the cursor is only a fallback without Accessibility),
+  and a tail keeps only the returned window's display. Unplugging a display drops its buffered
+  frames. The deny list still applies to the frontmost app; a denied app left open on another
+  display can appear in that display's frames. UC-010 `across-displays` documents the manual
+  two-monitor check.

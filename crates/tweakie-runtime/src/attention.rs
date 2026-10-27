@@ -59,6 +59,7 @@ impl Displays {
                     ..
                 } => ids.push(display),
                 AttentionEventKind::Click { display, .. } => ids.push(display),
+                AttentionEventKind::Scroll { display } => ids.push(display),
                 _ => {}
             }
         }
@@ -69,13 +70,11 @@ impl Displays {
 
     fn label(&self, display: u64) -> Option<String> {
         (self.ids.len() > 1).then(|| {
-            let number = self
-                .ids
+            self.ids
                 .iter()
                 .position(|id| *id == display)
-                .map_or(0, |index| index + 1);
-            format!("display {number}")
-        })
+                .map(|index| format!("display {}", index + 1))
+        })?
     }
 
     fn suffix(&self, display: Option<u64>) -> String {

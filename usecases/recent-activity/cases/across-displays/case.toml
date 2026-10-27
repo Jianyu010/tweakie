@@ -14,9 +14,10 @@ and ask. The runner cannot arrange two monitors or switch windows across them ye
 manual check. Pass, deterministic only: timeline lines and earlier screens say "display 1" or
 "display 2" only when both are in play; an earlier screen after a switch shows the window from
 the display the user left, not the other monitor; focus changes, clicks and scrolls name their
-display. The focus display is the focused window's monitor (macOS without Accessibility falls
-back to the cursor). A denied app only stops recording while it is frontmost; if it is left open
-on another display, that display's frame may still contain it."""
+display. The focus display is the focused window's monitor; macOS falls back to the cursor only
+without Accessibility, and leaves it unknown when the window geometry cannot be read. A denied
+app only stops recording while it is frontmost; if it is left open on another display, that
+display's frame may still contain it. Unplugging a display drops its buffered frames."""
 fixtures = []
 
 [setup]
