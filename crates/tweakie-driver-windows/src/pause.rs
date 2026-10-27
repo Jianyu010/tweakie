@@ -110,4 +110,18 @@ mod tests {
             "another level fails closed too"
         );
     }
+
+    #[test]
+    #[ignore = "live: needs a real interactive Windows session"]
+    fn the_session_state_can_be_read() {
+        // A real WTSINFOEXW, whatever the current lock state: this catches a layout or level
+        // mismatch that the pure test above cannot. A failed query is a real driver failure.
+        assert!(pause().is_ok());
+    }
+
+    #[test]
+    fn a_missing_session_record_is_an_error() {
+        // SAFETY: a null pointer with no bytes is rejected before it is dereferenced.
+        assert!(unsafe { lock_state(PWSTR(std::ptr::null_mut()), 0) }.is_err());
+    }
 }

@@ -59,12 +59,12 @@
   <section id="recent-activity" hidden>
     <h2>Recent activity</h2>
     <label class="row check"><input id="record-activity" type="checkbox"> Remember the last few seconds of what I do</label>
-    <div class="small muted">Keeps a short buffer of recent screens, window switches and clicks, so Tweakie knows what you were looking at even if you clicked somewhere else just before asking. Memory only: nothing is saved to disk or history. It pauses while a password field is active or the screen is locked, and the tray shows ● while it records. Needs Screen Recording; clicks need Accessibility.<span id="record-mac"> When you turn it on, macOS asks whether Tweakie may access your screen directly instead of through the system window picker: click “Allow”.</span></div>
+    <div class="small muted">Keeps a short buffer of recent screens, window switches and clicks, so Tweakie knows what you were looking at even if you clicked somewhere else just before asking. Memory only: nothing is saved to disk or history. It pauses while the screen is locked, and on macOS while a password field is active; the tray shows ● while it records. Needs Screen Recording; clicks need Accessibility.<span id="record-mac"> When you turn it on, macOS asks whether Tweakie may access your screen directly instead of through the system window picker: click “Allow”.</span></div>
     <div id="record-prompt" class="small warn" hidden>Because Tweakie keeps watching, macOS repeats this question from time to time. Click “Allow” each time to keep recent activity working.</div>
-    <div class="small muted">Never record these apps. Recording pauses while one is in front, and no screen, click or window title from it is kept. Use the app's stable id (bundle id on macOS, AppUserModelID or executable on Windows) or its name (Mail).</div>
+    <div class="small muted">Never record these apps. Recording pauses while one is in front, and no screen, click or window title from it is kept. Use the app's stable id (bundle id on macOS, executable path on Windows) or its name (Mail).</div>
     <div id="denied-apps" class="deny-list"></div>
     <div class="row">
-      <input id="denied-app-input" type="text" autocomplete="off" spellcheck="false" placeholder="Bundle id or app name">
+      <input id="denied-app-input" type="text" autocomplete="off" spellcheck="false" placeholder="App id or app name">
       <button id="denied-app-add">Add</button>
     </div>
     <div id="denied-app-note" class="small muted"></div>
