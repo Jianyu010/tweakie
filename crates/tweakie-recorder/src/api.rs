@@ -508,13 +508,24 @@ mod tests {
         // must still go.
         driver.switch_to("Mail", "com.apple.mail");
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        let cleared_at = SystemTime::now();
         r.set_denied_apps(vec!["com.bank.app".into()]);
         let clip = r.snapshot(window());
+        // The loop may already have captured Mail again; what must not survive is anything from
+        // before the list change.
         assert!(
-            clip.frames.is_empty(),
-            "the buffer is cleared on a list change"
+            clip.frames.iter().all(|f| f.at >= cleared_at),
+            "no frame from before the list change survives"
         );
-        assert!(clip.events.is_empty(), "no Bank title or click survives");
+        assert!(
+            !clip.events.iter().any(|e| {
+                matches!(
+                    &e.kind,
+                    AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
+                )
+            }),
+            "no Bank title survives"
+        );
     }
 
     #[test]
