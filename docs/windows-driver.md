@@ -76,7 +76,8 @@ to start from.
      The Recorder polls it each tick, so no hidden window or session-notification subscription is
      kept. A failed query or an unreadable session record is an error, and the Recorder fails
      closed. Windows has no Secure Input equivalent, so a password field alone does not pause
-     recording.
+     recording. The privacy gate, with its tests and the manual lock check:
+     `docs/ops/2026-10-27-privacy-ship-gate.md`.
    - `watch_input`: **done** — a listen-only `SetWindowsHookExW(WH_MOUSE_LL)` hook on its own
      message-loop thread. The callback only stamps the event and queues the point; a worker
      coalesces scroll bursts (one per 500 ms, as on macOS), normalizes the point to its display,

@@ -1,0 +1,20 @@
+id = "paused-lock"
+uc = "UC-009"
+title = "Nothing is recorded while the screen is locked"
+tier = "weekly"
+status = "documented"
+differs_by = "state"
+platforms = ["macos", "windows"]
+backends = ["any"]
+repeats = 1
+budget_minutes = 5
+notes = """
+Manual on both platforms: the runner cannot lock the screen itself, and a session that is
+already locked BLOCKS a run. Start recent activity, note the frames and timeline, lock the
+screen (Win+L on Windows, Control-Command-Q on macOS), wait, unlock, then take a snapshot:
+no frame or event from the locked stretch, the snapshot carries the "screen is locked" note
+while it is up, and nothing from before the lock comes back after it."""
+fixtures = []
+
+[setup]
+recent_activity = true

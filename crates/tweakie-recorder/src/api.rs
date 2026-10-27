@@ -310,6 +310,39 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_screen_clears_the_buffer_and_records_nothing() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        *driver.paused.lock().unwrap() = Some(PauseReason::ScreenLocked);
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.is_empty()
+                && clip.events.is_empty()
+                && clip
+                    .issues
+                    .iter()
+                    .any(|i| i.message.contains("the screen is locked"))
+        }));
+        driver.click();
+        assert!(
+            r.snapshot(window()).events.is_empty(),
+            "input while the screen is locked is dropped"
+        );
+
+        let unlocked_at = SystemTime::now();
+        *driver.paused.lock().unwrap() = None;
+        // Nothing from before the lock comes back after it: the buffer was cleared, not hidden.
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        assert!(
+            r.snapshot(window()).frames[0].at >= unlocked_at,
+            "the first frame is from after the unlock"
+        );
+    }
+
+    #[test]
     fn a_denied_app_clears_the_buffer_and_records_nothing() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
@@ -339,6 +372,29 @@ mod tests {
                 .iter()
                 .any(|i| i.message.contains("deny list"))
         );
+    }
+
+    #[test]
+    fn a_windows_executable_path_keeps_an_app_out() {
+        // Windows has no bundle id: the driver supplies the executable path. Match it like any
+        // other stable id, ignoring case, so a hand-typed path still denies the app.
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Bank", r"C:\Program Files\Bank\bank.exe");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.set_denied_apps(vec![r"c:\program files\BANK\Bank.exe".into()]);
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.is_empty()
+                && clip.events.is_empty()
+                && clip.issues.iter().any(|i| i.message.contains("deny list"))
+        }));
+        driver.click();
+        assert!(
+            r.snapshot(window()).events.is_empty(),
+            "no click from the denied executable"
+        );
+        r.stop();
     }
 
     #[test]
@@ -772,15 +828,43 @@ mod tests {
     }
 
     #[test]
-    fn frames_are_not_kept_while_tweakie_is_in_front() {
+    fn tweakie_windows_leave_no_frame_or_event() {
         let driver = Arc::new(FakeDriver::default());
         driver.own_front.store(true, Ordering::Relaxed);
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
         std::thread::sleep(Duration::from_millis(50));
+        driver.click();
+        let clip = r.snapshot(window());
         assert!(
-            r.snapshot(window()).frames.is_empty(),
+            clip.frames.is_empty(),
             "the panel's own frames never enter the buffer"
+        );
+        assert!(
+            clip.events.is_empty(),
+            "no click or focus event names Tweakie's own window"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_while_tweakie_stays_in_front_is_empty() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.own_front.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_millis(50),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_none(), "Tweakie is never the window");
+        assert!(tail.frames.is_empty() && tail.events.is_empty());
+        assert!(
+            tail.issues.iter().any(|i| i.kind == IssueKind::Cancelled),
+            "the tail says focus stayed in Tweakie: {:?}",
+            tail.issues
         );
         r.stop();
     }
@@ -879,29 +963,32 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_records_nothing_while_paused() {
-        let driver = Arc::new(FakeDriver::default());
-        *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
-        let r = Recorder::with_config(driver.clone(), fast());
-        r.start();
-        let tail = r.tail(
-            TailKind::Return,
-            SystemTime::now(),
-            Duration::from_millis(50),
-            Cancel::default(),
-        );
-        assert!(tail.frames.is_empty() && tail.events.is_empty());
-        assert!(
-            tail.returned_to.is_none(),
-            "a pause also clears the sensitive window name"
-        );
-        assert!(
-            tail.issues
-                .iter()
-                .any(|i| i.message.contains("paused") || i.message.contains("Secure Input")),
-            "the pause is reported: {:?}",
-            tail.issues
-        );
-        r.stop();
+    fn a_tail_records_nothing_while_paused_or_locked() {
+        for reason in [PauseReason::SecureInput, PauseReason::ScreenLocked] {
+            let driver = Arc::new(FakeDriver::default());
+            *driver.paused.lock().unwrap() = Some(reason);
+            let r = Recorder::with_config(driver.clone(), fast());
+            r.start();
+            let tail = r.tail(
+                TailKind::Return,
+                SystemTime::now(),
+                Duration::from_millis(50),
+                Cancel::default(),
+            );
+            assert!(
+                tail.frames.is_empty() && tail.events.is_empty(),
+                "{reason:?}"
+            );
+            assert!(
+                tail.returned_to.is_none(),
+                "{reason:?}: a pause also clears the sensitive window name"
+            );
+            assert!(
+                tail.issues.iter().any(|i| i.message.contains("paused")),
+                "{reason:?}: the pause is reported: {:?}",
+                tail.issues
+            );
+            r.stop();
+        }
     }
 }

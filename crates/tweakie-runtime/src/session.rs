@@ -192,9 +192,13 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
-    use tweakie_contracts::{AttentionTail, TailKind};
+    use tweakie_contracts::{
+        AttentionEvent, AttentionEventKind, AttentionTail, EarlierFrame, FocusTarget, Frame,
+        FrameTier, TailKind,
+    };
+    use tweakie_store::api::ConversationStore;
 
     use super::*;
 
@@ -344,5 +348,84 @@ mod tests {
         assert!(s.snapshot(vec![]).turns.is_empty());
         s.resume(past);
         assert_eq!(s.begin("second").unwrap().1.history.len(), 1);
+    }
+
+    #[test]
+    fn a_finished_turn_writes_no_attention_or_tail_detail_to_history() {
+        let at = SystemTime::now();
+        let tail = AttentionTail {
+            kind: TailKind::Return,
+            left_at: at,
+            returned_to: Some(FocusTarget {
+                app: Some("SecretBank".into()),
+                window_title: Some("Statement".into()),
+                element: None,
+            }),
+            frames: vec![Frame {
+                at,
+                display: 1,
+                tier: FrameTier::Tail,
+                jpeg: vec![0xDE, 0xAD],
+                cursor_crop: None,
+            }],
+            events: vec![AttentionEvent {
+                at: at + Duration::from_millis(10),
+                kind: AttentionEventKind::Click {
+                    x: 0.5,
+                    y: 0.5,
+                    element: Some("Account number".into()),
+                },
+            }],
+            issues: Vec::new(),
+        };
+        let post = AttentionTail {
+            kind: TailKind::Post,
+            ..tail.clone()
+        };
+        let mut s = Session::default();
+        s.reset(ContextPacket {
+            app_name: Some("Preview".into()),
+            recent_activity: Some("switched to SecretBank".into()),
+            earlier_frames: vec![EarlierFrame {
+                label: "before switching to SecretBank".into(),
+                jpeg: vec![0xBE, 0xEF],
+            }],
+            return_tail: Some(tail),
+            post_tail: Some(post),
+            ..Default::default()
+        });
+        let run = s.begin("What is this?").unwrap().0;
+        s.apply(run, AgentOutput::Text("A statement.".into()));
+        let saved = s.finish(run).unwrap();
+
+        let description = &saved.turns[0].context_description;
+        assert!(description.contains("app: Preview"));
+        for secret in [
+            "SecretBank",
+            "Statement",
+            "Account number",
+            "recent_activity",
+            "after_asking",
+            "after_previous_question",
+        ] {
+            assert!(
+                !description.contains(secret),
+                "{secret} leaked into the history description: {description}"
+            );
+        }
+
+        // The same for the file the app writes: attention and tails are memory only.
+        let path = std::env::temp_dir().join(format!(
+            "tweakie-history-{}-{}.json",
+            std::process::id(),
+            line!()
+        ));
+        let mut store = ConversationStore::open(&path);
+        store.save(&saved).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for secret in ["SecretBank", "Statement", "Account number", "jpeg"] {
+            assert!(!raw.contains(secret), "{secret} leaked to disk: {raw}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
