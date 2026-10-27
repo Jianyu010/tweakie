@@ -50,7 +50,7 @@ const SCROLL_MS: u64 = 500;
 /// What the hook thread hands to the worker. The point is in physical screen coordinates.
 enum Raw {
     Click { at: SystemTime, point: POINT },
-    Scroll { at: SystemTime },
+    Scroll { at: SystemTime, point: POINT },
 }
 
 struct Context {
@@ -357,7 +357,7 @@ fn forward(message: u32, lparam: LPARAM) {
     let _ = if is_click(message) {
         context.tx.try_send(Raw::Click { at, point: info.pt })
     } else if context.scroll_allowed() {
-        context.tx.try_send(Raw::Scroll { at })
+        context.tx.try_send(Raw::Scroll { at, point: info.pt })
     } else {
         Ok(())
     };
@@ -385,12 +385,15 @@ fn run_worker(
             break;
         }
         let event = match raw {
-            Raw::Scroll { at } => {
+            Raw::Scroll { at, point } => {
                 if last_scroll.is_some_and(|t| t.elapsed() < SCROLL_INTERVAL) {
                     continue;
                 }
+                let Some((display, _, _)) = screen::point_fractions(point) else {
+                    continue;
+                };
                 last_scroll = Some(Instant::now());
-                InputEvent::Scroll { at }
+                InputEvent::Scroll { at, display }
             }
             Raw::Click { at, point } => {
                 let Some((display, x, y)) = screen::point_fractions(point) else {

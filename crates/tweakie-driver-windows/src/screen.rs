@@ -131,6 +131,14 @@ pub(crate) fn window_monitor_rect(window: HWND) -> Option<RECT> {
     monitor_info(monitor).map(|info| info.rcMonitor)
 }
 
+/// The display the window is on. Unlike the cursor, this stays right when the user switches
+/// windows from the keyboard.
+pub(crate) fn window_display(window: HWND) -> Option<DisplayId> {
+    // SAFETY: a plain window-to-monitor lookup; no borrowed state.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    (!monitor.0.is_null()).then(|| display_id(monitor))
+}
+
 /// The monitor's full rect in physical pixels (`rcMonitor`, not the work area).
 pub(crate) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {

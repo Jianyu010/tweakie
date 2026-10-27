@@ -13,7 +13,10 @@ Needs two monitors. On display 2 open a different window, then move between the 
 and ask. The runner cannot arrange two monitors or switch windows across them yet, so this is a
 manual check. Pass, deterministic only: timeline lines and earlier screens say "display 1" or
 "display 2" only when both are in play; an earlier screen after a switch shows the window from
-the display the user left, not the other monitor; clicks name their display."""
+the display the user left, not the other monitor; focus changes, clicks and scrolls name their
+display. The focus display is the focused window's monitor (macOS without Accessibility falls
+back to the cursor). A denied app only stops recording while it is frontmost; if it is left open
+on another display, that display's frame may still contain it."""
 fixtures = []
 
 [setup]

@@ -236,7 +236,9 @@ impl Recording {
                         element,
                     },
                 ),
-                InputEvent::Scroll { at } => (at, AttentionEventKind::Scroll),
+                InputEvent::Scroll { at, display } => {
+                    (at, AttentionEventKind::Scroll { display: display.0 })
+                }
             };
             // Re-read focus when input happens: a visit to a denied app shorter than one poll
             // must not leave a click (with its element text) or scroll behind. Focus is read
@@ -473,16 +475,29 @@ impl Recording {
                 issues,
             };
         }
+        // The tail is one window: attach the returned window's display, not whichever display
+        // changed last. If that display has no frame (it may be static), fall back to all frames.
+        let mut frames: Vec<Frame> = b
+            .frames
+            .since(left_at)
+            .into_iter()
+            .filter(|frame| frame.at >= left_at)
+            .collect();
+        if let Some(display) = returned.as_ref().and_then(|app| app.display) {
+            let on_display: Vec<Frame> = frames
+                .iter()
+                .filter(|frame| frame.display == display.0)
+                .cloned()
+                .collect();
+            if !on_display.is_empty() {
+                frames = on_display;
+            }
+        }
         AttentionTail {
             kind,
             left_at,
             returned_to,
-            frames: b
-                .frames
-                .since(left_at)
-                .into_iter()
-                .filter(|frame| frame.at >= left_at)
-                .collect(),
+            frames,
             events: b.events.since(left_at),
             issues,
         }
@@ -514,6 +529,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
     let mut displays_at: Option<Instant> = None;
     let mut scan_displays = true;
     let mut next_other: HashMap<u64, Instant> = HashMap::new();
+    // The display the cursor was on at the last main capture; kept across ticks so sparse
+    // thinning still prefers it when this tick did not capture the main display.
+    let mut main_display: Option<u64> = None;
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         let now = SystemTime::now();
@@ -529,9 +547,8 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             Ok(app) => {
                 let own = app.pid == Some(own_pid);
                 let front = (app.pid, app.name.clone(), app.window_title.clone());
-                // The display under the cursor is where the user is. Read before the buffer lock;
-                // a failed read only leaves it unknown.
-                let display = driver.cursor().ok().map(|cursor| cursor.display.0);
+                // The window's display, not the cursor's: a keyboard switch moves no pointer.
+                let display = app.display.map(|display| display.0);
                 let mut b = lock(buffer);
                 let was = b.listening();
                 // Input since the last poll was judged with the old answer: once Tweakie is
@@ -591,7 +608,6 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             }
         }
 
-        let mut main_display: Option<u64> = None;
         if last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval) {
             last_frame = Some(Instant::now());
             let request = ScreenshotRequest {
@@ -679,7 +695,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             let mut b = lock(buffer);
             b.events.prune(now);
             let moments = b.events.moments(now);
-            b.frames.prune(now, &moments);
+            b.frames.prune(now, &moments, main_display);
         }
         sleep_rest(started, config.tick, stop);
     }

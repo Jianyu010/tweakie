@@ -19,9 +19,10 @@
 //!
 //! **Cap and budget**: the sparse tier holds at most ~60 frames, and all frames of both tiers
 //! fit ~15 MB (the dense tier first). Past either, the sparse tier is thinned: other displays'
-//! frames first, oldest first ("the main display" is the one of the newest frame), then the main
-//! display's frames evenly: the frame whose removal leaves the smallest gap goes, the oldest on
-//! a tie, and the oldest and newest stay, so a busy 3 min keeps its whole span.
+//! frames first, oldest first ("the main display" is the one under the cursor; when that is
+//! unknown, the one of the newest frame), then the main display's frames evenly: the frame whose
+//! removal leaves the smallest gap goes, the oldest on a tie, and the oldest and newest stay, so
+//! a busy 3 min keeps its whole span.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
@@ -65,8 +66,9 @@ impl Frames {
 
     /// Ages dense frames out at `now`: those tied to one of `moments` (see the module docs) move
     /// to the sparse tier, the rest are dropped. Then enforces the sparse tier's extent, cap and
-    /// the byte budget.
-    pub(crate) fn prune(&mut self, now: SystemTime, moments: &[SystemTime]) {
+    /// the byte budget. The display under the cursor is kept first; when it is unknown, the
+    /// display of the newest frame is used.
+    pub(crate) fn prune(&mut self, now: SystemTime, moments: &[SystemTime], main: Option<u64>) {
         for (until, mut frame) in self.dense.prune(now, moments) {
             frame.tier = FrameTier::Sparse;
             self.sparse.frames.push(Shown { until, frame });
@@ -76,7 +78,8 @@ impl Frames {
         self.sparse.frames.sort_by_key(|s| s.frame.at);
         self.sparse.prune(now);
         let room = self.budget.saturating_sub(self.dense.bytes());
-        self.sparse.thin(self.dense.main_display(), room);
+        self.sparse
+            .thin(main.or_else(|| self.dense.main_display()), room);
     }
 
     /// Both tiers' frames on screen at or after `cutoff`, oldest first: dense frames newer than
@@ -321,7 +324,7 @@ mod tests {
         f.push(frame(t(0), 1, 1));
         f.push(frame(t(1), 1, 2));
         f.push(frame(t(12), 1, 3));
-        f.prune(t(13), &[]);
+        f.prune(t(13), &[], None);
         assert_eq!(
             shape(&f),
             [(12, FrameTier::Dense)],
@@ -329,7 +332,7 @@ mod tests {
         );
 
         // A static screen: nothing new for a minute, the last frame is still there.
-        f.prune(t(80), &[]);
+        f.prune(t(80), &[], None);
         let kept = f.since(t(75));
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].jpeg[2], 3);
@@ -343,7 +346,7 @@ mod tests {
         f.push(frame(t(1), 1, 2));
         f.push(frame(t(3) + Duration::from_millis(500), 1, 3));
         let switch = t(3);
-        f.prune(t(18), &[switch]);
+        f.prune(t(18), &[switch], None);
         assert_eq!(
             shape(&f),
             [(1, FrameTier::Sparse), (3, FrameTier::Dense)],
@@ -352,9 +355,9 @@ mod tests {
         assert_eq!(f.since(t(0))[0].jpeg[2], 2);
 
         // It stays for 3 min after it was left (3.5 s, when TextEdit's frame came), then goes.
-        f.prune(t(183), &[switch]);
+        f.prune(t(183), &[switch], None);
         assert_eq!(shape(&f).len(), 2);
-        f.prune(t(184), &[switch]);
+        f.prune(t(184), &[switch], None);
         assert_eq!(shape(&f), [(3, FrameTier::Dense)]);
     }
 
@@ -363,9 +366,9 @@ mod tests {
         // Preview unchanged for 4 min (one frame), then a switch to TextEdit.
         let mut f = frames();
         f.push(frame(t(0), 1, 1));
-        f.prune(t(239), &[]);
+        f.prune(t(239), &[], None);
         f.push(frame(t(241), 1, 2));
-        f.prune(t(260), &[t(240)]);
+        f.prune(t(260), &[t(240)], None);
         assert_eq!(
             shape(&f),
             [(0, FrameTier::Sparse), (241, FrameTier::Dense)],
@@ -375,9 +378,9 @@ mod tests {
         assert_eq!(f.since(t(245)).len(), 1, "left before the window");
 
         // It goes 3 min after it was left, not after it was taken.
-        f.prune(t(421), &[t(240)]);
+        f.prune(t(421), &[t(240)], None);
         assert_eq!(shape(&f).len(), 2);
-        f.prune(t(422), &[t(240)]);
+        f.prune(t(422), &[t(240)], None);
         assert_eq!(shape(&f), [(241, FrameTier::Dense)]);
     }
 
@@ -388,7 +391,7 @@ mod tests {
         f.push(frame(t(2), 1, 2));
         f.push(frame(t(4), 1, 3));
         // A click exactly when the second frame was taken: the screen then is that frame.
-        f.prune(t(20), &[t(2)]);
+        f.prune(t(20), &[t(2)], None);
         assert_eq!(shape(&f), [(2, FrameTier::Sparse), (4, FrameTier::Dense)]);
     }
 
@@ -398,7 +401,7 @@ mod tests {
         f.push(frame(t(0), 1, 1));
         f.push(frame(t(50), 1, 2));
         f.push(frame(t(100), 1, 3));
-        f.prune(t(120), &[t(1), t(51)]);
+        f.prune(t(120), &[t(1), t(51)], None);
         // The frame taken at 0 s was on screen until 50 s.
         assert_eq!(f.since(t(40)).len(), 3, "on screen inside the window");
         assert_eq!(
@@ -406,6 +409,33 @@ mod tests {
             2,
             "the frame at 0 s was left before the window"
         );
+    }
+
+    #[test]
+    fn the_cursor_display_survives_thinning_when_another_display_is_newest() {
+        let mut f = frames();
+        f.sparse.cap = 2;
+        f.sparse.frames.push(Shown {
+            until: t(10),
+            frame: frame(t(1), 1, 1),
+        });
+        f.sparse.frames.push(Shown {
+            until: t(2),
+            frame: frame(t(2), 2, 2),
+        });
+        f.sparse.frames.push(Shown {
+            until: t(3),
+            frame: frame(t(3), 2, 3),
+        });
+        // Display 2 has the newest frame, but the cursor is on display 1: thin removes display
+        // 2's older frame, not the cursor display's earlier screen.
+        f.sparse.thin(Some(1), usize::MAX);
+        assert_eq!(f.sparse.frames.len(), 2);
+        assert!(
+            f.sparse.frames.iter().any(|s| s.frame.display == 1),
+            "the cursor display's frame survives"
+        );
+        assert_eq!(f.sparse.frames.last().unwrap().frame.at, t(3));
     }
 
     #[test]
@@ -421,7 +451,7 @@ mod tests {
         f.push(frame(t(40), 1, 99));
         // Every frame is tied.
         let moments: Vec<SystemTime> = (0..10).map(|i| t(i) + Duration::from_millis(500)).collect();
-        f.prune(t(45), &moments);
+        f.prune(t(45), &moments, None);
         // Display 1 is the main one (it has the newest frame): display 2's old frame went first,
         // then display 1's evenly, keeping the oldest and the newest.
         let sparse: Vec<u64> = shape(&f)
@@ -455,7 +485,7 @@ mod tests {
         f.push(big(t(30), 50));
         f.budget = 450; // the dense frame (100 bytes) and three sparse ones
         let moments: Vec<SystemTime> = (0..6).map(t).collect();
-        f.prune(t(35), &moments);
+        f.prune(t(35), &moments, None);
         let shape = shape(&f);
         assert_eq!(shape.len(), 4, "{shape:?}");
         assert_eq!(shape[0].0, 0, "the oldest stays");
@@ -470,9 +500,9 @@ mod tests {
         f.push(frame(t(0), 2, 0));
         f.push(frame(t(1), 1, 1));
         f.push(frame(t(2), 1, 2));
-        f.prune(t(20), &[t(0), t(1)]);
+        f.prune(t(20), &[t(0), t(1)], None);
         f.push(frame(t(25), 2, 9));
-        f.prune(t(40), &[t(0), t(1)]);
+        f.prune(t(40), &[t(0), t(1)], None);
         let sparse: Vec<(u64, u64)> = f
             .sparse
             .frames
@@ -490,7 +520,7 @@ mod tests {
         f.push(frame(t(41), 2, 10));
         f.push(frame(t(42), 1, 3));
         f.sparse.cap = 1;
-        f.prune(t(43), &[]);
+        f.prune(t(43), &[], None);
         assert_eq!(f.sparse.frames.len(), 1);
         assert_eq!(f.sparse.frames[0].frame.display, 1);
     }
@@ -529,7 +559,7 @@ mod tests {
         let mut f = frames();
         f.push(frame(t(0), 1, 1));
         f.push(frame(t(5), 1, 2));
-        f.prune(t(20), &[t(1)]);
+        f.prune(t(20), &[t(1)], None);
         assert_eq!(shape(&f).len(), 2);
         f.clear();
         assert!(shape(&f).is_empty());

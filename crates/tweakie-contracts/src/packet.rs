@@ -263,7 +263,7 @@ fn tail_event(tail: &AttentionTail, event: &AttentionEvent) -> String {
                 y * 100.0
             )
         }
-        AttentionEventKind::Scroll => "scrolled".into(),
+        AttentionEventKind::Scroll { .. } => "scrolled".into(),
         AttentionEventKind::SelectionChanged => "changed the selection".into(),
         AttentionEventKind::UrlChanged { url } => {
             format!("went to {}", one_line_field(url).unwrap_or_default())

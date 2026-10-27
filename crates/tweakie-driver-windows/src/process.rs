@@ -37,12 +37,14 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
     }
 
     let title = window_title(window);
+    let display = crate::screen::window_display(window);
     let mut foreground_pid = 0u32;
     // SAFETY: `foreground_pid` is a valid out-pointer; the return value is the thread id.
     unsafe { GetWindowThreadProcessId(window, Some(&mut foreground_pid)) };
     if foreground_pid == 0 {
         return Ok(FocusedApp {
             window_title: title,
+            display,
             ..Default::default()
         });
     }
@@ -67,6 +69,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         return Ok(FocusedApp {
             pid: Some(pid),
             window_title: title,
+            display,
             ..Default::default()
         });
     };
@@ -77,6 +80,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         pid: Some(pid),
         window_title: title,
         document_path: None,
+        display,
     })
 }
 

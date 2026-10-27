@@ -89,14 +89,24 @@ impl Displays {
 /// Scrolls this close together are one line.
 const SCROLL_RUN: Duration = Duration::from_secs(5);
 
-/// Runs of scrolls, each within a few seconds of the last, become one line with a count.
+/// The display of a scroll event.
+fn scroll_display(kind: &AttentionEventKind) -> Option<u64> {
+    match kind {
+        AttentionEventKind::Scroll { display } => Some(*display),
+        _ => None,
+    }
+}
+
+/// Runs of scrolls on the same display, each within a few seconds of the last, become one line
+/// with a count.
 fn coalesce<'a>(events: &[&'a AttentionEvent]) -> Vec<(&'a AttentionEvent, usize)> {
     let mut out: Vec<(&AttentionEvent, usize)> = Vec::new();
     for e in events {
         match out.last_mut() {
             Some((last, n))
-                if matches!(last.kind, AttentionEventKind::Scroll)
-                    && matches!(e.kind, AttentionEventKind::Scroll)
+                if scroll_display(&last.kind)
+                    .zip(scroll_display(&e.kind))
+                    .is_some_and(|(last, now)| last == now)
                     && e.at
                         .duration_since(last.at)
                         .is_ok_and(|gap| gap <= SCROLL_RUN) =>
@@ -140,8 +150,14 @@ fn line(now: SystemTime, event: &AttentionEvent, count: usize, displays: &Displa
                 displays.suffix(Some(*display))
             )
         }
-        AttentionEventKind::Scroll if count > 1 => format!("scrolled ({count}×)"),
-        AttentionEventKind::Scroll => "scrolled".into(),
+        AttentionEventKind::Scroll { display } => {
+            let what = if count > 1 {
+                format!("scrolled ({count}×)")
+            } else {
+                "scrolled".to_owned()
+            };
+            format!("{what}{}", displays.suffix(Some(*display)))
+        }
         AttentionEventKind::SelectionChanged => "changed the selection".into(),
         AttentionEventKind::UrlChanged { url } => format!("went to {url}"),
     };
@@ -527,7 +543,7 @@ mod tests {
     fn scrolls_coalesce_and_issues_become_notes() {
         let scroll = |at| AttentionEvent {
             at: t(at),
-            kind: AttentionEventKind::Scroll,
+            kind: AttentionEventKind::Scroll { display: 1 },
         };
         let clip = AttentionClip {
             hotkey_at: Some(t(10)),
@@ -552,10 +568,33 @@ mod tests {
     }
 
     #[test]
+    fn scrolls_on_different_displays_do_not_coalesce() {
+        let scroll = |at, display| AttentionEvent {
+            at: t(at),
+            kind: AttentionEventKind::Scroll { display },
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![scroll(4, 2), scroll(5, 2), scroll(6, 1)],
+            frames: vec![frame_on(1, 1, 1), frame_on(2, 2, 2)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        assert_eq!(
+            packet.recent_activity.as_deref(),
+            Some(
+                "5.0 s ago: scrolled (2×) (display 2)\n\
+                 4.0 s ago: scrolled (display 1)"
+            )
+        );
+    }
+
+    #[test]
     fn scrolls_minutes_apart_stay_separate() {
         let scroll = |at| AttentionEvent {
             at: t(at),
-            kind: AttentionEventKind::Scroll,
+            kind: AttentionEventKind::Scroll { display: 1 },
         };
         let clip = AttentionClip {
             hotkey_at: Some(t(100)),

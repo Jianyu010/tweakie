@@ -104,9 +104,8 @@ pub struct AttentionEvent {
 #[serde(rename_all = "kebab-case")]
 pub enum AttentionEventKind {
     FocusChanged {
-        /// Display under the cursor when the change was recorded, as the driver numbers them;
-        /// `None` when the driver could not tell. The previous change's display is where the user
-        /// was before a switch.
+        /// Display the focused window is on, as the driver numbers them; `None` when the driver
+        /// could not tell. The previous change's display is where the user was before a switch.
         display: Option<u64>,
         app: Option<String>,
         window_title: Option<String>,
@@ -119,7 +118,10 @@ pub enum AttentionEventKind {
         y: f64,
         element: Option<String>,
     },
-    Scroll,
+    Scroll {
+        /// Display the scroll happened on, as the driver numbers them.
+        display: u64,
+    },
     SelectionChanged,
     UrlChanged {
         url: String,

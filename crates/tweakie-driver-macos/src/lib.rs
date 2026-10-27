@@ -120,6 +120,9 @@ impl OsDriver for MacDriver {
                 name: app.localizedName().map(|s| s.to_string()),
                 id: app.bundleIdentifier().map(|s| s.to_string()),
                 pid: u32::try_from(pid).ok(),
+                // Without Accessibility the window's display is unknown; the cursor is the best
+                // available approximation.
+                display: screen::cursor().ok().map(|c| c.display),
                 ..Default::default()
             };
             if ax::trusted() {
@@ -127,6 +130,9 @@ impl OsDriver for MacDriver {
                 if let Ok(Some(window)) = ax::focused_window(&ax::application(pid)) {
                     focused.window_title = ax::title(&window).ok().flatten();
                     focused.document_path = ax::document_path(&window).ok().flatten();
+                    focused.display = ax::window_display(&window)
+                        .map(DisplayId)
+                        .or(focused.display);
                 }
             }
             Ok(focused)

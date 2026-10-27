@@ -254,6 +254,9 @@ pub struct FocusedApp {
     pub window_title: Option<String>,
     /// File backing the focused window, when the app exposes one (AXDocument on macOS).
     pub document_path: Option<String>,
+    /// The display the focused window is on, when the driver can tell. This is the window's
+    /// monitor, not the cursor's: a keyboard switch moves no pointer.
+    pub display: Option<DisplayId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -481,7 +484,10 @@ pub enum InputEvent {
         element: Option<String>,
     },
     /// A scroll-wheel or trackpad scroll.
-    Scroll { at: std::time::SystemTime },
+    Scroll {
+        at: std::time::SystemTime,
+        display: DisplayId,
+    },
 }
 
 pub type InputEventCallback = Arc<dyn Fn(InputEvent) + Send + Sync>;

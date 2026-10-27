@@ -18,7 +18,7 @@ pub(crate) struct EventTrack {
     keep: Duration,
     events: VecDeque<AttentionEvent>,
     /// The last focus seen, to emit a change only when it differs: app, window title and the
-    /// display under the cursor when it was read.
+    /// focused window's display when it was read.
     focus: Option<(Option<String>, Option<String>, Option<u64>)>,
 }
 
@@ -41,7 +41,7 @@ impl EventTrack {
     /// Records a focus change when `app` or `window_title` differ from the last ones seen. In the
     /// same app, a title that reads empty on either side is a failed AX read, not a switch: an
     /// empty read is ignored, and a title that reads again after one only fills it in. `display`
-    /// is the display under the cursor when this poll ran; moving a window between displays is not
+    /// is the focused window's display when this poll ran; moving a window between displays is not
     /// a focus change.
     pub(crate) fn focus(
         &mut self,
@@ -127,7 +127,7 @@ impl EventTrack {
                 AttentionEventKind::FocusChanged { .. } | AttentionEventKind::Click { .. } => {
                     out.push(e.at)
                 }
-                AttentionEventKind::Scroll => scrolls.push(e.at),
+                AttentionEventKind::Scroll { .. } => scrolls.push(e.at),
                 _ => {}
             }
         }
@@ -156,7 +156,7 @@ impl EventTrack {
             e.at <= t
                 || !matches!(
                     e.kind,
-                    AttentionEventKind::Click { .. } | AttentionEventKind::Scroll
+                    AttentionEventKind::Click { .. } | AttentionEventKind::Scroll { .. }
                 )
         });
     }
@@ -223,7 +223,7 @@ mod tests {
     fn old_events_age_out_and_clear_resets_focus() {
         let mut track = EventTrack::new(Duration::from_secs(600));
         track.focus(t(1), Some("Safari".into()), None, None);
-        track.push(t(700), AttentionEventKind::Scroll);
+        track.push(t(700), AttentionEventKind::Scroll { display: 1 });
         track.prune(t(700));
         assert_eq!(
             track.since(t(0)).len(),
@@ -241,7 +241,7 @@ mod tests {
         track.focus(ms(1_000), Some("Safari".into()), None, None);
         // A run of scrolls 400 ms apart settles 1 s after its last one.
         for at in [2_000, 2_400, 2_800] {
-            track.push(ms(at), AttentionEventKind::Scroll);
+            track.push(ms(at), AttentionEventKind::Scroll { display: 1 });
         }
         track.push(
             ms(5_000),
@@ -254,7 +254,7 @@ mod tests {
         );
         track.push(ms(5_000), AttentionEventKind::SelectionChanged);
         // Still scrolling at `now`: not settled yet.
-        track.push(ms(5_600), AttentionEventKind::Scroll);
+        track.push(ms(5_600), AttentionEventKind::Scroll { display: 1 });
         let mut moments = track.moments(ms(6_000));
         moments.sort();
         assert_eq!(moments, [ms(1_000), ms(3_800), ms(5_000)]);
@@ -265,11 +265,11 @@ mod tests {
     fn a_scroll_run_cut_short_by_a_switch_or_click_does_not_settle() {
         let ms = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
         let mut track = EventTrack::new(Duration::from_secs(600));
-        track.push(ms(1_000), AttentionEventKind::Scroll);
+        track.push(ms(1_000), AttentionEventKind::Scroll { display: 1 });
         // The user leaves within the second: the frame at 2 s would show the next window, and
         // the switch already ties the screen they left.
         track.focus(ms(1_500), Some("TextEdit".into()), None, None);
-        track.push(ms(5_000), AttentionEventKind::Scroll);
+        track.push(ms(5_000), AttentionEventKind::Scroll { display: 1 });
         track.push(
             ms(5_800),
             AttentionEventKind::Click {
@@ -288,7 +288,7 @@ mod tests {
     fn the_track_is_capped() {
         let mut track = EventTrack::new(Duration::from_secs(600));
         for i in 0..(MAX_EVENTS as u64 + 10) {
-            track.push(t(i / 100), AttentionEventKind::Scroll);
+            track.push(t(i / 100), AttentionEventKind::Scroll { display: 1 });
         }
         assert_eq!(track.since(t(0)).len(), MAX_EVENTS);
     }

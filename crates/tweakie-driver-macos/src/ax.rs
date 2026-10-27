@@ -4,10 +4,12 @@
 //! AX calls are thread-safe; each reads from another process, so they get a short messaging
 //! timeout instead of the 6 s default, so a hung app cannot stall capture.
 
+use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
-use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
-use objc2_core_foundation::{CFRetained, CFString, CFType, CFURL};
+use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGError, CGGetDisplaysWithRect};
 use tweakie_driver::{DriverError, Permission, Result};
 
 const MESSAGING_TIMEOUT_SECS: f32 = 1.0;
@@ -61,6 +63,48 @@ pub fn focused_window(app: &AXUIElement) -> Result<Option<CFRetained<AXUIElement
 
 pub fn title(window: &AXUIElement) -> Result<Option<String>> {
     Ok(string(window, "AXTitle")?.filter(|t| !t.is_empty()))
+}
+
+/// The display the window is on, from its AX position and size. Unlike the cursor, this stays
+/// right when the user switches windows from the keyboard.
+pub fn window_display(window: &AXUIElement) -> Option<u64> {
+    let position = attribute(window, "AXPosition")
+        .ok()??
+        .downcast::<AXValue>()
+        .ok()?;
+    let size = attribute(window, "AXSize")
+        .ok()??
+        .downcast::<AXValue>()
+        .ok()?;
+    let mut origin = CGPoint { x: 0.0, y: 0.0 };
+    let mut size_value = CGSize {
+        width: 0.0,
+        height: 0.0,
+    };
+    // SAFETY: the out-pointers point at initialized CGPoint/CGSize values of the requested type.
+    unsafe {
+        if !position.value(
+            AXValueType::CGPoint,
+            NonNull::new(&mut origin as *mut CGPoint as *mut c_void).unwrap(),
+        ) || !size.value(
+            AXValueType::CGSize,
+            NonNull::new(&mut size_value as *mut CGSize as *mut c_void).unwrap(),
+        ) {
+            return None;
+        }
+    }
+    if size_value.width <= 0.0 || size_value.height <= 0.0 {
+        return None;
+    }
+    let rect = CGRect {
+        origin,
+        size: size_value,
+    };
+    let mut display = 0u32;
+    let mut count = 0u32;
+    // SAFETY: both out-pointers are valid for one element.
+    let err = unsafe { CGGetDisplaysWithRect(rect, 1, &mut display, &mut count) };
+    (err == CGError::Success && count > 0).then(|| u64::from(display))
 }
 
 /// AXDocument is a file URL string on document-based apps' windows.
