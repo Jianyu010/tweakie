@@ -21,14 +21,23 @@ pub struct Settings {
     /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
     /// the switch.
     pub record_notice_shown: bool,
+    /// Apps kept out of recent activity, by stable id (bundle id, AppUserModelID or executable
+    /// path) or name. Matched case-insensitively (ADR-0003).
+    pub denied_apps: Vec<String>,
 }
+
+/// Keep the list and its entries small: the Recorder checks them on every focus poll.
+pub(crate) const MAX_DENIED_APPS: usize = 100;
+pub(crate) const MAX_DENIED_APP_CHARS: usize = 1024;
 
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
+        let mut settings: Self = std::fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.denied_apps = clean_denied_apps(settings.denied_apps);
+        settings
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -41,6 +50,27 @@ impl Settings {
     pub fn path(config_dir: PathBuf) -> PathBuf {
         config_dir.join("settings.json")
     }
+}
+
+/// A hand-edited file cannot be rejected at load: trim and drop blanks and duplicates, but keep
+/// every entry. Dropping an over-long or over-cap entry here would silently stop denying that app,
+/// and `open_settings` would write the loss back.
+fn clean_denied_apps(apps: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for app in apps {
+        let app = app.trim();
+        if app.is_empty() {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|seen| seen.to_lowercase() == app.to_lowercase())
+        {
+            continue;
+        }
+        out.push(app.to_owned());
+    }
+    out
 }
 
 /// The shortcuts offered in Settings. Same choices as the Swift app's `HotKeyPreset`, with
@@ -121,6 +151,7 @@ mod tests {
             hotkey: HotKeyPreset::OptBacktick,
             record_activity: true,
             record_notice_shown: true,
+            denied_apps: vec!["com.bank.app".into(), "Mail".into()],
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -128,6 +159,11 @@ mod tests {
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
+        assert!(raw.contains(r#""deniedApps""#), "{raw}");
+        assert!(
+            raw.contains(r#""com.bank.app""#) && raw.contains(r#""Mail""#),
+            "{raw}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -145,6 +181,28 @@ mod tests {
             !settings.record_notice_shown,
             "the tray explains the macOS prompt the first time recording is turned on"
         );
+        assert!(settings.denied_apps.is_empty());
+    }
+
+    #[test]
+    fn a_loaded_deny_list_is_cleaned_but_not_truncated() {
+        let mut apps = vec![" Mail ".into(), String::new(), "mail".into(), "Bank".into()];
+        apps.extend((0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")));
+        let cleaned = clean_denied_apps(apps);
+        assert_eq!(cleaned.len(), MAX_DENIED_APPS + 3);
+        assert_eq!(&cleaned[..2], ["Mail", "Bank"]);
+    }
+
+    #[test]
+    fn a_loaded_over_long_entry_is_kept() {
+        let long = "x".repeat(MAX_DENIED_APP_CHARS + 1);
+        assert_eq!(clean_denied_apps(vec![long.clone()]), [long]);
+    }
+
+    #[test]
+    fn a_loaded_deny_list_uses_unicode_case_folding() {
+        let cleaned = clean_denied_apps(vec!["Café".into(), "CAFÉ".into()]);
+        assert_eq!(cleaned, ["Café"]);
     }
 
     #[test]

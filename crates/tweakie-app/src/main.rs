@@ -217,6 +217,13 @@ impl App {
         });
     }
 
+    /// Applies the saved deny list to the Recorder (ADR-0003). Called at startup and after a
+    /// Settings change, including while recording, when it takes effect at once.
+    pub fn apply_denied_apps(&self) {
+        let apps = lock(&self.settings).denied_apps.clone();
+        self.recorder.set_denied_apps(apps);
+    }
+
     /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
     /// closed and records nothing, so recent activity is not offered at all.
     pub fn can_record(&self) -> bool {
@@ -563,6 +570,7 @@ fn main() {
             commands::claude_code_status,
             commands::set_hotkey,
             commands::set_record_activity,
+            commands::set_denied_apps,
             commands::request_permission,
         ])
         .setup(move |app| {
@@ -598,6 +606,7 @@ fn main() {
             build_tray(handle)?;
             let state = handle.state::<App>();
             state.reload_provider();
+            state.apply_denied_apps();
             // Recording turned on before the note existed: show it once, since macOS repeats
             // its screen-access prompt.
             if cfg!(target_os = "macos")

@@ -12,13 +12,19 @@ const { listen } = TAURI.event;
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
- *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean, permissions: PermissionRow[], platform: string }} SettingsState
+ *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
+ *   deniedApps: string[], permissions: PermissionRow[], platform: string }} SettingsState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
 const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
 const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
+const deniedAppInput = /** @type {HTMLInputElement} */ ($("denied-app-input"));
+/** @type {string[]} */
+let deniedApps = [];
+/** A save is in flight: ignore another Add/Remove so a stale list cannot overwrite it. */
+let savingDeniedApps = false;
 const baseUrl = /** @type {HTMLInputElement} */ ($("base-url"));
 const modelInput = /** @type {HTMLInputElement} */ ($("model"));
 const supportsImages = /** @type {HTMLInputElement} */ ($("supports-images"));
@@ -98,6 +104,7 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
+  if (!savingDeniedApps) renderDeniedApps(s.deniedApps);
   // The screen-access prompt is macOS's; other platforms don't ask.
   const mac = s.platform === "macOS";
   $("record-mac").hidden = !mac;
@@ -147,6 +154,56 @@ function renderPermissions(s) {
   }));
 }
 
+/** @param {string[]} apps */
+function renderDeniedApps(apps) {
+  deniedApps = apps;
+  const list = $("denied-apps");
+  if (apps.length === 0) {
+    list.replaceChildren(Object.assign(document.createElement("div"), {
+      className: "small muted",
+      textContent: "No apps are excluded.",
+    }));
+    return;
+  }
+  list.replaceChildren(...apps.map((app) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.append(Object.assign(document.createElement("span"), { className: "name", textContent: app }));
+    const remove = Object.assign(document.createElement("button"), { textContent: "Remove" });
+    remove.onclick = () => saveDeniedApps(deniedApps.filter((entry) => entry !== app));
+    row.append(remove);
+    return row;
+  }));
+}
+
+/** @param {string[]} apps @param {string} submitted */
+async function saveDeniedApps(apps, submitted = "") {
+  const note = $("denied-app-note");
+  note.className = "small muted";
+  note.textContent = "";
+  if (savingDeniedApps) return;
+  savingDeniedApps = true;
+  const add = /** @type {HTMLButtonElement} */ ($("denied-app-add"));
+  add.disabled = true;
+  for (const button of document.querySelectorAll("#denied-apps button")) {
+    /** @type {HTMLButtonElement} */ (button).disabled = true;
+  }
+  try {
+    renderDeniedApps(await invoke("set_denied_apps", { apps }));
+    // Keep text typed for the next entry while this save was in flight.
+    if (submitted && deniedAppInput.value.trim() === submitted) deniedAppInput.value = "";
+  } catch (e) {
+    note.className = "small warn";
+    note.textContent = String(e);
+  } finally {
+    savingDeniedApps = false;
+    add.disabled = false;
+    for (const button of document.querySelectorAll("#denied-apps button")) {
+      /** @type {HTMLButtonElement} */ (button).disabled = false;
+    }
+  }
+}
+
 async function checkClaudeCode() {
   $("cc-status").textContent = "Checking…";
   $("cc-status").textContent = await invoke("claude_code_status");
@@ -171,6 +228,17 @@ recordActivity.onchange = async () => {
   await invoke("set_record_activity", { enabled: recordActivity.checked }).catch(alert);
   refresh();
 };
+
+$("denied-app-add").onclick = () => {
+  const value = deniedAppInput.value.trim();
+  if (value) saveDeniedApps([...deniedApps, value], value);
+};
+
+deniedAppInput.addEventListener("keydown", (event) => {
+  // Enter also confirms an IME candidate; only a plain Enter adds the entry.
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Enter") $("denied-app-add").click();
+});
 
 hotkeySelect.onchange = async () => {
   await invoke("set_hotkey", { hotkey: hotkeySelect.value }).catch(alert);

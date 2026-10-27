@@ -8,7 +8,7 @@ use tweakie_agent_bridge::api::{AgentChoice, AgentError, ClaudeCodeProvider, Mod
 use tweakie_driver::{Permission, PermissionState};
 use tweakie_runtime::api::{Cancel, PanelState};
 
-use crate::settings::HotKeyPreset;
+use crate::settings::{HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS};
 use crate::{App, PANEL, PANEL_WIDTH, lock};
 
 // ---- panel ---------------------------------------------------------------------------------
@@ -250,6 +250,8 @@ pub struct SettingsState {
     record_activity: bool,
     /// False where the driver cannot pause recording; Settings then hides the switch.
     record_supported: bool,
+    /// Apps kept out of recent activity, by stable id or name.
+    denied_apps: Vec<String>,
     permissions: Vec<PermissionRow>,
     platform: &'static str,
 }
@@ -301,6 +303,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         hotkey_note: lock(&state.hotkey_note).clone(),
         record_activity: settings.record_activity && state.can_record(),
         record_supported: state.can_record(),
+        denied_apps: settings.denied_apps,
         permissions: PERMISSIONS
             .iter()
             .filter_map(|(id, p)| {
@@ -454,6 +457,60 @@ pub fn set_record_activity(
     state.set_recording(&app, enabled)
 }
 
+/// Replaces the apps kept out of recent activity. Entries are trimmed, empty ones dropped and
+/// duplicates (ignoring case) removed. Saved and applied at once, even while recording.
+#[tauri::command]
+pub fn set_denied_apps(state: State<'_, App>, apps: Vec<String>) -> Result<Vec<String>, String> {
+    let previous = lock(&state.settings).denied_apps.clone();
+    let apps = normalize_denied_apps(apps, &previous)?;
+    let before = {
+        let mut settings = lock(&state.settings);
+        let before = settings.denied_apps.clone();
+        settings.denied_apps = apps.clone();
+        before
+    };
+    if let Err(e) = state.save_settings() {
+        lock(&state.settings).denied_apps = before;
+        return Err(e);
+    }
+    state.apply_denied_apps();
+    Ok(apps)
+}
+
+/// Trims, drops blanks, removes case-insensitive duplicates and then enforces the caps. Filtering
+/// comes first so blanks or duplicates cannot use up the entry cap; an entry that cannot be kept
+/// is an error, never silently dropped, since the app would keep being recorded.
+fn normalize_denied_apps(apps: Vec<String>, previous: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for app in apps {
+        let app = app.trim();
+        if app.is_empty() {
+            continue;
+        }
+        let key = app.to_lowercase();
+        // A hand-edited over-long entry is kept at load; let it pass here so it does not block
+        // removing or adding a different app. Only a newly introduced over-long entry is refused.
+        let already = previous.iter().any(|seen| seen.to_lowercase() == key);
+        if !already && app.chars().count() > MAX_DENIED_APP_CHARS {
+            return Err(format!(
+                "Entry is longer than {MAX_DENIED_APP_CHARS} characters."
+            ));
+        }
+        if out.iter().any(|seen| seen.to_lowercase() == key) {
+            continue;
+        }
+        out.push(app.to_owned());
+    }
+    // A loaded list that is already over the cap must still be editable down; only a change that
+    // grows it is rejected.
+    if out.len() > MAX_DENIED_APPS && out.len() > previous.len() {
+        return Err(format!(
+            "At most {MAX_DENIED_APPS} apps can be denied; remove one first."
+        ));
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), String> {
     let (_, permission) = PERMISSIONS
@@ -487,6 +544,7 @@ mod tests {
             hotkey_note: None,
             record_activity: false,
             record_supported: false,
+            denied_apps: vec!["Mail".into()],
             permissions: Vec::new(),
             platform: "Windows",
         };
@@ -496,5 +554,63 @@ mod tests {
         assert_eq!(json["supportsImages"], false);
         assert_eq!(json["apiKeySaved"], true);
         assert_eq!(json["keyFromEnv"], false);
+        assert_eq!(json["deniedApps"], serde_json::json!(["Mail"]));
+    }
+
+    #[test]
+    fn denied_apps_are_trimmed_and_deduplicated() {
+        assert_eq!(
+            normalize_denied_apps(
+                vec![
+                    " Mail ".into(),
+                    String::new(),
+                    "mail".into(),
+                    "com.bank.app".into(),
+                    "  ".into(),
+                ],
+                &[]
+            )
+            .unwrap(),
+            vec!["Mail", "com.bank.app"]
+        );
+    }
+
+    #[test]
+    fn blanks_cannot_use_up_the_deny_list_cap() {
+        let mut apps = vec![String::new(); MAX_DENIED_APPS];
+        apps.push("Mail".into());
+        assert_eq!(normalize_denied_apps(apps, &[]).unwrap(), vec!["Mail"]);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_kept_is_an_error() {
+        let long = "secret".repeat(MAX_DENIED_APP_CHARS);
+        let error = normalize_denied_apps(vec![long.clone()], &[]).unwrap_err();
+        assert!(!error.contains(&long), "the value is not echoed back");
+
+        let too_many: Vec<String> = (0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")).collect();
+        assert!(normalize_denied_apps(too_many, &[]).is_err());
+    }
+
+    #[test]
+    fn a_stored_over_long_entry_does_not_block_other_edits() {
+        let long = "x".repeat(MAX_DENIED_APP_CHARS + 1);
+        let previous = vec![long.clone(), "Mail".into()];
+        let edited = vec![long, "Mail".into(), "Bank".into()];
+        assert!(normalize_denied_apps(edited, &previous).is_ok());
+
+        let new_long = "y".repeat(MAX_DENIED_APP_CHARS + 1);
+        assert!(normalize_denied_apps(vec![new_long], &[]).is_err());
+    }
+
+    #[test]
+    fn a_loaded_list_over_the_cap_can_shrink() {
+        let previous: Vec<String> = (0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")).collect();
+        let mut shrinking = previous.clone();
+        shrinking.remove(0);
+        assert!(normalize_denied_apps(shrinking, &previous).is_ok());
+        let mut growing = previous.clone();
+        growing.push("another".into());
+        assert!(normalize_denied_apps(growing, &previous).is_err());
     }
 }

@@ -72,7 +72,7 @@ Family `read-screen` · floor `nightly` · status `active` · guards #11
 
 ### `recent-activity` · An ask knows what the user did just before it
 
-With recent activity on, an ask carries what the user did in the moments before the hotkey (the windows they left, clicks, scrolls) as a timeline and earlier screens, and the window they went back to just after asking as an after-asking tail. It keeps none of it in history, and records nothing while a password field is up (ADR-0003).
+With recent activity on, an ask carries what the user did in the moments before the hotkey (the windows they left, clicks, scrolls) as a timeline and earlier screens, and the window they went back to just after asking as an after-asking tail. It keeps none of it in history, and records nothing while a password field is up or an app on the user's deny list is in front (ADR-0003).
 
 Family `recent-activity` · floor `nightly` · status `active` · guards #100
 
