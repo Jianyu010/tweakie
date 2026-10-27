@@ -78,6 +78,8 @@ struct Buffer {
     focus_unknown: bool,
     /// Lowercased stable ids and names the user asked to keep out of recent activity.
     deny: Vec<String>,
+    /// Displays the driver listed at the last refresh; empty when it cannot list them.
+    attached: Vec<u64>,
     /// Input from before this moment is dropped: it is when recording started or last came back
     /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
     /// reports late can then never land in a stretch that was not being recorded.
@@ -100,6 +102,7 @@ impl Buffer {
             denied: false,
             focus_unknown: false,
             deny: Vec::new(),
+            attached: Vec::new(),
             active_since: SystemTime::UNIX_EPOCH,
             recording: false,
             notes: Vec::new(),
@@ -338,6 +341,7 @@ impl Recording {
             submitted_at: None,
             frames: b.frames.since(cutoff),
             events: b.events.since(cutoff),
+            displays: b.attached.clone(),
             tail: None,
             issues,
         }
@@ -487,13 +491,28 @@ impl Recording {
                 .filter(|frame| frame.display == display.0 && frame.at >= left_at)
                 .collect(),
             None => {
-                // With one display there is no other monitor to confuse, so keep its screen.
-                // With more than one, the returned display is unknown: attach nothing.
-                let all = b.frames.since(left_at);
+                // With one attached display there is no other monitor to confuse, so keep a
+                // frame captured after the user left. With more than one, the returned display
+                // is unknown: attach nothing.
+                let all: Vec<Frame> = b
+                    .frames
+                    .since(left_at)
+                    .into_iter()
+                    .filter(|frame| frame.at >= left_at)
+                    .collect();
                 let mut ids: Vec<u64> = all.iter().map(|frame| frame.display).collect();
                 ids.sort_unstable();
                 ids.dedup();
-                if ids.len() == 1 { all } else { Vec::new() }
+                let one_display = if b.attached.is_empty() {
+                    ids.len() == 1
+                } else {
+                    b.attached.len() == 1
+                };
+                if one_display && ids.len() == 1 {
+                    all
+                } else {
+                    Vec::new()
+                }
             }
         };
         AttentionTail {
@@ -600,7 +619,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 Ok(list) => {
                     if !list.is_empty() {
                         let ids: Vec<u64> = list.iter().map(|display| display.0).collect();
-                        lock(buffer).frames.retain_displays(&ids);
+                        let mut b = lock(buffer);
+                        b.frames.retain_displays(&ids);
+                        b.attached = ids;
                     }
                     displays = list;
                     displays_at = Some(Instant::now());
@@ -622,6 +643,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 max_dimension: config.max_dimension,
                 include_cursor: false,
             };
+            let capture_started = SystemTime::now();
             match driver.screenshot(&request) {
                 // A frame taken while focus moved may show the next window: dropped, so it is
                 // never picked as the screen before that switch.
@@ -645,7 +667,11 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     // user returned to, which the privacy rule excludes. A denied app, or one
                     // the focus read cannot rule out, is dropped the same way when that changed
                     // during the capture.
-                    if !b.own_front && !b.denied && !b.focus_unknown {
+                    if !b.own_front
+                        && !b.denied
+                        && !b.focus_unknown
+                        && capture_started >= b.active_since
+                    {
                         b.frames.push(frame);
                         b.note("frames", None);
                     }
@@ -670,6 +696,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                         max_dimension: config.max_dimension,
                         include_cursor: false,
                     };
+                    let capture_started = SystemTime::now();
                     match driver.screenshot(&request) {
                         Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
                         Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
@@ -685,7 +712,11 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                                 cursor_crop: None,
                             };
                             let mut b = lock(buffer);
-                            if !b.own_front && !b.denied && !b.focus_unknown {
+                            if !b.own_front
+                                && !b.denied
+                                && !b.focus_unknown
+                                && capture_started >= b.active_since
+                            {
                                 b.frames.push(frame);
                                 b.note("frames", None);
                             }

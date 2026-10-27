@@ -51,16 +51,20 @@ struct Displays {
 
 impl Displays {
     fn new(clip: &AttentionClip) -> Self {
-        let mut ids: Vec<u64> = clip.frames.iter().map(|f| f.display).collect();
-        for event in &clip.events {
-            match event.kind {
-                AttentionEventKind::FocusChanged {
-                    display: Some(display),
-                    ..
-                } => ids.push(display),
-                AttentionEventKind::Click { display, .. } => ids.push(display),
-                AttentionEventKind::Scroll { display } => ids.push(display),
-                _ => {}
+        // Prefer the attached display list: old events can name a monitor that was unplugged.
+        let mut ids: Vec<u64> = clip.displays.clone();
+        if ids.is_empty() {
+            ids.extend(clip.frames.iter().map(|f| f.display));
+            for event in &clip.events {
+                match event.kind {
+                    AttentionEventKind::FocusChanged {
+                        display: Some(display),
+                        ..
+                    } => ids.push(display),
+                    AttentionEventKind::Click { display, .. } => ids.push(display),
+                    AttentionEventKind::Scroll { display } => ids.push(display),
+                    _ => {}
+                }
             }
         }
         ids.sort_unstable();
@@ -443,6 +447,30 @@ mod tests {
         let mut packet = ContextPacket::default();
         attach_attention(&mut packet, &clip);
         assert!(packet.earlier_frames.is_empty());
+    }
+
+    #[test]
+    fn an_unplugged_displays_old_events_do_not_label_a_single_screen() {
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![
+                focus_on(0, 1, "Safari", "Paper"),
+                focus_on(8, 1, "Xcode", "main.rs"),
+            ],
+            frames: vec![frame_on(1, 1, 1), frame_on(7, 2, 2)],
+            displays: vec![1],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        assert!(
+            !packet
+                .recent_activity
+                .as_deref()
+                .is_some_and(|activity| activity.contains("(display"))
+        );
+        assert_eq!(packet.earlier_frames.len(), 1);
+        assert!(!packet.earlier_frames[0].label.contains("(display"));
     }
 
     #[test]

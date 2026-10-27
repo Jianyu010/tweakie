@@ -19,6 +19,9 @@ pub struct AttentionClip {
     /// was on screen, so after a long dwell its `at` can be older than its tier's extent.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
+    /// The displays attached when the clip was frozen. Empty when the driver cannot list them;
+    /// events may still name a display that was unplugged since.
+    pub displays: Vec<u64>,
     /// A post tail from the previous turn (`kind` is always `Post`), set by the Runtime before
     /// this turn's hunt so Attention sees it, and cleared after that turn. A return tail goes in
     /// `ContextBundle::return_tail` instead (ADR-0003, spec §5).
