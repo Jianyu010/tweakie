@@ -867,6 +867,55 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_captures_the_returned_display_even_when_the_cursor_is_elsewhere() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.set_displays(&[1, 2]);
+        // The pointer stays on display 1; only the returned window is on display 2.
+        driver.cursor_display.store(1, Ordering::Relaxed);
+        driver.window_display.store(2, Ordering::Relaxed);
+        let config = RecorderConfig {
+            tick: Duration::from_millis(5),
+            frame_interval: Duration::from_millis(20),
+            // Longer than the tail: without the tail capture, display 2 is not sampled in time.
+            other_frame_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+
+        driver.picture.store(1, Ordering::Relaxed);
+        let left_at = SystemTime::now();
+        let tail = r.tail(
+            TailKind::Return,
+            left_at,
+            Duration::from_millis(500),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            tail.frames
+                .iter()
+                .any(|f| f.display == 2 && f.at >= left_at),
+            "the returned display is captured during the tail: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            tail.frames.iter().all(|f| f.display == 2),
+            "no other monitor's screen: {:?}",
+            tail.frames.iter().map(|f| f.display).collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
     fn a_tail_does_not_use_a_pre_left_frame() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Preview", "com.apple.Preview");

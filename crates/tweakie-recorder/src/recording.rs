@@ -80,6 +80,9 @@ struct Buffer {
     deny: Vec<String>,
     /// Displays the driver listed at the last refresh; empty when it cannot list them.
     attached: Vec<u64>,
+    /// While a tail runs, the returned window's display is captured at the main rate even when
+    /// the cursor is on another display: the tail is shorter than the other-display cadence.
+    tail_display: Option<u64>,
     /// Input from before this moment is dropped: it is when recording started or last came back
     /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
     /// reports late can then never land in a stretch that was not being recorded.
@@ -103,6 +106,7 @@ impl Buffer {
             focus_unknown: false,
             deny: Vec::new(),
             attached: Vec::new(),
+            tail_display: None,
             active_since: SystemTime::UNIX_EPOCH,
             recording: false,
             notes: Vec::new(),
@@ -412,6 +416,11 @@ impl Recording {
             }
         };
         let returned_to = returned.as_ref().and_then(|app| focus_target(app.clone()));
+        // The loop captures this display at the main rate while the tail runs, even when the
+        // pointer stayed on another display: a short tail would otherwise miss its only screen.
+        if let Some(display) = returned.as_ref().and_then(|app| app.display) {
+            lock(&self.buffer).tail_display = Some(display.0);
+        }
 
         // The Recorder loop keeps capturing; this only waits for the tail to be long enough.
         let started = Instant::now();
@@ -437,6 +446,7 @@ impl Recording {
             let left = length.saturating_sub(started.elapsed());
             std::thread::sleep(TAIL_POLL.min(left));
         }
+        lock(&self.buffer).tail_display = None;
 
         if !self.is_running() {
             issues.push(Issue::new(IssueKind::Unsupported, "recent activity is off"));
@@ -688,15 +698,19 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             // Other displays get a frame at most once every `other_frame_interval` (ADR-0003:
             // 2 s). The display under the cursor is the main one and is captured above. When the
             // main capture was held off, so are they: a paused or just-moved screen is not
-            // materialized on any display.
+            // materialized on any display. A display a running tail waits for is captured at
+            // the main rate instead: the tail is shorter than the other-display cadence.
+            let tail_display = lock(buffer).tail_display;
             if let Some(main) = main_display
                 && !hold_off
             {
                 for display in &displays {
+                    let tailed = tail_display == Some(display.0);
                     if display.0 == main
-                        || next_other
-                            .get(&display.0)
-                            .is_some_and(|last| last.elapsed() < config.other_frame_interval)
+                        || (!tailed
+                            && next_other
+                                .get(&display.0)
+                                .is_some_and(|last| last.elapsed() < config.other_frame_interval))
                     {
                         continue;
                     }
