@@ -125,6 +125,7 @@ fn line(now: SystemTime, event: &AttentionEvent, count: usize, displays: &Displa
             display,
             app,
             window_title,
+            ..
         } => {
             format!(
                 "switched to {}{}",
@@ -202,7 +203,10 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
         }
         // The frame must be from after the switch before it, or it shows an even older window.
         let previous = n.checked_sub(1).map(|p| switches[p].1);
-        let since = previous.map_or(SystemTime::UNIX_EPOCH, |e| e.at);
+        let mut since = previous.map_or(SystemTime::UNIX_EPOCH, |e| e.at);
+        if let Some(moved_at) = previous.and_then(focus_display_since) {
+            since = since.max(moved_at);
+        }
         // The previous focus change's display is where the user was before this switch. A click
         // on another monitor may be the newest frame, but it is not the screen they left.
         let left_on = previous.and_then(focus_display);
@@ -255,6 +259,13 @@ fn focus_display(event: &AttentionEvent) -> Option<u64> {
     }
 }
 
+fn focus_display_since(event: &AttentionEvent) -> Option<SystemTime> {
+    match &event.kind {
+        AttentionEventKind::FocusChanged { display_since, .. } => *display_since,
+        _ => None,
+    }
+}
+
 fn newest_before(
     clip: &AttentionClip,
     before: SystemTime,
@@ -283,6 +294,7 @@ mod tests {
             at: t(at),
             kind: AttentionEventKind::FocusChanged {
                 display: None,
+                display_since: Some(t(at)),
                 app: Some(app.into()),
                 window_title: Some(title.into()),
             },
@@ -294,6 +306,7 @@ mod tests {
             at: t(at),
             kind: AttentionEventKind::FocusChanged {
                 display: Some(display),
+                display_since: Some(t(at)),
                 app: Some(app.into()),
                 window_title: Some(title.into()),
             },
@@ -390,6 +403,31 @@ mod tests {
             "{:?}",
             packet.recent_activity
         );
+    }
+
+    #[test]
+    fn a_window_moved_between_displays_bounds_the_next_earlier_screen() {
+        // Safari moved to display 2 at 6 s without a focus change; a frame from display 2 at 2 s
+        // predates the move and must not be used as the screen before the 8 s switch.
+        let moved = AttentionEvent {
+            at: t(1),
+            kind: AttentionEventKind::FocusChanged {
+                display: Some(2),
+                display_since: Some(t(6)),
+                app: Some("Safari".into()),
+                window_title: Some("Paper".into()),
+            },
+        };
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![moved, focus_on(8, 2, "Xcode", "main.rs")],
+            frames: vec![frame_on(2, 2, 2), frame_on(7, 2, 7)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        assert_eq!(packet.earlier_frames.len(), 1);
+        assert_eq!(packet.earlier_frames[0].jpeg, [7]);
     }
 
     #[test]

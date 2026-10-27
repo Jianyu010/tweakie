@@ -13,13 +13,21 @@ const MAX_EVENTS: usize = 2_000;
 /// A run of scrolls has settled once this passes with no scroll.
 const SETTLE: Duration = Duration::from_secs(1);
 
+/// The last focus seen, to emit a change only when it differs.
+#[derive(Debug)]
+struct FocusState {
+    app: Option<String>,
+    window_title: Option<String>,
+    display: Option<u64>,
+    /// When the window moved to `display`.
+    display_since: Option<SystemTime>,
+}
+
 #[derive(Debug)]
 pub(crate) struct EventTrack {
     keep: Duration,
     events: VecDeque<AttentionEvent>,
-    /// The last focus seen, to emit a change only when it differs: app, window title and the
-    /// focused window's display when it was read.
-    focus: Option<(Option<String>, Option<String>, Option<u64>)>,
+    focus: Option<FocusState>,
 }
 
 impl EventTrack {
@@ -50,24 +58,26 @@ impl EventTrack {
         window_title: Option<String>,
         display: Option<u64>,
     ) -> bool {
-        if let Some((last_app, last_title, last_display)) = &mut self.focus {
-            let same_app = *last_app == app;
-            let same_window = match (&*last_title, &window_title) {
+        if let Some(last) = &mut self.focus {
+            let same_app = last.app == app;
+            let same_window = match (&last.window_title, &window_title) {
                 (Some(last), Some(now)) => last == now,
                 _ => true,
             };
             if same_app && same_window {
-                let title_filled = window_title.is_some() && last_title.is_none();
-                let display_changed = display.is_some() && display != *last_display;
+                let title_filled = window_title.is_some() && last.window_title.is_none();
+                let display_changed = display.is_some() && display != last.display;
                 if title_filled {
-                    *last_title = window_title.clone();
+                    last.window_title = window_title.clone();
                 }
                 if display_changed {
-                    *last_display = display;
+                    last.display = display;
+                    last.display_since = Some(at);
                 }
                 if (title_filled || display_changed)
                     && let Some(AttentionEventKind::FocusChanged {
                         display: event_display,
+                        display_since: event_display_since,
                         window_title: event_title,
                         ..
                     }) = self
@@ -82,19 +92,26 @@ impl EventTrack {
                     }
                     if display_changed {
                         *event_display = display;
+                        *event_display_since = Some(at);
                     }
                 }
                 return false;
             }
         }
-        let now = (app, window_title, display);
-        self.focus = Some(now.clone());
+        let display_since = Some(at);
+        self.focus = Some(FocusState {
+            app: app.clone(),
+            window_title: window_title.clone(),
+            display,
+            display_since,
+        });
         self.push(
             at,
             AttentionEventKind::FocusChanged {
-                display: now.2,
-                app: now.0,
-                window_title: now.1,
+                display,
+                display_since,
+                app,
+                window_title,
             },
         );
         true
@@ -206,6 +223,7 @@ mod tests {
             last.kind,
             AttentionEventKind::FocusChanged {
                 display: None,
+                display_since: Some(t(5)),
                 app: Some("Xcode".into()),
                 window_title: Some("main.rs".into()),
             },
@@ -232,6 +250,7 @@ mod tests {
             last.kind,
             AttentionEventKind::FocusChanged {
                 display: Some(2),
+                display_since: Some(t(2)),
                 app: Some("Safari".into()),
                 window_title: Some("Paper".into()),
             }

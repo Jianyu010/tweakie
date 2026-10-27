@@ -428,6 +428,7 @@ mod tests {
                     at: at(10_200),
                     kind: AttentionEventKind::FocusChanged {
                         display: Some(1),
+                        display_since: Some(at(10_200)),
                         app: Some("Xcode".into()),
                         window_title: Some("main.rs".into()),
                     },

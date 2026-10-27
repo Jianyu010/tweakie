@@ -107,6 +107,9 @@ pub enum AttentionEventKind {
         /// Display the focused window is on, as the driver numbers them; `None` when the driver
         /// could not tell. The previous change's display is where the user was before a switch.
         display: Option<u64>,
+        /// When the window moved to that display, for a window dragged without a focus change.
+        /// Earlier screens from this display must not predate it.
+        display_since: Option<SystemTime>,
         app: Option<String>,
         window_title: Option<String>,
     },

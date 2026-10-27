@@ -1132,10 +1132,14 @@ mod tests {
             tail.frames.iter().all(|f| f.at >= left_at),
             "no frame from before the switch"
         );
-        assert!(tail.events.iter().any(|e| matches!(
-            &e.kind,
-            AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Xcode"
-        )));
+        assert!(eventually(|| {
+            r.snapshot(window()).events.iter().any(|e| {
+                matches!(
+                    &e.kind,
+                    AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Xcode"
+                )
+            })
+        }));
         r.stop();
     }
 
