@@ -64,6 +64,14 @@ pub trait OsDriver: Send + Sync {
     /// `request.max_dimension` pixels.
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot>;
 
+    /// The displays that can be captured right now. Callers pass an id to
+    /// [`ScreenshotRequest::display`]. The order is unspecified; a driver that cannot list them
+    /// returns [`DriverError::Unsupported`], and callers capture only the display under the
+    /// cursor.
+    fn displays(&self) -> Result<Vec<DisplayId>> {
+        Err(DriverError::unsupported("displays", self.platform()))
+    }
+
     // ---- UI tree -----------------------------------------------------------------------
 
     /// Accessibility tree of the focused window (AX on macOS, UI Automation on Windows).

@@ -5,7 +5,8 @@ With recent activity on, an ask carries what the user did in the moments before 
 windows they left, clicks, scrolls) as a timeline and earlier screens, and the window they went
 back to just after asking as an after-asking tail. It keeps none of it in history, and records
 nothing while a password field is up, the screen is locked, or an app on the user's deny list is in
-front (ADR-0003)."""
+front (ADR-0003). Across displays, the timeline and earlier screens name the display they came
+from."""
 family = "recent-activity"
 feature_issue = 100
 owner = "@Jianyu010"

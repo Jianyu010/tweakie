@@ -349,6 +349,7 @@ mod tests {
     fn earlier_screens_come_first_with_their_labels() {
         let context = ContextPacket {
             earlier_frames: vec![tweakie_contracts::EarlierFrame {
+                display: 1,
                 label: "Safari — \"Paper\", before switching to Xcode 2.0 s ago".into(),
                 jpeg: vec![1],
             }],

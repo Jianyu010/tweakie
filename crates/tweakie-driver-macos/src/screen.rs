@@ -14,7 +14,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_foundation::{CFDictionary, CFMutableData, CFNumber, CFRetained, CFString};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGEvent,
-    CGGetDisplaysWithPoint, CGImage, CGMainDisplayID, CGPreflightScreenCaptureAccess,
+    CGGetActiveDisplayList, CGGetDisplaysWithPoint, CGImage, CGMainDisplayID,
+    CGPreflightScreenCaptureAccess,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_image_io::{CGImageDestination, kCGImageDestinationLossyCompressionQuality};
@@ -59,6 +60,28 @@ pub fn normalize(x: f64, y: f64) -> (DisplayId, f64, f64) {
         fraction(x, bounds.origin.x, bounds.size.width),
         fraction(y, bounds.origin.y, bounds.size.height),
     )
+}
+
+/// Every active display. The Recorder captures the one under the cursor at 2 fps and the others
+/// at one frame every 2 s (ADR-0003).
+pub fn displays() -> Result<Vec<DisplayId>> {
+    let mut count = 0u32;
+    // SAFETY: a null list just asks for the count.
+    let first = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) };
+    if first != CGError::Success {
+        return Err(os("displays", "could not count the displays"));
+    }
+    if count == 0 {
+        return Err(os("displays", "no active display"));
+    }
+    let mut ids: Vec<CGDirectDisplayID> = vec![0; count as usize];
+    // SAFETY: the vector has room for `count` ids, and the API writes at most that many.
+    let err = unsafe { CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut count) };
+    if err != CGError::Success {
+        return Err(os("displays", "could not list the displays"));
+    }
+    ids.truncate(count as usize);
+    Ok(ids.into_iter().map(|id| DisplayId(u64::from(id))).collect())
 }
 
 fn display_at(x: f64, y: f64) -> CGDirectDisplayID {

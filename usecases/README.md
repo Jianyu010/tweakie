@@ -72,12 +72,13 @@ Family `read-screen` · floor `nightly` · status `active` · guards #11
 
 ### `recent-activity` · An ask knows what the user did just before it
 
-With recent activity on, an ask carries what the user did in the moments before the hotkey (the windows they left, clicks, scrolls) as a timeline and earlier screens, and the window they went back to just after asking as an after-asking tail. It keeps none of it in history, and records nothing while a password field is up, the screen is locked, or an app on the user's deny list is in front (ADR-0003).
+With recent activity on, an ask carries what the user did in the moments before the hotkey (the windows they left, clicks, scrolls) as a timeline and earlier screens, and the window they went back to just after asking as an after-asking tail. It keeps none of it in history, and records nothing while a password field is up, the screen is locked, or an app on the user's deny list is in front (ADR-0003). Across displays, the timeline and earlier screens name the display they came from.
 
 Family `recent-activity` · floor `nightly` · status `active` · guards #100
 
 | Case | UC | Title | Tier | Status | Platforms | Judge |
 |---|---|---|---|---|---|---|
+| [`across-displays`](recent-activity/cases/across-displays/case.toml) | UC-010 | The earlier screen comes from the display I was on | weekly | documented | macos, windows | no |
 | [`before-switch`](recent-activity/cases/before-switch/case.toml) | UC-003 | What was I looking at before I switched | nightly | probation | macos | yes |
 | [`clicked-away`](recent-activity/cases/clicked-away/case.toml) | UC-004 | Clicked away by accident | nightly | probation | macos | yes |
 | [`denied-app`](recent-activity/cases/denied-app/case.toml) | UC-008 | A denied app leaves no trace | weekly | documented | macos | no |

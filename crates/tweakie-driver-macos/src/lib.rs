@@ -22,9 +22,10 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_core_graphics::CGRequestScreenCaptureAccess;
 use objc2_foundation::{NSString, NSURL};
 use tweakie_driver::{
-    CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
-    InputEventCallback, OsDriver, PauseReason, Permission, PermissionState, PermissionStatus,
-    Platform, Result, Screenshot, ScreenshotRequest, UiNode, UiTreeRequest, WatchId,
+    CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
+    InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
+    PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest, UiNode, UiTreeRequest,
+    WatchId,
 };
 
 #[derive(Debug, Default)]
@@ -162,6 +163,10 @@ impl OsDriver for MacDriver {
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
         screen::screenshot(request)
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayId>> {
+        screen::displays()
     }
 
     fn ui_tree(&self, _request: &UiTreeRequest) -> Result<UiNode> {

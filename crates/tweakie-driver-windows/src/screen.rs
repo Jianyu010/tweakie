@@ -9,15 +9,16 @@ use std::mem::size_of;
 use std::sync::Once;
 
 use tweakie_driver::{CursorPosition, DisplayId, DriverError, Result};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::core::BOOL;
 
 /// Switch the process to per-monitor DPI awareness v2, once.
 ///
@@ -64,6 +65,38 @@ pub(crate) fn cursor() -> Result<CursorPosition> {
 /// The driver-facing id of a monitor. `HMONITOR` is stable for as long as the monitor is attached.
 pub(crate) fn display_id(monitor: HMONITOR) -> DisplayId {
     DisplayId(monitor.0 as usize as u64)
+}
+
+/// Every attached monitor, in the order Windows enumerates them. The Recorder captures the one
+/// under the cursor at 2 fps and the others at one frame every 2 s (ADR-0003).
+pub(crate) fn displays() -> Result<Vec<DisplayId>> {
+    let mut list: Vec<DisplayId> = Vec::new();
+    // SAFETY: `list` outlives the call; the callback only appends to it.
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_monitor),
+            LPARAM(&mut list as *mut Vec<DisplayId> as isize),
+        )
+    };
+    if ok.as_bool() && !list.is_empty() {
+        Ok(list)
+    } else {
+        Err(os("displays", "no monitor could be enumerated".into()))
+    }
+}
+
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    // SAFETY: `displays` passes a pointer to a live Vec that outlives the enumeration.
+    let list = unsafe { &mut *(data.0 as *mut Vec<DisplayId>) };
+    list.push(display_id(monitor));
+    BOOL(1)
 }
 
 /// The monitor to capture: the requested one when it still exists, otherwise the one under the
@@ -184,6 +217,15 @@ mod tests {
             normalize(POINT { x: 10, y: 10 }, rect(0, 0, 0, 0)),
             (0.0, 0.0)
         );
+    }
+
+    #[test]
+    #[ignore = "needs an interactive desktop and a monitor"]
+    fn displays_live() {
+        let monitors = displays().expect("monitors");
+        println!("{monitors:?}");
+        assert!(!monitors.is_empty());
+        assert!(monitors.iter().all(|display| display.0 != 0));
     }
 
     #[test]

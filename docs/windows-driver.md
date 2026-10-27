@@ -53,6 +53,8 @@ to start from.
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
    - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows excluded,
      long edge at most 1568 px, JPEG. See the Windows Graphics Capture section below.
+   - `displays`: **done** — `EnumDisplayMonitors` returns every attached `HMONITOR`; the Recorder
+     captures the display under the cursor at 2 fps and the others at one frame every 2 s (#103).
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
      -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. Password fields, no pattern or no
      selection are `Ok(None)`; the driver never sends Ctrl+C or touches the clipboard.

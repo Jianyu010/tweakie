@@ -2,6 +2,7 @@
 //! pause state, plus the driver's input watch for clicks and scrolls. Everything lands in one
 //! in-memory buffer; nothing is written anywhere.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -13,7 +14,8 @@ use tweakie_contracts::{
     IssueKind, TailKind,
 };
 use tweakie_driver::{
-    DriverError, FocusedApp, InputEvent, OsDriver, PauseReason, ScreenshotRequest, WatchId,
+    DisplayId, DriverError, FocusedApp, InputEvent, OsDriver, PauseReason, ScreenshotRequest,
+    WatchId,
 };
 
 use crate::events::EventTrack;
@@ -22,6 +24,9 @@ use crate::pause;
 
 /// How often a tail checks whether focus came back to Tweakie or the caller cancelled.
 const TAIL_POLL: Duration = Duration::from_millis(25);
+
+/// How often the list of displays is re-read, so a monitor plugged in is picked up.
+const DISPLAYS_REFRESH: Duration = Duration::from_secs(5);
 
 /// How the Recorder samples. The defaults are ADR-0003's dense tier and event track.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +43,8 @@ pub struct RecorderConfig {
     pub events: Duration,
     /// Long edge of a frame in pixels.
     pub max_dimension: u32,
+    /// Least time between two frames of a display not under the cursor (ADR-0003: 2 s).
+    pub other_frame_interval: Duration,
 }
 
 impl Default for RecorderConfig {
@@ -49,6 +56,7 @@ impl Default for RecorderConfig {
             sparse: Duration::from_secs(180),
             events: Duration::from_secs(600),
             max_dimension: 1280,
+            other_frame_interval: Duration::from_secs(2),
         }
     }
 }
@@ -214,8 +222,20 @@ impl Recording {
         let watch = self.driver.watch_input(Arc::new(move |event| {
             let (at, kind) = match event {
                 InputEvent::Click {
-                    at, x, y, element, ..
-                } => (at, AttentionEventKind::Click { x, y, element }),
+                    at,
+                    display,
+                    x,
+                    y,
+                    element,
+                } => (
+                    at,
+                    AttentionEventKind::Click {
+                        display: display.0,
+                        x,
+                        y,
+                        element,
+                    },
+                ),
                 InputEvent::Scroll { at } => (at, AttentionEventKind::Scroll),
             };
             // Re-read focus when input happens: a visit to a denied app shorter than one poll
@@ -489,6 +509,11 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
     let mut last_frame: Option<Instant> = None;
     // The last poll that saw another app in front: input after it may already be on Tweakie.
     let mut last_other = SystemTime::now();
+    // Displays the driver knows about, and when each non-cursor display was last captured.
+    let mut displays: Vec<DisplayId> = Vec::new();
+    let mut displays_at: Option<Instant> = None;
+    let mut scan_displays = true;
+    let mut next_other: HashMap<u64, Instant> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         let now = SystemTime::now();
@@ -504,6 +529,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             Ok(app) => {
                 let own = app.pid == Some(own_pid);
                 let front = (app.pid, app.name.clone(), app.window_title.clone());
+                // The display under the cursor is where the user is. Read before the buffer lock;
+                // a failed read only leaves it unknown.
+                let display = driver.cursor().ok().map(|cursor| cursor.display.0);
                 let mut b = lock(buffer);
                 let was = b.listening();
                 // Input since the last poll was judged with the old answer: once Tweakie is
@@ -522,7 +550,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 b.note("focus", None);
                 // A denied app leaves no trace, not even a focus event.
                 if !own && !denied {
-                    b.events.focus(now, app.name, app.window_title);
+                    b.events.focus(now, app.name, app.window_title, display);
                 }
                 Some(front)
             }
@@ -545,6 +573,25 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             }
         }
 
+        // Re-read the display list now and then, so a monitor plugged in is picked up. A driver
+        // that cannot list displays just records the one under the cursor.
+        if scan_displays && displays_at.is_none_or(|t| t.elapsed() >= DISPLAYS_REFRESH) {
+            match driver.displays() {
+                Ok(list) => {
+                    displays = list;
+                    displays_at = Some(Instant::now());
+                    next_other.retain(|id, _| displays.iter().any(|display| display.0 == *id));
+                }
+                Err(DriverError::Unsupported { .. }) => {
+                    scan_displays = false;
+                    displays.clear();
+                    next_other.clear();
+                }
+                Err(_) => displays_at = Some(Instant::now()),
+            }
+        }
+
+        let mut main_display: Option<u64> = None;
         if last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval) {
             last_frame = Some(Instant::now());
             let request = ScreenshotRequest {
@@ -560,10 +607,11 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 // or the lock screen, so it is dropped with everything else.
                 Ok(_) if check_pause(driver, buffer, SystemTime::now()) => last_frame = None,
                 Ok(shot) => {
+                    main_display = Some(shot.display.0);
                     let frame = Frame {
                         // Stamped once the capture is done: it shows the screen up to then.
                         at: SystemTime::now(),
-                        display: shot.display.0 as u32,
+                        display: shot.display.0,
                         tier: FrameTier::Dense,
                         jpeg: shot.jpeg,
                         cursor_crop: None,
@@ -580,6 +628,50 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     }
                 }
                 Err(e) => lock(buffer).note("frames", Some(driver_issue("frames", &e))),
+            }
+
+            // Other displays get a frame at most once every `other_frame_interval` (ADR-0003:
+            // 2 s). The display under the cursor is the main one and is captured above.
+            if let Some(main) = main_display {
+                for display in &displays {
+                    if display.0 == main
+                        || next_other
+                            .get(&display.0)
+                            .is_some_and(|last| last.elapsed() < config.other_frame_interval)
+                    {
+                        continue;
+                    }
+                    next_other.insert(display.0, Instant::now());
+                    let request = ScreenshotRequest {
+                        display: Some(*display),
+                        max_dimension: config.max_dimension,
+                        include_cursor: false,
+                    };
+                    match driver.screenshot(&request) {
+                        Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
+                        Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
+                            last_frame = None;
+                            break;
+                        }
+                        Ok(shot) => {
+                            let frame = Frame {
+                                at: SystemTime::now(),
+                                display: shot.display.0,
+                                tier: FrameTier::Dense,
+                                jpeg: shot.jpeg,
+                                cursor_crop: None,
+                            };
+                            let mut b = lock(buffer);
+                            if !b.own_front && !b.denied && !b.focus_unknown {
+                                b.frames.push(frame);
+                                b.note("frames", None);
+                            }
+                        }
+                        Err(e) => {
+                            lock(buffer).note("frames", Some(driver_issue("frames", &e)));
+                        }
+                    }
+                }
             }
         }
 

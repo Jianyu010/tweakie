@@ -65,7 +65,7 @@ pub struct FocusTarget {
 pub struct Frame {
     pub at: SystemTime,
     /// The display it shows, as the driver numbers them.
-    pub display: u32,
+    pub display: u64,
     pub tier: FrameTier,
     /// The whole display, downscaled.
     pub jpeg: Vec<u8>,
@@ -104,11 +104,17 @@ pub struct AttentionEvent {
 #[serde(rename_all = "kebab-case")]
 pub enum AttentionEventKind {
     FocusChanged {
+        /// Display under the cursor when the change was recorded, as the driver numbers them;
+        /// `None` when the driver could not tell. The previous change's display is where the user
+        /// was before a switch.
+        display: Option<u64>,
         app: Option<String>,
         window_title: Option<String>,
     },
     /// A click, with the accessibility element under it when known.
     Click {
+        /// Display the click was on, as the driver numbers them.
+        display: u64,
         x: f64,
         y: f64,
         element: Option<String>,

@@ -1,4 +1,4 @@
-//! The frame tiers (ADR-0003). Cursor crops and other displays come later (#103).
+//! The frame tiers (ADR-0003). Cursor crops come later (#103).
 //!
 //! - **Dense**: changed frames of the last ~10 s. A frame identical to the previous one of its
 //!   display is dropped, and the newest frame of each display is kept however old it is, so a
@@ -106,7 +106,7 @@ struct DenseRing {
     keep: Duration,
     frames: VecDeque<Frame>,
     /// Hash of the newest frame of each display, to drop unchanged ones.
-    last: HashMap<u32, u64>,
+    last: HashMap<u64, u64>,
 }
 
 impl DenseRing {
@@ -185,11 +185,11 @@ impl DenseRing {
     }
 
     /// The display of the newest frame: the one under the cursor most recently.
-    fn main_display(&self) -> Option<u32> {
+    fn main_display(&self) -> Option<u64> {
         self.frames.iter().max_by_key(|f| f.at).map(|f| f.display)
     }
 
-    fn newest_per_display(&self) -> HashMap<u32, SystemTime> {
+    fn newest_per_display(&self) -> HashMap<u64, SystemTime> {
         let mut newest = HashMap::new();
         for f in &self.frames {
             let at = newest.entry(f.display).or_insert(f.at);
@@ -232,7 +232,7 @@ impl SparseRing {
     }
 
     /// Thins the tier until it holds at most `cap` frames in at most `room` bytes.
-    fn thin(&mut self, main: Option<u32>, room: usize) {
+    fn thin(&mut self, main: Option<u64>, room: usize) {
         let mut bytes: usize = self.frames.iter().map(|s| size(&s.frame)).sum();
         while !self.frames.is_empty() && (self.frames.len() > self.cap || bytes > room) {
             let victim = match self
@@ -283,7 +283,7 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + secs)
     }
 
-    fn frame(at: SystemTime, display: u32, byte: u8) -> Frame {
+    fn frame(at: SystemTime, display: u64, byte: u8) -> Frame {
         Frame {
             at,
             display,
@@ -473,7 +473,7 @@ mod tests {
         f.prune(t(20), &[t(0), t(1)]);
         f.push(frame(t(25), 2, 9));
         f.prune(t(40), &[t(0), t(1)]);
-        let sparse: Vec<(u64, u32)> = f
+        let sparse: Vec<(u64, u64)> = f
             .sparse
             .frames
             .iter()

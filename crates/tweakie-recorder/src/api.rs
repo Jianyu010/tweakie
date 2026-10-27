@@ -81,7 +81,7 @@ impl Recorder {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
     use std::time::Instant;
     use tweakie_contracts::{AttentionEventKind, FrameTier, IssueKind};
     use tweakie_driver::*;
@@ -105,6 +105,9 @@ mod tests {
         /// Tweakie itself is frontmost.
         own_front: std::sync::atomic::AtomicBool,
         input: Mutex<Option<InputEventCallback>>,
+        /// The display under the cursor and the displays the driver lists.
+        cursor_display: AtomicU64,
+        displays: Mutex<Vec<u64>>,
     }
 
     impl FakeDriver {
@@ -113,14 +116,27 @@ mod tests {
         }
 
         fn click_at(&self, at: SystemTime) {
+            self.click_on(DisplayId(1), at);
+        }
+
+        fn click_on(&self, display: DisplayId, at: SystemTime) {
             let cb = self.input.lock().unwrap().clone().expect("watching");
             cb(InputEvent::Click {
                 at,
-                display: DisplayId(1),
+                display,
                 x: 0.5,
                 y: 0.25,
                 element: Some("AXButton \"Next\"".into()),
             });
+        }
+
+        fn set_displays(&self, displays: &[u64]) {
+            *self.displays.lock().unwrap() = displays.to_vec();
+        }
+
+        fn cursor_display(&self) -> DisplayId {
+            let display = self.cursor_display.load(Ordering::Relaxed);
+            DisplayId(if display == 0 { 1 } else { display })
         }
 
         fn switch_to(&self, name: &str, id: &str) {
@@ -165,7 +181,11 @@ mod tests {
             Ok(None)
         }
         fn cursor(&self) -> Result<CursorPosition> {
-            Err(DriverError::unsupported("cursor", Platform::Other))
+            Ok(CursorPosition {
+                display: self.cursor_display(),
+                x: 0.5,
+                y: 0.5,
+            })
         }
         fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
             assert!(
@@ -179,11 +199,25 @@ mod tests {
                 *self.paused.lock().unwrap() = Some(reason);
             }
             self.captures.fetch_add(1, Ordering::Relaxed);
+            let display = request.display.unwrap_or_else(|| self.cursor_display());
             Ok(Screenshot {
-                jpeg: vec![0xFF, 0xD8, self.picture.load(Ordering::Relaxed)],
+                jpeg: vec![
+                    0xFF,
+                    0xD8,
+                    self.picture.load(Ordering::Relaxed),
+                    display.0 as u8,
+                ],
                 width: 1,
                 height: 1,
-                display: DisplayId(1),
+                display,
+            })
+        }
+        fn displays(&self) -> Result<Vec<DisplayId>> {
+            let listed = self.displays.lock().unwrap();
+            Ok(if listed.is_empty() {
+                vec![self.cursor_display()]
+            } else {
+                listed.iter().map(|id| DisplayId(*id)).collect()
             })
         }
         fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
@@ -226,6 +260,7 @@ mod tests {
         RecorderConfig {
             tick: Duration::from_millis(5),
             frame_interval: Duration::from_millis(5),
+            other_frame_interval: Duration::from_millis(10),
             ..Default::default()
         }
     }
@@ -716,6 +751,68 @@ mod tests {
             clip.frames[1].at >= switched,
             "no frame of Xcode before the switch to it"
         );
+    }
+
+    #[test]
+    fn clicks_and_focus_carry_their_display() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Safari", "com.apple.Safari");
+        driver.cursor_display.store(2, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            r.snapshot(window()).events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    AttentionEventKind::FocusChanged {
+                        display: Some(2),
+                        ..
+                    }
+                )
+            })
+        }));
+        driver.click_on(DisplayId(2), SystemTime::now());
+        assert!(eventually(|| {
+            r.snapshot(window())
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, AttentionEventKind::Click { display: 2, .. }))
+        }));
+        r.stop();
+    }
+
+    #[test]
+    fn other_displays_are_recorded_too() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.set_displays(&[1, 2]);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+        r.stop();
+    }
+
+    #[test]
+    fn other_displays_obey_the_pause() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.set_displays(&[1, 2]);
+        *driver.paused.lock().unwrap() = Some(PauseReason::ScreenLocked);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            r.snapshot(window()).frames.is_empty(),
+            "no display is captured while the screen is locked"
+        );
+
+        *driver.paused.lock().unwrap() = None;
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+        r.stop();
     }
 
     #[test]
