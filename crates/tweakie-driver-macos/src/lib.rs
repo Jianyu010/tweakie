@@ -22,9 +22,10 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_core_graphics::CGRequestScreenCaptureAccess;
 use objc2_foundation::{NSString, NSURL};
 use tweakie_driver::{
-    CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
-    InputEventCallback, OsDriver, PauseReason, Permission, PermissionState, PermissionStatus,
-    Platform, Result, Screenshot, ScreenshotRequest, UiNode, UiTreeRequest, WatchId,
+    CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
+    InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
+    PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest, UiNode, UiTreeRequest,
+    WatchId,
 };
 
 #[derive(Debug, Default)]
@@ -115,17 +116,27 @@ impl OsDriver for MacDriver {
                 });
             };
             let pid = app.processIdentifier();
+            let trusted = ax::trusted();
             let mut focused = FocusedApp {
                 name: app.localizedName().map(|s| s.to_string()),
                 id: app.bundleIdentifier().map(|s| s.to_string()),
                 pid: u32::try_from(pid).ok(),
+                // Without Accessibility the window's display is unknown; the cursor is the best
+                // available approximation. With it, a failed geometry read leaves it None rather
+                // than recording the cursor's monitor as the window's.
+                display: if trusted {
+                    None
+                } else {
+                    screen::cursor().ok().map(|c| c.display)
+                },
                 ..Default::default()
             };
-            if ax::trusted() {
+            if trusted {
                 // A window that does not answer leaves the details empty; the app is still known.
                 if let Ok(Some(window)) = ax::focused_window(&ax::application(pid)) {
                     focused.window_title = ax::title(&window).ok().flatten();
                     focused.document_path = ax::document_path(&window).ok().flatten();
+                    focused.display = ax::window_display(&window).map(DisplayId);
                 }
             }
             Ok(focused)
@@ -162,6 +173,10 @@ impl OsDriver for MacDriver {
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
         screen::screenshot(request)
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayId>> {
+        screen::displays()
     }
 
     fn ui_tree(&self, _request: &UiTreeRequest) -> Result<UiNode> {

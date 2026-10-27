@@ -64,6 +64,14 @@ pub trait OsDriver: Send + Sync {
     /// `request.max_dimension` pixels.
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot>;
 
+    /// The displays that can be captured right now. Callers pass an id to
+    /// [`ScreenshotRequest::display`]. The order is unspecified; a driver that cannot list them
+    /// returns [`DriverError::Unsupported`], and callers capture only the display under the
+    /// cursor.
+    fn displays(&self) -> Result<Vec<DisplayId>> {
+        Err(DriverError::unsupported("displays", self.platform()))
+    }
+
     // ---- UI tree -----------------------------------------------------------------------
 
     /// Accessibility tree of the focused window (AX on macOS, UI Automation on Windows).
@@ -246,6 +254,9 @@ pub struct FocusedApp {
     pub window_title: Option<String>,
     /// File backing the focused window, when the app exposes one (AXDocument on macOS).
     pub document_path: Option<String>,
+    /// The display the focused window is on, when the driver can tell. This is the window's
+    /// monitor, not the cursor's: a keyboard switch moves no pointer.
+    pub display: Option<DisplayId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -473,7 +484,10 @@ pub enum InputEvent {
         element: Option<String>,
     },
     /// A scroll-wheel or trackpad scroll.
-    Scroll { at: std::time::SystemTime },
+    Scroll {
+        at: std::time::SystemTime,
+        display: DisplayId,
+    },
 }
 
 pub type InputEventCallback = Arc<dyn Fn(InputEvent) + Send + Sync>;

@@ -19,6 +19,9 @@ pub struct AttentionClip {
     /// was on screen, so after a long dwell its `at` can be older than its tier's extent.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
+    /// The displays attached when the clip was frozen. Empty when the driver cannot list them;
+    /// events may still name a display that was unplugged since.
+    pub displays: Vec<u64>,
     /// A post tail from the previous turn (`kind` is always `Post`), set by the Runtime before
     /// this turn's hunt so Attention sees it, and cleared after that turn. A return tail goes in
     /// `ContextBundle::return_tail` instead (ADR-0003, spec §5).
@@ -65,7 +68,7 @@ pub struct FocusTarget {
 pub struct Frame {
     pub at: SystemTime,
     /// The display it shows, as the driver numbers them.
-    pub display: u32,
+    pub display: u64,
     pub tier: FrameTier,
     /// The whole display, downscaled.
     pub jpeg: Vec<u8>,
@@ -104,16 +107,27 @@ pub struct AttentionEvent {
 #[serde(rename_all = "kebab-case")]
 pub enum AttentionEventKind {
     FocusChanged {
+        /// Display the focused window is on, as the driver numbers them; `None` when the driver
+        /// could not tell. The previous change's display is where the user was before a switch.
+        display: Option<u64>,
+        /// When the window moved to that display, for a window dragged without a focus change.
+        /// Earlier screens from this display must not predate it.
+        display_since: Option<SystemTime>,
         app: Option<String>,
         window_title: Option<String>,
     },
     /// A click, with the accessibility element under it when known.
     Click {
+        /// Display the click was on, as the driver numbers them.
+        display: u64,
         x: f64,
         y: f64,
         element: Option<String>,
     },
-    Scroll,
+    Scroll {
+        /// Display the scroll happened on, as the driver numbers them.
+        display: u64,
+    },
     SelectionChanged,
     UrlChanged {
         url: String,

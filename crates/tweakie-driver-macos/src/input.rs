@@ -42,7 +42,7 @@ unsafe extern "C" {
 /// stamped when the tap saw it.
 enum Raw {
     Click { at: SystemTime, x: f64, y: f64 },
-    Scroll { at: SystemTime },
+    Scroll { at: SystemTime, x: f64, y: f64 },
 }
 
 struct Watchers {
@@ -193,8 +193,12 @@ unsafe extern "C-unwind" fn callback(
             }
         }
         CGEventType::ScrollWheel => {
+            // SAFETY: the system passes a valid event for the duration of the callback.
+            let point = CGEvent::location(Some(unsafe { event.as_ref() }));
             let _ = tx.try_send(Raw::Scroll {
                 at: SystemTime::now(),
+                x: point.x,
+                y: point.y,
             });
         }
         _ => {
@@ -229,12 +233,13 @@ fn run_worker(rx: Receiver<Raw>) {
             continue;
         }
         let event = match raw {
-            Raw::Scroll { at } => {
+            Raw::Scroll { at, x, y } => {
                 if last_scroll.is_some_and(|t| t.elapsed() < SCROLL_INTERVAL) {
                     continue;
                 }
+                let (display, _, _) = screen::normalize(x, y);
                 last_scroll = Some(Instant::now());
-                InputEvent::Scroll { at }
+                InputEvent::Scroll { at, display }
             }
             Raw::Click { at, x, y } => {
                 let (display, fx, fy) = screen::normalize(x, y);

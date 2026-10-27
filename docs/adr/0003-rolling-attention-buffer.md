@@ -107,7 +107,10 @@ on. The event track is the backbone; frames are the evidence for what accessibil
   every frame, tails included.
 - **Pauses**: the buffer clears and stops while Secure Input is on (password fields), while the
   screen is locked or the Mac sleeps, and for apps on a user deny list. A tail obeys the same
-  rules, so a password prompt that opens right after a question is not recorded. Private browser
+  rules, so a password prompt that opens right after a question is not recorded. The deny list
+  is evaluated on the frontmost app: other displays are captured as whole monitors, so an app
+  left open on another display can appear in that display's frames; excluding it needs per-window
+  capture. Private browser
   windows are kept as a bare focus change only: the app, no title, and no frames, URL, selection,
   click element or focused element. A denied app or a Secure Input target leaves no trace at all.
   Tails follow the same rules: a return to a private window gives a focus target with the app

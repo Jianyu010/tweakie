@@ -103,6 +103,7 @@ mod tests {
                     pid: Some(42),
                     window_title: Some("Tweakie - GitHub".into()),
                     document_path: None,
+                    display: None,
                 }),
                 selection: Ok(Some("hello".into())),
                 url: Ok(Some("https://github.com/x".into())),

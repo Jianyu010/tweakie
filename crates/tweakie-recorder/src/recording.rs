@@ -2,7 +2,8 @@
 //! pause state, plus the driver's input watch for clicks and scrolls. Everything lands in one
 //! in-memory buffer; nothing is written anywhere.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -13,7 +14,8 @@ use tweakie_contracts::{
     IssueKind, TailKind,
 };
 use tweakie_driver::{
-    DriverError, FocusedApp, InputEvent, OsDriver, PauseReason, ScreenshotRequest, WatchId,
+    DisplayId, DriverError, FocusedApp, InputEvent, OsDriver, PauseReason, ScreenshotRequest,
+    WatchId,
 };
 
 use crate::events::EventTrack;
@@ -22,6 +24,9 @@ use crate::pause;
 
 /// How often a tail checks whether focus came back to Tweakie or the caller cancelled.
 const TAIL_POLL: Duration = Duration::from_millis(25);
+
+/// How often the list of displays is re-read, so a monitor plugged in is picked up.
+const DISPLAYS_REFRESH: Duration = Duration::from_secs(5);
 
 /// How the Recorder samples. The defaults are ADR-0003's dense tier and event track.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +43,8 @@ pub struct RecorderConfig {
     pub events: Duration,
     /// Long edge of a frame in pixels.
     pub max_dimension: u32,
+    /// Least time between two frames of a display not under the cursor (ADR-0003: 2 s).
+    pub other_frame_interval: Duration,
 }
 
 impl Default for RecorderConfig {
@@ -49,6 +56,7 @@ impl Default for RecorderConfig {
             sparse: Duration::from_secs(180),
             events: Duration::from_secs(600),
             max_dimension: 1280,
+            other_frame_interval: Duration::from_secs(2),
         }
     }
 }
@@ -70,6 +78,14 @@ struct Buffer {
     focus_unknown: bool,
     /// Lowercased stable ids and names the user asked to keep out of recent activity.
     deny: Vec<String>,
+    /// Displays the driver listed at the last refresh; empty when it cannot list them.
+    attached: Vec<u64>,
+    /// While a tail runs, the returned window's display is captured at the main rate even when
+    /// the cursor is on another display: the tail is shorter than the other-display cadence.
+    /// Each entry is `(tail token, display, saw unchanged screen)`, so overlapping tails clear
+    /// only their own, and a tail uses a pre-`left_at` frame only when its own capture confirmed
+    /// the screen did not change.
+    tail_displays: Vec<(u64, u64, bool)>,
     /// Input from before this moment is dropped: it is when recording started or last came back
     /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
     /// reports late can then never land in a stretch that was not being recorded.
@@ -92,6 +108,8 @@ impl Buffer {
             denied: false,
             focus_unknown: false,
             deny: Vec::new(),
+            attached: Vec::new(),
+            tail_displays: Vec::new(),
             active_since: SystemTime::UNIX_EPOCH,
             recording: false,
             notes: Vec::new(),
@@ -126,6 +144,8 @@ pub(crate) struct Recording {
     config: RecorderConfig,
     buffer: Arc<Mutex<Buffer>>,
     state: Mutex<Option<Running>>,
+    /// Hands each tail a token, so overlapping tails clear only their own capture entry.
+    next_tail: AtomicU64,
 }
 
 struct Running {
@@ -138,6 +158,40 @@ fn lock(m: &Mutex<Buffer>) -> MutexGuard<'_, Buffer> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Removes this tail's capture entry from the buffer when the tail ends, by any path (a normal
+/// return, an early one, or a panic).
+struct TailCapture {
+    buffer: Arc<Mutex<Buffer>>,
+    token: u64,
+}
+
+impl Drop for TailCapture {
+    fn drop(&mut self) {
+        lock(&self.buffer)
+            .tail_displays
+            .retain(|(token, _, _)| *token != self.token);
+    }
+}
+
+/// Whether this tail captured `display` during the tail and found its screen unchanged.
+fn tail_saw_unchanged(b: &Buffer, tail: Option<&TailCapture>, display: u64) -> bool {
+    tail.is_some_and(|tail| {
+        b.tail_displays
+            .iter()
+            .any(|(token, id, unchanged)| *token == tail.token && *id == display && *unchanged)
+    })
+}
+
+/// Notes that this display was captured during a tail and its screen was unchanged, so its
+/// newest stored frame is still what is on screen.
+fn note_unchanged_screen(b: &mut Buffer, display: u64) {
+    for (_, id, unchanged) in &mut b.tail_displays {
+        if *id == display {
+            *unchanged = true;
+        }
+    }
+}
+
 impl Recording {
     pub(crate) fn new(driver: Arc<dyn OsDriver>, config: RecorderConfig) -> Self {
         Self {
@@ -145,6 +199,7 @@ impl Recording {
             driver,
             config,
             state: Mutex::new(None),
+            next_tail: AtomicU64::new(0),
         }
     }
 
@@ -196,6 +251,8 @@ impl Recording {
             let mut b = lock(&self.buffer);
             let now = SystemTime::now();
             b.clear();
+            // A tail from an earlier session may still be waiting; its capture entry is stale.
+            b.tail_displays.clear();
             b.recording = true;
             b.active_since = now;
             // A denied app already in front is known before the first tick. Focus it cannot
@@ -214,9 +271,23 @@ impl Recording {
         let watch = self.driver.watch_input(Arc::new(move |event| {
             let (at, kind) = match event {
                 InputEvent::Click {
-                    at, x, y, element, ..
-                } => (at, AttentionEventKind::Click { x, y, element }),
-                InputEvent::Scroll { at } => (at, AttentionEventKind::Scroll),
+                    at,
+                    display,
+                    x,
+                    y,
+                    element,
+                } => (
+                    at,
+                    AttentionEventKind::Click {
+                        display: display.0,
+                        x,
+                        y,
+                        element,
+                    },
+                ),
+                InputEvent::Scroll { at, display } => {
+                    (at, AttentionEventKind::Scroll { display: display.0 })
+                }
             };
             // Re-read focus when input happens: a visit to a denied app shorter than one poll
             // must not leave a click (with its element text) or scroll behind. Focus is read
@@ -278,6 +349,7 @@ impl Recording {
         }
         let mut b = lock(&self.buffer);
         b.clear();
+        b.tail_displays.clear();
         b.paused = None;
         b.blind = false;
         b.notes.clear();
@@ -316,6 +388,7 @@ impl Recording {
             submitted_at: None,
             frames: b.frames.since(cutoff),
             events: b.events.since(cutoff),
+            displays: b.attached.clone(),
             tail: None,
             issues,
         }
@@ -386,6 +459,29 @@ impl Recording {
             }
         };
         let returned_to = returned.as_ref().and_then(|app| focus_target(app.clone()));
+        // The loop captures this display at the main rate while the tail runs, even when the
+        // pointer stayed on another display: a short tail would otherwise miss its only screen.
+        // The guard removes only this tail's entry when it ends, so overlapping tails keep theirs.
+        let tail_capture = returned
+            .as_ref()
+            .and_then(|app| app.display)
+            .map(|display| display.0)
+            .or_else(|| {
+                // The window's display is unknown: with one attached display there is only one
+                // screen it can be, and the tail may still use it if its capture confirms it.
+                let b = lock(&self.buffer);
+                (b.attached.len() == 1).then(|| b.attached[0])
+            })
+            .map(|display| {
+                let token = self.next_tail.fetch_add(1, Ordering::Relaxed);
+                lock(&self.buffer)
+                    .tail_displays
+                    .push((token, display, false));
+                TailCapture {
+                    buffer: self.buffer.clone(),
+                    token,
+                }
+            });
 
         // The Recorder loop keeps capturing; this only waits for the tail to be long enough.
         let started = Instant::now();
@@ -453,16 +549,82 @@ impl Recording {
                 issues,
             };
         }
+        // The tail is one window. Keep only frames of the returned window's display captured
+        // after `left_at`; a pre-switch frame may show another window on a display that simply
+        // was not re-sampled during a short tail. If the display is unknown, attach no screen
+        // rather than another monitor's image under this label.
+        let frames: Vec<Frame> = match returned.as_ref().and_then(|app| app.display) {
+            Some(display) => {
+                let all: Vec<Frame> = b
+                    .frames
+                    .since(left_at)
+                    .into_iter()
+                    .filter(|frame| frame.display == display.0)
+                    .collect();
+                let after: Vec<Frame> = all
+                    .iter()
+                    .filter(|frame| frame.at >= left_at)
+                    .cloned()
+                    .collect();
+                if after.is_empty() {
+                    // An unchanged screen after `left_at` is not stored again (the capture is
+                    // byte-identical), so the display's newest frame is what is on screen now --
+                    // but only when this tail actually captured it and saw it unchanged. If
+                    // every capture was held off (focus kept moving), the stored frame may be
+                    // stale and must not be attached under this label.
+                    if tail_saw_unchanged(&b, tail_capture.as_ref(), display.0) {
+                        all.into_iter().last().into_iter().collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    after
+                }
+            }
+            None => {
+                // With one attached display there is no other monitor to confuse. With more
+                // than one, the returned display is unknown: attach nothing.
+                let all: Vec<Frame> = b
+                    .frames
+                    .since(left_at)
+                    .into_iter()
+                    .filter(|frame| frame.at >= left_at)
+                    .collect();
+                let mut ids: Vec<u64> = all.iter().map(|frame| frame.display).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let single = if b.attached.len() == 1 {
+                    Some(b.attached[0])
+                } else if b.attached.is_empty() && ids.len() == 1 {
+                    Some(ids[0])
+                } else {
+                    None
+                };
+                match single {
+                    // An unchanged screen is not stored again. As on the known-display path,
+                    // use the only display's newest frame when this tail's capture confirmed
+                    // the screen did not change.
+                    Some(display)
+                        if all.is_empty()
+                            && tail_saw_unchanged(&b, tail_capture.as_ref(), display) =>
+                    {
+                        b.frames
+                            .since(left_at)
+                            .into_iter()
+                            .rfind(|frame| frame.display == display)
+                            .into_iter()
+                            .collect()
+                    }
+                    Some(_) if ids.len() == 1 => all,
+                    _ => Vec::new(),
+                }
+            }
+        };
         AttentionTail {
             kind,
             left_at,
             returned_to,
-            frames: b
-                .frames
-                .since(left_at)
-                .into_iter()
-                .filter(|frame| frame.at >= left_at)
-                .collect(),
+            frames,
             events: b.events.since(left_at),
             issues,
         }
@@ -489,6 +651,14 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
     let mut last_frame: Option<Instant> = None;
     // The last poll that saw another app in front: input after it may already be on Tweakie.
     let mut last_other = SystemTime::now();
+    // Displays the driver knows about, and when each non-cursor display was last captured.
+    let mut displays: Vec<DisplayId> = Vec::new();
+    let mut displays_at: Option<Instant> = None;
+    let mut scan_displays = true;
+    let mut next_other: HashMap<u64, Instant> = HashMap::new();
+    // The display the cursor was on at the last main capture; kept across ticks so sparse
+    // thinning still prefers it when this tick did not capture the main display.
+    let mut main_display: Option<u64> = None;
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         let now = SystemTime::now();
@@ -504,6 +674,8 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             Ok(app) => {
                 let own = app.pid == Some(own_pid);
                 let front = (app.pid, app.name.clone(), app.window_title.clone());
+                // The window's display, not the cursor's: a keyboard switch moves no pointer.
+                let display = app.display.map(|display| display.0);
                 let mut b = lock(buffer);
                 let was = b.listening();
                 // Input since the last poll was judged with the old answer: once Tweakie is
@@ -522,7 +694,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 b.note("focus", None);
                 // A denied app leaves no trace, not even a focus event.
                 if !own && !denied {
-                    b.events.focus(now, app.name, app.window_title);
+                    b.events.focus(now, app.name, app.window_title, display);
                 }
                 Some(front)
             }
@@ -545,6 +717,30 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             }
         }
 
+        // Re-read the display list now and then, so a monitor plugged in is picked up. A driver
+        // that cannot list displays just records the one under the cursor.
+        if scan_displays && displays_at.is_none_or(|t| t.elapsed() >= DISPLAYS_REFRESH) {
+            match driver.displays() {
+                Ok(list) => {
+                    if !list.is_empty() {
+                        let ids: Vec<u64> = list.iter().map(|display| display.0).collect();
+                        let mut b = lock(buffer);
+                        b.frames.retain_displays(&ids);
+                        b.attached = ids;
+                    }
+                    displays = list;
+                    displays_at = Some(Instant::now());
+                    next_other.retain(|id, _| displays.iter().any(|display| display.0 == *id));
+                }
+                Err(DriverError::Unsupported { .. }) => {
+                    scan_displays = false;
+                    displays.clear();
+                    next_other.clear();
+                }
+                Err(_) => displays_at = Some(Instant::now()),
+            }
+        }
+
         if last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval) {
             last_frame = Some(Instant::now());
             let request = ScreenshotRequest {
@@ -552,18 +748,27 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 max_dimension: config.max_dimension,
                 include_cursor: false,
             };
+            let capture_started = SystemTime::now();
+            // Set when the main capture found a focus move or a pause: the screens of other
+            // displays are not worth taking this tick either.
+            let mut hold_off = false;
             match driver.screenshot(&request) {
                 // A frame taken while focus moved may show the next window: dropped, so it is
                 // never picked as the screen before that switch.
-                Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
+                Ok(_) if front.is_some() && moved(driver, front.as_ref()) => hold_off = true,
                 // A pause that began during the capture: the frame may show the password field
                 // or the lock screen, so it is dropped with everything else.
-                Ok(_) if check_pause(driver, buffer, SystemTime::now()) => last_frame = None,
+                Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
+                    last_frame = None;
+                    hold_off = true;
+                }
                 Ok(shot) => {
+                    main_display = Some(shot.display.0);
+                    let shot_display = shot.display.0;
                     let frame = Frame {
                         // Stamped once the capture is done: it shows the screen up to then.
                         at: SystemTime::now(),
-                        display: shot.display.0 as u32,
+                        display: shot_display,
                         tier: FrameTier::Dense,
                         jpeg: shot.jpeg,
                         cursor_crop: None,
@@ -574,12 +779,80 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     // user returned to, which the privacy rule excludes. A denied app, or one
                     // the focus read cannot rule out, is dropped the same way when that changed
                     // during the capture.
-                    if !b.own_front && !b.denied && !b.focus_unknown {
-                        b.frames.push(frame);
+                    if !b.own_front
+                        && !b.denied
+                        && !b.focus_unknown
+                        && capture_started >= b.active_since
+                    {
+                        if !b.frames.push(frame) {
+                            // The display's screen did not change: a tail may safely use its
+                            // newest stored frame.
+                            note_unchanged_screen(&mut b, shot_display);
+                        }
                         b.note("frames", None);
                     }
                 }
                 Err(e) => lock(buffer).note("frames", Some(driver_issue("frames", &e))),
+            }
+
+            // Other displays get a frame at most once every `other_frame_interval` (ADR-0003:
+            // 2 s). The display under the cursor is the main one and is captured above. When the
+            // main capture was held off, so are they: a paused or just-moved screen is not
+            // materialized on any display. A display a running tail waits for is captured at
+            // the main rate instead: the tail is shorter than the other-display cadence.
+            let tail_displays = lock(buffer).tail_displays.clone();
+            if let Some(main) = main_display
+                && !hold_off
+            {
+                for display in &displays {
+                    let tailed = tail_displays.iter().any(|(_, id, _)| *id == display.0);
+                    if display.0 == main
+                        || (!tailed
+                            && next_other
+                                .get(&display.0)
+                                .is_some_and(|last| last.elapsed() < config.other_frame_interval))
+                    {
+                        continue;
+                    }
+                    next_other.insert(display.0, Instant::now());
+                    let request = ScreenshotRequest {
+                        display: Some(*display),
+                        max_dimension: config.max_dimension,
+                        include_cursor: false,
+                    };
+                    let capture_started = SystemTime::now();
+                    match driver.screenshot(&request) {
+                        Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
+                        Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
+                            last_frame = None;
+                            break;
+                        }
+                        Ok(shot) => {
+                            let shot_display = shot.display.0;
+                            let frame = Frame {
+                                at: SystemTime::now(),
+                                display: shot_display,
+                                tier: FrameTier::Dense,
+                                jpeg: shot.jpeg,
+                                cursor_crop: None,
+                            };
+                            let mut b = lock(buffer);
+                            if !b.own_front
+                                && !b.denied
+                                && !b.focus_unknown
+                                && capture_started >= b.active_since
+                            {
+                                if !b.frames.push(frame) {
+                                    note_unchanged_screen(&mut b, shot_display);
+                                }
+                                b.note("frames", None);
+                            }
+                        }
+                        Err(e) => {
+                            lock(buffer).note("frames", Some(driver_issue("frames", &e)));
+                        }
+                    }
+                }
             }
         }
 
@@ -587,7 +860,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             let mut b = lock(buffer);
             b.events.prune(now);
             let moments = b.events.moments(now);
-            b.frames.prune(now, &moments);
+            b.frames.prune(now, &moments, main_display);
         }
         sleep_rest(started, config.tick, stop);
     }

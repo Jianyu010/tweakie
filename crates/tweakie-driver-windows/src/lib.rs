@@ -115,6 +115,10 @@ impl OsDriver for WindowsDriver {
         screenshot::screenshot(request)
     }
 
+    fn displays(&self) -> Result<Vec<tweakie_driver::DisplayId>> {
+        screen::displays()
+    }
+
     // UIA from the foreground window's element (ElementFromHandle), then the ControlView's direct
     // children per node; UIA control types map to UiRole. Runs on the shared MTA worker, so every
     // caller thread may use it.

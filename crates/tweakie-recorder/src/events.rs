@@ -13,12 +13,21 @@ const MAX_EVENTS: usize = 2_000;
 /// A run of scrolls has settled once this passes with no scroll.
 const SETTLE: Duration = Duration::from_secs(1);
 
+/// The last focus seen, to emit a change only when it differs.
+#[derive(Debug)]
+struct FocusState {
+    app: Option<String>,
+    window_title: Option<String>,
+    display: Option<u64>,
+    /// When the window moved to `display`.
+    display_since: Option<SystemTime>,
+}
+
 #[derive(Debug)]
 pub(crate) struct EventTrack {
     keep: Duration,
     events: VecDeque<AttentionEvent>,
-    /// The last focus seen, to emit a change only when it differs.
-    focus: Option<(Option<String>, Option<String>)>,
+    focus: Option<FocusState>,
 }
 
 impl EventTrack {
@@ -39,45 +48,70 @@ impl EventTrack {
 
     /// Records a focus change when `app` or `window_title` differ from the last ones seen. In the
     /// same app, a title that reads empty on either side is a failed AX read, not a switch: an
-    /// empty read is ignored, and a title that reads again after one only fills it in.
+    /// empty read is ignored, and a title that reads again after one only fills it in. `display`
+    /// is the focused window's display when this poll ran; moving a window between displays is not
+    /// a focus change.
     pub(crate) fn focus(
         &mut self,
         at: SystemTime,
         app: Option<String>,
         window_title: Option<String>,
+        display: Option<u64>,
     ) -> bool {
-        if let Some((last_app, last_title)) = &mut self.focus
-            && *last_app == app
-            && (window_title.is_none() || last_title.is_none())
-        {
-            if window_title.is_some() && last_title.is_none() {
-                // The title reads again: fill it into the switch already recorded.
-                *last_title = window_title.clone();
-                if let Some(AttentionEventKind::FocusChanged {
-                    window_title: title,
-                    ..
-                }) = self
-                    .events
-                    .iter_mut()
-                    .rev()
-                    .map(|e| &mut e.kind)
-                    .find(|k| matches!(k, AttentionEventKind::FocusChanged { .. }))
-                {
-                    *title = window_title;
+        if let Some(last) = &mut self.focus {
+            let same_app = last.app == app;
+            let same_window = match (&last.window_title, &window_title) {
+                (Some(last), Some(now)) => last == now,
+                _ => true,
+            };
+            if same_app && same_window {
+                let title_filled = window_title.is_some() && last.window_title.is_none();
+                let display_changed = display.is_some() && display != last.display;
+                if title_filled {
+                    last.window_title = window_title.clone();
                 }
+                if display_changed {
+                    last.display = display;
+                    last.display_since = Some(at);
+                }
+                if (title_filled || display_changed)
+                    && let Some(AttentionEventKind::FocusChanged {
+                        display: event_display,
+                        display_since: event_display_since,
+                        window_title: event_title,
+                        ..
+                    }) = self
+                        .events
+                        .iter_mut()
+                        .rev()
+                        .map(|e| &mut e.kind)
+                        .find(|k| matches!(k, AttentionEventKind::FocusChanged { .. }))
+                {
+                    if title_filled {
+                        *event_title = window_title;
+                    }
+                    if display_changed {
+                        *event_display = display;
+                        *event_display_since = Some(at);
+                    }
+                }
+                return false;
             }
-            return false;
         }
-        let now = (app, window_title);
-        if self.focus.as_ref() == Some(&now) {
-            return false;
-        }
-        self.focus = Some(now.clone());
+        let display_since = Some(at);
+        self.focus = Some(FocusState {
+            app: app.clone(),
+            window_title: window_title.clone(),
+            display,
+            display_since,
+        });
         self.push(
             at,
             AttentionEventKind::FocusChanged {
-                app: now.0,
-                window_title: now.1,
+                display,
+                display_since,
+                app,
+                window_title,
             },
         );
         true
@@ -110,7 +144,7 @@ impl EventTrack {
                 AttentionEventKind::FocusChanged { .. } | AttentionEventKind::Click { .. } => {
                     out.push(e.at)
                 }
-                AttentionEventKind::Scroll => scrolls.push(e.at),
+                AttentionEventKind::Scroll { .. } => scrolls.push(e.at),
                 _ => {}
             }
         }
@@ -139,7 +173,7 @@ impl EventTrack {
             e.at <= t
                 || !matches!(
                     e.kind,
-                    AttentionEventKind::Click { .. } | AttentionEventKind::Scroll
+                    AttentionEventKind::Click { .. } | AttentionEventKind::Scroll { .. }
                 )
         });
     }
@@ -162,50 +196,72 @@ mod tests {
     #[test]
     fn focus_is_recorded_only_when_it_changes() {
         let mut track = EventTrack::new(Duration::from_secs(600));
-        assert!(track.focus(t(1), Some("Safari".into()), Some("Paper".into())));
-        assert!(!track.focus(t(2), Some("Safari".into()), Some("Paper".into())));
-        assert!(track.focus(t(3), Some("Safari".into()), Some("Docs".into())));
-        assert!(track.focus(t(4), Some("Preview".into()), None));
+        assert!(track.focus(t(1), Some("Safari".into()), Some("Paper".into()), None));
+        assert!(!track.focus(t(2), Some("Safari".into()), Some("Paper".into()), None));
+        assert!(track.focus(t(3), Some("Safari".into()), Some("Docs".into()), None));
+        assert!(track.focus(t(4), Some("Preview".into()), None, None));
         assert_eq!(track.since(t(0)).len(), 3);
     }
 
     #[test]
     fn an_empty_title_in_the_same_app_is_not_a_switch() {
         let mut track = EventTrack::new(Duration::from_secs(600));
-        assert!(track.focus(t(1), Some("Claude".into()), Some("Claude".into())));
+        assert!(track.focus(t(1), Some("Claude".into()), Some("Claude".into()), None));
         assert!(
-            !track.focus(t(2), Some("Claude".into()), None),
+            !track.focus(t(2), Some("Claude".into()), None, None),
             "AX read failed"
         );
-        assert!(!track.focus(t(3), Some("Claude".into()), Some("Claude".into())));
+        assert!(!track.focus(t(3), Some("Claude".into()), Some("Claude".into()), None));
         // The other direction: the first read after a switch is empty, the next one is not.
-        assert!(track.focus(t(5), Some("Xcode".into()), None));
+        assert!(track.focus(t(5), Some("Xcode".into()), None, None));
         assert!(
-            !track.focus(t(6), Some("Xcode".into()), Some("main.rs".into())),
+            !track.focus(t(6), Some("Xcode".into()), Some("main.rs".into()), None),
             "a title that reads again is the same window"
         );
         let last = track.since(t(0)).pop().expect("the switch to Xcode");
         assert_eq!(
             last.kind,
             AttentionEventKind::FocusChanged {
+                display: None,
+                display_since: Some(t(5)),
                 app: Some("Xcode".into()),
                 window_title: Some("main.rs".into()),
             },
             "the recorded switch gets the title once it reads"
         );
-        assert!(!track.focus(t(7), Some("Xcode".into()), Some("main.rs".into())));
-        assert!(track.focus(t(8), Some("Xcode".into()), Some("lib.rs".into())));
+        assert!(!track.focus(t(7), Some("Xcode".into()), Some("main.rs".into()), None));
+        assert!(track.focus(t(8), Some("Xcode".into()), Some("lib.rs".into()), None));
         assert!(
-            track.focus(t(4), Some("Finder".into()), None),
+            track.focus(t(4), Some("Finder".into()), None, None),
             "another app counts"
+        );
+    }
+
+    #[test]
+    fn a_window_moved_between_displays_updates_its_focus_event() {
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        assert!(track.focus(t(1), Some("Safari".into()), Some("Paper".into()), Some(1)));
+        assert!(
+            !track.focus(t(2), Some("Safari".into()), Some("Paper".into()), Some(2)),
+            "moving a window is not a focus change"
+        );
+        let last = track.since(t(0)).pop().expect("the focus event");
+        assert_eq!(
+            last.kind,
+            AttentionEventKind::FocusChanged {
+                display: Some(2),
+                display_since: Some(t(2)),
+                app: Some("Safari".into()),
+                window_title: Some("Paper".into()),
+            }
         );
     }
 
     #[test]
     fn old_events_age_out_and_clear_resets_focus() {
         let mut track = EventTrack::new(Duration::from_secs(600));
-        track.focus(t(1), Some("Safari".into()), None);
-        track.push(t(700), AttentionEventKind::Scroll);
+        track.focus(t(1), Some("Safari".into()), None, None);
+        track.push(t(700), AttentionEventKind::Scroll { display: 1 });
         track.prune(t(700));
         assert_eq!(
             track.since(t(0)).len(),
@@ -213,21 +269,22 @@ mod tests {
             "the focus change is older than 10 min"
         );
         track.clear();
-        assert!(track.focus(t(701), Some("Safari".into()), None));
+        assert!(track.focus(t(701), Some("Safari".into()), None, None));
     }
 
     #[test]
     fn moments_are_focus_clicks_and_settled_scrolls() {
         let ms = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
         let mut track = EventTrack::new(Duration::from_secs(600));
-        track.focus(ms(1_000), Some("Safari".into()), None);
+        track.focus(ms(1_000), Some("Safari".into()), None, None);
         // A run of scrolls 400 ms apart settles 1 s after its last one.
         for at in [2_000, 2_400, 2_800] {
-            track.push(ms(at), AttentionEventKind::Scroll);
+            track.push(ms(at), AttentionEventKind::Scroll { display: 1 });
         }
         track.push(
             ms(5_000),
             AttentionEventKind::Click {
+                display: 1,
                 x: 0.0,
                 y: 0.0,
                 element: None,
@@ -235,7 +292,7 @@ mod tests {
         );
         track.push(ms(5_000), AttentionEventKind::SelectionChanged);
         // Still scrolling at `now`: not settled yet.
-        track.push(ms(5_600), AttentionEventKind::Scroll);
+        track.push(ms(5_600), AttentionEventKind::Scroll { display: 1 });
         let mut moments = track.moments(ms(6_000));
         moments.sort();
         assert_eq!(moments, [ms(1_000), ms(3_800), ms(5_000)]);
@@ -246,14 +303,15 @@ mod tests {
     fn a_scroll_run_cut_short_by_a_switch_or_click_does_not_settle() {
         let ms = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
         let mut track = EventTrack::new(Duration::from_secs(600));
-        track.push(ms(1_000), AttentionEventKind::Scroll);
+        track.push(ms(1_000), AttentionEventKind::Scroll { display: 1 });
         // The user leaves within the second: the frame at 2 s would show the next window, and
         // the switch already ties the screen they left.
-        track.focus(ms(1_500), Some("TextEdit".into()), None);
-        track.push(ms(5_000), AttentionEventKind::Scroll);
+        track.focus(ms(1_500), Some("TextEdit".into()), None, None);
+        track.push(ms(5_000), AttentionEventKind::Scroll { display: 1 });
         track.push(
             ms(5_800),
             AttentionEventKind::Click {
+                display: 1,
                 x: 0.0,
                 y: 0.0,
                 element: None,
@@ -268,7 +326,7 @@ mod tests {
     fn the_track_is_capped() {
         let mut track = EventTrack::new(Duration::from_secs(600));
         for i in 0..(MAX_EVENTS as u64 + 10) {
-            track.push(t(i / 100), AttentionEventKind::Scroll);
+            track.push(t(i / 100), AttentionEventKind::Scroll { display: 1 });
         }
         assert_eq!(track.since(t(0)).len(), MAX_EVENTS);
     }

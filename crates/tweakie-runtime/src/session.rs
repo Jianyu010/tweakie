@@ -371,6 +371,7 @@ mod tests {
             events: vec![AttentionEvent {
                 at: at + Duration::from_millis(10),
                 kind: AttentionEventKind::Click {
+                    display: 1,
                     x: 0.5,
                     y: 0.5,
                     element: Some("Account number".into()),
@@ -387,6 +388,7 @@ mod tests {
             app_name: Some("Preview".into()),
             recent_activity: Some("switched to SecretBank".into()),
             earlier_frames: vec![EarlierFrame {
+                display: 1,
                 label: "before switching to SecretBank".into(),
                 jpeg: vec![0xBE, 0xEF],
             }],

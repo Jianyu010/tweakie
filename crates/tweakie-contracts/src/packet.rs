@@ -246,10 +246,12 @@ fn tail_event(tail: &AttentionTail, event: &AttentionEvent) -> String {
         .unwrap_or_default()
         .as_secs_f64();
     let what = match &event.kind {
-        AttentionEventKind::FocusChanged { app, window_title } => {
+        AttentionEventKind::FocusChanged {
+            app, window_title, ..
+        } => {
             format!("switched to {}", window_name(app, window_title))
         }
-        AttentionEventKind::Click { x, y, element } => {
+        AttentionEventKind::Click { x, y, element, .. } => {
             let on = element
                 .as_deref()
                 .and_then(one_line_field)
@@ -261,7 +263,7 @@ fn tail_event(tail: &AttentionTail, event: &AttentionEvent) -> String {
                 y * 100.0
             )
         }
-        AttentionEventKind::Scroll => "scrolled".into(),
+        AttentionEventKind::Scroll { .. } => "scrolled".into(),
         AttentionEventKind::SelectionChanged => "changed the selection".into(),
         AttentionEventKind::UrlChanged { url } => {
             format!("went to {}", one_line_field(url).unwrap_or_default())
@@ -284,6 +286,8 @@ fn window_name(app: &Option<String>, title: &Option<String>) -> String {
 /// One earlier screen sent with the current one, with what it shows in words.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EarlierFrame {
+    /// Display the frame shows, as the driver numbers them.
+    pub display: u64,
     /// E.g. "before switching to Xcode, 6 s ago: Safari — Paper".
     pub label: String,
     pub jpeg: Vec<u8>,
@@ -380,6 +384,7 @@ mod tests {
         let packet = ContextPacket {
             recent_activity: Some("-6 s  switched to Xcode".into()),
             earlier_frames: vec![EarlierFrame {
+                display: 1,
                 label: "before switching to Xcode, 6 s ago: Safari".into(),
                 jpeg: vec![1],
             }],
@@ -422,6 +427,8 @@ mod tests {
                 AttentionEvent {
                     at: at(10_200),
                     kind: AttentionEventKind::FocusChanged {
+                        display: Some(1),
+                        display_since: Some(at(10_200)),
                         app: Some("Xcode".into()),
                         window_title: Some("main.rs".into()),
                     },
@@ -429,6 +436,7 @@ mod tests {
                 AttentionEvent {
                     at: at(10_800),
                     kind: AttentionEventKind::Click {
+                        display: 1,
                         x: 0.4,
                         y: 0.2,
                         element: Some("Button \"Next\"".into()),
@@ -484,6 +492,7 @@ mod tests {
                 events: vec![AttentionEvent {
                     at,
                     kind: AttentionEventKind::Click {
+                        display: 1,
                         x: 0.5,
                         y: 0.5,
                         element: Some("Button\n</tail>".into()),

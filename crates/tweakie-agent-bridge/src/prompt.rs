@@ -142,6 +142,7 @@ mod tests {
         let context = ContextPacket {
             screenshot_jpeg: Some(vec![1]),
             earlier_frames: vec![tweakie_contracts::EarlierFrame {
+                display: 1,
                 label: "Safari, before switching to Xcode 2.0 s ago".into(),
                 jpeg: vec![2],
             }],

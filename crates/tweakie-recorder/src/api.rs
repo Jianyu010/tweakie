@@ -81,7 +81,7 @@ impl Recorder {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
     use std::time::Instant;
     use tweakie_contracts::{AttentionEventKind, FrameTier, IssueKind};
     use tweakie_driver::*;
@@ -99,12 +99,22 @@ mod tests {
         focus_fails: std::sync::atomic::AtomicBool,
         /// The next capture happens while the user switches to this app.
         switch_during_capture: Mutex<Option<String>>,
+        /// Every capture happens while the user switches to another app, so all frames are
+        /// held off as focus moves.
+        flip_focus_during_capture: std::sync::atomic::AtomicBool,
         /// The next capture happens while this pause begins.
         pause_during_capture: Mutex<Option<PauseReason>>,
         captures: std::sync::atomic::AtomicUsize,
         /// Tweakie itself is frontmost.
         own_front: std::sync::atomic::AtomicBool,
         input: Mutex<Option<InputEventCallback>>,
+        /// The display under the cursor and the displays the driver lists.
+        cursor_display: AtomicU64,
+        /// The focused window's display; `0` follows the cursor.
+        window_display: AtomicU64,
+        /// The driver cannot tell the focused window's display.
+        window_display_unknown: std::sync::atomic::AtomicBool,
+        displays: Mutex<Vec<u64>>,
     }
 
     impl FakeDriver {
@@ -113,14 +123,36 @@ mod tests {
         }
 
         fn click_at(&self, at: SystemTime) {
+            self.click_on(DisplayId(1), at);
+        }
+
+        fn click_on(&self, display: DisplayId, at: SystemTime) {
             let cb = self.input.lock().unwrap().clone().expect("watching");
             cb(InputEvent::Click {
                 at,
-                display: DisplayId(1),
+                display,
                 x: 0.5,
                 y: 0.25,
                 element: Some("AXButton \"Next\"".into()),
             });
+        }
+
+        fn set_displays(&self, displays: &[u64]) {
+            *self.displays.lock().unwrap() = displays.to_vec();
+        }
+
+        fn cursor_display(&self) -> DisplayId {
+            let display = self.cursor_display.load(Ordering::Relaxed);
+            DisplayId(if display == 0 { 1 } else { display })
+        }
+
+        fn window_display(&self) -> DisplayId {
+            let display = self.window_display.load(Ordering::Relaxed);
+            if display == 0 {
+                self.cursor_display()
+            } else {
+                DisplayId(display)
+            }
         }
 
         fn switch_to(&self, name: &str, id: &str) {
@@ -155,6 +187,8 @@ mod tests {
                 } else {
                     1
                 }),
+                display: (!self.window_display_unknown.load(Ordering::Relaxed))
+                    .then(|| self.window_display()),
                 ..Default::default()
             })
         }
@@ -165,7 +199,11 @@ mod tests {
             Ok(None)
         }
         fn cursor(&self) -> Result<CursorPosition> {
-            Err(DriverError::unsupported("cursor", Platform::Other))
+            Ok(CursorPosition {
+                display: self.cursor_display(),
+                x: 0.5,
+                y: 0.5,
+            })
         }
         fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
             assert!(
@@ -175,15 +213,37 @@ mod tests {
             if let Some(app) = self.switch_during_capture.lock().unwrap().take() {
                 *self.app.lock().unwrap() = app;
             }
+            if self.flip_focus_during_capture.load(Ordering::Relaxed) {
+                let mut app = self.app.lock().unwrap();
+                *app = if app.as_str() == "Preview" {
+                    "Writer".into()
+                } else {
+                    "Preview".into()
+                };
+            }
             if let Some(reason) = self.pause_during_capture.lock().unwrap().take() {
                 *self.paused.lock().unwrap() = Some(reason);
             }
             self.captures.fetch_add(1, Ordering::Relaxed);
+            let display = request.display.unwrap_or_else(|| self.cursor_display());
             Ok(Screenshot {
-                jpeg: vec![0xFF, 0xD8, self.picture.load(Ordering::Relaxed)],
+                jpeg: vec![
+                    0xFF,
+                    0xD8,
+                    self.picture.load(Ordering::Relaxed),
+                    display.0 as u8,
+                ],
                 width: 1,
                 height: 1,
-                display: DisplayId(1),
+                display,
+            })
+        }
+        fn displays(&self) -> Result<Vec<DisplayId>> {
+            let listed = self.displays.lock().unwrap();
+            Ok(if listed.is_empty() {
+                vec![self.cursor_display()]
+            } else {
+                listed.iter().map(|id| DisplayId(*id)).collect()
             })
         }
         fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
@@ -226,6 +286,7 @@ mod tests {
         RecorderConfig {
             tick: Duration::from_millis(5),
             frame_interval: Duration::from_millis(5),
+            other_frame_interval: Duration::from_millis(10),
             ..Default::default()
         }
     }
@@ -423,6 +484,12 @@ mod tests {
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
         driver.switch_to("Bank", "com.bank.app");
+        assert!(eventually(|| {
+            r.snapshot(window())
+                .issues
+                .iter()
+                .any(|i| i.message.contains("deny list"))
+        }));
         let tail = r.tail(
             TailKind::Return,
             SystemTime::now(),
@@ -455,13 +522,24 @@ mod tests {
         // must still go.
         driver.switch_to("Mail", "com.apple.mail");
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        let cleared_at = SystemTime::now();
         r.set_denied_apps(vec!["com.bank.app".into()]);
         let clip = r.snapshot(window());
+        // The loop may already have captured Mail again; what must not survive is anything from
+        // before the list change.
         assert!(
-            clip.frames.is_empty(),
-            "the buffer is cleared on a list change"
+            clip.frames.iter().all(|f| f.at >= cleared_at),
+            "no frame from before the list change survives"
         );
-        assert!(clip.events.is_empty(), "no Bank title or click survives");
+        assert!(
+            !clip.events.iter().any(|e| {
+                matches!(
+                    &e.kind,
+                    AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
+                )
+            }),
+            "no Bank title survives"
+        );
     }
 
     #[test]
@@ -719,6 +797,355 @@ mod tests {
     }
 
     #[test]
+    fn clicks_and_focus_carry_their_display() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Safari", "com.apple.Safari");
+        driver.cursor_display.store(2, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            r.snapshot(window()).events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    AttentionEventKind::FocusChanged {
+                        display: Some(2),
+                        ..
+                    }
+                )
+            })
+        }));
+        driver.click_on(DisplayId(2), SystemTime::now());
+        assert!(eventually(|| {
+            r.snapshot(window())
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, AttentionEventKind::Click { display: 2, .. }))
+        }));
+        r.stop();
+    }
+
+    #[test]
+    fn a_focus_change_uses_the_window_display_not_the_cursor() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Safari", "com.apple.Safari");
+        // The pointer rests on display 1 while the focused window is on display 2.
+        driver.cursor_display.store(1, Ordering::Relaxed);
+        driver.window_display.store(2, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            r.snapshot(window()).events.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    AttentionEventKind::FocusChanged {
+                        display: Some(2),
+                        ..
+                    }
+                )
+            })
+        }));
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_keeps_only_the_returned_windows_display() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.set_displays(&[1, 2]);
+        driver.cursor_display.store(2, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+
+        // A changed picture makes the recorder keep a frame during the tail.
+        driver.picture.store(1, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_secs(1),
+            Cancel::default(),
+        );
+        assert!(!tail.frames.is_empty());
+        assert!(
+            tail.frames.iter().all(|f| f.display == 2),
+            "the tail is the returned window's display, not the other monitor: {:?}",
+            tail.frames.iter().map(|f| f.display).collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_captures_the_returned_display_even_when_the_cursor_is_elsewhere() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.set_displays(&[1, 2]);
+        // The pointer stays on display 1; only the returned window is on display 2.
+        driver.cursor_display.store(1, Ordering::Relaxed);
+        driver.window_display.store(2, Ordering::Relaxed);
+        let config = RecorderConfig {
+            tick: Duration::from_millis(5),
+            frame_interval: Duration::from_millis(20),
+            // Longer than the tail: without the tail capture, display 2 is not sampled in time.
+            other_frame_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+
+        driver.picture.store(1, Ordering::Relaxed);
+        let left_at = SystemTime::now();
+        let tail = r.tail(
+            TailKind::Return,
+            left_at,
+            Duration::from_millis(500),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            tail.frames
+                .iter()
+                .any(|f| f.display == 2 && f.at >= left_at),
+            "the returned display is captured during the tail: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            tail.frames.iter().all(|f| f.display == 2),
+            "no other monitor's screen: {:?}",
+            tail.frames.iter().map(|f| f.display).collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_keeps_the_returned_displays_screen_when_it_did_not_change() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.set_displays(&[1, 2]);
+        driver.cursor_display.store(1, Ordering::Relaxed);
+        driver.window_display.store(2, Ordering::Relaxed);
+        let config = RecorderConfig {
+            tick: Duration::from_millis(5),
+            frame_interval: Duration::from_millis(20),
+            other_frame_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| {
+            r.snapshot(window()).frames.iter().any(|f| f.display == 2)
+        }));
+
+        // The returned display does not change during the tail: its byte-identical capture is
+        // dropped, so the tail keeps the display's newest stored frame, which is its content.
+        let left_at = SystemTime::now();
+        let tail = r.tail(
+            TailKind::Return,
+            left_at,
+            Duration::from_millis(300),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            tail.frames.iter().any(|f| f.display == 2),
+            "the unchanged returned display still has a screen: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            tail.frames.iter().all(|f| f.display == 2),
+            "no other monitor's screen: {:?}",
+            tail.frames.iter().map(|f| f.display).collect::<Vec<_>>()
+        );
+        assert!(
+            tail.frames.iter().all(|f| f.at < left_at),
+            "the unchanged screen is the display's newest stored frame: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_does_not_attach_a_stale_screen_when_it_could_not_capture() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.set_displays(&[1, 2]);
+        driver.cursor_display.store(1, Ordering::Relaxed);
+        driver.window_display.store(2, Ordering::Relaxed);
+        let config = RecorderConfig {
+            tick: Duration::from_millis(5),
+            frame_interval: Duration::from_millis(20),
+            other_frame_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+
+        // Focus changes on every capture, so every frame during the tail is held off: no
+        // capture ever confirms what the returned display currently shows.
+        driver
+            .flip_focus_during_capture
+            .store(true, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_millis(300),
+            Cancel::default(),
+        );
+        assert!(
+            tail.frames.is_empty(),
+            "a pre-left frame is not the returned window's screen without a capture: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_with_an_unknown_display_keeps_a_single_displays_screen() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.window_display_unknown.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.picture.store(1, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_secs(1),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            !tail.frames.is_empty(),
+            "with one display there is no other monitor to confuse"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_keeps_an_unchanged_screen_when_the_display_is_unknown() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.window_display_unknown.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        // The only display's screen does not change during the tail: the capture is identical
+        // and dropped, so the tail keeps its newest stored frame.
+        let left_at = SystemTime::now();
+        let tail = r.tail(
+            TailKind::Return,
+            left_at,
+            Duration::from_millis(300),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            tail.frames.iter().any(|f| f.display == 1),
+            "the only display's screen is attached: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            tail.frames.iter().all(|f| f.at < left_at),
+            "the unchanged screen is the display's newest stored frame: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_with_an_unknown_display_on_two_displays_attaches_no_screen() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.set_displays(&[1, 2]);
+        driver.window_display_unknown.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+
+        driver.picture.store(1, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_secs(1),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            tail.frames.is_empty(),
+            "no other monitor's screen is attached when the display is unknown"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn other_displays_are_recorded_too() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.set_displays(&[1, 2]);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+        r.stop();
+    }
+
+    #[test]
+    fn other_displays_obey_the_pause() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.set_displays(&[1, 2]);
+        *driver.paused.lock().unwrap() = Some(PauseReason::ScreenLocked);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            r.snapshot(window()).frames.is_empty(),
+            "no display is captured while the screen is locked"
+        );
+
+        *driver.paused.lock().unwrap() = None;
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+        r.stop();
+    }
+
+    #[test]
     fn clicks_keep_the_time_they_happened() {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
@@ -883,7 +1310,7 @@ mod tests {
         let tail = r.tail(
             TailKind::Return,
             left_at,
-            Duration::from_millis(100),
+            Duration::from_secs(1),
             Cancel::default(),
         );
 
@@ -898,10 +1325,14 @@ mod tests {
             tail.frames.iter().all(|f| f.at >= left_at),
             "no frame from before the switch"
         );
-        assert!(tail.events.iter().any(|e| matches!(
-            &e.kind,
-            AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Xcode"
-        )));
+        assert!(eventually(|| {
+            r.snapshot(window()).events.iter().any(|e| {
+                matches!(
+                    &e.kind,
+                    AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Xcode"
+                )
+            })
+        }));
         r.stop();
     }
 

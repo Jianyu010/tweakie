@@ -48,11 +48,14 @@ to start from.
      + `QueryFullProcessImageNameW`; the display name comes from the executable's version resource
      (`FileDescription`, falling back to the file stem); `GetWindowTextW` gives the window title.
      `id` is the executable path (the contract allows this; AUMID is deferred). UWP apps hosted by
-     `ApplicationFrameHost.exe` resolve to the child process. `document_path` stays `None`.
+     `ApplicationFrameHost.exe` resolve to the child process. `display` is the foreground window's
+     monitor (`MonitorFromWindow`), not the cursor's. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
    - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows excluded,
      long edge at most 1568 px, JPEG. See the Windows Graphics Capture section below.
+   - `displays`: **done** — `EnumDisplayMonitors` returns every attached `HMONITOR`; the Recorder
+     captures the display under the cursor at 2 fps and the others at one frame every 2 s (#103).
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
      -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. Password fields, no pattern or no
      selection are `Ok(None)`; the driver never sends Ctrl+C or touches the clipboard.
