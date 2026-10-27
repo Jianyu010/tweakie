@@ -109,6 +109,8 @@ mod tests {
         cursor_display: AtomicU64,
         /// The focused window's display; `0` follows the cursor.
         window_display: AtomicU64,
+        /// The driver cannot tell the focused window's display.
+        window_display_unknown: std::sync::atomic::AtomicBool,
         displays: Mutex<Vec<u64>>,
     }
 
@@ -182,7 +184,8 @@ mod tests {
                 } else {
                     1
                 }),
-                display: Some(self.window_display()),
+                display: (!self.window_display_unknown.load(Ordering::Relaxed))
+                    .then(|| self.window_display()),
                 ..Default::default()
             })
         }
@@ -859,6 +862,30 @@ mod tests {
             tail.frames.iter().all(|f| f.display == 2),
             "the tail is the returned window's display, not the other monitor: {:?}",
             tail.frames.iter().map(|f| f.display).collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_with_an_unknown_display_attaches_no_screen() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.window_display_unknown.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.picture.store(1, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_secs(1),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            tail.frames.is_empty(),
+            "no other monitor's screen is attached when the display is unknown"
         );
         r.stop();
     }

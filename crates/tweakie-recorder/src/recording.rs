@@ -477,7 +477,8 @@ impl Recording {
         }
         // The tail is one window. Keep only the returned window's display: if its screen did not
         // change during the tail, `since` still carries that display's newest frame (it can be
-        // older than `left_at`). Never fall back to another display's image under this label.
+        // older than `left_at`). If the display is unknown, attach no screen rather than another
+        // monitor's image under this label.
         let frames: Vec<Frame> = match returned.as_ref().and_then(|app| app.display) {
             Some(display) => b
                 .frames
@@ -485,12 +486,7 @@ impl Recording {
                 .into_iter()
                 .filter(|frame| frame.display == display.0)
                 .collect(),
-            None => b
-                .frames
-                .since(left_at)
-                .into_iter()
-                .filter(|frame| frame.at >= left_at)
-                .collect(),
+            None => Vec::new(),
         };
         AttentionTail {
             kind,
