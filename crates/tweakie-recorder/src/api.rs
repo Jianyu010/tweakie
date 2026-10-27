@@ -1046,6 +1046,44 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_keeps_an_unchanged_screen_when_the_display_is_unknown() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.window_display_unknown.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        // The only display's screen does not change during the tail: the capture is identical
+        // and dropped, so the tail keeps its newest stored frame.
+        let left_at = SystemTime::now();
+        let tail = r.tail(
+            TailKind::Return,
+            left_at,
+            Duration::from_millis(300),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            tail.frames.iter().any(|f| f.display == 1),
+            "the only display's screen is attached: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            tail.frames.iter().all(|f| f.at < left_at),
+            "the unchanged screen is the display's newest stored frame: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
     fn a_tail_with_an_unknown_display_on_two_displays_attaches_no_screen() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Preview", "com.apple.Preview");

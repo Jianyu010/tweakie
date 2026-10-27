@@ -173,6 +173,15 @@ impl Drop for TailCapture {
     }
 }
 
+/// Whether this tail captured `display` during the tail and found its screen unchanged.
+fn tail_saw_unchanged(b: &Buffer, tail: Option<&TailCapture>, display: u64) -> bool {
+    tail.is_some_and(|tail| {
+        b.tail_displays
+            .iter()
+            .any(|(token, id, unchanged)| *token == tail.token && *id == display && *unchanged)
+    })
+}
+
 /// Notes that this display was captured during a tail and its screen was unchanged, so its
 /// newest stored frame is still what is on screen.
 fn note_unchanged_screen(b: &mut Buffer, display: u64) {
@@ -456,11 +465,18 @@ impl Recording {
         let tail_capture = returned
             .as_ref()
             .and_then(|app| app.display)
+            .map(|display| display.0)
+            .or_else(|| {
+                // The window's display is unknown: with one attached display there is only one
+                // screen it can be, and the tail may still use it if its capture confirms it.
+                let b = lock(&self.buffer);
+                (b.attached.len() == 1).then(|| b.attached[0])
+            })
             .map(|display| {
                 let token = self.next_tail.fetch_add(1, Ordering::Relaxed);
                 lock(&self.buffer)
                     .tail_displays
-                    .push((token, display.0, false));
+                    .push((token, display, false));
                 TailCapture {
                     buffer: self.buffer.clone(),
                     token,
@@ -556,12 +572,7 @@ impl Recording {
                     // but only when this tail actually captured it and saw it unchanged. If
                     // every capture was held off (focus kept moving), the stored frame may be
                     // stale and must not be attached under this label.
-                    let confirmed = tail_capture.as_ref().is_some_and(|tail| {
-                        b.tail_displays.iter().any(|(token, id, unchanged)| {
-                            *token == tail.token && *id == display.0 && *unchanged
-                        })
-                    });
-                    if confirmed {
+                    if tail_saw_unchanged(&b, tail_capture.as_ref(), display.0) {
                         all.into_iter().last().into_iter().collect()
                     } else {
                         Vec::new()
@@ -571,9 +582,8 @@ impl Recording {
                 }
             }
             None => {
-                // With one attached display there is no other monitor to confuse, so keep a
-                // frame captured after the user left. With more than one, the returned display
-                // is unknown: attach nothing.
+                // With one attached display there is no other monitor to confuse. With more
+                // than one, the returned display is unknown: attach nothing.
                 let all: Vec<Frame> = b
                     .frames
                     .since(left_at)
@@ -583,15 +593,30 @@ impl Recording {
                 let mut ids: Vec<u64> = all.iter().map(|frame| frame.display).collect();
                 ids.sort_unstable();
                 ids.dedup();
-                let one_display = if b.attached.is_empty() {
-                    ids.len() == 1
+                let single = if b.attached.len() == 1 {
+                    Some(b.attached[0])
+                } else if b.attached.is_empty() && ids.len() == 1 {
+                    Some(ids[0])
                 } else {
-                    b.attached.len() == 1
+                    None
                 };
-                if one_display && ids.len() == 1 {
-                    all
-                } else {
-                    Vec::new()
+                match single {
+                    // An unchanged screen is not stored again. As on the known-display path,
+                    // use the only display's newest frame when this tail's capture confirmed
+                    // the screen did not change.
+                    Some(display)
+                        if all.is_empty()
+                            && tail_saw_unchanged(&b, tail_capture.as_ref(), display) =>
+                    {
+                        b.frames
+                            .since(left_at)
+                            .into_iter()
+                            .rfind(|frame| frame.display == display)
+                            .into_iter()
+                            .collect()
+                    }
+                    Some(_) if ids.len() == 1 => all,
+                    _ => Vec::new(),
                 }
             }
         };
