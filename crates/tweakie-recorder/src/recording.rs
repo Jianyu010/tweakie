@@ -3,7 +3,7 @@
 //! in-memory buffer; nothing is written anywhere.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -82,7 +82,8 @@ struct Buffer {
     attached: Vec<u64>,
     /// While a tail runs, the returned window's display is captured at the main rate even when
     /// the cursor is on another display: the tail is shorter than the other-display cadence.
-    tail_display: Option<u64>,
+    /// Each entry is `(tail token, display)`, so overlapping tails clear only their own.
+    tail_displays: Vec<(u64, u64)>,
     /// Input from before this moment is dropped: it is when recording started or last came back
     /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
     /// reports late can then never land in a stretch that was not being recorded.
@@ -106,7 +107,7 @@ impl Buffer {
             focus_unknown: false,
             deny: Vec::new(),
             attached: Vec::new(),
-            tail_display: None,
+            tail_displays: Vec::new(),
             active_since: SystemTime::UNIX_EPOCH,
             recording: false,
             notes: Vec::new(),
@@ -141,6 +142,8 @@ pub(crate) struct Recording {
     config: RecorderConfig,
     buffer: Arc<Mutex<Buffer>>,
     state: Mutex<Option<Running>>,
+    /// Hands each tail a token, so overlapping tails clear only their own capture entry.
+    next_tail: AtomicU64,
 }
 
 struct Running {
@@ -153,6 +156,21 @@ fn lock(m: &Mutex<Buffer>) -> MutexGuard<'_, Buffer> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Removes this tail's capture entry from the buffer when the tail ends, by any path (a normal
+/// return, an early one, or a panic).
+struct TailCapture {
+    buffer: Arc<Mutex<Buffer>>,
+    token: u64,
+}
+
+impl Drop for TailCapture {
+    fn drop(&mut self) {
+        lock(&self.buffer)
+            .tail_displays
+            .retain(|(token, _)| *token != self.token);
+    }
+}
+
 impl Recording {
     pub(crate) fn new(driver: Arc<dyn OsDriver>, config: RecorderConfig) -> Self {
         Self {
@@ -160,6 +178,7 @@ impl Recording {
             driver,
             config,
             state: Mutex::new(None),
+            next_tail: AtomicU64::new(0),
         }
     }
 
@@ -211,6 +230,8 @@ impl Recording {
             let mut b = lock(&self.buffer);
             let now = SystemTime::now();
             b.clear();
+            // A tail from an earlier session may still be waiting; its capture entry is stale.
+            b.tail_displays.clear();
             b.recording = true;
             b.active_since = now;
             // A denied app already in front is known before the first tick. Focus it cannot
@@ -307,6 +328,7 @@ impl Recording {
         }
         let mut b = lock(&self.buffer);
         b.clear();
+        b.tail_displays.clear();
         b.paused = None;
         b.blind = false;
         b.notes.clear();
@@ -418,9 +440,18 @@ impl Recording {
         let returned_to = returned.as_ref().and_then(|app| focus_target(app.clone()));
         // The loop captures this display at the main rate while the tail runs, even when the
         // pointer stayed on another display: a short tail would otherwise miss its only screen.
-        if let Some(display) = returned.as_ref().and_then(|app| app.display) {
-            lock(&self.buffer).tail_display = Some(display.0);
-        }
+        // The guard removes only this tail's entry when it ends, so overlapping tails keep theirs.
+        let _tail_capture = returned
+            .as_ref()
+            .and_then(|app| app.display)
+            .map(|display| {
+                let token = self.next_tail.fetch_add(1, Ordering::Relaxed);
+                lock(&self.buffer).tail_displays.push((token, display.0));
+                TailCapture {
+                    buffer: self.buffer.clone(),
+                    token,
+                }
+            });
 
         // The Recorder loop keeps capturing; this only waits for the tail to be long enough.
         let started = Instant::now();
@@ -446,7 +477,6 @@ impl Recording {
             let left = length.saturating_sub(started.elapsed());
             std::thread::sleep(TAIL_POLL.min(left));
         }
-        lock(&self.buffer).tail_display = None;
 
         if !self.is_running() {
             issues.push(Issue::new(IssueKind::Unsupported, "recent activity is off"));
@@ -494,12 +524,27 @@ impl Recording {
         // was not re-sampled during a short tail. If the display is unknown, attach no screen
         // rather than another monitor's image under this label.
         let frames: Vec<Frame> = match returned.as_ref().and_then(|app| app.display) {
-            Some(display) => b
-                .frames
-                .since(left_at)
-                .into_iter()
-                .filter(|frame| frame.display == display.0 && frame.at >= left_at)
-                .collect(),
+            Some(display) => {
+                let all: Vec<Frame> = b
+                    .frames
+                    .since(left_at)
+                    .into_iter()
+                    .filter(|frame| frame.display == display.0)
+                    .collect();
+                let after: Vec<Frame> = all
+                    .iter()
+                    .filter(|frame| frame.at >= left_at)
+                    .cloned()
+                    .collect();
+                if after.is_empty() {
+                    // An unchanged screen after `left_at` is not stored again (the capture is
+                    // byte-identical), so the display's newest frame is what is on screen now.
+                    // Tweakie's own panel is never buffered, so it cannot be that.
+                    all.into_iter().last().into_iter().collect()
+                } else {
+                    after
+                }
+            }
             None => {
                 // With one attached display there is no other monitor to confuse, so keep a
                 // frame captured after the user left. With more than one, the returned display
@@ -700,12 +745,12 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             // main capture was held off, so are they: a paused or just-moved screen is not
             // materialized on any display. A display a running tail waits for is captured at
             // the main rate instead: the tail is shorter than the other-display cadence.
-            let tail_display = lock(buffer).tail_display;
+            let tail_displays = lock(buffer).tail_displays.clone();
             if let Some(main) = main_display
                 && !hold_off
             {
                 for display in &displays {
-                    let tailed = tail_display == Some(display.0);
+                    let tailed = tail_displays.iter().any(|(_, id)| *id == display.0);
                     if display.0 == main
                         || (!tailed
                             && next_other

@@ -916,21 +916,55 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_does_not_use_a_pre_left_frame() {
+    fn a_tail_keeps_the_returned_displays_screen_when_it_did_not_change() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Preview", "com.apple.Preview");
-        let r = Recorder::with_config(driver.clone(), fast());
+        driver.set_displays(&[1, 2]);
+        driver.cursor_display.store(1, Ordering::Relaxed);
+        driver.window_display.store(2, Ordering::Relaxed);
+        let config = RecorderConfig {
+            tick: Duration::from_millis(5),
+            frame_interval: Duration::from_millis(20),
+            other_frame_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
         r.start();
-        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        assert!(eventually(|| {
+            r.snapshot(window()).frames.iter().any(|f| f.display == 2)
+        }));
 
-        // No new frame during the tail: the pre-switch frame is not the screen the user went to.
+        // The returned display does not change during the tail: its byte-identical capture is
+        // dropped, so the tail keeps the display's newest stored frame, which is its content.
+        let left_at = SystemTime::now();
         let tail = r.tail(
             TailKind::Return,
-            SystemTime::now(),
-            Duration::from_millis(100),
+            left_at,
+            Duration::from_millis(300),
             Cancel::default(),
         );
-        assert!(tail.frames.is_empty());
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            tail.frames.iter().any(|f| f.display == 2),
+            "the unchanged returned display still has a screen: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            tail.frames.iter().all(|f| f.display == 2),
+            "no other monitor's screen: {:?}",
+            tail.frames.iter().map(|f| f.display).collect::<Vec<_>>()
+        );
+        assert!(
+            tail.frames.iter().all(|f| f.at < left_at),
+            "the unchanged screen is the display's newest stored frame: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
         r.stop();
     }
 

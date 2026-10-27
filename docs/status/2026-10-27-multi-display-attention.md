@@ -6,8 +6,10 @@
   across monitors no longer attaches the other monitor. Timeline lines and earlier-screen labels name
   the display only when more than one is in play. Focus changes use the focused window's display
   from the driver (not the cursor; on macOS the cursor is only a fallback without Accessibility),
-  and a tail keeps only frames of the returned window's display captured after `left_at`; when
-  that display is unknown it keeps a screen only if one display is attached. `AttentionClip`
+  and a tail captures the returned window's display at the main rate while it runs, so a returned
+  window away from the cursor still gets a screen; it keeps that display's frames captured after
+  `left_at`, or its newest frame when the screen did not change, and when that display is unknown
+  it keeps a screen only if one display is attached. `AttentionClip`
   carries the attached display list, so old events from an unplugged monitor do not add labels or
   break the single-display fallback. Earlier screens never fall back across displays, and moving a
   window between monitors updates its focus event. Unplugging a display drops its buffered frames. The deny list still applies to the frontmost app; a denied app left open on another
