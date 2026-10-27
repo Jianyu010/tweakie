@@ -4361,6 +4361,7 @@ dependencies = [
  "tweakie-common",
  "tweakie-contracts",
  "tweakie-driver",
+ "tweakie-hunter",
  "tweakie-recorder",
  "tweakie-store",
 ]
