@@ -390,11 +390,14 @@ mod tests {
                 label: "before switching to SecretBank".into(),
                 jpeg: vec![0xBE, 0xEF],
             }],
-            return_tail: Some(tail),
-            post_tail: Some(post),
             ..Default::default()
         });
         let run = s.begin("What is this?").unwrap().0;
+        // Attach after `begin`, as the real flow does: `reset`/`begin` clear tails, so a tail
+        // put on the packet before them would never reach `finish` and the assertions below
+        // would pass without testing anything.
+        assert!(s.attach_tail(run, tail));
+        assert!(s.attach_tail(run, post));
         s.apply(run, AgentOutput::Text("A statement.".into()));
         let saved = s.finish(run).unwrap();
 
@@ -415,17 +418,20 @@ mod tests {
         }
 
         // The same for the file the app writes: attention and tails are memory only.
+        let unique = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "tweakie-history-{}-{}.json",
-            std::process::id(),
-            line!()
+            "tweakie-history-{}-{unique}.json",
+            std::process::id()
         ));
         let mut store = ConversationStore::open(&path);
         store.save(&saved).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
+        // Remove before asserting, so a failure never leaves the synthetic history behind. The
+        // store holds no open handle, but dropping it first keeps the delete valid on Windows.
+        drop(store);
+        std::fs::remove_file(&path).unwrap();
         for secret in ["SecretBank", "Statement", "Account number", "jpeg"] {
             assert!(!raw.contains(secret), "{secret} leaked to disk: {raw}");
         }
-        let _ = std::fs::remove_file(&path);
     }
 }

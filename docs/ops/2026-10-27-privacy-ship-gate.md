@@ -13,7 +13,7 @@ the named platform. Anything unchecked here blocks a release, not a merge.
 | Promise | Test | Manual |
 |---|---|---|
 | Off until the user turns it on; stopping forgets everything | `tweakie-recorder`: `off_by_default_and_says_so`, `stop_forgets_everything` | Toggle the tray switch and check the ● indicator |
-| The lock screen clears the buffer and records nothing | `tweakie-recorder`: `a_locked_screen_clears_the_buffer_and_records_nothing`, `a_snapshot_asks_about_a_pause_itself`; `tweakie-driver-windows`: `pause::tests::everything_but_an_explicit_unlock_pauses`, `the_session_state_can_be_read`, `a_missing_session_record_is_an_error` | Windows: run `cargo run -p tweakie-probe -- --attention 15`, Win+L, wait, unlock; the clip has no frame/event from the locked stretch |
+| The lock screen clears the buffer and records nothing | `tweakie-recorder`: `a_locked_screen_clears_the_buffer_and_records_nothing`, `a_snapshot_asks_about_a_pause_itself`; `tweakie-driver-windows`: `pause::tests::everything_but_an_explicit_unlock_pauses`, `a_missing_session_record_is_an_error`, and the live `the_session_state_can_be_read` (`-- --ignored`) | Windows: run `cargo run -p tweakie-probe -- --attention 15`, Win+L, wait, unlock; the clip has no frame/event from the locked stretch |
 | Secure Input (macOS) clears the buffer and records nothing | `tweakie-recorder`: `a_pause_clears_the_buffer_and_records_nothing`; UC-005 `paused-password` | macOS: the UC-005 fixture, live |
 | A pause that begins during a capture drops that frame | `tweakie-recorder`: `a_frame_taken_as_a_pause_begins_is_dropped`, `a_late_click_from_a_pause_is_dropped` |  |
 | An unreadable pause state fails closed | `tweakie-recorder`: `a_pause_check_that_fails_records_nothing`, `missing_driver_pieces_become_issues` |  |
@@ -31,6 +31,7 @@ Run the automated gate with:
 ```bash
 cargo test -p tweakie-recorder
 cargo test -p tweakie-driver-windows          # Windows only; the crate is empty elsewhere
+cargo test -p tweakie-driver-windows the_session_state_can_be_read -- --ignored
 cargo test -p tweakie-contracts
 cargo test -p tweakie-runtime
 cargo test -p tweakie-app
