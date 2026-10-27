@@ -487,12 +487,15 @@ fn normalize_denied_apps(apps: Vec<String>, previous: &[String]) -> Result<Vec<S
         if app.is_empty() {
             continue;
         }
-        if app.chars().count() > MAX_DENIED_APP_CHARS {
+        let key = app.to_lowercase();
+        // A hand-edited over-long entry is kept at load; let it pass here so it does not block
+        // removing or adding a different app. Only a newly introduced over-long entry is refused.
+        let already = previous.iter().any(|seen| seen.to_lowercase() == key);
+        if !already && app.chars().count() > MAX_DENIED_APP_CHARS {
             return Err(format!(
                 "Entry is longer than {MAX_DENIED_APP_CHARS} characters."
             ));
         }
-        let key = app.to_lowercase();
         if out.iter().any(|seen| seen.to_lowercase() == key) {
             continue;
         }
@@ -587,6 +590,17 @@ mod tests {
 
         let too_many: Vec<String> = (0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")).collect();
         assert!(normalize_denied_apps(too_many, &[]).is_err());
+    }
+
+    #[test]
+    fn a_stored_over_long_entry_does_not_block_other_edits() {
+        let long = "x".repeat(MAX_DENIED_APP_CHARS + 1);
+        let previous = vec![long.clone(), "Mail".into()];
+        let edited = vec![long, "Mail".into(), "Bank".into()];
+        assert!(normalize_denied_apps(edited, &previous).is_ok());
+
+        let new_long = "y".repeat(MAX_DENIED_APP_CHARS + 1);
+        assert!(normalize_denied_apps(vec![new_long], &[]).is_err());
     }
 
     #[test]
