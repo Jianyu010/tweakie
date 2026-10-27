@@ -6,7 +6,9 @@
   across monitors no longer attaches the other monitor. Timeline lines and earlier-screen labels name
   the display only when more than one is in play. Focus changes use the focused window's display
   from the driver (not the cursor; on macOS the cursor is only a fallback without Accessibility),
-  and a tail keeps only the returned window's display; when that display is unknown it carries no
-  screen rather than another monitor's. Unplugging a display drops its buffered frames. The deny list still applies to the frontmost app; a denied app left open on another
+  and a tail keeps only the returned window's display; when that display is unknown it keeps the
+  screen only if the clip has one display, otherwise it carries none rather than another
+  monitor's. Earlier screens never fall back across displays, and moving a window between
+  monitors updates its focus event. Unplugging a display drops its buffered frames. The deny list still applies to the frontmost app; a denied app left open on another
   display can appear in that display's frames. UC-010 `across-displays` documents the manual
   two-monitor check.

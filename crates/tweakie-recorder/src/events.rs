@@ -58,14 +58,14 @@ impl EventTrack {
             };
             if same_app && same_window {
                 let title_filled = window_title.is_some() && last_title.is_none();
-                let display_filled = display.is_some() && last_display.is_none();
+                let display_changed = display.is_some() && display != *last_display;
                 if title_filled {
                     *last_title = window_title.clone();
                 }
-                if display_filled {
+                if display_changed {
                     *last_display = display;
                 }
-                if (title_filled || display_filled)
+                if (title_filled || display_changed)
                     && let Some(AttentionEventKind::FocusChanged {
                         display: event_display,
                         window_title: event_title,
@@ -80,7 +80,7 @@ impl EventTrack {
                     if title_filled {
                         *event_title = window_title;
                     }
-                    if display_filled {
+                    if display_changed {
                         *event_display = display;
                     }
                 }
@@ -216,6 +216,25 @@ mod tests {
         assert!(
             track.focus(t(4), Some("Finder".into()), None, None),
             "another app counts"
+        );
+    }
+
+    #[test]
+    fn a_window_moved_between_displays_updates_its_focus_event() {
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        assert!(track.focus(t(1), Some("Safari".into()), Some("Paper".into()), Some(1)));
+        assert!(
+            !track.focus(t(2), Some("Safari".into()), Some("Paper".into()), Some(2)),
+            "moving a window is not a focus change"
+        );
+        let last = track.since(t(0)).pop().expect("the focus event");
+        assert_eq!(
+            last.kind,
+            AttentionEventKind::FocusChanged {
+                display: Some(2),
+                app: Some("Safari".into()),
+                window_title: Some("Paper".into()),
+            }
         );
     }
 

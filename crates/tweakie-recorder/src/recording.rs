@@ -486,7 +486,15 @@ impl Recording {
                 .into_iter()
                 .filter(|frame| frame.display == display.0)
                 .collect(),
-            None => Vec::new(),
+            None => {
+                // With one display there is no other monitor to confuse, so keep its screen.
+                // With more than one, the returned display is unknown: attach nothing.
+                let all = b.frames.since(left_at);
+                let mut ids: Vec<u64> = all.iter().map(|frame| frame.display).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.len() == 1 { all } else { Vec::new() }
+            }
         };
         AttentionTail {
             kind,

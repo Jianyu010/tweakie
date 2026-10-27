@@ -867,13 +867,41 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_with_an_unknown_display_attaches_no_screen() {
+    fn a_tail_with_an_unknown_display_keeps_a_single_displays_screen() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Preview", "com.apple.Preview");
         driver.window_display_unknown.store(true, Ordering::Relaxed);
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.picture.store(1, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_secs(1),
+            Cancel::default(),
+        );
+        assert!(tail.returned_to.is_some(), "the window is still named");
+        assert!(
+            !tail.frames.is_empty(),
+            "with one display there is no other monitor to confuse"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_with_an_unknown_display_on_two_displays_attaches_no_screen() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.set_displays(&[1, 2]);
+        driver.window_display_unknown.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
 
         driver.picture.store(1, Ordering::Relaxed);
         let tail = r.tail(

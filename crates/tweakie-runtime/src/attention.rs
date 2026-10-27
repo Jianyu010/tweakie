@@ -206,8 +206,15 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
         // The previous focus change's display is where the user was before this switch. A click
         // on another monitor may be the newest frame, but it is not the screen they left.
         let left_on = previous.and_then(focus_display);
-        let frame = newest_before(clip, switch.at, since, left_on)
-            .or_else(|| newest_before(clip, switch.at, since, None));
+        let frame = left_on
+            .and_then(|display| newest_before(clip, switch.at, since, Some(display)))
+            .or_else(|| {
+                // With one display there is no other monitor to confuse. With more, an unknown
+                // or frameless display must attach nothing rather than the screen moved to.
+                (displays.ids.len() == 1)
+                    .then(|| newest_before(clip, switch.at, since, displays.ids.first().copied()))
+                    .flatten()
+            });
         let Some(frame) = frame else {
             continue;
         };
@@ -383,6 +390,21 @@ mod tests {
             "{:?}",
             packet.recent_activity
         );
+    }
+
+    #[test]
+    fn a_cross_display_switch_without_a_previous_display_attaches_nothing() {
+        // No focus event before the switch (recording just started, or the event aged out): the
+        // newest frame is on the destination display, so it must not be used as the earlier one.
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus_on(8, 2, "Xcode", "main.rs")],
+            frames: vec![frame_on(1, 1, 1), frame_on(7, 2, 2)],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+        assert!(packet.earlier_frames.is_empty());
     }
 
     #[test]
