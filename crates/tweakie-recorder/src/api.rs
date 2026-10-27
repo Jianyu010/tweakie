@@ -867,6 +867,25 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_does_not_use_a_pre_left_frame() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        // No new frame during the tail: the pre-switch frame is not the screen the user went to.
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_millis(100),
+            Cancel::default(),
+        );
+        assert!(tail.frames.is_empty());
+        r.stop();
+    }
+
+    #[test]
     fn a_tail_with_an_unknown_display_keeps_a_single_displays_screen() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Preview", "com.apple.Preview");

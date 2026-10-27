@@ -475,16 +475,16 @@ impl Recording {
                 issues,
             };
         }
-        // The tail is one window. Keep only the returned window's display: if its screen did not
-        // change during the tail, `since` still carries that display's newest frame (it can be
-        // older than `left_at`). If the display is unknown, attach no screen rather than another
-        // monitor's image under this label.
+        // The tail is one window. Keep only frames of the returned window's display captured
+        // after `left_at`; a pre-switch frame may show another window on a display that simply
+        // was not re-sampled during a short tail. If the display is unknown, attach no screen
+        // rather than another monitor's image under this label.
         let frames: Vec<Frame> = match returned.as_ref().and_then(|app| app.display) {
             Some(display) => b
                 .frames
                 .since(left_at)
                 .into_iter()
-                .filter(|frame| frame.display == display.0)
+                .filter(|frame| frame.display == display.0 && frame.at >= left_at)
                 .collect(),
             None => {
                 // With one display there is no other monitor to confuse, so keep its screen.
