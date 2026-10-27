@@ -121,7 +121,7 @@ pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
     // The used key carries the display: one tick's captures share a timestamp across displays.
     raw.sort_by_key(|r| Reverse(r.start));
     let mut used: Vec<(u64, SystemTime)> = Vec::new();
-    let mut picked: Vec<(Raw, Frame)> = Vec::new();
+    let mut picked: Vec<(Raw, &Frame)> = Vec::new();
     for r in raw {
         let Some(frame) = r.screen(clip, &ids) else {
             continue;
@@ -136,7 +136,7 @@ pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
     // The dwelled-on visits win, newest first among equal dwells; at most MAX_FRAMES leave.
     picked.sort_by_key(|(r, _)| (Reverse(r.dwell()), Reverse(r.start)));
     picked.truncate(MAX_FRAMES);
-    // Output oldest first.
+    // Output oldest first. Only now are the surviving screens cloned out of the clip.
     picked.sort_by_key(|(r, _)| r.start);
     picked
         .into_iter()
@@ -150,7 +150,7 @@ pub fn visits(clip: &AttentionClip) -> Vec<Visit> {
                 switched_to: r.switched_to,
                 ended_at: r.ended_at,
                 implicit: r.implicit,
-                frame,
+                frame: frame.clone(),
             }
         })
         .collect()
@@ -177,7 +177,7 @@ impl Raw {
     /// The visit's screen: the newest frame of its display between its bounds. A visit whose
     /// display is unknown has a screen only when a single display is in play — then that
     /// display is the only place the window can have been.
-    fn screen(&self, clip: &AttentionClip, ids: &[u64]) -> Option<Frame> {
+    fn screen<'a>(&self, clip: &'a AttentionClip, ids: &[u64]) -> Option<&'a Frame> {
         let display = self.display.or_else(|| (ids.len() == 1).then(|| ids[0]))?;
         clip.frames
             .iter()
@@ -188,7 +188,6 @@ impl Raw {
                     && self.display_since.is_none_or(|moved_at| f.at >= moved_at)
             })
             .max_by_key(|f| f.at)
-            .cloned()
     }
 }
 
@@ -356,16 +355,17 @@ mod tests {
 
     #[test]
     fn a_visit_without_a_screen_never_wastes_a_cap_slot() {
-        // Seven completed visits would fill the cap, but the top-ranked one is on an unplugged
-        // display whose frames are gone: the six that can show a screen all leave the buffer.
+        // Seven completed visits would fill the cap, and the top-ranked one (a 40 s dwell) is on
+        // an unplugged display whose frames are gone. Ranking before resolving would keep it and
+        // drop one visit that can show a screen; resolving first does not.
         let mut events = vec![focus_on(0, 2, "Gone")];
         let mut frames = Vec::new();
-        for n in 1..=7u64 {
+        for n in 4..=10u64 {
             events.push(focus(10 * n, "Here"));
-            frames.push(frame(10 * n + 1, n as u8));
+            frames.push(frame(10 * n + 1, (n - 3) as u8));
         }
         let clip = AttentionClip {
-            hotkey_at: Some(t(80)),
+            hotkey_at: Some(t(120)),
             events,
             frames,
             displays: vec![1],
