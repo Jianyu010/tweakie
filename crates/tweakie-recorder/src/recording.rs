@@ -644,13 +644,19 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 include_cursor: false,
             };
             let capture_started = SystemTime::now();
+            // Set when the main capture found a focus move or a pause: the screens of other
+            // displays are not worth taking this tick either.
+            let mut hold_off = false;
             match driver.screenshot(&request) {
                 // A frame taken while focus moved may show the next window: dropped, so it is
                 // never picked as the screen before that switch.
-                Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
+                Ok(_) if front.is_some() && moved(driver, front.as_ref()) => hold_off = true,
                 // A pause that began during the capture: the frame may show the password field
                 // or the lock screen, so it is dropped with everything else.
-                Ok(_) if check_pause(driver, buffer, SystemTime::now()) => last_frame = None,
+                Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
+                    last_frame = None;
+                    hold_off = true;
+                }
                 Ok(shot) => {
                     main_display = Some(shot.display.0);
                     let frame = Frame {
@@ -680,8 +686,12 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
             }
 
             // Other displays get a frame at most once every `other_frame_interval` (ADR-0003:
-            // 2 s). The display under the cursor is the main one and is captured above.
-            if let Some(main) = main_display {
+            // 2 s). The display under the cursor is the main one and is captured above. When the
+            // main capture was held off, so are they: a paused or just-moved screen is not
+            // materialized on any display.
+            if let Some(main) = main_display
+                && !hold_off
+            {
                 for display in &displays {
                     if display.0 == main
                         || next_other
