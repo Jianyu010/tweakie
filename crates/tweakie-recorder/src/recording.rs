@@ -82,8 +82,10 @@ struct Buffer {
     attached: Vec<u64>,
     /// While a tail runs, the returned window's display is captured at the main rate even when
     /// the cursor is on another display: the tail is shorter than the other-display cadence.
-    /// Each entry is `(tail token, display)`, so overlapping tails clear only their own.
-    tail_displays: Vec<(u64, u64)>,
+    /// Each entry is `(tail token, display, saw unchanged screen)`, so overlapping tails clear
+    /// only their own, and a tail uses a pre-`left_at` frame only when its own capture confirmed
+    /// the screen did not change.
+    tail_displays: Vec<(u64, u64, bool)>,
     /// Input from before this moment is dropped: it is when recording started or last came back
     /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
     /// reports late can then never land in a stretch that was not being recorded.
@@ -167,7 +169,17 @@ impl Drop for TailCapture {
     fn drop(&mut self) {
         lock(&self.buffer)
             .tail_displays
-            .retain(|(token, _)| *token != self.token);
+            .retain(|(token, _, _)| *token != self.token);
+    }
+}
+
+/// Notes that this display was captured during a tail and its screen was unchanged, so its
+/// newest stored frame is still what is on screen.
+fn note_unchanged_screen(b: &mut Buffer, display: u64) {
+    for (_, id, unchanged) in &mut b.tail_displays {
+        if *id == display {
+            *unchanged = true;
+        }
     }
 }
 
@@ -441,12 +453,14 @@ impl Recording {
         // The loop captures this display at the main rate while the tail runs, even when the
         // pointer stayed on another display: a short tail would otherwise miss its only screen.
         // The guard removes only this tail's entry when it ends, so overlapping tails keep theirs.
-        let _tail_capture = returned
+        let tail_capture = returned
             .as_ref()
             .and_then(|app| app.display)
             .map(|display| {
                 let token = self.next_tail.fetch_add(1, Ordering::Relaxed);
-                lock(&self.buffer).tail_displays.push((token, display.0));
+                lock(&self.buffer)
+                    .tail_displays
+                    .push((token, display.0, false));
                 TailCapture {
                     buffer: self.buffer.clone(),
                     token,
@@ -538,9 +552,20 @@ impl Recording {
                     .collect();
                 if after.is_empty() {
                     // An unchanged screen after `left_at` is not stored again (the capture is
-                    // byte-identical), so the display's newest frame is what is on screen now.
-                    // Tweakie's own panel is never buffered, so it cannot be that.
-                    all.into_iter().last().into_iter().collect()
+                    // byte-identical), so the display's newest frame is what is on screen now --
+                    // but only when this tail actually captured it and saw it unchanged. If
+                    // every capture was held off (focus kept moving), the stored frame may be
+                    // stale and must not be attached under this label.
+                    let confirmed = tail_capture.as_ref().is_some_and(|tail| {
+                        b.tail_displays.iter().any(|(token, id, unchanged)| {
+                            *token == tail.token && *id == display.0 && *unchanged
+                        })
+                    });
+                    if confirmed {
+                        all.into_iter().last().into_iter().collect()
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     after
                 }
@@ -714,10 +739,11 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 }
                 Ok(shot) => {
                     main_display = Some(shot.display.0);
+                    let shot_display = shot.display.0;
                     let frame = Frame {
                         // Stamped once the capture is done: it shows the screen up to then.
                         at: SystemTime::now(),
-                        display: shot.display.0,
+                        display: shot_display,
                         tier: FrameTier::Dense,
                         jpeg: shot.jpeg,
                         cursor_crop: None,
@@ -733,7 +759,11 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                         && !b.focus_unknown
                         && capture_started >= b.active_since
                     {
-                        b.frames.push(frame);
+                        if !b.frames.push(frame) {
+                            // The display's screen did not change: a tail may safely use its
+                            // newest stored frame.
+                            note_unchanged_screen(&mut b, shot_display);
+                        }
                         b.note("frames", None);
                     }
                 }
@@ -750,7 +780,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 && !hold_off
             {
                 for display in &displays {
-                    let tailed = tail_displays.iter().any(|(_, id)| *id == display.0);
+                    let tailed = tail_displays.iter().any(|(_, id, _)| *id == display.0);
                     if display.0 == main
                         || (!tailed
                             && next_other
@@ -773,9 +803,10 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                             break;
                         }
                         Ok(shot) => {
+                            let shot_display = shot.display.0;
                             let frame = Frame {
                                 at: SystemTime::now(),
-                                display: shot.display.0,
+                                display: shot_display,
                                 tier: FrameTier::Dense,
                                 jpeg: shot.jpeg,
                                 cursor_crop: None,
@@ -786,7 +817,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                                 && !b.focus_unknown
                                 && capture_started >= b.active_since
                             {
-                                b.frames.push(frame);
+                                if !b.frames.push(frame) {
+                                    note_unchanged_screen(&mut b, shot_display);
+                                }
                                 b.note("frames", None);
                             }
                         }

@@ -99,6 +99,9 @@ mod tests {
         focus_fails: std::sync::atomic::AtomicBool,
         /// The next capture happens while the user switches to this app.
         switch_during_capture: Mutex<Option<String>>,
+        /// Every capture happens while the user switches to another app, so all frames are
+        /// held off as focus moves.
+        flip_focus_during_capture: std::sync::atomic::AtomicBool,
         /// The next capture happens while this pause begins.
         pause_during_capture: Mutex<Option<PauseReason>>,
         captures: std::sync::atomic::AtomicUsize,
@@ -209,6 +212,14 @@ mod tests {
             );
             if let Some(app) = self.switch_during_capture.lock().unwrap().take() {
                 *self.app.lock().unwrap() = app;
+            }
+            if self.flip_focus_during_capture.load(Ordering::Relaxed) {
+                let mut app = self.app.lock().unwrap();
+                *app = if app.as_str() == "Preview" {
+                    "Writer".into()
+                } else {
+                    "Preview".into()
+                };
             }
             if let Some(reason) = self.pause_during_capture.lock().unwrap().take() {
                 *self.paused.lock().unwrap() = Some(reason);
@@ -960,6 +971,48 @@ mod tests {
         assert!(
             tail.frames.iter().all(|f| f.at < left_at),
             "the unchanged screen is the display's newest stored frame: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| (f.display, f.at))
+                .collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_does_not_attach_a_stale_screen_when_it_could_not_capture() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        driver.set_displays(&[1, 2]);
+        driver.cursor_display.store(1, Ordering::Relaxed);
+        driver.window_display.store(2, Ordering::Relaxed);
+        let config = RecorderConfig {
+            tick: Duration::from_millis(5),
+            frame_interval: Duration::from_millis(20),
+            other_frame_interval: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 1) && clip.frames.iter().any(|f| f.display == 2)
+        }));
+
+        // Focus changes on every capture, so every frame during the tail is held off: no
+        // capture ever confirms what the returned display currently shows.
+        driver
+            .flip_focus_during_capture
+            .store(true, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_millis(300),
+            Cancel::default(),
+        );
+        assert!(
+            tail.frames.is_empty(),
+            "a pre-left frame is not the returned window's screen without a capture: {:?}",
             tail.frames
                 .iter()
                 .map(|f| (f.display, f.at))
