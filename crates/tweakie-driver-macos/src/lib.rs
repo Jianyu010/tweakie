@@ -13,6 +13,7 @@ mod browser;
 mod hotkey;
 mod input;
 mod keychain;
+mod proxy;
 mod screen;
 
 use objc2::rc::autoreleasepool;
@@ -24,8 +25,8 @@ use objc2_foundation::{NSString, NSURL};
 use tweakie_driver::{
     CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
     InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
-    PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest, UiNode, UiTreeRequest,
-    WatchId,
+    PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode,
+    UiTreeRequest, WatchId,
 };
 
 #[derive(Debug, Default)]
@@ -217,6 +218,11 @@ impl OsDriver for MacDriver {
 
     fn capture_pause(&self) -> Result<Option<PauseReason>> {
         input::pause()
+    }
+
+    // CFNetworkCopySystemProxySettings, the dictionary `scutil --proxy` prints.
+    fn system_proxy(&self) -> Result<SystemProxy> {
+        proxy::system_proxy()
     }
 }
 

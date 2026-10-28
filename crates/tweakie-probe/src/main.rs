@@ -78,6 +78,13 @@ fn main() -> ExitCode {
     for p in driver.permissions() {
         println!("permission: {:?} = {:?}", p.permission, p.state);
     }
+    match driver.system_proxy() {
+        Ok(proxy) => println!(
+            "system proxy: https {:?}, http {:?}",
+            proxy.https, proxy.http
+        ),
+        Err(error) => println!("note: {error}"),
+    }
 
     // Kept alive past the packet capture by default, as an ask does: the Recorder's own captures
     // then run beside the packet's, which is the condition #149 happened in.

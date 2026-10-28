@@ -52,6 +52,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     // `begin` accepted the question: a second submit while one is running must not cancel the
     // first one's tail.
     state.cancel_return_tail();
+    state.refresh_proxy();
     let Some(provider) = lock(&state.provider).clone() else {
         lock(&state.session).fail(run, AgentError::NotConfigured.to_string());
         return emit_panel(&app);
