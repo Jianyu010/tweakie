@@ -341,13 +341,22 @@ async fn run(mut cmd: Command, input: Vec<u8>, sink: Sink) -> Result<(), AgentEr
             Some(stream::Event::ToolUse(name)) => sink.status(stream::status_for_tool(&name)),
             // A new turn after a tool call: keep its text apart from earlier text.
             Some(stream::Event::MessageStart) => needs_separator = streamed_text,
-            Some(stream::Event::Result { text, is_error }) => {
+            Some(stream::Event::Result {
+                text,
+                is_error,
+                usage,
+            }) => {
                 if is_error {
                     return Err(AgentError::Api(text));
                 }
                 if !streamed_text {
                     sink.text(text);
                     streamed_text = true;
+                }
+                // Usage comes once, after the last text: when the answer was only in `result`,
+                // that text was just sent.
+                if let Some((input, output)) = usage {
+                    sink.usage(input, output);
                 }
             }
             Some(stream::Event::Other) | None => {}
@@ -378,7 +387,11 @@ pub(crate) mod stream {
         Text(String),
         ToolUse(String),
         MessageStart,
-        Result { text: String, is_error: bool },
+        Result {
+            text: String,
+            is_error: bool,
+            usage: Option<(u64, u64)>,
+        },
         Other,
     }
 
@@ -397,6 +410,14 @@ pub(crate) mod stream {
         event: Option<StreamEvent>,
         result: Option<String>,
         is_error: Option<bool>,
+        usage: Option<Usage>,
+    }
+
+    /// The `result` event's cost, when the CLI reports it.
+    #[derive(Deserialize)]
+    struct Usage {
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
     }
 
     #[derive(Deserialize)]
@@ -450,6 +471,9 @@ pub(crate) mod stream {
             "result" => Event::Result {
                 text: parsed.result.unwrap_or_default(),
                 is_error: parsed.is_error.unwrap_or(false),
+                usage: parsed
+                    .usage
+                    .and_then(|u| Some((u.input_tokens?, u.output_tokens?))),
             },
             _ => Event::Other,
         })
@@ -490,7 +514,21 @@ mod tests {
             parse(line),
             Some(Event::Result {
                 text: "Failed to authenticate".into(),
-                is_error: true
+                is_error: true,
+                usage: None,
+            })
+        );
+    }
+
+    #[test]
+    fn result_usage_is_reported_when_the_cli_gives_it() {
+        let line = r#"{"type":"result","subtype":"success","result":"Hi","usage":{"input_tokens":1200,"output_tokens":34}}"#;
+        assert_eq!(
+            parse(line),
+            Some(Event::Result {
+                text: "Hi".into(),
+                is_error: false,
+                usage: Some((1200, 34)),
             })
         );
     }

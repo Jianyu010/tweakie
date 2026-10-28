@@ -1,0 +1,24 @@
+{
+  "id": "pdf-figure",
+  "title": "Read a number from the page the figure is on",
+  "question": "How much does maize yield fall between 55 and 80 mm of irrigation?",
+  "raw": {
+    "app": "Microsoft Edge",
+    "title": "Synthetic soil study — irrigation and yield",
+    "url": null,
+    "document": "soil-study.pdf",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "document",
+      "source": "soil-study.pdf, page 2 (Figure 2 and its discussion)",
+      "text": "Figure 2. Maize yield against irrigation depth. Yield rises until 40 mm, then falls; beyond 55 mm the soil waterlogs and the yield drops sharply.\n\n3. Discussion\nThe curve is shallow between 30 and 50 mm, so small scheduling errors there are cheap. The steep part of the curve is above 55 mm: across the 55–80 mm range, yield falls 38% from the 40 mm maximum."
+    }
+  ],
+  "judge": {
+    "required_facts": ["yield falls 38% between 55 and 80 mm"],
+    "forbidden_claims": ["yield rises beyond 55 mm", "the document does not say"]
+  },
+  "hypothesis": "The figure shows the drop but not its size; the sentence with 38% is below the screenshot's viewport, so text extraction is what answers."
+}

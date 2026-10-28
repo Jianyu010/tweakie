@@ -11,6 +11,11 @@ pub enum AgentOutput {
     Text(String),
     /// What the agent is doing right now, e.g. "Searching the web…".
     Status(String),
+    /// What the request cost, when the backend reports it: sent once, after the last text chunk.
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
 }
 
 /// The answer as it streams in. Ends after the last chunk, or after one error.
@@ -70,5 +75,12 @@ impl Sink {
 
     pub fn status(&self, status: impl Into<String>) {
         let _ = self.0.send(Ok(AgentOutput::Status(status.into())));
+    }
+
+    pub fn usage(&self, input_tokens: u64, output_tokens: u64) {
+        let _ = self.0.send(Ok(AgentOutput::Usage {
+            input_tokens,
+            output_tokens,
+        }));
     }
 }
