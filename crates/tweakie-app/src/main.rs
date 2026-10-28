@@ -146,7 +146,7 @@ impl App {
 
     /// Rebuilds the provider after the agent, model endpoint or API key changed.
     pub fn reload_provider(&self) {
-        self.build_provider(self.read_proxy());
+        self.build_provider(self.read_proxy(), false);
     }
 
     /// Rebuilds the provider when the OS proxy changed since it was built, so a proxy turned on
@@ -155,7 +155,7 @@ impl App {
     pub fn refresh_proxy(&self) {
         let proxy = self.read_proxy();
         if *lock(&self.proxy) != proxy {
-            self.build_provider(proxy);
+            self.build_provider(proxy, true);
         }
     }
 
@@ -171,7 +171,10 @@ impl App {
         })
     }
 
-    fn build_provider(&self, proxy: ProxySettings) {
+    /// Builds the provider with `proxy`. On a proxy-only rebuild (`keep_on_key_error`) a failed
+    /// key read keeps the working provider, and the proxy it was built with, rather than
+    /// replacing it with one that has no key; the next ask tries again.
+    fn build_provider(&self, proxy: ProxySettings, keep_on_key_error: bool) {
         let (choice, config) = {
             let settings = lock(&self.settings);
             (
@@ -180,9 +183,17 @@ impl App {
             )
         };
         // Only touch secret storage when the key is needed: reading it can raise an OS prompt.
-        let key = choice
+        let key = match choice
             .secret_account()
-            .and_then(|account| self.stored_secret(account).ok().flatten());
+            .map(|account| self.stored_secret(account))
+        {
+            None => None,
+            Some(Ok(key)) => key,
+            Some(Err(e)) if keep_on_key_error => {
+                return eprintln!("tweakie: kept the provider, could not read its key: {e}");
+            }
+            Some(Err(_)) => None,
+        };
         let provider = choice.make_provider(key, &config, proxy.clone());
         *lock(&self.provider) = provider;
         *lock(&self.proxy) = proxy;
