@@ -103,6 +103,15 @@ pub trait OsDriver: Send + Sync {
     /// Delete a secret. Missing secrets are not an error.
     fn secret_delete(&self, account: &str) -> Result<()>;
 
+    // ---- network -----------------------------------------------------------------------
+
+    /// The HTTP(S) proxy the user set in the OS network settings, read fresh on each call so a
+    /// change takes effect. GUI apps do not inherit shell proxy variables, so Tweakie passes it
+    /// to child processes (the Claude Code CLI) that would otherwise connect directly.
+    fn system_proxy(&self) -> Result<SystemProxy> {
+        Err(DriverError::unsupported("system_proxy", self.platform()))
+    }
+
     // ---- attention (ADR-0003) ------------------------------------------------------------
 
     /// Watch the user's clicks and scrolls without changing them (a listen-only tap).
@@ -533,6 +542,21 @@ pub enum PauseReason {
     SecureInput,
     /// The screen is locked or the session is not on the console.
     ScreenLocked,
+}
+
+// ---- network types ---------------------------------------------------------------------
+
+/// The OS's HTTP(S) proxy servers. A field is `None` when that proxy is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemProxy {
+    pub https: Option<ProxyServer>,
+    pub http: Option<ProxyServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyServer {
+    pub host: String,
+    pub port: u16,
 }
 
 // ---- fallback driver -------------------------------------------------------------------

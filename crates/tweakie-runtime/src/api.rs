@@ -4,4 +4,5 @@
 pub use crate::attention::attach_attention;
 pub use crate::session::{PanelState, Session, TurnView};
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
+pub use crate::wiring::system_proxy;
 pub use tweakie_common::Cancel;

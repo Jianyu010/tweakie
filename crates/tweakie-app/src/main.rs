@@ -19,11 +19,11 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
 };
-use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ProxySettings};
+use tweakie_agent_bridge::api::{AgentChoice, AgentProvider};
 use tweakie_contracts::AttentionTail;
 use tweakie_driver::{DriverError, HotKeyId, OsDriver};
 use tweakie_recorder::api::Recorder;
-use tweakie_runtime::api::{Cancel, PostTail, Session, Tails, attach_attention};
+use tweakie_runtime::api::{Cancel, PostTail, Session, Tails, attach_attention, system_proxy};
 use tweakie_store::api::ConversationStore;
 
 use crate::settings::Settings;
@@ -151,13 +151,15 @@ impl App {
                 settings.model.clone(),
             )
         };
-        // TODO: pass the OS proxy once the driver exposes it (the Swift app reads it from
-        // CFNetwork); until then the CLI only sees proxy variables from the environment.
         // Only touch secret storage when the key is needed: reading it can raise an OS prompt.
         let key = choice
             .secret_account()
             .and_then(|account| self.stored_secret(account).ok().flatten());
-        let provider = choice.make_provider(key, &config, ProxySettings::default());
+        // Read on every reload, so a proxy turned on since launch reaches the CLI: GUI apps do
+        // not inherit shell proxy variables, and where api.anthropic.com is blocked a direct
+        // connection fails with 403 "Request not allowed".
+        let proxy = system_proxy(self.driver.as_ref());
+        let provider = choice.make_provider(key, &config, proxy);
         *lock(&self.provider) = provider;
     }
 

@@ -126,7 +126,8 @@ It never decides *what* to do; the agent does.
 ### L1 foundation
 
 - **OsDriver**: today's `crates/tweakie-driver` trait, extended with the act primitives
-  (`perform`, `ui_tree`).
+  (`perform`, `ui_tree`), and the OS's manual HTTP(S) proxy (`system_proxy`), which the runtime
+  hands to the agent backend (`api::system_proxy`).
 - **Guard**: per-app and per-capability grants, budgets, confirmation for irreversible actions,
   the e-stop and an append-only audit log. The L2 registries call it on every invoke, so no caller
   can skip it (ADR-0004).
