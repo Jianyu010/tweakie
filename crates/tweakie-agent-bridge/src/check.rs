@@ -83,6 +83,9 @@ async fn test_claude_code_endpoint(endpoint: &ClaudeCodeEndpoint) -> Result<Stri
         .map_err(|e| format!("Could not reach the endpoint: {e}"))?;
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
+    if let Some(note) = no_model_list(status) {
+        return Ok(note);
+    }
     if status != 200 {
         return Err(http_message(status, &body, anthropic_sse::error_message));
     }
@@ -90,6 +93,18 @@ async fn test_claude_code_endpoint(endpoint: &ClaudeCodeEndpoint) -> Result<Stri
     Ok(match endpoint.model.as_deref() {
         Some(model) => model_list_note(&body, model, "endpoint"),
         None => "Connected to the endpoint.".into(),
+    })
+}
+
+/// Many Anthropic-compatible gateways serve only `/v1/messages` and answer the models probe
+/// with 404, 405 or 501. The endpoint was reached, but the key was not checked, so say so instead
+/// of failing.
+fn no_model_list(status: u16) -> Option<String> {
+    matches!(status, 404 | 405 | 501).then(|| {
+        format!(
+            "Reached the endpoint, but it has no model list (HTTP {status}), so the key was not \
+             checked. Ask a question to confirm it works."
+        )
     })
 }
 
@@ -157,6 +172,19 @@ fn model_list_note(body: &str, model: &str, label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gateway_without_a_model_list_is_reached_not_failed() {
+        for status in [404, 405, 501] {
+            assert!(
+                no_model_list(status).unwrap().contains("no model list"),
+                "{status}"
+            );
+        }
+        for status in [200, 401, 403, 500] {
+            assert_eq!(no_model_list(status), None, "{status}");
+        }
+    }
 
     #[test]
     fn reports_the_configured_model() {

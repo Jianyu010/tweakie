@@ -102,11 +102,20 @@ impl AgentChoice {
     ) -> Option<ClaudeCodeEndpoint> {
         let api_key = stored_api_key.filter(|k| !k.trim().is_empty())?;
         Some(ClaudeCodeEndpoint {
-            base_url: config.base_url().map(str::to_owned),
+            base_url: config.base_url().map(claude_code_base_url),
             api_key: api_key.trim().to_owned(),
             model: config.model().map(str::to_owned),
         })
     }
+}
+
+/// The API root Claude Code expects in `ANTHROPIC_BASE_URL`: the CLI appends `/v1/messages`
+/// itself, so a trailing slash, `/v1` or full Messages endpoint (as other choices accept, and the
+/// shared Base URL field may still hold) is cut back to the root.
+fn claude_code_base_url(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix("/messages").unwrap_or(url);
+    url.strip_suffix("/v1").unwrap_or(url).to_owned()
 }
 
 #[cfg(test)]
@@ -183,6 +192,19 @@ mod tests {
             AgentChoice::ClaudeCodeApiKey.secret_account(),
             Some("claude-code-api-key")
         );
+    }
+
+    #[test]
+    fn claude_code_base_url_is_the_api_root() {
+        for url in [
+            "https://gw.example/api",
+            "https://gw.example/api/",
+            "https://gw.example/api/v1",
+            "https://gw.example/api/v1/",
+            "https://gw.example/api/v1/messages",
+        ] {
+            assert_eq!(claude_code_base_url(url), "https://gw.example/api", "{url}");
+        }
     }
 
     #[test]
