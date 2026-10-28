@@ -9,9 +9,10 @@
 //! would, and keeps it running while the packet is captured; with `--attention`, `--deny` apps
 //! leave no frame or event, as the Settings deny list does. `--stop-recorder` stops the Recorder
 //! before the packet instead, for a run whose own captures must not overlap the packet's. The
-//! Recorder stop, each context-capture step and the packet print are announced on stderr before
-//! they run, so a native crash names the step it died in (#149). The quickest way to check a
-//! driver while writing it.
+//! Each step is announced on stderr before it runs -- the clip's snapshot and printing, the
+//! context-capture steps, attaching the clip, the Recorder stop and the packet print -- so a
+//! native crash names the step it died in (#149). The quickest way to check a driver while
+//! writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -86,6 +87,9 @@ fn main() -> ExitCode {
         recording.start();
         println!("recording recent activity for {secs} s…");
         wait(Duration::from_secs(secs));
+        // The clip's own snapshot and printing are announced too: the one #149 crash so far
+        // stopped at the `clip:` line, before any later step marker.
+        eprintln!("probe: taking the clip's snapshot");
         let clip = recording.snapshot(Duration::from_secs(600));
         let bytes: usize = clip.frames.iter().map(|f| f.jpeg.len()).sum();
         let sparse = clip
@@ -104,6 +108,7 @@ fn main() -> ExitCode {
             .filter_map(|f| f.cursor_crop.as_ref())
             .map(|crop| crop.jpeg.len())
             .sum();
+        eprintln!("probe: printing the clip");
         println!(
             "clip: {} frames ({} dense, {sparse} sparse; {} KB), {} events",
             clip.frames.len(),
@@ -145,6 +150,7 @@ fn main() -> ExitCode {
         eprintln!("capture: {step}");
     });
     if let Some(clip) = &clip {
+        eprintln!("probe: attaching the clip to the packet");
         tweakie_runtime::api::attach_attention(&mut packet, clip);
     }
     // The packet's captures are done. Printed before the stop, so a crash after a lock screen
