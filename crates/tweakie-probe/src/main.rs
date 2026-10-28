@@ -65,12 +65,28 @@ fn main() -> ExitCode {
             .iter()
             .filter(|f| f.tier == FrameTier::Sparse)
             .count();
+        let crops = clip
+            .frames
+            .iter()
+            .filter(|f| f.cursor_crop.is_some())
+            .count();
+        let crop_bytes: usize = clip
+            .frames
+            .iter()
+            .filter_map(|f| f.cursor_crop.as_ref())
+            .map(|crop| crop.jpeg.len())
+            .sum();
         println!(
             "clip: {} frames ({} dense, {sparse} sparse; {} KB), {} events",
             clip.frames.len(),
             clip.frames.len() - sparse,
             bytes / 1024,
             clip.events.len()
+        );
+        println!(
+            "crops: {crops} of {} frames ({} KB), on the display under the cursor",
+            clip.frames.len(),
+            crop_bytes / 1024
         );
         clip
     });

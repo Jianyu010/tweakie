@@ -10,12 +10,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tweakie_common::Cancel;
 use tweakie_contracts::{
-    AttentionClip, AttentionEventKind, AttentionTail, FocusTarget, Frame, FrameTier, Issue,
-    IssueKind, TailKind,
+    AttentionClip, AttentionEventKind, AttentionTail, CursorCrop, FocusTarget, Frame, FrameTier,
+    Issue, IssueKind, TailKind,
 };
 use tweakie_driver::{
-    DisplayId, DriverError, FocusedApp, InputEvent, OsDriver, PauseReason, ScreenshotRequest,
-    WatchId,
+    CursorCropRequest, DisplayId, DriverError, FocusedApp, InputEvent, OsDriver, PauseReason,
+    ScreenshotRequest, WatchId,
 };
 
 use crate::events::EventTrack;
@@ -45,6 +45,9 @@ pub struct RecorderConfig {
     pub max_dimension: u32,
     /// Least time between two frames of a display not under the cursor (ADR-0003: 2 s).
     pub other_frame_interval: Duration,
+    /// Size in physical pixels of the full-resolution crop around the cursor on the display
+    /// under it (ADR-0003); `None` records no crops.
+    pub cursor_crop_size: Option<(u32, u32)>,
 }
 
 impl Default for RecorderConfig {
@@ -57,6 +60,7 @@ impl Default for RecorderConfig {
             events: Duration::from_secs(600),
             max_dimension: 1280,
             other_frame_interval: Duration::from_secs(2),
+            cursor_crop_size: Some((800, 600)),
         }
     }
 }
@@ -171,6 +175,20 @@ impl Drop for TailCapture {
             .tail_displays
             .retain(|(token, _, _)| *token != self.token);
     }
+}
+
+/// Whether a frame captured at `capture_started` may enter the buffer: Tweakie is not in front,
+/// the app is not denied, focus is known, and no pause is in effect right now. The pause is
+/// checked again here, not only in the loop: a snapshot or tail on another thread can find a
+/// pause that began during the capture, clear the buffer and set `paused`, and this frame must
+/// not refill it.
+fn may_buffer(b: &Buffer, capture_started: SystemTime) -> bool {
+    !b.own_front
+        && !b.denied
+        && !b.focus_unknown
+        && b.paused.is_none()
+        && !b.blind
+        && capture_started >= b.active_since
 }
 
 /// Whether this tail captured `display` during the tail and found its screen unchanged.
@@ -743,10 +761,22 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
 
         if last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval) {
             last_frame = Some(Instant::now());
+            // The crop is around the cursor, so its center is read now; if that fails the frame
+            // is still taken, without a crop.
+            let cursor = config.cursor_crop_size.and_then(|_| driver.cursor().ok());
+            let cursor_crop =
+                config
+                    .cursor_crop_size
+                    .zip(cursor)
+                    .map(|(size, at)| CursorCropRequest {
+                        at: (at.x, at.y),
+                        size,
+                    });
             let request = ScreenshotRequest {
                 display: None,
                 max_dimension: config.max_dimension,
                 include_cursor: false,
+                cursor_crop,
             };
             let capture_started = SystemTime::now();
             // Set when the main capture found a focus move or a pause: the screens of other
@@ -765,13 +795,23 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 Ok(shot) => {
                     main_display = Some(shot.display.0);
                     let shot_display = shot.display.0;
+                    // Only the display under the cursor carries a crop (ADR-0003). If the
+                    // driver fell back to another display (the cursor display went away
+                    // mid-capture), the crop does not describe this screen: drop it.
+                    let cursor_crop = shot
+                        .cursor_crop
+                        .filter(|_| cursor.is_some_and(|cursor| cursor.display == shot.display))
+                        .map(|crop| CursorCrop {
+                            jpeg: crop.jpeg,
+                            region: crop.region,
+                        });
                     let frame = Frame {
                         // Stamped once the capture is done: it shows the screen up to then.
                         at: SystemTime::now(),
                         display: shot_display,
                         tier: FrameTier::Dense,
                         jpeg: shot.jpeg,
-                        cursor_crop: None,
+                        cursor_crop,
                     };
                     let mut b = lock(buffer);
                     // A frame taken while Tweakie is in front is its own panel (or what the panel
@@ -779,11 +819,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     // user returned to, which the privacy rule excludes. A denied app, or one
                     // the focus read cannot rule out, is dropped the same way when that changed
                     // during the capture.
-                    if !b.own_front
-                        && !b.denied
-                        && !b.focus_unknown
-                        && capture_started >= b.active_since
-                    {
+                    if may_buffer(&b, capture_started) {
                         if !b.frames.push(frame) {
                             // The display's screen did not change: a tail may safely use its
                             // newest stored frame.
@@ -819,6 +855,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                         display: Some(*display),
                         max_dimension: config.max_dimension,
                         include_cursor: false,
+                        cursor_crop: None,
                     };
                     let capture_started = SystemTime::now();
                     match driver.screenshot(&request) {
@@ -834,14 +871,11 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                                 display: shot_display,
                                 tier: FrameTier::Dense,
                                 jpeg: shot.jpeg,
+                                // Other displays never carry a crop (ADR-0003).
                                 cursor_crop: None,
                             };
                             let mut b = lock(buffer);
-                            if !b.own_front
-                                && !b.denied
-                                && !b.focus_unknown
-                                && capture_started >= b.active_since
-                            {
+                            if may_buffer(&b, capture_started) {
                                 if !b.frames.push(frame) {
                                     note_unchanged_screen(&mut b, shot_display);
                                 }
@@ -984,4 +1018,31 @@ fn driver_issue(what: &str, error: &DriverError) -> Issue {
         _ => IssueKind::Failed,
     };
     Issue::new(kind, format!("recent activity, {what}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_from_before_a_pause_never_enters_the_buffer() {
+        let mut b = Buffer::new(&RecorderConfig::default());
+        let started = SystemTime::now();
+        b.active_since = started - Duration::from_secs(1);
+        assert!(may_buffer(&b, started));
+
+        // A snapshot or tail on another thread found the lock screen after the capture began:
+        // this frame must not refill the buffer its check just cleared.
+        b.paused = Some(PauseReason::ScreenLocked);
+        assert!(
+            !may_buffer(&b, started),
+            "a pause found during the capture wins"
+        );
+        assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
+
+        // The same for a driver that cannot say when to pause.
+        b.paused = None;
+        b.blind = true;
+        assert!(!may_buffer(&b, started), "an unknown pause state holds off");
+    }
 }

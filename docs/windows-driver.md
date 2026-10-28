@@ -53,7 +53,9 @@ to start from.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
    - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows excluded,
-     long edge at most 1568 px, JPEG. See the Windows Graphics Capture section below.
+     long edge at most 1568 px, JPEG. A `ScreenshotRequest::cursor_crop` is taken from the same
+     full-resolution frame, clamped to the display and never scaled (#141). See the Windows
+     Graphics Capture section below.
    - `displays`: **done** — `EnumDisplayMonitors` returns every attached `HMONITOR`; the Recorder
      captures the display under the cursor at 2 fps and the others at one frame every 2 s (#103).
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
