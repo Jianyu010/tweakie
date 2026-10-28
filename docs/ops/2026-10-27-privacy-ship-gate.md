@@ -60,7 +60,8 @@ cargo test -p tweakie-app
    (`--deny` takes a name or a path, and repeats): the clip is empty and carries the deny-list
    note. Switch back to an allowed app: new frames appear, nothing from the denied stretch comes
    back.
-3. Start `tweakie-probe --attention 15`, press Win+L immediately, wait about 5 s, unlock: the
-   printed clip has no frame or event between the lock and the unlock.
+3. Start `cargo run -p tweakie-probe -- --attention 15`, press Win+L immediately, wait about
+   5 s, unlock: no printed `frame:` or `event:` line falls between the lock and the unlock (each
+   line says how long before the snapshot it happened, and events are not printed past a crash).
 4. Ask once with recent activity on; close the panel; open `history.json`: the turn has a
    `contextDescription`, no image bytes, no `after_asking` block and no timeline.

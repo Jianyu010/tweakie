@@ -11,9 +11,11 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use tweakie_contracts::{EvidenceContent, EvidenceHandle, FrameTier};
+use tweakie_contracts::{
+    AttentionEvent, AttentionEventKind, EvidenceContent, EvidenceHandle, Frame, FrameTier,
+};
 use tweakie_driver::{OsDriver, UiNode, UiTreeRequest};
 use tweakie_recorder::api::Recorder;
 
@@ -79,6 +81,18 @@ fn main() -> ExitCode {
             bytes / 1024,
             clip.events.len()
         );
+        // Printed before the packet, so a manual check still sees what the Recorder had if the
+        // capture after it fails.
+        let now = SystemTime::now();
+        for frame in &clip.frames {
+            println!("frame: {}", describe_frame(frame, now));
+        }
+        for event in &clip.events {
+            println!("event: {}", describe_event(event, now));
+        }
+        // Stop before capturing the packet: the Recorder has nothing left to add, and its
+        // captures and input hook do not run alongside the ones the packet takes.
+        recorder.stop();
         clip
     });
 
@@ -145,6 +159,56 @@ fn usage() -> ExitCode {
          [--attention <seconds>] [--deny <app-name-or-path>]..."
     );
     ExitCode::from(2)
+}
+
+/// One frame of the clip, with how long before `now` it was taken.
+fn describe_frame(frame: &Frame, now: SystemTime) -> String {
+    let ago = now
+        .duration_since(frame.at)
+        .unwrap_or_default()
+        .as_secs_f64();
+    format!(
+        "{ago:.1} s ago: display {}, {:?}, {} KB{}",
+        frame.display,
+        frame.tier,
+        frame.jpeg.len() / 1024,
+        if frame.cursor_crop.is_some() {
+            ", crop"
+        } else {
+            ""
+        }
+    )
+}
+
+/// One event of the clip, with how long before `now` it happened.
+fn describe_event(event: &AttentionEvent, now: SystemTime) -> String {
+    let ago = now
+        .duration_since(event.at)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let what = match &event.kind {
+        AttentionEventKind::FocusChanged {
+            app, window_title, ..
+        } => format!(
+            "switched to {}{}",
+            app.as_deref().unwrap_or("an unknown app"),
+            window_title
+                .as_deref()
+                .map(|title| format!(" — {title:?}"))
+                .unwrap_or_default()
+        ),
+        AttentionEventKind::Click { x, y, element, .. } => format!(
+            "click at ({x:.2}, {y:.2}){}",
+            element
+                .as_deref()
+                .map(|element| format!(" on {element}"))
+                .unwrap_or_default()
+        ),
+        AttentionEventKind::Scroll { .. } => "scroll".into(),
+        AttentionEventKind::SelectionChanged => "selection changed".into(),
+        AttentionEventKind::UrlChanged { url } => format!("url changed to {url}"),
+    };
+    format!("{ago:.1} s ago: {what}")
 }
 
 /// Print one node per line, indented by depth; returns the number of nodes printed.
