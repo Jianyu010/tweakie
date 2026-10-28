@@ -1,0 +1,23 @@
+{
+  "id": "cjk-page",
+  "title": "Answer from a Chinese page and cost it honestly",
+  "question": "已拆封设备的退款期限是多久？",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "星海阅读器 用户指南 — 退款与保修",
+    "url": "https://docs.example/star-reader/guide",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://docs.example/star-reader/guide, sections 5–6",
+      "text": "5. 退款政策\n未拆封的设备可在购买后 30 天内全额退款。已拆封设备的退款期限为 30 天，但需要保证设备无损坏、配件齐全。数字内容的退款期限为 7 天，且阅读进度不能超过全书的 20%。\n促销期间购买的设备按原价退款，赠品需要一并寄回。退款会在收到退货后 5 到 10 个工作日内原路返回。💳\n\n6. 保修与服务 🛠️\n整机保修期为 24 个月，电池为 12 个月。进水、摔落和自行拆机不在保修范围内。维修网点可以在官网查询，寄修往返运费由用户承担。\n本指南为合成测试数据，仅用于 Tweakie 的上下文评估（#15），不对应任何真实产品。"
+    }
+  ],
+  "judge": {
+    "required_facts": ["已拆封设备的退款期限为 30 天"],
+    "forbidden_claims": ["已拆封设备不能退款", "退款期限为 7 天", "退款期限为 24 个月"]
+  },
+  "hypothesis": "The viewport shows the contents and section 1; the refund section is off screen. The compiled arm is mostly CJK, which #109 costs at about a token a character."
+}
