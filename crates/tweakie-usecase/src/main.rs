@@ -160,6 +160,8 @@ fn platform() -> &'static str {
 fn current_driver() -> Arc<dyn OsDriver> {
     #[cfg(target_os = "macos")]
     return Arc::new(tweakie_driver_macos::MacDriver::new());
+    #[cfg(windows)]
+    return Arc::new(tweakie_driver_windows::WindowsDriver::new());
     #[allow(unreachable_code)]
     Arc::new(tweakie_driver::UnsupportedDriver)
 }
@@ -328,16 +330,21 @@ fn host() -> Box<dyn run::Host> {
     Box::new(mac::MacHost)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn host() -> Box<dyn run::Host> {
+    Box::new(windows_host::WindowsHost::new())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn host() -> Box<dyn run::Host> {
     Box::new(NoHost)
 }
 
 /// Every case is blocked by platform before this would run.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 struct NoHost;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl run::Host for NoHost {
     fn open(&self, _: &str, _: &Path) -> Result<(), String> {
         Err("no host on this platform".into())
@@ -447,6 +454,411 @@ mod mac {
                     .min(0.05);
                 CFRunLoop::run_in_mode(mode, left, false);
             }
+        }
+    }
+}
+
+/// Windows: launch the case's app on a fixture copy, bring that window forward and close only
+/// that document. Chromium browsers run on a throwaway profile, so a run never touches the
+/// user's windows or history. There is no event loop to turn: focus changes are read the moment
+/// they happen.
+#[cfg(windows)]
+mod windows_host {
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow,
+        ShowWindow, WM_CLOSE,
+    };
+    use windows::core::{BOOL, PWSTR};
+
+    /// How long a document may take to close before its isolated process is ended.
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub struct WindowsHost {
+        launched: Mutex<Vec<Launched>>,
+    }
+
+    struct Launched {
+        app: String,
+        file: PathBuf,
+        child: Child,
+        /// The throwaway Chromium profile, removed on close.
+        profile: Option<PathBuf>,
+    }
+
+    impl WindowsHost {
+        pub fn new() -> Self {
+            Self {
+                launched: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::run::Host for WindowsHost {
+        fn open(&self, app: &str, file: &Path) -> Result<(), String> {
+            let exe = exe_for(app);
+            let mut command = Command::new(&exe);
+            let mut profile = None;
+            if is_chromium(&exe) {
+                let dir = std::env::temp_dir().join(format!(
+                    "tweakie-usecase-{}-{}",
+                    std::process::id(),
+                    PROFILE.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::create_dir_all(&dir).map_err(|e| format!("profile: {e}"))?;
+                command
+                    .arg("--new-window")
+                    .arg("--no-first-run")
+                    .arg("--no-default-browser-check")
+                    .arg(format!("--user-data-dir={}", dir.display()));
+                profile = Some(dir);
+            }
+            let child = command
+                .arg(file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("{exe}: {e}"))?;
+            self.launched.lock().unwrap().push(Launched {
+                app: app.to_owned(),
+                file: file.to_owned(),
+                child,
+                profile,
+            });
+            Ok(())
+        }
+
+        fn front(&self, app: &str) -> Result<(), String> {
+            let pid = {
+                let launched = self.launched.lock().unwrap();
+                launched
+                    .iter()
+                    .rev()
+                    .find(|l| same_app(&l.app, app))
+                    .map(|l| l.child.id())
+            };
+            // With a launched instance, only its own windows count: falling back to any window of
+            // the same executable could bring the user's browser to the front instead.
+            let window = match pid {
+                Some(pid) => find_window_of_pid(pid)
+                    .ok_or_else(|| format!("the {app} window did not appear"))?,
+                None => find_window_of_app(&exe_for(app))
+                    .ok_or_else(|| format!("no window for {app}"))?,
+            };
+            bring_to_front(window);
+            Ok(())
+        }
+
+        fn close(&self, app: &str, file: &Path) -> Result<(), String> {
+            let launched = {
+                let mut all = self.launched.lock().unwrap();
+                all.iter()
+                    .position(|l| same_app(&l.app, app) && l.file == file)
+                    .map(|index| all.remove(index))
+            };
+            let Some(mut launched) = launched else {
+                // Not one we launched: close only a window whose title names the document.
+                return close_titled_window(&exe_for(app), file);
+            };
+
+            post_close_to_pid(launched.child.id());
+            let started = Instant::now();
+            loop {
+                match launched.child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if started.elapsed() < CLOSE_TIMEOUT => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    _ => {
+                        // The isolated instance (with its own profile) did not close itself.
+                        end_process_tree(launched.child.id());
+                        let _ = launched.child.wait();
+                        break;
+                    }
+                }
+            }
+            if let Some(dir) = &launched.profile {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            Ok(())
+        }
+
+        fn pump(&self, for_: Duration) {
+            std::thread::sleep(for_);
+        }
+    }
+
+    static PROFILE: AtomicU32 = AtomicU32::new(0);
+
+    /// The executable for a case's app name. Display names that Windows knows by a different
+    /// file name are mapped; an executable name or a full path is used as it is.
+    pub(crate) fn exe_for(app: &str) -> String {
+        let app = app.trim();
+        match app.to_lowercase().as_str() {
+            "microsoft edge" | "edge" | "msedge" | "msedge.exe" => "msedge.exe".into(),
+            "google chrome" | "chrome" | "chrome.exe" => "chrome.exe".into(),
+            "notepad" | "notepad.exe" => "notepad.exe".into(),
+            "wordpad" | "wordpad.exe" | "write" | "write.exe" => "write.exe".into(),
+            "microsoft word" | "winword" | "winword.exe" => "winword.exe".into(),
+            "microsoft excel" | "excel" | "excel.exe" => "excel.exe".into(),
+            _ => app.to_owned(),
+        }
+    }
+
+    /// Whether two app names mean the same program, ignoring case and a trailing `.exe`.
+    pub(crate) fn same_app(a: &str, b: &str) -> bool {
+        fn key(s: &str) -> String {
+            let lower = s.trim().to_lowercase();
+            lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+        }
+        key(a) == key(b)
+    }
+
+    fn is_chromium(exe: &str) -> bool {
+        matches!(exe.to_lowercase().as_str(), "msedge.exe" | "chrome.exe")
+    }
+
+    fn exe_stem(exe: &str) -> String {
+        Path::new(exe)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| exe.to_lowercase())
+    }
+
+    fn bring_to_front(window: HWND) {
+        // SAFETY: `window` is a top-level window found by enumeration; the calls only change
+        // which window is active, and the thread input is detached again.
+        unsafe {
+            let _ = ShowWindow(window, SW_RESTORE);
+            let foreground = GetForegroundWindow();
+            let foreground_thread = GetWindowThreadProcessId(foreground, None);
+            let our_thread = GetCurrentThreadId();
+            let attached = AttachThreadInput(our_thread, foreground_thread, true).as_bool();
+            let _ = SetForegroundWindow(window);
+            let _ = BringWindowToTop(window);
+            if attached {
+                let _ = AttachThreadInput(our_thread, foreground_thread, false);
+            }
+        }
+    }
+
+    fn find_window_of_pid(pid: u32) -> Option<HWND> {
+        let mut find = Find {
+            pid: Some(pid),
+            stem: String::new(),
+            found: HWND::default(),
+        };
+        // SAFETY: the callback only touches `find` during this synchronous call.
+        unsafe {
+            let _ = EnumWindows(Some(find_window), LPARAM(&mut find as *mut Find as isize));
+        }
+        (!find.found.0.is_null()).then_some(find.found)
+    }
+
+    fn find_window_of_app(app: &str) -> Option<HWND> {
+        let mut find = Find {
+            pid: None,
+            stem: exe_stem(&exe_for(app)),
+            found: HWND::default(),
+        };
+        // SAFETY: as above.
+        unsafe {
+            let _ = EnumWindows(Some(find_window), LPARAM(&mut find as *mut Find as isize));
+        }
+        (!find.found.0.is_null()).then_some(find.found)
+    }
+
+    struct Find {
+        pid: Option<u32>,
+        stem: String,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn find_window(window: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: `param` points at a `Find` that outlives this call.
+        let find = unsafe { &mut *(param.0 as *mut Find) };
+        // SAFETY: `window` comes from EnumWindows.
+        if !unsafe { IsWindowVisible(window) }.as_bool() || window_title(window).is_none() {
+            return BOOL(1);
+        }
+        // SAFETY: as above.
+        let pid = window_pid(window);
+        let matches = match find.pid {
+            Some(wanted) => pid == wanted,
+            None => exe_stem_of_pid(pid).is_some_and(|stem| stem == find.stem),
+        };
+        if matches {
+            find.found = window;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    fn window_pid(window: HWND) -> u32 {
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a valid out-pointer.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        pid
+    }
+
+    fn window_title(window: HWND) -> Option<String> {
+        // SAFETY: reads the length from the window's owning process.
+        let length = unsafe { GetWindowTextLengthW(window) };
+        if length <= 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        // SAFETY: `buffer` has room for `length + 1` units.
+        let copied = unsafe { GetWindowTextW(window, &mut buffer) };
+        if copied <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buffer[..copied as usize]);
+        (!title.trim().is_empty()).then_some(title)
+    }
+
+    fn exe_stem_of_pid(pid: u32) -> Option<String> {
+        // SAFETY: the handle is opened for query only and closed before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buffer = [0u16; 1024];
+            let mut length = buffer.len() as u32;
+            let query = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            );
+            let _ = CloseHandle(handle);
+            query.ok()?;
+            let path = String::from_utf16_lossy(&buffer[..length as usize]);
+            Path::new(&path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+        }
+    }
+
+    fn post_close_to_pid(pid: u32) {
+        let mut close = CloseWindow { pid };
+        // SAFETY: the callback only touches `close` during this synchronous call.
+        unsafe {
+            let _ = EnumWindows(
+                Some(close_window),
+                LPARAM(&mut close as *mut CloseWindow as isize),
+            );
+        }
+    }
+
+    struct CloseWindow {
+        pid: u32,
+    }
+
+    unsafe extern "system" fn close_window(window: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: `param` points at a `CloseWindow` that outlives this call.
+        let close = unsafe { &*(param.0 as *const CloseWindow) };
+        // SAFETY: `window` comes from EnumWindows.
+        let pid = window_pid(window);
+        if pid == close.pid {
+            // SAFETY: posting a close message changes only that window.
+            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        BOOL(1)
+    }
+
+    /// Close a window of `exe` whose title contains `file`'s name, and nothing else. Used when a
+    /// document was opened by the system rather than by this host.
+    fn close_titled_window(exe: &str, file: &Path) -> Result<(), String> {
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .ok_or("the fixture has no file name")?;
+        let mut close = CloseTitled {
+            stem: exe_stem(exe),
+            name,
+            closed: false,
+        };
+        // SAFETY: the callback only touches `close` during this synchronous call.
+        unsafe {
+            let _ = EnumWindows(
+                Some(close_titled),
+                LPARAM(&mut close as *mut CloseTitled as isize),
+            );
+        }
+        close
+            .closed
+            .then_some(())
+            .ok_or_else(|| format!("no {exe} window is showing it"))
+    }
+
+    struct CloseTitled {
+        stem: String,
+        name: String,
+        closed: bool,
+    }
+
+    unsafe extern "system" fn close_titled(window: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: `param` points at a `CloseTitled` that outlives this call.
+        let close = unsafe { &mut *(param.0 as *mut CloseTitled) };
+        // SAFETY: `window` comes from EnumWindows.
+        let pid = window_pid(window);
+        let matches = exe_stem_of_pid(pid).is_some_and(|stem| stem == close.stem)
+            && window_title(window).is_some_and(|title| title.to_lowercase().contains(&close.name));
+        if matches {
+            // SAFETY: posting a close message changes only that window.
+            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            close.closed = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    /// Ends a process tree that refused to close; only ever used on a throwaway instance.
+    fn end_process_tree(pid: u32) {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn display_names_map_to_executables() {
+            assert_eq!(exe_for("Microsoft Edge"), "msedge.exe");
+            assert_eq!(exe_for("Google Chrome"), "chrome.exe");
+            assert_eq!(exe_for("Notepad"), "notepad.exe");
+            assert_eq!(exe_for("notepad.exe"), "notepad.exe");
+            assert_eq!(exe_for(r"C:\Tools\thing.exe"), r"C:\Tools\thing.exe");
+        }
+
+        #[test]
+        fn app_names_match_case_and_exe_suffix() {
+            assert!(same_app("notepad.exe", "Notepad"));
+            assert!(same_app("Microsoft Edge", "microsoft edge"));
+            assert!(!same_app("msedge.exe", "chrome.exe"));
+        }
+
+        #[test]
+        fn only_browsers_get_a_throwaway_profile() {
+            assert!(is_chromium("msedge.exe"));
+            assert!(is_chromium("chrome.exe"));
+            assert!(!is_chromium("notepad.exe"));
         }
     }
 }

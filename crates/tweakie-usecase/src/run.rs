@@ -302,8 +302,7 @@ fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<
         if driver
             .focused_app()
             .ok()
-            .and_then(|a| a.name)
-            .is_some_and(|n| n == app)
+            .is_some_and(|focused| front_is(app, &focused))
         {
             return Ok(());
         }
@@ -312,6 +311,27 @@ fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<
         }
         host.pump(Duration::from_millis(100));
     }
+}
+
+/// Whether the frontmost app is `app`: its display name (macOS and Windows), its executable's
+/// stem, or its full path. Windows cases name the executable (`notepad.exe`) while the driver
+/// reports the version resource's name ("Notepad").
+fn front_is(app: &str, focused: &tweakie_driver::FocusedApp) -> bool {
+    fn key(s: &str) -> String {
+        let lower = s.trim().to_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+    }
+    let wanted = key(app);
+    if wanted.is_empty() {
+        return false;
+    }
+    focused.name.as_deref().is_some_and(|n| key(n) == wanted)
+        || focused.id.as_deref().is_some_and(|id| {
+            key(id) == wanted
+                || Path::new(id)
+                    .file_stem()
+                    .is_some_and(|stem| stem.to_string_lossy().to_lowercase() == wanted)
+        })
 }
 
 /// Sends one question; returns time to first text, the whole answer, and total time.
@@ -497,6 +517,24 @@ mod tests {
             ["TextEdit", "Preview"],
             "only what it opened"
         );
+    }
+
+    #[test]
+    fn an_app_matches_by_name_or_executable() {
+        let focused = |name: Option<&str>, id: Option<&str>| tweakie_driver::FocusedApp {
+            name: name.map(str::to_owned),
+            id: id.map(str::to_owned),
+            ..Default::default()
+        };
+        let notepad = focused(Some("Notepad"), Some(r"C:\Windows\System32\notepad.exe"));
+        assert!(front_is("Notepad", &notepad));
+        assert!(front_is("notepad.exe", &notepad));
+        assert!(front_is(r"C:\Windows\System32\NOTEPAD.EXE", &notepad));
+        let edge = focused(Some("Microsoft Edge"), Some(r"C:\Edge\msedge.exe"));
+        assert!(front_is("Microsoft Edge", &edge));
+        assert!(front_is("msedge.exe", &edge));
+        assert!(!front_is("chrome.exe", &edge));
+        assert!(!front_is("", &edge));
     }
 
     #[test]
