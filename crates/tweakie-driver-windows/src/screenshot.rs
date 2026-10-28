@@ -71,10 +71,7 @@ pub(crate) fn screenshot(request: &ScreenshotRequest) -> Result<Screenshot> {
     let image = RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| os("screenshot", "capture produced an invalid buffer".into()))?;
     // The crop comes from the full-resolution image, before the display is scaled down.
-    let cursor_crop = request
-        .cursor_crop
-        .map(|crop| crop_image(&image, crop))
-        .transpose()?;
+    let cursor_crop = optional_crop(&image, request.cursor_crop);
     let (out_width, out_height) = fit(width, height, request.max_dimension);
     let image = if (out_width, out_height) == (width, height) {
         image
@@ -89,6 +86,12 @@ pub(crate) fn screenshot(request: &ScreenshotRequest) -> Result<Screenshot> {
         display: screen::display_id(monitor),
         cursor_crop,
     })
+}
+
+/// The requested crop, or `None` when it cannot be produced. A failed crop never costs the
+/// screenshot: the capture degrades, it does not fail (the trait's contract).
+fn optional_crop(image: &RgbImage, request: Option<CursorCropRequest>) -> Option<ScreenshotCrop> {
+    request.and_then(|crop| crop_image(image, crop).ok())
 }
 
 /// A full-resolution crop around the requested point, from the captured display.
@@ -467,6 +470,20 @@ mod tests {
         assert_eq!(crop.region, (0.25, 0.25, 0.5, 0.5));
         assert!(crop.jpeg.starts_with(&[0xFF, 0xD8]));
         assert!(crop.jpeg.ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn a_crop_that_cannot_be_taken_leaves_no_crop_rather_than_failing() {
+        let image = RgbImage::new(0, 0);
+        let request = CursorCropRequest {
+            at: (0.5, 0.5),
+            size: (100, 50),
+        };
+        assert!(optional_crop(&image, Some(request)).is_none());
+
+        let image = RgbImage::new(200, 100);
+        assert!(optional_crop(&image, Some(request)).is_some());
+        assert!(optional_crop(&image, None).is_none());
     }
 
     #[test]
