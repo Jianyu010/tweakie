@@ -47,23 +47,30 @@ function fill(select, choices, value) {
 
 /** @param {string} agent */
 function isApiAgent(agent) {
-  return agent === "anthropic-api" || agent === "openai-compatible";
+  return agent === "anthropic-api" || agent === "openai-compatible" || agent === "claude-code-api-key";
 }
 
 /** @param {SettingsState} s */
 function fillModelFields(s) {
   const openai = s.agent === "openai-compatible";
+  const claudeCode = s.agent === "claude-code-api-key";
   baseUrl.value = s.baseUrl ?? "";
   modelInput.value = s.model ?? "";
   supportsImages.checked = s.supportsImages;
+  // Claude Code always sends the screenshot; the CLI has no text-only switch.
+  $("supports-images-row").hidden = claudeCode;
 
   baseUrl.placeholder = openai ? "https://api.example.com/v1" : "https://api.anthropic.com";
-  modelInput.placeholder = openai ? "e.g. deepseek-chat" : "claude-opus-5-5";
+  modelInput.placeholder = openai ? "e.g. deepseek-chat" : claudeCode ? "Claude Code's default" : "claude-opus-5-5";
   $("base-url-hint").textContent = openai
     ? "The API root, usually ending in /v1. Leave blank for https://api.openai.com/v1. Use https:// unless the endpoint is on this machine."
-    : "Leave blank for https://api.anthropic.com. Use https:// unless the endpoint is on this machine.";
-  apiKey.placeholder = openai ? "API key (optional for local endpoints)" : "Anthropic API key";
-  $("api-key-hint").textContent = `Saved in the OS credential store, never in settings. ${openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} is used only when no key is saved here.`;
+    : claudeCode
+      ? "Claude Code's ANTHROPIC_BASE_URL. Leave blank for https://api.anthropic.com. A gateway gets the key as a bearer token (ANTHROPIC_AUTH_TOKEN)."
+      : "Leave blank for https://api.anthropic.com. Use https:// unless the endpoint is on this machine.";
+  apiKey.placeholder = openai ? "API key (optional for local endpoints)" : claudeCode ? "API key or auth token" : "Anthropic API key";
+  $("api-key-hint").textContent = claudeCode
+    ? "Saved in the OS credential store, never in settings, and passed only to the Claude Code CLI that Tweakie starts."
+    : `Saved in the OS credential store, never in settings. ${openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} is used only when no key is saved here.`;
 }
 
 /** @param {SettingsState} s */
@@ -71,7 +78,9 @@ function renderSecretStatus(s) {
   if (s.secretNote) {
     showStatus(
       "api-status",
-      `Secure storage unavailable (${s.secretNote}). Set ${s.agent === "openai-compatible" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} before launching instead.`,
+      s.agent === "claude-code-api-key"
+        ? `Secure storage unavailable (${s.secretNote}), so no key can be saved.`
+        : `Secure storage unavailable (${s.secretNote}). Set ${s.agent === "openai-compatible" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} before launching instead.`,
       "warn",
     );
   } else if (s.apiKeySaved) {
@@ -90,6 +99,11 @@ function renderSecretStatus(s) {
 function providerNote(s) {
   if (s.provider) return `✓ Ready: ${s.provider}`;
   if (s.agent === "claude-code") return "Claude Code is not available.";
+  if (s.agent === "claude-code-api-key") {
+    return s.apiKeySaved
+      ? "Claude Code CLI not found. Install it from claude.com/claude-code."
+      : "Enter the API key above and click Save key.";
+  }
   if (s.agent === "anthropic-api" && !s.apiKeySaved && !s.keyFromEnv) {
     return "Anthropic API needs an API key. Enter it above and click Save key.";
   }

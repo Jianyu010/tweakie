@@ -6,7 +6,7 @@ mod choice;
 mod provider;
 
 pub use crate::backends::anthropic::AnthropicProvider;
-pub use crate::backends::claude_code::{ClaudeCodeProvider, ProxySettings};
+pub use crate::backends::claude_code::{ClaudeCodeEndpoint, ClaudeCodeProvider, ProxySettings};
 pub use crate::backends::openai::OpenAiProvider;
 pub use crate::check::test_connection;
 pub use crate::model::ModelConfig;

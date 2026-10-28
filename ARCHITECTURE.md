@@ -64,9 +64,14 @@ history.
 | L5 | `tweakie-usecase` | the use-case runner (`docs/specs/2026-10-23-use-cases.md`): reads `usecases/`, runs each case on a Mac through the real driver, Recorder, capture and provider (no keystrokes, no tray UI), checks its deterministic expectations, asks the agent and has a judge score the answer, and writes `run.json`; macOS only |
 
 - **Providers.** `AgentProvider` streams `AgentOutput::{Text, Status}` from an `AskRequest`
-  (question, context, earlier turns). `AgentChoice` names the three built-in choices and builds
+  (question, context, earlier turns). `AgentChoice` names the four built-in choices and builds
   the selected one:
-  - `ClaudeCodeProvider` — the local `claude` CLI in headless mode (subscription login).
+  - `ClaudeCodeProvider` — the local `claude` CLI in headless mode, with its own subscription
+    login (`claude-code`), or with a `ClaudeCodeEndpoint` from Settings (`claude-code-api-key`):
+    `ModelConfig.base_url` becomes `ANTHROPIC_BASE_URL`, the saved key becomes
+    `ANTHROPIC_API_KEY` for Anthropic's API or `ANTHROPIC_AUTH_TOKEN` for a gateway, and
+    `.model` becomes `--model`. These replace any `ANTHROPIC_*` endpoint, key or model variable
+    the app inherited.
   - `AnthropicProvider` — the Messages API over HTTP + SSE. `ModelConfig.base_url` and
     `.model` override the endpoint and model id; requests to Anthropic's own endpoint keep the
     `output_config` effort, `fallbacks` and beta header, while custom endpoints get only the
@@ -76,8 +81,8 @@ history.
 - **Settings.** `ModelConfig` is persisted in `settings.json` next to the agent choice. It holds
   only the base URL, model id and image flag; API keys are read and written through
   `OsDriver::secret_{get,set,delete}` under the provider's account (`anthropic-api-key`,
-  `openai-api-key`). The macOS driver uses the Keychain; the Windows driver uses Credential
-  Manager (`app.tweakie/<account>`). `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
+  `openai-api-key`, `claude-code-api-key`). The macOS driver uses the Keychain; the Windows
+  driver uses Credential Manager (`app.tweakie/<account>`). `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
   `OPENAI_API_KEY` are development fallbacks only. Base URLs and model ids are never read from
   the environment, so variables set for other tools cannot silently redirect Tweakie. Settings
   also offers a read-only “Test connection” probe of the provider's models endpoint.

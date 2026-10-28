@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::api::{AgentChoice, AnthropicProvider, OpenAiProvider};
+use crate::api::{AgentChoice, AnthropicProvider, ClaudeCodeEndpoint, OpenAiProvider};
+use crate::backends::anthropic::DEFAULT_BASE_URL;
 use crate::backends::anthropic::sse as anthropic_sse;
 use crate::backends::openai::sse as openai_sse;
 use crate::model::{ModelConfig, anthropic_models_endpoint, openai_models_endpoint};
@@ -28,6 +29,11 @@ pub async fn test_connection(
             "Claude Code uses its own login. Use “Re-check login” instead of testing an API."
                 .into(),
         ),
+        AgentChoice::ClaudeCodeApiKey => {
+            let endpoint = AgentChoice::claude_code_endpoint(stored_key, config)
+                .ok_or_else(|| "Add an API key before testing.".to_owned())?;
+            test_claude_code_endpoint(&endpoint).await
+        }
         AgentChoice::AnthropicApi => {
             let provider = AnthropicProvider::from_config(stored_key, config)
                 .ok_or_else(|| "Add an Anthropic API key before testing.".to_owned())?;
@@ -56,6 +62,35 @@ async fn test_anthropic(provider: &AnthropicProvider) -> Result<String, String> 
         return Err(http_message(status, &body, anthropic_sse::error_message));
     }
     Ok(model_list_note(&body, &provider.model, "Anthropic API"))
+}
+
+/// Lists models with the same key header the CLI will send (`x-api-key` for Anthropic's API, a
+/// bearer token for a gateway), so a pass means the CLI's requests will be accepted too.
+async fn test_claude_code_endpoint(endpoint: &ClaudeCodeEndpoint) -> Result<String, String> {
+    let client = client()?;
+    let base = endpoint.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
+    let request = client
+        .get(anthropic_models_endpoint(base))
+        .header("anthropic-version", "2023-06-01");
+    let request = if endpoint.is_official() {
+        request.header("x-api-key", endpoint.api_key.as_str())
+    } else {
+        request.bearer_auth(&endpoint.api_key)
+    };
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach the endpoint: {e}"))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if status != 200 {
+        return Err(http_message(status, &body, anthropic_sse::error_message));
+    }
+    // Without a model the CLI picks its own default, so there is no id to look for.
+    Ok(match endpoint.model.as_deref() {
+        Some(model) => model_list_note(&body, model, "endpoint"),
+        None => "Connected to the endpoint.".into(),
+    })
 }
 
 async fn test_openai(provider: &OpenAiProvider) -> Result<String, String> {
