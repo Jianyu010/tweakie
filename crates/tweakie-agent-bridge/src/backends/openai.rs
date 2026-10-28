@@ -95,6 +95,9 @@ impl OpenAiProvider {
             body: json!({
                 "model": self.model,
                 "stream": true,
+                // The final chunk then carries the run's token usage. Standard in the Chat
+                // Completions API; a compatible endpoint that predates it may ignore the field.
+                "stream_options": { "include_usage": true },
                 "messages": messages,
             }),
         }
@@ -177,6 +180,10 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
         for line in lines.push(&chunk) {
             match sse::parse(&line) {
                 Some(sse::Event::Text(text)) => sink.text(text),
+                Some(sse::Event::Usage {
+                    input_tokens,
+                    output_tokens,
+                }) => sink.usage(input_tokens, output_tokens),
                 Some(sse::Event::Done) => return Ok(()),
                 Some(sse::Event::Error(message)) => return Err(AgentError::Api(message)),
                 _ => {}
@@ -193,6 +200,11 @@ pub(crate) mod sse {
     #[derive(Debug, PartialEq, Eq)]
     pub enum Event {
         Text(String),
+        /// The run's cost, from the final chunk when `stream_options.include_usage` is set.
+        Usage {
+            input_tokens: u64,
+            output_tokens: u64,
+        },
         Done,
         Error(String),
         Other,
@@ -201,7 +213,14 @@ pub(crate) mod sse {
     #[derive(Deserialize)]
     struct Payload {
         choices: Option<Vec<Choice>>,
+        usage: Option<Usage>,
         error: Option<ApiError>,
+    }
+
+    #[derive(Deserialize)]
+    struct Usage {
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
     }
 
     #[derive(Deserialize)]
@@ -227,6 +246,17 @@ pub(crate) mod sse {
         let payload: Payload = serde_json::from_str(data).ok()?;
         if let Some(message) = payload.error.and_then(|e| e.message) {
             return Some(Event::Error(message));
+        }
+        // The usage chunk has no choices, so it is read before them.
+        if let Some(Usage {
+            prompt_tokens: Some(input_tokens),
+            completion_tokens: Some(output_tokens),
+        }) = payload.usage
+        {
+            return Some(Event::Usage {
+                input_tokens,
+                output_tokens,
+            });
         }
         let choice = payload.choices?.into_iter().next()?;
         match choice.delta.and_then(|d| d.content) {
@@ -278,6 +308,7 @@ mod tests {
         assert_eq!(request.header("authorization"), Some("Bearer sk-test"));
         assert_eq!(request.body["model"], "deepseek-chat");
         assert_eq!(request.body["stream"], true);
+        assert_eq!(request.body["stream_options"]["include_usage"], true);
 
         let messages = request.body["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");
@@ -345,6 +376,24 @@ mod tests {
         let line = r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#;
         assert_eq!(parse(line), Some(Event::Text("Hello".into())));
         assert_eq!(parse("data: [DONE]"), Some(Event::Done));
+    }
+
+    #[test]
+    fn the_usage_chunk_has_no_choices_but_reports_the_cost() {
+        let line = r#"data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":34}}"#;
+        assert_eq!(
+            parse(line),
+            Some(Event::Usage {
+                input_tokens: 1200,
+                output_tokens: 34,
+            })
+        );
+    }
+
+    #[test]
+    fn a_usage_without_both_counts_is_ignored() {
+        let line = r#"data: {"choices":[],"usage":{"total_tokens":9}}"#;
+        assert_eq!(parse(line), None);
     }
 
     #[test]

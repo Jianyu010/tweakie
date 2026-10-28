@@ -150,7 +150,7 @@ fn judge_and_check(
     let question = case.question().unwrap_or_default().to_owned();
     let left = || deadline.saturating_duration_since(Instant::now());
     let asked = runtime.block_on(ask(provider.as_ref(), &question, packet, left()));
-    let (first, answer, total) = match asked {
+    let (first, answer, total, usage) = match asked {
         Ok(done) => done,
         Err(e) => {
             return Attempt {
@@ -161,6 +161,10 @@ fn judge_and_check(
     };
     metrics.first_token_seconds = first.map(|d| d.as_secs_f64());
     metrics.answer_seconds = Some(total.as_secs_f64());
+    if let Some((input, output)) = usage {
+        metrics.input_tokens = Some(input);
+        metrics.output_tokens = Some(output);
+    }
 
     let Some(rubric) = &case.file.judge else {
         return Attempt {
@@ -189,7 +193,7 @@ fn judge_and_check(
             ContextPacket::default(),
             left(),
         ))
-        .and_then(|(_, reply, _)| judge::parse(&reply));
+        .and_then(|(_, reply, _, _)| judge::parse(&reply));
     match graded {
         Ok(score) => {
             let failed_why = judge::failure(&score, rubric);
@@ -314,13 +318,14 @@ fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<
     }
 }
 
-/// Sends one question; returns time to first text, the whole answer, and total time.
+/// Sends one question; returns time to first text, the whole answer, total time, and the token
+/// usage the backend reported, if it did.
 async fn ask(
     provider: &dyn AgentProvider,
     question: &str,
     context: ContextPacket,
     limit: Duration,
-) -> Result<(Option<Duration>, String, Duration), String> {
+) -> Result<(Option<Duration>, String, Duration, Option<(u64, u64)>), String> {
     let started = Instant::now();
     let request = AskRequest {
         question: question.to_owned(),
@@ -331,6 +336,7 @@ async fn ask(
         let mut stream = provider.ask(request);
         let mut first = None;
         let mut text = String::new();
+        let mut usage = None;
         while let Some(item) = stream.next().await {
             match item.map_err(|e| e.to_string())? {
                 AgentOutput::Text(chunk) => {
@@ -338,17 +344,21 @@ async fn ask(
                     text += &chunk;
                 }
                 AgentOutput::Status(_) => {}
+                AgentOutput::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => usage = Some((input_tokens, output_tokens)),
             }
         }
-        Ok::<_, String>((first, text))
+        Ok::<_, String>((first, text, usage))
     };
-    let (first, text) = tokio::time::timeout(limit, collect)
+    let (first, text, usage) = tokio::time::timeout(limit, collect)
         .await
         .map_err(|_| format!("no full answer within {} s", limit.as_secs()))??;
     if text.trim().is_empty() {
         return Err("the answer was empty".into());
     }
-    Ok((first, text, started.elapsed()))
+    Ok((first, text, started.elapsed(), usage))
 }
 
 #[cfg(test)]

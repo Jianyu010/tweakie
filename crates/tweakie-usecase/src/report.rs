@@ -61,7 +61,7 @@ pub struct Metrics {
     pub answer_seconds: Option<f64>,
     pub earlier_screens: Option<usize>,
     pub clip_frames: Option<usize>,
-    /// `null` until the backends report usage.
+    /// What the answer cost; `null` when the backend does not report usage.
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
 }
