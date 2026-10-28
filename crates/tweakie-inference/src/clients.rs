@@ -791,16 +791,41 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
         let addr = listener.local_addr().expect("the port");
         std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut request = [0_u8; 4096];
-                let _ = std::io::Read::read(&mut stream, &mut request);
-                let _ = std::io::Write::write_all(
-                    &mut stream,
-                    b"HTTP/1.1 302 Found\r\n\
-                      Location: http://203.0.113.1/v1/chat/completions\r\n\
-                      Content-Length: 0\r\n\r\n",
-                );
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            // Read the whole request, head and body, before answering: closing while the body
+            // is still in flight can give the client a transport error instead of the 302.
+            let mut data = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let header_end = loop {
+                match std::io::Read::read(&mut stream, &mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => data.extend_from_slice(&buffer[..read]),
+                }
+                if let Some(index) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let length = String::from_utf8_lossy(&data[..header_end])
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while data.len() < header_end + length {
+                match std::io::Read::read(&mut stream, &mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => data.extend_from_slice(&buffer[..read]),
+                }
             }
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 302 Found\r\n\
+                  Location: http://203.0.113.1/v1/chat/completions\r\n\
+                  Content-Length: 0\r\n\r\n",
+            );
         });
         let client = Client::new(InferenceConfig {
             backend: Backend::OpenAiCompatible,
