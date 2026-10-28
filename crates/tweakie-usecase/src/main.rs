@@ -539,7 +539,7 @@ mod windows_host {
                     .arg(format!("--user-data-dir={}", dir.display()));
                 profile = Some(dir);
             }
-            let mut child = match command
+            let child = match command
                 .arg(file)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -557,22 +557,22 @@ mod windows_host {
             // Windows starts the process behind the current window; macOS's `open -a` brings it
             // forward, so do the same before the step waits for the frontmost app. A process
             // that hands the document to an existing instance has no window of its own, so the
-            // copy's unique title is the fallback.
+            // copy's unique title is the better find; a pid window is only the interim fallback.
             let pid = child.id();
             let started = Instant::now();
             let mut window = None;
             while started.elapsed() < LAUNCH_TIMEOUT {
-                let found = find_window_of_pid(pid)
-                    .or_else(|| name.as_deref().and_then(|n| find_titled_window(&stem, n)));
-                if let Some(found) = found {
-                    bring_to_front(found);
+                if let Some(found) = name.as_deref().and_then(|n| find_titled_window(&stem, n)) {
                     window = Some(found);
                     break;
                 }
-                if !matches!(child.try_wait(), Ok(None)) {
-                    break;
+                if window.is_none() {
+                    window = find_window_of_pid(pid);
                 }
                 std::thread::sleep(Duration::from_millis(100));
+            }
+            if let Some(found) = window {
+                bring_to_front(found);
             }
             self.launched.lock().unwrap().push(Launched {
                 app: app.to_owned(),
@@ -594,14 +594,20 @@ mod windows_host {
                     .file
                     .file_name()
                     .map(|n| n.to_string_lossy().to_lowercase());
-                let window = launched
-                    .window
-                    .filter(|w| {
+                // A stored handle is only trusted while it is still ours: its process is the
+                // launched one, or its title still names the copy. A recycled HWND is neither.
+                let stored = launched.window.filter(|w| match name.as_deref() {
+                    Some(name) => is_our_window(*w, pid, name),
+                    None => {
                         // SAFETY: the handle is only tested for validity.
                         unsafe { IsWindow(Some(*w)).as_bool() }
-                    })
+                    }
+                });
+                let window = name
+                    .as_deref()
+                    .and_then(|n| find_titled_window(&stem, n))
+                    .or(stored)
                     .or_else(|| find_window_of_pid(pid))
-                    .or_else(|| name.as_deref().and_then(|n| find_titled_window(&stem, n)))
                     .ok_or_else(|| format!("the {app} window did not appear"))?;
                 launched.window = Some(window);
                 bring_to_front(window);
@@ -740,9 +746,20 @@ mod windows_host {
 
     fn on_path(exe: &str) -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
+        let names = candidate_names(exe);
         std::env::split_paths(&path)
-            .map(|dir| dir.join(exe))
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
             .find(|candidate| candidate.is_file())
+    }
+
+    /// A bare program name is tried with `.exe` too, as the shell would; a name with an
+    /// extension or a path is used as it is.
+    fn candidate_names(exe: &str) -> Vec<String> {
+        let mut names = vec![exe.to_owned()];
+        if Path::new(exe).extension().is_none() {
+            names.push(format!("{exe}.exe"));
+        }
+        names
     }
 
     fn registry_string(root: HKEY, key: &[u16]) -> Option<String> {
@@ -915,6 +932,17 @@ mod windows_host {
         // SAFETY: `pid` is a valid out-pointer.
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
         pid
+    }
+
+    /// Whether `window` is still our document window: the launched process owns it, or its title
+    /// still names the copy. A recycled handle is neither.
+    fn is_our_window(window: HWND, pid: u32, name: &str) -> bool {
+        // SAFETY: the handle is only queried.
+        if !unsafe { IsWindow(Some(window)).as_bool() } {
+            return false;
+        }
+        window_pid(window) == pid
+            || window_title(window).is_some_and(|title| title_names(&title, name))
     }
 
     fn window_title(window: HWND) -> Option<String> {
@@ -1140,6 +1168,18 @@ mod windows_host {
                 r"C:\Program Files\Google\Chrome\Application\chrome.exe"
             ));
             assert!(!is_chromium(r"C:\Tools\notepad.exe"));
+        }
+
+        #[test]
+        fn a_bare_program_also_tries_the_exe_suffix() {
+            assert_eq!(
+                candidate_names("mspaint"),
+                vec!["mspaint".to_owned(), "mspaint.exe".to_owned()]
+            );
+            assert_eq!(
+                candidate_names("notepad.exe"),
+                vec!["notepad.exe".to_owned()]
+            );
         }
 
         #[test]
