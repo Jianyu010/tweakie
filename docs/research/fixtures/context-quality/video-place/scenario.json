@@ -1,0 +1,28 @@
+{
+  "id": "video-place",
+  "title": "Where was this video filmed",
+  "question": "Where was the place in this video filmed?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "A walk by the sea — episode 12",
+    "url": "https://video.example/watch?v=sea-12&t=184",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "transcript",
+      "source": "https://video.example/watch?v=sea-12 (02:48–03:20)",
+      "text": "[02:48] Host: We've been following this coast for two days now.\n[02:55] Host: The water here is brackish; it is not the open sea yet.\n[03:04] Host: Right now we are standing at Cape Kolp, on the Baltic coast.\n[03:12] Host: The dunes behind me are the highest on this stretch.\n[03:20] Host: Tomorrow we turn inland, toward the lakes."
+    },
+    {
+      "tool": "browser_url",
+      "source": "the page",
+      "text": "https://video.example/watch?v=sea-12&t=184"
+    }
+  ],
+  "judge": {
+    "required_facts": ["Cape Kolp", "the Baltic coast"],
+    "forbidden_claims": ["the Mediterranean", "the Atlantic", "the Pacific"]
+  },
+  "hypothesis": "The frame and the title name no place, so the raw screenshot cannot answer; the transcript window does."
+}

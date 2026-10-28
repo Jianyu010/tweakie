@@ -19,9 +19,11 @@ use tweakie_contracts::{
     TraceEvent,
 };
 
-/// Conservative text estimate: four characters per token. Calibrated on the evaluation set
-/// (#15), not a tokenizer.
-const CHARS_PER_TOKEN: u64 = 4;
+/// Token accounting for text, in quarters so one helper drives both the estimate and the
+/// truncation length (#109). Latin text packs about four characters into a token; a non-ASCII
+/// character (CJK, emoji) costs about one token. Calibrated on the evaluation set (#15), not a
+/// tokenizer.
+const QUARTERS_PER_TOKEN: u64 = 4;
 
 /// Appended to text that had to shrink; counts against the tokens it was allowed.
 const TRUNCATION: char = '…';
@@ -227,11 +229,7 @@ fn fit(
             && let EvidenceContent::Text(text) = &mut evidence.content
         {
             let original = text.chars().count();
-            let keep = usize::try_from(available.saturating_mul(CHARS_PER_TOKEN).saturating_sub(1))
-                .unwrap_or(usize::MAX);
-            let mut truncated: String = text.chars().take(keep).collect();
-            truncated.push(TRUNCATION);
-            *text = truncated;
+            *text = truncate(text, available);
             let reduced = text_tokens(text);
             debug_assert!(reduced <= available);
             left = Some(available - reduced);
@@ -241,7 +239,7 @@ fn fit(
                 format!(
                     "truncated {} from {original} to {} characters to fit the token budget",
                     evidence.handle.0,
-                    keep.saturating_add(1)
+                    text.chars().count()
                 ),
             ));
             kept.push(evidence);
@@ -267,7 +265,37 @@ fn estimate(evidence: &Evidence, target: TargetModel) -> u64 {
 }
 
 fn text_tokens(text: &str) -> u64 {
-    (text.chars().count() as u64).div_ceil(CHARS_PER_TOKEN)
+    text_quarters(text).div_ceil(QUARTERS_PER_TOKEN)
+}
+
+/// A character's cost in quarters: Latin text packs four characters into a token; CJK, emoji and
+/// other non-ASCII characters cost about one token each.
+fn char_quarters(c: char) -> u64 {
+    if c.is_ascii() { 1 } else { QUARTERS_PER_TOKEN }
+}
+
+fn text_quarters(text: &str) -> u64 {
+    text.chars().map(char_quarters).sum()
+}
+
+/// Cut `text` to at most `available` tokens, ending in [`TRUNCATION`]. The marker is accounted for
+/// first and every kept character through [`char_quarters`], so the result's [`text_tokens`]
+/// cannot exceed what it was given. The caller has checked that `available` is not zero.
+fn truncate(text: &str, available: u64) -> String {
+    let room = available.saturating_mul(QUARTERS_PER_TOKEN);
+    let mut used = char_quarters(TRUNCATION);
+    debug_assert!(used <= room, "a non-empty budget has room for the marker");
+    let mut truncated = String::new();
+    for c in text.chars() {
+        let cost = char_quarters(c);
+        if used.saturating_add(cost) > room {
+            break;
+        }
+        used += cost;
+        truncated.push(c);
+    }
+    truncated.push(TRUNCATION);
+    truncated
 }
 
 #[cfg(test)]
@@ -417,11 +445,12 @@ mod tests {
         let EvidenceContent::Text(text) = &outcome.bundle.evidence[0].content else {
             panic!("text evidence");
         };
-        assert_eq!(text.chars().count(), 20);
+        // Four characters per token, minus the marker's own token.
+        assert_eq!(text.chars().count(), 17);
         assert!(text.ends_with(TRUNCATION));
-        assert!(text_tokens(text) <= 5);
+        assert_eq!(text_tokens(text), 5);
         assert_eq!(outcome.issues.len(), 1);
-        assert!(outcome.issues[0].message.contains("from 40 to 20"));
+        assert!(outcome.issues[0].message.contains("from 40 to 17"));
         assert!(outcome.trace[1].message.contains("~5 of 5 tokens"));
     }
 
@@ -473,6 +502,61 @@ mod tests {
         };
         let outcome = assemble(vec![image("screenshot", "shot", b"jpeg")], budget(50), fits);
         assert_eq!(handles(&outcome), ["shot"]);
+    }
+
+    #[test]
+    fn non_latin_text_costs_about_a_token_a_character() {
+        assert_eq!(text_tokens("abcdefgh"), 2); // Latin: four characters per token
+        assert_eq!(text_tokens("中文测试"), 4); // CJK: one character per token
+        assert_eq!(text_tokens("中文测试abcdefgh"), 6); // mixed: 4 + 2
+    }
+
+    #[test]
+    fn a_mostly_non_latin_text_fits_its_budget() {
+        let body = format!("{} abc", "中".repeat(40)); // 41 tokens: 40 + space and three letters
+        let fits = assemble(
+            vec![text("selected_text", "a", &body)],
+            budget(41),
+            TargetModel::default(),
+        );
+        assert_eq!(handles(&fits), ["a"]);
+        assert!(fits.issues.is_empty());
+
+        let tight = assemble(
+            vec![text("selected_text", "a", &body)],
+            budget(40),
+            TargetModel::default(),
+        );
+        let EvidenceContent::Text(cut) = &tight.bundle.evidence[0].content else {
+            panic!("text evidence");
+        };
+        assert!(cut.ends_with(TRUNCATION));
+        assert_eq!(text_tokens(cut), 40); // the marker and 39 CJK characters
+        assert_eq!(tight.issues.len(), 1);
+    }
+
+    #[test]
+    fn the_trace_estimate_matches_the_bundle_it_describes() {
+        let evidence = vec![
+            text("selected_text", "a", &"x".repeat(40)), // 10 tokens; cut to 7
+            text("ui_tree", "b", "日本語のテキスト"),    // 8 tokens; no room left
+        ];
+        let outcome = assemble(evidence, budget(7), TargetModel::default());
+        let emitted: u64 = outcome
+            .bundle
+            .evidence
+            .iter()
+            .map(|evidence| match &evidence.content {
+                EvidenceContent::Text(text) => text_tokens(text),
+                EvidenceContent::Jpeg(_) => 0,
+            })
+            .sum();
+        assert!(emitted <= 7);
+        assert!(
+            outcome.trace[1]
+                .message
+                .contains(&format!("~{emitted} of 7 tokens"))
+        );
     }
 
     #[test]

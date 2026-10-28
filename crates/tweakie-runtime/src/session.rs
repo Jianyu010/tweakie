@@ -134,6 +134,8 @@ impl Session {
                 self.answer += &chunk;
             }
             AgentOutput::Status(status) => self.status = Some(status),
+            // The panel does not show cost; the use-case runner records it.
+            AgentOutput::Usage { .. } => {}
         }
         true
     }

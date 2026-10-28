@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Synthetic soil study — irrigation and yield</title>
+<style>
+  html, body { margin: 0; background: #f6f4ef; color: #24211c;
+    font-family: Georgia, "Times New Roman", serif; }
+  main { width: 760px; margin: 40px auto 80px; }
+  h1 { font-size: 30px; margin: 0 0 4px; }
+  .authors { color: #6b6257; font-size: 15px; margin-bottom: 26px; }
+  h2 { font-size: 20px; margin: 28px 0 8px; }
+  p { font-size: 16px; line-height: 1.55; }
+  figure { margin: 22px 0; padding: 10px; background: #fff; border: 1px solid #ddd6c8; }
+  figure svg { display: block; width: 100%; height: auto; }
+  figcaption { font-size: 13px; line-height: 1.4; color: #4a443b; padding: 8px 6px 2px; }
+  .small { font-size: 13px; color: #6b6257; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Synthetic soil study: irrigation and maize yield</h1>
+  <div class="authors">Field station report · synthetic fixture · 2026</div>
+
+  <h2>Abstract</h2>
+  <p>This fixture studies maize yield against irrigation depth on a sandy loam soil. The trial
+  ran for one season with eight irrigation levels. We report the yield curve and its limits.</p>
+
+  <h2>1. Method</h2>
+  <p>Plots were irrigated at the depths shown in Figure 2, from 0 to 80 mm, with four repetitions
+  each. Yield is reported as tonnes per hectare, normalised against the unirrigated control.</p>
+
+  <h2>2. Results</h2>
+  <p>Yield follows a curve with a clear maximum around 40 mm. Beyond that point the soil begins to
+  waterlog, and the extra water does not pay for itself.</p>
+
+  <figure>
+    <svg viewBox="0 0 700 320" role="img" aria-label="Yield against irrigation depth">
+      <rect width="700" height="320" fill="#ffffff"/>
+      <line x1="70" y1="270" x2="650" y2="270" stroke="#444" stroke-width="2"/>
+      <line x1="70" y1="270" x2="70" y2="30" stroke="#444" stroke-width="2"/>
+      <text x="340" y="308" font-family="Segoe UI, sans-serif" font-size="14" text-anchor="middle">Irrigation depth (mm)</text>
+      <text x="20" y="150" font-family="Segoe UI, sans-serif" font-size="14" text-anchor="middle" transform="rotate(-90 20 150)">Yield (t/ha)</text>
+      <polyline points="70,250 140,205 210,150 280,110 350,95 420,120 490,180 560,245 630,262"
+        fill="none" stroke="#2f6f4f" stroke-width="4"/>
+      <circle cx="350" cy="95" r="6" fill="#2f6f4f"/>
+      <text x="362" y="88" font-family="Segoe UI, sans-serif" font-size="14" fill="#2f6f4f">40 mm</text>
+      <g font-family="Segoe UI, sans-serif" font-size="12" fill="#444" text-anchor="middle">
+        <text x="70" y="290">0</text><text x="140" y="290">10</text><text x="210" y="290">20</text>
+        <text x="280" y="290">30</text><text x="350" y="290">40</text><text x="420" y="290">50</text>
+        <text x="490" y="290">60</text><text x="560" y="290">70</text><text x="630" y="290">80</text>
+      </g>
+    </svg>
+    <figcaption>Figure 2. Maize yield against irrigation depth. Yield rises until 40 mm, then
+    falls; beyond 55 mm the soil waterlogs and the yield drops sharply.</figcaption>
+  </figure>
+
+  <h2>3. Discussion</h2>
+  <p>The curve is shallow between 30 and 50 mm, so small scheduling errors there are cheap. The
+  steep part of the curve is above 55 mm: across the 55–80 mm range, yield falls 38% from the
+  40 mm maximum.</p>
+
+  <p class="small">Synthetic fixture for Tweakie's context evaluation (#15). The numbers are
+  illustrative, not measured.</p>
+</main>
+</body>
+</html>

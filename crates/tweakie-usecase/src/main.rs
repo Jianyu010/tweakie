@@ -470,7 +470,10 @@ mod windows_host {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+    };
     use windows::Win32::System::Threading::{
         AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -480,10 +483,14 @@ mod windows_host {
         GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow,
         ShowWindow, WM_CLOSE,
     };
-    use windows::core::{BOOL, PWSTR};
+    use windows::core::{BOOL, PCWSTR, PWSTR};
 
     /// How long a document may take to close before its isolated process is ended.
     const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// How long an ended process gets to disappear before the runner gives up on it.
+    const KILL_TIMEOUT: Duration = Duration::from_secs(2);
+    /// How long a launched app gets to show its window before the step's own wait takes over.
+    const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 
     pub struct WindowsHost {
         launched: Mutex<Vec<Launched>>,
@@ -507,10 +514,10 @@ mod windows_host {
 
     impl crate::run::Host for WindowsHost {
         fn open(&self, app: &str, file: &Path) -> Result<(), String> {
-            let exe = exe_for(app);
+            let exe = resolve_exe(app)?;
             let mut command = Command::new(&exe);
             let mut profile = None;
-            if is_chromium(&exe) {
+            if is_chromium(exe.to_string_lossy().as_ref()) {
                 let dir = std::env::temp_dir().join(format!(
                     "tweakie-usecase-{}-{}",
                     std::process::id(),
@@ -524,13 +531,36 @@ mod windows_host {
                     .arg(format!("--user-data-dir={}", dir.display()));
                 profile = Some(dir);
             }
-            let child = command
+            let mut child = match command
                 .arg(file)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|e| format!("{exe}: {e}"))?;
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    if let Some(dir) = &profile {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    return Err(format!("{}: {e}", exe.display()));
+                }
+            };
+            // Windows starts the process behind the current window; macOS's `open -a` brings it
+            // forward, so do the same before the step waits for the frontmost app. A process
+            // that hands the document to an existing instance is left to the step's own wait.
+            let pid = child.id();
+            let started = Instant::now();
+            while started.elapsed() < LAUNCH_TIMEOUT {
+                if let Some(window) = find_window_of_pid(pid) {
+                    bring_to_front(window);
+                    break;
+                }
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             self.launched.lock().unwrap().push(Launched {
                 app: app.to_owned(),
                 file: file.to_owned(),
@@ -573,26 +603,43 @@ mod windows_host {
                 return close_titled_window(&exe_for(app), file);
             };
 
-            post_close_to_pid(launched.child.id());
-            let started = Instant::now();
-            loop {
-                match launched.child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if started.elapsed() < CLOSE_TIMEOUT => {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    _ => {
-                        // The isolated instance (with its own profile) did not close itself.
-                        end_process_tree(launched.child.id());
-                        let _ = launched.child.wait();
-                        break;
-                    }
+            let pid = launched.child.id();
+            post_close_to_pid(pid);
+            let mut problem = None;
+            if !wait_for_exit(&mut launched.child, CLOSE_TIMEOUT) {
+                // The isolated instance (with its own profile) did not close itself.
+                if let Err(e) = end_process_tree(pid) {
+                    problem = Some(e);
+                }
+                if !wait_for_exit(&mut launched.child, KILL_TIMEOUT) {
+                    // Never wait without a bound: a protected process can outlive taskkill.
+                    let _ = launched.child.kill();
+                    let _ = launched.child.try_wait();
+                    problem.get_or_insert_with(|| {
+                        format!("{app} (pid {pid}) is still running after taskkill")
+                    });
                 }
             }
-            if let Some(dir) = &launched.profile {
-                let _ = std::fs::remove_dir_all(dir);
+            // A single-instance app, or a browser handing the document to an already-running
+            // instance, can exit while the window lives on in another process.
+            let stem = exe_stem(&exe_for(app));
+            if let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_lowercase())
+                && find_titled_window(&stem, &name).is_some()
+            {
+                if let Err(e) = close_titled_window(&exe_for(app), file) {
+                    problem.get_or_insert(e);
+                } else if !wait_for_window_gone(&stem, &name, CLOSE_TIMEOUT) {
+                    problem.get_or_insert_with(|| {
+                        format!("the {app} window showing {name} did not close")
+                    });
+                }
             }
-            Ok(())
+            if let Some(dir) = &launched.profile
+                && let Err(e) = std::fs::remove_dir_all(dir)
+            {
+                problem.get_or_insert_with(|| format!("profile cleanup: {e}"));
+            }
+            problem.map_or(Ok(()), Err)
         }
 
         fn pump(&self, for_: Duration) {
@@ -617,6 +664,100 @@ mod windows_host {
         }
     }
 
+    /// The path `CreateProcess` can start. `Command::new` does not consult the `App Paths`
+    /// registry, where browsers and Office register, so a bare `msedge.exe` would fail on a
+    /// default install; the registered path is tried first, then PATH. A full path is used as it
+    /// is, and a missing program is a clear error instead of a spawn error.
+    pub(crate) fn resolve_exe(app: &str) -> Result<PathBuf, String> {
+        let exe = exe_for(app);
+        let path = PathBuf::from(&exe);
+        if path.components().count() > 1 || path.is_absolute() {
+            return path
+                .is_file()
+                .then_some(path)
+                .ok_or_else(|| format!("{exe} does not exist"));
+        }
+        app_path(&exe).or_else(|| on_path(&exe)).ok_or_else(|| {
+            format!("cannot find {exe}: give the full path in the case's `open` step")
+        })
+    }
+
+    /// The registered `App Paths` entry, which is how a shell finds an installed program that is
+    /// not on PATH. The current user's entry wins over the machine-wide one; a 32-bit program
+    /// registers under `WOW6432Node`.
+    fn app_path(exe: &str) -> Option<PathBuf> {
+        let exe = exe.strip_suffix(".exe").unwrap_or(exe);
+        for key in [
+            format!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe}.exe"),
+            format!(
+                "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe}.exe"
+            ),
+        ] {
+            let key = wide(&key);
+            for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+                if let Some(value) = registry_string(root, &key) {
+                    let path = PathBuf::from(value.trim().trim_matches('"'));
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn on_path(exe: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(exe))
+            .find(|candidate| candidate.is_file())
+    }
+
+    fn registry_string(root: HKEY, key: &[u16]) -> Option<String> {
+        let mut bytes = 0u32;
+        // SAFETY: `key` is NUL-terminated and stays alive for both calls; a missing key is an
+        // error code, not undefined behaviour.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(key.as_ptr()),
+                PCWSTR::null(),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut bytes),
+            )
+        };
+        if status != ERROR_SUCCESS || bytes < 4 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+        let mut size = bytes;
+        // SAFETY: the first call reported `bytes` of room, and `buffer` has that many bytes.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(key.as_ptr()),
+                PCWSTR::null(),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        // The value is NUL-terminated UTF-16.
+        let len = (size as usize / 2).saturating_sub(1);
+        let value = String::from_utf16_lossy(&buffer[..len]);
+        (!value.trim().is_empty()).then_some(value)
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
     /// Whether two app names mean the same program, ignoring case and a trailing `.exe`.
     pub(crate) fn same_app(a: &str, b: &str) -> bool {
         fn key(s: &str) -> String {
@@ -626,8 +767,10 @@ mod windows_host {
         key(a) == key(b)
     }
 
+    /// By file stem, so a full path (the way `resolve_exe` returns it) still gets the throwaway
+    /// profile; a bare-name comparison would start the user's own browser instead.
     fn is_chromium(exe: &str) -> bool {
-        matches!(exe.to_lowercase().as_str(), "msedge.exe" | "chrome.exe")
+        matches!(exe_stem(exe).as_str(), "msedge" | "chrome")
     }
 
     fn exe_stem(exe: &str) -> String {
@@ -771,67 +914,106 @@ mod windows_host {
         // SAFETY: `window` comes from EnumWindows.
         let pid = window_pid(window);
         if pid == close.pid {
-            // SAFETY: posting a close message changes only that window.
-            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            post_close(window);
         }
         BOOL(1)
     }
 
+    fn post_close(window: HWND) {
+        // SAFETY: posting a close message changes only that window.
+        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+
     /// Close a window of `exe` whose title contains `file`'s name, and nothing else. Used when a
-    /// document was opened by the system rather than by this host.
+    /// document was opened by the system rather than by this host, or handed to another process.
     fn close_titled_window(exe: &str, file: &Path) -> Result<(), String> {
         let name = file
             .file_name()
             .map(|n| n.to_string_lossy().to_lowercase())
             .ok_or("the fixture has no file name")?;
-        let mut close = CloseTitled {
-            stem: exe_stem(exe),
-            name,
-            closed: false,
+        let window = find_titled_window(&exe_stem(exe), &name)
+            .ok_or_else(|| format!("no {exe} window is showing it"))?;
+        post_close(window);
+        Ok(())
+    }
+
+    fn find_titled_window(stem: &str, name: &str) -> Option<HWND> {
+        let mut find = FindTitled {
+            stem: stem.to_owned(),
+            name: name.to_owned(),
+            found: HWND::default(),
         };
-        // SAFETY: the callback only touches `close` during this synchronous call.
+        // SAFETY: the callback only touches `find` during this synchronous call.
         unsafe {
             let _ = EnumWindows(
-                Some(close_titled),
-                LPARAM(&mut close as *mut CloseTitled as isize),
+                Some(find_titled),
+                LPARAM(&mut find as *mut FindTitled as isize),
             );
         }
-        close
-            .closed
-            .then_some(())
-            .ok_or_else(|| format!("no {exe} window is showing it"))
+        (!find.found.0.is_null()).then_some(find.found)
     }
 
-    struct CloseTitled {
+    struct FindTitled {
         stem: String,
         name: String,
-        closed: bool,
+        found: HWND,
     }
 
-    unsafe extern "system" fn close_titled(window: HWND, param: LPARAM) -> BOOL {
-        // SAFETY: `param` points at a `CloseTitled` that outlives this call.
-        let close = unsafe { &mut *(param.0 as *mut CloseTitled) };
+    unsafe extern "system" fn find_titled(window: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: `param` points at a `FindTitled` that outlives this call.
+        let find = unsafe { &mut *(param.0 as *mut FindTitled) };
         // SAFETY: `window` comes from EnumWindows.
         let pid = window_pid(window);
-        let matches = exe_stem_of_pid(pid).is_some_and(|stem| stem == close.stem)
-            && window_title(window).is_some_and(|title| title.to_lowercase().contains(&close.name));
+        let matches = exe_stem_of_pid(pid).is_some_and(|stem| stem == find.stem)
+            && window_title(window).is_some_and(|title| title.to_lowercase().contains(&find.name));
         if matches {
-            // SAFETY: posting a close message changes only that window.
-            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            close.closed = true;
+            find.found = window;
             return BOOL(0);
         }
         BOOL(1)
     }
 
+    /// Waits at most `timeout` for the named window to disappear.
+    fn wait_for_window_gone(stem: &str, name: &str, timeout: Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            if find_titled_window(stem, name).is_none() {
+                return true;
+            }
+            if started.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Waits at most `timeout` for the child to exit; reports whether it did.
+    fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) if started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// Ends a process tree that refused to close; only ever used on a throwaway instance.
-    fn end_process_tree(pid: u32) {
-        let _ = Command::new("taskkill")
+    fn end_process_tree(pid: u32) -> Result<(), String> {
+        let status = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .map_err(|e| format!("taskkill for pid {pid}: {e}"))?;
+        status
+            .success()
+            .then_some(())
+            .ok_or_else(|| format!("taskkill for pid {pid} failed"))
     }
 
     #[cfg(test)]
@@ -859,6 +1041,24 @@ mod windows_host {
             assert!(is_chromium("msedge.exe"));
             assert!(is_chromium("chrome.exe"));
             assert!(!is_chromium("notepad.exe"));
+        }
+
+        #[test]
+        fn a_full_path_is_still_a_browser() {
+            assert!(is_chromium(
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+            ));
+            assert!(is_chromium(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+            ));
+            assert!(!is_chromium(r"C:\Tools\notepad.exe"));
+        }
+
+        #[test]
+        fn a_full_path_is_used_as_given_and_a_missing_program_is_an_error() {
+            let notepad = r"C:\Windows\System32\notepad.exe";
+            assert_eq!(resolve_exe(notepad).unwrap(), PathBuf::from(notepad));
+            assert!(resolve_exe(r"C:\nowhere\tweakie-missing.exe").is_err());
         }
     }
 }
