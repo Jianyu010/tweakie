@@ -1,18 +1,23 @@
 //! `cargo run -p tweakie-probe [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
-//! [--attention <seconds>]`
+//! [--attention <seconds>] [--deny <app-name-or-path>]... [--stop-recorder]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
 //! `--ui-tree-evidence` prints the tree the way the context compiler would hand it over, as one
 //! untrusted text evidence item. With `--attention`, it first runs the Recorder for that many
 //! seconds (switch windows and click around meanwhile) and adds its recent activity, as an ask
-//! would. The quickest way to check a driver while writing it.
+//! would, and keeps it running while the packet is captured; with `--attention`, `--deny` apps
+//! leave no frame or event, as the Settings deny list does. `--stop-recorder` stops the Recorder
+//! before the packet instead, for a run whose own captures must not overlap the packet's. The
+//! quickest way to check a driver while writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use tweakie_contracts::{EvidenceContent, EvidenceHandle, FrameTier};
+use tweakie_contracts::{
+    AttentionEvent, AttentionEventKind, EvidenceContent, EvidenceHandle, Frame, FrameTier,
+};
 use tweakie_driver::{OsDriver, UiNode, UiTreeRequest};
 use tweakie_recorder::api::Recorder;
 
@@ -31,6 +36,8 @@ fn main() -> ExitCode {
     let mut show_tree = false;
     let mut show_evidence = false;
     let mut attention: Option<u64> = None;
+    let mut denied: Vec<String> = Vec::new();
+    let mut stop_recorder = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--screenshot" => match args.next() {
@@ -43,8 +50,23 @@ fn main() -> ExitCode {
                 Some(secs) => attention = Some(secs),
                 None => return usage(),
             },
+            "--deny" => match args.next() {
+                Some(app) => denied.push(app),
+                None => return usage(),
+            },
+            "--stop-recorder" => stop_recorder = true,
             _ => return usage(),
         }
+    }
+    // The deny list only reaches the Recorder, which only runs with `--attention`: a run without
+    // it would silently test nothing.
+    if !denied.is_empty() && attention.is_none() {
+        eprintln!("--deny applies to --attention: it is the Recorder's list");
+        return usage();
+    }
+    if stop_recorder && attention.is_none() {
+        eprintln!("--stop-recorder applies to --attention: there is no Recorder without it");
+        return usage();
     }
 
     let driver = current_driver();
@@ -55,6 +77,7 @@ fn main() -> ExitCode {
 
     let clip = attention.map(|secs| {
         let recorder = Recorder::new(driver.clone());
+        recorder.set_denied_apps(denied);
         recorder.start();
         println!("recording recent activity for {secs} s…");
         wait(Duration::from_secs(secs));
@@ -88,6 +111,21 @@ fn main() -> ExitCode {
             clip.frames.len(),
             crop_bytes / 1024
         );
+        // Printed before the packet, so a manual check still sees what the Recorder had if the
+        // capture after it fails.
+        let now = SystemTime::now();
+        for frame in &clip.frames {
+            println!("frame: {}", describe_frame(frame, now));
+        }
+        for event in &clip.events {
+            println!("event: {}", describe_event(event, now));
+        }
+        // An ask captures its packet while the Recorder keeps running, so that is the default
+        // here too (and what #149 needs in order to reproduce). A run that must not overlap the
+        // packet's own captures asks for the stop.
+        if stop_recorder {
+            recorder.stop();
+        }
         clip
     });
 
@@ -151,9 +189,61 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!(
         "usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
-         [--attention <seconds>]"
+         [--attention <seconds>] [--deny <app-name-or-path>]... [--stop-recorder]"
     );
     ExitCode::from(2)
+}
+
+/// One frame of the clip, with how long before `now` it was taken.
+fn describe_frame(frame: &Frame, now: SystemTime) -> String {
+    let ago = now
+        .duration_since(frame.at)
+        .unwrap_or_default()
+        .as_secs_f64();
+    format!(
+        "{ago:.1} s ago: display {}, {:?}, {} KB{}",
+        frame.display,
+        frame.tier,
+        frame.jpeg.len() / 1024,
+        if frame.cursor_crop.is_some() {
+            ", crop"
+        } else {
+            ""
+        }
+    )
+}
+
+/// One event of the clip, with how long before `now` it happened.
+fn describe_event(event: &AttentionEvent, now: SystemTime) -> String {
+    let ago = now
+        .duration_since(event.at)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let what = match &event.kind {
+        AttentionEventKind::FocusChanged {
+            app, window_title, ..
+        } => format!(
+            "switched to {:?}{}",
+            app.as_deref().unwrap_or("an unknown app"),
+            window_title
+                .as_deref()
+                .map(|title| format!(" — {title:?}"))
+                .unwrap_or_default()
+        ),
+        // Names and URLs come from other programs: Debug quotes and escapes them, so one event
+        // stays one line and cannot fake a `frame:` or `event:` line.
+        AttentionEventKind::Click { x, y, element, .. } => format!(
+            "click at ({x:.2}, {y:.2}){}",
+            element
+                .as_deref()
+                .map(|element| format!(" on {element:?}"))
+                .unwrap_or_default()
+        ),
+        AttentionEventKind::Scroll { .. } => "scroll".into(),
+        AttentionEventKind::SelectionChanged => "selection changed".into(),
+        AttentionEventKind::UrlChanged { url } => format!("url changed to {url:?}"),
+    };
+    format!("{ago:.1} s ago: {what}")
 }
 
 /// Print one node per line, indented by depth; returns the number of nodes printed.
