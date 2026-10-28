@@ -177,6 +177,20 @@ impl Drop for TailCapture {
     }
 }
 
+/// Whether a frame captured at `capture_started` may enter the buffer: Tweakie is not in front,
+/// the app is not denied, focus is known, and no pause is in effect right now. The pause is
+/// checked again here, not only in the loop: a snapshot or tail on another thread can find a
+/// pause that began during the capture, clear the buffer and set `paused`, and this frame must
+/// not refill it.
+fn may_buffer(b: &Buffer, capture_started: SystemTime) -> bool {
+    !b.own_front
+        && !b.denied
+        && !b.focus_unknown
+        && b.paused.is_none()
+        && !b.blind
+        && capture_started >= b.active_since
+}
+
 /// Whether this tail captured `display` during the tail and found its screen unchanged.
 fn tail_saw_unchanged(b: &Buffer, tail: Option<&TailCapture>, display: u64) -> bool {
     tail.is_some_and(|tail| {
@@ -805,11 +819,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     // user returned to, which the privacy rule excludes. A denied app, or one
                     // the focus read cannot rule out, is dropped the same way when that changed
                     // during the capture.
-                    if !b.own_front
-                        && !b.denied
-                        && !b.focus_unknown
-                        && capture_started >= b.active_since
-                    {
+                    if may_buffer(&b, capture_started) {
                         if !b.frames.push(frame) {
                             // The display's screen did not change: a tail may safely use its
                             // newest stored frame.
@@ -865,11 +875,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                                 cursor_crop: None,
                             };
                             let mut b = lock(buffer);
-                            if !b.own_front
-                                && !b.denied
-                                && !b.focus_unknown
-                                && capture_started >= b.active_since
-                            {
+                            if may_buffer(&b, capture_started) {
                                 if !b.frames.push(frame) {
                                     note_unchanged_screen(&mut b, shot_display);
                                 }
@@ -1012,4 +1018,31 @@ fn driver_issue(what: &str, error: &DriverError) -> Issue {
         _ => IssueKind::Failed,
     };
     Issue::new(kind, format!("recent activity, {what}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_from_before_a_pause_never_enters_the_buffer() {
+        let mut b = Buffer::new(&RecorderConfig::default());
+        let started = SystemTime::now();
+        b.active_since = started - Duration::from_secs(1);
+        assert!(may_buffer(&b, started));
+
+        // A snapshot or tail on another thread found the lock screen after the capture began:
+        // this frame must not refill the buffer its check just cleared.
+        b.paused = Some(PauseReason::ScreenLocked);
+        assert!(
+            !may_buffer(&b, started),
+            "a pause found during the capture wins"
+        );
+        assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
+
+        // The same for a driver that cannot say when to pause.
+        b.paused = None;
+        b.blind = true;
+        assert!(!may_buffer(&b, started), "an unknown pause state holds off");
+    }
 }
