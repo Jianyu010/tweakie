@@ -8,6 +8,16 @@ use tweakie_contracts::ContextPacket;
 /// Port of `ContextCapture.capture()`. Never fails: each piece that cannot be read becomes a
 /// note in [`ContextPacket::capture_issues`] and the rest is still captured.
 pub fn capture_context(driver: &dyn OsDriver) -> ContextPacket {
+    capture_context_traced(driver, &mut |_| {})
+}
+
+/// [`capture_context`], reporting each step to `trace` *before* it runs. A native crash inside
+/// one driver call cannot be reported as a note, so a caller that prints the step first leaves
+/// the last line naming where a running process died (#149).
+pub fn capture_context_traced(
+    driver: &dyn OsDriver,
+    trace: &mut dyn FnMut(&'static str),
+) -> ContextPacket {
     let mut packet = ContextPacket::default();
     let mut issues = Issues::default();
 
@@ -21,6 +31,7 @@ pub fn capture_context(driver: &dyn OsDriver) -> ContextPacket {
     let screen_off = denied(Permission::ScreenCapture);
 
     // The app name and id need no permission; the window details do.
+    trace("focused_app");
     match driver.focused_app() {
         Ok(app) => {
             packet.app_name = app.name.clone();
@@ -30,6 +41,7 @@ pub fn capture_context(driver: &dyn OsDriver) -> ContextPacket {
                 packet.document_path = app.document_path.clone();
             }
             if app.id.is_some() {
+                trace("browser_url");
                 packet.url = issues.take(driver.browser_url(&app)).flatten();
             }
         }
@@ -39,9 +51,11 @@ pub fn capture_context(driver: &dyn OsDriver) -> ContextPacket {
     if accessibility_off {
         issues.push(DriverError::PermissionDenied(Permission::Accessibility));
     } else {
+        trace("selected_text");
         packet.selected_text = issues.take(driver.selected_text()).flatten();
     }
 
+    trace("cursor");
     let cursor = issues.take(driver.cursor());
     if let Some(c) = cursor {
         packet.cursor_in_screenshot = Some((c.x, c.y));
@@ -53,6 +67,7 @@ pub fn capture_context(driver: &dyn OsDriver) -> ContextPacket {
             display: cursor.map(|c| c.display),
             ..Default::default()
         };
+        trace("screenshot");
         packet.screenshot_jpeg = issues.take(driver.screenshot(&request)).map(|s| s.jpeg);
     }
 
@@ -195,6 +210,38 @@ mod tests {
             driver.screenshot_requests.lock().unwrap()[0].display,
             Some(DisplayId(7))
         );
+    }
+
+    #[test]
+    fn each_capture_step_is_reported_before_it_runs() {
+        let driver = FakeDriver::default();
+        let mut steps = Vec::new();
+        let packet = capture_context_traced(&driver, &mut |step| steps.push(step));
+        assert_eq!(packet.app_name.as_deref(), Some("Edge"));
+        assert_eq!(
+            steps,
+            [
+                "focused_app",
+                "browser_url",
+                "selected_text",
+                "cursor",
+                "screenshot"
+            ]
+        );
+    }
+
+    #[test]
+    fn steps_that_are_skipped_are_not_reported() {
+        let driver = FakeDriver {
+            permissions: vec![
+                denied(Permission::Accessibility),
+                denied(Permission::ScreenCapture),
+            ],
+            ..Default::default()
+        };
+        let mut steps = Vec::new();
+        capture_context_traced(&driver, &mut |step| steps.push(step));
+        assert_eq!(steps, ["focused_app", "browser_url", "cursor"]);
     }
 
     #[test]

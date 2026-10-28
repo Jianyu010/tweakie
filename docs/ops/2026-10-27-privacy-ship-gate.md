@@ -65,5 +65,8 @@ cargo test -p tweakie-app
 3. Start `cargo run -p tweakie-probe -- --attention 15`, press Win+L immediately, wait about
    5 s, unlock: no printed `frame:` or `event:` line falls between the lock and the unlock (each
    line says how long before the snapshot it happened, and events are not printed past a crash).
+   The probe prints each step to stderr before it runs; if it dies instead, the last
+   `probe:`/`capture:` line names the step (the Recorder stop or one driver call) — add it to
+   #149.
 4. Ask once with recent activity on; close the panel; open `history.json`: the turn has a
    `contextDescription`, no image bytes, no `after_asking` block and no timeline.
