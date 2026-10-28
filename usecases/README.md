@@ -67,6 +67,7 @@ Family `read-screen` · floor `nightly` · status `active` · guards #11
 
 | Case | UC | Title | Tier | Status | Platforms | Judge |
 |---|---|---|---|---|---|---|
+| [`notepad-text`](read-screen/cases/notepad-text/case.toml) |  | Read a text file in Notepad | nightly | probation | windows | yes |
 | [`picture-subject`](read-screen/cases/picture-subject/case.toml) | UC-001 | What is in this picture | nightly | probation | macos | yes |
 | [`text-and-picture`](read-screen/cases/text-and-picture/case.toml) | UC-002 | How does this text relate to this picture | nightly | documented | macos | no |
 

@@ -92,7 +92,12 @@ pub fn attempt(
             notes.push(format!("could not close the {app} document: {e}"));
         }
     }
-    let _ = std::fs::remove_dir_all(&workdir);
+    if let Err(e) = std::fs::remove_dir_all(&workdir) {
+        notes.push(format!(
+            "left the fixture copies at {} ({e})",
+            workdir.display()
+        ));
+    }
     // The screen locked mid-case: blocked, not failed.
     let locked = if result.is_err() {
         held(driver.as_ref())
@@ -254,6 +259,12 @@ fn steps(
     deadline: Instant,
 ) -> Result<(ContextPacket, Metrics), String> {
     std::fs::create_dir_all(workdir).map_err(|e| format!("temp dir: {e}"))?;
+    // The work directory's name already carries the process and attempt numbers; reuse it so a
+    // copy's name is unique without another argument.
+    let tag = workdir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let budget = case.file.budget_minutes;
     for (i, step) in case.file.steps.iter().enumerate() {
         // The steps share the attempt's wall limit with the answer and the judge.
@@ -265,11 +276,12 @@ fn steps(
             Step::Open { app, file } => {
                 let source = case.dir.join(file);
                 let name = source.file_name().ok_or("fixture has no file name")?;
-                // One directory per step, so two fixtures with the same name never collide;
-                // the file keeps its name, which is what the window title shows.
+                // One directory per step, so two fixtures with the same name never collide; the
+                // copy's name is unique to this attempt, so a window title that names it can only
+                // be the copy, never the user's own file of the same name.
                 let dir = workdir.join(format!("{}", i + 1));
                 std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
-                let copy = dir.join(name);
+                let copy = dir.join(copy_name(name, &tag, i));
                 std::fs::copy(&source, &copy).map_err(|e| format!("copy {file}: {e}"))?;
                 host.open(app, &copy)?;
                 opened.push((app.clone(), copy));
@@ -300,22 +312,63 @@ fn steps(
     Err("the case has no `ask` step".into())
 }
 
+/// The copy's name: the fixture's stem plus the run's tag and the step, same extension. Unique
+/// across a run, so a window title that names it can only be the copy, not the user's own file.
+fn copy_name(name: &std::ffi::OsStr, tag: &str, step: usize) -> std::ffi::OsString {
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    format!("{stem}-{tag}-{}{extension}", step + 1).into()
+}
+
 fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<(), String> {
     let started = Instant::now();
+    let mut last_ask: Option<Instant> = None;
+    // Why the last `front` ask failed, if it did. A match on the app name alone is not proof
+    // that the launched copy is front — the user's own window of the same app can be.
+    let mut last_error = None;
     loop {
-        if driver
-            .focused_app()
-            .ok()
-            .and_then(|a| a.name)
-            .is_some_and(|n| n == app)
+        // Ask on the cadence even when the app already matches, so the window the host launched
+        // — not just any window of the app — is the one brought forward.
+        if last_ask.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            last_ask = Some(Instant::now());
+            last_error = host.front(app).err();
+        }
+        if last_error.is_none()
+            && driver
+                .focused_app()
+                .ok()
+                .is_some_and(|focused| front_is(app, &focused))
         {
             return Ok(());
         }
         if started.elapsed() > FRONT_TIMEOUT {
-            return Err(format!("{app} did not come to the front"));
+            return Err(last_error.unwrap_or_else(|| format!("{app} did not come to the front")));
         }
         host.pump(Duration::from_millis(100));
     }
+}
+
+/// Whether the frontmost app is `app`: its display name (macOS and Windows), its executable's
+/// stem, or its full path. Windows cases name the executable (`notepad.exe`) while the driver
+/// reports the version resource's name ("Notepad").
+fn front_is(app: &str, focused: &tweakie_driver::FocusedApp) -> bool {
+    // Both separators, because the case tree is checked on Linux too, where `Path` treats only
+    // `/` as one and a Windows path's "file name" is the whole string.
+    fn key(s: &str) -> String {
+        let lower = s.trim().to_lowercase();
+        let file = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        file.strip_suffix(".exe").unwrap_or(file).to_owned()
+    }
+    let wanted = key(app);
+    if wanted.is_empty() {
+        return false;
+    }
+    focused.name.as_deref().is_some_and(|n| key(n) == wanted)
+        || focused.id.as_deref().is_some_and(|id| key(id) == wanted)
 }
 
 /// Sends one question; returns time to first text, the whole answer, total time, and the token
@@ -364,8 +417,21 @@ async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
     use std::sync::Mutex;
     use tweakie_driver::*;
+
+    #[test]
+    fn a_copy_gets_a_unique_name_and_keeps_its_extension() {
+        assert_eq!(
+            copy_name(OsStr::new("relation.txt"), "files-7-3", 0),
+            OsString::from("relation-files-7-3-1.txt")
+        );
+        assert_eq!(
+            copy_name(OsStr::new("README"), "files-0-0", 1),
+            OsString::from("README-files-0-0-2")
+        );
+    }
 
     /// A screen where `open`/`front` change the frontmost app, as macOS would.
     #[derive(Default)]
@@ -507,6 +573,25 @@ mod tests {
             ["TextEdit", "Preview"],
             "only what it opened"
         );
+    }
+
+    #[test]
+    fn an_app_matches_by_name_or_executable() {
+        let focused = |name: Option<&str>, id: Option<&str>| tweakie_driver::FocusedApp {
+            name: name.map(str::to_owned),
+            id: id.map(str::to_owned),
+            ..Default::default()
+        };
+        let notepad = focused(Some("Notepad"), Some(r"C:\Windows\System32\notepad.exe"));
+        assert!(front_is("Notepad", &notepad));
+        assert!(front_is("notepad.exe", &notepad));
+        assert!(front_is(r"C:\Windows\System32\NOTEPAD.EXE", &notepad));
+        let edge = focused(Some("Microsoft Edge"), Some(r"C:\Edge\msedge.exe"));
+        assert!(front_is("Microsoft Edge", &edge));
+        assert!(front_is("msedge.exe", &edge));
+        assert!(front_is("C:/Edge/MSEDGE.EXE", &edge));
+        assert!(!front_is("chrome.exe", &edge));
+        assert!(!front_is("", &edge));
     }
 
     #[test]
