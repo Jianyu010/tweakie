@@ -83,7 +83,11 @@ async fn test_claude_code_endpoint(endpoint: &ClaudeCodeEndpoint) -> Result<Stri
         .map_err(|e| format!("Could not reach the endpoint: {e}"))?;
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
-    if let Some(note) = no_model_list(status) {
+    // Anthropic's own API serves the model list, so a 404 there means a wrong path or a proxy
+    // answering, not a gateway without the endpoint.
+    if !endpoint.is_official()
+        && let Some(note) = no_model_list(status)
+    {
         return Ok(note);
     }
     if status != 200 {

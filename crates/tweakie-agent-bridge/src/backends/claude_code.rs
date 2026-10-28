@@ -66,11 +66,15 @@ impl ClaudeCodeEndpoint {
         "ANTHROPIC_SMALL_FAST_MODEL",
     ];
 
-    /// Whether the base URL is Anthropic's own API root (or unset).
+    /// Whether the base URL is Anthropic's own API root (or unset). Scheme and host are
+    /// case-insensitive, so `HTTPS://API.Anthropic.com` counts too.
     pub fn is_official(&self) -> bool {
         self.base_url.as_deref().is_none_or(|url| {
             matches!(
-                url.trim().trim_end_matches('/'),
+                url.trim()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+                    .as_str(),
                 "https://api.anthropic.com" | "https://api.anthropic.com/v1"
             )
         })
@@ -702,6 +706,7 @@ mod tests {
             None,
             Some("https://api.anthropic.com/"),
             Some("https://api.anthropic.com/v1"),
+            Some("HTTPS://API.Anthropic.com"),
         ] {
             let mut e = env(&[("ANTHROPIC_AUTH_TOKEN", "old")]);
             endpoint(url).apply(&mut e);
