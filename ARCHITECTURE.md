@@ -63,7 +63,7 @@ history.
 | L5 | `tweakie-probe` | prints what the current driver captures; `--attention <s>` runs the Recorder first and adds its recent activity |
 | L5 | `tweakie-usecase` | the use-case runner (`docs/specs/2026-10-23-use-cases.md`): reads `usecases/`, runs each case on a Mac through the real driver, Recorder, capture and provider (no keystrokes, no tray UI), checks its deterministic expectations, asks the agent and has a judge score the answer, and writes `run.json`; macOS only |
 
-- **Providers.** `AgentProvider` streams `AgentOutput::{Text, Status}` from an `AskRequest`
+- **Providers.** `AgentProvider` streams `AgentOutput::{Text, Status, Usage}` from an `AskRequest`
   (question, context, earlier turns). `AgentChoice` names the three built-in choices and builds
   the selected one:
   - `ClaudeCodeProvider` — the local `claude` CLI in headless mode (subscription login).

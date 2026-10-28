@@ -206,18 +206,40 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
 
     let mut bytes = response.bytes_stream();
     let mut lines = LineBuffer::default();
+    let mut input_tokens = None;
+    let mut output_tokens = None;
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| AgentError::Api(e.to_string()))?;
         for line in lines.push(&chunk) {
             match sse::parse(&line) {
                 Some(sse::Event::Text(text)) => sink.text(text),
-                Some(sse::Event::Stop(reason)) if reason == "refusal" => {
-                    return Err(AgentError::Refusal);
+                Some(sse::Event::Start {
+                    input_tokens: reported,
+                }) => input_tokens = Some(reported),
+                Some(sse::Event::Delta {
+                    stop_reason,
+                    input_tokens: reported_input,
+                    output_tokens: reported_output,
+                }) => {
+                    // Some Anthropic-compatible relays report the prompt cost only here, with
+                    // zeros in `message_start`; when both say, the final event wins.
+                    if let Some(reported) = reported_input {
+                        input_tokens = Some(reported);
+                    }
+                    if let Some(reported) = reported_output {
+                        output_tokens = Some(reported);
+                    }
+                    if stop_reason.as_deref() == Some("refusal") {
+                        return Err(AgentError::Refusal);
+                    }
                 }
                 Some(sse::Event::Error(message)) => return Err(AgentError::Api(message)),
                 _ => {}
             }
         }
+    }
+    if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
+        sink.usage(input, output);
     }
     Ok(())
 }
@@ -230,7 +252,16 @@ pub(crate) mod sse {
     #[derive(Debug, PartialEq, Eq)]
     pub enum Event {
         Text(String),
-        Stop(String),
+        /// `message_start`: what the request's prompt cost.
+        Start {
+            input_tokens: u64,
+        },
+        /// `message_delta`: the run's stop reason and its cumulative token counts.
+        Delta {
+            stop_reason: Option<String>,
+            input_tokens: Option<u64>,
+            output_tokens: Option<u64>,
+        },
         Error(String),
         Other,
     }
@@ -239,8 +270,21 @@ pub(crate) mod sse {
     struct Payload {
         #[serde(rename = "type")]
         kind: Option<String>,
+        message: Option<Message>,
         delta: Option<Delta>,
+        usage: Option<Usage>,
         error: Option<ApiError>,
+    }
+
+    #[derive(Deserialize)]
+    struct Message {
+        usage: Option<Usage>,
+    }
+
+    #[derive(Deserialize)]
+    struct Usage {
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
     }
 
     #[derive(Deserialize)]
@@ -258,9 +302,14 @@ pub(crate) mod sse {
 
     pub fn parse(line: &str) -> Option<Event> {
         let json = line.strip_prefix("data:")?.trim();
-        let payload: Payload = serde_json::from_str(json).ok()?;
-        let delta = payload.delta;
-        Some(match payload.kind.as_deref()? {
+        let Payload {
+            kind,
+            message,
+            delta,
+            usage,
+            error,
+        } = serde_json::from_str(json).ok()?;
+        Some(match kind?.as_str() {
             "content_block_delta" => match delta {
                 Some(Delta {
                     kind: Some(k),
@@ -269,15 +318,19 @@ pub(crate) mod sse {
                 }) if k == "text_delta" => Event::Text(text),
                 _ => Event::Other,
             },
-            "message_delta" => match delta.and_then(|d| d.stop_reason) {
-                Some(reason) => Event::Stop(reason),
-                None => Event::Other,
+            "message_start" => match message.and_then(|m| m.usage) {
+                Some(Usage {
+                    input_tokens: Some(input_tokens),
+                    ..
+                }) => Event::Start { input_tokens },
+                _ => Event::Other,
             },
-            "error" => Event::Error(
-                payload
-                    .error
-                    .map_or_else(|| "unknown error".into(), |e| e.message),
-            ),
+            "message_delta" => Event::Delta {
+                stop_reason: delta.and_then(|d| d.stop_reason),
+                input_tokens: usage.as_ref().and_then(|u| u.input_tokens),
+                output_tokens: usage.and_then(|u| u.output_tokens),
+            },
+            "error" => Event::Error(error.map_or_else(|| "unknown error".into(), |e| e.message)),
             _ => Event::Other,
         })
     }
@@ -309,9 +362,48 @@ mod tests {
     }
 
     #[test]
-    fn stop_reason() {
+    fn message_start_reports_prompt_tokens() {
+        let line = r#"data: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":1200,"output_tokens":1}}}"#;
+        assert_eq!(parse(line), Some(Event::Start { input_tokens: 1200 }));
+    }
+
+    #[test]
+    fn message_delta_reports_stop_reason_and_output_tokens() {
         let line = r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}"#;
-        assert_eq!(parse(line), Some(Event::Stop("refusal".into())));
+        assert_eq!(
+            parse(line),
+            Some(Event::Delta {
+                stop_reason: Some("refusal".into()),
+                input_tokens: None,
+                output_tokens: Some(1),
+            })
+        );
+    }
+
+    #[test]
+    fn a_message_delta_with_only_usage_still_reports_it() {
+        let line = r#"data: {"type":"message_delta","delta":{},"usage":{"output_tokens":42}}"#;
+        assert_eq!(
+            parse(line),
+            Some(Event::Delta {
+                stop_reason: None,
+                input_tokens: None,
+                output_tokens: Some(42),
+            })
+        );
+    }
+
+    #[test]
+    fn a_relay_may_report_the_prompt_cost_only_in_the_delta() {
+        let line = r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":32,"output_tokens":16}}"#;
+        assert_eq!(
+            parse(line),
+            Some(Event::Delta {
+                stop_reason: Some("end_turn".into()),
+                input_tokens: Some(32),
+                output_tokens: Some(16),
+            })
+        );
     }
 
     #[test]
