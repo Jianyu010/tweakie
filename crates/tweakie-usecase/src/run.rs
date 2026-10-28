@@ -254,6 +254,12 @@ fn steps(
     deadline: Instant,
 ) -> Result<(ContextPacket, Metrics), String> {
     std::fs::create_dir_all(workdir).map_err(|e| format!("temp dir: {e}"))?;
+    // The work directory's name already carries the process and attempt numbers; reuse it so a
+    // copy's name is unique without another argument.
+    let tag = workdir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let budget = case.file.budget_minutes;
     for (i, step) in case.file.steps.iter().enumerate() {
         // The steps share the attempt's wall limit with the answer and the judge.
@@ -265,11 +271,12 @@ fn steps(
             Step::Open { app, file } => {
                 let source = case.dir.join(file);
                 let name = source.file_name().ok_or("fixture has no file name")?;
-                // One directory per step, so two fixtures with the same name never collide;
-                // the file keeps its name, which is what the window title shows.
+                // One directory per step, so two fixtures with the same name never collide; the
+                // copy's name is unique to this attempt, so a window title that names it can only
+                // be the copy, never the user's own file of the same name.
                 let dir = workdir.join(format!("{}", i + 1));
                 std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
-                let copy = dir.join(name);
+                let copy = dir.join(copy_name(name, &tag, i));
                 std::fs::copy(&source, &copy).map_err(|e| format!("copy {file}: {e}"))?;
                 host.open(app, &copy)?;
                 opened.push((app.clone(), copy));
@@ -298,6 +305,18 @@ fn steps(
         }
     }
     Err("the case has no `ask` step".into())
+}
+
+/// The copy's name: the fixture's stem plus the run's tag and the step, same extension. Unique
+/// across a run, so a window title that names it can only be the copy, not the user's own file.
+fn copy_name(name: &std::ffi::OsStr, tag: &str, step: usize) -> std::ffi::OsString {
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    format!("{stem}-{tag}-{}{extension}", step + 1).into()
 }
 
 fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<(), String> {
@@ -382,8 +401,21 @@ async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
     use std::sync::Mutex;
     use tweakie_driver::*;
+
+    #[test]
+    fn a_copy_gets_a_unique_name_and_keeps_its_extension() {
+        assert_eq!(
+            copy_name(OsStr::new("relation.txt"), "files-7-3", 0),
+            OsString::from("relation-files-7-3-1.txt")
+        );
+        assert_eq!(
+            copy_name(OsStr::new("README"), "files-0-0", 1),
+            OsString::from("README-files-0-0-2")
+        );
+    }
 
     /// A screen where `open`/`front` change the frontmost app, as macOS would.
     #[derive(Default)]

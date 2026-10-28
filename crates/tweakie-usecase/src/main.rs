@@ -502,6 +502,9 @@ mod windows_host {
         child: Child,
         /// The throwaway Chromium profile, removed on close.
         profile: Option<PathBuf>,
+        /// Window-owning processes of the same app that existed before the launch. A window
+        /// owned by one of them is the user's, even when its title names our document.
+        existing: Vec<u32>,
     }
 
     impl WindowsHost {
@@ -515,6 +518,7 @@ mod windows_host {
     impl crate::run::Host for WindowsHost {
         fn open(&self, app: &str, file: &Path) -> Result<(), String> {
             let exe = resolve_exe(app)?;
+            let existing = window_pids(&exe_stem(exe.to_string_lossy().as_ref()));
             let mut command = Command::new(&exe);
             let mut profile = None;
             if is_chromium(exe.to_string_lossy().as_ref()) {
@@ -566,6 +570,7 @@ mod windows_host {
                 file: file.to_owned(),
                 child,
                 profile,
+                existing,
             });
             Ok(())
         }
@@ -624,14 +629,22 @@ mod windows_host {
             // instance, can exit while the window lives on in another process.
             let stem = exe_stem(&exe_for(app));
             if let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_lowercase())
-                && find_titled_window(&stem, &name).is_some()
+                && let Some(window) = find_titled_window(&stem, &name)
             {
-                if let Err(e) = close_titled_window(&exe_for(app), file) {
-                    problem.get_or_insert(e);
-                } else if !wait_for_window_gone(&stem, &name, CLOSE_TIMEOUT) {
+                if launched.existing.contains(&window_pid(window)) {
+                    // The document went into a window that was the user's before the case: a
+                    // whole-window close would take their other tabs with it, so leave it and
+                    // report it instead.
                     problem.get_or_insert_with(|| {
-                        format!("the {app} window showing {name} did not close")
+                        format!("{app} opened the document in an existing window; left it open")
                     });
+                } else {
+                    post_close(window);
+                    if !wait_for_window_gone(&stem, &name, CLOSE_TIMEOUT) {
+                        problem.get_or_insert_with(|| {
+                            format!("the {app} window showing {name} did not close")
+                        });
+                    }
                 }
             }
             if let Some(dir) = &launched.profile
@@ -758,13 +771,10 @@ mod windows_host {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Whether two app names mean the same program, ignoring case and a trailing `.exe`.
+    /// Whether two app names mean the same program: the display-name mapping first, then the
+    /// executable's stem, so `Microsoft Edge`, `msedge.exe` and a full path to it all match.
     pub(crate) fn same_app(a: &str, b: &str) -> bool {
-        fn key(s: &str) -> String {
-            let lower = s.trim().to_lowercase();
-            lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
-        }
-        key(a) == key(b)
+        exe_stem(&exe_for(a)) == exe_stem(&exe_for(b))
     }
 
     /// By file stem, so a full path (the way `resolve_exe` returns it) still gets the throwaway
@@ -808,6 +818,38 @@ mod windows_host {
             let _ = EnumWindows(Some(find_window), LPARAM(&mut find as *mut Find as isize));
         }
         (!find.found.0.is_null()).then_some(find.found)
+    }
+
+    /// The processes of `stem` that own a window right now.
+    fn window_pids(stem: &str) -> Vec<u32> {
+        let mut find = FindPids {
+            stem: stem.to_owned(),
+            pids: Vec::new(),
+        };
+        // SAFETY: the callback only touches `find` during this synchronous call.
+        unsafe {
+            let _ = EnumWindows(
+                Some(collect_pids),
+                LPARAM(&mut find as *mut FindPids as isize),
+            );
+        }
+        find.pids
+    }
+
+    struct FindPids {
+        stem: String,
+        pids: Vec<u32>,
+    }
+
+    unsafe extern "system" fn collect_pids(window: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: `param` points at a `FindPids` that outlives this call.
+        let find = unsafe { &mut *(param.0 as *mut FindPids) };
+        // SAFETY: `window` comes from EnumWindows.
+        let pid = window_pid(window);
+        if exe_stem_of_pid(pid).is_some_and(|stem| stem == find.stem) && !find.pids.contains(&pid) {
+            find.pids.push(pid);
+        }
+        BOOL(1)
     }
 
     fn find_window_of_app(app: &str) -> Option<HWND> {
@@ -937,6 +979,14 @@ mod windows_host {
         Ok(())
     }
 
+    /// Whether a window title names `name` as its document: the whole title, or the document
+    /// followed by " - " and the app (`relation.txt - Notepad`). A substring match would also
+    /// accept `correlation.txt`.
+    fn title_names(title: &str, name: &str) -> bool {
+        let title = title.trim().trim_start_matches('*').trim().to_lowercase();
+        title == name || title.starts_with(&format!("{name} - "))
+    }
+
     fn find_titled_window(stem: &str, name: &str) -> Option<HWND> {
         let mut find = FindTitled {
             stem: stem.to_owned(),
@@ -965,7 +1015,7 @@ mod windows_host {
         // SAFETY: `window` comes from EnumWindows.
         let pid = window_pid(window);
         let matches = exe_stem_of_pid(pid).is_some_and(|stem| stem == find.stem)
-            && window_title(window).is_some_and(|title| title.to_lowercase().contains(&find.name));
+            && window_title(window).is_some_and(|title| title_names(&title, &find.name));
         if matches {
             find.found = window;
             return BOOL(0);
@@ -1030,10 +1080,29 @@ mod windows_host {
         }
 
         #[test]
-        fn app_names_match_case_and_exe_suffix() {
+        fn app_names_match_across_display_name_executable_and_path() {
             assert!(same_app("notepad.exe", "Notepad"));
             assert!(same_app("Microsoft Edge", "microsoft edge"));
+            assert!(same_app("Microsoft Edge", "msedge.exe"));
+            assert!(same_app(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                "Microsoft Edge"
+            ));
             assert!(!same_app("msedge.exe", "chrome.exe"));
+        }
+
+        #[test]
+        fn a_title_must_name_the_document_not_merely_contain_it() {
+            assert!(title_names(
+                "relation-3-1.txt - Notepad",
+                "relation-3-1.txt"
+            ));
+            assert!(title_names("relation-3-1.txt", "relation-3-1.txt"));
+            assert!(!title_names(
+                "correlation-3-1.txt - Notepad",
+                "relation-3-1.txt"
+            ));
+            assert!(!title_names("Notepad", "relation-3-1.txt"));
         }
 
         #[test]
