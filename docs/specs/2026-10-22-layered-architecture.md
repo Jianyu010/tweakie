@@ -117,8 +117,8 @@ It never decides *what* to do; the agent does.
   the user's session), media (transcript, speech recognition, keyframes) and app adapters
   (YouTube, PDF, IDE). Third-party MCP servers plug in with the same manifest schema.
 - **Inference**: structured one-shot model calls for Attention, Strategist and Assembler, e.g.
-  `infer::<T: Schema>(prompt, images) -> T`. Can be small, local or cheap models. Conversations
-  belong to the Agent Bridge, not here.
+  `infer::<T: Schema>(prompt, images, budget, cancel) -> T`. Can be small, local or cheap models.
+  Conversations belong to the Agent Bridge, not here.
 - **Action engines**: a registry of `ActionEngine`s. *Primitive* engines take click, type and
   set-value calls (cua-driver, AX MCP servers, CDP/Playwright, AppleScript and App Intents).
   *Delegated* engines take a goal and run their own loop (Claude or Codex computer use, Agent S).
