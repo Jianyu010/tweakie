@@ -9,7 +9,11 @@
 //! would, and keeps it running while the packet is captured; with `--attention`, `--deny` apps
 //! leave no frame or event, as the Settings deny list does. `--stop-recorder` stops the Recorder
 //! before the packet instead, for a run whose own captures must not overlap the packet's. The
-//! quickest way to check a driver while writing it.
+//! Each main-thread step is announced on stderr before it runs -- starting and waiting on the
+//! Recorder, the clip's snapshot and printing, the context-capture steps, attaching the clip, the
+//! Recorder stop, the packet print and the UI tree reads -- so a native crash names the step it
+//! died in (#149). The Recorder's own thread is not instrumented, so a crash there can show the
+//! main thread's current marker. The quickest way to check a driver while writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -75,13 +79,23 @@ fn main() -> ExitCode {
         println!("permission: {:?} = {:?}", p.permission, p.state);
     }
 
+    // Kept alive past the packet capture by default, as an ask does: the Recorder's own captures
+    // then run beside the packet's, which is the condition #149 happened in.
+    let mut recorder: Option<Recorder> = None;
     let clip = attention.map(|secs| {
-        let recorder = Recorder::new(driver.clone());
-        recorder.set_denied_apps(denied);
-        recorder.start();
+        let recording = Recorder::new(driver.clone());
+        // The Recorder calls the driver from its own thread from here on; these markers are the
+        // main thread's, so a crash on that thread may show the marker the main thread is at.
+        eprintln!("probe: starting the Recorder");
+        recording.set_denied_apps(denied);
+        recording.start();
+        eprintln!("probe: recording for {secs} s (the Recorder is running)");
         println!("recording recent activity for {secs} s…");
         wait(Duration::from_secs(secs));
-        let clip = recorder.snapshot(Duration::from_secs(600));
+        // The clip's own snapshot and printing are announced too: the one #149 crash so far
+        // stopped at the `clip:` line, before any later step marker.
+        eprintln!("probe: taking the clip's snapshot");
+        let clip = recording.snapshot(Duration::from_secs(600));
         let bytes: usize = clip.frames.iter().map(|f| f.jpeg.len()).sum();
         let sparse = clip
             .frames
@@ -99,6 +113,7 @@ fn main() -> ExitCode {
             .filter_map(|f| f.cursor_crop.as_ref())
             .map(|crop| crop.jpeg.len())
             .sum();
+        eprintln!("probe: printing the clip");
         println!(
             "clip: {} frames ({} dense, {sparse} sparse; {} KB), {} events",
             clip.frames.len(),
@@ -121,18 +136,35 @@ fn main() -> ExitCode {
             println!("event: {}", describe_event(event, now));
         }
         // An ask captures its packet while the Recorder keeps running, so that is the default
-        // here too (and what #149 needs in order to reproduce). A run that must not overlap the
-        // packet's own captures asks for the stop.
+        // here too: the Recorder outlives this closure and is stopped after the packet below. A
+        // run that must not have both ask for the earlier stop.
         if stop_recorder {
-            recorder.stop();
+            eprintln!("probe: stopping the Recorder (--stop-recorder)");
+            recording.stop();
+        } else {
+            // Stopped below, after the packet's capture.
+            recorder = Some(recording);
         }
         clip
     });
 
-    let mut packet = tweakie_tools::api::capture_context(driver.as_ref());
+    // Each step is printed before it runs: a native crash cannot become a capture note, so the
+    // last line names the driver call that died (#149).
+    eprintln!("probe: capturing the context packet");
+    let mut packet = tweakie_tools::api::capture_context_traced(driver.as_ref(), &mut |step| {
+        eprintln!("capture: {step}");
+    });
     if let Some(clip) = &clip {
+        eprintln!("probe: attaching the clip to the packet");
         tweakie_runtime::api::attach_attention(&mut packet, clip);
     }
+    // The packet's captures are done. Printed before the stop, so a crash after a lock screen
+    // says whether it died in the stop or in a capture step (#149).
+    if let Some(recorder) = &recorder {
+        eprintln!("probe: stopping the Recorder");
+        recorder.stop();
+    }
+    eprintln!("probe: printing the packet");
     println!("---\n{}\n---", packet.describe());
     println!("chip: {}", packet.chip_summary());
     for issue in &packet.capture_issues {
@@ -140,6 +172,7 @@ fn main() -> ExitCode {
     }
 
     if show_tree {
+        eprintln!("probe: reading the UI tree");
         match driver.ui_tree(&UiTreeRequest::default()) {
             Ok(tree) => {
                 let count = print_tree(&tree, 0);
@@ -151,6 +184,7 @@ fn main() -> ExitCode {
 
     if show_evidence {
         let handle = EvidenceHandle("probe-ui-tree".into());
+        eprintln!("probe: building the UI tree evidence");
         match tweakie_tools::api::ui_tree_evidence(
             driver.as_ref(),
             &UiTreeRequest::default(),
