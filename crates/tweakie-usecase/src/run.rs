@@ -317,21 +317,19 @@ fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<
 /// stem, or its full path. Windows cases name the executable (`notepad.exe`) while the driver
 /// reports the version resource's name ("Notepad").
 fn front_is(app: &str, focused: &tweakie_driver::FocusedApp) -> bool {
+    // Both separators, because the case tree is checked on Linux too, where `Path` treats only
+    // `/` as one and a Windows path's "file name" is the whole string.
     fn key(s: &str) -> String {
         let lower = s.trim().to_lowercase();
-        lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+        let file = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        file.strip_suffix(".exe").unwrap_or(file).to_owned()
     }
     let wanted = key(app);
     if wanted.is_empty() {
         return false;
     }
     focused.name.as_deref().is_some_and(|n| key(n) == wanted)
-        || focused.id.as_deref().is_some_and(|id| {
-            key(id) == wanted
-                || Path::new(id)
-                    .file_stem()
-                    .is_some_and(|stem| stem.to_string_lossy().to_lowercase() == wanted)
-        })
+        || focused.id.as_deref().is_some_and(|id| key(id) == wanted)
 }
 
 /// Sends one question; returns time to first text, the whole answer, and total time.
@@ -533,6 +531,7 @@ mod tests {
         let edge = focused(Some("Microsoft Edge"), Some(r"C:\Edge\msedge.exe"));
         assert!(front_is("Microsoft Edge", &edge));
         assert!(front_is("msedge.exe", &edge));
+        assert!(front_is("C:/Edge/MSEDGE.EXE", &edge));
         assert!(!front_is("chrome.exe", &edge));
         assert!(!front_is("", &edge));
     }
