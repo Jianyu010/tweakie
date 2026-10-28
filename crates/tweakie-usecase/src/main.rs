@@ -19,8 +19,8 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ModelConfig};
-use tweakie_driver::OsDriver;
+use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ModelConfig, ProxySettings};
+use tweakie_driver::{DriverError, OsDriver};
 use tweakie_runtime::api::system_proxy;
 
 use crate::report::{CaseResult, JudgeInfo, NotRun, Run};
@@ -177,7 +177,13 @@ fn provider(
         model,
         ..Default::default()
     };
-    choice.make_provider(key, &config, system_proxy(driver))
+    let proxy = system_proxy(driver).unwrap_or_else(|e| {
+        if !matches!(e, DriverError::Unsupported { .. }) {
+            eprintln!("tweakie-usecase: no system proxy: {e}");
+        }
+        ProxySettings::default()
+    });
+    choice.make_provider(key, &config, proxy)
 }
 
 fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {

@@ -1,6 +1,7 @@
 //! The system HTTP(S) proxy from CFNetwork: the dictionary `scutil --proxy` prints, read with
 //! `CFNetworkCopySystemProxySettings` (as the Swift v0 did). Only manual proxies are read; a
-//! proxy auto-config (PAC) URL would need a per-request lookup and is not followed.
+//! proxy auto-config (PAC) URL or auto-discovery would need a per-request lookup and is not
+//! followed: with no manual proxy it is reported as an error, so the caller can say why.
 
 use std::ptr::NonNull;
 
@@ -32,7 +33,7 @@ pub(crate) fn system_proxy() -> Result<SystemProxy> {
     let settings: CFRetained<CFDictionary> = unsafe { CFRetained::from_raw(raw) };
     // SAFETY: the proxy dictionary maps CFString keys to CF values.
     let settings: &CFDictionary<CFString, CFType> = unsafe { settings.cast_unchecked() };
-    Ok(parse(|key| {
+    parse(|key| {
         let value = settings.get(&CFString::from_str(key))?;
         if let Some(n) = value.downcast_ref::<CFNumber>() {
             n.as_i64().map(Value::Number)
@@ -41,18 +42,20 @@ pub(crate) fn system_proxy() -> Result<SystemProxy> {
                 .downcast_ref::<CFString>()
                 .map(|s| Value::Text(s.to_string()))
         }
-    }))
+    })
 }
 
 /// Reads the `HTTPS*` and `HTTP*` entries: a proxy counts when its `…Enable` is non-zero and it
-/// has a non-empty host and a valid port.
-fn parse(get: impl Fn(&str) -> Option<Value>) -> SystemProxy {
+/// has a non-empty host and a valid port. Automatic configuration (`ProxyAutoConfigEnable`,
+/// `ProxyAutoDiscoveryEnable`) with no manual proxy is an error: the proxy exists but is not read.
+fn parse(get: impl Fn(&str) -> Option<Value>) -> Result<SystemProxy> {
+    let enabled = |key: &str| matches!(get(key), Some(Value::Number(n)) if n != 0);
     let server = |scheme: &str| {
         let number = |key: &str| match get(&format!("{scheme}{key}")) {
             Some(Value::Number(n)) => Some(n),
             _ => None,
         };
-        if number("Enable").unwrap_or(0) == 0 {
+        if !enabled(&format!("{scheme}Enable")) {
             return None;
         }
         let Some(Value::Text(host)) = get(&format!("{scheme}Proxy")) else {
@@ -65,10 +68,20 @@ fn parse(get: impl Fn(&str) -> Option<Value>) -> SystemProxy {
             port,
         })
     };
-    SystemProxy {
+    let proxy = SystemProxy {
         https: server("HTTPS"),
         http: server("HTTP"),
+    };
+    let automatic = enabled("ProxyAutoConfigEnable") || enabled("ProxyAutoDiscoveryEnable");
+    if proxy == SystemProxy::default() && automatic {
+        return Err(DriverError::Os {
+            operation: "system_proxy",
+            message: "the system proxy is set by auto-configuration (PAC), which is not \
+                      followed; set a manual HTTPS proxy"
+                .into(),
+        });
     }
+    Ok(proxy)
 }
 
 #[cfg(test)]
@@ -82,7 +95,7 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
-        parse(|key| map.get(key).cloned())
+        parse(|key| map.get(key).cloned()).expect("parse")
     }
 
     fn server(host: &str, port: u16) -> Option<ProxyServer> {
@@ -138,8 +151,35 @@ mod tests {
     }
 
     #[test]
+    fn auto_config_without_manual_proxy_is_an_error() {
+        let map = |pairs: Vec<(&str, Value)>| -> HashMap<String, Value> {
+            pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        };
+        for key in ["ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"] {
+            let only_auto = map(vec![(key, Value::Number(1))]);
+            assert!(parse(|k| only_auto.get(k).cloned()).is_err(), "{key}");
+        }
+        // A manual proxy beside PAC is still used.
+        let both = map(vec![
+            ("ProxyAutoConfigEnable", Value::Number(1)),
+            ("HTTPSEnable", Value::Number(1)),
+            ("HTTPSProxy", Value::Text("h".into())),
+            ("HTTPSPort", Value::Number(1)),
+        ]);
+        assert_eq!(
+            parse(|k| both.get(k).cloned()).unwrap().https,
+            server("h", 1)
+        );
+    }
+
+    #[test]
     fn reads_the_live_settings() {
-        // Whatever this Mac has; only checks the call and the cast succeed.
-        system_proxy().expect("CFNetwork proxy settings");
+        // Whatever this Mac has; only checks the call and the cast succeed. A PAC-only Mac
+        // reports that as an error, which is fine here.
+        match system_proxy() {
+            Ok(_) => {}
+            Err(DriverError::Os { message, .. }) => assert!(message.contains("PAC"), "{message}"),
+            Err(e) => panic!("{e}"),
+        }
     }
 }

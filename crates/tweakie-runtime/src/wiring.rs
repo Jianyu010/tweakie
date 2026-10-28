@@ -3,13 +3,15 @@
 //! [`system_proxy`] handing the driver's proxy to the provider.
 
 use tweakie_agent_bridge::api::ProxySettings;
-use tweakie_driver::{OsDriver, SystemProxy};
+use tweakie_driver::{DriverError, OsDriver, SystemProxy};
 
 /// The OS proxy as the agent providers take it, read fresh on each call so a provider rebuilt
-/// after a network change gets the new one. A driver that cannot read it gives no proxy: the CLI
-/// then uses only the proxy variables of its environment.
-pub fn system_proxy(driver: &dyn OsDriver) -> ProxySettings {
-    driver.system_proxy().map(convert).unwrap_or_default()
+/// after a network change gets the new one. On an error the caller passes no proxy (the CLI then
+/// uses only the proxy variables of its environment) and should say why: an
+/// [`DriverError::Unsupported`] is expected on a platform without it, anything else is worth a
+/// log line.
+pub fn system_proxy(driver: &dyn OsDriver) -> Result<ProxySettings, DriverError> {
+    driver.system_proxy().map(convert)
 }
 
 fn convert(proxy: SystemProxy) -> ProxySettings {
@@ -40,7 +42,10 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_driver_gives_no_proxy() {
-        assert_eq!(system_proxy(&UnsupportedDriver), ProxySettings::default());
+    fn unsupported_driver_reports_unsupported() {
+        assert!(matches!(
+            system_proxy(&UnsupportedDriver),
+            Err(DriverError::Unsupported { .. })
+        ));
     }
 }
