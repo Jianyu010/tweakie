@@ -9,8 +9,9 @@
 //! would, and keeps it running while the packet is captured; with `--attention`, `--deny` apps
 //! leave no frame or event, as the Settings deny list does. `--stop-recorder` stops the Recorder
 //! before the packet instead, for a run whose own captures must not overlap the packet's. The
-//! Recorder stop and each context-capture step are printed to stderr before they run, so a native
-//! crash names the step it died in (#149). The quickest way to check a driver while writing it.
+//! Recorder stop, each context-capture step and the packet print are announced on stderr before
+//! they run, so a native crash names the step it died in (#149). The quickest way to check a
+//! driver while writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -130,8 +131,10 @@ fn main() -> ExitCode {
         if stop_recorder {
             eprintln!("probe: stopping the Recorder (--stop-recorder)");
             recording.stop();
+        } else {
+            // Stopped below, after the packet's capture.
+            recorder = Some(recording);
         }
-        recorder = Some(recording);
         clip
     });
 
@@ -150,6 +153,7 @@ fn main() -> ExitCode {
         eprintln!("probe: stopping the Recorder");
         recorder.stop();
     }
+    eprintln!("probe: printing the packet");
     println!("---\n{}\n---", packet.describe());
     println!("chip: {}", packet.chip_summary());
     for issue in &packet.capture_issues {

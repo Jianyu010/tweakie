@@ -21,9 +21,10 @@ pub fn capture_context_traced(
     let mut packet = ContextPacket::default();
     let mut issues = Issues::default();
 
+    trace("permissions");
+    let permissions = driver.permissions();
     let denied = |p: Permission| {
-        driver
-            .permissions()
+        permissions
             .iter()
             .any(|s| s.permission == p && s.state == PermissionState::Denied)
     };
@@ -221,6 +222,7 @@ mod tests {
         assert_eq!(
             steps,
             [
+                "permissions",
                 "focused_app",
                 "browser_url",
                 "selected_text",
@@ -241,7 +243,10 @@ mod tests {
         };
         let mut steps = Vec::new();
         capture_context_traced(&driver, &mut |step| steps.push(step));
-        assert_eq!(steps, ["focused_app", "browser_url", "cursor"]);
+        assert_eq!(
+            steps,
+            ["permissions", "focused_app", "browser_url", "cursor"]
+        );
     }
 
     #[test]
