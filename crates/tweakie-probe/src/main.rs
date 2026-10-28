@@ -1,13 +1,15 @@
 //! `cargo run -p tweakie-probe [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
-//! [--attention <seconds>] [--deny <app-name-or-path>]...`
+//! [--attention <seconds>] [--deny <app-name-or-path>]... [--stop-recorder]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
 //! `--ui-tree-evidence` prints the tree the way the context compiler would hand it over, as one
 //! untrusted text evidence item. With `--attention`, it first runs the Recorder for that many
 //! seconds (switch windows and click around meanwhile) and adds its recent activity, as an ask
-//! would; with `--attention`, `--deny` apps leave no frame or event, as the Settings deny list
-//! does. The quickest way to check a driver while writing it.
+//! would, and keeps it running while the packet is captured; with `--attention`, `--deny` apps
+//! leave no frame or event, as the Settings deny list does. `--stop-recorder` stops the Recorder
+//! before the packet instead, for a run whose own captures must not overlap the packet's. The
+//! quickest way to check a driver while writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -35,6 +37,7 @@ fn main() -> ExitCode {
     let mut show_evidence = false;
     let mut attention: Option<u64> = None;
     let mut denied: Vec<String> = Vec::new();
+    let mut stop_recorder = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--screenshot" => match args.next() {
@@ -51,6 +54,7 @@ fn main() -> ExitCode {
                 Some(app) => denied.push(app),
                 None => return usage(),
             },
+            "--stop-recorder" => stop_recorder = true,
             _ => return usage(),
         }
     }
@@ -58,6 +62,10 @@ fn main() -> ExitCode {
     // it would silently test nothing.
     if !denied.is_empty() && attention.is_none() {
         eprintln!("--deny applies to --attention: it is the Recorder's list");
+        return usage();
+    }
+    if stop_recorder && attention.is_none() {
+        eprintln!("--stop-recorder applies to --attention: there is no Recorder without it");
         return usage();
     }
 
@@ -112,9 +120,12 @@ fn main() -> ExitCode {
         for event in &clip.events {
             println!("event: {}", describe_event(event, now));
         }
-        // Stop before capturing the packet: the Recorder has nothing left to add, and its
-        // captures and input hook do not run alongside the ones the packet takes.
-        recorder.stop();
+        // An ask captures its packet while the Recorder keeps running, so that is the default
+        // here too (and what #149 needs in order to reproduce). A run that must not overlap the
+        // packet's own captures asks for the stop.
+        if stop_recorder {
+            recorder.stop();
+        }
         clip
     });
 
@@ -178,7 +189,7 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!(
         "usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
-         [--attention <seconds>] [--deny <app-name-or-path>]..."
+         [--attention <seconds>] [--deny <app-name-or-path>]... [--stop-recorder]"
     );
     ExitCode::from(2)
 }

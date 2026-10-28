@@ -58,9 +58,10 @@ cargo test -p tweakie-app
    frames, focus events and a click, and no Tweakie window.
 2. Run `cargo run -p tweakie-probe -- --attention 8 --deny "Notepad"` with Notepad focused
    for the whole run (`--deny` takes the display name or the full executable path, and repeats):
-   the clip is empty and carries the deny-list note. Then run it again (`--attention 8`, no
-   `--deny`) with an allowed app focused: new frames appear, and nothing from the denied stretch
-   comes back.
+   the clip is empty and carries the deny-list note. Then run one more time, still with `--deny
+   "Notepad"`: start with Notepad focused for about 3 s, then switch to an allowed app and keep
+   working there for the rest. The deny-list note is there, every printed `frame:`/`event:` line
+   falls after the switch, and nothing from the denied stretch comes back.
 3. Start `cargo run -p tweakie-probe -- --attention 15`, press Win+L immediately, wait about
    5 s, unlock: no printed `frame:` or `event:` line falls between the lock and the unlock (each
    line says how long before the snapshot it happened, and events are not printed past a crash).
