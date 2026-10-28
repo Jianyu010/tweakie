@@ -110,6 +110,8 @@ mod tests {
         input: Mutex<Option<InputEventCallback>>,
         /// The display under the cursor and the displays the driver lists.
         cursor_display: AtomicU64,
+        /// Where the cursor is on that display, as fractions; `None` is the middle.
+        cursor_at: Mutex<Option<(f64, f64)>>,
         /// The display a capture actually returns; `0` follows the request. Lets a test make a
         /// capture fall back to another display, as when a monitor disappears.
         screenshot_display: AtomicU64,
@@ -202,10 +204,11 @@ mod tests {
             Ok(None)
         }
         fn cursor(&self) -> Result<CursorPosition> {
+            let (x, y) = self.cursor_at.lock().unwrap().unwrap_or((0.5, 0.5));
             Ok(CursorPosition {
                 display: self.cursor_display(),
-                x: 0.5,
-                y: 0.5,
+                x,
+                y,
             })
         }
         fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
@@ -1162,6 +1165,38 @@ mod tests {
             .expect("a crop");
         assert_eq!(crop.region, (0.5, 0.5, 0.25, 0.25));
         assert!(crop.jpeg.starts_with(&[0xFF, 0xD8]));
+        r.stop();
+    }
+
+    #[test]
+    fn a_moved_cursor_updates_the_crop_of_an_unchanged_screen() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            r.snapshot(window())
+                .frames
+                .iter()
+                .any(|f| f.cursor_crop.as_ref().is_some_and(|c| c.region.0 == 0.5))
+        }));
+
+        // The pointer moves but the screen does not: no new frame, a new crop on the newest one.
+        *driver.cursor_at.lock().unwrap() = Some((0.2, 0.8));
+        assert!(
+            eventually(|| {
+                r.snapshot(window()).frames.last().is_some_and(|f| {
+                    f.cursor_crop
+                        .as_ref()
+                        .is_some_and(|c| c.region == (0.2, 0.8, 0.25, 0.25))
+                })
+            }),
+            "the stored frame's crop follows the cursor: {:?}",
+            r.snapshot(window())
+                .frames
+                .iter()
+                .map(|f| (f.display, f.cursor_crop.as_ref().map(|c| c.region)))
+                .collect::<Vec<_>>()
+        );
         r.stop();
     }
 

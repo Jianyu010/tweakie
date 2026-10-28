@@ -1,8 +1,10 @@
-//! The frame tiers (ADR-0003). Cursor crops come later (#103).
+//! The frame tiers (ADR-0003).
 //!
 //! - **Dense**: changed frames of the last ~10 s. A frame identical to the previous one of its
 //!   display is dropped, and the newest frame of each display is kept however old it is, so a
-//!   screen that has not changed still has a frame.
+//!   screen that has not changed still has a frame. A frame of the display under the cursor also
+//!   carries a full-resolution crop around the cursor; when the screen did not change but the
+//!   pointer moved, the newest stored frame takes the new crop, so it points where the pointer is.
 //! - **Sparse**: the last ~3 min, only frames tied to an event. A dense frame leaving the 10 s
 //!   window moves here, retagged [`FrameTier::Sparse`], when it is tied; otherwise it is dropped.
 //!   Its extent counts from when the frame stopped being on screen (its display's next frame),
@@ -59,7 +61,8 @@ impl Frames {
     }
 
     /// Adds `frame` to the dense tier unless it is identical to its display's previous frame.
-    /// Returns whether it was kept.
+    /// Returns whether it was kept; a duplicate still refreshes that display's newest frame's
+    /// crop (the pointer moved over a screen that did not change).
     pub(crate) fn push(&mut self, frame: Frame) -> bool {
         self.dense.push(frame)
     }
@@ -133,6 +136,17 @@ impl DenseRing {
     fn push(&mut self, frame: Frame) -> bool {
         let hash = digest(&frame.jpeg);
         if self.last.get(&frame.display) == Some(&hash) {
+            // The same screen, but the crop is around the cursor: keep the stored frame (and
+            // when it was taken) and move its crop to where the pointer is now. Without this a
+            // pointer moved over a static screen would leave the crop where it last changed.
+            if let Some(stored) = self
+                .frames
+                .iter_mut()
+                .rev()
+                .find(|stored| stored.display == frame.display)
+            {
+                stored.cursor_crop = frame.cursor_crop;
+            }
             return false;
         }
         self.last.insert(frame.display, hash);
@@ -296,6 +310,7 @@ fn digest(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tweakie_contracts::CursorCrop;
 
     fn t(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + secs)
@@ -331,6 +346,32 @@ mod tests {
         assert!(ring.push(frame(t(0), 2, 1)), "same picture, other display");
         assert!(ring.push(frame(t(0), 1, 2)));
         assert_eq!(ring.frames.len(), 3);
+    }
+
+    #[test]
+    fn an_unchanged_screen_takes_the_new_crop() {
+        let mut ring = DenseRing::new(Duration::from_secs(10));
+        let mut first = frame(t(0), 1, 1);
+        first.cursor_crop = Some(CursorCrop {
+            jpeg: vec![0xFF, 0xD8, 1],
+            region: (0.1, 0.1, 0.25, 0.25),
+        });
+        assert!(ring.push(first));
+
+        // The pointer moved, the screen did not.
+        let mut second = frame(t(1), 1, 1);
+        second.cursor_crop = Some(CursorCrop {
+            jpeg: vec![0xFF, 0xD8, 2],
+            region: (0.6, 0.6, 0.25, 0.25),
+        });
+        assert!(!ring.push(second), "the screen did not change");
+        assert_eq!(ring.frames.len(), 1, "the stored frame stays");
+        assert_eq!(
+            ring.frames[0].cursor_crop.as_ref().map(|c| c.region),
+            Some((0.6, 0.6, 0.25, 0.25)),
+            "the crop follows the cursor"
+        );
+        assert_eq!(ring.frames[0].at, t(0), "the screen was taken at t(0)");
     }
 
     #[test]
