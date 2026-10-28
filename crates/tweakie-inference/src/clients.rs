@@ -457,7 +457,9 @@ fn http_issue(status: u16, body: &str) -> Issue {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         })
-        .unwrap_or_else(|| body.chars().take(200).collect());
+        .unwrap_or_else(|| body.to_owned());
+    // The panel and the logs get this: cap it whether it came from a JSON message or a page.
+    let message: String = message.chars().take(200).collect();
     Issue::new(
         IssueKind::Failed,
         format!("inference: HTTP {status}: {message}"),
@@ -612,6 +614,16 @@ mod tests {
     }
 
     #[test]
+    fn a_long_http_message_is_shortened() {
+        let body = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(500));
+        let issue = http_issue(500, &body);
+        assert_eq!(
+            issue.message.chars().count(),
+            "inference: HTTP 500: ".len() + 200
+        );
+    }
+
+    #[test]
     fn endpoints_accept_a_root_or_the_full_url() {
         assert_eq!(
             anthropic_endpoint("https://api.anthropic.com"),
@@ -692,13 +704,16 @@ mod tests {
             "{debug}"
         );
 
-        // A transport error: a port nothing listens on, and a key in the query.
+        // A transport error without racing another test for a released port: this listener
+        // accepts the call and closes it without a response.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-        let port = listener.local_addr().expect("the port").port();
-        drop(listener);
+        let addr = listener.local_addr().expect("the port");
+        std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
         let client = Client::new(InferenceConfig {
             backend: Backend::OpenAiCompatible,
-            base_url: Some(format!("http://127.0.0.1:{port}/v1?key=sk-secret")),
+            base_url: Some(format!("http://{addr}/v1?key=sk-secret")),
             model: Some("mock-model".into()),
             api_key: None,
             max_tokens: 16,
