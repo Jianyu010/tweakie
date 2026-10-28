@@ -8,6 +8,7 @@
 //! Exit code: 0 when no case failed, 1 when any selected case failed (probation ones too, so a
 //! nightly notices them), 2 on a usage or tree error.
 
+mod eval;
 mod expect;
 mod judge;
 mod report;
@@ -31,6 +32,9 @@ const USAGE: &str =
                        [--agent claude-code|anthropic-api|openai-compatible] [--no-agent]
                        [--judge claude-code|anthropic-api|openai-compatible] [--judge-model M]
                        [--repeats N] [--out DIR] [--tree DIR]
+       tweakie-usecase eval [--tree DIR] [--agent BACKEND --model M ...] [--judge BACKEND]
+                       [--judge-model M] [--base-url URL] [--repeats N] [--scenario ID ...]
+                       [--arms raw,compiled] [--out DIR]
        tweakie-usecase list [--tree DIR]";
 
 struct Options {
@@ -50,6 +54,9 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    if command == "eval" {
+        return eval::eval(&args[1..]);
+    }
     let options = match parse(&args[1..]) {
         Ok(o) => o,
         Err(e) => {
@@ -270,6 +277,7 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
         sha: git_sha(),
         platform: platform().into(),
         agent: o.agent.map(label),
+        base_url: None,
         judge: o.agent.and(o.judge).map(|j| JudgeInfo {
             agent: label(j),
             model: o.judge_model.clone(),
