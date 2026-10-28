@@ -152,20 +152,45 @@ impl AgentProvider for OpenAiProvider {
     }
 }
 
-async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
+async fn send(client: &reqwest::Client, api: &ApiRequest) -> Result<reqwest::Response, AgentError> {
+    let mut builder = client.post(api.url.as_str()).body(api.body.to_string());
+    for (name, value) in &api.headers {
+        builder = builder.header(*name, value);
+    }
+    builder
+        .send()
+        .await
+        .map_err(|e| AgentError::Api(e.to_string()))
+}
+
+/// Whether a failed response is the endpoint rejecting the usage request field. Any other 400
+/// is the request itself and must not be retried.
+fn rejects_stream_options(status: u16, body: &str) -> bool {
+    status == 400 && body.contains("stream_options")
+}
+
+async fn stream(mut api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
         .map_err(|e| AgentError::Api(e.to_string()))?;
-    let mut builder = client.post(api.url).body(api.body.to_string());
-    for (name, value) in &api.headers {
-        builder = builder.header(*name, value);
+    let mut response = send(&client, &api).await?;
+    if response.status().as_u16() == 400 {
+        let raw = response.text().await.unwrap_or_default();
+        if !rejects_stream_options(400, &raw) {
+            let message = sse::error_message(&raw).unwrap_or(raw);
+            return Err(AgentError::Http {
+                status: 400,
+                message,
+            });
+        }
+        // A strict endpoint rejects the usage request field. Ask again without it: only the
+        // token metric is lost, never the answer.
+        if let Some(fields) = api.body.as_object_mut() {
+            fields.remove("stream_options");
+        }
+        response = send(&client, &api).await?;
     }
-    let response = builder
-        .send()
-        .await
-        .map_err(|e| AgentError::Api(e.to_string()))?;
-
     let status = response.status().as_u16();
     if status != 200 {
         let raw = response.text().await.unwrap_or_default();
@@ -175,39 +200,46 @@ async fn stream(api: ApiRequest, sink: Sink) -> Result<(), AgentError> {
 
     let mut bytes = response.bytes_stream();
     let mut lines = LineBuffer::default();
-    while let Some(chunk) = bytes.next().await {
+    // The usage is held until the stream ends: a chunk can carry it together with the answer's
+    // last text, and a consumer reads it as "the answer is complete".
+    let mut usage = None;
+    'stream: while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| AgentError::Api(e.to_string()))?;
         for line in lines.push(&chunk) {
-            match sse::parse(&line) {
-                Some(sse::Event::Text(text)) => sink.text(text),
-                Some(sse::Event::Usage {
-                    input_tokens,
-                    output_tokens,
-                }) => sink.usage(input_tokens, output_tokens),
-                Some(sse::Event::Done) => return Ok(()),
-                Some(sse::Event::Error(message)) => return Err(AgentError::Api(message)),
-                _ => {}
+            let Some(event) = sse::parse(&line) else {
+                continue;
+            };
+            if let Some(message) = event.error {
+                return Err(AgentError::Api(message));
+            }
+            if let Some(text) = event.text {
+                sink.text(text);
+            }
+            if let Some(cost) = event.usage {
+                usage = Some(cost);
+            }
+            if event.done {
+                break 'stream;
             }
         }
+    }
+    if let Some((input_tokens, output_tokens)) = usage {
+        sink.usage(input_tokens, output_tokens);
     }
     Ok(())
 }
 
-/// Parses chat-completions events: `choices[0].delta.content` carries the text.
+/// One parsed chat-completions line: the text of `choices[0].delta.content` and/or the run's
+/// usage, or the stream's end.
 pub(crate) mod sse {
     use super::*;
 
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum Event {
-        Text(String),
-        /// The run's cost, from the final chunk when `stream_options.include_usage` is set.
-        Usage {
-            input_tokens: u64,
-            output_tokens: u64,
-        },
-        Done,
-        Error(String),
-        Other,
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Event {
+        pub text: Option<String>,
+        pub usage: Option<(u64, u64)>,
+        pub done: bool,
+        pub error: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -241,28 +273,41 @@ pub(crate) mod sse {
     pub fn parse(line: &str) -> Option<Event> {
         let data = line.strip_prefix("data:")?.trim();
         if data == "[DONE]" {
-            return Some(Event::Done);
+            return Some(Event {
+                done: true,
+                ..Event::default()
+            });
         }
         let payload: Payload = serde_json::from_str(data).ok()?;
         if let Some(message) = payload.error.and_then(|e| e.message) {
-            return Some(Event::Error(message));
-        }
-        // The usage chunk has no choices, so it is read before them.
-        if let Some(Usage {
-            prompt_tokens: Some(input_tokens),
-            completion_tokens: Some(output_tokens),
-        }) = payload.usage
-        {
-            return Some(Event::Usage {
-                input_tokens,
-                output_tokens,
+            return Some(Event {
+                error: Some(message),
+                ..Event::default()
             });
         }
-        let choice = payload.choices?.into_iter().next()?;
-        match choice.delta.and_then(|d| d.content) {
-            Some(text) if !text.is_empty() => Some(Event::Text(text)),
-            _ => Some(Event::Other),
+        // Text and usage are read from the same line: some servers attach the usage to the
+        // chunk that carries the last text instead of sending a choices-less chunk after it.
+        let text = payload
+            .choices
+            .and_then(|choices| choices.into_iter().next())
+            .and_then(|choice| choice.delta)
+            .and_then(|delta| delta.content)
+            .filter(|text| !text.is_empty());
+        let usage = match payload.usage {
+            Some(Usage {
+                prompt_tokens: Some(input_tokens),
+                completion_tokens: Some(output_tokens),
+            }) => Some((input_tokens, output_tokens)),
+            _ => None,
+        };
+        if text.is_none() && usage.is_none() {
+            return None;
         }
+        Some(Event {
+            text,
+            usage,
+            ..Event::default()
+        })
     }
 
     /// Extracts `error.message` from a non-streaming JSON error body.
@@ -374,8 +419,20 @@ mod tests {
     #[test]
     fn text_delta_and_done() {
         let line = r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#;
-        assert_eq!(parse(line), Some(Event::Text("Hello".into())));
-        assert_eq!(parse("data: [DONE]"), Some(Event::Done));
+        assert_eq!(
+            parse(line),
+            Some(Event {
+                text: Some("Hello".into()),
+                ..Event::default()
+            })
+        );
+        assert_eq!(
+            parse("data: [DONE]"),
+            Some(Event {
+                done: true,
+                ..Event::default()
+            })
+        );
     }
 
     #[test]
@@ -383,9 +440,22 @@ mod tests {
         let line = r#"data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":34}}"#;
         assert_eq!(
             parse(line),
-            Some(Event::Usage {
-                input_tokens: 1200,
-                output_tokens: 34,
+            Some(Event {
+                usage: Some((1200, 34)),
+                ..Event::default()
+            })
+        );
+    }
+
+    #[test]
+    fn one_chunk_can_carry_the_last_text_and_the_usage() {
+        let line = r#"data: {"choices":[{"delta":{"content":"Bye"}}],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#;
+        assert_eq!(
+            parse(line),
+            Some(Event {
+                text: Some("Bye".into()),
+                usage: Some((12, 3)),
+                ..Event::default()
             })
         );
     }
@@ -399,15 +469,31 @@ mod tests {
     #[test]
     fn empty_and_non_text_deltas_are_ignored() {
         let line = r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#;
-        assert_eq!(parse(line), Some(Event::Other));
+        assert_eq!(parse(line), None);
         assert_eq!(parse("event: ping"), None);
         assert_eq!(parse(""), None);
     }
 
     #[test]
+    fn only_a_400_naming_the_usage_field_is_retried_without_it() {
+        assert!(rejects_stream_options(
+            400,
+            r#"{"error":{"message":"Unknown parameter: stream_options"}}"#
+        ));
+        assert!(!rejects_stream_options(400, "invalid image"));
+        assert!(!rejects_stream_options(422, "stream_options"));
+    }
+
+    #[test]
     fn error_event_and_body() {
         let line = r#"data: {"error":{"message":"Overloaded"}}"#;
-        assert_eq!(parse(line), Some(Event::Error("Overloaded".into())));
+        assert_eq!(
+            parse(line),
+            Some(Event {
+                error: Some("Overloaded".into()),
+                ..Event::default()
+            })
+        );
         assert_eq!(
             sse::error_message(r#"{"error":{"message":"invalid key"}}"#).as_deref(),
             Some("invalid key")

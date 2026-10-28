@@ -263,12 +263,14 @@ async fn run(mut cmd: Command, input: Vec<u8>, sink: Sink) -> Result<(), AgentEr
                 if is_error {
                     return Err(AgentError::Api(text));
                 }
-                if let Some((input, output)) = usage {
-                    sink.usage(input, output);
-                }
                 if !streamed_text {
                     sink.text(text);
                     streamed_text = true;
+                }
+                // Usage comes once, after the last text: when the answer was only in `result`,
+                // that text was just sent.
+                if let Some((input, output)) = usage {
+                    sink.usage(input, output);
                 }
             }
             Some(stream::Event::Other) | None => {}
