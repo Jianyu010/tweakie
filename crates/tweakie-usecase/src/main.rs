@@ -494,6 +494,8 @@ mod windows_host {
     /// How long `open` keeps looking for the document's titled window after taking the pid's
     /// own, which can still be the app's pre-load frame ("Untitled - Notepad").
     const PID_WINDOW_GRACE: Duration = Duration::from_secs(1);
+    /// How long a foreground switch gets to take effect before the step is told it failed.
+    const FOREGROUND_TIMEOUT: Duration = Duration::from_secs(1);
 
     pub struct WindowsHost {
         launched: Mutex<Vec<Launched>>,
@@ -593,7 +595,14 @@ mod windows_host {
                     if let Err(e) = end_process_tree(pid) {
                         problem = Some(e);
                     }
-                    let _ = wait_for_exit(&mut child, KILL_TIMEOUT);
+                    if !wait_for_exit(&mut child, KILL_TIMEOUT) {
+                        // Best effort: the direct child is ours even when the tree walk
+                        // failed, and it must not outlive the failed step untracked.
+                        let _ = child.kill();
+                        let _ = child.try_wait();
+                        problem
+                            .get_or_insert_with(|| format!("{app} (pid {pid}) is still running"));
+                    }
                 }
                 if let Some(dir) = &profile
                     && let Err(e) = std::fs::remove_dir_all(dir)
@@ -646,15 +655,13 @@ mod windows_host {
                     .or_else(|| find_window_of_pid(pid))
                     .ok_or_else(|| format!("the {app} window did not appear"))?;
                 launched.window = Some(window);
-                bring_to_front(window);
-                return Ok(());
+                return front_window(window, app);
             }
             drop(all);
             // Nothing we launched: any window of the app is the best we can do.
             let window =
                 find_window_of_app(&exe_for(app)).ok_or_else(|| format!("no window for {app}"))?;
-            bring_to_front(window);
-            Ok(())
+            front_window(window, app)
         }
 
         fn close(&self, app: &str, file: &Path) -> Result<(), String> {
@@ -881,6 +888,23 @@ mod windows_host {
                 let _ = AttachThreadInput(our_thread, foreground_thread, false);
             }
         }
+    }
+
+    /// Bring a window forward and confirm Windows accepted the switch: a denied
+    /// `SetForegroundWindow` leaves whatever was front — possibly the user's own window of
+    /// the same app — in place, and an app-name match alone would then capture the wrong
+    /// screen.
+    fn front_window(window: HWND, app: &str) -> Result<(), String> {
+        bring_to_front(window);
+        let started = Instant::now();
+        while started.elapsed() < FOREGROUND_TIMEOUT {
+            // SAFETY: only reads which window is active.
+            if unsafe { GetForegroundWindow() } == window {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(format!("the {app} window did not take the front"))
     }
 
     fn find_window_of_pid(pid: u32) -> Option<HWND> {
