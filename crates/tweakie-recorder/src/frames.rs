@@ -61,8 +61,9 @@ impl Frames {
     }
 
     /// Adds `frame` to the dense tier unless it is identical to its display's previous frame.
-    /// Returns whether it was kept; a duplicate still refreshes that display's newest frame's
-    /// crop (the pointer moved over a screen that did not change).
+    /// Returns whether it was kept; a duplicate that carries a crop still refreshes that
+    /// display's newest frame's crop (the pointer moved over a screen that did not change), and
+    /// one without a crop leaves it alone.
     pub(crate) fn push(&mut self, frame: Frame) -> bool {
         self.dense.push(frame)
     }
@@ -139,13 +140,16 @@ impl DenseRing {
             // The same screen, but the crop is around the cursor: keep the stored frame (and
             // when it was taken) and move its crop to where the pointer is now. Without this a
             // pointer moved over a static screen would leave the crop where it last changed.
-            if let Some(stored) = self
+            // A capture without a crop (the cursor read failed) keeps the stored one: the screen
+            // is unchanged, so the last crop is still the best there is.
+            if let Some((stored, crop)) = self
                 .frames
                 .iter_mut()
                 .rev()
                 .find(|stored| stored.display == frame.display)
+                .zip(frame.cursor_crop)
             {
-                stored.cursor_crop = frame.cursor_crop;
+                stored.cursor_crop = Some(crop);
             }
             return false;
         }
@@ -372,6 +376,14 @@ mod tests {
             "the crop follows the cursor"
         );
         assert_eq!(ring.frames[0].at, t(0), "the screen was taken at t(0)");
+
+        // A capture whose cursor read failed carries no crop; the stored one stays.
+        assert!(!ring.push(frame(t(2), 1, 1)));
+        assert_eq!(
+            ring.frames[0].cursor_crop.as_ref().map(|c| c.region),
+            Some((0.6, 0.6, 0.25, 0.25)),
+            "a tick without a crop does not erase the last one"
+        );
     }
 
     #[test]
