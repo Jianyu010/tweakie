@@ -3,7 +3,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    AgentProvider, AnthropicProvider, ClaudeCodeProvider, OpenAiProvider, ProxySettings,
+    AgentProvider, AnthropicProvider, ClaudeCodeEndpoint, ClaudeCodeProvider, OpenAiProvider,
+    ProxySettings,
 };
 use crate::model::{ModelConfig, env_value};
 
@@ -12,17 +13,25 @@ use crate::model::{ModelConfig, env_value};
 #[serde(rename_all = "kebab-case")]
 pub enum AgentChoice {
     ClaudeCode,
+    /// Claude Code with a base URL and API key from Settings instead of its own login.
+    ClaudeCodeApiKey,
     AnthropicApi,
     #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
 }
 
 impl AgentChoice {
-    pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::AnthropicApi, Self::OpenAiCompatible];
+    pub const ALL: [Self; 4] = [
+        Self::ClaudeCode,
+        Self::ClaudeCodeApiKey,
+        Self::AnthropicApi,
+        Self::OpenAiCompatible,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude subscription (via Claude Code)",
+            Self::ClaudeCodeApiKey => "Claude Code with an API key",
             Self::AnthropicApi => "Anthropic API",
             Self::OpenAiCompatible => "OpenAI-compatible API",
         }
@@ -45,6 +54,7 @@ impl AgentChoice {
     pub fn secret_account(self) -> Option<&'static str> {
         match self {
             Self::ClaudeCode => None,
+            Self::ClaudeCodeApiKey => Some(ClaudeCodeEndpoint::SECRET_ACCOUNT),
             Self::AnthropicApi => Some(AnthropicProvider::SECRET_ACCOUNT),
             Self::OpenAiCompatible => Some(OpenAiProvider::SECRET_ACCOUNT),
         }
@@ -64,14 +74,48 @@ impl AgentChoice {
                 Arc::new(ClaudeCodeProvider {
                     executable: exe,
                     system_proxy,
+                    endpoint: None,
                 }) as Arc<dyn AgentProvider>
             }),
+            Self::ClaudeCodeApiKey => {
+                let endpoint = Self::claude_code_endpoint(stored_api_key, config)?;
+                ClaudeCodeProvider::locate().map(|exe| {
+                    Arc::new(ClaudeCodeProvider {
+                        executable: exe,
+                        system_proxy,
+                        endpoint: Some(endpoint),
+                    }) as Arc<dyn AgentProvider>
+                })
+            }
             Self::AnthropicApi => AnthropicProvider::from_config(stored_api_key, config)
                 .map(|p| Arc::new(p) as Arc<dyn AgentProvider>),
             Self::OpenAiCompatible => OpenAiProvider::from_config(stored_api_key, config)
                 .map(|p| Arc::new(p) as Arc<dyn AgentProvider>),
         }
     }
+
+    /// The endpoint for [`Self::ClaudeCodeApiKey`]: the saved key is required (no environment
+    /// fallback, the CLI would read that itself), the base URL and model are optional.
+    pub fn claude_code_endpoint(
+        stored_api_key: Option<String>,
+        config: &ModelConfig,
+    ) -> Option<ClaudeCodeEndpoint> {
+        let api_key = stored_api_key.filter(|k| !k.trim().is_empty())?;
+        Some(ClaudeCodeEndpoint {
+            base_url: config.base_url().map(claude_code_base_url),
+            api_key: api_key.trim().to_owned(),
+            model: config.model().map(str::to_owned),
+        })
+    }
+}
+
+/// The API root Claude Code expects in `ANTHROPIC_BASE_URL`: the CLI appends `/v1/messages`
+/// itself, so a trailing slash, `/v1` or full Messages endpoint (as other choices accept, and the
+/// shared Base URL field may still hold) is cut back to the root.
+fn claude_code_base_url(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix("/messages").unwrap_or(url);
+    url.strip_suffix("/v1").unwrap_or(url).to_owned()
 }
 
 #[cfg(test)]
@@ -83,6 +127,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&AgentChoice::ClaudeCode).unwrap(),
             r#""claude-code""#
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentChoice::ClaudeCodeApiKey).unwrap(),
+            r#""claude-code-api-key""#
         );
         assert_eq!(
             serde_json::to_string(&AgentChoice::AnthropicApi).unwrap(),
@@ -122,6 +170,41 @@ mod tests {
             Some("openai-api-key")
         );
         assert_eq!(AgentChoice::ClaudeCode.secret_account(), None);
+    }
+
+    #[test]
+    fn claude_code_api_key_choice_needs_a_saved_key() {
+        let config = ModelConfig {
+            base_url: Some(" https://gw.example/api ".into()),
+            model: Some("glm-5".into()),
+            supports_images: true,
+        };
+        assert_eq!(AgentChoice::claude_code_endpoint(None, &config), None);
+        assert_eq!(
+            AgentChoice::claude_code_endpoint(Some("  ".into()), &config),
+            None
+        );
+        let endpoint = AgentChoice::claude_code_endpoint(Some(" sk ".into()), &config).unwrap();
+        assert_eq!(endpoint.base_url.as_deref(), Some("https://gw.example/api"));
+        assert_eq!(endpoint.api_key, "sk");
+        assert_eq!(endpoint.model.as_deref(), Some("glm-5"));
+        assert_eq!(
+            AgentChoice::ClaudeCodeApiKey.secret_account(),
+            Some("claude-code-api-key")
+        );
+    }
+
+    #[test]
+    fn claude_code_base_url_is_the_api_root() {
+        for url in [
+            "https://gw.example/api",
+            "https://gw.example/api/",
+            "https://gw.example/api/v1",
+            "https://gw.example/api/v1/",
+            "https://gw.example/api/v1/messages",
+        ] {
+            assert_eq!(claude_code_base_url(url), "https://gw.example/api", "{url}");
+        }
     }
 
     #[test]

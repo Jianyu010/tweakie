@@ -12,8 +12,9 @@ use crate::backends::anthropic::image_blocks;
 use crate::prompt::TweakiePrompt;
 use crate::stream::{AnswerStream, Sink};
 
-/// Claude via the local Claude Code CLI in headless mode (`claude -p`), which uses the user's
-/// Claude subscription login instead of an API key. Port of `ClaudeCodeProvider.swift`.
+/// Claude via the local Claude Code CLI in headless mode (`claude -p`). It uses the CLI's own
+/// Claude subscription login, or the base URL and API key in [`ClaudeCodeEndpoint`] when one is
+/// set. Port of `ClaudeCodeProvider.swift`.
 ///
 /// The screenshot goes in as an image block over `--input-format stream-json`, and only
 /// read-only web tools are enabled.
@@ -23,6 +24,80 @@ pub struct ClaudeCodeProvider {
     /// The OS's HTTP(S) proxy, passed to the CLI when the environment has none (GUI apps do
     /// not inherit shell proxy variables, and the CLI does not read system proxy settings).
     pub system_proxy: ProxySettings,
+    /// When set, the CLI talks to this endpoint with this key instead of its own login.
+    pub endpoint: Option<ClaudeCodeEndpoint>,
+}
+
+/// A base URL and API key for the Claude Code CLI, passed in its environment the way Claude
+/// Code's own settings would (`ANTHROPIC_BASE_URL` and a key variable).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClaudeCodeEndpoint {
+    /// `None` means Anthropic's own API.
+    pub base_url: Option<String>,
+    pub api_key: String,
+    /// Passed as `--model`; `None` keeps the CLI's default.
+    pub model: Option<String>,
+}
+
+impl std::fmt::Debug for ClaudeCodeEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeCodeEndpoint")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl ClaudeCodeEndpoint {
+    /// Secret-storage account the API key is kept under.
+    pub const SECRET_ACCOUNT: &'static str = "claude-code-api-key";
+
+    /// Variables that pick the CLI's endpoint, key or model. An endpoint replaces all of them,
+    /// so a stale key or gateway from the environment never mixes with the one in Settings.
+    const VARIABLES: [&'static str; 8] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+    ];
+
+    /// Whether the base URL is Anthropic's own API root (or unset). Scheme and host are
+    /// case-insensitive, so `HTTPS://API.Anthropic.com` counts too.
+    pub fn is_official(&self) -> bool {
+        self.base_url.as_deref().is_none_or(|url| {
+            matches!(
+                url.trim()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "https://api.anthropic.com" | "https://api.anthropic.com/v1"
+            )
+        })
+    }
+
+    /// The variable the key goes in. Anthropic's API takes `x-api-key` (`ANTHROPIC_API_KEY`);
+    /// gateways follow Claude Code's documented setup and take a bearer token
+    /// (`ANTHROPIC_AUTH_TOKEN`).
+    pub fn key_variable(&self) -> &'static str {
+        if self.is_official() {
+            "ANTHROPIC_API_KEY"
+        } else {
+            "ANTHROPIC_AUTH_TOKEN"
+        }
+    }
+
+    pub(crate) fn apply(&self, env: &mut HashMap<String, String>) {
+        env.retain(|key, _| !Self::VARIABLES.contains(&key.as_str()));
+        if let Some(url) = &self.base_url {
+            env.insert("ANTHROPIC_BASE_URL".into(), url.trim().into());
+        }
+        env.insert(self.key_variable().into(), self.api_key.trim().into());
+    }
 }
 
 /// System proxy configuration, as the platform reports it.
@@ -50,6 +125,7 @@ impl ClaudeCodeProvider {
         Self {
             executable: executable.into(),
             system_proxy: ProxySettings::default(),
+            endpoint: None,
         }
     }
 
@@ -172,10 +248,14 @@ impl ClaudeCodeProvider {
 
     fn command(&self, args: &[String]) -> Command {
         let base: HashMap<String, String> = std::env::vars().collect();
+        let mut env = Self::environment(base, &self.system_proxy);
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.apply(&mut env);
+        }
         let mut cmd = Command::new(&self.executable);
         cmd.args(args)
             .env_clear()
-            .envs(Self::environment(base, &self.system_proxy))
+            .envs(env)
             // Neutral working directory so no project CLAUDE.md is picked up.
             .current_dir(std::env::temp_dir())
             .kill_on_drop(true);
@@ -202,11 +282,21 @@ impl ClaudeCodeProvider {
 
 impl AgentProvider for ClaudeCodeProvider {
     fn display_name(&self) -> String {
-        "Claude Code (subscription)".into()
+        match &self.endpoint {
+            None => "Claude Code (subscription)".into(),
+            Some(ClaudeCodeEndpoint {
+                model: Some(model), ..
+            }) => format!("Claude Code ({model})"),
+            Some(_) => "Claude Code (API key)".into(),
+        }
     }
 
     fn ask(&self, request: AskRequest) -> AnswerStream {
-        let mut cmd = self.command(&Self::arguments());
+        let mut args = Self::arguments();
+        if let Some(model) = self.endpoint.as_ref().and_then(|e| e.model.clone()) {
+            args.extend(["--model".into(), model]);
+        }
+        let mut cmd = self.command(&args);
         let input = Self::input_line(&request);
         AnswerStream::spawn(move |sink| async move {
             cmd.stdin(Stdio::piped())
@@ -584,6 +674,67 @@ mod tests {
         );
         assert_eq!(e["ANTHROPIC_BASE_URL"], "http://gw");
         assert_eq!(e["CLAUDE_CONFIG_DIR"], "/cfg");
+    }
+
+    fn endpoint(base_url: Option<&str>) -> ClaudeCodeEndpoint {
+        ClaudeCodeEndpoint {
+            base_url: base_url.map(String::from),
+            api_key: " sk-test ".into(),
+            model: None,
+        }
+    }
+
+    #[test]
+    fn gateway_endpoint_replaces_inherited_provider_variables() {
+        let mut e = env(&[
+            ("ANTHROPIC_API_KEY", "old"),
+            ("ANTHROPIC_BASE_URL", "http://old"),
+            ("ANTHROPIC_MODEL", "old-model"),
+            ("HOME", "/h"),
+        ]);
+        endpoint(Some(" https://gw.example/api ")).apply(&mut e);
+        let mut keys: Vec<_> = e.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "HOME"]);
+        assert_eq!(e["ANTHROPIC_AUTH_TOKEN"], "sk-test");
+        assert_eq!(e["ANTHROPIC_BASE_URL"], "https://gw.example/api");
+    }
+
+    #[test]
+    fn official_endpoint_sends_an_api_key() {
+        for url in [
+            None,
+            Some("https://api.anthropic.com/"),
+            Some("https://api.anthropic.com/v1"),
+            Some("HTTPS://API.Anthropic.com"),
+        ] {
+            let mut e = env(&[("ANTHROPIC_AUTH_TOKEN", "old")]);
+            endpoint(url).apply(&mut e);
+            assert_eq!(
+                e.get("ANTHROPIC_API_KEY").map(String::as_str),
+                Some("sk-test"),
+                "{url:?}"
+            );
+            assert!(!e.contains_key("ANTHROPIC_AUTH_TOKEN"), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn endpoint_debug_hides_the_key() {
+        assert!(!format!("{:?}", endpoint(None)).contains("sk-test"));
+    }
+
+    #[test]
+    fn display_name_says_which_login() {
+        let mut provider = ClaudeCodeProvider::new("/bin/claude");
+        assert_eq!(provider.display_name(), "Claude Code (subscription)");
+        provider.endpoint = Some(endpoint(None));
+        assert_eq!(provider.display_name(), "Claude Code (API key)");
+        provider.endpoint = Some(ClaudeCodeEndpoint {
+            model: Some("glm-5".into()),
+            ..endpoint(None)
+        });
+        assert_eq!(provider.display_name(), "Claude Code (glm-5)");
     }
 
     #[test]

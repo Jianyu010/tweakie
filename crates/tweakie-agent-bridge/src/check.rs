@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::api::{AgentChoice, AnthropicProvider, OpenAiProvider};
+use crate::api::{AgentChoice, AnthropicProvider, ClaudeCodeEndpoint, OpenAiProvider};
+use crate::backends::anthropic::DEFAULT_BASE_URL;
 use crate::backends::anthropic::sse as anthropic_sse;
 use crate::backends::openai::sse as openai_sse;
 use crate::model::{ModelConfig, anthropic_models_endpoint, openai_models_endpoint};
@@ -28,6 +29,11 @@ pub async fn test_connection(
             "Claude Code uses its own login. Use “Re-check login” instead of testing an API."
                 .into(),
         ),
+        AgentChoice::ClaudeCodeApiKey => {
+            let endpoint = AgentChoice::claude_code_endpoint(stored_key, config)
+                .ok_or_else(|| "Add an API key before testing.".to_owned())?;
+            test_claude_code_endpoint(&endpoint).await
+        }
         AgentChoice::AnthropicApi => {
             let provider = AnthropicProvider::from_config(stored_key, config)
                 .ok_or_else(|| "Add an Anthropic API key before testing.".to_owned())?;
@@ -56,6 +62,54 @@ async fn test_anthropic(provider: &AnthropicProvider) -> Result<String, String> 
         return Err(http_message(status, &body, anthropic_sse::error_message));
     }
     Ok(model_list_note(&body, &provider.model, "Anthropic API"))
+}
+
+/// Lists models with the same key header the CLI will send (`x-api-key` for Anthropic's API, a
+/// bearer token for a gateway), so a pass means the CLI's requests will be accepted too.
+async fn test_claude_code_endpoint(endpoint: &ClaudeCodeEndpoint) -> Result<String, String> {
+    let client = client()?;
+    let base = endpoint.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
+    let request = client
+        .get(anthropic_models_endpoint(base))
+        .header("anthropic-version", "2023-06-01");
+    let request = if endpoint.is_official() {
+        request.header("x-api-key", endpoint.api_key.as_str())
+    } else {
+        request.bearer_auth(&endpoint.api_key)
+    };
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach the endpoint: {e}"))?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    // Anthropic's own API serves the model list, so a 404 there means a wrong path or a proxy
+    // answering, not a gateway without the endpoint.
+    if !endpoint.is_official()
+        && let Some(note) = no_model_list(status)
+    {
+        return Ok(note);
+    }
+    if status != 200 {
+        return Err(http_message(status, &body, anthropic_sse::error_message));
+    }
+    // Without a model the CLI picks its own default, so there is no id to look for.
+    Ok(match endpoint.model.as_deref() {
+        Some(model) => model_list_note(&body, model, "endpoint"),
+        None => "Connected to the endpoint.".into(),
+    })
+}
+
+/// Many Anthropic-compatible gateways serve only `/v1/messages` and answer the models probe
+/// with 404, 405 or 501. The endpoint was reached, but the key was not checked, so say so instead
+/// of failing.
+fn no_model_list(status: u16) -> Option<String> {
+    matches!(status, 404 | 405 | 501).then(|| {
+        format!(
+            "Reached the endpoint, but it has no model list (HTTP {status}), so the key was not \
+             checked. Ask a question to confirm it works."
+        )
+    })
 }
 
 async fn test_openai(provider: &OpenAiProvider) -> Result<String, String> {
@@ -122,6 +176,19 @@ fn model_list_note(body: &str, model: &str, label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gateway_without_a_model_list_is_reached_not_failed() {
+        for status in [404, 405, 501] {
+            assert!(
+                no_model_list(status).unwrap().contains("no model list"),
+                "{status}"
+            );
+        }
+        for status in [200, 401, 403, 500] {
+            assert_eq!(no_model_list(status), None, "{status}");
+        }
+    }
 
     #[test]
     fn reports_the_configured_model() {

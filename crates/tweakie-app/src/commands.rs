@@ -274,7 +274,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
     let key_from_env = match agent {
         AgentChoice::AnthropicApi => env_present(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]),
         AgentChoice::OpenAiCompatible => env_present(&["OPENAI_API_KEY"]),
-        AgentChoice::ClaudeCode => false,
+        // The CLI's own login and the key saved in Settings are its only credentials.
+        AgentChoice::ClaudeCode | AgentChoice::ClaudeCodeApiKey => false,
     };
     let statuses = state.driver.permissions();
     SettingsState {
