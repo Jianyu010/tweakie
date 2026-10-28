@@ -112,6 +112,7 @@ mod tests {
                     width: 2,
                     height: 1,
                     display: DisplayId(7),
+                    cursor_crop: None,
                 }),
                 screenshot_requests: Mutex::new(vec![]),
             }
