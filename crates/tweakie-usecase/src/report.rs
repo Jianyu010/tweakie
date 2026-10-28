@@ -127,14 +127,23 @@ pub fn medians(attempts: &[Attempt]) -> Metrics {
         )
         .map(|m| m.round() as usize)
     };
+    let tokens = |get: fn(&Metrics) -> Option<u64>| {
+        median(
+            attempts
+                .iter()
+                .filter_map(|a| get(&a.metrics).map(|n| n as f64))
+                .collect(),
+        )
+        .map(|m| m.round() as u64)
+    };
     Metrics {
         capture_seconds: f(|m| m.capture_seconds),
         first_token_seconds: f(|m| m.first_token_seconds),
         answer_seconds: f(|m| m.answer_seconds),
         earlier_screens: u(|m| m.earlier_screens),
         clip_frames: u(|m| m.clip_frames),
-        input_tokens: None,
-        output_tokens: None,
+        input_tokens: tokens(|m| m.input_tokens),
+        output_tokens: tokens(|m| m.output_tokens),
     }
 }
 
@@ -188,6 +197,19 @@ mod tests {
             "blocked attempts abstain"
         );
         assert_eq!(medians(&a).answer_seconds, Some(2.0));
+    }
+
+    #[test]
+    fn token_medians_reach_the_case_level() {
+        let mut a = attempt("PASS", 1.0);
+        a.metrics.input_tokens = Some(100);
+        a.metrics.output_tokens = Some(7);
+        let mut b = attempt("PASS", 2.0);
+        b.metrics.input_tokens = Some(301);
+        b.metrics.output_tokens = Some(10);
+        let m = medians(&[a, b]);
+        assert_eq!(m.input_tokens, Some(201));
+        assert_eq!(m.output_tokens, Some(9), "the middle rounds to the nearest");
     }
 
     #[test]
