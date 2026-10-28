@@ -9,10 +9,11 @@
 //! would, and keeps it running while the packet is captured; with `--attention`, `--deny` apps
 //! leave no frame or event, as the Settings deny list does. `--stop-recorder` stops the Recorder
 //! before the packet instead, for a run whose own captures must not overlap the packet's. The
-//! Each step is announced on stderr before it runs -- the clip's snapshot and printing, the
-//! context-capture steps, attaching the clip, the Recorder stop and the packet print -- so a
-//! native crash names the step it died in (#149). The quickest way to check a driver while
-//! writing it.
+//! Each main-thread step is announced on stderr before it runs -- starting and waiting on the
+//! Recorder, the clip's snapshot and printing, the context-capture steps, attaching the clip, the
+//! Recorder stop, the packet print and the UI tree reads -- so a native crash names the step it
+//! died in (#149). The Recorder's own thread is not instrumented, so a crash there can show the
+//! main thread's current marker. The quickest way to check a driver while writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -83,8 +84,12 @@ fn main() -> ExitCode {
     let mut recorder: Option<Recorder> = None;
     let clip = attention.map(|secs| {
         let recording = Recorder::new(driver.clone());
+        // The Recorder calls the driver from its own thread from here on; these markers are the
+        // main thread's, so a crash on that thread may show the marker the main thread is at.
+        eprintln!("probe: starting the Recorder");
         recording.set_denied_apps(denied);
         recording.start();
+        eprintln!("probe: recording for {secs} s (the Recorder is running)");
         println!("recording recent activity for {secs} s…");
         wait(Duration::from_secs(secs));
         // The clip's own snapshot and printing are announced too: the one #149 crash so far
@@ -167,6 +172,7 @@ fn main() -> ExitCode {
     }
 
     if show_tree {
+        eprintln!("probe: reading the UI tree");
         match driver.ui_tree(&UiTreeRequest::default()) {
             Ok(tree) => {
                 let count = print_tree(&tree, 0);
@@ -178,6 +184,7 @@ fn main() -> ExitCode {
 
     if show_evidence {
         let handle = EvidenceHandle("probe-ui-tree".into());
+        eprintln!("probe: building the UI tree evidence");
         match tweakie_tools::api::ui_tree_evidence(
             driver.as_ref(),
             &UiTreeRequest::default(),
