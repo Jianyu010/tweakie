@@ -75,7 +75,14 @@ impl fmt::Debug for InferenceConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InferenceConfig")
             .field("backend", &self.backend)
-            .field("base_url", &self.base_url)
+            .field(
+                "base_url",
+                &self
+                    .base_url
+                    .as_deref()
+                    .map(redacted_url)
+                    .unwrap_or_else(|| "<unset>".into()),
+            )
             .field("model", &self.model)
             .field(
                 "api_key",
@@ -99,7 +106,7 @@ impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
             .field("backend", &self.backend)
-            .field("url", &self.url)
+            .field("url", &redacted_url(&self.url))
             .field("model", &self.model)
             .field("max_tokens", &self.max_tokens)
             .finish()
@@ -413,10 +420,28 @@ fn is_loopback(url: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
+/// `url` without its user info and query. A relay may keep a key in either, and an `Issue` or a
+/// `Debug` line can reach a log or the panel.
+fn redacted_url(url: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return "<invalid>".into();
+    };
+    let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(url.path());
+    out
+}
+
 fn transport_issue(error: reqwest::Error) -> Issue {
     // Whether the caller set a time or the default bound fired, a timeout is a budget, not a
     // broken model.
-    if error.is_timeout() {
+    let timeout = error.is_timeout();
+    // reqwest's Display appends the request URL, which may carry a key in its query or user
+    // info; the message may reach a log or the panel.
+    let error = error.without_url();
+    if timeout {
         Issue::new(IssueKind::OverBudget, "inference: the time budget ran out")
     } else {
         Issue::new(IssueKind::Failed, format!("inference: {error}"))
@@ -442,6 +467,22 @@ fn http_issue(status: u16, body: &str) -> Issue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize)]
+    struct Answer {
+        #[expect(
+            dead_code,
+            reason = "only for its schema; the call under test fails first"
+        )]
+        value: u32,
+    }
+
+    impl Schema for Answer {
+        fn json_schema() -> Value {
+            json!({ "type": "object" })
+        }
+    }
 
     fn config(backend: Backend) -> InferenceConfig {
         InferenceConfig {
@@ -623,5 +664,50 @@ mod tests {
         let debug = format!("{config:?}");
         assert!(!debug.contains("sk-test"), "{debug}");
         assert!(debug.contains("<set>"), "{debug}");
+    }
+
+    #[test]
+    fn a_key_in_the_url_is_not_in_debug_or_errors() {
+        assert_eq!(
+            redacted_url("https://user:pass@relay.example:8443/v1?key=sk-secret"),
+            "https://relay.example:8443/v1"
+        );
+        let config = InferenceConfig {
+            base_url: Some("https://user:pass@relay.example/v1?key=sk-secret".into()),
+            ..config(Backend::Anthropic)
+        };
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("sk-secret") && !debug.contains("pass"),
+            "{debug}"
+        );
+        let client = Client::new(config).expect("client");
+        let debug = format!("{client:?}");
+        assert!(
+            !debug.contains("sk-secret") && !debug.contains("pass"),
+            "{debug}"
+        );
+        assert!(
+            debug.contains("https://relay.example/v1/messages"),
+            "{debug}"
+        );
+
+        // A transport error: a port nothing listens on, and a key in the query.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("the port").port();
+        drop(listener);
+        let client = Client::new(InferenceConfig {
+            backend: Backend::OpenAiCompatible,
+            base_url: Some(format!("http://127.0.0.1:{port}/v1?key=sk-secret")),
+            model: Some("mock-model".into()),
+            api_key: None,
+            max_tokens: 16,
+        })
+        .expect("client");
+        let issue = client
+            .infer::<Answer>("q", &[], Budget::default(), &Cancel::default())
+            .expect_err("nothing listens there");
+        assert!(!issue.message.contains("sk-secret"), "{issue}");
+        assert!(!issue.message.contains("key="), "{issue}");
     }
 }
