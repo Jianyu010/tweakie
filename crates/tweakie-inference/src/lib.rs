@@ -3,7 +3,9 @@
 //! judge). A call returns a value and has no loop or tools of its own; conversations belong to
 //! the Agent Bridge. [`api`] is the only public surface.
 //!
-//! Facade only (#53): no model client is wired yet.
+//! The first client (#144) speaks the Anthropic Messages API and OpenAI-compatible chat
+//! completions, forcing a tool whose input schema is the caller's `Schema`. Calls block; async
+//! callers run them on a blocking pool.
 
 pub mod api;
 
