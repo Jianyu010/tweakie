@@ -542,7 +542,7 @@ mod windows_host {
                     .arg(format!("--user-data-dir={}", dir.display()));
                 profile = Some(dir);
             }
-            let child = match command
+            let mut child = match command
                 .arg(file)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -564,6 +564,7 @@ mod windows_host {
             let pid = child.id();
             let started = Instant::now();
             let mut window = None;
+            let mut pid_window_at: Option<Instant> = None;
             while started.elapsed() < LAUNCH_TIMEOUT {
                 if let Some(found) = name.as_deref().and_then(|n| find_titled_window(&stem, n)) {
                     window = Some(found);
@@ -574,25 +575,48 @@ mod windows_host {
                 {
                     // Take the pid's window as the interim handle and keep polling: the first
                     // window can be the app's pre-load frame, so give the document's titled
-                    // window a short grace before returning (`front` keeps upgrading later),
-                    // while a browser open still does not wait out the whole timeout.
+                    // window a grace from now before returning (`front` keeps upgrading
+                    // later), while a browser open still does not wait out the whole timeout.
                     window = Some(found);
+                    pid_window_at = Some(Instant::now());
                 }
-                if window.is_some() && started.elapsed() >= PID_WINDOW_GRACE {
+                if pid_window_at.is_some_and(|at| at.elapsed() >= PID_WINDOW_GRACE) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if let Some(found) = window {
-                bring_to_front(found);
-            }
+            let Some(window) = window else {
+                // Nothing to ask about. End the process we started and fail the step, instead
+                // of letting `wait_front` match the user's own window of the same app.
+                let mut problem = None;
+                if child.try_wait().ok().flatten().is_none() {
+                    if let Err(e) = end_process_tree(pid) {
+                        problem = Some(e);
+                    }
+                    let _ = wait_for_exit(&mut child, KILL_TIMEOUT);
+                }
+                if let Some(dir) = &profile
+                    && let Err(e) = std::fs::remove_dir_all(dir)
+                {
+                    problem.get_or_insert_with(|| format!("profile cleanup: {e}"));
+                }
+                let shown = format!(
+                    "{app} showed no window within {} s",
+                    LAUNCH_TIMEOUT.as_secs()
+                );
+                return Err(match problem {
+                    Some(e) => format!("{shown}; {e}"),
+                    None => shown,
+                });
+            };
+            bring_to_front(window);
             self.launched.lock().unwrap().push(Launched {
                 app: app.to_owned(),
                 file: file.to_owned(),
                 child,
                 profile,
                 existing,
-                window,
+                window: Some(window),
             });
             Ok(())
         }

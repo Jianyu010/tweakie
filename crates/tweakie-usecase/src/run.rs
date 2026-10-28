@@ -327,22 +327,26 @@ fn copy_name(name: &std::ffi::OsStr, tag: &str, step: usize) -> std::ffi::OsStri
 fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<(), String> {
     let started = Instant::now();
     let mut last_ask: Option<Instant> = None;
+    // Why the last `front` ask failed, if it did. A match on the app name alone is not proof
+    // that the launched copy is front — the user's own window of the same app can be.
+    let mut last_error = None;
     loop {
-        if driver
-            .focused_app()
-            .ok()
-            .is_some_and(|focused| front_is(app, &focused))
+        // Ask on the cadence even when the app already matches, so the window the host launched
+        // — not just any window of the app — is the one brought forward.
+        if last_ask.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            last_ask = Some(Instant::now());
+            last_error = host.front(app).err();
+        }
+        if last_error.is_none()
+            && driver
+                .focused_app()
+                .ok()
+                .is_some_and(|focused| front_is(app, &focused))
         {
             return Ok(());
         }
         if started.elapsed() > FRONT_TIMEOUT {
-            return Err(format!("{app} did not come to the front"));
-        }
-        // A window that did not take the front (a background launch, or one handed to another
-        // process) needs another ask, not just time.
-        if last_ask.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-            let _ = host.front(app);
-            last_ask = Some(Instant::now());
+            return Err(last_error.unwrap_or_else(|| format!("{app} did not come to the front")));
         }
         host.pump(Duration::from_millis(100));
     }
