@@ -92,7 +92,12 @@ pub fn attempt(
             notes.push(format!("could not close the {app} document: {e}"));
         }
     }
-    let _ = std::fs::remove_dir_all(&workdir);
+    if let Err(e) = std::fs::remove_dir_all(&workdir) {
+        notes.push(format!(
+            "left the fixture copies at {} ({e})",
+            workdir.display()
+        ));
+    }
     // The screen locked mid-case: blocked, not failed.
     let locked = if result.is_err() {
         held(driver.as_ref())
@@ -321,6 +326,7 @@ fn copy_name(name: &std::ffi::OsStr, tag: &str, step: usize) -> std::ffi::OsStri
 
 fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<(), String> {
     let started = Instant::now();
+    let mut last_ask: Option<Instant> = None;
     loop {
         if driver
             .focused_app()
@@ -331,6 +337,12 @@ fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<
         }
         if started.elapsed() > FRONT_TIMEOUT {
             return Err(format!("{app} did not come to the front"));
+        }
+        // A window that did not take the front (a background launch, or one handed to another
+        // process) needs another ask, not just time.
+        if last_ask.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            let _ = host.front(app);
+            last_ask = Some(Instant::now());
         }
         host.pump(Duration::from_millis(100));
     }

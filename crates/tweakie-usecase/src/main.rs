@@ -480,8 +480,8 @@ mod windows_host {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow,
-        ShowWindow, WM_CLOSE,
+        GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE,
+        SetForegroundWindow, ShowWindow, WM_CLOSE,
     };
     use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -505,6 +505,8 @@ mod windows_host {
         /// Window-owning processes of the same app that existed before the launch. A window
         /// owned by one of them is the user's, even when its title names our document.
         existing: Vec<u32>,
+        /// The window found for this document; the pid's own or one it was handed to.
+        window: Option<HWND>,
     }
 
     impl WindowsHost {
@@ -518,7 +520,9 @@ mod windows_host {
     impl crate::run::Host for WindowsHost {
         fn open(&self, app: &str, file: &Path) -> Result<(), String> {
             let exe = resolve_exe(app)?;
-            let existing = window_pids(&exe_stem(exe.to_string_lossy().as_ref()));
+            let stem = exe_stem(exe.to_string_lossy().as_ref());
+            let existing = window_pids(&stem);
+            let name = file.file_name().map(|n| n.to_string_lossy().to_lowercase());
             let mut command = Command::new(&exe);
             let mut profile = None;
             if is_chromium(exe.to_string_lossy().as_ref()) {
@@ -552,12 +556,17 @@ mod windows_host {
             };
             // Windows starts the process behind the current window; macOS's `open -a` brings it
             // forward, so do the same before the step waits for the frontmost app. A process
-            // that hands the document to an existing instance is left to the step's own wait.
+            // that hands the document to an existing instance has no window of its own, so the
+            // copy's unique title is the fallback.
             let pid = child.id();
             let started = Instant::now();
+            let mut window = None;
             while started.elapsed() < LAUNCH_TIMEOUT {
-                if let Some(window) = find_window_of_pid(pid) {
-                    bring_to_front(window);
+                let found = find_window_of_pid(pid)
+                    .or_else(|| name.as_deref().and_then(|n| find_titled_window(&stem, n)));
+                if let Some(found) = found {
+                    bring_to_front(found);
+                    window = Some(found);
                     break;
                 }
                 if !matches!(child.try_wait(), Ok(None)) {
@@ -571,27 +580,37 @@ mod windows_host {
                 child,
                 profile,
                 existing,
+                window,
             });
             Ok(())
         }
 
         fn front(&self, app: &str) -> Result<(), String> {
-            let pid = {
-                let launched = self.launched.lock().unwrap();
-                launched
-                    .iter()
-                    .rev()
-                    .find(|l| same_app(&l.app, app))
-                    .map(|l| l.child.id())
-            };
-            // With a launched instance, only its own windows count: falling back to any window of
-            // the same executable could bring the user's browser to the front instead.
-            let window = match pid {
-                Some(pid) => find_window_of_pid(pid)
-                    .ok_or_else(|| format!("the {app} window did not appear"))?,
-                None => find_window_of_app(&exe_for(app))
-                    .ok_or_else(|| format!("no window for {app}"))?,
-            };
+            let mut all = self.launched.lock().unwrap();
+            if let Some(launched) = all.iter_mut().rev().find(|l| same_app(&l.app, app)) {
+                let pid = launched.child.id();
+                let stem = exe_stem(&exe_for(app));
+                let name = launched
+                    .file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase());
+                let window = launched
+                    .window
+                    .filter(|w| {
+                        // SAFETY: the handle is only tested for validity.
+                        unsafe { IsWindow(Some(*w)).as_bool() }
+                    })
+                    .or_else(|| find_window_of_pid(pid))
+                    .or_else(|| name.as_deref().and_then(|n| find_titled_window(&stem, n)))
+                    .ok_or_else(|| format!("the {app} window did not appear"))?;
+                launched.window = Some(window);
+                bring_to_front(window);
+                return Ok(());
+            }
+            drop(all);
+            // Nothing we launched: any window of the app is the best we can do.
+            let window =
+                find_window_of_app(&exe_for(app)).ok_or_else(|| format!("no window for {app}"))?;
             bring_to_front(window);
             Ok(())
         }
