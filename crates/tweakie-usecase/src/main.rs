@@ -566,8 +566,13 @@ mod windows_host {
                     window = Some(found);
                     break;
                 }
-                if window.is_none() {
-                    window = find_window_of_pid(pid);
+                if window.is_none()
+                    && let Some(found) = find_window_of_pid(pid)
+                {
+                    // Take the pid's window now; `front` upgrades to the document's titled
+                    // window once it appears, so a browser open does not wait out the timeout.
+                    window = Some(found);
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
