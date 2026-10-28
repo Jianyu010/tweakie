@@ -61,7 +61,8 @@ pub trait OsDriver: Send + Sync {
     fn cursor(&self) -> Result<CursorPosition>;
 
     /// JPEG of one display, without Tweakie's own windows, scaled so the long edge is at most
-    /// `request.max_dimension` pixels.
+    /// `request.max_dimension` pixels. When `request.cursor_crop` is set, the result also carries
+    /// a full-resolution crop around that point, from the same capture.
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot>;
 
     /// The displays that can be captured right now. Callers pass an id to
@@ -271,13 +272,15 @@ pub struct CursorPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DisplayId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenshotRequest {
     /// Display to capture; `None` means the display under the cursor, else the main display.
     pub display: Option<DisplayId>,
     /// Long edge in pixels after scaling.
     pub max_dimension: u32,
     pub include_cursor: bool,
+    /// A full-resolution crop to take from the same capture, when `Some`.
+    pub cursor_crop: Option<CursorCropRequest>,
 }
 
 impl Default for ScreenshotRequest {
@@ -286,16 +289,41 @@ impl Default for ScreenshotRequest {
             display: None,
             max_dimension: 1568,
             include_cursor: true,
+            cursor_crop: None,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// A full-resolution crop around a point on the captured display (ADR-0003): small text stays
+/// legible without keeping full-resolution frames.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorCropRequest {
+    /// The point to center on, as fractions (0..=1) of the display, origin top-left.
+    pub at: (f64, f64),
+    /// Width and height of the crop in physical pixels. The driver clamps the crop to the
+    /// display, moving it inside rather than shrinking it where the point is near an edge.
+    pub size: (u32, u32),
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Screenshot {
     pub jpeg: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub display: DisplayId,
+    /// The full-resolution crop around the cursor, when [`ScreenshotRequest::cursor_crop`] asked
+    /// for one and the driver can produce it. A driver that cannot crop returns `None` here and
+    /// still returns the screenshot, so the frame is recorded without one.
+    pub cursor_crop: Option<ScreenshotCrop>,
+}
+
+/// The full-resolution crop around the cursor, taken from the same capture as the screenshot.
+#[derive(Clone, PartialEq)]
+pub struct ScreenshotCrop {
+    pub jpeg: Vec<u8>,
+    /// The part of the display the crop shows, as fractions (0..=1), origin top-left:
+    /// `(x, y, width, height)`, clamped to the display.
+    pub region: (f64, f64, f64, f64),
 }
 
 impl fmt::Debug for Screenshot {
@@ -305,6 +333,10 @@ impl fmt::Debug for Screenshot {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("display", &self.display)
+            .field(
+                "cursor_crop_bytes",
+                &self.cursor_crop.as_ref().map(|crop| crop.jpeg.len()),
+            )
             .finish()
     }
 }

@@ -4,7 +4,8 @@
 //! `TryGetNextFrame`, so capture works from any thread without a dispatcher queue. The GPU texture
 //! is copied to a staging texture, read as BGRA, converted to RGB, scaled so the long edge is at
 //! most `ScreenshotRequest::max_dimension` (never upscaled), and encoded as JPEG at quality 80,
-//! matching macOS.
+//! matching macOS. A `ScreenshotRequest::cursor_crop` is taken from the same full-resolution
+//! frame, so one capture yields both images (ADR-0003).
 //!
 //! Tweakie's own windows are marked `WDA_EXCLUDEFROMCAPTURE` before the capture. The call is best
 //! effort: it needs Windows 10 2004 or later, and the ask flow also captures before showing the
@@ -19,7 +20,10 @@ use std::time::{Duration, Instant};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ExtendedColorType, RgbImage};
-use tweakie_driver::{DriverError, Permission, Result, Screenshot, ScreenshotRequest};
+use tweakie_driver::{
+    CursorCropRequest, DriverError, Permission, Result, Screenshot, ScreenshotCrop,
+    ScreenshotRequest,
+};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
 };
@@ -64,9 +68,11 @@ pub(crate) fn screenshot(request: &ScreenshotRequest) -> Result<Screenshot> {
     ensure_winrt();
 
     let (rgb, width, height) = capture(monitor, request.include_cursor)?;
-    let (out_width, out_height) = fit(width, height, request.max_dimension);
     let image = RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| os("screenshot", "capture produced an invalid buffer".into()))?;
+    // The crop comes from the full-resolution image, before the display is scaled down.
+    let cursor_crop = optional_crop(&image, request.cursor_crop);
+    let (out_width, out_height) = fit(width, height, request.max_dimension);
     let image = if (out_width, out_height) == (width, height) {
         image
     } else {
@@ -78,7 +84,56 @@ pub(crate) fn screenshot(request: &ScreenshotRequest) -> Result<Screenshot> {
         width: image.width(),
         height: image.height(),
         display: screen::display_id(monitor),
+        cursor_crop,
     })
+}
+
+/// The requested crop, or `None` when it cannot be produced. A failed crop never costs the
+/// screenshot: the capture degrades, it does not fail (the trait's contract).
+fn optional_crop(image: &RgbImage, request: Option<CursorCropRequest>) -> Option<ScreenshotCrop> {
+    request.and_then(|crop| crop_image(image, crop).ok())
+}
+
+/// A full-resolution crop around the requested point, from the captured display.
+fn crop_image(image: &RgbImage, request: CursorCropRequest) -> Result<ScreenshotCrop> {
+    let (width, height) = (image.width(), image.height());
+    let (left, top, crop_width, crop_height) = crop_rect(width, height, request.at, request.size);
+    if crop_width == 0 || crop_height == 0 {
+        return Err(os("screenshot", "the display has no pixels to crop".into()));
+    }
+    let cropped = image::imageops::crop_imm(image, left, top, crop_width, crop_height).to_image();
+    let fraction = |value: u32, whole: u32| f64::from(value) / f64::from(whole.max(1));
+    Ok(ScreenshotCrop {
+        jpeg: encode_jpeg(&cropped)?,
+        region: (
+            fraction(left, width),
+            fraction(top, height),
+            fraction(crop_width, width),
+            fraction(crop_height, height),
+        ),
+    })
+}
+
+/// The pixel rectangle `(left, top, width, height)` of a crop centered on `at` (fractions of the
+/// display), clamped to the image. Near an edge the crop moves inside instead of shrinking, so
+/// it always has the requested size unless the display is smaller.
+fn crop_rect(width: u32, height: u32, at: (f64, f64), size: (u32, u32)) -> (u32, u32, u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0, 0, 0);
+    }
+    let crop_width = size.0.clamp(1, width);
+    let crop_height = size.1.clamp(1, height);
+    let left = crop_origin(at.0, width, crop_width);
+    let top = crop_origin(at.1, height, crop_height);
+    (left, top, crop_width, crop_height)
+}
+
+/// The first pixel of a `length`-pixel crop centered on `fraction` of `whole`, moved inside the
+/// image at the edges.
+fn crop_origin(fraction: f64, whole: u32, length: u32) -> u32 {
+    let center = fraction.clamp(0.0, 1.0) * f64::from(whole);
+    let origin = (center - f64::from(length) / 2.0).round();
+    origin.clamp(0.0, f64::from(whole - length)) as u32
 }
 
 /// WinRT must be initialized on the calling thread. `S_FALSE` means it already was; an STA thread
@@ -363,6 +418,72 @@ mod tests {
         let jpeg = encode_jpeg(&image).expect("jpeg");
         assert!(jpeg.starts_with(&[0xFF, 0xD8]));
         assert!(jpeg.ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn a_crop_is_centered_on_the_point() {
+        assert_eq!(
+            crop_rect(1920, 1080, (0.5, 0.5), (800, 600)),
+            (560, 240, 800, 600)
+        );
+    }
+
+    #[test]
+    fn a_crop_near_an_edge_moves_inside_without_shrinking() {
+        assert_eq!(
+            crop_rect(1920, 1080, (0.0, 0.0), (800, 600)),
+            (0, 0, 800, 600)
+        );
+        assert_eq!(
+            crop_rect(1920, 1080, (1.0, 1.0), (800, 600)),
+            (1120, 480, 800, 600)
+        );
+    }
+
+    #[test]
+    fn a_crop_larger_than_the_display_is_the_display() {
+        assert_eq!(
+            crop_rect(640, 480, (0.5, 0.5), (800, 600)),
+            (0, 0, 640, 480)
+        );
+    }
+
+    #[test]
+    fn a_crop_ignores_a_point_outside_the_display() {
+        assert_eq!(
+            crop_rect(1920, 1080, (-1.0, 2.0), (800, 600)),
+            (0, 480, 800, 600)
+        );
+    }
+
+    #[test]
+    fn a_crop_image_reports_the_region_it_covers() {
+        let image = RgbImage::from_raw(200, 100, vec![0x80; 200 * 100 * 3]).expect("image");
+        let crop = crop_image(
+            &image,
+            CursorCropRequest {
+                at: (0.5, 0.5),
+                size: (100, 50),
+            },
+        )
+        .expect("crop");
+        assert_eq!(crop.region, (0.25, 0.25, 0.5, 0.5));
+        assert!(crop.jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(crop.jpeg.ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn a_crop_that_cannot_be_taken_leaves_no_crop_rather_than_failing() {
+        let image = RgbImage::new(0, 0);
+        let request = CursorCropRequest {
+            at: (0.5, 0.5),
+            size: (100, 50),
+        };
+        assert!(optional_crop(&image, Some(request)).is_none());
+
+        let image = RgbImage::new(200, 100);
+        assert!(optional_crop(&image, Some(request)).is_some());
+        assert!(optional_crop(&image, None).is_none());
     }
 
     #[test]
