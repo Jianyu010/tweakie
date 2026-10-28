@@ -19,7 +19,7 @@ the named platform. Anything unchecked here blocks a release, not a merge.
 | An unreadable pause state fails closed | `tweakie-recorder`: `a_pause_check_that_fails_records_nothing`, `missing_driver_pieces_become_issues` |  |
 | Tails obey every pause; a tail into a pause is empty and unnamed | `tweakie-recorder`: `a_tail_records_nothing_while_paused_or_locked` |  |
 | A denied app leaves no frame, event, input or tail detail | `tweakie-recorder`: `a_denied_app_clears_the_buffer_and_records_nothing`, `setting_the_deny_list_clears_at_once_when_the_app_is_already_in_front`, `changing_the_deny_list_scrubs_data_from_a_newly_denied_app`, `a_click_in_a_denied_app_between_polls_is_dropped`, `a_tail_into_a_denied_app_is_empty_and_says_why`, `a_tail_drops_a_window_denied_while_it_was_recording` | UC-008 `denied-app`, live |
-| Windows executable paths match the deny list case-insensitively | `tweakie-recorder`: `a_windows_executable_path_keeps_an_app_out` | Add `notepad.exe`'s full path or name in Settings, focus it, run the probe: empty clip with the deny-list note |
+| Windows executable paths match the deny list case-insensitively | `tweakie-recorder`: `a_windows_executable_path_keeps_an_app_out` | Run the probe with `--deny notepad.exe` (or its full path), focus Notepad: empty clip with the deny-list note |
 | An unreadable focus holds recording off rather than guess | `tweakie-recorder`: `an_unreadable_focus_holds_recording_off`, `a_failed_focus_read_after_a_capture_drops_the_frame` |  |
 | Other displays are recorded, and obey the same pause and focus guards | `tweakie-recorder`: `other_displays_are_recorded_too`, `other_displays_obey_the_pause`, `a_tail_keeps_only_the_returned_windows_display` | Two monitors: lock the screen and check the probe's clip has no frame from either display |
 | The deny list covers the frontmost app only | The recorder clears and pauses on the frontmost app (`a_denied_app_clears_the_buffer_and_records_nothing`); other displays are captured as whole monitors | Known limitation: a denied app left open on display 2 while an allowed app is frontmost on display 1 can appear in display 2's frames. Excluding a window on another display needs driver support. |
@@ -56,9 +56,10 @@ cargo test -p tweakie-app
 
 1. `cargo run -p tweakie-probe -- --attention 8` with a window switch and a click: the clip has
    frames, focus events and a click, and no Tweakie window.
-2. Put an app on the deny list in Settings; focus it; run the probe again: the clip is empty and
-   carries the deny-list note. Switch back to an allowed app: new frames appear, nothing from the
-   denied stretch comes back.
+2. Run `cargo run -p tweakie-probe -- --attention 8 --deny "notepad.exe"` with Notepad focused
+   (`--deny` takes a name or a path, and repeats): the clip is empty and carries the deny-list
+   note. Switch back to an allowed app: new frames appear, nothing from the denied stretch comes
+   back.
 3. Start `tweakie-probe --attention 15`, press Win+L immediately, wait about 5 s, unlock: the
    printed clip has no frame or event between the lock and the unlock.
 4. Ask once with recent activity on; close the panel; open `history.json`: the turn has a

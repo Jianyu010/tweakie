@@ -1,12 +1,13 @@
 //! `cargo run -p tweakie-probe [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
-//! [--attention <seconds>]`
+//! [--attention <seconds>] [--deny <app-name-or-path>]...`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
 //! `--ui-tree-evidence` prints the tree the way the context compiler would hand it over, as one
 //! untrusted text evidence item. With `--attention`, it first runs the Recorder for that many
 //! seconds (switch windows and click around meanwhile) and adds its recent activity, as an ask
-//! would. The quickest way to check a driver while writing it.
+//! would; `--deny` apps leave no frame or event, as the Settings deny list does. The quickest way
+//! to check a driver while writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
     let mut show_tree = false;
     let mut show_evidence = false;
     let mut attention: Option<u64> = None;
+    let mut denied: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--screenshot" => match args.next() {
@@ -41,6 +43,10 @@ fn main() -> ExitCode {
             "--ui-tree-evidence" => show_evidence = true,
             "--attention" => match args.next().and_then(|s| s.parse().ok()) {
                 Some(secs) => attention = Some(secs),
+                None => return usage(),
+            },
+            "--deny" => match args.next() {
+                Some(app) => denied.push(app),
                 None => return usage(),
             },
             _ => return usage(),
@@ -55,6 +61,7 @@ fn main() -> ExitCode {
 
     let clip = attention.map(|secs| {
         let recorder = Recorder::new(driver.clone());
+        recorder.set_denied_apps(denied);
         recorder.start();
         println!("recording recent activity for {secs} s…");
         wait(Duration::from_secs(secs));
@@ -135,7 +142,7 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!(
         "usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
-         [--attention <seconds>]"
+         [--attention <seconds>] [--deny <app-name-or-path>]..."
     );
     ExitCode::from(2)
 }
