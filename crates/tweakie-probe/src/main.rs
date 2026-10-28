@@ -196,23 +196,25 @@ fn describe_event(event: &AttentionEvent, now: SystemTime) -> String {
         AttentionEventKind::FocusChanged {
             app, window_title, ..
         } => format!(
-            "switched to {}{}",
+            "switched to {:?}{}",
             app.as_deref().unwrap_or("an unknown app"),
             window_title
                 .as_deref()
                 .map(|title| format!(" — {title:?}"))
                 .unwrap_or_default()
         ),
+        // Names and URLs come from other programs: Debug quotes and escapes them, so one event
+        // stays one line and cannot fake a `frame:` or `event:` line.
         AttentionEventKind::Click { x, y, element, .. } => format!(
             "click at ({x:.2}, {y:.2}){}",
             element
                 .as_deref()
-                .map(|element| format!(" on {element}"))
+                .map(|element| format!(" on {element:?}"))
                 .unwrap_or_default()
         ),
         AttentionEventKind::Scroll { .. } => "scroll".into(),
         AttentionEventKind::SelectionChanged => "selection changed".into(),
-        AttentionEventKind::UrlChanged { url } => format!("url changed to {url}"),
+        AttentionEventKind::UrlChanged { url } => format!("url changed to {url:?}"),
     };
     format!("{ago:.1} s ago: {what}")
 }
