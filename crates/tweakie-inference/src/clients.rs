@@ -118,6 +118,16 @@ impl Client {
         let base_url = clean(config.base_url.as_deref());
         let model = clean(config.model.as_deref());
         let api_key = clean(config.api_key.as_deref());
+        // A header value that is not valid HTTP (a newline from a multi-line paste, a control
+        // byte, non-ASCII) would make `RequestBuilder::header` panic: refuse it here instead.
+        if let Some(key) = api_key
+            && reqwest::header::HeaderValue::from_str(key).is_err()
+        {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "inference: the API key is not a valid HTTP header value",
+            ));
+        }
         let (url, model) = match config.backend {
             Backend::Anthropic => {
                 if api_key.is_none() {
@@ -144,6 +154,14 @@ impl Client {
                 )
             }
         };
+        // The key travels in a header: over plaintext HTTP anyone on the path can read it. A
+        // local server on loopback is the one exception that keeps working.
+        if api_key.is_some() && is_plaintext_http(&url) && !is_loopback(&url) {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                "inference: refusing to send an API key over plaintext HTTP",
+            ));
+        }
         let mut builder = reqwest::blocking::Client::builder()
             .user_agent(format!("tweakie/{}", env!("CARGO_PKG_VERSION")));
         // A local model server should never go through an HTTP proxy picked up from the
@@ -174,6 +192,13 @@ impl Client {
         if cancel.is_cancelled() {
             return Err(Issue::new(IssueKind::Cancelled, "inference: cancelled"));
         }
+        // A call always asks for at least one token; a zero budget allows no call at all.
+        if budget.tokens == Some(0) {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                "inference: no token budget",
+            ));
+        }
         let mut request = self.request(prompt, images, T::json_schema());
         // The answer is the whole output of the call: cap it by the token budget when the caller
         // set one, so a small budget cannot be overspent by a long structured answer.
@@ -200,7 +225,12 @@ impl Client {
         // after the headers): report that cause rather than an empty body.
         let body = response.text().map_err(transport_issue)?;
         if !status.is_success() {
-            return Err(http_issue(status.as_u16(), &body));
+            return Err(http_issue(
+                status.as_u16(),
+                &body,
+                &self.url,
+                self.api_key.as_deref(),
+            ));
         }
         let answer = self.answer(&body)?;
         serde_json::from_value(answer).map_err(|error| {
@@ -404,6 +434,10 @@ fn append_path(base: &str, suffix: &str) -> String {
     }
 }
 
+fn is_plaintext_http(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "http")
+}
+
 fn is_loopback(url: &str) -> bool {
     let Some(host) = reqwest::Url::parse(url)
         .ok()
@@ -448,7 +482,7 @@ fn transport_issue(error: reqwest::Error) -> Issue {
     }
 }
 
-fn http_issue(status: u16, body: &str) -> Issue {
+fn http_issue(status: u16, body: &str, url: &str, api_key: Option<&str>) -> Issue {
     let message = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|value| {
@@ -458,12 +492,48 @@ fn http_issue(status: u16, body: &str) -> Issue {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| body.to_owned());
-    // The panel and the logs get this: cap it whether it came from a JSON message or a page.
+    // An error page may echo the key back ("invalid key sk-..."), or the request URL with its
+    // query or userinfo: the panel and the logs get this message, so strip them first.
+    let message = redact(&message, url, api_key);
+    // Cap it whether it came from a JSON message or a page.
     let message: String = message.chars().take(200).collect();
     Issue::new(
         IssueKind::Failed,
         format!("inference: HTTP {status}: {message}"),
     )
+}
+
+/// `message` with the configured key and the endpoint's own secrets (the userinfo password and
+/// every query value) replaced. Long secrets go first, so one secret that contains another is
+/// removed whole rather than left as a fragment.
+fn redact(message: &str, url: &str, api_key: Option<&str>) -> String {
+    let mut secrets = url_secrets(url);
+    secrets.extend(api_key.map(str::to_owned));
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut message = message.to_owned();
+    for secret in secrets {
+        message = message.replace(&secret, "<redacted>");
+    }
+    message
+}
+
+/// Secrets an endpoint URL may carry: a password in its userinfo, or a value in its query (a
+/// relay may put a key there). A query value shorter than four characters is left alone: it is
+/// too likely to be a version or flag, and replacing it would only mangle the message.
+fn url_secrets(url: &str) -> Vec<String> {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return Vec::new();
+    };
+    url.password()
+        .filter(|password| !password.is_empty())
+        .map(str::to_owned)
+        .into_iter()
+        .chain(
+            url.query_pairs()
+                .map(|(_, value)| value.into_owned())
+                .filter(|value| value.chars().count() >= 4),
+        )
+        .collect()
 }
 
 #[cfg(test)]
@@ -608,19 +678,73 @@ mod tests {
 
     #[test]
     fn http_errors_use_the_api_message() {
-        let issue = http_issue(401, r#"{"error":{"message":"invalid key"}}"#);
+        let issue = http_issue(401, r#"{"error":{"message":"invalid key"}}"#, "", None);
         assert_eq!(issue.kind, IssueKind::Failed);
         assert_eq!(issue.message, "inference: HTTP 401: invalid key");
     }
 
     #[test]
+    fn an_http_error_does_not_echo_the_key_or_the_url_secret() {
+        let issue = http_issue(
+            401,
+            r#"{"error":{"message":"invalid key sk-secret for https://relay.example/v1/messages?key=relay-secret"}}"#,
+            "https://relay.example/v1/messages?key=relay-secret",
+            Some("sk-secret"),
+        );
+        assert!(!issue.message.contains("sk-secret"), "{issue}");
+        assert!(!issue.message.contains("relay-secret"), "{issue}");
+        assert!(issue.message.contains("<redacted>"), "{issue}");
+    }
+
+    #[test]
     fn a_long_http_message_is_shortened() {
         let body = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(500));
-        let issue = http_issue(500, &body);
+        let issue = http_issue(500, &body, "", None);
         assert_eq!(
             issue.message.chars().count(),
             "inference: HTTP 500: ".len() + 200
         );
+    }
+
+    #[test]
+    fn a_key_is_not_sent_over_plaintext_http() {
+        let remote = InferenceConfig {
+            base_url: Some("http://api.example.com/v1".into()),
+            ..config(Backend::Anthropic)
+        };
+        let issue = Client::new(remote).expect_err("refused");
+        assert!(issue.message.contains("plaintext HTTP"), "{issue}");
+
+        // A local server on loopback stays usable.
+        let local = InferenceConfig {
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            ..config(Backend::OpenAiCompatible)
+        };
+        assert!(Client::new(local).is_ok());
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_header_value_is_an_issue() {
+        let config = InferenceConfig {
+            api_key: Some("sk-test\ninjected=1".into()),
+            ..config(Backend::Anthropic)
+        };
+        let issue = Client::new(config).expect_err("refused");
+        assert!(issue.message.contains("valid HTTP header value"), "{issue}");
+    }
+
+    #[test]
+    fn an_empty_token_budget_makes_no_call() {
+        let client = Client::new(config(Backend::Anthropic)).expect("client");
+        let budget = Budget {
+            tokens: Some(0),
+            ..Budget::default()
+        };
+        let issue = client
+            .infer::<Answer>("q", &[], budget, &Cancel::default())
+            .expect_err("no budget");
+        assert_eq!(issue.kind, IssueKind::OverBudget);
+        assert!(issue.message.contains("no token budget"), "{issue}");
     }
 
     #[test]
