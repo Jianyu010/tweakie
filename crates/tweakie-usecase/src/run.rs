@@ -426,6 +426,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 display: DisplayId(1),
+                cursor_crop: None,
             })
         }
         fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {

@@ -110,6 +110,9 @@ mod tests {
         input: Mutex<Option<InputEventCallback>>,
         /// The display under the cursor and the displays the driver lists.
         cursor_display: AtomicU64,
+        /// The display a capture actually returns; `0` follows the request. Lets a test make a
+        /// capture fall back to another display, as when a monitor disappears.
+        screenshot_display: AtomicU64,
         /// The focused window's display; `0` follows the cursor.
         window_display: AtomicU64,
         /// The driver cannot tell the focused window's display.
@@ -225,7 +228,16 @@ mod tests {
                 *self.paused.lock().unwrap() = Some(reason);
             }
             self.captures.fetch_add(1, Ordering::Relaxed);
-            let display = request.display.unwrap_or_else(|| self.cursor_display());
+            let fallback = self.screenshot_display.load(Ordering::Relaxed);
+            let display = if fallback == 0 {
+                request.display.unwrap_or_else(|| self.cursor_display())
+            } else {
+                DisplayId(fallback)
+            };
+            let cursor_crop = request.cursor_crop.map(|crop| ScreenshotCrop {
+                jpeg: vec![0xFF, 0xD8, 0xC0, crop.size.0 as u8],
+                region: (crop.at.0, crop.at.1, 0.25, 0.25),
+            });
             Ok(Screenshot {
                 jpeg: vec![
                     0xFF,
@@ -236,6 +248,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 display,
+                cursor_crop,
             })
         }
         fn displays(&self) -> Result<Vec<DisplayId>> {
@@ -1112,6 +1125,86 @@ mod tests {
     }
 
     #[test]
+    fn only_the_cursor_display_gets_a_cursor_crop() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.set_displays(&[1, 2]);
+        driver.cursor_display.store(2, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.iter().any(|f| f.display == 2) && clip.frames.iter().any(|f| f.display == 1)
+        }));
+        let clip = r.snapshot(window());
+        assert!(
+            clip.frames
+                .iter()
+                .filter(|f| f.display == 2)
+                .all(|f| f.cursor_crop.is_some()),
+            "the display under the cursor carries a crop: {:?}",
+            clip.frames
+                .iter()
+                .map(|f| (f.display, f.cursor_crop.is_some()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            clip.frames
+                .iter()
+                .filter(|f| f.display == 1)
+                .all(|f| f.cursor_crop.is_none()),
+            "other displays carry no crop"
+        );
+        let crop = clip
+            .frames
+            .iter()
+            .find(|f| f.display == 2)
+            .and_then(|f| f.cursor_crop.as_ref())
+            .expect("a crop");
+        assert_eq!(crop.region, (0.5, 0.5, 0.25, 0.25));
+        assert!(crop.jpeg.starts_with(&[0xFF, 0xD8]));
+        r.stop();
+    }
+
+    #[test]
+    fn cursor_crops_can_be_turned_off() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver,
+            RecorderConfig {
+                cursor_crop_size: None,
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        assert!(
+            r.snapshot(window())
+                .frames
+                .iter()
+                .all(|f| f.cursor_crop.is_none())
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_crop_is_dropped_when_the_capture_falls_back_to_another_display() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.cursor_display.store(2, Ordering::Relaxed);
+        driver.screenshot_display.store(1, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        let clip = r.snapshot(window());
+        assert!(
+            clip.frames
+                .iter()
+                .all(|f| f.display == 1 && f.cursor_crop.is_none()),
+            "the crop describes the cursor's display, not the one it fell back to"
+        );
+        r.stop();
+    }
+
+    #[test]
     fn other_displays_are_recorded_too() {
         let driver = Arc::new(FakeDriver::default());
         driver.set_displays(&[1, 2]);
@@ -1333,6 +1426,33 @@ mod tests {
                 )
             })
         }));
+        r.stop();
+    }
+
+    #[test]
+    fn a_tail_frame_carries_the_cursor_crop() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Preview", "com.apple.Preview");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.picture.store(1, Ordering::Relaxed);
+        let tail = r.tail(
+            TailKind::Return,
+            SystemTime::now(),
+            Duration::from_millis(300),
+            Cancel::default(),
+        );
+        assert!(!tail.frames.is_empty(), "the tail has a screen");
+        assert!(
+            tail.frames.iter().all(|f| f.cursor_crop.is_some()),
+            "the returned display is under the cursor: {:?}",
+            tail.frames
+                .iter()
+                .map(|f| f.cursor_crop.is_some())
+                .collect::<Vec<_>>()
+        );
         r.stop();
     }
 

@@ -175,6 +175,8 @@ fn capture(display_id: CGDirectDisplayID, request: &ScreenshotRequest) -> Result
         width: CGImage::width(Some(&image)) as u32,
         height: CGImage::height(Some(&image)) as u32,
         display: DisplayId(display_id.into()),
+        // Not implemented on macOS yet (#141): attention frames carry no cursor crop here.
+        cursor_crop: None,
     })
 }
 
