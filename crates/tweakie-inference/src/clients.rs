@@ -154,12 +154,12 @@ impl Client {
                 )
             }
         };
-        // The key travels in a header: over plaintext HTTP anyone on the path can read it. A
-        // local server on loopback is the one exception that keeps working.
-        if api_key.is_some() && is_plaintext_http(&url) && !is_loopback(&url) {
+        // The prompt, the screenshots and any key (a header one, or one inside the URL) would
+        // all travel in cleartext. Only a local server on loopback may use plaintext HTTP.
+        if is_plaintext_http(&url) && !is_loopback(&url) {
             return Err(Issue::new(
                 IssueKind::Failed,
-                "inference: refusing to send an API key over plaintext HTTP",
+                "inference: a remote endpoint must use HTTPS (plaintext HTTP is only for loopback)",
             ));
         }
         let mut builder = reqwest::blocking::Client::builder()
@@ -454,9 +454,8 @@ fn is_loopback(url: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-/// `url` without its user info and query. A relay may keep a key in either, and an `Issue` or a
-/// `Debug` line can reach a log or the panel.
-fn redacted_url(url: &str) -> String {
+/// `scheme://host[:port]`, without user info, path or query.
+fn target(url: &str) -> String {
     let Ok(url) = reqwest::Url::parse(url) else {
         return "<invalid>".into();
     };
@@ -464,7 +463,17 @@ fn redacted_url(url: &str) -> String {
     if let Some(port) = url.port() {
         out.push_str(&format!(":{port}"));
     }
-    out.push_str(url.path());
+    out
+}
+
+/// `url` without its user info and query. A relay may keep a key in either, and an `Issue` or a
+/// `Debug` line can reach a log or the panel.
+fn redacted_url(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return "<invalid>".into();
+    };
+    let mut out = target(url);
+    out.push_str(parsed.path());
     out
 }
 
@@ -503,37 +512,54 @@ fn http_issue(status: u16, body: &str, url: &str, api_key: Option<&str>) -> Issu
     )
 }
 
-/// `message` with the configured key and the endpoint's own secrets (the userinfo password and
-/// every query value) replaced. Long secrets go first, so one secret that contains another is
-/// removed whole rather than left as a fragment.
+/// `message` with the configured key and the endpoint's own secrets replaced. The whole request
+/// URL goes first, userinfo, path and query included (any of them may carry the key); the host
+/// stays for context. Long secrets go next, so one secret that contains another is removed whole
+/// rather than left as a fragment.
 fn redact(message: &str, url: &str, api_key: Option<&str>) -> String {
+    let mut message = message.to_owned();
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        message = message.replace(parsed.as_str(), &target(url));
+    }
     let mut secrets = url_secrets(url);
     secrets.extend(api_key.map(str::to_owned));
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-    let mut message = message.to_owned();
     for secret in secrets {
         message = message.replace(&secret, "<redacted>");
     }
     message
 }
 
-/// Secrets an endpoint URL may carry: a password in its userinfo, or a value in its query (a
-/// relay may put a key there). A query value shorter than four characters is left alone: it is
-/// too likely to be a version or flag, and replacing it would only mangle the message.
+/// Secrets an endpoint URL may carry: a token in the userinfo, or a value in its query (a relay
+/// may put its key there). A value shorter than four characters is left alone: it is too likely
+/// to be a version or a flag, and replacing it would only mangle the message.
 fn url_secrets(url: &str) -> Vec<String> {
     let Ok(url) = reqwest::Url::parse(url) else {
         return Vec::new();
     };
-    url.password()
-        .filter(|password| !password.is_empty())
-        .map(str::to_owned)
-        .into_iter()
-        .chain(
-            url.query_pairs()
-                .map(|(_, value)| value.into_owned())
-                .filter(|value| value.chars().count() >= 4),
-        )
-        .collect()
+    let mut secrets = Vec::new();
+    for secret in [url.username(), url.password().unwrap_or_default()] {
+        if secret.chars().count() >= 4 {
+            secrets.push(secret.to_owned());
+        }
+    }
+    // Both forms of a query value count: the decoded one, and the serialized one an echoed URL
+    // would show (`%2F`, `+`).
+    for (_, value) in url.query_pairs() {
+        if value.chars().count() >= 4 {
+            secrets.push(value.into_owned());
+        }
+    }
+    if let Some(query) = url.query() {
+        for pair in query.split('&') {
+            if let Some((_, value)) = pair.split_once('=')
+                && value.chars().count() >= 4
+            {
+                secrets.push(value.to_owned());
+            }
+        }
+    }
+    secrets
 }
 
 #[cfg(test)]
@@ -697,6 +723,18 @@ mod tests {
     }
 
     #[test]
+    fn an_http_error_hides_userinfo_and_encoded_query_secrets() {
+        let url = "https://token-secret@relay.example/v1/messages?key=sk%2Fsecret";
+        let body = format!(
+            r#"{{"error":{{"message":"bad {url} (key sk%2Fsecret, sk/secret, token-secret)"}}}}"#
+        );
+        let issue = http_issue(403, &body, url, None);
+        for secret in ["token-secret", "sk%2Fsecret", "sk/secret"] {
+            assert!(!issue.message.contains(secret), "{issue}");
+        }
+    }
+
+    #[test]
     fn a_long_http_message_is_shortened() {
         let body = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(500));
         let issue = http_issue(500, &body, "", None);
@@ -707,13 +745,22 @@ mod tests {
     }
 
     #[test]
-    fn a_key_is_not_sent_over_plaintext_http() {
+    fn a_remote_plaintext_http_endpoint_is_refused() {
         let remote = InferenceConfig {
             base_url: Some("http://api.example.com/v1".into()),
             ..config(Backend::Anthropic)
         };
         let issue = Client::new(remote).expect_err("refused");
         assert!(issue.message.contains("plaintext HTTP"), "{issue}");
+
+        // Even without a header key, a key may sit in the URL, and the prompt and screenshots
+        // would travel in cleartext too.
+        let no_key = InferenceConfig {
+            base_url: Some("http://api.example.com/v1?key=relay-secret".into()),
+            api_key: None,
+            ..config(Backend::OpenAiCompatible)
+        };
+        assert!(Client::new(no_key).is_err());
 
         // A local server on loopback stays usable.
         let local = InferenceConfig {
