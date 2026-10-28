@@ -480,8 +480,8 @@ mod windows_host {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE,
-        SetForegroundWindow, ShowWindow, WM_CLOSE,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE,
+        SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE,
     };
     use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -599,9 +599,13 @@ mod windows_host {
                         // Best effort: the direct child is ours even when the tree walk
                         // failed, and it must not outlive the failed step untracked.
                         let _ = child.kill();
-                        let _ = child.try_wait();
-                        problem
-                            .get_or_insert_with(|| format!("{app} (pid {pid}) is still running"));
+                        if !wait_for_exit(&mut child, KILL_TIMEOUT)
+                            && child.try_wait().ok().flatten().is_none()
+                        {
+                            problem.get_or_insert_with(|| {
+                                format!("{app} (pid {pid}) is still running")
+                            });
+                        }
                     }
                 }
                 if let Some(dir) = &profile
@@ -690,10 +694,13 @@ mod windows_host {
                     if !wait_for_exit(&mut launched.child, KILL_TIMEOUT) {
                         // Never wait without a bound: a protected process can outlive taskkill.
                         let _ = launched.child.kill();
-                        let _ = launched.child.try_wait();
-                        problem.get_or_insert_with(|| {
-                            format!("{app} (pid {pid}) is still running after taskkill")
-                        });
+                        if !wait_for_exit(&mut launched.child, KILL_TIMEOUT)
+                            && launched.child.try_wait().ok().flatten().is_none()
+                        {
+                            problem.get_or_insert_with(|| {
+                                format!("{app} (pid {pid}) is still running after taskkill")
+                            });
+                        }
                     }
                 }
             }
@@ -877,7 +884,13 @@ mod windows_host {
         // SAFETY: `window` is a top-level window found by enumeration; the calls only change
         // which window is active, and the thread input is detached again.
         unsafe {
-            let _ = ShowWindow(window, SW_RESTORE);
+            // Restore only a minimized window: SW_RESTORE would also un-maximize a full-size
+            // one, including a window the document was handed to — the user's own.
+            if IsIconic(window).as_bool() {
+                let _ = ShowWindow(window, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(window, SW_SHOW);
+            }
             let foreground = GetForegroundWindow();
             let foreground_thread = GetWindowThreadProcessId(foreground, None);
             let our_thread = GetCurrentThreadId();
