@@ -182,14 +182,16 @@ impl Client {
         let response = builder
             .json(&request.body)
             .send()
-            .map_err(|error| transport_issue(error, budget.time.is_some()))?;
+            .map_err(transport_issue)?;
         // The call is blocking, so a cancel arriving mid-flight can only discard a finished
         // answer; the timeout bounds how long that can take.
         if cancel.is_cancelled() {
             return Err(Issue::new(IssueKind::Cancelled, "inference: cancelled"));
         }
         let status = response.status();
-        let body = response.text().unwrap_or_default();
+        // Reading the body can fail on its own (a dropped connection, or the timeout expiring
+        // after the headers): report that cause rather than an empty body.
+        let body = response.text().map_err(transport_issue)?;
         if !status.is_success() {
             return Err(http_issue(status.as_u16(), &body));
         }
@@ -308,14 +310,16 @@ impl Client {
                     })
                 })
                 .and_then(|call| call.pointer("/function/arguments"))
-                .and_then(Value::as_str)
-                .map(|arguments| {
-                    serde_json::from_str(arguments).map_err(|error| {
+                .and_then(|arguments| match arguments {
+                    // The spec says a JSON string; some compatible gateways send the object.
+                    Value::String(text) => Some(serde_json::from_str(text).map_err(|error| {
                         Issue::new(
                             IssueKind::Failed,
                             format!("inference: the answer was not JSON: {error}"),
                         )
-                    })
+                    })),
+                    Value::Null => None,
+                    value => Some(Ok(value.clone())),
                 })
                 .transpose()?,
         };
@@ -342,25 +346,54 @@ fn clean(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// An Anthropic Messages endpoint. Accepts a host, a `/v1` API root, or the full endpoint.
+/// An Anthropic Messages endpoint. Accepts a host, a `/v1` API root, or the full endpoint. The
+/// query is kept: a relay may put its version or key there.
 fn anthropic_endpoint(base: &str) -> String {
-    let base = base.trim().trim_end_matches('/');
-    if base.ends_with("/v1/messages") {
-        base.to_owned()
-    } else if base.ends_with("/v1") {
-        format!("{base}/messages")
+    let base = base.trim();
+    let Ok(mut url) = reqwest::Url::parse(base) else {
+        // Not a URL the request could use anyway: keep the text as the caller wrote it.
+        let base = base.trim_end_matches('/');
+        return if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            append_path(base, "/v1/messages")
+        };
+    };
+    let path = url.path().trim_end_matches('/');
+    url.set_path(&if path.ends_with("/v1/messages") {
+        path.to_owned()
+    } else if path.ends_with("/v1") {
+        format!("{path}/messages")
     } else {
-        format!("{base}/v1/messages")
-    }
+        format!("{path}/v1/messages")
+    });
+    url.to_string()
 }
 
-/// An OpenAI-compatible chat-completions endpoint. Accepts an API root or the full endpoint.
+/// An OpenAI-compatible chat-completions endpoint. Accepts an API root or the full endpoint,
+/// with or without a query (Azure-style endpoints keep their `api-version` there).
 fn openai_endpoint(base: &str) -> String {
-    let base = base.trim().trim_end_matches('/');
-    if base.ends_with("/chat/completions") {
+    let base = base.trim();
+    let Ok(mut url) = reqwest::Url::parse(base) else {
+        return append_path(base, "/chat/completions");
+    };
+    let path = url.path().trim_end_matches('/');
+    url.set_path(&if path.ends_with("/chat/completions") {
+        path.to_owned()
+    } else {
+        format!("{path}/chat/completions")
+    });
+    url.to_string()
+}
+
+/// `base` with `suffix` appended to it when it does not already end with it, for text that is
+/// not a URL; the request reports the invalid URL.
+fn append_path(base: &str, suffix: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with(suffix) {
         base.to_owned()
     } else {
-        format!("{base}/chat/completions")
+        format!("{base}{suffix}")
     }
 }
 
@@ -371,6 +404,8 @@ fn is_loopback(url: &str) -> bool {
     else {
         return false;
     };
+    // `host_str` keeps the brackets of an IPv6 literal, and `IpAddr` does not parse them.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || host.to_ascii_lowercase().ends_with(".localhost")
         || host
@@ -378,8 +413,10 @@ fn is_loopback(url: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-fn transport_issue(error: reqwest::Error, timed: bool) -> Issue {
-    if timed && error.is_timeout() {
+fn transport_issue(error: reqwest::Error) -> Issue {
+    // Whether the caller set a time or the default bound fired, a timeout is a budget, not a
+    // broken model.
+    if error.is_timeout() {
         Issue::new(IssueKind::OverBudget, "inference: the time budget ran out")
     } else {
         Issue::new(IssueKind::Failed, format!("inference: {error}"))
@@ -489,6 +526,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_openai_function_arguments_sent_as_an_object() {
+        let client = Client::new(config(Backend::OpenAiCompatible)).expect("client");
+        let body = r#"{
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": { "name": "answer", "arguments": { "value": 7 } }
+                    }]
+                }
+            }]
+        }"#;
+        assert_eq!(client.answer(body).unwrap(), json!({ "value": 7 }));
+    }
+
+    #[test]
     fn a_response_without_the_forced_tool_is_an_issue() {
         let client = Client::new(config(Backend::OpenAiCompatible)).expect("client");
         let issue = client
@@ -538,9 +591,29 @@ mod tests {
     }
 
     #[test]
+    fn endpoints_keep_a_query_string() {
+        let azure = "https://res.openai.azure.com/openai/deployments/d/chat/completions\
+                     ?api-version=2024-02-01";
+        assert_eq!(openai_endpoint(azure), azure);
+        assert_eq!(
+            openai_endpoint("https://host/v1?api-version=2"),
+            "https://host/v1/chat/completions?api-version=2"
+        );
+        assert_eq!(
+            anthropic_endpoint("https://relay/v1/messages?beta=x"),
+            "https://relay/v1/messages?beta=x"
+        );
+        assert_eq!(
+            anthropic_endpoint("https://relay/v1?beta=x"),
+            "https://relay/v1/messages?beta=x"
+        );
+    }
+
+    #[test]
     fn loopback_endpoints_bypass_the_proxy() {
         assert!(is_loopback("http://127.0.0.1:8080/v1/chat/completions"));
         assert!(is_loopback("http://localhost:8080/v1/chat/completions"));
+        assert!(is_loopback("http://[::1]:11434/v1/chat/completions"));
         assert!(!is_loopback("https://api.example.com/v1/chat/completions"));
     }
 
