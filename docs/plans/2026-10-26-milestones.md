@@ -27,18 +27,24 @@ The product names below are the ones we use in planning. The crates and the spec
 Every milestone finishes with a use case under `usecases/` that passes on a Mac (AGENTS.md §7),
 plus a status entry. Weeks run Monday to Sunday.
 
+> Platform note (2026-10-28): the contributor working this plan is on Windows only, so the Mac
+> checks in these milestones cannot be run here. They stay open as blocked items on their issues
+> rather than being dropped; a Windows-runnable use case is the substitute evidence where one
+> exists.
+
 ### M1 · Attention capturer: week of 2026-10-26
 
 Recording is mostly built (#100, #120). This week finishes recording and adds the step that reads
 the recording.
 
-- [ ] Recorder tails: the post tail and the return tail (1.5 s, or until focus comes back), and
-      cursor crops.
-- [ ] Windows parity for the event track (PR #125).
+- [x] Recorder tails: the post tail and the return tail (1.5 s, or until focus comes back)
+      (#128, #129, #130).
+- [ ] Cursor crops: PR #143 implements the Windows side; macOS is follow-up #142.
+- [x] Windows parity for the event track (PR #125).
 - [ ] Attention: `AttentionClip` → `AttentionReport`. Local heuristics come first (dwell, the last
-      meaningful interaction). A vision call through `tweakie-inference` runs only when the
-      heuristics are ambiguous.
-- [ ] `tweakie-inference`: the first real client behind `infer::<T>`.
+      meaningful interaction); #140 picks screens by dwell, but the `AttentionReport` resolver and
+      the ambiguous-case vision call are not built.
+- [ ] `tweakie-inference`: the first real client behind `infer::<T>` (PR #145).
 - **Done when** an ask names what "this" refers to across a window switch, and replayed clips
   score it (spec §6 rule 13).
 
