@@ -491,6 +491,9 @@ mod windows_host {
     const KILL_TIMEOUT: Duration = Duration::from_secs(2);
     /// How long a launched app gets to show its window before the step's own wait takes over.
     const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+    /// How long `open` keeps looking for the document's titled window after taking the pid's
+    /// own, which can still be the app's pre-load frame ("Untitled - Notepad").
+    const PID_WINDOW_GRACE: Duration = Duration::from_secs(1);
 
     pub struct WindowsHost {
         launched: Mutex<Vec<Launched>>,
@@ -569,9 +572,13 @@ mod windows_host {
                 if window.is_none()
                     && let Some(found) = find_window_of_pid(pid)
                 {
-                    // Take the pid's window now; `front` upgrades to the document's titled
-                    // window once it appears, so a browser open does not wait out the timeout.
+                    // Take the pid's window as the interim handle and keep polling: the first
+                    // window can be the app's pre-load frame, so give the document's titled
+                    // window a short grace before returning (`front` keeps upgrading later),
+                    // while a browser open still does not wait out the whole timeout.
                     window = Some(found);
+                }
+                if window.is_some() && started.elapsed() >= PID_WINDOW_GRACE {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -642,17 +649,21 @@ mod windows_host {
             post_close_to_pid(pid);
             let mut problem = None;
             if !wait_for_exit(&mut launched.child, CLOSE_TIMEOUT) {
-                // The isolated instance (with its own profile) did not close itself.
-                if let Err(e) = end_process_tree(pid) {
-                    problem = Some(e);
-                }
-                if !wait_for_exit(&mut launched.child, KILL_TIMEOUT) {
-                    // Never wait without a bound: a protected process can outlive taskkill.
-                    let _ = launched.child.kill();
-                    let _ = launched.child.try_wait();
-                    problem.get_or_insert_with(|| {
-                        format!("{app} (pid {pid}) is still running after taskkill")
-                    });
+                // The isolated instance (with its own profile) did not close itself. `taskkill`
+                // aims at the bare pid, so confirm the child still holds it first: one that
+                // exits right at the timeout must not get its recycled pid force-killed.
+                if launched.child.try_wait().ok().flatten().is_none() {
+                    if let Err(e) = end_process_tree(pid) {
+                        problem = Some(e);
+                    }
+                    if !wait_for_exit(&mut launched.child, KILL_TIMEOUT) {
+                        // Never wait without a bound: a protected process can outlive taskkill.
+                        let _ = launched.child.kill();
+                        let _ = launched.child.try_wait();
+                        problem.get_or_insert_with(|| {
+                            format!("{app} (pid {pid}) is still running after taskkill")
+                        });
+                    }
                 }
             }
             // A single-instance app, or a browser handing the document to an already-running
