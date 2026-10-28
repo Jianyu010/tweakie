@@ -163,7 +163,11 @@ impl Client {
             ));
         }
         let mut builder = reqwest::blocking::Client::builder()
-            .user_agent(format!("tweakie/{}", env!("CARGO_PKG_VERSION")));
+            .user_agent(format!("tweakie/{}", env!("CARGO_PKG_VERSION")))
+            // One-shot API endpoints do not redirect. Following one could move the key, the
+            // prompt and the screenshots to another host (or to plaintext HTTP, past the guard
+            // above); a 3xx falls through to the HTTP error path instead.
+            .redirect(reqwest::redirect::Policy::none());
         // A local model server should never go through an HTTP proxy picked up from the
         // environment.
         if is_loopback(&url) {
@@ -778,6 +782,38 @@ mod tests {
         };
         let issue = Client::new(config).expect_err("refused");
         assert!(issue.message.contains("valid HTTP header value"), "{issue}");
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed() {
+        // A loopback endpoint that answers with a redirect to a remote plaintext host: the call
+        // must stop at the 3xx rather than carry the key and the prompt there.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let addr = listener.local_addr().expect("the port");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 302 Found\r\n\
+                      Location: http://203.0.113.1/v1/chat/completions\r\n\
+                      Content-Length: 0\r\n\r\n",
+                );
+            }
+        });
+        let client = Client::new(InferenceConfig {
+            backend: Backend::OpenAiCompatible,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: Some("mock-model".into()),
+            api_key: Some("sk-test".into()),
+            max_tokens: 16,
+        })
+        .expect("client");
+        let issue = client
+            .infer::<Answer>("q", &[], Budget::default(), &Cancel::default())
+            .expect_err("a redirect is not followed");
+        assert!(issue.message.contains("HTTP 302"), "{issue}");
     }
 
     #[test]
