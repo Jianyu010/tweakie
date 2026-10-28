@@ -6,8 +6,8 @@
 //! `--ui-tree-evidence` prints the tree the way the context compiler would hand it over, as one
 //! untrusted text evidence item. With `--attention`, it first runs the Recorder for that many
 //! seconds (switch windows and click around meanwhile) and adds its recent activity, as an ask
-//! would; `--deny` apps leave no frame or event, as the Settings deny list does. The quickest way
-//! to check a driver while writing it.
+//! would; with `--attention`, `--deny` apps leave no frame or event, as the Settings deny list
+//! does. The quickest way to check a driver while writing it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -53,6 +53,12 @@ fn main() -> ExitCode {
             },
             _ => return usage(),
         }
+    }
+    // The deny list only reaches the Recorder, which only runs with `--attention`: a run without
+    // it would silently test nothing.
+    if !denied.is_empty() && attention.is_none() {
+        eprintln!("--deny applies to --attention: it is the Recorder's list");
+        return usage();
     }
 
     let driver = current_driver();
