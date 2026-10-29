@@ -317,8 +317,7 @@ pub struct RunningApp {
     pub id: String,
     /// Display name for the picker only ("Safari", "Microsoft Edge").
     pub label: String,
-    /// Visible windows it owns, when the driver counts them. Menu-bar and tray-only apps have
-    /// `Some(0)` where a count is available.
+    /// Visible windows it owns, where the driver counts them; `None` where it does not.
     pub windows: Option<usize>,
 }
 

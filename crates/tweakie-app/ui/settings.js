@@ -10,6 +10,7 @@ const { listen } = TAURI.event;
  * @typedef {{ id: string, title: string }} Choice
  * @typedef {{ id: string, label: string, granted: boolean | null }} PermissionRow
  * @typedef {{ id: string | null, label: string }} ExcludedApp
+ * @typedef {{ apps: ExcludedApp[], staleApps: string[] }} DeniedAppsState
  * @typedef {{ id: string, label: string, windows: number | null }} RunningApp
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
@@ -200,7 +201,7 @@ function renderDeniedApps(apps, stale = []) {
     } else {
       text.append(Object.assign(document.createElement("span"), {
         className: "small warn",
-        textContent: "Name only: matched by this name. Pick the app below to make it exact.",
+        textContent: "Not tied to a running app: matched by this text. Pick the app below to make it exact.",
       }));
     }
     if (app.id && stale.includes(app.id)) {
@@ -263,17 +264,20 @@ async function loadRunningApps() {
 }
 
 /**
- * What to store for a hand-typed entry: an executable path or bundle id is a stable id; anything
- * else is a name saved the old way, matched by name.
+ * What to store for a hand-typed entry: the id of a running app, an executable path, or the text
+ * itself, which the backend ties to an app when exactly one running app matches it. A dotted
+ * value is not guessed to be a bundle id: on Windows "Notepad.exe" is a name, and a bundle id
+ * stored as text still matches by id.
  * @param {string} value
  * @returns {ExcludedApp}
  */
 function typedEntry(value) {
+  const running = runningApps.find((app) => app.id.toLowerCase() === value.toLowerCase());
+  if (running) return { id: running.id, label: running.label };
   if (value.includes("/") || value.includes("\\")) {
     const name = value.split(/[\\/]/).filter(Boolean).pop() ?? value;
     return { id: value, label: name };
   }
-  if (/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/.test(value)) return { id: value, label: value };
   return { id: null, label: value };
 }
 
@@ -290,7 +294,10 @@ async function saveDeniedApps(apps, submitted = "") {
     /** @type {HTMLButtonElement} */ (button).disabled = true;
   }
   try {
-    renderDeniedApps(await invoke("set_denied_apps", { apps }), staleApps);
+    /** @type {DeniedAppsState} */
+    const saved = await invoke("set_denied_apps", { apps });
+    staleApps = saved.staleApps;
+    renderDeniedApps(saved.apps, staleApps);
     renderRunningApps(runningApps);
     // Keep text typed for the next entry while this save was in flight.
     if (submitted && deniedAppInput.value.trim() === submitted) deniedAppInput.value = "";

@@ -307,13 +307,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         hotkey_note: lock(&state.hotkey_note).clone(),
         record_activity: settings.record_activity && state.can_record(),
         record_supported: state.can_record(),
-        stale_apps: settings
-            .denied_apps
-            .iter()
-            .filter_map(|app| app.id.as_deref())
-            .filter(|id| looks_like_path(id) && !std::path::Path::new(id).exists())
-            .map(str::to_owned)
-            .collect(),
+        stale_apps: stale_apps(&settings.denied_apps),
         denied_apps: settings.denied_apps,
         permissions: PERMISSIONS
             .iter()
@@ -502,20 +496,39 @@ fn looks_like_path(id: &str) -> bool {
     id.contains(['/', '\\'])
 }
 
+/// Path ids that no longer exist. Such an entry can never match an app, so Settings says so.
+fn stale_apps(apps: &[ExcludedApp]) -> Vec<String> {
+    apps.iter()
+        .filter_map(|app| app.id.as_deref())
+        .filter(|id| looks_like_path(id) && !std::path::Path::new(id).exists())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The exclusion list as saved, for the Settings page: entries after any legacy upgrade and the
+/// entries whose path no longer exists (#164).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeniedAppsState {
+    apps: Vec<ExcludedApp>,
+    stale_apps: Vec<String>,
+}
+
 /// Replaces the apps kept out of model-bound context (#164). Entries are trimmed, empty ones
 /// dropped and duplicates (ignoring case, by id or legacy name) removed. Saved and applied at
-/// once, even while recording.
+/// once, even while recording. Returns what is now saved, after any legacy name was tied to a
+/// running app, so the page shows the stable ids it will match by.
 #[tauri::command]
 pub fn set_denied_apps(
     state: State<'_, App>,
     apps: Vec<ExcludedApp>,
-) -> Result<Vec<ExcludedApp>, String> {
+) -> Result<DeniedAppsState, String> {
     let previous = lock(&state.settings).denied_apps.clone();
     let apps = normalize_denied_apps(apps, &previous)?;
     let before = {
         let mut settings = lock(&state.settings);
         let before = settings.denied_apps.clone();
-        settings.denied_apps = apps.clone();
+        settings.denied_apps = apps;
         before
     };
     if let Err(e) = state.save_settings() {
@@ -523,7 +536,11 @@ pub fn set_denied_apps(
         return Err(e);
     }
     state.apply_denied_apps();
-    Ok(apps)
+    let apps = lock(&state.settings).denied_apps.clone();
+    Ok(DeniedAppsState {
+        stale_apps: stale_apps(&apps),
+        apps,
+    })
 }
 
 /// Trims, drops blanks, removes case-insensitive duplicates and then enforces the caps. Filtering
@@ -636,6 +653,19 @@ mod tests {
             id: Some(id.into()),
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn only_a_missing_path_id_is_flagged() {
+        let missing = std::env::temp_dir()
+            .join(format!("tweakie-missing-app-{}", std::process::id()))
+            .join("gone.exe");
+        let apps = [
+            named(&missing.to_string_lossy(), "Gone"),
+            named("com.bank.app", "Bank"),
+            legacy("Mail"),
+        ];
+        assert_eq!(stale_apps(&apps), [missing.to_string_lossy().into_owned()]);
     }
 
     #[test]

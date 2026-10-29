@@ -28,24 +28,28 @@ pub struct Settings {
 }
 
 /// One excluded app (#164). `id` is the matching key (bundle id on macOS, executable path on
-/// Windows); a `None` id is a name saved before stable ids, kept as a legacy name match and
-/// flagged in Settings. `label` is for display only.
+/// Windows); a `None` id is an entry saved before stable ids, whose text is matched against both
+/// ids and names and which Settings flags until it is tied to an app. `label` is for display
+/// only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcludedApp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Defaulted so a hand-edited entry with only an id still loads; the loader fills it in.
+    #[serde(default)]
     pub label: String,
 }
 
 impl ExcludedApp {
-    /// The key handed to the driver policy: the stable id when there is one, else the legacy
-    /// name. [`Settings::load`] trims both and never leaves the key empty.
+    /// The key handed to the driver policy: the stable id when there is one, else the entry's
+    /// text. [`Settings::load`] trims both and never leaves the key empty.
     pub fn key(&self) -> &str {
         self.id.as_deref().unwrap_or(&self.label)
     }
 
-    /// Whether the entry only matches by name, and so needs the picker to become exact.
+    /// Whether the entry has no stable id yet, so Settings flags it and the next apply tries to
+    /// tie it to an app. The text still matches ids and names.
     pub fn is_legacy(&self) -> bool {
         self.id.is_none()
     }
@@ -133,18 +137,18 @@ fn clean_denied_apps(apps: Vec<ExcludedApp>) -> Vec<ExcludedApp> {
     out
 }
 
-/// Resolves legacy name entries to a stable id when exactly one running app matches by name or
-/// id. Ambiguous or unknown names stay name matches, and Settings flags them. Returns whether
-/// anything changed, so the caller can save.
-pub fn resolve_legacy_apps(apps: &mut [ExcludedApp], running: &[RunningApp]) -> bool {
+/// Resolves legacy entries to a stable id when exactly one running app matches by name or id,
+/// then drops entries that now name the same app. Ambiguous or unknown text stays as it is, and
+/// Settings flags it. Returns whether anything changed, so the caller can save.
+pub fn resolve_legacy_apps(apps: &mut Vec<ExcludedApp>, running: &[RunningApp]) -> bool {
     let mut changed = false;
     for app in apps.iter_mut().filter(|app| app.is_legacy()) {
-        let name = app.label.trim().to_lowercase();
-        if name.is_empty() {
+        let text = app.label.trim().to_lowercase();
+        if text.is_empty() {
             continue;
         }
         let mut matches = running.iter().filter(|candidate| {
-            candidate.label.to_lowercase() == name || candidate.id.to_lowercase() == name
+            candidate.label.to_lowercase() == text || candidate.id.to_lowercase() == text
         });
         if let Some(found) = matches.next()
             && matches.next().is_none()
@@ -154,7 +158,20 @@ pub fn resolve_legacy_apps(apps: &mut [ExcludedApp], running: &[RunningApp]) -> 
             changed = true;
         }
     }
-    changed
+    // A name entry and a picked entry can resolve to the same app; one key is enough, and the
+    // first is kept (it carries the oldest label).
+    let mut kept: Vec<String> = Vec::with_capacity(apps.len());
+    let before = apps.len();
+    apps.retain(|app| {
+        let key = app.key().to_lowercase();
+        if kept.contains(&key) {
+            false
+        } else {
+            kept.push(key);
+            true
+        }
+    });
+    changed || apps.len() != before
 }
 
 /// The shortcuts offered in Settings. Same choices as the Swift app's `HotKeyPreset`, with
@@ -362,6 +379,36 @@ mod tests {
 
         // A list with nothing left to resolve reports no change, so it is not saved again.
         assert!(!resolve_legacy_apps(&mut apps, &running));
+    }
+
+    #[test]
+    fn a_name_entry_and_a_picked_entry_for_the_same_app_collapse() {
+        let running = [RunningApp {
+            id: "com.apple.mail".into(),
+            label: "Mail".into(),
+            windows: None,
+        }];
+        let picked = ExcludedApp {
+            id: Some("com.apple.mail".into()),
+            label: "Mail".into(),
+        };
+        let mut apps = vec![legacy("Mail"), picked.clone()];
+        assert!(resolve_legacy_apps(&mut apps, &running));
+        assert_eq!(apps, [picked], "one key for one app");
+    }
+
+    #[test]
+    fn an_entry_with_only_an_id_loads_with_the_id_as_its_label() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"deniedApps":[{"id":"com.bank.app"}]}"#).unwrap();
+        let cleaned = clean_denied_apps(settings.denied_apps);
+        assert_eq!(
+            cleaned,
+            [ExcludedApp {
+                id: Some("com.bank.app".into()),
+                label: "com.bank.app".into(),
+            }]
+        );
     }
 
     #[test]
