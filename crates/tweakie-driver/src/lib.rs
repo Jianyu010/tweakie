@@ -353,15 +353,26 @@ impl ExcludedApps {
     /// Whether `app` is excluded. Tweakie itself is never matched: its windows are already kept
     /// out of captures. An entry matches the app's stable id or its display name.
     pub fn is_excluded(&self, app: &FocusedApp) -> bool {
-        if app.pid == Some(std::process::id()) {
+        self.is_excluded_parts(app.id.as_deref(), app.name.as_deref(), app.pid)
+    }
+
+    /// [`Self::is_excluded`] for parts already read, so a caller with a borrowed identity (a
+    /// window's owner, a cached app) need not build a [`FocusedApp`].
+    pub fn is_excluded_parts(
+        &self,
+        id: Option<&str>,
+        name: Option<&str>,
+        pid: Option<u32>,
+    ) -> bool {
+        if pid == Some(std::process::id()) {
             return false;
         }
         let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
         if keys.is_empty() {
             return false;
         }
-        let id = app.id.as_deref().and_then(normalized_key);
-        let name = app.name.as_deref().and_then(normalized_key);
+        let id = id.and_then(normalized_key);
+        let name = name.and_then(normalized_key);
         id.as_ref().is_some_and(|id| keys.contains(id))
             || name.as_ref().is_some_and(|name| keys.contains(name))
     }
