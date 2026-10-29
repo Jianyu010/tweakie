@@ -49,8 +49,9 @@ pub fn eval(args: &[String]) -> ExitCode {
         && !is_loopback(url)
     {
         eprintln!(
-            "tweakie-usecase eval: warning: {url} is plain HTTP; the API key crosses the network \
-             unencrypted"
+            "tweakie-usecase eval: warning: {} is plain HTTP; the API key crosses the network \
+             unencrypted",
+            redact_base_url(url)
         );
     }
     let scenarios = match load(&options.tree, &options.scenarios) {
@@ -436,12 +437,20 @@ fn redact_base_url(url: &str) -> String {
     }
 }
 
-/// Whether a URL points at this machine, where plain HTTP cannot leave the host.
+/// Whether a URL points at this machine, where plain HTTP cannot leave the host. The host is
+/// compared exactly: a prefix test would accept `localhost.example` or `127.example.com`.
 fn is_loopback(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    host.starts_with("127.") || host.starts_with("localhost") || host.starts_with("[::1]")
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host_port.strip_prefix('[') {
+        Some(after) => after.split(']').next().unwrap_or(after),
+        None => host_port.split(':').next().unwrap_or(host_port),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The quarter-token rule of #109, for the evidence-size column.
@@ -785,7 +794,10 @@ mod tests {
         );
         assert!(is_loopback("http://127.0.0.1:8080"));
         assert!(is_loopback("http://localhost:8080"));
+        assert!(is_loopback("http://[::1]:8080"));
         assert!(!is_loopback("http://113.46.219.251:8080"));
+        assert!(!is_loopback("http://127.example.com:8080"));
+        assert!(!is_loopback("http://localhost.relay.example"));
     }
 
     #[test]
