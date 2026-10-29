@@ -26,7 +26,7 @@ use tweakie_recorder::api::Recorder;
 use tweakie_runtime::api::{Cancel, PostTail, Session, Tails, attach_attention, system_proxy};
 use tweakie_store::api::ConversationStore;
 
-use crate::settings::{Settings, resolve_legacy_apps};
+use crate::settings::{ExcludedApp, Settings, resolve_legacy_apps};
 
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
@@ -257,13 +257,24 @@ impl App {
 
     /// Applies the saved deny list to the Recorder (ADR-0003) and to the shared driver policy
     /// (#164), so the ask capture and `ui_tree` obey it too. Called at startup and after a
-    /// Settings change, including while recording, when it takes effect at once. A name saved
-    /// before stable ids is upgraded when exactly one running app carries it.
+    /// Settings change, including while recording, when it takes effect at once. A text entry
+    /// whose text is exactly one running app's id is tied to that app.
     pub fn apply_denied_apps(&self) {
+        // Resolving needs the running apps, which is a full window walk on some platforms: pay
+        // for it only when a legacy entry could resolve, and outside the settings lock, which
+        // the Settings page holds while it renders (#164).
+        let running = if lock(&self.settings)
+            .denied_apps
+            .iter()
+            .any(ExcludedApp::is_legacy)
+        {
+            self.driver.running_apps().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let (apps, changed) = {
             let mut settings = lock(&self.settings);
             let mut apps = settings.denied_apps.clone();
-            let running = self.driver.running_apps().unwrap_or_default();
             let changed = resolve_legacy_apps(&mut apps, &running);
             if changed {
                 settings.denied_apps = apps.clone();

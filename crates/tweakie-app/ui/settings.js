@@ -10,6 +10,7 @@ const { listen } = TAURI.event;
  * @typedef {{ id: string, title: string }} Choice
  * @typedef {{ id: string, label: string, granted: boolean | null }} PermissionRow
  * @typedef {{ id: string | null, label: string }} ExcludedApp
+ * @typedef {{ apps: ExcludedApp[], staleApps: string[] }} DeniedAppsState
  * @typedef {{ id: string, label: string, windows: number | null }} RunningApp
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
@@ -200,7 +201,7 @@ function renderDeniedApps(apps, stale = []) {
     } else {
       text.append(Object.assign(document.createElement("span"), {
         className: "small warn",
-        textContent: "Name only: matched by this name. Pick the app below to make it exact.",
+        textContent: "Not tied to a running app: matched by this text. Pick the app below to make it exact.",
       }));
     }
     if (app.id && stale.includes(app.id)) {
@@ -222,7 +223,10 @@ function renderDeniedApps(apps, stale = []) {
 function renderRunningApps(apps) {
   runningApps = apps;
   const query = appSearch.value.trim().toLowerCase();
-  const excluded = new Set(deniedApps.map((app) => (app.id ?? app.label).toLowerCase()));
+  const tied = new Set(deniedApps.filter((app) => app.id).map((app) => app.id.toLowerCase()));
+  const named = new Set(
+    deniedApps.filter((app) => !app.id).map((app) => app.label.trim().toLowerCase()),
+  );
   const shown = apps.filter((app) => !query
     || app.label.toLowerCase().includes(query)
     || app.id.toLowerCase().includes(query));
@@ -240,9 +244,14 @@ function renderRunningApps(apps) {
     const windows = app.windows == null
       ? ""
       : ` · ${app.windows} window${app.windows === 1 ? "" : "s"}`;
-    const already = excluded.has(app.id.toLowerCase());
+    const already = tied.has(app.id.toLowerCase());
+    // A name-only entry keeps its app selectable: picking it is how the entry becomes exact.
+    const namedOnly = !already
+      && (named.has(app.id.toLowerCase()) || named.has(app.label.toLowerCase()));
     option.disabled = already;
-    option.textContent = `${app.label} — ${app.id}${windows}${already ? " (excluded)" : ""}`;
+    option.textContent = `${app.label} — ${app.id}${windows}${
+      already ? " (excluded)" : namedOnly ? " (name only — pick to tie)" : ""
+    }`;
     return option;
   }));
 }
@@ -263,17 +272,20 @@ async function loadRunningApps() {
 }
 
 /**
- * What to store for a hand-typed entry: an executable path or bundle id is a stable id; anything
- * else is a name saved the old way, matched by name.
+ * What to store for a hand-typed entry: the id of a running app, an executable path, or the text
+ * itself, which the backend ties to an app when exactly one running app matches it. A dotted
+ * value is not guessed to be a bundle id: on Windows "Notepad.exe" is a name, and a bundle id
+ * stored as text still matches by id.
  * @param {string} value
  * @returns {ExcludedApp}
  */
 function typedEntry(value) {
+  const running = runningApps.find((app) => app.id.toLowerCase() === value.toLowerCase());
+  if (running) return { id: running.id, label: running.label };
   if (value.includes("/") || value.includes("\\")) {
     const name = value.split(/[\\/]/).filter(Boolean).pop() ?? value;
     return { id: value, label: name };
   }
-  if (/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/.test(value)) return { id: value, label: value };
   return { id: null, label: value };
 }
 
@@ -285,12 +297,18 @@ async function saveDeniedApps(apps, submitted = "") {
   if (savingDeniedApps) return;
   savingDeniedApps = true;
   const add = /** @type {HTMLButtonElement} */ ($("denied-app-add"));
+  const pick = /** @type {HTMLButtonElement} */ ($("running-app-add"));
   add.disabled = true;
+  pick.disabled = true;
+  runningAppsSelect.disabled = true;
   for (const button of document.querySelectorAll("#denied-apps button")) {
     /** @type {HTMLButtonElement} */ (button).disabled = true;
   }
   try {
-    renderDeniedApps(await invoke("set_denied_apps", { apps }), staleApps);
+    /** @type {DeniedAppsState} */
+    const saved = await invoke("set_denied_apps", { apps });
+    staleApps = saved.staleApps;
+    renderDeniedApps(saved.apps, staleApps);
     renderRunningApps(runningApps);
     // Keep text typed for the next entry while this save was in flight.
     if (submitted && deniedAppInput.value.trim() === submitted) deniedAppInput.value = "";
@@ -300,6 +318,8 @@ async function saveDeniedApps(apps, submitted = "") {
   } finally {
     savingDeniedApps = false;
     add.disabled = false;
+    pick.disabled = false;
+    runningAppsSelect.disabled = false;
     for (const button of document.querySelectorAll("#denied-apps button")) {
       /** @type {HTMLButtonElement} */ (button).disabled = false;
     }
@@ -340,7 +360,12 @@ $("running-app-add").onclick = () => {
   const picked = [...runningAppsSelect.selectedOptions]
     .filter((option) => !option.disabled)
     .map((option) => ({ id: option.value, label: option.dataset.label || option.value }));
-  if (picked.length > 0) saveDeniedApps([...deniedApps, ...picked]);
+  if (picked.length === 0) return;
+  // Picking makes the exclusion exact: a name-only entry the pick answers (by id or name) is
+  // replaced, so its over-matching text does not stay behind the tied id.
+  const texts = new Set(picked.flatMap((app) => [app.id.toLowerCase(), app.label.toLowerCase()]));
+  const kept = deniedApps.filter((app) => app.id || !texts.has(app.label.trim().toLowerCase()));
+  saveDeniedApps([...kept, ...picked]);
 };
 
 $("app-refresh").onclick = () => loadRunningApps();

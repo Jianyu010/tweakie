@@ -99,11 +99,24 @@ to start from.
      coalesces scroll bursts (one per 500 ms, as on macOS), normalizes the point to its display,
      and names the element under a click through its own UI Automation worker (`ElementFromPoint`,
      password-field names withheld, 80-character cap), so a slow app clicked during recording
-     cannot block the ask flow's worker. Keys are never in the hook's message set. Every mouse
-     event is reported, including one another tool injects (an on-screen keyboard, automation,
-     remote desktop); once `perform` exists it must suppress the events Tweakie itself injects
-     (#17). `unwatch_input` posts `WM_QUIT`, which unhooks and stops the threads, and dropping the
-     driver stops any watch that was never unwatched.
+     cannot block the ask flow's worker. The hook records the window under the point
+     (`WindowFromPoint`) and its owner process (`GetWindowThreadProcessId`), so every event names
+     the app it belonged to when it happened — a click that closes its own window (a menu item, a
+     dialog button) still names its app from that pid — with a UWP
+     frame host resolved to its hosted app (#164): a hit-test that finishes after the user
+     switched back cannot move an excluded app's click into the app they returned to. The
+     hit-test likewise names a click only when the element under the point still belongs to that
+     app (process id, or the UWP app its window resolves to), or when it is helper-process
+     content inside the clicked window (WebView2, CEF report a helper's pid but live in the
+     host's window tree); when the click destroyed its own window there is no hit-test at all —
+     whatever sits under the point now is not what was clicked — and the click is kept without an
+     element, as it is when another window moved over the point, so neither can contribute its
+     text. Keys are
+     never in the hook's message set. Every mouse event is reported, including one another tool
+     injects (an on-screen keyboard, automation, remote desktop); once `perform` exists it must
+     suppress the events Tweakie itself injects (#17). `unwatch_input` posts `WM_QUIT`, which
+     unhooks and stops the threads, and dropping the driver stops any watch that was never
+     unwatched.
 4. **Network** — **done** (#161):
    - `system_proxy`: **done** — `WinHttpGetIEProxyConfigForCurrentUser` reads the manual proxy of
      Internet Options and `proxy.rs` parses its list (`host:port` for every protocol or

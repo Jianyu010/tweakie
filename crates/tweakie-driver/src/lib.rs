@@ -156,7 +156,9 @@ pub trait OsDriver: Send + Sync {
     // ---- attention (ADR-0003) ------------------------------------------------------------
 
     /// Watch the user's clicks and scrolls without changing them (a listen-only tap).
-    /// `on_event` runs on a driver-owned thread. Key presses are never reported.
+    /// `on_event` runs on a driver-owned thread. Key presses are never reported. Each event names
+    /// the app it belonged to, read when it happened ([`AppRef`]), so a caller can leave an
+    /// excluded app's input out without depending on the frontmost app when it is reported.
     fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
         let _ = on_event;
         Err(DriverError::unsupported("watch_input", self.platform()))
@@ -317,8 +319,7 @@ pub struct RunningApp {
     pub id: String,
     /// Display name for the picker only ("Safari", "Microsoft Edge").
     pub label: String,
-    /// Visible windows it owns, when the driver counts them. Menu-bar and tray-only apps have
-    /// `Some(0)` where a count is available.
+    /// Visible windows it owns, where the driver counts them; `None` where it does not.
     pub windows: Option<usize>,
 }
 
@@ -378,10 +379,18 @@ impl ExcludedApps {
     }
 }
 
-/// One matching key: trimmed and lowercased, or `None` for an empty value.
+/// One matching key: trimmed and lowercased, or `None` for an empty value. On Windows a path
+/// id uses `\`, so a hand-typed `/` form of the same path still matches the executable path
+/// the driver reports (#164).
 fn normalized_key(value: &str) -> Option<String> {
     let value = value.trim().to_lowercase();
-    (!value.is_empty()).then_some(value)
+    if value.is_empty() {
+        return None;
+    }
+    if cfg!(target_os = "windows") {
+        return Some(value.replace('/', "\\"));
+    }
+    Some(value)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -638,12 +647,38 @@ pub enum InputEvent {
         y: f64,
         /// The accessibility element under the point ("AXButton \"Next\""), when known.
         element: Option<String>,
+        /// The app whose window was under the point when the click happened.
+        app: Option<AppRef>,
     },
     /// A scroll-wheel or trackpad scroll.
     Scroll {
         at: std::time::SystemTime,
         display: DisplayId,
+        /// The app whose window was under the pointer when the scroll happened.
+        app: Option<AppRef>,
     },
+}
+
+/// The app an [`InputEvent`] belonged to, read when it happened rather than when it is reported.
+/// Naming the element under a click can take long enough for the user to switch back to another
+/// app, so the frontmost app at report time cannot tell whose input this was (#164).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppRef {
+    /// The stable id: bundle id on macOS, executable path on Windows.
+    pub id: Option<String>,
+    /// The display name, which the excluded list accepts as a legacy fallback.
+    pub name: Option<String>,
+    pub pid: Option<u32>,
+}
+
+impl From<&FocusedApp> for AppRef {
+    fn from(app: &FocusedApp) -> Self {
+        Self {
+            id: app.id.clone(),
+            name: app.name.clone(),
+            pid: app.pid,
+        }
+    }
 }
 
 pub type InputEventCallback = Arc<dyn Fn(InputEvent) + Send + Sync>;
@@ -794,6 +829,15 @@ mod tests {
         assert!(policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
         assert!(policy.is_excluded(&app(None, Some("notes"))));
         assert!(!policy.is_excluded(&app(Some("com.apple.Safari"), Some("Safari"))));
+    }
+
+    /// Windows reports executable paths with `\`; a `/` form a user typed is the same path.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_forward_slash_path_key_matches_the_reported_backslash_path() {
+        let policy = ExcludedApps::default();
+        policy.set(vec!["C:/Program Files/Bank/Bank.exe".into()]);
+        assert!(policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
     }
 
     #[test]

@@ -37,6 +37,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
     UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
 use windows::core::{BOOL, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
@@ -103,6 +104,11 @@ enum Request {
     },
     ElementAt {
         point: POINT,
+        /// Only accept the element when it belongs to this process.
+        pid: u32,
+        /// The clicked event's top-level window: helper-process content inside it (WebView2, CEF)
+        /// is accepted even though its elements report the helper's pid.
+        window: isize,
         reply: Sender<Result<Option<String>>>,
     },
 }
@@ -140,11 +146,24 @@ impl Uia {
         )
     }
 
-    /// A short label for the element at a physical screen point (`Button "Next"`), for a click
-    /// event. `Ok(None)` when nothing is there or the point is outside every window.
-    pub(crate) fn element_from_point(&self, point: POINT) -> Result<Option<String>> {
+    /// A short label for the element at a physical screen point (`Button "Next"`), for a click,
+    /// but only when the element belongs to `pid`, or sits inside `window`, the click's
+    /// top-level window, when its process is a helper's. `Ok(None)` when nothing is there, the
+    /// point is outside every window, or the window under it is no longer the click's app: the
+    /// hit-test runs after the click, and the point may now be covered by another app (#164).
+    pub(crate) fn element_from_point(
+        &self,
+        point: POINT,
+        pid: u32,
+        window: isize,
+    ) -> Result<Option<String>> {
         self.request(
-            |reply| Request::ElementAt { point, reply },
+            |reply| Request::ElementAt {
+                point,
+                pid,
+                window,
+                reply,
+            },
             ELEMENT_AT_TIMEOUT,
             "element_from_point",
         )
@@ -314,18 +333,31 @@ fn serve(automation: &IUIAutomation, request: Request) {
                 .unwrap_or_else(|_| Err(os("ui_tree", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
-        Request::ElementAt { point, reply } => {
-            let result = catch_unwind(AssertUnwindSafe(|| element_at(automation, point)))
-                .unwrap_or_else(|_| Err(os("element_from_point", "UI Automation panicked".into())));
+        Request::ElementAt {
+            point,
+            pid,
+            window,
+            reply,
+        } => {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                element_at(automation, point, pid, window)
+            }))
+            .unwrap_or_else(|_| Err(os("element_from_point", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
     }
 }
 
-/// The element under a physical screen point, as a short label. An unavailable element is
-/// `Ok(None)`; any other failure is an error, which the input worker ignores (the click still
-/// counts, it just cannot be named).
-fn element_at(automation: &IUIAutomation, point: POINT) -> Result<Option<String>> {
+/// The element under a physical screen point, as a short label, when it belongs to `pid` or sits
+/// inside `window`, the click's top-level window. An element of another app is `Ok(None)` before
+/// any of its properties are read; an unavailable element is `Ok(None)`; any other failure is an
+/// error, which the input worker ignores (the click still counts, it just cannot be named).
+fn element_at(
+    automation: &IUIAutomation,
+    point: POINT,
+    pid: u32,
+    window: isize,
+) -> Result<Option<String>> {
     // SAFETY: a hit-test on a live client; it reads geometry and does not change focus.
     let element = match unsafe { automation.ElementFromPoint(point) } {
         Ok(element) => element,
@@ -342,6 +374,11 @@ fn element_at(automation: &IUIAutomation, point: POINT) -> Result<Option<String>
             ));
         }
     };
+    // The click's window is known from when it happened; the point now points at whatever is on
+    // top. Reading a name from another app here would put an excluded app's text into the event.
+    if !belongs_to(&element, pid) && !inside_window(automation, &element, window) {
+        return Ok(None);
+    }
     let role = unsafe { element.CurrentControlType() }
         .ok()
         .map(|control_type| classify(control_type.0).1)
@@ -826,6 +863,48 @@ fn belongs_to(element: &IUIAutomationElement, pid: u32) -> bool {
         return false;
     };
     crate::process::window_app(window).0 == pid
+}
+
+/// The most window handles an ownership walk crosses. Real trees are a handful deep; the cap
+/// only bounds a provider that misreports its parents, and the caller's timeout bounds the rest.
+const MAX_OWNER_WALK: usize = 30;
+
+/// Whether the element sits inside the clicked top-level window even though its process is
+/// another one: embedded web content (WebView2, CEF) is implemented by a helper process whose
+/// elements chain up to the host app's window. The nearest ancestor with a window handle roots
+/// to the clicked window for that content and to an overlay's own window for a foreign app, so
+/// the comparison accepts the former and still refuses the latter (#164).
+fn inside_window(
+    automation: &IUIAutomation,
+    element: &IUIAutomationElement,
+    window: isize,
+) -> bool {
+    let clicked = HWND(window as *mut _);
+    if clicked.0.is_null() {
+        return false;
+    }
+    // SAFETY: a live client; the walker is owned by it.
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return false;
+    };
+    // The element itself first: its own handle may be the helper's child window of the clicked
+    // one, which the pid check above rejected only because it resolves to the helper.
+    let mut current = element.clone();
+    for _ in 0..MAX_OWNER_WALK {
+        // SAFETY: reads a property of a live element; no state is changed.
+        if let Ok(handle) = (unsafe { current.CurrentNativeWindowHandle() })
+            && !handle.0.is_null()
+        {
+            // SAFETY: a live window handle; a closed one only fails the call.
+            return unsafe { GetAncestor(handle, GA_ROOT) } == clicked;
+        }
+        // SAFETY: a live element and walker; an unavailable parent is an error, not a crash.
+        match unsafe { walker.GetParentElement(&current) } {
+            Ok(parent) => current = parent,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Whether a control is a password field. A failed property read counts as a password: text we

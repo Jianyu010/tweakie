@@ -28,24 +28,28 @@ pub struct Settings {
 }
 
 /// One excluded app (#164). `id` is the matching key (bundle id on macOS, executable path on
-/// Windows); a `None` id is a name saved before stable ids, kept as a legacy name match and
-/// flagged in Settings. `label` is for display only.
+/// Windows); a `None` id is an entry saved before stable ids, whose text is matched against both
+/// ids and names and which Settings flags until it is tied to an app. `label` is for display
+/// only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcludedApp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Defaulted so a hand-edited entry with only an id still loads; the loader fills it in.
+    #[serde(default)]
     pub label: String,
 }
 
 impl ExcludedApp {
-    /// The key handed to the driver policy: the stable id when there is one, else the legacy
-    /// name. [`Settings::load`] trims both and never leaves the key empty.
+    /// The key handed to the driver policy: the stable id when there is one, else the entry's
+    /// text. [`Settings::load`] trims both and never leaves the key empty.
     pub fn key(&self) -> &str {
         self.id.as_deref().unwrap_or(&self.label)
     }
 
-    /// Whether the entry only matches by name, and so needs the picker to become exact.
+    /// Whether the entry has no stable id yet, so Settings flags it and the next apply tries to
+    /// tie it to an app. The text still matches ids and names.
     pub fn is_legacy(&self) -> bool {
         self.id.is_none()
     }
@@ -106,6 +110,7 @@ impl Settings {
 fn clean_denied_apps(apps: Vec<ExcludedApp>) -> Vec<ExcludedApp> {
     let mut out: Vec<ExcludedApp> = Vec::new();
     for app in apps {
+        let app = normalize_path_id(app, cfg!(target_os = "windows"));
         let id = app
             .id
             .as_deref()
@@ -133,19 +138,50 @@ fn clean_denied_apps(apps: Vec<ExcludedApp>) -> Vec<ExcludedApp> {
     out
 }
 
-/// Resolves legacy name entries to a stable id when exactly one running app matches by name or
-/// id. Ambiguous or unknown names stay name matches, and Settings flags them. Returns whether
-/// anything changed, so the caller can save.
-pub fn resolve_legacy_apps(apps: &mut [ExcludedApp], running: &[RunningApp]) -> bool {
+/// Whether an id is a file path (the Windows executable path) rather than a bundle id; such an
+/// id can be checked for existence.
+pub(crate) fn looks_like_path(id: &str) -> bool {
+    id.contains(['/', '\\'])
+}
+
+/// Windows keys an app by its executable path, so a path id is a stable id there, written with
+/// `\`: an id, or a legacy text, written with `/` is folded to that form, so dedup, the picker,
+/// the legacy tie and the driver all see one key for one path. Elsewhere the stable id is the
+/// bundle id and a path can never match an app, so the id is dropped and the full path becomes
+/// the entry's text, which Settings flags, until the app is picked — the path's basename would
+/// be a name that likely matches nothing and might match the wrong app (#164).
+pub(crate) fn normalize_path_id(mut app: ExcludedApp, ids_are_paths: bool) -> ExcludedApp {
+    if ids_are_paths {
+        if let Some(id) = app.id.as_mut().filter(|id| looks_like_path(id)) {
+            *id = id.replace('/', "\\");
+        } else if app.id.is_none() {
+            let text = app.label.trim();
+            if looks_like_path(text) {
+                app.label = text.replace('/', "\\");
+            }
+        }
+    } else if let Some(path) = app.id.take_if(|id| looks_like_path(id)) {
+        app.label = path;
+    }
+    app
+}
+
+/// Resolves a legacy entry when its text is exactly one running app's id, then drops entries
+/// that now name the same app. A name alone never rewrites the entry: display names are not
+/// unique across apps, and rebinding on one could move the exclusion to a different app than
+/// the one the user named, so name text stays a name (matched by name, flagged by Settings).
+/// Ambiguous or unknown text stays as it is. Returns whether anything changed, so the caller
+/// can save.
+pub fn resolve_legacy_apps(apps: &mut Vec<ExcludedApp>, running: &[RunningApp]) -> bool {
     let mut changed = false;
     for app in apps.iter_mut().filter(|app| app.is_legacy()) {
-        let name = app.label.trim().to_lowercase();
-        if name.is_empty() {
+        let text = app.label.trim().to_lowercase();
+        if text.is_empty() {
             continue;
         }
-        let mut matches = running.iter().filter(|candidate| {
-            candidate.label.to_lowercase() == name || candidate.id.to_lowercase() == name
-        });
+        let mut matches = running
+            .iter()
+            .filter(|candidate| candidate.id.to_lowercase() == text);
         if let Some(found) = matches.next()
             && matches.next().is_none()
         {
@@ -154,7 +190,20 @@ pub fn resolve_legacy_apps(apps: &mut [ExcludedApp], running: &[RunningApp]) -> 
             changed = true;
         }
     }
-    changed
+    // A text entry that is an id and a picked entry can name the same app; one key is enough,
+    // and the first is kept (it carries the oldest label).
+    let mut kept: Vec<String> = Vec::with_capacity(apps.len());
+    let before = apps.len();
+    apps.retain(|app| {
+        let key = app.key().to_lowercase();
+        if kept.contains(&key) {
+            false
+        } else {
+            kept.push(key);
+            true
+        }
+    });
+    changed || apps.len() != before
 }
 
 /// The shortcuts offered in Settings. Same choices as the Swift app's `HotKeyPreset`, with
@@ -335,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_name_resolves_only_when_one_running_app_matches() {
+    fn a_legacy_text_resolves_only_when_it_is_one_running_apps_id() {
         let running = [
             RunningApp {
                 id: "com.apple.mail".into(),
@@ -353,15 +402,143 @@ mod tests {
                 windows: Some(1),
             },
         ];
-        let mut apps = vec![legacy(" mail "), legacy("Notes"), legacy("Gone")];
+        let mut apps = vec![
+            legacy(" mail "),
+            legacy("com.apple.mail"),
+            legacy("Notes"),
+            legacy("Gone"),
+        ];
         assert!(resolve_legacy_apps(&mut apps, &running));
-        assert_eq!(apps[0].id.as_deref(), Some("com.apple.mail"));
-        assert_eq!(apps[0].label, "Mail");
-        assert!(apps[1].is_legacy(), "two running apps match: keep the name");
-        assert!(apps[2].is_legacy(), "nothing matches: keep the name");
+        assert!(
+            apps[0].is_legacy(),
+            "a name that matches one running app's label stays a name: display names are not \
+             unique, and rebinding on one could move the exclusion to another app"
+        );
+        assert_eq!(apps[1].id.as_deref(), Some("com.apple.mail"));
+        assert_eq!(apps[1].label, "Mail");
+        assert!(apps[2].is_legacy(), "a name never rebinds, matched or not");
+        assert!(apps[3].is_legacy(), "nothing matches: keep the text");
 
         // A list with nothing left to resolve reports no change, so it is not saved again.
         assert!(!resolve_legacy_apps(&mut apps, &running));
+    }
+
+    #[test]
+    fn a_text_entry_and_a_picked_entry_for_the_same_id_collapse() {
+        let running = [RunningApp {
+            id: "com.apple.mail".into(),
+            label: "Mail".into(),
+            windows: None,
+        }];
+        let picked = ExcludedApp {
+            id: Some("com.apple.mail".into()),
+            label: "Mail".into(),
+        };
+        let mut apps = vec![legacy("com.apple.mail"), picked.clone()];
+        assert!(resolve_legacy_apps(&mut apps, &running));
+        assert_eq!(apps, [picked], "one key for one app");
+    }
+
+    #[test]
+    fn a_path_id_is_normalized_for_the_platform() {
+        let converted = normalize_path_id(
+            ExcludedApp {
+                id: Some("/Applications/Mail.app/Contents/MacOS/Mail".into()),
+                label: String::new(),
+            },
+            false,
+        );
+        assert!(
+            converted.is_legacy(),
+            "a path can never match a bundle id: keep it as visible, flagged text"
+        );
+        assert_eq!(
+            converted.label,
+            "/Applications/Mail.app/Contents/MacOS/Mail"
+        );
+        assert_eq!(
+            normalize_path_id(
+                ExcludedApp {
+                    id: Some("C:\\Apps\\bank.exe".into()),
+                    label: "Bank".into(),
+                },
+                false,
+            ),
+            ExcludedApp {
+                id: None,
+                label: "C:\\Apps\\bank.exe".into(),
+            },
+            "the full path stays the text: a basename would be a name that likely matches \
+             nothing, or the wrong app"
+        );
+        // Windows: `/` folds to `\`, so dedup, the picker and the driver see one key per path.
+        let folded = normalize_path_id(
+            ExcludedApp {
+                id: Some("C:/Apps/bank.exe".into()),
+                label: "Bank".into(),
+            },
+            true,
+        );
+        assert_eq!(folded.id.as_deref(), Some("C:\\Apps\\bank.exe"));
+        assert_eq!(folded.label, "Bank");
+        let backslash = normalize_path_id(
+            ExcludedApp {
+                id: Some("C:\\Apps\\bank.exe".into()),
+                label: "Bank".into(),
+            },
+            true,
+        );
+        assert_eq!(backslash.id.as_deref(), Some("C:\\Apps\\bank.exe"));
+    }
+
+    /// On Windows, `/` and `\` forms of one path are one key: loading collapses them.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn slash_and_backslash_forms_of_one_path_collapse_on_windows() {
+        let cleaned = clean_denied_apps(vec![
+            ExcludedApp {
+                id: Some("C:/Apps/bank.exe".into()),
+                label: "Bank".into(),
+            },
+            ExcludedApp {
+                id: Some("C:\\Apps\\bank.exe".into()),
+                label: "Bank".into(),
+            },
+        ]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].id.as_deref(), Some("C:\\Apps\\bank.exe"));
+    }
+
+    /// An entry saved before stable ids holds its path in the text; on Windows it is folded to
+    /// the form the driver reports, so it can still tie to the app (#164).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_legacy_path_entry_folds_and_ties_on_windows() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"deniedApps":[" C:/Apps/bank.exe "]}"#).unwrap();
+        let mut apps = clean_denied_apps(settings.denied_apps);
+        assert_eq!(apps[0].label, "C:\\Apps\\bank.exe");
+        let running = [RunningApp {
+            id: "C:\\Apps\\bank.exe".into(),
+            label: "Bank".into(),
+            windows: Some(1),
+        }];
+        assert!(resolve_legacy_apps(&mut apps, &running));
+        assert_eq!(apps[0].id.as_deref(), Some("C:\\Apps\\bank.exe"));
+    }
+
+    #[test]
+    fn an_entry_with_only_an_id_loads_with_the_id_as_its_label() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"deniedApps":[{"id":"com.bank.app"}]}"#).unwrap();
+        let cleaned = clean_denied_apps(settings.denied_apps);
+        assert_eq!(
+            cleaned,
+            [ExcludedApp {
+                id: Some("com.bank.app".into()),
+                label: "com.bank.app".into(),
+            }]
+        );
     }
 
     #[test]
