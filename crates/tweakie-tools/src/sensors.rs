@@ -1,4 +1,6 @@
-use tweakie_driver::{DriverError, OsDriver, Permission, PermissionState, ScreenshotRequest};
+use tweakie_driver::{
+    DriverError, FocusedApp, OsDriver, Permission, PermissionState, ScreenshotRequest,
+};
 
 use tweakie_contracts::ContextPacket;
 
@@ -33,7 +35,9 @@ pub fn capture_context_traced(
 
     // The app name and id need no permission; the window details do. The exclusion check comes
     // first: an excluded app contributes no text at all, not even its name (#164).
-    let mut excluded = false;
+    let mut excluded;
+    let mut identified = true;
+    let mut focused = None;
     trace("focused_app");
     match driver.focused_app() {
         Ok(app) => {
@@ -51,9 +55,16 @@ pub fn capture_context_traced(
                     trace("browser_url");
                     packet.url = issues.take(driver.browser_url(&app)).flatten();
                 }
+                focused = Some(app);
             }
         }
-        Err(e) => issues.push(e),
+        Err(e) => {
+            // The app cannot be checked against the list without an identity: fail closed.
+            identified = false;
+            excluded = true;
+            issues.push(e);
+            issues.note("the focused app could not be identified");
+        }
     }
 
     if accessibility_off {
@@ -63,10 +74,37 @@ pub fn capture_context_traced(
         packet.selected_text = issues.take(driver.selected_text()).flatten();
     }
 
+    // `selected_text` and `browser_url` read whichever app is in front now, so a switch while
+    // they ran could attach the new app's text to the old app's packet. Re-read focus and drop
+    // the text if it moved, as the Recorder does for frames.
+    if !excluded && let Some(before) = &focused {
+        trace("focused_app");
+        match driver.focused_app() {
+            Ok(now) if same_identity(before, &now) => {}
+            Ok(now) => {
+                if driver.is_excluded(&now) {
+                    excluded = true;
+                    issues.note("the focused app is excluded");
+                }
+                identified = false;
+                drop_text(&mut packet);
+                issues.note("the focused app changed during capture");
+            }
+            Err(e) => {
+                identified = false;
+                excluded = true;
+                drop_text(&mut packet);
+                issues.push(e);
+                issues.note("the focused app could not be identified");
+            }
+        }
+    }
+
     trace("cursor");
     let cursor = issues.take(driver.cursor());
     if let Some(c) = cursor
         && !excluded
+        && identified
     {
         // The position belongs to the excluded app's window, so it is not model text. The
         // screenshot below still uses its display, and the image is cleaned by the driver.
@@ -85,6 +123,28 @@ pub fn capture_context_traced(
 
     packet.capture_issues = issues.0;
     packet
+}
+
+/// Whether two focus reads name the same app. The pid is the strongest key; ids and names are
+/// fallbacks for drivers that cannot read it.
+fn same_identity(before: &FocusedApp, now: &FocusedApp) -> bool {
+    match (before.pid, now.pid) {
+        (Some(before), Some(now)) => before == now,
+        _ => match (&before.id, &now.id) {
+            (Some(before), Some(now)) => before == now,
+            _ => before.name == now.name,
+        },
+    }
+}
+
+/// Drops every field that describes the focused app, after its identity stopped being certain.
+fn drop_text(packet: &mut ContextPacket) {
+    packet.app_name = None;
+    packet.app_id = None;
+    packet.window_title = None;
+    packet.document_path = None;
+    packet.url = None;
+    packet.selected_text = None;
 }
 
 /// Capture notes, deduplicated, in the order they happened.
@@ -111,12 +171,16 @@ impl Issues {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tweakie_driver::*;
 
     /// Scriptable driver for testing shared code without an OS.
     struct FakeDriver {
         permissions: Vec<PermissionStatus>,
         app: Result<FocusedApp>,
+        /// Returned by every focus read after the first, to model a switch during the capture.
+        focus_after: Mutex<Option<FocusedApp>>,
+        focus_reads: AtomicUsize,
         selection: Result<Option<String>>,
         url: Result<Option<String>>,
         screenshot: Result<Screenshot>,
@@ -136,6 +200,8 @@ mod tests {
                     document_path: None,
                     display: None,
                 }),
+                focus_after: Mutex::new(None),
+                focus_reads: AtomicUsize::new(0),
                 selection: Ok(Some("hello".into())),
                 url: Ok(Some("https://github.com/x".into())),
                 screenshot: Ok(Screenshot {
@@ -162,6 +228,11 @@ mod tests {
             Ok(())
         }
         fn focused_app(&self) -> Result<FocusedApp> {
+            if self.focus_reads.fetch_add(1, Ordering::SeqCst) > 0
+                && let Some(next) = self.focus_after.lock().unwrap().take()
+            {
+                return Ok(next);
+            }
             self.app.clone()
         }
         fn selected_text(&self) -> Result<Option<String>> {
@@ -273,6 +344,66 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_focus_leaves_no_text() {
+        let driver = FakeDriver {
+            app: Err(DriverError::Os {
+                operation: "focused_app",
+                message: "unreadable".into(),
+            }),
+            ..Default::default()
+        };
+        driver.set_excluded_apps(vec!["msedge".into()]);
+        let p = capture_context(&driver);
+
+        assert_eq!(p.app_name, None);
+        assert_eq!(p.app_id, None);
+        assert_eq!(p.window_title, None);
+        assert_eq!(p.url, None);
+        assert_eq!(p.selected_text, None);
+        assert_eq!(p.cursor_in_screenshot, None);
+        assert_eq!(p.screenshot_jpeg, Some(vec![0xFF, 0xD8]));
+        assert!(
+            p.capture_issues
+                .iter()
+                .any(|note| note == "the focused app could not be identified")
+        );
+        assert!(
+            p.capture_issues
+                .iter()
+                .any(|note| note.contains("focused_app failed"))
+        );
+    }
+
+    #[test]
+    fn a_focus_change_during_the_reads_drops_the_text() {
+        let driver = FakeDriver {
+            focus_after: Mutex::new(Some(FocusedApp {
+                name: Some("Bank".into()),
+                id: Some("bank".into()),
+                pid: Some(7),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        driver.set_excluded_apps(vec!["bank".into()]);
+        let p = capture_context(&driver);
+
+        assert_eq!(p.app_name, None);
+        assert_eq!(p.app_id, None);
+        assert_eq!(p.window_title, None);
+        assert_eq!(p.url, None);
+        assert_eq!(p.selected_text, None);
+        assert_eq!(p.cursor_in_screenshot, None);
+        // The image is still captured; the driver masks the excluded window.
+        assert_eq!(p.screenshot_jpeg, Some(vec![0xFF, 0xD8]));
+        assert!(
+            p.capture_issues
+                .iter()
+                .any(|note| note == "the focused app changed during capture")
+        );
+    }
+
+    #[test]
     fn each_capture_step_is_reported_before_it_runs() {
         let driver = FakeDriver::default();
         let mut steps = Vec::new();
@@ -285,6 +416,7 @@ mod tests {
                 "focused_app",
                 "browser_url",
                 "selected_text",
+                "focused_app",
                 "cursor",
                 "screenshot"
             ]
@@ -304,7 +436,13 @@ mod tests {
         capture_context_traced(&driver, &mut |step| steps.push(step));
         assert_eq!(
             steps,
-            ["permissions", "focused_app", "browser_url", "cursor"]
+            [
+                "permissions",
+                "focused_app",
+                "browser_url",
+                "focused_app",
+                "cursor"
+            ]
         );
     }
 
