@@ -21,6 +21,7 @@ mod hotkey;
 mod input;
 mod pause;
 mod process;
+mod proxy;
 mod screen;
 mod screenshot;
 mod uia;
@@ -30,7 +31,7 @@ use std::sync::Arc;
 use tweakie_driver::{
     CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
     InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform, Result,
-    Screenshot, ScreenshotRequest, UiNode, UiTreeRequest, WatchId,
+    Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, WatchId,
 };
 
 #[derive(Debug)]
@@ -172,6 +173,11 @@ impl OsDriver for WindowsDriver {
     // The current session's lock state from WTS; Windows has no Secure Input equivalent.
     fn capture_pause(&self) -> Result<Option<PauseReason>> {
         pause::pause()
+    }
+
+    // WinHttpGetIEProxyConfigForCurrentUser: the manual proxy of Internet Options.
+    fn system_proxy(&self) -> Result<SystemProxy> {
+        proxy::system_proxy()
     }
 }
 

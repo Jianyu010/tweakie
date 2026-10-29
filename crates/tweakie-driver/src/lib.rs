@@ -108,6 +108,10 @@ pub trait OsDriver: Send + Sync {
     /// The HTTP(S) proxy the user set in the OS network settings, read fresh on each call so a
     /// change takes effect. GUI apps do not inherit shell proxy variables, so Tweakie passes it
     /// to child processes (the Claude Code CLI) that would otherwise connect directly.
+    ///
+    /// Only a manual proxy is read. A proxy auto-config (PAC) script or auto-detect is not
+    /// followed: where the platform can tell (Windows), a machine configured only that way is
+    /// an error, not an empty proxy.
     fn system_proxy(&self) -> Result<SystemProxy> {
         Err(DriverError::unsupported("system_proxy", self.platform()))
     }

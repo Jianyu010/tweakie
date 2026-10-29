@@ -93,6 +93,14 @@ to start from.
      remote desktop); once `perform` exists it must suppress the events Tweakie itself injects
      (#17). `unwatch_input` posts `WM_QUIT`, which unhooks and stops the threads, and dropping the
      driver stops any watch that was never unwatched.
+4. **Network** — **done** (#161):
+   - `system_proxy`: **done** — `WinHttpGetIEProxyConfigForCurrentUser` reads the manual proxy of
+     Internet Options and `proxy.rs` parses its list (`host:port` for every protocol or
+     `http=…;https=…`, a per-scheme entry winning, port 80 when omitted, an `http://` or
+     `https://` prefix in any case accepted). A PAC script or auto-detect is not followed: a
+     machine configured only that way yields a `DriverError`, not an empty proxy, so a PAC-managed
+     network is not mistaken for one that needs none. The app passes the result to the Claude Code
+     CLI as `HTTPS_PROXY` when its environment has none.
 
 ## UI Automation
 
