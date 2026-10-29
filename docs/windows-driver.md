@@ -208,12 +208,13 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
   occluder is inset by its DPI-scaled corner radius. A window whose owner cannot be read is
   treated as excluded. An excluded window whose own geometry is missing fills the whole frame; a
   non-excluded window with missing geometry only makes the mask distrust occluders (every excluded
-  window is then filled in full), so the rest of the screen is kept; a window destroyed while it
-  is being read is skipped rather than treated as unreadable, since it cannot be in a frame taken
-  afterwards. Each app's image path and display name is resolved once per frame, shared by both
-  snapshots, and cached by the app's own process rather than the window's owner: one
-  `ApplicationFrameHost.exe` hosts several UWP apps, so a frame-host window's hosted app is
-  resolved per window. This keeps the cursor crop free of excluded pixels.
+  window is then filled in full), so the rest of the screen is kept. A window destroyed while it
+  is being read is skipped in the pre-frame walk, which the frame follows; in the post-frame walk
+  it is skipped only when it is not excluded or was already recorded before the frame, and
+  otherwise fails closed, since it may be in the frame. Each app's image path and display name is
+  resolved once per frame, shared by both snapshots, and cached by the app's own process rather
+  than the window's owner: one `ApplicationFrameHost.exe` hosts several UWP apps, so a frame-host
+  window's hosted app is resolved per window. This keeps the cursor crop free of excluded pixels.
 - `SetIsCursorCaptureEnabled` and `SetIsBorderRequired(false)` are best effort: older builds do not
   implement the border setter.
 - Live check: `cargo test -p tweakie-driver-windows -- --ignored screenshot_live` prints the JPEG
