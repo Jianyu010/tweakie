@@ -500,6 +500,7 @@ mod tests {
         // still contributes its title, its selection and the cursor, as it did before #164.
         let driver = FakeDriver {
             app: Ok(FocusedApp {
+                pid: Some(9),
                 window_title: Some("Tweakie - GitHub".into()),
                 ..Default::default()
             }),
@@ -509,6 +510,9 @@ mod tests {
 
         assert_eq!(p.window_title.as_deref(), Some("Tweakie - GitHub"));
         assert_eq!(p.selected_text.as_deref(), Some("hello"));
+        // The selection is read from the app's process even though it has no name or id to match.
+        let asked = driver.selected_for.lock().unwrap();
+        assert_eq!(asked[0].as_ref().and_then(|app| app.pid), Some(9));
         assert_eq!(p.cursor_in_screenshot, Some((0.25, 0.5)));
         assert!(driver.screenshot_requests.lock().unwrap()[0].include_cursor);
         assert!(p.capture_issues.is_empty());
