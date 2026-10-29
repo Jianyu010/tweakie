@@ -186,6 +186,10 @@ impl OsDriver for MacDriver {
         self.excluded.is_excluded(app)
     }
 
+    fn has_excluded_apps(&self) -> bool {
+        !self.excluded.is_empty()
+    }
+
     fn displays(&self) -> Result<Vec<DisplayId>> {
         screen::displays()
     }

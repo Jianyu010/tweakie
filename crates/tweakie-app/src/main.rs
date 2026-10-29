@@ -255,10 +255,12 @@ impl App {
         });
     }
 
-    /// Applies the saved deny list to the Recorder (ADR-0003). Called at startup and after a
+    /// Applies the saved deny list to the Recorder (ADR-0003) and to the shared driver policy
+    /// (#164), so the ask capture and `ui_tree` obey it too. Called at startup and after a
     /// Settings change, including while recording, when it takes effect at once.
     pub fn apply_denied_apps(&self) {
         let apps = lock(&self.settings).denied_apps.clone();
+        self.driver.set_excluded_apps(apps.clone());
         self.recorder.set_denied_apps(apps);
     }
 
