@@ -79,6 +79,10 @@ to start from.
    - `ui_tree`: **done** (#102) — the foreground window's UI Automation tree, for the Tool API
      (#6) and the UI-tree tier of the context compiler (#4); refused for an excluded app (#164).
      See the UI tree section below.
+   - `running_apps`: **done** (#164) — every visible, non-minimized top-level window's owner,
+     by executable path (`ApplicationFrameHost.exe` resolves to the hosted UWP app), with the
+     number of its visible windows, for the Settings picker. Tweakie and tool windows are left
+     out.
    - `perform`: later — `SendInput` for the action ladder (#17).
    - `permissions` / `request_permission`: only if a real block exists.
 3. **Recent activity (ADR-0003)** — both **done** (#124):

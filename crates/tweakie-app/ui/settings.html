@@ -16,8 +16,11 @@
     .small { font-size: 12px; }
     .ok { color: #1f9d55; }
     .check input { flex: none; }
-    .perm .name, .deny-list .name { flex: 1; }
+    .perm .name { flex: 1; }
     .deny-list { display: flex; flex-direction: column; gap: 4px; }
+    .deny-entry { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .deny-entry > span { flex: none; overflow-wrap: anywhere; }
+    #running-apps { min-height: 140px; }
   </style>
 </head>
 <body>
@@ -61,13 +64,21 @@
     <label class="row check"><input id="record-activity" type="checkbox"> Remember the last few seconds of what I do</label>
     <div class="small muted">Keeps a short buffer of recent screens, window switches and clicks, so Tweakie knows what you were looking at even if you clicked somewhere else just before asking. Memory only: nothing is saved to disk or history. It pauses while the screen is locked, and on macOS while a password field is active; the tray shows ● while it records. Needs Screen Recording; clicks need Accessibility.<span id="record-mac"> When you turn it on, macOS asks whether Tweakie may access your screen directly instead of through the system window picker: click “Allow”.</span></div>
     <div id="record-prompt" class="small warn" hidden>Because Tweakie keeps watching, macOS repeats this question from time to time. Click “Allow” each time to keep recent activity working.</div>
-    <div class="small muted">Never record these apps. Recording pauses while one is in front, and no screen, click or window title from it is kept. Use the app's stable id (bundle id on macOS, executable path on Windows) or its name (Mail).</div>
+    <div class="small muted">Never send these apps to the model. Their windows are masked out of every screenshot (the rest of the screen is kept), and their name, title, links, selection, clicks and cursor never leave the device, with recent activity on or off. Exclusion is app-level: every window and profile of the app. Tweakie itself is never listed.</div>
     <div id="denied-apps" class="deny-list"></div>
+    <div id="denied-app-note" class="small muted"></div>
     <div class="row">
-      <input id="denied-app-input" type="text" autocomplete="off" spellcheck="false" placeholder="App id or app name">
+      <input id="app-search" type="text" autocomplete="off" spellcheck="false" placeholder="Search running apps">
+      <button id="app-refresh">Refresh</button>
+    </div>
+    <select id="running-apps" size="8" multiple aria-label="Running apps"></select>
+    <div class="row">
+      <button id="running-app-add">Add selected</button>
+    </div>
+    <div class="row">
+      <input id="denied-app-input" type="text" autocomplete="off" spellcheck="false" placeholder="Bundle id, full path, or app name for one that is not running">
       <button id="denied-app-add">Add</button>
     </div>
-    <div id="denied-app-note" class="small muted"></div>
   </section>
 
   <section>

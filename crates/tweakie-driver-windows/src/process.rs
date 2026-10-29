@@ -9,11 +9,12 @@
 //! the real app is one of its child windows, so resolve the first child process that is not the
 //! frame host itself.
 
+use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use tweakie_driver::{DriverError, ExcludedApps, FocusedApp, Result};
+use tweakie_driver::{DriverError, ExcludedApps, FocusedApp, Result, RunningApp};
 use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -22,8 +23,9 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -141,6 +143,79 @@ pub(crate) fn ui_tree_window(excluded: &ExcludedApps) -> Result<Option<HWND>> {
         return Err(os("ui_tree", "the foreground app is excluded".into()));
     }
     Ok(Some(window))
+}
+
+/// The apps running now: every visible, non-minimized top-level window's owner, by executable
+/// path, with its visible window count (#164). Tweakie itself and tool windows are not listed.
+pub(crate) fn running_apps() -> Vec<RunningApp> {
+    let mut search = Running {
+        own: std::process::id(),
+        apps: HashMap::new(),
+    };
+    // SAFETY: the callback only touches `search` during this synchronous call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_running),
+            LPARAM(&mut search as *mut Running as isize),
+        );
+    }
+    let mut apps: Vec<RunningApp> = search.apps.into_values().collect();
+    apps.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    apps
+}
+
+struct Running {
+    own: u32,
+    apps: HashMap<String, RunningApp>,
+}
+
+unsafe extern "system" fn find_running(window: HWND, param: LPARAM) -> BOOL {
+    // SAFETY: `param` is the pointer to `Running` passed to EnumWindows above.
+    let search = unsafe { &mut *(param.0 as *mut Running) };
+    // SAFETY: plain state queries; no borrowed state.
+    let (visible, minimized) = unsafe {
+        (
+            IsWindowVisible(window).as_bool(),
+            IsIconic(window).as_bool(),
+        )
+    };
+    if !visible || minimized {
+        return TRUE;
+    }
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    if style & WS_EX_TOOLWINDOW.0 != 0 {
+        return TRUE;
+    }
+    let (pid, path) = window_app(window);
+    let Some(path) = path else {
+        return TRUE;
+    };
+    if pid == 0 || pid == search.own {
+        return TRUE;
+    }
+    let id = path.to_string_lossy().into_owned();
+    // The display name (a registry lookup) is read only when the app is first seen, not again
+    // for each of its windows.
+    let entry = search.apps.entry(id.clone()).or_insert_with(|| {
+        let label = display_name(&path).unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&id)
+                .to_owned()
+        });
+        RunningApp {
+            id: id.clone(),
+            label,
+            windows: Some(0),
+        }
+    });
+    entry.windows = Some(entry.windows.unwrap_or(0) + 1);
+    TRUE
 }
 
 /// The application that owns a top-level window: its process id and image path. A UWP window is

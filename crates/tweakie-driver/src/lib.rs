@@ -93,6 +93,13 @@ pub trait OsDriver: Send + Sync {
         false
     }
 
+    /// The apps running now, for the Settings picker: stable id, label and visible window count.
+    /// Tweakie itself is never listed. A driver that cannot list them returns
+    /// [`DriverError::Unsupported`], and Settings falls back to a typed id or path.
+    fn running_apps(&self) -> Result<Vec<RunningApp>> {
+        Err(DriverError::unsupported("running_apps", self.platform()))
+    }
+
     /// The displays that can be captured right now. Callers pass an id to
     /// [`ScreenshotRequest::display`]. The order is unspecified; a driver that cannot list them
     /// returns [`DriverError::Unsupported`], and callers capture only the display under the
@@ -305,6 +312,17 @@ pub struct FocusedApp {
     pub display: Option<DisplayId>,
 }
 
+/// An app running now, as the Settings picker lists it (#164).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunningApp {
+    /// Stable id: bundle id on macOS, executable path on Windows.
+    pub id: String,
+    /// Display name for the picker only ("Safari", "Microsoft Edge").
+    pub label: String,
+    /// Visible windows it owns, where the driver counts them; `None` where it does not.
+    pub windows: Option<usize>,
+}
+
 /// The apps whose pixels and text must never leave the device (#164).
 ///
 /// One policy for every model-bound capture: text capture and [`OsDriver::ui_tree`] use
@@ -361,10 +379,18 @@ impl ExcludedApps {
     }
 }
 
-/// One matching key: trimmed and lowercased, or `None` for an empty value.
+/// One matching key: trimmed and lowercased, or `None` for an empty value. On Windows a path
+/// id uses `\`, so a hand-typed `/` form of the same path still matches the executable path
+/// the driver reports (#164).
 fn normalized_key(value: &str) -> Option<String> {
     let value = value.trim().to_lowercase();
-    (!value.is_empty()).then_some(value)
+    if value.is_empty() {
+        return None;
+    }
+    if cfg!(target_os = "windows") {
+        return Some(value.replace('/', "\\"));
+    }
+    Some(value)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -803,6 +829,15 @@ mod tests {
         assert!(policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
         assert!(policy.is_excluded(&app(None, Some("notes"))));
         assert!(!policy.is_excluded(&app(Some("com.apple.Safari"), Some("Safari"))));
+    }
+
+    /// Windows reports executable paths with `\`; a `/` form a user typed is the same path.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_forward_slash_path_key_matches_the_reported_backslash_path() {
+        let policy = ExcludedApps::default();
+        policy.set(vec!["C:/Program Files/Bank/Bank.exe".into()]);
+        assert!(policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
     }
 
     #[test]

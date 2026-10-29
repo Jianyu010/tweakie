@@ -26,7 +26,7 @@ use tweakie_recorder::api::Recorder;
 use tweakie_runtime::api::{Cancel, PostTail, Session, Tails, attach_attention, system_proxy};
 use tweakie_store::api::ConversationStore;
 
-use crate::settings::Settings;
+use crate::settings::{ExcludedApp, Settings, resolve_legacy_apps};
 
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
@@ -257,11 +257,36 @@ impl App {
 
     /// Applies the saved deny list to the Recorder (ADR-0003) and to the shared driver policy
     /// (#164), so the ask capture and `ui_tree` obey it too. Called at startup and after a
-    /// Settings change, including while recording, when it takes effect at once.
+    /// Settings change, including while recording, when it takes effect at once. A text entry
+    /// whose text is exactly one running app's id is tied to that app.
     pub fn apply_denied_apps(&self) {
-        let apps = lock(&self.settings).denied_apps.clone();
-        self.driver.set_excluded_apps(apps.clone());
-        self.recorder.set_denied_apps(apps);
+        // Resolving needs the running apps, which is a full window walk on some platforms: pay
+        // for it only when a legacy entry could resolve, and outside the settings lock, which
+        // the Settings page holds while it renders (#164).
+        let running = if lock(&self.settings)
+            .denied_apps
+            .iter()
+            .any(ExcludedApp::is_legacy)
+        {
+            self.driver.running_apps().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (apps, changed) = {
+            let mut settings = lock(&self.settings);
+            let mut apps = settings.denied_apps.clone();
+            let changed = resolve_legacy_apps(&mut apps, &running);
+            if changed {
+                settings.denied_apps = apps.clone();
+            }
+            (apps, changed)
+        };
+        if changed && let Err(e) = self.save_settings() {
+            eprintln!("tweakie: could not save the resolved deny list: {e}");
+        }
+        let keys: Vec<String> = apps.iter().map(|app| app.key().to_owned()).collect();
+        self.driver.set_excluded_apps(keys.clone());
+        self.recorder.set_denied_apps(keys);
     }
 
     /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
@@ -611,6 +636,7 @@ fn main() {
             commands::set_hotkey,
             commands::set_record_activity,
             commands::set_denied_apps,
+            commands::running_apps,
             commands::request_permission,
         ])
         .setup(move |app| {
