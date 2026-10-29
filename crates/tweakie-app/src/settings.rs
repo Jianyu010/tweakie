@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tweakie_agent_bridge::api::{AgentChoice, ModelConfig};
-use tweakie_driver::{HotKey, Key, Modifiers};
+use tweakie_driver::{HotKey, Key, Modifiers, RunningApp};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -21,9 +21,57 @@ pub struct Settings {
     /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
     /// the switch.
     pub record_notice_shown: bool,
-    /// Apps kept out of recent activity, by stable id (bundle id, AppUserModelID or executable
-    /// path) or name. Matched case-insensitively (ADR-0003).
-    pub denied_apps: Vec<String>,
+    /// Apps whose pixels and text never leave the device (#164). Each entry carries the stable
+    /// id once known; entries saved before stable ids keep only a name and match by it.
+    #[serde(deserialize_with = "excluded_apps_from_json")]
+    pub denied_apps: Vec<ExcludedApp>,
+}
+
+/// One excluded app (#164). `id` is the matching key (bundle id on macOS, executable path on
+/// Windows); a `None` id is a name saved before stable ids, kept as a legacy name match and
+/// flagged in Settings. `label` is for display only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcludedApp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub label: String,
+}
+
+impl ExcludedApp {
+    /// The key handed to the driver policy: the stable id when there is one, else the legacy
+    /// name. [`Settings::load`] trims both and never leaves the key empty.
+    pub fn key(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.label)
+    }
+
+    /// Whether the entry only matches by name, and so needs the picker to become exact.
+    pub fn is_legacy(&self) -> bool {
+        self.id.is_none()
+    }
+}
+
+/// Reads both the old `deniedApps: ["Mail"]` and the new `[{ "id": …, "label": … }]`.
+fn excluded_apps_from_json<'de, D>(deserializer: D) -> Result<Vec<ExcludedApp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Name(String),
+        App(ExcludedApp),
+    }
+    Ok(Vec::<Entry>::deserialize(deserializer)?
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Name(name) => ExcludedApp {
+                id: None,
+                label: name,
+            },
+            Entry::App(app) => app,
+        })
+        .collect())
 }
 
 /// Keep the list and its entries small: the Recorder checks them on every focus poll.
@@ -55,22 +103,58 @@ impl Settings {
 /// A hand-edited file cannot be rejected at load: trim and drop blanks and duplicates, but keep
 /// every entry. Dropping an over-long or over-cap entry here would silently stop denying that app,
 /// and `open_settings` would write the loss back.
-fn clean_denied_apps(apps: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn clean_denied_apps(apps: Vec<ExcludedApp>) -> Vec<ExcludedApp> {
+    let mut out: Vec<ExcludedApp> = Vec::new();
     for app in apps {
-        let app = app.trim();
-        if app.is_empty() {
+        let id = app
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let label = app.label.trim();
+        let key = id.as_deref().unwrap_or(label);
+        if key.is_empty() {
             continue;
         }
         if out
             .iter()
-            .any(|seen| seen.to_lowercase() == app.to_lowercase())
+            .any(|seen| seen.key().to_lowercase() == key.to_lowercase())
         {
             continue;
         }
-        out.push(app.to_owned());
+        let label = if label.is_empty() {
+            key.to_owned()
+        } else {
+            label.to_owned()
+        };
+        out.push(ExcludedApp { id, label });
     }
     out
+}
+
+/// Resolves legacy name entries to a stable id when exactly one running app matches by name or
+/// id. Ambiguous or unknown names stay name matches, and Settings flags them. Returns whether
+/// anything changed, so the caller can save.
+pub fn resolve_legacy_apps(apps: &mut [ExcludedApp], running: &[RunningApp]) -> bool {
+    let mut changed = false;
+    for app in apps.iter_mut().filter(|app| app.is_legacy()) {
+        let name = app.label.trim().to_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let mut matches = running.iter().filter(|candidate| {
+            candidate.label.to_lowercase() == name || candidate.id.to_lowercase() == name
+        });
+        if let Some(found) = matches.next()
+            && matches.next().is_none()
+        {
+            app.id = Some(found.id.clone());
+            app.label = found.label.clone();
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The shortcuts offered in Settings. Same choices as the Swift app's `HotKeyPreset`, with
@@ -151,7 +235,16 @@ mod tests {
             hotkey: HotKeyPreset::OptBacktick,
             record_activity: true,
             record_notice_shown: true,
-            denied_apps: vec!["com.bank.app".into(), "Mail".into()],
+            denied_apps: vec![
+                ExcludedApp {
+                    id: Some("com.bank.app".into()),
+                    label: "Bank".into(),
+                },
+                ExcludedApp {
+                    id: None,
+                    label: "Mail".into(),
+                },
+            ],
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -161,7 +254,7 @@ mod tests {
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
         assert!(raw.contains(r#""deniedApps""#), "{raw}");
         assert!(
-            raw.contains(r#""com.bank.app""#) && raw.contains(r#""Mail""#),
+            raw.contains(r#""id": "com.bank.app""#) && raw.contains(r#""label": "Mail""#),
             "{raw}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -184,25 +277,91 @@ mod tests {
         assert!(settings.denied_apps.is_empty());
     }
 
+    fn legacy(label: &str) -> ExcludedApp {
+        ExcludedApp {
+            id: None,
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn an_old_name_list_migrates_to_legacy_entries() {
+        let raw = r#"{"deniedApps":["Mail","com.bank.app"]}"#;
+        let settings: Settings = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            settings.denied_apps,
+            [legacy("Mail"), legacy("com.bank.app")]
+        );
+        assert!(settings.denied_apps.iter().all(ExcludedApp::is_legacy));
+    }
+
     #[test]
     fn a_loaded_deny_list_is_cleaned_but_not_truncated() {
-        let mut apps = vec![" Mail ".into(), String::new(), "mail".into(), "Bank".into()];
-        apps.extend((0..=MAX_DENIED_APPS).map(|i| format!("app-{i}")));
+        let mut apps = vec![
+            legacy(" Mail "),
+            legacy(""),
+            legacy("mail"),
+            legacy("Bank"),
+            ExcludedApp {
+                id: Some("com.bank.app".into()),
+                label: String::new(),
+            },
+        ];
+        apps.extend((0..=MAX_DENIED_APPS).map(|i| legacy(&format!("app-{i}"))));
         let cleaned = clean_denied_apps(apps);
-        assert_eq!(cleaned.len(), MAX_DENIED_APPS + 3);
-        assert_eq!(&cleaned[..2], ["Mail", "Bank"]);
+        assert_eq!(cleaned.len(), MAX_DENIED_APPS + 4);
+        assert_eq!(cleaned[0], legacy("Mail"));
+        assert_eq!(cleaned[1], legacy("Bank"));
+        assert_eq!(
+            cleaned[2],
+            ExcludedApp {
+                id: Some("com.bank.app".into()),
+                label: "com.bank.app".into(),
+            },
+            "an entry with only an id shows the id"
+        );
     }
 
     #[test]
     fn a_loaded_over_long_entry_is_kept() {
         let long = "x".repeat(MAX_DENIED_APP_CHARS + 1);
-        assert_eq!(clean_denied_apps(vec![long.clone()]), [long]);
+        assert_eq!(clean_denied_apps(vec![legacy(&long)]), [legacy(&long)]);
     }
 
     #[test]
     fn a_loaded_deny_list_uses_unicode_case_folding() {
-        let cleaned = clean_denied_apps(vec!["Café".into(), "CAFÉ".into()]);
-        assert_eq!(cleaned, ["Café"]);
+        let cleaned = clean_denied_apps(vec![legacy("Café"), legacy("CAFÉ")]);
+        assert_eq!(cleaned, [legacy("Café")]);
+    }
+
+    #[test]
+    fn a_legacy_name_resolves_only_when_one_running_app_matches() {
+        let running = [
+            RunningApp {
+                id: "com.apple.mail".into(),
+                label: "Mail".into(),
+                windows: Some(2),
+            },
+            RunningApp {
+                id: "com.example.notes".into(),
+                label: "Notes".into(),
+                windows: Some(1),
+            },
+            RunningApp {
+                id: "com.example.notes-preview".into(),
+                label: "Notes".into(),
+                windows: Some(1),
+            },
+        ];
+        let mut apps = vec![legacy(" mail "), legacy("Notes"), legacy("Gone")];
+        assert!(resolve_legacy_apps(&mut apps, &running));
+        assert_eq!(apps[0].id.as_deref(), Some("com.apple.mail"));
+        assert_eq!(apps[0].label, "Mail");
+        assert!(apps[1].is_legacy(), "two running apps match: keep the name");
+        assert!(apps[2].is_legacy(), "nothing matches: keep the name");
+
+        // A list with nothing left to resolve reports no change, so it is not saved again.
+        assert!(!resolve_legacy_apps(&mut apps, &running));
     }
 
     #[test]

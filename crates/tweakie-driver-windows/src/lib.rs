@@ -139,6 +139,10 @@ impl OsDriver for WindowsDriver {
         !self.excluded.is_empty()
     }
 
+    fn running_apps(&self) -> Result<Vec<tweakie_driver::RunningApp>> {
+        Ok(process::running_apps())
+    }
+
     fn displays(&self) -> Result<Vec<tweakie_driver::DisplayId>> {
         screen::displays()
     }

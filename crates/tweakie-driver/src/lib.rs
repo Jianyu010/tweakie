@@ -93,6 +93,13 @@ pub trait OsDriver: Send + Sync {
         false
     }
 
+    /// The apps running now, for the Settings picker: stable id, label and visible window count.
+    /// Tweakie itself is never listed. A driver that cannot list them returns
+    /// [`DriverError::Unsupported`], and Settings falls back to a typed id or path.
+    fn running_apps(&self) -> Result<Vec<RunningApp>> {
+        Err(DriverError::unsupported("running_apps", self.platform()))
+    }
+
     /// The displays that can be captured right now. Callers pass an id to
     /// [`ScreenshotRequest::display`]. The order is unspecified; a driver that cannot list them
     /// returns [`DriverError::Unsupported`], and callers capture only the display under the
@@ -301,6 +308,18 @@ pub struct FocusedApp {
     /// The display the focused window is on, when the driver can tell. This is the window's
     /// monitor, not the cursor's: a keyboard switch moves no pointer.
     pub display: Option<DisplayId>,
+}
+
+/// An app running now, as the Settings picker lists it (#164).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunningApp {
+    /// Stable id: bundle id on macOS, executable path on Windows.
+    pub id: String,
+    /// Display name for the picker only ("Safari", "Microsoft Edge").
+    pub label: String,
+    /// Visible windows it owns, when the driver counts them. Menu-bar and tray-only apps have
+    /// `Some(0)` where a count is available.
+    pub windows: Option<usize>,
 }
 
 /// The apps whose pixels and text must never leave the device (#164).

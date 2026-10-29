@@ -17,7 +17,7 @@ mod proxy;
 mod screen;
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_core_graphics::CGRequestScreenCaptureAccess;
@@ -25,8 +25,8 @@ use objc2_foundation::{NSString, NSURL};
 use tweakie_driver::{
     CursorPosition, DisplayId, DriverError, ExcludedApps, FocusedApp, HotKey, HotKeyCallback,
     HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
-    PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode,
-    UiTreeRequest, WatchId,
+    PermissionStatus, Platform, Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy,
+    UiNode, UiTreeRequest, WatchId,
 };
 
 #[derive(Debug, Default)]
@@ -193,6 +193,57 @@ impl OsDriver for MacDriver {
 
     fn has_excluded_apps(&self) -> bool {
         !self.excluded.is_empty()
+    }
+
+    // NSWorkspace's list, filtered to ordinary apps (not background agents) and deduplicated by
+    // bundle id: one app can have several processes. Window counts are not read here, which
+    // would need Screen Recording or Accessibility; the picker shows the label and id instead.
+    fn running_apps(&self) -> Result<Vec<RunningApp>> {
+        autoreleasepool(|_| {
+            let apps = NSWorkspace::sharedWorkspace().runningApplications();
+            let own = i64::from(std::process::id());
+            let mut out: Vec<RunningApp> = Vec::new();
+            for index in 0..apps.count() {
+                // SAFETY: `index` is below `apps.count()`.
+                let app = unsafe { apps.objectAtIndex_unchecked(index) };
+                if i64::from(app.processIdentifier()) == own
+                    || app.activationPolicy() != NSApplicationActivationPolicy::Regular
+                {
+                    continue;
+                }
+                let id = app
+                    .bundleIdentifier()
+                    .map(|value| value.to_string())
+                    .or_else(|| {
+                        app.executableURL()
+                            .and_then(|url| url.path())
+                            .map(|path| path.to_string())
+                    });
+                let Some(id) = id else {
+                    continue;
+                };
+                if out.iter().any(|seen| seen.id == id) {
+                    continue;
+                }
+                let label = app
+                    .localizedName()
+                    .map(|value| value.to_string())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
+                out.push(RunningApp {
+                    id,
+                    label,
+                    windows: None,
+                });
+            }
+            out.sort_by(|a, b| {
+                a.label
+                    .to_lowercase()
+                    .cmp(&b.label.to_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(out)
+        })
     }
 
     fn displays(&self) -> Result<Vec<DisplayId>> {
