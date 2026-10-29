@@ -423,21 +423,25 @@ fn run_worker(
                 InputEvent::Scroll {
                     at,
                     display,
-                    app: event_app(window),
+                    app: event_app(root_window(window)),
                 }
             }
             Raw::Click { at, point, window } => {
                 let Some((display, x, y)) = screen::point_fractions(point) else {
                     continue;
                 };
+                // The top level, so the hit-test can accept helper-process content inside the
+                // clicked window and a UWP app's frame host is found from any child.
+                let window = root_window(window);
                 let app = event_app(window);
                 // A failed hit-test puts no element in the event; the click itself still counts.
-                // The element is accepted only from the app the click belonged to: a window that
-                // moved under the point since cannot name it (#164).
+                // The element is accepted only from the app the click belonged to, or from
+                // helper-process content inside its window: a window that moved under the point
+                // since cannot name it (#164).
                 let element = app
                     .as_ref()
                     .and_then(|app| app.pid)
-                    .and_then(|pid| uia.element_from_point(point, pid).ok().flatten());
+                    .and_then(|pid| uia.element_from_point(point, pid, window).ok().flatten());
                 InputEvent::Click {
                     at,
                     display,
@@ -465,16 +469,20 @@ fn run_worker(
 fn event_app(window: isize) -> Option<AppRef> {
     // SAFETY: the raw handle was read from `WindowFromPoint` for this event; reading a window
     // that has since closed only fails, it does not touch freed memory.
-    let window = HWND(window as *mut _);
-    // The top level, so a UWP app's frame host is found from any child under the point.
-    let window = unsafe { GetAncestor(window, GA_ROOT) };
-    let (pid, path) = process::window_app(window);
+    let (pid, path) = process::window_app(HWND(window as *mut _));
     let path = path?;
     Some(AppRef {
         name: process::display_name(&path),
         id: Some(path.to_string_lossy().into_owned()),
         pid: Some(pid),
     })
+}
+
+/// The top-level window a hook-time handle belongs to. A null handle stays null.
+fn root_window(window: isize) -> isize {
+    // SAFETY: the raw handle was read from `WindowFromPoint` for this event; a window that has
+    // since closed only fails the call.
+    unsafe { GetAncestor(HWND(window as *mut _), GA_ROOT) }.0 as isize
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

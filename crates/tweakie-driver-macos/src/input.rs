@@ -2,10 +2,11 @@
 //! check (Secure Input, screen lock).
 //!
 //! One CGEventTap serves every watcher. It runs on its own thread with its own run loop and only
-//! forwards raw points and the window the event belongs to: the tap is disabled by the system if
-//! its callback is slow, so the AX hit-test that names the element under a click runs on a second
-//! worker thread, and only names it when the element is still the click's own app's (#164). Key
-//! events are never in the tap's mask.
+//! forwards raw points and the window the event belongs to — for a click also that window's
+//! owner process, read next to the window number so a menu torn down by the click still names
+//! its app (#164). The tap is disabled by the system if its callback is slow, so the AX hit-test
+//! that names the element under a click runs on a second worker thread, and only names it when
+//! the element is still the click's own app's (#164). Key events are never in the tap's mask.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -44,13 +45,15 @@ unsafe extern "C" {
 }
 
 /// What the tap thread hands to the worker: a point in global display coordinates, or a scroll,
-/// stamped when the tap saw it, with the window under the pointer at that moment.
+/// stamped when the tap saw it, with the window under the pointer at that moment. A click also
+/// carries that window's owner pid, read in the tap: the window can be torn down before the
+/// worker runs (a menu closes on the click), and the app it belonged to must survive that.
 enum Raw {
     Click {
         at: SystemTime,
         x: f64,
         y: f64,
-        window: Option<u32>,
+        pid: Option<u32>,
     },
     Scroll {
         at: SystemTime,
@@ -222,11 +225,15 @@ unsafe extern "C-unwind" fn callback(
             // SAFETY: the system passes a valid event for the duration of the callback.
             let event = unsafe { event.as_ref() };
             let point = CGEvent::location(Some(event));
+            let window = window_under(event);
+            // One window-server lookup per click; scrolls stay on the worker, since they arrive
+            // at display rate and the tap must stay fast.
+            let pid = window.and_then(window_pid);
             let _ = tx.try_send(Raw::Click {
                 at: SystemTime::now(),
                 x: point.x,
                 y: point.y,
-                window: window_under(event),
+                pid,
             });
         }
     }
@@ -261,12 +268,12 @@ fn run_worker(rx: Receiver<Raw>) {
                 InputEvent::Scroll {
                     at,
                     display,
-                    app: window.and_then(event_app),
+                    app: window.and_then(window_pid).and_then(event_app),
                 }
             }
-            Raw::Click { at, x, y, window } => {
+            Raw::Click { at, x, y, pid } => {
                 let (display, fx, fy) = screen::normalize(x, y);
-                let app = window.and_then(event_app);
+                let app = pid.and_then(event_app);
                 // The AX hit-test runs after the tap: only the click's own app may name it (#164).
                 let element = match app.as_ref().and_then(|app| app.pid) {
                     Some(pid) if ax::trusted() => ax::element_at(x, y, pid).ok().flatten(),
@@ -305,10 +312,9 @@ fn window_under(event: &CGEvent) -> Option<u32> {
 }
 
 /// The app a click or scroll belonged to: the process that owned the window under the pointer
-/// when it happened. `None` when it cannot be named, which the Recorder treats as excluded while
-/// a list exists (#164).
-fn event_app(window: u32) -> Option<AppRef> {
-    let pid = window_pid(window)?;
+/// when it happened, resolved from the pid the tap read next to the window number. `None` when
+/// it cannot be named, which the Recorder treats as excluded while a list exists (#164).
+fn event_app(pid: u32) -> Option<AppRef> {
     let app =
         NSRunningApplication::runningApplicationWithProcessIdentifier(i32::try_from(pid).ok()?)?;
     Some(AppRef {
