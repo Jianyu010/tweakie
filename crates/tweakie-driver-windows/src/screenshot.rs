@@ -14,7 +14,7 @@
 //! Hardware D3D11 comes first with a WARP fallback. `E_ACCESSDENIED` is a real permission block and
 //! maps to `PermissionDenied`; every other failure is an `Os` note with a short message.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -334,18 +334,10 @@ fn window_states(
         let Some(bounds) = window_bounds(window).map(|bounds| bounds.clipped(monitor)) else {
             // A handle that no longer names a window was destroyed while its owner was being
             // read (#164 F12). The pre-frame walk is safe to skip: the frame comes after it. The
-            // post-frame walk is not: a window that was created (or uncloaked) after the
-            // pre-frame walk and destroyed while this one read it may already be in the frame,
-            // so an excluded one fails closed unless its earlier bounds are already masked
-            // (#164 F13).
+            // post-frame walk is not: the window may have been in the frame, at a position its
+            // earlier bounds do not cover, so an excluded one fails closed (#164 F13, F14).
             if !unsafe { IsWindow(Some(window)) }.as_bool() {
-                let recorded = earlier.is_some_and(|earlier| {
-                    earlier
-                        .states
-                        .iter()
-                        .any(|state| state.handle == window.0 as isize)
-                });
-                if destroyed_window_needs_no_mask(earlier.is_some(), hidden, recorded) {
+                if destroyed_window_needs_no_mask(earlier.is_some(), hidden) {
                     continue;
                 }
                 return None;
@@ -380,20 +372,22 @@ fn window_states(
 /// Whether a window destroyed while its owner was being read can be left out of a snapshot.
 ///
 /// The pre-frame walk runs before the capture, so the frame cannot contain the window. The
-/// post-frame walk runs after it: a window that is not excluded does not matter, and an excluded
-/// one already recorded before the frame is masked at its earlier bounds; anything else may be in
-/// the frame and must not be skipped (#164 F12, F13).
-fn destroyed_window_needs_no_mask(post_frame: bool, hidden: bool, recorded_earlier: bool) -> bool {
-    !post_frame || !hidden || recorded_earlier
+/// post-frame walk runs after it: a window that is not excluded does not matter, but an excluded
+/// one may be in the frame and its last known bounds do not cover a position it moved to before
+/// it died, so it must not be skipped (#164 F12, F13, F14).
+fn destroyed_window_needs_no_mask(post_frame: bool, hidden: bool) -> bool {
+    !post_frame || !hidden
 }
 
 /// Fill the visible pixels of every window owned by an excluded app, from each snapshot.
 ///
-/// A snapshot of `None` (an excluded window's geometry was unreadable) fills the whole frame. If
-/// a non-excluded window had unreadable geometry, occluders are not trusted and every excluded
+/// A snapshot of `None` (an excluded window's geometry was unreadable), or an excluded window
+/// that was in front of the frame but is missing from the snapshot after it, fills the whole
+/// frame: its last known bounds do not cover a position it moved to before it vanished. If a
+/// non-excluded window had unreadable geometry, occluders are not trusted and every excluded
 /// window's full bounds are filled, which keeps the rest of the frame. A window present in both
 /// snapshots at different positions may have been captured anywhere between them, so its union
-/// (with occluders not subtracted) is filled too, whichever fallback applies (#164 F4, F10).
+/// (with occluders not subtracted) is filled too, whichever fallback applies (#164 F4, F10, F14).
 fn mask_excluded_windows(
     image: &mut RgbImage,
     monitor: Bounds,
@@ -404,6 +398,18 @@ fn mask_excluded_windows(
         fill_whole(image);
         return;
     };
+    let after_handles: HashSet<isize> = after.states.iter().map(|state| state.handle).collect();
+    if before
+        .states
+        .iter()
+        .any(|state| state.hidden && !after_handles.contains(&state.handle))
+    {
+        // An excluded window that was in front of the frame but is gone from the snapshot after
+        // it (closed, hidden, minimized or destroyed) may have moved before it disappeared, so
+        // its last known bounds do not cover where the frame caught it (#164 F14).
+        fill_whole(image);
+        return;
+    }
     // A window that moved between the snapshots may have been framed at an intermediate position
     // that is inside neither rectangle. Fill the union without subtracting occluders, since they
     // may have moved too. A window that did not move is handled by the per-snapshot masks below.
@@ -1086,14 +1092,23 @@ mod tests {
     }
 
     #[test]
-    fn a_window_destroyed_during_the_post_frame_walk_is_only_skipped_when_covered() {
+    fn a_window_destroyed_during_the_post_frame_walk_is_skipped_only_when_it_cannot_matter() {
         // Before the frame, a destroyed window cannot be in it.
-        assert!(destroyed_window_needs_no_mask(false, true, false));
-        // After it, a non-excluded window does not matter, and an excluded one already masked
-        // at its earlier bounds is covered; an excluded window first seen in this walk is not.
-        assert!(destroyed_window_needs_no_mask(true, false, false));
-        assert!(destroyed_window_needs_no_mask(true, true, true));
-        assert!(!destroyed_window_needs_no_mask(true, true, false));
+        assert!(destroyed_window_needs_no_mask(false, true));
+        // After it, a non-excluded window does not matter, but an excluded one may be in the
+        // frame at a position its earlier bounds do not cover.
+        assert!(destroyed_window_needs_no_mask(true, false));
+        assert!(!destroyed_window_needs_no_mask(true, true));
+    }
+
+    #[test]
+    fn a_hidden_window_that_vanishes_before_the_second_snapshot_blanks_the_frame() {
+        // It may have moved before it closed or was hidden, so its last bounds are not enough.
+        let before = snapshot(vec![state(7, bounds(10, 10, 20, 20), true)]);
+        let after = snapshot(vec![]);
+        let mut image = picture();
+        mask_excluded_windows(&mut image, MONITOR, [Some(before), Some(after)]);
+        assert!(image.pixels().all(|pixel| pixel.0 == MASK));
     }
 
     #[test]

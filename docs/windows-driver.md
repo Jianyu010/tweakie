@@ -204,10 +204,11 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
   occluder is inset by its DPI-scaled corner radius. A window whose owner cannot be read is
   treated as excluded. An excluded window whose own geometry is missing fills the whole frame; a
   non-excluded window with missing geometry only makes the mask distrust occluders (every excluded
-  window is then filled in full), so the rest of the screen is kept. A window destroyed while it
-  is being read is skipped in the pre-frame walk, which the frame follows; in the post-frame walk
-  it is skipped only when it is not excluded or was already recorded before the frame, and
-  otherwise fails closed, since it may be in the frame. Each app's image path and display name is
+  window is then filled in full), so the rest of the screen is kept. An excluded window that was
+  in front of the frame but is gone from the walk after it (closed, hidden, minimized, destroyed,
+  or destroyed while that walk read it) fills the whole frame, since it may have moved before it
+  vanished; only the pre-frame walk skips a destroyed window, because the frame comes after it.
+  Each app's image path and display name is
   resolved once per frame, shared by both snapshots, and cached by the app's own process rather
   than the window's owner: one `ApplicationFrameHost.exe` hosts several UWP apps, so a frame-host
   window's hosted app is resolved per window. This keeps the cursor crop free of excluded pixels.
