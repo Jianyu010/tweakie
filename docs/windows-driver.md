@@ -201,13 +201,16 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
   colour. The window list is read before and after the frame and both are masked, so a window
   that closes or opens during the capture is still covered; a window present in both snapshots at
   different positions is also masked across the union of the two rectangles, because the frame may
-  have caught it in between. Regions covered by a higher opaque window are not filled; layered,
+  have caught it in between, and that holds under every fallback, including when occluders are
+  distrusted. Regions covered by a higher opaque window are not filled; layered,
   transparent, region-shaped, Mica/Acrylic and unreadable-style windows are not treated as
   occluders, and an occluder is inset by its DPI-scaled corner radius. A window whose owner cannot
   be read is treated as excluded. An excluded window whose own geometry is missing fills the whole
   frame; a non-excluded window with missing geometry only makes the mask distrust occluders (every
-  excluded window is then filled in full), so the rest of the screen is kept. Each process's image
-  path and display name is resolved once per frame, shared by both snapshots. This keeps the
+  excluded window is then filled in full), so the rest of the screen is kept. Each app's image
+  path and display name is resolved once per frame, shared by both snapshots, and cached by the
+  app's own process rather than the window's owner: one `ApplicationFrameHost.exe` hosts several
+  UWP apps, so a frame-host window's hosted app is resolved per window. This keeps the
   cursor crop free of excluded pixels.
 - `SetIsCursorCaptureEnabled` and `SetIsBorderRequired(false)` are best effort: older builds do not
   implement the border setter.

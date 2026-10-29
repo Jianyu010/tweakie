@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,8 +24,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ExtendedColorType, RgbImage};
 use tweakie_driver::{
-    CursorCropRequest, DriverError, ExcludedApps, FocusedApp, Permission, Result, Screenshot,
-    ScreenshotCrop, ScreenshotRequest,
+    CursorCropRequest, DriverError, ExcludedApps, Permission, Result, Screenshot, ScreenshotCrop,
+    ScreenshotRequest,
 };
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -85,8 +86,9 @@ pub(crate) fn screenshot(
     // appears between them is still covered. The residual race is a window that appears and
     // disappears entirely within the capture.
     let monitor_bounds = Bounds::from_rect(monitor_rect);
-    // One app cache for both snapshots: every process's image path and version resource is read
-    // once per frame, not once per window and not twice (#164).
+    // One cache for both snapshots: an app's image path and version resource is read once per
+    // frame, not once per window and not twice. A UWP frame host's windows are the exception: they
+    // share the host process but not the app, so the hosted app is resolved per window (#164 F9).
     let mut apps = AppCache::default();
     let before = window_states(monitor_bounds, excluded, &mut apps);
     let (rgb, width, height) = capture(monitor, request.include_cursor)?;
@@ -209,14 +211,23 @@ struct WindowSnapshot {
     blind: bool,
 }
 
-/// App identities, resolved once per process for a frame (#164 F7). `window_app` opens the
-/// process and, for a UWP frame host, enumerates its children; `display_name` reads the
-/// executable's version resource. Neither is repeated per window or per snapshot.
+/// App identities, resolved once per process for a frame (#164 F7). Reading the image path opens
+/// the process, and `display_name` reads the executable's version resource; neither is repeated
+/// per window or per snapshot.
+///
+/// The identity is cached by the *app's* process, not the window's owner. One
+/// `ApplicationFrameHost.exe` hosts the windows of several UWP apps, so an identity shared under
+/// the owner would name every hosted window after the first one seen and let an excluded one
+/// through (#164 F9). The frame-host hop is therefore resolved per window; only the host's own
+/// executable path is shared.
 #[derive(Default)]
 struct AppCache {
-    /// Owning pid -> resolved (hosted) pid, stable id and display name. `None` means the image
-    /// path could not be read, so the window cannot be ruled out.
-    by_pid: HashMap<u32, Option<(u32, String, Option<String>)>>,
+    /// Owner pid -> its executable path. `None` means the path could not be read, so the window
+    /// cannot be ruled out.
+    owners: HashMap<u32, Option<PathBuf>>,
+    /// App pid -> stable id and display name. `None` means the image path could not be read, so
+    /// the window cannot be ruled out.
+    apps: HashMap<u32, Option<(String, Option<String>)>>,
 }
 
 impl AppCache {
@@ -229,26 +240,39 @@ impl AppCache {
         if pid == 0 {
             return (0, true);
         }
-        let identity = self.by_pid.entry(pid).or_insert_with(|| {
-            let (resolved, path) = process::window_app(window);
-            let path = path?;
+        let owner_path: &Option<PathBuf> = self
+            .owners
+            .entry(pid)
+            .or_insert_with(|| process::exe_path(pid));
+        let Some(path) = owner_path.as_deref() else {
+            // The owner's image path could not be read: the window cannot be ruled out.
+            return (pid, true);
+        };
+        // The frame host process is shared by every UWP app it hosts, so the hosted app is
+        // resolved for this window rather than cached under the owner.
+        let (app_pid, path) = if process::is_frame_host(path) {
+            match process::hosted_pid(window, pid) {
+                Some(app_pid) => (app_pid, None),
+                None => return (0, true),
+            }
+        } else {
+            (pid, Some(path))
+        };
+        let identity = self.apps.entry(app_pid).or_insert_with(|| {
+            let path = path
+                .map(Path::to_path_buf)
+                .or_else(|| process::exe_path(app_pid))?;
             Some((
-                resolved,
                 path.to_string_lossy().into_owned(),
                 process::display_name(&path),
             ))
         });
         match identity {
-            Some((resolved, id, name)) => {
-                let app = FocusedApp {
-                    name: name.clone(),
-                    id: Some(id.clone()),
-                    pid: Some(*resolved),
-                    ..Default::default()
-                };
-                (*resolved, policy.is_excluded(&app))
-            }
-            None => (pid, true),
+            Some((id, name)) => (
+                app_pid,
+                policy.is_excluded_parts(Some(id), name.as_deref(), Some(app_pid)),
+            ),
+            None => (app_pid, true),
         }
     }
 }
@@ -337,7 +361,7 @@ fn window_states(
 /// a non-excluded window had unreadable geometry, occluders are not trusted and every excluded
 /// window's full bounds are filled, which keeps the rest of the frame. A window present in both
 /// snapshots at different positions may have been captured anywhere between them, so its union
-/// (with occluders not subtracted) is filled too (#164 F4).
+/// (with occluders not subtracted) is filled too, whichever fallback applies (#164 F4, F10).
 fn mask_excluded_windows(
     image: &mut RgbImage,
     monitor: Bounds,
@@ -348,14 +372,6 @@ fn mask_excluded_windows(
         fill_whole(image);
         return;
     };
-    if before.blind || after.blind {
-        for state in before.states.iter().chain(after.states.iter()) {
-            if state.hidden {
-                fill_bounds(image, monitor, state.bounds);
-            }
-        }
-        return;
-    }
     // A window that moved between the snapshots may have been framed at an intermediate position
     // that is inside neither rectangle. Fill the union without subtracting occluders, since they
     // may have moved too. A window that did not move is handled by the per-snapshot masks below.
@@ -371,6 +387,14 @@ fn mask_excluded_windows(
         {
             fill_bounds(image, monitor, state.bounds.union(*other));
         }
+    }
+    if before.blind || after.blind {
+        for state in before.states.iter().chain(after.states.iter()) {
+            if state.hidden {
+                fill_bounds(image, monitor, state.bounds);
+            }
+        }
+        return;
     }
     for states in [before, after] {
         let mut occluders: Vec<Bounds> = Vec::new();
@@ -1014,6 +1038,31 @@ mod tests {
         let mut image = picture();
         mask_excluded_windows(&mut image, MONITOR, [Some(blind()), Some(blind())]);
         assert_eq!(image.get_pixel(15, 15).0, MASK);
+        assert_eq!(image.get_pixel(90, 90).0, [100, 100, 100]);
+    }
+
+    #[test]
+    fn a_moved_window_is_masked_across_both_positions_when_occluders_are_distrusted() {
+        // The unreadable window makes every occluder untrusted, but it says nothing about where
+        // the moved window was in between (#164 F10).
+        let blind = |states| WindowSnapshot {
+            states,
+            blind: true,
+        };
+        let before = blind(vec![
+            state(1, bounds(0, 0, 1, 1), false),
+            state(7, bounds(0, 0, 10, 10), true),
+        ]);
+        let after = blind(vec![state(7, bounds(50, 50, 60, 60), true)]);
+        let mut image = picture();
+        mask_excluded_windows(&mut image, MONITOR, [Some(before), Some(after)]);
+        assert_eq!(image.get_pixel(5, 5).0, MASK);
+        assert_eq!(image.get_pixel(55, 55).0, MASK);
+        assert_eq!(
+            image.get_pixel(30, 30).0,
+            MASK,
+            "the intermediate position is covered"
+        );
         assert_eq!(image.get_pixel(90, 90).0, [100, 100, 100]);
     }
 
