@@ -29,9 +29,9 @@ mod uia;
 use std::sync::Arc;
 
 use tweakie_driver::{
-    CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
-    InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform, Result,
-    Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, WatchId,
+    CursorPosition, DriverError, ExcludedApps, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
+    InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform,
+    Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, WatchId,
 };
 
 #[derive(Debug)]
@@ -42,6 +42,7 @@ pub struct WindowsDriver {
     /// recording cannot block the ask flow's worker or consume its abandoned-worker budget.
     hit_test: Arc<uia::Uia>,
     input: input::Manager,
+    excluded: ExcludedApps,
 }
 
 impl Default for WindowsDriver {
@@ -52,6 +53,7 @@ impl Default for WindowsDriver {
             uia: Arc::new(uia::Uia::new()),
             hit_test: Arc::new(uia::Uia::new()),
             input: input::Manager::default(),
+            excluded: ExcludedApps::default(),
         }
     }
 }
@@ -87,8 +89,17 @@ impl OsDriver for WindowsDriver {
         process::focused_app()
     }
 
-    fn selected_text(&self) -> Result<Option<String>> {
-        self.uia.selected_text()
+    fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
+        // UI Automation only reads the element focused right now, so bind the read to the app
+        // that was checked: the worker drops the selection when the element belongs to another
+        // process. Without a pid there is nothing to bind to, so no selection.
+        match app {
+            Some(app) => match app.pid {
+                Some(pid) => self.uia.selected_text(Some(pid)),
+                None => Ok(None),
+            },
+            None => self.uia.selected_text(None),
+        }
     }
 
     fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>> {
@@ -116,6 +127,18 @@ impl OsDriver for WindowsDriver {
         screenshot::screenshot(request)
     }
 
+    fn set_excluded_apps(&self, apps: Vec<String>) {
+        self.excluded.set(apps);
+    }
+
+    fn is_excluded(&self, app: &FocusedApp) -> bool {
+        self.excluded.is_excluded(app)
+    }
+
+    fn has_excluded_apps(&self) -> bool {
+        !self.excluded.is_empty()
+    }
+
     fn displays(&self) -> Result<Vec<tweakie_driver::DisplayId>> {
         screen::displays()
     }
@@ -124,7 +147,12 @@ impl OsDriver for WindowsDriver {
     // children per node; UIA control types map to UiRole. Runs on the shared MTA worker, so every
     // caller thread may use it.
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
-        self.uia.ui_tree(*request)
+        // Resolve and check the window once; reading that same window afterwards means a focus
+        // change cannot swap in an excluded app's tree.
+        let Some(window) = process::ui_tree_window(&self.excluded)? else {
+            return Ok(UiNode::default());
+        };
+        self.uia.ui_tree(*request, window.0 as isize)
     }
 
     // SendInput for mouse and keyboard (KEYEVENTF_UNICODE for TypeText). Not needed for the

@@ -13,7 +13,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use tweakie_driver::{DriverError, FocusedApp, Result};
+use tweakie_driver::{DriverError, ExcludedApps, FocusedApp, Result};
 use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -49,13 +49,24 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         });
     }
 
-    // UWP apps are hosted by ApplicationFrameHost.exe; the real app is a child process.
+    // UWP apps are hosted by ApplicationFrameHost.exe; the real app is a child process. A frame
+    // host whose hosted app cannot be resolved is not the app: report no identity so the capture
+    // fails closed against a non-empty excluded list (#164).
     let foreground_path = exe_path(foreground_pid);
-    let pid = match foreground_path.as_deref() {
-        Some(path) if is_frame_host(path) => {
-            hosted_pid(window, foreground_pid).unwrap_or(foreground_pid)
-        }
-        _ => foreground_pid,
+    let hosted = if foreground_path.as_deref().is_some_and(is_frame_host) {
+        hosted_pid(window, foreground_pid)
+    } else {
+        None
+    };
+    let Some(pid) = app_process(foreground_pid, foreground_path.as_deref(), hosted) else {
+        // No name or id (so a non-empty excluded list fails closed), but keep the window's
+        // process: the selection can still be bound to it and tails can tell when it leaves.
+        return Ok(FocusedApp {
+            pid: Some(foreground_pid),
+            window_title: title,
+            display,
+            ..Default::default()
+        });
     };
     let path = if pid == foreground_pid {
         foreground_path
@@ -99,6 +110,78 @@ fn window_title(window: HWND) -> Option<String> {
     }
     let title = String::from_utf16_lossy(&buffer[..copied as usize]);
     (!title.trim().is_empty()).then_some(title)
+}
+
+/// The foreground window to read for `ui_tree`. `Ok(None)` when there is no foreground window.
+/// With an excluded-app list, an app that cannot be identified is refused, because it cannot be
+/// ruled out against the list (#164).
+pub(crate) fn ui_tree_window(excluded: &ExcludedApps) -> Result<Option<HWND>> {
+    // SAFETY: no arguments; returns the current foreground window or null.
+    let window = unsafe { GetForegroundWindow() };
+    if window.0.is_null() {
+        return Ok(None);
+    }
+    if excluded.is_empty() {
+        return Ok(Some(window));
+    }
+    let (pid, path) = window_app(window);
+    let Some(path) = path else {
+        return Err(os(
+            "ui_tree",
+            "the foreground app could not be identified".into(),
+        ));
+    };
+    let app = FocusedApp {
+        name: display_name(&path),
+        id: Some(path.to_string_lossy().into_owned()),
+        pid: Some(pid),
+        ..Default::default()
+    };
+    if excluded.is_excluded(&app) {
+        return Err(os("ui_tree", "the foreground app is excluded".into()));
+    }
+    Ok(Some(window))
+}
+
+/// The application that owns a top-level window: its process id and image path. A UWP window is
+/// hosted by `ApplicationFrameHost.exe`; the returned id and path are the hosted app's. A frame
+/// host whose hosted app cannot be resolved is not the app, so the window is unidentified rather
+/// than named after the frame host (#164).
+pub(crate) fn window_app(window: HWND) -> (u32, Option<PathBuf>) {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 {
+        return (0, None);
+    }
+    let path = exe_path(pid);
+    let hosted = if path.as_deref().is_some_and(is_frame_host) {
+        hosted_pid(window, pid)
+    } else {
+        None
+    };
+    let Some(app_pid) = app_process(pid, path.as_deref(), hosted) else {
+        return (0, None);
+    };
+    (
+        app_pid,
+        if app_pid == pid {
+            path
+        } else {
+            exe_path(app_pid)
+        },
+    )
+}
+
+/// The process that names the app in a window owned by `owner`: the owner itself, or the hosted
+/// app when the owner is the UWP frame host. `None` when the owner is the frame host and the
+/// hosted app cannot be resolved: the frame host is not the app, and reporting it would let a
+/// listed app through the excluded list (#164).
+fn app_process(owner: u32, owner_path: Option<&Path>, hosted: Option<u32>) -> Option<u32> {
+    match owner_path {
+        Some(path) if is_frame_host(path) => hosted,
+        _ => Some(owner),
+    }
 }
 
 /// The first child process of `parent` that is not `frame_pid` and whose image path is readable.
@@ -354,6 +437,22 @@ mod tests {
         assert!(!is_frame_host(Path::new(
             "C:\\Windows\\System32\\notepad.exe"
         )));
+    }
+
+    #[test]
+    fn an_unresolved_uwp_app_is_not_its_frame_host() {
+        let frame = Path::new("C:\\Windows\\System32\\ApplicationFrameHost.exe");
+        // The hosted app could not be resolved: no identity, so a non-empty list fails closed
+        // instead of matching the frame host and reading the hosted app's window.
+        assert_eq!(app_process(10, Some(frame), None), None);
+        assert_eq!(app_process(10, Some(frame), Some(20)), Some(20));
+
+        // An ordinary app names itself, and an unreadable path is still its own process.
+        assert_eq!(
+            app_process(10, Some(Path::new("C:\\Program Files\\App\\app.exe")), None),
+            Some(10)
+        );
+        assert_eq!(app_process(10, None, None), Some(10));
     }
 
     #[test]

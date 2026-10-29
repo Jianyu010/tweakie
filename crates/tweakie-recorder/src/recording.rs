@@ -229,6 +229,9 @@ impl Recording {
     }
 
     pub(crate) fn set_denied_apps(&self, apps: Vec<String>) {
+        // The same policy governs the ask's on-demand capture (#164): the Recorder and
+        // `capture_context` share this driver.
+        self.driver.set_excluded_apps(apps.clone());
         let deny: Vec<String> = apps
             .into_iter()
             .map(|app| app.trim().to_lowercase())

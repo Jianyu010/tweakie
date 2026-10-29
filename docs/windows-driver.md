@@ -48,7 +48,10 @@ to start from.
      + `QueryFullProcessImageNameW`; the display name comes from the executable's version resource
      (`FileDescription`, falling back to the file stem); `GetWindowTextW` gives the window title.
      `id` is the executable path (the contract allows this; AUMID is deferred). UWP apps hosted by
-     `ApplicationFrameHost.exe` resolve to the child process. `display` is the foreground window's
+     `ApplicationFrameHost.exe` resolve to the child process; when that child cannot be resolved
+     the app keeps the window's process id but no name or id, so a non-empty excluded list fails
+     closed and the selection can still be bound when nothing is excluded (#164). `display` is the
+     foreground window's
      monitor (`MonitorFromWindow`), not the cursor's. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
@@ -59,8 +62,10 @@ to start from.
    - `displays`: **done** — `EnumDisplayMonitors` returns every attached `HMONITOR`; the Recorder
      captures the display under the cursor at 2 fps and the others at one frame every 2 s (#103).
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
-     -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. Password fields, no pattern or no
-     selection are `Ok(None)`; the driver never sends Ctrl+C or touches the clipboard.
+     -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. The caller names the app that was
+     checked and the driver drops the element unless it belongs to that app, so a focus change
+     during the read cannot return another app's selection (#164). Password fields, no pattern or
+     no selection are `Ok(None)`; the driver never sends Ctrl+C or touches the clipboard.
    - `browser_url`: **done** — UI Automation address bar of Chromium browsers
      (Chrome/Chromium/Edge/Brave/Vivaldi/Arc) and Firefox. Non-browsers return `Ok(None)` before
      UI Automation starts. See the UI Automation section below.
@@ -71,7 +76,8 @@ to start from.
      `cargo test -p tweakie-driver-windows -- --ignored`.
 2. **Tool API and actions** (not needed by the v0 ask flow)
    - `ui_tree`: **done** (#102) — the foreground window's UI Automation tree, for the Tool API
-     (#6) and the UI-tree tier of the context compiler (#4). See the UI tree section below.
+     (#6) and the UI-tree tier of the context compiler (#4); refused for an excluded app (#164).
+     See the UI tree section below.
    - `perform`: later — `SendInput` for the action ladder (#17).
    - `permissions` / `request_permission`: only if a real block exists.
 3. **Recent activity (ADR-0003)** — both **done** (#124):
@@ -110,9 +116,13 @@ connection and transaction timeouts and turns off `AutoSetFocus`, so a hung prov
 capture for long and reading a control never moves focus. A request that times out causes the
 worker handle to be dropped; the next call starts a fresh one.
 
-- `selected_text` asks for the focused element and its `TextPattern` (or `TextPattern2`). A
-  password field, a provider without the pattern, or an empty selection is `Ok(None)`. A failed
-  `IsPassword` read is treated as a password (fail closed), so unreadable text is never forwarded.
+- `selected_text` asks for the focused element and its `TextPattern` (or `TextPattern2`). When the
+  caller named an app, the element must belong to it: its `ProcessId`, or the process of its
+  window resolved like the foreground app (so a UWP app hosted by `ApplicationFrameHost.exe`
+  still matches). A focus change that moved to another app reads `Ok(None)` instead of that app's
+  selection (#164). A password field, a
+  provider without the pattern, or an empty selection is `Ok(None)`. A failed `IsPassword` read is
+  treated as a password (fail closed), so unreadable text is never forwarded.
 - `browser_url` first matches the exe against the browser whitelist, then reads `ValuePattern`s of
   the window's Edit controls. `browser.rs` ranks them: a locale-independent automation-id/class
   hint (`omnibox`, `urlbar`, `address`) **and** a URL-shaped value are required, with top-of-window
@@ -133,10 +143,13 @@ worker handle to be dropped; the next call starts a fresh one.
 ### UI tree
 
 `ui_tree` runs on the same worker and reads the foreground window's element
-(`GetForegroundWindow` -> `ElementFromHandle`). It walks the control view's direct children per
-node (`ControlViewCondition` + `FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the
-real hierarchy instead of a flat list and stays bounded by `max_depth` / `max_nodes` (hard caps:
-16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
+(`GetForegroundWindow` -> `ElementFromHandle`). The driver resolves that window's app and checks
+the excluded-app policy first (#164): an excluded app, or an owner whose executable path cannot
+be read while the list is non-empty, is an error instead of a tree. The window is resolved once
+and read directly, so a focus change during the walk cannot swap in another app's tree. It walks
+the control view's direct children per node (`ControlViewCondition` +
+`FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the real hierarchy instead of a
+flat list and stays bounded by `max_depth` / `max_nodes` (hard caps: 16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
 only add noise and provider calls. The walk also stops after 8 s, before the 10 s caller timeout,
 so a slow provider yields a partial tree instead of an error and releases the worker; each node
 inspects at most the remaining node budget plus 256 offscreen or unreadable children, so one very

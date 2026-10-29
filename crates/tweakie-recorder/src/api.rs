@@ -47,7 +47,8 @@ impl Recorder {
     /// app name, case-insensitively. Any change clears the buffer, since it may already hold
     /// frames or events from an app just denied; a denied app in front keeps it clear, and the
     /// snapshot and tails stay empty with an issue. The list is kept across [`Recorder::stop`]
-    /// and [`Recorder::start`].
+    /// and [`Recorder::start`]. The same list is published to the shared driver as the capture
+    /// policy (#164), so the ask's on-demand text capture honours it too.
     pub fn set_denied_apps(&self, apps: Vec<String>) {
         self.recording.set_denied_apps(apps);
     }
@@ -197,7 +198,7 @@ mod tests {
                 ..Default::default()
             })
         }
-        fn selected_text(&self) -> Result<Option<String>> {
+        fn selected_text(&self, _: Option<&FocusedApp>) -> Result<Option<String>> {
             Ok(None)
         }
         fn browser_url(&self, _: &FocusedApp) -> Result<Option<String>> {
