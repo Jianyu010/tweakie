@@ -74,9 +74,6 @@ struct Buffer {
     blind: bool,
     /// Tweakie itself is frontmost: input then is the user working in Tweakie, not elsewhere.
     own_front: bool,
-    /// The frontmost app is excluded (#164). Recording goes on, since the driver leaves its
-    /// pixels out of every screenshot; its name, title and input are left out here.
-    denied: bool,
     /// The driver could not name the frontmost app, so it cannot be checked against the deny
     /// list: recording holds off rather than capturing an app it cannot rule out.
     focus_unknown: bool,
@@ -115,7 +112,6 @@ impl Buffer {
             paused: None,
             blind: false,
             own_front: false,
-            denied: false,
             focus_unknown: false,
             deny: Vec::new(),
             attached: Vec::new(),
@@ -256,7 +252,6 @@ impl Recording {
             b.active_since = now;
         }
         if b.deny.is_empty() {
-            b.denied = false;
             b.note("deny", None);
         }
         match front {
@@ -975,7 +970,6 @@ fn is_denied(app: &AppRef, deny: &[String]) -> bool {
 fn update_denied(b: &mut Buffer, app: &FocusedApp, now: SystemTime) -> bool {
     let denied = is_denied(&AppRef::from(app), &b.deny);
     let was_unknown = b.focus_unknown;
-    b.denied = denied;
     b.focus_unknown = false;
     // Input from while focus was unreadable cannot be tied to an app; it stays out.
     if !denied && was_unknown {
