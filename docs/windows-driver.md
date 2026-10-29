@@ -48,7 +48,9 @@ to start from.
      + `QueryFullProcessImageNameW`; the display name comes from the executable's version resource
      (`FileDescription`, falling back to the file stem); `GetWindowTextW` gives the window title.
      `id` is the executable path (the contract allows this; AUMID is deferred). UWP apps hosted by
-     `ApplicationFrameHost.exe` resolve to the child process. `display` is the foreground window's
+     `ApplicationFrameHost.exe` resolve to the child process; when that child cannot be resolved
+     the app stays unidentified rather than being named after the frame host, so a non-empty
+     excluded list fails closed (#164). `display` is the foreground window's
      monitor (`MonitorFromWindow`), not the cursor's. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
