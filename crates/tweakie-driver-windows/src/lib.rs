@@ -89,8 +89,17 @@ impl OsDriver for WindowsDriver {
         process::focused_app()
     }
 
-    fn selected_text(&self) -> Result<Option<String>> {
-        self.uia.selected_text()
+    fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
+        // UI Automation only reads the element focused right now, so bind the read to the app
+        // that was checked: the worker drops the selection when the element belongs to another
+        // process. Without a pid there is nothing to bind to, so no selection.
+        match app {
+            Some(app) => match app.pid {
+                Some(pid) => self.uia.selected_text(Some(pid)),
+                None => Ok(None),
+            },
+            None => self.uia.selected_text(None),
+        }
     }
 
     fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>> {
