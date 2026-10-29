@@ -37,7 +37,6 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
     UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BOOL, IUnknown, Interface};
 
 use crate::browser::{self, Candidate};
@@ -95,6 +94,7 @@ enum Request {
     },
     UiTree {
         request: UiTreeRequest,
+        window: isize,
         reply: Sender<Result<UiNode>>,
     },
     ElementAt {
@@ -124,9 +124,13 @@ impl Uia {
         )
     }
 
-    pub(crate) fn ui_tree(&self, request: UiTreeRequest) -> Result<UiNode> {
+    pub(crate) fn ui_tree(&self, request: UiTreeRequest, window: isize) -> Result<UiNode> {
         self.request(
-            |reply| Request::UiTree { request, reply },
+            |reply| Request::UiTree {
+                request,
+                window,
+                reply,
+            },
             UI_TREE_TIMEOUT,
             "ui_tree",
         )
@@ -297,8 +301,12 @@ fn serve(automation: &IUIAutomation, request: Request) {
                 .unwrap_or_else(|_| Err(os("browser_url", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
-        Request::UiTree { request, reply } => {
-            let result = catch_unwind(AssertUnwindSafe(|| ui_tree(automation, request)))
+        Request::UiTree {
+            request,
+            window,
+            reply,
+        } => {
+            let result = catch_unwind(AssertUnwindSafe(|| ui_tree(automation, request, window)))
                 .unwrap_or_else(|_| Err(os("ui_tree", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
@@ -568,16 +576,16 @@ fn collect_candidates(
 
 // ---- UI tree ---------------------------------------------------------------------------
 
-/// Walk the foreground window's control view. The root is the window's element; children follow
-/// in tree order until `max_depth` or `max_nodes` stops the walk.
-fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest) -> Result<UiNode> {
+/// Walk `window`'s control view. The root is the window's element; children follow in tree order
+/// until `max_depth` or `max_nodes` stops the walk. The caller resolves and checks this window
+/// against the excluded-app policy, so a focus change cannot swap in another app's tree.
+fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest, window: isize) -> Result<UiNode> {
     let (max_depth, max_nodes) = tree_limits(&request);
-    // SAFETY: reads the process's foreground window; no state is changed.
-    let window = unsafe { GetForegroundWindow() };
+    let window = HWND(window as *mut _);
     if window.is_invalid() {
         return Ok(UiNode::default());
     }
-    // SAFETY: reads the foreground window's element from a live client.
+    // SAFETY: reads the window's element from a live client.
     let root = unsafe { automation.ElementFromHandle(window) }.map_err(|error| {
         os(
             "ui_tree",

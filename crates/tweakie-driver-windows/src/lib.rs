@@ -134,7 +134,12 @@ impl OsDriver for WindowsDriver {
     // children per node; UIA control types map to UiRole. Runs on the shared MTA worker, so every
     // caller thread may use it.
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
-        self.uia.ui_tree(*request)
+        // Resolve and check the window once; reading that same window afterwards means a focus
+        // change cannot swap in an excluded app's tree.
+        let Some(window) = process::ui_tree_window(&self.excluded)? else {
+            return Ok(UiNode::default());
+        };
+        self.uia.ui_tree(*request, window.0 as isize)
     }
 
     // SendInput for mouse and keyboard (KEYEVENTF_UNICODE for TypeText). Not needed for the

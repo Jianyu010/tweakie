@@ -13,7 +13,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use tweakie_driver::{DriverError, FocusedApp, Result};
+use tweakie_driver::{DriverError, ExcludedApps, FocusedApp, Result};
 use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -99,6 +99,55 @@ fn window_title(window: HWND) -> Option<String> {
     }
     let title = String::from_utf16_lossy(&buffer[..copied as usize]);
     (!title.trim().is_empty()).then_some(title)
+}
+
+/// The foreground window to read for `ui_tree`. `Ok(None)` when there is no foreground window.
+/// With an excluded-app list, an app that cannot be identified is refused, because it cannot be
+/// ruled out against the list (#164).
+pub(crate) fn ui_tree_window(excluded: &ExcludedApps) -> Result<Option<HWND>> {
+    // SAFETY: no arguments; returns the current foreground window or null.
+    let window = unsafe { GetForegroundWindow() };
+    if window.0.is_null() {
+        return Ok(None);
+    }
+    if excluded.is_empty() {
+        return Ok(Some(window));
+    }
+    let (pid, path) = window_app(window);
+    let Some(path) = path else {
+        return Err(os(
+            "ui_tree",
+            "the foreground app could not be identified".into(),
+        ));
+    };
+    let app = FocusedApp {
+        name: display_name(&path),
+        id: Some(path.to_string_lossy().into_owned()),
+        pid: Some(pid),
+        ..Default::default()
+    };
+    if excluded.is_excluded(&app) {
+        return Err(os("ui_tree", "the foreground app is excluded".into()));
+    }
+    Ok(Some(window))
+}
+
+/// The application that owns a top-level window: its process id and image path. A UWP window is
+/// hosted by `ApplicationFrameHost.exe`; the returned id and path are the hosted app's.
+pub(crate) fn window_app(window: HWND) -> (u32, Option<PathBuf>) {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 {
+        return (0, None);
+    }
+    let path = exe_path(pid);
+    if path.as_deref().is_some_and(is_frame_host)
+        && let Some(hosted) = hosted_pid(window, pid)
+    {
+        return (hosted, exe_path(hosted));
+    }
+    (pid, path)
 }
 
 /// The first child process of `parent` that is not `frame_pid` and whose image path is readable.

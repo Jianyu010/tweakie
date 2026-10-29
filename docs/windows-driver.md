@@ -71,7 +71,8 @@ to start from.
      `cargo test -p tweakie-driver-windows -- --ignored`.
 2. **Tool API and actions** (not needed by the v0 ask flow)
    - `ui_tree`: **done** (#102) — the foreground window's UI Automation tree, for the Tool API
-     (#6) and the UI-tree tier of the context compiler (#4). See the UI tree section below.
+     (#6) and the UI-tree tier of the context compiler (#4); refused for an excluded app (#164).
+     See the UI tree section below.
    - `perform`: later — `SendInput` for the action ladder (#17).
    - `permissions` / `request_permission`: only if a real block exists.
 3. **Recent activity (ADR-0003)** — both **done** (#124):
@@ -133,10 +134,13 @@ worker handle to be dropped; the next call starts a fresh one.
 ### UI tree
 
 `ui_tree` runs on the same worker and reads the foreground window's element
-(`GetForegroundWindow` -> `ElementFromHandle`). It walks the control view's direct children per
-node (`ControlViewCondition` + `FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the
-real hierarchy instead of a flat list and stays bounded by `max_depth` / `max_nodes` (hard caps:
-16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
+(`GetForegroundWindow` -> `ElementFromHandle`). The driver resolves that window's app and checks
+the excluded-app policy first (#164): an excluded app, or an owner whose executable path cannot
+be read while the list is non-empty, is an error instead of a tree. The window is resolved once
+and read directly, so a focus change during the walk cannot swap in another app's tree. It walks
+the control view's direct children per node (`ControlViewCondition` +
+`FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the real hierarchy instead of a
+flat list and stays bounded by `max_depth` / `max_nodes` (hard caps: 16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
 only add noise and provider calls. The walk also stops after 8 s, before the 10 s caller timeout,
 so a slow provider yields a partial tree instead of an error and releases the worker; each node
 inspects at most the remaining node budget plus 256 offscreen or unreadable children, so one very
