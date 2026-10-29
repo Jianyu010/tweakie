@@ -68,16 +68,24 @@ pub trait OsDriver: Send + Sync {
 
     /// Replace the apps whose pixels and text must never leave the device (#164). A driver keeps
     /// this policy and applies it to its captures: text capture uses [`Self::is_excluded`], and
-    /// [`OsDriver::ui_tree`] refuses an excluded foreground app. The default is for drivers with
-    /// no capture path.
+    /// [`OsDriver::ui_tree`] refuses an excluded foreground app. Masking the app out of
+    /// [`OsDriver::screenshot`] is the image-capture slice of #164. The default is for drivers
+    /// with no capture path.
     fn set_excluded_apps(&self, apps: Vec<String>) {
         let _ = apps;
     }
 
     /// Whether `app` is on the user's excluded list. Text capture and [`OsDriver::ui_tree`] use
-    /// this policy; image capture uses the same list inside [`OsDriver::screenshot`].
+    /// this policy.
     fn is_excluded(&self, app: &FocusedApp) -> bool {
         let _ = app;
+        false
+    }
+
+    /// Whether the user excludes any app at all. A capture that cannot identify the foreground
+    /// app can only fail closed when the list is non-empty: with no entries there is nothing to
+    /// rule out, and dropping the text would lose context for every unidentifiable app (#164).
+    fn has_excluded_apps(&self) -> bool {
         false
     }
 
@@ -294,10 +302,10 @@ pub struct FocusedApp {
 /// The apps whose pixels and text must never leave the device (#164).
 ///
 /// One policy for every model-bound capture: text capture and [`OsDriver::ui_tree`] use
-/// [`Self::is_excluded`], and image capture applies the same list. Entries are matched
-/// case-insensitively against the stable id (bundle id on macOS, executable path on Windows) and,
-/// for entries saved before stable ids, the display name. The display name is only a
-/// compatibility key: it is never the primary key.
+/// [`Self::is_excluded`]; the screenshot slice of #164 applies the same list to images. Entries
+/// are matched case-insensitively against the stable id (bundle id on macOS, executable path on
+/// Windows) and, for entries saved before stable ids, the display name. The display name is only
+/// a compatibility key: it is never the primary key.
 #[derive(Debug, Default)]
 pub struct ExcludedApps {
     keys: RwLock<HashSet<String>>,

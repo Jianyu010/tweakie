@@ -38,9 +38,12 @@ pub fn capture_context_traced(
     let mut excluded;
     let mut identified = true;
     let mut focused = None;
+    // With no entries there is nothing to rule out, so an app without an identity is captured
+    // normally instead of losing all its context (#164).
+    let excludes_any = driver.has_excluded_apps();
     trace("focused_app");
     match driver.focused_app() {
-        Ok(app) if !has_identity(&app) => {
+        Ok(app) if excludes_any && !has_identity(&app) => {
             // The list can only match an identity. Without one the app cannot be ruled out.
             identified = false;
             excluded = true;
@@ -61,7 +64,9 @@ pub fn capture_context_traced(
                     trace("browser_url");
                     packet.url = issues.take(driver.browser_url(&app)).flatten();
                 }
-                focused = Some(app);
+                // An app with no identity cannot be compared after the reads, and with no policy
+                // there is nothing to exclude, so keep its text rather than dropping all of it.
+                focused = has_identity(&app).then_some(app);
             }
         }
         Err(e) => {
@@ -113,7 +118,8 @@ pub fn capture_context_traced(
         && identified
     {
         // The position belongs to the excluded app's window, so it is not model text. The
-        // screenshot below still uses its display, and the image is cleaned by the driver.
+        // screenshot below still uses its display; masking that app out of the image is the
+        // next slice of #164.
         packet.cursor_in_screenshot = Some((c.x, c.y));
     }
     if screen_off {
@@ -283,6 +289,9 @@ mod tests {
         fn is_excluded(&self, app: &FocusedApp) -> bool {
             self.excluded.is_excluded(app)
         }
+        fn has_excluded_apps(&self) -> bool {
+            !self.excluded.is_empty()
+        }
         fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
             Ok(UiNode::default())
         }
@@ -437,6 +446,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unidentifiable_app_keeps_its_text_without_a_policy() {
+        // Nothing is excluded, so there is nothing to rule out: an app the driver cannot name
+        // still contributes its title, its selection and the cursor, as it did before #164.
+        let driver = FakeDriver {
+            app: Ok(FocusedApp {
+                window_title: Some("Tweakie - GitHub".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p = capture_context(&driver);
+
+        assert_eq!(p.window_title.as_deref(), Some("Tweakie - GitHub"));
+        assert_eq!(p.selected_text.as_deref(), Some("hello"));
+        assert_eq!(p.cursor_in_screenshot, Some((0.25, 0.5)));
+        assert!(driver.screenshot_requests.lock().unwrap()[0].include_cursor);
+        assert!(p.capture_issues.is_empty());
+    }
+
+    #[test]
     fn two_unidentified_apps_are_not_the_same() {
         assert!(!same_identity(
             &FocusedApp::default(),
@@ -472,7 +501,7 @@ mod tests {
         assert_eq!(p.url, None);
         assert_eq!(p.selected_text, None);
         assert_eq!(p.cursor_in_screenshot, None);
-        // The image is still captured; the driver masks the excluded window.
+        // The image is still captured; the excluded window is masked in the next slice of #164.
         assert_eq!(p.screenshot_jpeg, Some(vec![0xFF, 0xD8]));
         assert!(
             p.capture_issues
