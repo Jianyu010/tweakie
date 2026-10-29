@@ -101,8 +101,26 @@ fn window_title(window: HWND) -> Option<String> {
     (!title.trim().is_empty()).then_some(title)
 }
 
+/// The application that owns a top-level window: its process id and image path. A UWP window is
+/// hosted by `ApplicationFrameHost.exe`; the returned id and path are the hosted app's.
+pub(crate) fn window_app(window: HWND) -> (u32, Option<PathBuf>) {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 {
+        return (0, None);
+    }
+    let path = exe_path(pid);
+    if path.as_deref().is_some_and(is_frame_host)
+        && let Some(hosted) = hosted_pid(window, pid)
+    {
+        return (hosted, exe_path(hosted));
+    }
+    (pid, path)
+}
+
 /// The first child process of `parent` that is not `frame_pid` and whose image path is readable.
-fn hosted_pid(parent: HWND, frame_pid: u32) -> Option<u32> {
+pub(crate) fn hosted_pid(parent: HWND, frame_pid: u32) -> Option<u32> {
     let mut search = Hosted {
         frame_pid,
         found: None,
@@ -138,7 +156,7 @@ unsafe extern "system" fn find_hosted(window: HWND, param: LPARAM) -> BOOL {
 }
 
 /// The executable path of a process, if it can be opened.
-fn exe_path(pid: u32) -> Option<PathBuf> {
+pub(crate) fn exe_path(pid: u32) -> Option<PathBuf> {
     // SAFETY: asks for query access to a pid; the returned handle is owned by `Handle`.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let handle = Handle(handle);
@@ -317,7 +335,7 @@ fn wide(units: impl IntoIterator<Item = u16>) -> Vec<u16> {
     units.into_iter().chain(std::iter::once(0)).collect()
 }
 
-fn is_frame_host(path: &Path) -> bool {
+pub(crate) fn is_frame_host(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case(FRAME_HOST))

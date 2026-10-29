@@ -307,6 +307,14 @@ impl ExcludedApps {
         *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
     }
 
+    /// Whether no app is excluded, so a capture can skip window enumeration entirely.
+    pub fn is_empty(&self) -> bool {
+        self.keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     /// Whether `app` is excluded. Tweakie itself is never matched: its windows are already kept
     /// out of captures. An entry matches the app's stable id or its display name.
     pub fn is_excluded(&self, app: &FocusedApp) -> bool {

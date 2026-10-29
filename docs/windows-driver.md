@@ -52,10 +52,11 @@ to start from.
      monitor (`MonitorFromWindow`), not the cursor's. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
-   - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows excluded,
-     long edge at most 1568 px, JPEG. A `ScreenshotRequest::cursor_crop` is taken from the same
-     full-resolution frame, clamped to the display and never scaled (#141). See the Windows
-     Graphics Capture section below.
+   - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows and
+     excluded apps' visible pixels excluded, long edge at most 1568 px, JPEG. A
+     `ScreenshotRequest::cursor_crop` is taken from the same full-resolution frame after the
+     exclusion, clamped to the display and never scaled (#141). See the Windows Graphics Capture
+     section below.
    - `displays`: **done** — `EnumDisplayMonitors` returns every attached `HMONITOR`; the Recorder
      captures the display under the cursor at 2 fps and the others at one frame every 2 s (#103).
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
@@ -175,6 +176,13 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
 - Tweakie's visible top-level windows get `WDA_EXCLUDEFROMCAPTURE` before the capture. That needs
   Windows 10 2004 or later and is best effort; the ask flow also captures before showing the panel.
   There is no DXGI Desktop Duplication fallback.
+- Excluded apps (#164): Windows.Graphics.Capture has no per-window exclusion for another process,
+  so after the capture and before the crop, `screenshot.rs` walks the top-level windows in Z order,
+  matches their executable paths (`ApplicationFrameHost.exe` resolves to the hosted UWP app) and
+  fills the visible part of each excluded window with an opaque neutral colour. Regions covered by
+  a higher opaque window are not filled; layered, transparent and unknown windows are not treated
+  as occluders. A window whose owner cannot be read is treated as excluded, and a missing geometry
+  fills the whole frame. This keeps the cursor crop free of excluded pixels.
 - `SetIsCursorCaptureEnabled` and `SetIsBorderRequired(false)` are best effort: older builds do not
   implement the border setter.
 - Live check: `cargo test -p tweakie-driver-windows -- --ignored screenshot_live` prints the JPEG

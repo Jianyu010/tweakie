@@ -14,6 +14,7 @@
 //! Hardware D3D11 comes first with a WARP fallback. `E_ACCESSDENIED` is a real permission block and
 //! maps to `PermissionDenied`; every other failure is an `Os` note with a short message.
 
+use std::mem::size_of;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,15 +22,15 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ExtendedColorType, RgbImage};
 use tweakie_driver::{
-    CursorCropRequest, DriverError, Permission, Result, Screenshot, ScreenshotCrop,
-    ScreenshotRequest,
+    CursorCropRequest, DriverError, ExcludedApps, FocusedApp, Permission, Result, Screenshot,
+    ScreenshotCrop, ScreenshotRequest,
 };
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
 };
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
     D3D_FEATURE_LEVEL_11_1,
@@ -38,6 +39,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
@@ -48,28 +52,40 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetWindowDisplayAffinity,
-    WDA_EXCLUDEFROMCAPTURE,
+    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, Interface, factory};
 
-use crate::screen;
+use crate::{process, screen};
 
 const JPEG_QUALITY: u8 = 80;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_POLL: Duration = Duration::from_millis(16);
 const FEATURE_LEVELS: [D3D_FEATURE_LEVEL; 2] = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+/// The opaque fill for an excluded app's visible pixels: a neutral dark grey.
+const MASK: [u8; 3] = [32, 32, 32];
+/// Rounded corners make a higher window's full rect slightly larger than its opaque pixels, so
+/// shrink it before subtracting it: over-masking the sliver is safe, leaving it uncovered is not.
+const OCCLUDER_INSET: i32 = 1;
 
-pub(crate) fn screenshot(request: &ScreenshotRequest) -> Result<Screenshot> {
-    let (monitor, _) = screen::monitor_rect(request.display)
+pub(crate) fn screenshot(
+    request: &ScreenshotRequest,
+    excluded: &ExcludedApps,
+) -> Result<Screenshot> {
+    let (monitor, monitor_rect) = screen::monitor_rect(request.display)
         .ok_or_else(|| os("screenshot", "no monitor to capture".into()))?;
 
     exclude_own_windows();
     ensure_winrt();
 
     let (rgb, width, height) = capture(monitor, request.include_cursor)?;
-    let image = RgbImage::from_raw(width, height, rgb)
+    let mut image = RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| os("screenshot", "capture produced an invalid buffer".into()))?;
+    // Fill the excluded apps' visible pixels before any crop, so the full-resolution cursor crop
+    // cannot contain them either.
+    mask_excluded_windows(&mut image, Bounds::from_rect(monitor_rect), excluded);
     // The crop comes from the full-resolution image, before the display is scaled down.
     let cursor_crop = optional_crop(&image, request.cursor_crop);
     let (out_width, out_height) = fit(width, height, request.max_dimension);
@@ -163,6 +179,271 @@ unsafe extern "system" fn exclude_window(window: HWND, _: LPARAM) -> BOOL {
         let _ = unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) };
     }
     TRUE
+}
+
+/// Fill the visible pixels of every window owned by an excluded app.
+///
+/// Windows.Graphics.Capture has no per-window exclusion for another process, so the image is
+/// cleaned after the capture and before any crop. EnumWindows lists top-level windows from the top
+/// of the Z order down: a window is subtracted from the excluded windows already seen, then joins
+/// the occluders for the windows below it. Layered, transparent and unknown windows are not
+/// treated as occluders (their pixels may let what is behind them show through). An owner that
+/// cannot be resolved is treated as excluded, and a missing geometry fills the whole frame.
+fn mask_excluded_windows(image: &mut RgbImage, monitor: Bounds, excluded: &ExcludedApps) {
+    if excluded.is_empty() {
+        return;
+    }
+
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only appends to `windows`, which outlives the enumeration.
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_window),
+            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+        );
+    }
+
+    let own_pid = std::process::id();
+    let mut occluders: Vec<Bounds> = Vec::new();
+    for window in windows {
+        // SAFETY: plain state queries on a handle from EnumWindows.
+        if !unsafe { IsWindowVisible(window) }.as_bool()
+            || unsafe { IsIconic(window) }.as_bool()
+            || is_cloaked(window)
+        {
+            continue;
+        }
+        let (pid, path) = process::window_app(window);
+        if pid == own_pid {
+            // Tweakie's windows are left out of the capture, so they neither need masking nor
+            // occlude anything in the resulting image.
+            continue;
+        }
+        let Some(bounds) = window_bounds(window).map(|bounds| bounds.clipped(monitor)) else {
+            // With no geometry, the only safe image is one without any of this window's pixels.
+            fill_whole(image);
+            return;
+        };
+        if bounds.is_empty() {
+            continue;
+        }
+        let hidden = match &path {
+            Some(path) => excluded.is_excluded(&FocusedApp {
+                id: Some(path.to_string_lossy().into_owned()),
+                pid: Some(pid),
+                ..Default::default()
+            }),
+            // The owner cannot be read, so the window cannot be ruled out.
+            None => true,
+        };
+        if hidden {
+            for part in visible_parts(bounds, &occluders) {
+                fill_bounds(image, monitor, part);
+            }
+        }
+        if is_opaque(window) {
+            let occluder = bounds.inset(OCCLUDER_INSET);
+            if !occluder.is_empty() {
+                occluders.push(occluder);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn collect_window(window: HWND, param: LPARAM) -> BOOL {
+    // SAFETY: `param` is the pointer to the Vec passed to EnumWindows above.
+    let windows = unsafe { &mut *(param.0 as *mut Vec<HWND>) };
+    windows.push(window);
+    TRUE
+}
+
+/// A screen rectangle in physical pixels; `right` and `bottom` are exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl Bounds {
+    fn from_rect(rect: RECT) -> Self {
+        Self {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    }
+
+    fn width(self) -> i32 {
+        self.right.saturating_sub(self.left)
+    }
+
+    fn height(self) -> i32 {
+        self.bottom.saturating_sub(self.top)
+    }
+
+    fn is_empty(self) -> bool {
+        self.width() <= 0 || self.height() <= 0
+    }
+
+    fn clipped(self, outer: Self) -> Self {
+        Self {
+            left: self.left.max(outer.left),
+            top: self.top.max(outer.top),
+            right: self.right.min(outer.right),
+            bottom: self.bottom.min(outer.bottom),
+        }
+    }
+
+    fn inset(self, by: i32) -> Self {
+        Self {
+            left: self.left + by,
+            top: self.top + by,
+            right: self.right - by,
+            bottom: self.bottom - by,
+        }
+    }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        let hit = self.clipped(other);
+        (!hit.is_empty()).then_some(hit)
+    }
+}
+
+/// The parts of `bounds` not covered by any occluder.
+fn visible_parts(bounds: Bounds, occluders: &[Bounds]) -> Vec<Bounds> {
+    let mut parts = vec![bounds];
+    for occluder in occluders {
+        parts = parts
+            .into_iter()
+            .flat_map(|part| subtract(part, *occluder))
+            .collect();
+        if parts.is_empty() {
+            break;
+        }
+    }
+    parts
+}
+
+/// `rect` minus `cut`, as up to four non-overlapping rectangles.
+fn subtract(rect: Bounds, cut: Bounds) -> Vec<Bounds> {
+    let Some(hit) = rect.intersection(cut) else {
+        return vec![rect];
+    };
+    let mut rest = Vec::with_capacity(4);
+    if rect.left < hit.left {
+        rest.push(Bounds {
+            right: hit.left,
+            ..rect
+        });
+    }
+    if hit.right < rect.right {
+        rest.push(Bounds {
+            left: hit.right,
+            ..rect
+        });
+    }
+    if rect.top < hit.top {
+        rest.push(Bounds {
+            left: hit.left,
+            right: hit.right,
+            bottom: hit.top,
+            ..rect
+        });
+    }
+    if hit.bottom < rect.bottom {
+        rest.push(Bounds {
+            left: hit.left,
+            right: hit.right,
+            top: hit.bottom,
+            ..rect
+        });
+    }
+    rest
+}
+
+/// The window's visible frame in physical pixels, without its DWM shadow when available.
+fn window_bounds(window: HWND) -> Option<Bounds> {
+    let mut rect = RECT::default();
+    let size = size_of::<RECT>() as u32;
+    // SAFETY: `rect` is a valid out-pointer of exactly `size` bytes.
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut _,
+            size,
+        )
+    };
+    if dwm.is_err() {
+        // SAFETY: `rect` is a valid out-pointer; an old DWM or a destroyed window falls back.
+        unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    }
+    Some(Bounds::from_rect(rect))
+}
+
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is a valid out-pointer of the documented size.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            size_of::<u32>() as u32,
+        )
+    };
+    result.is_ok() && cloaked != 0
+}
+
+/// A normal opaque window can hide the windows below it. Layered and transparent windows may show
+/// what is behind them, so they are never subtracted as occluders.
+fn is_opaque(window: HWND) -> bool {
+    // SAFETY: a plain style query; an invalid handle only yields a zero style.
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) == 0
+}
+
+fn fill_whole(image: &mut RgbImage) {
+    for pixel in image.pixels_mut() {
+        *pixel = image::Rgb(MASK);
+    }
+}
+
+/// Fill `bounds` in the captured image with the mask colour. The capture can be scaled relative to
+/// the monitor, so screen coordinates are converted through the image size.
+fn fill_bounds(image: &mut RgbImage, monitor: Bounds, bounds: Bounds) {
+    let (monitor_width, monitor_height) = (monitor.width(), monitor.height());
+    let (image_width, image_height) = (image.width(), image.height());
+    if monitor_width <= 0 || monitor_height <= 0 || image_width == 0 || image_height == 0 {
+        return;
+    }
+    let pixel = |value: i32, origin: i32, monitor: i32, pixels: u32| {
+        let fraction = (f64::from(value) - f64::from(origin)) / f64::from(monitor);
+        (fraction * f64::from(pixels))
+            .floor()
+            .clamp(0.0, f64::from(pixels)) as u32
+    };
+    let x0 = pixel(bounds.left, monitor.left, monitor_width, image_width);
+    let x1 = pixel(bounds.right, monitor.left, monitor_width, image_width);
+    let y0 = pixel(bounds.top, monitor.top, monitor_height, image_height);
+    let y1 = pixel(bounds.bottom, monitor.top, monitor_height, image_height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let width = image_width as usize;
+    let stride = width * 3;
+    let raw = image.as_mut();
+    for y in y0..y1 {
+        let start = y as usize * stride + x0 as usize * 3;
+        let end = y as usize * stride + x1 as usize * 3;
+        for pixel in raw[start..end].as_chunks_mut::<3>().0 {
+            pixel.copy_from_slice(&MASK);
+        }
+    }
 }
 
 fn capture(monitor: HMONITOR, include_cursor: bool) -> Result<(Vec<u8>, u32, u32)> {
@@ -412,6 +693,75 @@ mod tests {
         assert_eq!(rgb, [0x30, 0x20, 0x10, 0x60, 0x50, 0x40]);
     }
 
+    fn bounds(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
+        Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn area(parts: &[Bounds]) -> i32 {
+        parts.iter().map(|part| part.width() * part.height()).sum()
+    }
+
+    #[test]
+    fn visible_parts_keep_only_what_higher_windows_leave() {
+        let excluded = bounds(0, 0, 100, 100);
+        let parts = visible_parts(excluded, &[bounds(25, 25, 75, 75)]);
+        assert_eq!(area(&parts), 10_000 - 2_500);
+        assert!(
+            parts
+                .iter()
+                .all(|part| part.intersection(bounds(25, 25, 75, 75)).is_none())
+        );
+    }
+
+    #[test]
+    fn a_fully_covered_window_has_no_visible_parts() {
+        let excluded = bounds(10, 10, 20, 20);
+        assert!(visible_parts(excluded, &[bounds(0, 0, 100, 100)]).is_empty());
+    }
+
+    #[test]
+    fn several_occluders_can_leave_a_small_visible_region() {
+        let excluded = bounds(0, 0, 100, 100);
+        let parts = visible_parts(
+            excluded,
+            &[bounds(-10, -10, 50, 50), bounds(50, 50, 110, 110)],
+        );
+        assert_eq!(area(&parts), 10_000 - 2_500 - 2_500);
+    }
+
+    #[test]
+    fn a_window_is_clipped_to_the_captured_monitor() {
+        let excluded = bounds(900, 0, 1_100, 100);
+        let clipped = excluded.clipped(bounds(0, 0, 1_000, 1_080));
+        assert_eq!(clipped, bounds(900, 0, 1_000, 100));
+    }
+
+    #[test]
+    fn filling_a_bounds_touches_only_that_region() {
+        let mut image = RgbImage::from_pixel(10, 10, image::Rgb([100, 100, 100]));
+        fill_bounds(&mut image, bounds(0, 0, 10, 10), bounds(2, 3, 5, 6));
+        assert_eq!(image.get_pixel(2, 3).0, MASK);
+        assert_eq!(image.get_pixel(4, 5).0, MASK);
+        assert_eq!(image.get_pixel(5, 5).0, [100, 100, 100]);
+        assert_eq!(image.get_pixel(2, 6).0, [100, 100, 100]);
+        assert_eq!(image.get_pixel(0, 0).0, [100, 100, 100]);
+    }
+
+    #[test]
+    fn filling_scales_from_the_monitor_to_the_captured_image() {
+        let mut image = RgbImage::from_pixel(20, 20, image::Rgb([100, 100, 100]));
+        fill_bounds(&mut image, bounds(0, 0, 10, 10), bounds(2, 2, 4, 4));
+        assert_eq!(image.get_pixel(4, 4).0, MASK);
+        assert_eq!(image.get_pixel(7, 7).0, MASK);
+        assert_eq!(image.get_pixel(3, 4).0, [100, 100, 100]);
+        assert_eq!(image.get_pixel(8, 4).0, [100, 100, 100]);
+    }
+
     #[test]
     fn encodes_a_jpeg_with_the_expected_markers() {
         let image = RgbImage::from_raw(2, 2, vec![0x80; 2 * 2 * 3]).expect("image");
@@ -489,7 +839,8 @@ mod tests {
     #[test]
     #[ignore = "captures the screen; needs an interactive desktop session"]
     fn screenshot_live() {
-        let shot = screenshot(&ScreenshotRequest::default()).expect("screenshot");
+        let shot = screenshot(&ScreenshotRequest::default(), &ExcludedApps::default())
+            .expect("screenshot");
         println!("{shot:?}");
         assert!(shot.jpeg.starts_with(&[0xFF, 0xD8]));
         assert!(shot.jpeg.ends_with(&[0xFF, 0xD9]));
