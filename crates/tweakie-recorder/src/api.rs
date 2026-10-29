@@ -818,6 +818,37 @@ mod tests {
     }
 
     #[test]
+    fn a_late_click_from_a_denied_app_is_dropped_after_focus_returns() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        // The loop sleeps for ten seconds after its first frame: it sees the excluded app
+        // (through the list change) but never the return, so only the callback's own reads decide.
+        let mut config = fast();
+        config.tick = Duration::from_secs(10);
+        config.frame_interval = Duration::from_secs(10);
+        let r = Recorder::with_config(driver.clone(), config);
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        driver.switch_to("Bank", "com.bank.app");
+        r.set_denied_apps(vec!["com.bank.app".into()]);
+        // The click was made inside the excluded app; its element lookup made it report late,
+        // after the user had already switched back.
+        let during_bank = SystemTime::now();
+        driver.switch_to("Mail", "com.apple.mail");
+        driver.click_at(during_bank);
+
+        let clip = r.snapshot(window());
+        assert!(
+            !clip
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, AttentionEventKind::Click { .. })),
+            "a late click from the excluded app leaves no event"
+        );
+    }
+
+    #[test]
     fn a_snapshot_asks_about_a_pause_itself() {
         // The loop ticks rarely: only the snapshot's own check can see the pause in time.
         let driver = Arc::new(FakeDriver::default());

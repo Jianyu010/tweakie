@@ -321,7 +321,10 @@ impl Recording {
             // before the buffer lock, as the loop does.
             let front = input_driver.focused_app();
             let mut b = lock(&buffer);
-            if !b.listening() || at < b.active_since {
+            // An app the loop still has in front as excluded holds input back even when the
+            // re-read already shows the return: a click made there can be delivered after the
+            // user switched back but before the next poll has seen it (#164).
+            if !b.listening() || b.denied || at < b.active_since {
                 return;
             }
             match front {
