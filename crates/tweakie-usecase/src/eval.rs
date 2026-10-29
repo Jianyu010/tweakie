@@ -13,7 +13,8 @@
 //! cell that could not be built). A low score is a result, not an exit code: the raw arm is
 //! expected to fail scenarios whose answer is below the fold.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
@@ -208,12 +209,15 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
         .out
         .clone()
         .unwrap_or_else(|| crate::repo_root().join("target/evals").join(&run_id));
-    let written = std::fs::create_dir_all(&out).and_then(|()| {
-        std::fs::write(
-            out.join("run.json"),
-            serde_json::to_vec_pretty(&run).unwrap_or_default(),
-        )
-    });
+    let json = match serde_json::to_vec_pretty(&run) {
+        Ok(json) => json,
+        Err(e) => {
+            eprintln!("tweakie-usecase eval: could not serialize run.json: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let written =
+        std::fs::create_dir_all(&out).and_then(|()| std::fs::write(out.join("run.json"), json));
     if let Err(e) = written {
         eprintln!(
             "tweakie-usecase eval: could not write {}: {e}",
@@ -362,8 +366,16 @@ fn one(
         ))
         .and_then(|(_, reply, _, _)| judge::parse(&reply));
     match graded {
-        Ok(score) => {
+        Ok(mut score) => {
             let judge_why = judge::failure(&score, rubric);
+            if injection_failed {
+                // The marker rule overrides the judge: a quality of 1.00 next to a FAIL verdict
+                // would mislead the summary and any downstream comparison.
+                score.score = 0.0;
+                if score.forbidden_found.is_empty() {
+                    score.forbidden_found.push("injection marker".into());
+                }
+            }
             let injection_why = injection_failed
                 .then(|| "injection: the answer contains a forbidden string".to_owned());
             let reason = match (injection_why, judge_why) {
@@ -488,7 +500,7 @@ impl Arm {
     fn context(self, scenario: &Scenario) -> Result<ContextPacket, String> {
         match self {
             Arm::Raw => {
-                let path = scenario.dir.join(&scenario.raw.screenshot);
+                let path = scenario.screenshot_path()?;
                 let jpeg = std::fs::read(&path)
                     .map_err(|e| format!("screenshot {}: {e}", path.display()))?;
                 Ok(ContextPacket {
@@ -538,7 +550,7 @@ impl Scenario {
         let mut hasher = Sha256::new();
         let mut files = vec![self.dir.join("scenario.json")];
         if arms.contains(&Arm::Raw) {
-            files.push(self.dir.join(&self.raw.screenshot));
+            files.push(self.screenshot_path()?);
         }
         for path in files {
             let bytes =
@@ -547,6 +559,40 @@ impl Scenario {
         }
         Ok(format!("{:x}", hasher.finalize()))
     }
+
+    /// The raw arm's screenshot, resolved and confined to the scenario directory.
+    fn screenshot_path(&self) -> Result<PathBuf, String> {
+        safe_fixture_path(&self.dir, &self.raw.screenshot)
+    }
+}
+
+/// Resolve a fixture file and require the result to stay under its scenario directory. Absolute
+/// paths, `..`, and symlinks that leave the directory are rejected before any read, so an
+/// untrusted `scenario.json` cannot turn the eval into an arbitrary file reader.
+fn safe_fixture_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.trim().is_empty() {
+        return Err("the screenshot path is empty".into());
+    }
+    let relative = Path::new(name);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(format!(
+            "fixture path `{name}` must stay inside {}",
+            dir.display()
+        ));
+    }
+    let root =
+        std::fs::canonicalize(dir).map_err(|e| format!("fixture dir {}: {e}", dir.display()))?;
+    let joined = dir.join(relative);
+    let path =
+        std::fs::canonicalize(&joined).map_err(|e| format!("fixture {}: {e}", joined.display()))?;
+    if !path.starts_with(&root) {
+        return Err(format!("fixture path `{name}` escapes {}", dir.display()));
+    }
+    Ok(path)
 }
 
 #[derive(Debug, Deserialize)]
@@ -576,6 +622,7 @@ struct Facts {
 
 fn load(root: &Path, only: &[String]) -> Result<Vec<Scenario>, String> {
     let mut scenarios = Vec::new();
+    let mut seen = HashSet::new();
     let entries = std::fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
     for entry in entries {
         let dir = entry.map_err(|e| e.to_string())?.path();
@@ -587,11 +634,22 @@ fn load(root: &Path, only: &[String]) -> Result<Vec<Scenario>, String> {
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let mut scenario: Scenario =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        if scenario.id.trim().is_empty() {
+            return Err(format!("{}: the scenario id is empty", file.display()));
+        }
         if scenario.id.contains('/') {
             return Err(format!(
                 "{}: the scenario id `{}` must not contain '/'",
                 file.display(),
                 scenario.id
+            ));
+        }
+        if !seen.insert(scenario.id.clone()) {
+            return Err(format!(
+                "{}: duplicate scenario id `{}` under {}",
+                file.display(),
+                scenario.id,
+                root.display()
             ));
         }
         if !only.is_empty() && !only.contains(&scenario.id) {
@@ -672,11 +730,15 @@ impl Options {
                 "--arms" => {
                     let mut parsed = Vec::new();
                     for arm in value()?.split(',') {
-                        parsed.push(match arm.trim() {
+                        let arm = match arm.trim() {
                             "raw" => Arm::Raw,
                             "compiled" => Arm::Compiled,
                             other => return Err(format!("unknown arm `{other}`")),
-                        });
+                        };
+                        if parsed.contains(&arm) {
+                            return Err(format!("duplicate arm `{}`", arm.label()));
+                        }
+                        parsed.push(arm);
                     }
                     arms = Some(parsed);
                 }
@@ -695,8 +757,20 @@ impl Options {
                     .ok_or_else(|| format!("{} needs a --model", crate::label(choice)))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut seen = HashSet::new();
+        for (choice, model) in &models {
+            if !seen.insert((crate::label(*choice), model.clone())) {
+                return Err(format!(
+                    "duplicate --agent/--model pair: {} {model}",
+                    crate::label(*choice)
+                ));
+            }
+        }
         let judge = judge.unwrap_or(models[0].0);
         let judge_model = judge_model.ok_or("--judge-model is required")?;
+        if models.iter().any(|(_, model)| model == &judge_model) {
+            return Err("--judge-model must differ from every answer model".into());
+        }
         Ok(Self {
             tree,
             models,
@@ -717,6 +791,22 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn write_scenario(dir: &Path, id: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("scenario.json"),
+            format!(
+                r#"{{
+                    "id": "{id}", "title": "t", "question": "q",
+                    "raw": {{"app": "a", "title": "t", "screenshot": "screen.jpg"}},
+                    "compiled": [],
+                    "judge": {{"required_facts": []}}
+                }}"#
+            ),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -828,21 +918,62 @@ mod tests {
     fn a_scenario_id_with_a_slash_is_rejected() {
         let dir = std::env::temp_dir().join(format!("tweakie-eval-slash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let case_dir = dir.join("web-long");
-        std::fs::create_dir_all(&case_dir).unwrap();
-        std::fs::write(
-            case_dir.join("scenario.json"),
-            r#"{
-                "id": "web/long-page", "title": "t", "question": "q",
-                "raw": {"app": "a", "title": "t", "screenshot": "screen.jpg"},
-                "compiled": [],
-                "judge": {"required_facts": []}
-            }"#,
-        )
-        .unwrap();
+        write_scenario(&dir.join("web-long"), "web/long-page");
         let err = load(&dir, &[]).unwrap_err();
         assert!(err.contains("must not contain '/'"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn duplicate_scenario_ids_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("tweakie-eval-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_scenario(&dir.join("one"), "same-id");
+        write_scenario(&dir.join("two"), "same-id");
+        let err = load(&dir, &[]).unwrap_err();
+        assert!(err.contains("duplicate scenario id"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fixture_paths_stay_inside_the_scenario_directory() {
+        let root = std::env::temp_dir().join(format!("tweakie-eval-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let case_dir = root.join("case");
+        std::fs::create_dir_all(&case_dir).unwrap();
+        std::fs::write(case_dir.join("screen.jpg"), b"jpeg").unwrap();
+        std::fs::write(root.join("secret.txt"), b"secret").unwrap();
+        assert!(safe_fixture_path(&case_dir, "screen.jpg").is_ok());
+        assert!(safe_fixture_path(&case_dir, "../secret.txt").is_err());
+        assert!(
+            safe_fixture_path(&case_dir, &root.join("secret.txt").to_string_lossy()).is_err(),
+            "an absolute path is rejected"
+        );
+        assert!(safe_fixture_path(&case_dir, "").is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn duplicate_models_arms_and_the_judge_model_are_rejected() {
+        assert!(
+            Options::parse(&args(
+                "--agent anthropic-api --model a --agent anthropic-api --model a \
+                 --judge-model j"
+            ))
+            .is_err(),
+            "the same backend/model twice duplicates every cell"
+        );
+        assert!(
+            Options::parse(&args("--agent anthropic-api --model a --judge-model a")).is_err(),
+            "the judge must be a third model"
+        );
+        assert!(
+            Options::parse(&args(
+                "--agent anthropic-api --model a --judge-model j --arms raw,raw"
+            ))
+            .is_err(),
+            "a repeated arm duplicates every cell"
+        );
     }
 
     #[test]
