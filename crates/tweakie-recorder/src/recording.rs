@@ -392,6 +392,9 @@ impl Recording {
         // its name and input never entered the buffer (#164).
         let hold = check_pause(&*self.driver, &self.buffer, now);
         let b = lock(&self.buffer);
+        // Nothing stamped before the last clear leaves, even when the loop pushed it after the
+        // clear: a focus read that began earlier may name an app that is now excluded.
+        let cutoff = cutoff.max(b.active_since);
         let mut issues: Vec<Issue> = b.notes.iter().map(|(_, i)| i.clone()).collect();
         if let Some(reason) = b.paused {
             issues.push(pause::issue(reason));
@@ -551,6 +554,8 @@ impl Recording {
         // of it leaves; a tail obeys the same privacy rules as the buffer.
         let hold = check_pause(&*self.driver, &self.buffer, now);
         let b = lock(&self.buffer);
+        // The same cutoff as a snapshot: a late push stamped before the last clear stays out.
+        let from = left_at.max(b.active_since);
         issues.extend(b.notes.iter().map(|(_, issue)| issue.clone()));
         if let Some(reason) = b.paused {
             issues.push(pause::issue(reason));
@@ -579,7 +584,7 @@ impl Recording {
             Some(display) => {
                 let all: Vec<Frame> = b
                     .frames
-                    .since(left_at)
+                    .since(from)
                     .into_iter()
                     .filter(|frame| frame.display == display.0)
                     .collect();
@@ -608,7 +613,7 @@ impl Recording {
                 // than one, the returned display is unknown: attach nothing.
                 let all: Vec<Frame> = b
                     .frames
-                    .since(left_at)
+                    .since(from)
                     .into_iter()
                     .filter(|frame| frame.at >= left_at)
                     .collect();
@@ -631,7 +636,7 @@ impl Recording {
                             && tail_saw_unchanged(&b, tail_capture.as_ref(), display) =>
                     {
                         b.frames
-                            .since(left_at)
+                            .since(from)
                             .into_iter()
                             .rfind(|frame| frame.display == display)
                             .into_iter()
@@ -647,7 +652,7 @@ impl Recording {
             left_at,
             returned_to,
             frames,
-            events: b.events.since(left_at),
+            events: b.events.since(from),
             issues,
         }
     }

@@ -516,9 +516,12 @@ mod tests {
         r.set_denied_apps(vec![" bank ".into()]);
         let clip = r.snapshot(window());
         assert!(
-            clip.frames.iter().all(|frame| frame.at >= cleared_at)
-                && clip.events.iter().all(|event| event.at >= cleared_at),
-            "nothing from before the list change survives"
+            clip.frames.iter().all(|frame| frame.at >= cleared_at),
+            "a frame from before the list change survived"
+        );
+        assert!(
+            clip.events.iter().all(|event| event.at >= cleared_at),
+            "an event from before the list change survived"
         );
         // Recording resumes: exclusion is not a pause.
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
