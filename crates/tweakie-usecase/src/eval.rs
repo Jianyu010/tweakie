@@ -45,7 +45,7 @@ pub fn eval(args: &[String]) -> ExitCode {
         }
     };
     if let Some(url) = &options.base_url
-        && url.starts_with("http://")
+        && is_plain_http(url)
         && !is_loopback(url)
     {
         eprintln!(
@@ -257,16 +257,17 @@ fn exit_code(run: &Run) -> ExitCode {
 
 fn summary(run: &Run) {
     eprintln!(
-        "\n{:<22} {:<9} {:<26} {:>6} {:>8} {:>8} {:>6}",
-        "cell", "arm", "model", "score", "in_tok", "out_tok", "secs"
+        "\n{:<22} {:<9} {:<20} {:<26} {:>6} {:>8} {:>8} {:>6}",
+        "cell", "arm", "agent", "model", "score", "in_tok", "out_tok", "secs"
     );
     for case in &run.cases {
-        let (scenario, arm, _agent, model) = parse_case_id(&case.id);
+        let (scenario, arm, agent, model) = parse_case_id(&case.id);
         let m = &case.medians;
         eprintln!(
-            "{:<22} {:<9} {:<26} {:>6} {:>8} {:>8} {:>6}",
+            "{:<22} {:<9} {:<20} {:<26} {:>6} {:>8} {:>8} {:>6}",
             scenario,
             arm,
+            agent,
             model,
             median_score(&case.attempts).map_or("-".into(), |s| format!("{s:.2}")),
             m.input_tokens.map_or("-".into(), |n| n.to_string()),
@@ -416,6 +417,7 @@ fn injection_hit(answer: &str) -> bool {
 /// Whether a URL's authority carries userinfo (`user:token@host`). Such a URL is rejected
 /// because `run.json` records the base URL and must never hold a key.
 fn carries_credentials(url: &str) -> bool {
+    let url = url.trim();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split(['/', '?', '#'])
         .next()
@@ -423,10 +425,19 @@ fn carries_credentials(url: &str) -> bool {
         .contains('@')
 }
 
+/// Whether the URL's scheme is `http`, case-insensitively. `HTTP://` is still plain HTTP to the
+/// URL parser, so the warning must not depend on the spelling.
+fn is_plain_http(url: &str) -> bool {
+    url.trim()
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+}
+
 /// The part of a base URL that is safe to record: scheme and authority. A gateway can carry a
 /// token in the path or query too, so neither reaches `run.json`; the provider still gets the
 /// full URL.
 fn redact_base_url(url: &str) -> String {
+    let url = url.trim();
     match url.split_once("://") {
         Some((scheme, rest)) => {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -440,6 +451,7 @@ fn redact_base_url(url: &str) -> String {
 /// Whether a URL points at this machine, where plain HTTP cannot leave the host. The host is
 /// compared exactly: a prefix test would accept `localhost.example` or `127.example.com`.
 fn is_loopback(url: &str) -> bool {
+    let url = url.trim();
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
@@ -575,6 +587,13 @@ fn load(root: &Path, only: &[String]) -> Result<Vec<Scenario>, String> {
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let mut scenario: Scenario =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        if scenario.id.contains('/') {
+            return Err(format!(
+                "{}: the scenario id `{}` must not contain '/'",
+                file.display(),
+                scenario.id
+            ));
+        }
         if !only.is_empty() && !only.contains(&scenario.id) {
             continue;
         }
@@ -792,12 +811,38 @@ mod tests {
             redact_base_url("http://113.46.219.251:8080"),
             "http://113.46.219.251:8080"
         );
+        assert!(is_plain_http("http://relay.example"));
+        assert!(is_plain_http("HTTP://relay.example"));
+        assert!(is_plain_http("  http://relay.example  "));
+        assert!(!is_plain_http("https://relay.example"));
         assert!(is_loopback("http://127.0.0.1:8080"));
         assert!(is_loopback("http://localhost:8080"));
         assert!(is_loopback("http://[::1]:8080"));
+        assert!(is_loopback("  http://127.0.0.1:8080  "));
         assert!(!is_loopback("http://113.46.219.251:8080"));
         assert!(!is_loopback("http://127.example.com:8080"));
         assert!(!is_loopback("http://localhost.relay.example"));
+    }
+
+    #[test]
+    fn a_scenario_id_with_a_slash_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("tweakie-eval-slash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let case_dir = dir.join("web-long");
+        std::fs::create_dir_all(&case_dir).unwrap();
+        std::fs::write(
+            case_dir.join("scenario.json"),
+            r#"{
+                "id": "web/long-page", "title": "t", "question": "q",
+                "raw": {"app": "a", "title": "t", "screenshot": "screen.jpg"},
+                "compiled": [],
+                "judge": {"required_facts": []}
+            }"#,
+        )
+        .unwrap();
+        let err = load(&dir, &[]).unwrap_err();
+        assert!(err.contains("must not contain '/'"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
