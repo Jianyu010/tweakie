@@ -488,6 +488,61 @@ mod tests {
     }
 
     #[test]
+    fn returning_from_an_excluded_app_keeps_the_safe_stretch_before_it() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.start();
+        // A frame and a named focus event from the allowed app.
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            !clip.frames.is_empty()
+                && clip.events.iter().any(|e| {
+                    matches!(&e.kind,
+                        AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Mail")
+                })
+        }));
+        let before_visit = SystemTime::now();
+
+        driver.switch_to("Bank", "com.bank.app");
+        // Recording goes on inside the excluded app; a changed picture shows a frame from the
+        // visit is in the buffer too.
+        driver.picture.store(1, Ordering::Relaxed);
+        assert!(eventually(|| {
+            let clip = r.snapshot(window());
+            clip.frames.len() >= 2
+                && clip
+                    .events
+                    .iter()
+                    .any(|e| matches!(&e.kind, AttentionEventKind::FocusChanged { app: None, .. }))
+        }));
+
+        driver.switch_to("Mail", "com.apple.mail");
+        assert!(eventually(|| {
+            r.snapshot(window()).events.iter().any(|e| {
+                e.at > before_visit
+                    && matches!(&e.kind,
+                        AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Mail")
+            })
+        }));
+
+        // Coming back does not throw the safe stretch away: those frames and events never showed
+        // the excluded app, and the clip inside the visit still had them (#164).
+        let clip = r.snapshot(window());
+        assert!(
+            clip.frames.iter().any(|f| f.at < before_visit),
+            "the screen from before the visit is still in the clip"
+        );
+        assert!(
+            clip.events.iter().any(|e| e.at < before_visit
+                && matches!(&e.kind,
+                    AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Mail")),
+            "the focus event from before the visit is still in the clip"
+        );
+    }
+
+    #[test]
     fn a_windows_executable_path_keeps_an_app_out() {
         // Windows has no bundle id: the driver supplies the executable path. Match it like any
         // other stable id, ignoring case, so a hand-typed path still excludes the app.

@@ -91,9 +91,14 @@ struct Buffer {
     /// the screen did not change.
     tail_displays: Vec<(u64, u64, bool)>,
     /// Input from before this moment is dropped: it is when recording started or last came back
-    /// from a pause, from not knowing, or from Tweakie being in front. A click the driver
-    /// reports late can then never land in a stretch that was not being recorded.
+    /// from a pause, from not knowing, an excluded app, or Tweakie being in front. A click the
+    /// driver reports late can then never land in a stretch that was not being recorded.
     active_since: SystemTime,
+    /// When the buffer was last cleared. Frames and events stamped before it never leave the
+    /// buffer even when the loop pushed them after the clear, since a focus read that began
+    /// earlier may name an app that is now excluded. Unlike `active_since`, leaving an excluded
+    /// app does not move it: the safe stretch from before the visit stays in the clip (#164).
+    cleared_at: SystemTime,
     /// Between `start` and `stop`. A callback the driver was already running when recording
     /// stopped checks it, so it cannot refill the buffer `stop` just cleared.
     recording: bool,
@@ -115,6 +120,7 @@ impl Buffer {
             attached: Vec::new(),
             tail_displays: Vec::new(),
             active_since: SystemTime::UNIX_EPOCH,
+            cleared_at: SystemTime::UNIX_EPOCH,
             recording: false,
             notes: Vec::new(),
         }
@@ -123,6 +129,7 @@ impl Buffer {
     fn clear(&mut self) {
         self.frames.clear();
         self.events.clear();
+        self.cleared_at = SystemTime::now();
     }
 
     /// Whether input may be recorded right now. An excluded app in front does not stop it: the
@@ -394,7 +401,7 @@ impl Recording {
         let b = lock(&self.buffer);
         // Nothing stamped before the last clear leaves, even when the loop pushed it after the
         // clear: a focus read that began earlier may name an app that is now excluded.
-        let cutoff = cutoff.max(b.active_since);
+        let cutoff = cutoff.max(b.cleared_at);
         let mut issues: Vec<Issue> = b.notes.iter().map(|(_, i)| i.clone()).collect();
         if let Some(reason) = b.paused {
             issues.push(pause::issue(reason));
@@ -555,7 +562,7 @@ impl Recording {
         let hold = check_pause(&*self.driver, &self.buffer, now);
         let b = lock(&self.buffer);
         // The same cutoff as a snapshot: a late push stamped before the last clear stays out.
-        let from = left_at.max(b.active_since);
+        let from = left_at.max(b.cleared_at);
         issues.extend(b.notes.iter().map(|(_, issue)| issue.clone()));
         if let Some(reason) = b.paused {
             issues.push(pause::issue(reason));
