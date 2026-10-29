@@ -548,7 +548,7 @@ impl Scenario {
     /// the raw arm. A read error is an error, never a hash over whatever happened to be readable.
     fn hash(&self, arms: &[Arm]) -> Result<String, String> {
         let mut hasher = Sha256::new();
-        let mut files = vec![self.dir.join("scenario.json")];
+        let mut files = vec![safe_fixture_path(&self.dir, "scenario.json")?];
         if arms.contains(&Arm::Raw) {
             files.push(self.screenshot_path()?);
         }
@@ -626,10 +626,12 @@ fn load(root: &Path, only: &[String]) -> Result<Vec<Scenario>, String> {
     let entries = std::fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
     for entry in entries {
         let dir = entry.map_err(|e| e.to_string())?.path();
-        let file = dir.join("scenario.json");
-        if !file.is_file() {
+        let candidate = dir.join("scenario.json");
+        if !candidate.is_file() {
             continue;
         }
+        let file = safe_fixture_path(&dir, "scenario.json")
+            .map_err(|e| format!("{}: {e}", candidate.display()))?;
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let mut scenario: Scenario =
