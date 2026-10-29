@@ -118,8 +118,7 @@ pub fn capture_context_traced(
         && identified
     {
         // The position belongs to the excluded app's window, so it is not model text. The
-        // screenshot below still uses its display; masking that app out of the image is the
-        // next slice of #164.
+        // screenshot below still uses its display, and the driver masks that app's pixels.
         packet.cursor_in_screenshot = Some((c.x, c.y));
     }
     if screen_off {
@@ -501,7 +500,7 @@ mod tests {
         assert_eq!(p.url, None);
         assert_eq!(p.selected_text, None);
         assert_eq!(p.cursor_in_screenshot, None);
-        // The image is still captured; the excluded window is masked in the next slice of #164.
+        // The image is still captured; the driver masks the excluded window.
         assert_eq!(p.screenshot_jpeg, Some(vec![0xFF, 0xD8]));
         assert!(
             p.capture_issues
