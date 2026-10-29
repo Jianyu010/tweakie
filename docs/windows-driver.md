@@ -96,7 +96,9 @@ to start from.
      and names the element under a click through its own UI Automation worker (`ElementFromPoint`,
      password-field names withheld, 80-character cap), so a slow app clicked during recording
      cannot block the ask flow's worker. The hook records the window under the point
-     (`WindowFromPoint`), so every event names the app it belonged to when it happened, with a UWP
+     (`WindowFromPoint`) and its owner process (`GetWindowThreadProcessId`), so every event names
+     the app it belonged to when it happened — a click that closes its own window (a menu item, a
+     dialog button) still names its app from that pid — with a UWP
      frame host resolved to its hosted app (#164): a hit-test that finishes after the user
      switched back cannot move an excluded app's click into the app they returned to. The
      hit-test likewise names a click only when the element under the point still belongs to that
