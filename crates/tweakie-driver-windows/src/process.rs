@@ -199,16 +199,20 @@ unsafe extern "system" fn find_running(window: HWND, param: LPARAM) -> BOOL {
         return TRUE;
     }
     let id = path.to_string_lossy().into_owned();
-    let label = display_name(&path).unwrap_or_else(|| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&id)
-            .to_owned()
-    });
-    let entry = search.apps.entry(id.clone()).or_insert_with(|| RunningApp {
-        id,
-        label,
-        windows: Some(0),
+    // The display name (a registry lookup) is read only when the app is first seen, not again
+    // for each of its windows.
+    let entry = search.apps.entry(id.clone()).or_insert_with(|| {
+        let label = display_name(&path).unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&id)
+                .to_owned()
+        });
+        RunningApp {
+            id: id.clone(),
+            label,
+            windows: Some(0),
+        }
     });
     entry.windows = Some(entry.windows.unwrap_or(0) + 1);
     TRUE

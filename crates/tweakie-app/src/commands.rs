@@ -8,7 +8,9 @@ use tweakie_agent_bridge::api::{AgentChoice, AgentError, ClaudeCodeProvider, Mod
 use tweakie_driver::{Permission, PermissionState};
 use tweakie_runtime::api::{Cancel, PanelState};
 
-use crate::settings::{ExcludedApp, HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS};
+use crate::settings::{
+    ExcludedApp, HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS, drop_path_id, looks_like_path,
+};
 use crate::{App, PANEL, PANEL_WIDTH, lock};
 
 // ---- panel ---------------------------------------------------------------------------------
@@ -490,12 +492,6 @@ pub fn running_apps(state: State<'_, App>) -> Result<Vec<RunningAppRow>, String>
         })
 }
 
-/// Whether an id is a file path (macOS sorted path fallback, Windows executable path), which can
-/// be checked for existence, rather than a bundle id.
-fn looks_like_path(id: &str) -> bool {
-    id.contains(['/', '\\'])
-}
-
 /// Path ids that no longer exist. Such an entry can never match an app, so Settings says so.
 fn stale_apps(apps: &[ExcludedApp]) -> Vec<String> {
     apps.iter()
@@ -516,8 +512,8 @@ pub struct DeniedAppsState {
 
 /// Replaces the apps kept out of model-bound context (#164). Entries are trimmed, empty ones
 /// dropped and duplicates (ignoring case, by id or legacy name) removed. Saved and applied at
-/// once, even while recording. Returns what is now saved, after any legacy name was tied to a
-/// running app, so the page shows the stable ids it will match by.
+/// once, even while recording. Returns what is now saved, after any legacy entry whose text is
+/// a running app's id was tied to it, so the page shows the stable ids it will match by.
 #[tauri::command]
 pub fn set_denied_apps(
     state: State<'_, App>,
@@ -545,13 +541,15 @@ pub fn set_denied_apps(
 
 /// Trims, drops blanks, removes case-insensitive duplicates and then enforces the caps. Filtering
 /// comes first so blanks or duplicates cannot use up the entry cap; an entry that cannot be kept
-/// is an error, never silently dropped, since the app would keep being recorded.
+/// is an error, never silently dropped, since the app would keep being recorded. A path id where
+/// paths are not stable ids (macOS) becomes text (#164).
 fn normalize_denied_apps(
     apps: Vec<ExcludedApp>,
     previous: &[ExcludedApp],
 ) -> Result<Vec<ExcludedApp>, String> {
     let mut out: Vec<ExcludedApp> = Vec::new();
     for app in apps {
+        let app = drop_path_id(app, cfg!(target_os = "windows"));
         let id = app
             .id
             .as_deref()

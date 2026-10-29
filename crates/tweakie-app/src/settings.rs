@@ -110,6 +110,7 @@ impl Settings {
 fn clean_denied_apps(apps: Vec<ExcludedApp>) -> Vec<ExcludedApp> {
     let mut out: Vec<ExcludedApp> = Vec::new();
     for app in apps {
+        let app = drop_path_id(app, cfg!(target_os = "windows"));
         let id = app
             .id
             .as_deref()
@@ -137,9 +138,32 @@ fn clean_denied_apps(apps: Vec<ExcludedApp>) -> Vec<ExcludedApp> {
     out
 }
 
-/// Resolves legacy entries to a stable id when exactly one running app matches by name or id,
-/// then drops entries that now name the same app. Ambiguous or unknown text stays as it is, and
-/// Settings flags it. Returns whether anything changed, so the caller can save.
+/// Whether an id is a file path (the Windows executable path) rather than a bundle id; such an
+/// id can be checked for existence.
+pub(crate) fn looks_like_path(id: &str) -> bool {
+    id.contains(['/', '\\'])
+}
+
+/// Windows keys an app by its executable path, so a path id is a stable id there. Elsewhere the
+/// stable id is the bundle id and a path can never match an app, so the id is dropped: the
+/// entry stays as text, which Settings flags, until the app is picked (#164). A path is kept as
+/// the text when there is no label, so the entry is never silently emptied.
+pub(crate) fn drop_path_id(mut app: ExcludedApp, ids_are_paths: bool) -> ExcludedApp {
+    if !ids_are_paths
+        && let Some(path) = app.id.take_if(|id| looks_like_path(id))
+        && app.label.trim().is_empty()
+    {
+        app.label = path;
+    }
+    app
+}
+
+/// Resolves a legacy entry when its text is exactly one running app's id, then drops entries
+/// that now name the same app. A name alone never rewrites the entry: display names are not
+/// unique across apps, and rebinding on one could move the exclusion to a different app than
+/// the one the user named, so name text stays a name (matched by name, flagged by Settings).
+/// Ambiguous or unknown text stays as it is. Returns whether anything changed, so the caller
+/// can save.
 pub fn resolve_legacy_apps(apps: &mut Vec<ExcludedApp>, running: &[RunningApp]) -> bool {
     let mut changed = false;
     for app in apps.iter_mut().filter(|app| app.is_legacy()) {
@@ -147,9 +171,9 @@ pub fn resolve_legacy_apps(apps: &mut Vec<ExcludedApp>, running: &[RunningApp]) 
         if text.is_empty() {
             continue;
         }
-        let mut matches = running.iter().filter(|candidate| {
-            candidate.label.to_lowercase() == text || candidate.id.to_lowercase() == text
-        });
+        let mut matches = running
+            .iter()
+            .filter(|candidate| candidate.id.to_lowercase() == text);
         if let Some(found) = matches.next()
             && matches.next().is_none()
         {
@@ -158,8 +182,8 @@ pub fn resolve_legacy_apps(apps: &mut Vec<ExcludedApp>, running: &[RunningApp]) 
             changed = true;
         }
     }
-    // A name entry and a picked entry can resolve to the same app; one key is enough, and the
-    // first is kept (it carries the oldest label).
+    // A text entry that is an id and a picked entry can name the same app; one key is enough,
+    // and the first is kept (it carries the oldest label).
     let mut kept: Vec<String> = Vec::with_capacity(apps.len());
     let before = apps.len();
     apps.retain(|app| {
@@ -352,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_name_resolves_only_when_one_running_app_matches() {
+    fn a_legacy_text_resolves_only_when_it_is_one_running_apps_id() {
         let running = [
             RunningApp {
                 id: "com.apple.mail".into(),
@@ -370,19 +394,29 @@ mod tests {
                 windows: Some(1),
             },
         ];
-        let mut apps = vec![legacy(" mail "), legacy("Notes"), legacy("Gone")];
+        let mut apps = vec![
+            legacy(" mail "),
+            legacy("com.apple.mail"),
+            legacy("Notes"),
+            legacy("Gone"),
+        ];
         assert!(resolve_legacy_apps(&mut apps, &running));
-        assert_eq!(apps[0].id.as_deref(), Some("com.apple.mail"));
-        assert_eq!(apps[0].label, "Mail");
-        assert!(apps[1].is_legacy(), "two running apps match: keep the name");
-        assert!(apps[2].is_legacy(), "nothing matches: keep the name");
+        assert!(
+            apps[0].is_legacy(),
+            "a name that matches one running app's label stays a name: display names are not \
+             unique, and rebinding on one could move the exclusion to another app"
+        );
+        assert_eq!(apps[1].id.as_deref(), Some("com.apple.mail"));
+        assert_eq!(apps[1].label, "Mail");
+        assert!(apps[2].is_legacy(), "a name never rebinds, matched or not");
+        assert!(apps[3].is_legacy(), "nothing matches: keep the text");
 
         // A list with nothing left to resolve reports no change, so it is not saved again.
         assert!(!resolve_legacy_apps(&mut apps, &running));
     }
 
     #[test]
-    fn a_name_entry_and_a_picked_entry_for_the_same_app_collapse() {
+    fn a_text_entry_and_a_picked_entry_for_the_same_id_collapse() {
         let running = [RunningApp {
             id: "com.apple.mail".into(),
             label: "Mail".into(),
@@ -392,9 +426,52 @@ mod tests {
             id: Some("com.apple.mail".into()),
             label: "Mail".into(),
         };
-        let mut apps = vec![legacy("Mail"), picked.clone()];
+        let mut apps = vec![legacy("com.apple.mail"), picked.clone()];
         assert!(resolve_legacy_apps(&mut apps, &running));
         assert_eq!(apps, [picked], "one key for one app");
+    }
+
+    #[test]
+    fn a_path_id_where_paths_are_not_ids_becomes_text() {
+        let converted = drop_path_id(
+            ExcludedApp {
+                id: Some("/Applications/Mail.app/Contents/MacOS/Mail".into()),
+                label: String::new(),
+            },
+            false,
+        );
+        assert!(
+            converted.is_legacy(),
+            "a path can never match a bundle id: keep it as visible, flagged text"
+        );
+        assert_eq!(
+            converted.label,
+            "/Applications/Mail.app/Contents/MacOS/Mail"
+        );
+        assert_eq!(
+            drop_path_id(
+                ExcludedApp {
+                    id: Some("C:\\Apps\\bank.exe".into()),
+                    label: "Bank".into(),
+                },
+                false,
+            ),
+            legacy("Bank"),
+            "the label stays the text; the unmatchable id is dropped"
+        );
+        assert_eq!(
+            drop_path_id(
+                ExcludedApp {
+                    id: Some("C:\\Apps\\bank.exe".into()),
+                    label: "Bank".into(),
+                },
+                true,
+            )
+            .id
+            .as_deref(),
+            Some("C:\\Apps\\bank.exe"),
+            "Windows keys apps by their executable path: the id stays"
+        );
     }
 
     #[test]

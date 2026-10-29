@@ -241,7 +241,7 @@ function renderRunningApps(apps) {
     const windows = app.windows == null
       ? ""
       : ` · ${app.windows} window${app.windows === 1 ? "" : "s"}`;
-    const already = excluded.has(app.id.toLowerCase());
+    const already = excluded.has(app.id.toLowerCase()) || excluded.has(app.label.toLowerCase());
     option.disabled = already;
     option.textContent = `${app.label} — ${app.id}${windows}${already ? " (excluded)" : ""}`;
     return option;
@@ -289,7 +289,10 @@ async function saveDeniedApps(apps, submitted = "") {
   if (savingDeniedApps) return;
   savingDeniedApps = true;
   const add = /** @type {HTMLButtonElement} */ ($("denied-app-add"));
+  const pick = /** @type {HTMLButtonElement} */ ($("running-app-add"));
   add.disabled = true;
+  pick.disabled = true;
+  runningAppsSelect.disabled = true;
   for (const button of document.querySelectorAll("#denied-apps button")) {
     /** @type {HTMLButtonElement} */ (button).disabled = true;
   }
@@ -307,6 +310,8 @@ async function saveDeniedApps(apps, submitted = "") {
   } finally {
     savingDeniedApps = false;
     add.disabled = false;
+    pick.disabled = false;
+    runningAppsSelect.disabled = false;
     for (const button of document.querySelectorAll("#denied-apps button")) {
       /** @type {HTMLButtonElement} */ (button).disabled = false;
     }

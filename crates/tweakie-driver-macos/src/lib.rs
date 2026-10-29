@@ -211,15 +211,10 @@ impl OsDriver for MacDriver {
                 {
                     continue;
                 }
-                let id = app
-                    .bundleIdentifier()
-                    .map(|value| value.to_string())
-                    .or_else(|| {
-                        app.executableURL()
-                            .and_then(|url| url.path())
-                            .map(|path| path.to_string())
-                    });
-                let Some(id) = id else {
+                // The stable id on macOS is the bundle id; an app without one is not offered
+                // for the picker, since a path id would never match `focused_app`, which
+                // reports bundle ids (#164).
+                let Some(id) = app.bundleIdentifier().map(|value| value.to_string()) else {
                     continue;
                 };
                 if out.iter().any(|seen| seen.id == id) {
