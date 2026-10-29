@@ -2,9 +2,11 @@
 //! check (Secure Input, screen lock).
 //!
 //! One CGEventTap serves every watcher. It runs on its own thread with its own run loop and only
-//! forwards raw points: the tap is disabled by the system if its callback is slow, so the AX
-//! hit-test that names the element under a click runs on a second worker thread. Key events are
-//! never in the tap's mask.
+//! forwards raw points and the window the event belongs to — for a click also that window's
+//! owner process, read next to the window number so a menu torn down by the click still names
+//! its app (#164). The tap is disabled by the system if its callback is slow, so the AX hit-test
+//! that names the element under a click runs on a second worker thread, and only names it when
+//! the element is still the click's own app's (#164). Key events are never in the tap's mask.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -14,15 +16,19 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFString, CFType,
-    kCFRunLoopCommonModes,
+    CFBoolean, CFDictionary, CFMachPort, CFNumber, CFNumberType, CFRetained, CFRunLoop, CFString,
+    CFType, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventTapProxy, CGEventType, CGSessionCopyCurrentDictionary,
+    CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventTapProxy, CGEventType, CGSessionCopyCurrentDictionary, CGWindowListCopyWindowInfo,
+    CGWindowListOption, kCGWindowOwnerPID,
 };
-use tweakie_driver::{DriverError, InputEvent, InputEventCallback, PauseReason, Result, WatchId};
+use tweakie_driver::{
+    AppRef, DriverError, InputEvent, InputEventCallback, PauseReason, Result, WatchId,
+};
 
 use crate::{ax, screen};
 
@@ -39,10 +45,22 @@ unsafe extern "C" {
 }
 
 /// What the tap thread hands to the worker: a point in global display coordinates, or a scroll,
-/// stamped when the tap saw it.
+/// stamped when the tap saw it, with the window under the pointer at that moment. A click also
+/// carries that window's owner pid, read in the tap: the window can be torn down before the
+/// worker runs (a menu closes on the click), and the app it belonged to must survive that.
 enum Raw {
-    Click { at: SystemTime, x: f64, y: f64 },
-    Scroll { at: SystemTime, x: f64, y: f64 },
+    Click {
+        at: SystemTime,
+        x: f64,
+        y: f64,
+        pid: Option<u32>,
+    },
+    Scroll {
+        at: SystemTime,
+        x: f64,
+        y: f64,
+        window: Option<u32>,
+    },
 }
 
 struct Watchers {
@@ -194,20 +212,28 @@ unsafe extern "C-unwind" fn callback(
         }
         CGEventType::ScrollWheel => {
             // SAFETY: the system passes a valid event for the duration of the callback.
-            let point = CGEvent::location(Some(unsafe { event.as_ref() }));
+            let event = unsafe { event.as_ref() };
+            let point = CGEvent::location(Some(event));
             let _ = tx.try_send(Raw::Scroll {
                 at: SystemTime::now(),
                 x: point.x,
                 y: point.y,
+                window: window_under(event),
             });
         }
         _ => {
             // SAFETY: the system passes a valid event for the duration of the callback.
-            let point = CGEvent::location(Some(unsafe { event.as_ref() }));
+            let event = unsafe { event.as_ref() };
+            let point = CGEvent::location(Some(event));
+            let window = window_under(event);
+            // One window-server lookup per click; scrolls stay on the worker, since they arrive
+            // at display rate and the tap must stay fast.
+            let pid = window.and_then(window_pid);
             let _ = tx.try_send(Raw::Click {
                 at: SystemTime::now(),
                 x: point.x,
                 y: point.y,
+                pid,
             });
         }
     }
@@ -233,20 +259,25 @@ fn run_worker(rx: Receiver<Raw>) {
             continue;
         }
         let event = match raw {
-            Raw::Scroll { at, x, y } => {
+            Raw::Scroll { at, x, y, window } => {
                 if last_scroll.is_some_and(|t| t.elapsed() < SCROLL_INTERVAL) {
                     continue;
                 }
                 let (display, _, _) = screen::normalize(x, y);
                 last_scroll = Some(Instant::now());
-                InputEvent::Scroll { at, display }
+                InputEvent::Scroll {
+                    at,
+                    display,
+                    app: window.and_then(window_pid).and_then(event_app),
+                }
             }
-            Raw::Click { at, x, y } => {
+            Raw::Click { at, x, y, pid } => {
                 let (display, fx, fy) = screen::normalize(x, y);
-                let element = if ax::trusted() {
-                    ax::element_at(x, y).ok().flatten()
-                } else {
-                    None
+                let app = pid.and_then(event_app);
+                // The AX hit-test runs after the tap: only the click's own app may name it (#164).
+                let element = match app.as_ref().and_then(|app| app.pid) {
+                    Some(pid) if ax::trusted() => ax::element_at(x, y, pid).ok().flatten(),
+                    _ => None,
                 };
                 InputEvent::Click {
                     at,
@@ -254,6 +285,7 @@ fn run_worker(rx: Receiver<Raw>) {
                     x: fx,
                     y: fy,
                     element,
+                    app,
                 }
             }
         };
@@ -261,6 +293,54 @@ fn run_worker(rx: Receiver<Raw>) {
             cb(event.clone());
         }
     }
+}
+
+/// The window number under the pointer when the event happened. Read in the tap itself, because
+/// the window under the pointer can change before the worker runs (#164). The window that can
+/// handle the event comes first: a click-through overlay or tooltip under the point is not where
+/// the click goes.
+fn window_under(event: &CGEvent) -> Option<u32> {
+    [
+        CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+        CGEventField::MouseEventWindowUnderMousePointer,
+    ]
+    .into_iter()
+    .find_map(|field| {
+        let window = CGEvent::integer_value_field(Some(event), field);
+        u32::try_from(window).ok().filter(|window| *window != 0)
+    })
+}
+
+/// The app a click or scroll belonged to: the process that owned the window under the pointer
+/// when it happened, resolved from the pid the tap read next to the window number. `None` when
+/// it cannot be named, which the Recorder treats as excluded while a list exists (#164).
+fn event_app(pid: u32) -> Option<AppRef> {
+    let app =
+        NSRunningApplication::runningApplicationWithProcessIdentifier(i32::try_from(pid).ok()?)?;
+    Some(AppRef {
+        id: app.bundleIdentifier().map(|id| id.to_string()),
+        name: app.localizedName().map(|name| name.to_string()),
+        pid: Some(pid),
+    })
+}
+
+/// The process that owned a window number, from the window server's description of it.
+fn window_pid(window: u32) -> Option<u32> {
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, window)?;
+    if list.is_empty() {
+        return None;
+    }
+    // SAFETY: the window server describes a window with a dictionary whose owner pid is a
+    // CFNumber; the index is in range, the key is the framework's own, and the out-pointer
+    // matches SInt32Type.
+    let owner = unsafe {
+        let info = list.value_at_index(0).cast::<CFDictionary>().as_ref()?;
+        let owner = info.value(kCGWindowOwnerPID as *const CFString as *const c_void);
+        owner.cast::<CFNumber>().as_ref()?
+    };
+    let mut pid = 0i32;
+    let read = unsafe { owner.value(CFNumberType::SInt32Type, ptr::from_mut(&mut pid).cast()) };
+    read.then_some(pid).and_then(|pid| u32::try_from(pid).ok())
 }
 
 /// Secure Input first: it also covers a password prompt on an unlocked screen.

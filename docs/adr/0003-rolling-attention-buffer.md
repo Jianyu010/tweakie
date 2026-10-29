@@ -1,7 +1,9 @@
 # ADR-0003: A rolling, in-memory attention buffer
 
-- Status: Accepted (2026-10-22, #79)
-- Date: 2026-10-22 (revised 2026-10-22, #79: tiers, cursor crops, the tail after submit)
+- Status: Accepted (2026-10-22, #79); amended 2026-10-29 (#164: an excluded app is masked, not
+  a pause)
+- Date: 2026-10-22 (revised 2026-10-22, #79: tiers, cursor crops, the tail after submit; revised
+  2026-10-29, #164: capture-level exclusion)
 - Supersedes: AGENTS.md §4 invariant 6 ("Capture on demand, before any Tweakie UI
   appears")
 - Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
@@ -105,17 +107,18 @@ on. The event track is the backbone; frames are the evidence for what accessibil
   clip lives only for its conversation. Invariant 4 (no screenshots in history) and invariant 5
   (capture stays on the device, never includes Tweakie's windows) are unchanged and apply to
   every frame, tails included.
-- **Pauses**: the buffer clears and stops while Secure Input is on (password fields), while the
-  screen is locked or the Mac sleeps, and for apps on a user deny list. A tail obeys the same
-  rules, so a password prompt that opens right after a question is not recorded. The deny list
-  is evaluated on the frontmost app: other displays are captured as whole monitors, so an app
-  left open on another display can appear in that display's frames; excluding it needs per-window
-  capture. Private browser
-  windows are kept as a bare focus change only: the app, no title, and no frames, URL, selection,
-  click element or focused element. A denied app or a Secure Input target leaves no trace at all.
-  Tails follow the same rules: a return to a private window gives a focus target with the app
-  only, and a return to a denied app or a password prompt gives an empty tail with no
-  `returned_to`, carrying an issue that says why.
+- **Pauses**: the buffer clears and stops while Secure Input is on (password fields), and while
+  the screen is locked or the Mac sleeps. A tail obeys the same rules, so a password prompt that
+  opens right after a question is not recorded. Private browser windows are kept as a bare focus
+  change only: the app, no title, and no frames, URL, selection, click element or focused element.
+  A Secure Input target leaves no trace at all. Tails follow the same rules: a return to a private
+  window gives a focus target with the app only, and a return to a password prompt gives an empty
+  tail with no `returned_to`, carrying an issue that says why.
+- **Excluded apps** (#164) are not a pause. Their windows are left out of every frame on every
+  display by the driver, on the ask capture and the Recorder alike; the buffer keeps the safe rest
+  of the screen. Their focus events are generic (no app or title), their clicks and scrolls are
+  dropped, and a tail into one keeps its safe frames with an unnamed `returned_to`. A change to the
+  list still clears the buffer, since it may already hold data from an app just excluded.
 - **Consent and control**: off until the user turns it on (offered at onboarding), with a
   menu-bar indicator while it records and a one-click pause. The copy says it includes the moment
   right after the user asks. With it off, Tweakie falls back to today's on-demand capture at the
