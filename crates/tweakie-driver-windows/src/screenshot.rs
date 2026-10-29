@@ -90,9 +90,9 @@ pub(crate) fn screenshot(
     // frame, not once per window and not twice. A UWP frame host's windows are the exception: they
     // share the host process but not the app, so the hosted app is resolved per window (#164 F9).
     let mut apps = AppCache::default();
-    let before = window_states(monitor_bounds, excluded, &mut apps);
+    let before = window_states(monitor_bounds, excluded, &mut apps, None);
     let (rgb, width, height) = capture(monitor, request.include_cursor)?;
-    let after = window_states(monitor_bounds, excluded, &mut apps);
+    let after = window_states(monitor_bounds, excluded, &mut apps, before.as_ref());
     let mut image = RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| os("screenshot", "capture produced an invalid buffer".into()))?;
     // Fill the excluded apps' visible pixels before any crop, so the full-resolution cursor crop
@@ -285,6 +285,9 @@ impl AppCache {
 /// the occluders for the windows below it. Layered, transparent, shaped, backdrop and unknown
 /// windows are not treated as occluders (their pixels may let what is behind them show through).
 ///
+/// `earlier` is the pre-frame snapshot for the post-frame walk, and `None` for the walk before
+/// the frame.
+///
 /// `None` means an excluded (or unidentifiable) window's own geometry could not be read: only a
 /// fully masked frame is safe. A non-excluded window whose geometry cannot be read does not blank
 /// the frame; it only makes the mask distrust occluders (`WindowSnapshot::blind`), so the rest of
@@ -293,6 +296,7 @@ fn window_states(
     monitor: Bounds,
     excluded: &ExcludedApps,
     apps: &mut AppCache,
+    earlier: Option<&WindowSnapshot>,
 ) -> Option<WindowSnapshot> {
     if excluded.is_empty() {
         return Some(WindowSnapshot {
@@ -329,10 +333,22 @@ fn window_states(
         }
         let Some(bounds) = window_bounds(window).map(|bounds| bounds.clipped(monitor)) else {
             // A handle that no longer names a window was destroyed while its owner was being
-            // read. The frame is taken after this snapshot, so it cannot contain that window's
-            // pixels: skip it instead of degrading the frame (#164 F12).
+            // read (#164 F12). The pre-frame walk is safe to skip: the frame comes after it. The
+            // post-frame walk is not: a window that was created (or uncloaked) after the
+            // pre-frame walk and destroyed while this one read it may already be in the frame,
+            // so an excluded one fails closed unless its earlier bounds are already masked
+            // (#164 F13).
             if !unsafe { IsWindow(Some(window)) }.as_bool() {
-                continue;
+                let recorded = earlier.is_some_and(|earlier| {
+                    earlier
+                        .states
+                        .iter()
+                        .any(|state| state.handle == window.0 as isize)
+                });
+                if destroyed_window_needs_no_mask(earlier.is_some(), hidden, recorded) {
+                    continue;
+                }
+                return None;
             }
             if hidden {
                 // The excluded window's own position is unknown: this snapshot cannot be used.
@@ -359,6 +375,16 @@ fn window_states(
         });
     }
     Some(WindowSnapshot { states, blind })
+}
+
+/// Whether a window destroyed while its owner was being read can be left out of a snapshot.
+///
+/// The pre-frame walk runs before the capture, so the frame cannot contain the window. The
+/// post-frame walk runs after it: a window that is not excluded does not matter, and an excluded
+/// one already recorded before the frame is masked at its earlier bounds; anything else may be in
+/// the frame and must not be skipped (#164 F12, F13).
+fn destroyed_window_needs_no_mask(post_frame: bool, hidden: bool, recorded_earlier: bool) -> bool {
+    !post_frame || !hidden || recorded_earlier
 }
 
 /// Fill the visible pixels of every window owned by an excluded app, from each snapshot.
@@ -1057,6 +1083,17 @@ mod tests {
         mask_excluded_windows(&mut image, MONITOR, [Some(blind()), Some(blind())]);
         assert_eq!(image.get_pixel(15, 15).0, MASK);
         assert_eq!(image.get_pixel(90, 90).0, [100, 100, 100]);
+    }
+
+    #[test]
+    fn a_window_destroyed_during_the_post_frame_walk_is_only_skipped_when_covered() {
+        // Before the frame, a destroyed window cannot be in it.
+        assert!(destroyed_window_needs_no_mask(false, true, false));
+        // After it, a non-excluded window does not matter, and an excluded one already masked
+        // at its earlier bounds is covered; an excluded window first seen in this walk is not.
+        assert!(destroyed_window_needs_no_mask(true, false, false));
+        assert!(destroyed_window_needs_no_mask(true, true, true));
+        assert!(!destroyed_window_needs_no_mask(true, true, false));
     }
 
     #[test]
