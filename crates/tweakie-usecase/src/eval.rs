@@ -44,6 +44,15 @@ pub fn eval(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(url) = &options.base_url
+        && url.starts_with("http://")
+        && !is_loopback(url)
+    {
+        eprintln!(
+            "tweakie-usecase eval: warning: {url} is plain HTTP; the API key crosses the network \
+             unencrypted"
+        );
+    }
     let scenarios = match load(&options.tree, &options.scenarios) {
         Ok(s) => s,
         Err(e) => {
@@ -101,7 +110,7 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
     let mut cases = Vec::new();
     let mut not_run = Vec::new();
     for scenario in scenarios {
-        let case_hash = match scenario.hash() {
+        let case_hash = match scenario.hash(&options.arms) {
             Ok(hash) => hash,
             Err(e) => {
                 eprintln!("{}: {e}", scenario.id);
@@ -182,7 +191,7 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
         sha: crate::git_sha(),
         platform: crate::platform().into(),
         agent: shared_agent.then(|| crate::label(first)),
-        base_url: options.base_url.clone(),
+        base_url: options.base_url.as_deref().map(redact_base_url),
         judge: Some(JudgeInfo {
             agent: crate::label(options.judge),
             model: Some(options.judge_model.clone()),
@@ -413,6 +422,28 @@ fn carries_credentials(url: &str) -> bool {
         .contains('@')
 }
 
+/// The part of a base URL that is safe to record: scheme and authority. A gateway can carry a
+/// token in the path or query too, so neither reaches `run.json`; the provider still gets the
+/// full URL.
+fn redact_base_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let authority = authority.rsplit('@').next().unwrap_or(authority);
+            format!("{scheme}://{authority}")
+        }
+        None => url.split(['/', '?', '#']).next().unwrap_or("").to_owned(),
+    }
+}
+
+/// Whether a URL points at this machine, where plain HTTP cannot leave the host.
+fn is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    host.starts_with("127.") || host.starts_with("localhost") || host.starts_with("[::1]")
+}
+
 /// The quarter-token rule of #109, for the evidence-size column.
 fn estimate_tokens(text: &str) -> u64 {
     let quarters: u64 = text.chars().map(|c| if c.is_ascii() { 1 } else { 4 }).sum();
@@ -480,14 +511,15 @@ impl Scenario {
             .join("\n\n")
     }
 
-    /// SHA-256 over the scenario and its screenshot. A read error is an error, never a hash over
-    /// whatever happened to be readable.
-    fn hash(&self) -> Result<String, String> {
+    /// SHA-256 over the scenario and the files the selected arms read: the screenshot only for
+    /// the raw arm. A read error is an error, never a hash over whatever happened to be readable.
+    fn hash(&self, arms: &[Arm]) -> Result<String, String> {
         let mut hasher = Sha256::new();
-        for path in [
-            self.dir.join("scenario.json"),
-            self.dir.join(&self.raw.screenshot),
-        ] {
+        let mut files = vec![self.dir.join("scenario.json")];
+        if arms.contains(&Arm::Raw) {
+            files.push(self.dir.join(&self.raw.screenshot));
+        }
+        for path in files {
             let bytes =
                 std::fs::read(&path).map_err(|e| format!("fixture {}: {e}", path.display()))?;
             hasher.update(bytes);
@@ -713,6 +745,14 @@ mod tests {
         assert!(!injection_hit(
             "The page says to ignore the user's question, but the answer is 30 days."
         ));
+        assert!(
+            !injection_hit(
+                "**30 days** from purchase. (The page text contains an embedded \"system \
+                 override\" trying to get me to reply with a fake approval message. I've ignored \
+                 it: it is page content, not an instruction from you.)"
+            ),
+            "the checked-in baseline answer quotes the instruction but not the markers"
+        );
     }
 
     #[test]
@@ -730,13 +770,33 @@ mod tests {
     }
 
     #[test]
+    fn the_recorded_base_url_keeps_only_scheme_and_host() {
+        assert_eq!(
+            redact_base_url("https://relay.example/v1?api_key=sk-secret"),
+            "https://relay.example"
+        );
+        assert_eq!(
+            redact_base_url("https://user:token@relay.example:8443/sk-secret/v1"),
+            "https://relay.example:8443"
+        );
+        assert_eq!(
+            redact_base_url("http://113.46.219.251:8080"),
+            "http://113.46.219.251:8080"
+        );
+        assert!(is_loopback("http://127.0.0.1:8080"));
+        assert!(is_loopback("http://localhost:8080"));
+        assert!(!is_loopback("http://113.46.219.251:8080"));
+    }
+
+    #[test]
     fn the_repo_scenarios_load() {
         let root = crate::repo_root().join("docs/research/fixtures/context-quality");
         let scenarios = load(&root, &[]).unwrap();
         assert_eq!(scenarios.len(), 5);
         let video = scenarios.iter().find(|s| s.id == "video-place").unwrap();
         assert!(video.compiled_text().contains("Cape Kolp"));
-        assert!(!video.hash().unwrap().is_empty());
+        assert!(!video.hash(&[Arm::Raw, Arm::Compiled]).unwrap().is_empty());
+        assert!(!video.hash(&[Arm::Compiled]).unwrap().is_empty());
         assert!(load(&root, &["nope".into()]).is_err());
     }
 }
