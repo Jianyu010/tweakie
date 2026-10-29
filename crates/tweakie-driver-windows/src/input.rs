@@ -441,7 +441,7 @@ fn run_worker(
                 InputEvent::Scroll {
                     at,
                     display,
-                    app: event_app(pid, root_window(window)),
+                    app: event_app(pid, window),
                 }
             }
             Raw::Click {
@@ -460,11 +460,17 @@ fn run_worker(
                 // A failed hit-test puts no element in the event; the click itself still counts.
                 // The element is accepted only from the app the click belonged to, or from
                 // helper-process content inside its window: a window that moved under the point
-                // since cannot name it (#164).
-                let element = app
-                    .as_ref()
-                    .and_then(|app| app.pid)
-                    .and_then(|pid| uia.element_from_point(point, pid, window).ok().flatten());
+                // since cannot name it (#164). The hit-test also needs the live window: with the
+                // clicked one gone (a menu closes on the click), whatever sits under the point
+                // now is not what was clicked, and a same-app element there would only mislabel
+                // the click.
+                let element = (window != 0)
+                    .then(|| {
+                        app.as_ref().and_then(|app| app.pid).and_then(|pid| {
+                            uia.element_from_point(point, pid, window).ok().flatten()
+                        })
+                    })
+                    .flatten();
                 InputEvent::Click {
                     at,
                     display,
@@ -486,33 +492,42 @@ fn run_worker(
     }
 }
 
-/// The app a click or scroll belonged to. The window first, when it is still there: it resolves a
-/// UWP frame host to its hosted app. A handle that was reused by another window disagrees with
-/// the hook-time pid and is ignored. Without a live window — a menu closes on the click — the
-/// pid the hook read next to the handle still names the process; a frame host without its window
-/// cannot name the app it hosts, so it stays `None`, which the Recorder treats as excluded while
-/// a list exists (#164).
+/// The app a click or scroll belonged to. The window first, when the hook-time pid still names
+/// it — the pid was read from that very window, so a handle reused by another process since is
+/// not the window the event happened in — and its top level resolves a UWP frame host to its
+/// hosted app (the pid the hook read over the caption is the frame host's, not the app's).
+/// Without a live window — a menu closes on the click — the pid still names the process; a frame
+/// host without its window cannot name the app it hosts, so it stays `None`, which the Recorder
+/// treats as excluded while a list exists (#164).
 fn event_app(pid: u32, window: isize) -> Option<AppRef> {
-    let app = |path: PathBuf| {
+    let app = |app_pid: u32, path: PathBuf| {
         Some(AppRef {
             name: process::display_name(&path),
             id: Some(path.to_string_lossy().into_owned()),
-            pid: Some(pid),
+            pid: Some(app_pid),
         })
     };
-    // SAFETY: the raw handle was read from `WindowFromPoint` for this event; reading a window
-    // that has since closed only fails, it does not touch freed memory.
-    let (window_pid, path) = process::window_app(HWND(window as *mut _));
-    if window_pid == pid
-        && let Some(path) = path
-    {
-        return app(path);
+    if window != 0 {
+        // SAFETY: the raw handle was read from `WindowFromPoint` for this event; reading a window
+        // that has since closed only fails, it does not touch freed memory.
+        let window = HWND(window as *mut _);
+        let mut owner = 0u32;
+        // SAFETY: `owner` is a valid out-pointer.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        if owner == pid {
+            // The top level, so a UWP app's frame host is found from any child under the point.
+            // SAFETY: a live window handle; a closed one only fails the call.
+            let (app_pid, path) = process::window_app(unsafe { GetAncestor(window, GA_ROOT) });
+            if let Some(path) = path {
+                return app(app_pid, path);
+            }
+        }
     }
     let path = process::exe_path(pid)?;
     if process::is_frame_host(&path) {
         return None;
     }
-    app(path)
+    app(pid, path)
 }
 
 /// The top-level window a hook-time handle belongs to. A null handle stays null.

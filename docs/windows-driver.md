@@ -104,8 +104,10 @@ to start from.
      hit-test likewise names a click only when the element under the point still belongs to that
      app (process id, or the UWP app its window resolves to), or when it is helper-process
      content inside the clicked window (WebView2, CEF report a helper's pid but live in the
-     host's window tree); otherwise the click is kept without an element, so a window that moved
-     over the point cannot contribute its text. Keys are
+     host's window tree); when the click destroyed its own window there is no hit-test at all —
+     whatever sits under the point now is not what was clicked — and the click is kept without an
+     element, as it is when another window moved over the point, so neither can contribute its
+     text. Keys are
      never in the hook's message set. Every mouse event is reported, including one another tool
      injects (an on-screen keyboard, automation, remote desktop); once `perform` exists it must
      suppress the events Tweakie itself injects (#17). `unwatch_input` posts `WM_QUIT`, which
