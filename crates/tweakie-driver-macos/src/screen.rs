@@ -139,8 +139,11 @@ fn capture(
     for window in unsafe { content.windows() }.iter() {
         // SAFETY: as above.
         let Some(owner) = (unsafe { window.owningApplication() }) else {
-            // The owner cannot be read, so the window cannot be ruled out: leave it out.
-            hidden.push(window);
+            // With no policy there is nothing to rule out. With a list, an owner that cannot be
+            // read cannot be ruled out, so leave the window out (#164).
+            if !policy.is_empty() {
+                hidden.push(window);
+            }
             continue;
         };
         // SAFETY: as above.
