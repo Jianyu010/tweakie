@@ -14,6 +14,7 @@
 //! Hardware D3D11 comes first with a WARP fallback. `E_ACCESSDENIED` is a real permission block and
 //! maps to `PermissionDenied`; every other failure is an `Os` note with a short message.
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -84,9 +85,12 @@ pub(crate) fn screenshot(
     // appears between them is still covered. The residual race is a window that appears and
     // disappears entirely within the capture.
     let monitor_bounds = Bounds::from_rect(monitor_rect);
-    let before = window_states(monitor_bounds, excluded);
+    // One app cache for both snapshots: every process's image path and version resource is read
+    // once per frame, not once per window and not twice (#164).
+    let mut apps = AppCache::default();
+    let before = window_states(monitor_bounds, excluded, &mut apps);
     let (rgb, width, height) = capture(monitor, request.include_cursor)?;
-    let after = window_states(monitor_bounds, excluded);
+    let after = window_states(monitor_bounds, excluded, &mut apps);
     let mut image = RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| os("screenshot", "capture produced an invalid buffer".into()))?;
     // Fill the excluded apps' visible pixels before any crop, so the full-resolution cursor crop
@@ -187,30 +191,90 @@ unsafe extern "system" fn exclude_window(window: HWND, _: LPARAM) -> BOOL {
     TRUE
 }
 
-/// One top-level window as seen just before the frame: what to mask, and whether it can hide
-/// the windows below it.
+/// One top-level window as seen around the frame: what to mask, and whether it can hide the
+/// windows below it.
 struct WindowState {
+    /// The window handle, to pair the same window across the two snapshots.
+    handle: isize,
     bounds: Bounds,
     hidden: bool,
     occluder: Option<Bounds>,
 }
 
-/// Snapshot the visible top-level windows before the capture.
+/// The visible top-level windows at one instant.
+struct WindowSnapshot {
+    states: Vec<WindowState>,
+    /// A non-excluded window's geometry could not be read. It cannot be used as an occluder, so
+    /// the mask falls back to every excluded window's full bounds instead of the whole frame.
+    blind: bool,
+}
+
+/// App identities, resolved once per process for a frame (#164 F7). `window_app` opens the
+/// process and, for a UWP frame host, enumerates its children; `display_name` reads the
+/// executable's version resource. Neither is repeated per window or per snapshot.
+#[derive(Default)]
+struct AppCache {
+    /// Owning pid -> resolved (hosted) pid, stable id and display name. `None` means the image
+    /// path could not be read, so the window cannot be ruled out.
+    by_pid: HashMap<u32, Option<(u32, String, Option<String>)>>,
+}
+
+impl AppCache {
+    /// The owning pid and whether the window's app is excluded. An owner that cannot be read is
+    /// treated as excluded, because it cannot be ruled out.
+    fn excluded(&mut self, window: HWND, policy: &ExcludedApps) -> (u32, bool) {
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a valid out-pointer.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        if pid == 0 {
+            return (0, true);
+        }
+        let identity = self.by_pid.entry(pid).or_insert_with(|| {
+            let (resolved, path) = process::window_app(window);
+            let path = path?;
+            Some((
+                resolved,
+                path.to_string_lossy().into_owned(),
+                process::display_name(&path),
+            ))
+        });
+        match identity {
+            Some((resolved, id, name)) => {
+                let app = FocusedApp {
+                    name: name.clone(),
+                    id: Some(id.clone()),
+                    pid: Some(*resolved),
+                    ..Default::default()
+                };
+                (*resolved, policy.is_excluded(&app))
+            }
+            None => (pid, true),
+        }
+    }
+}
+
+/// Snapshot the visible top-level windows before or after the capture.
 ///
 /// Windows.Graphics.Capture has no per-window exclusion for another process, so the image is
 /// cleaned after the capture and before any crop. EnumWindows lists top-level windows from the top
 /// of the Z order down: a window is subtracted from the excluded windows already seen, then joins
 /// the occluders for the windows below it. Layered, transparent, shaped, backdrop and unknown
 /// windows are not treated as occluders (their pixels may let what is behind them show through).
-/// An owner that cannot be resolved is treated as excluded, and a missing geometry (`None`) means
-/// only a fully masked frame is safe.
 ///
-/// The capture takes one of these snapshots before and one after the frame and masks both, so a
-/// window that closes, opens or moves in between is still covered. The residual race is a window
-/// that both appears and disappears entirely within the capture.
-fn window_states(monitor: Bounds, excluded: &ExcludedApps) -> Option<Vec<WindowState>> {
+/// `None` means an excluded (or unidentifiable) window's own geometry could not be read: only a
+/// fully masked frame is safe. A non-excluded window whose geometry cannot be read does not blank
+/// the frame; it only makes the mask distrust occluders (`WindowSnapshot::blind`), so the rest of
+/// the screen is kept (#164 F6).
+fn window_states(
+    monitor: Bounds,
+    excluded: &ExcludedApps,
+    apps: &mut AppCache,
+) -> Option<WindowSnapshot> {
     if excluded.is_empty() {
-        return Some(Vec::new());
+        return Some(WindowSnapshot {
+            states: Vec::new(),
+            blind: false,
+        });
     }
 
     let mut windows: Vec<HWND> = Vec::new();
@@ -224,6 +288,7 @@ fn window_states(monitor: Bounds, excluded: &ExcludedApps) -> Option<Vec<WindowS
 
     let own_pid = std::process::id();
     let mut states = Vec::new();
+    let mut blind = false;
     for window in windows {
         // SAFETY: plain state queries on a handle from EnumWindows.
         if !unsafe { IsWindowVisible(window) }.as_bool()
@@ -232,26 +297,24 @@ fn window_states(monitor: Bounds, excluded: &ExcludedApps) -> Option<Vec<WindowS
         {
             continue;
         }
-        let (pid, path) = process::window_app(window);
+        let (pid, hidden) = apps.excluded(window, excluded);
         if pid == own_pid {
             // Tweakie's windows are left out of the capture, so they neither need masking nor
             // occlude anything in the resulting image.
             continue;
         }
-        let bounds = window_bounds(window)?.clipped(monitor);
+        let Some(bounds) = window_bounds(window).map(|bounds| bounds.clipped(monitor)) else {
+            if hidden {
+                // The excluded window's own position is unknown: this snapshot cannot be used.
+                return None;
+            }
+            // A non-excluded window without geometry cannot be subtracted as an occluder.
+            blind = true;
+            continue;
+        };
         if bounds.is_empty() {
             continue;
         }
-        let hidden = match &path {
-            Some(path) => excluded.is_excluded(&FocusedApp {
-                name: process::display_name(path),
-                id: Some(path.to_string_lossy().into_owned()),
-                pid: Some(pid),
-                ..Default::default()
-            }),
-            // The owner cannot be read, so the window cannot be ruled out.
-            None => true,
-        };
         let occluder = if is_opaque(window) {
             let inset = bounds.inset(corner_inset(unsafe { GetDpiForWindow(window) }));
             (!inset.is_empty()).then_some(inset)
@@ -259,30 +322,59 @@ fn window_states(monitor: Bounds, excluded: &ExcludedApps) -> Option<Vec<WindowS
             None
         };
         states.push(WindowState {
+            handle: window.0 as isize,
             bounds,
             hidden,
             occluder,
         });
     }
-    Some(states)
+    Some(WindowSnapshot { states, blind })
 }
 
-/// Fill the visible pixels of every window owned by an excluded app, from each snapshot. A
-/// snapshot of `None` means the windows could not be read safely, so the whole frame is filled.
-/// Each snapshot is applied independently: the union of what either one would mask is safe, even
-/// when Z order or geometry changed between them.
+/// Fill the visible pixels of every window owned by an excluded app, from each snapshot.
+///
+/// A snapshot of `None` (an excluded window's geometry was unreadable) fills the whole frame. If
+/// a non-excluded window had unreadable geometry, occluders are not trusted and every excluded
+/// window's full bounds are filled, which keeps the rest of the frame. A window present in both
+/// snapshots at different positions may have been captured anywhere between them, so its union
+/// (with occluders not subtracted) is filled too (#164 F4).
 fn mask_excluded_windows(
     image: &mut RgbImage,
     monitor: Bounds,
-    snapshots: [Option<Vec<WindowState>>; 2],
+    snapshots: [Option<WindowSnapshot>; 2],
 ) {
-    if snapshots.iter().any(Option::is_none) {
+    let [before, after] = snapshots;
+    let (Some(before), Some(after)) = (before, after) else {
         fill_whole(image);
         return;
+    };
+    if before.blind || after.blind {
+        for state in before.states.iter().chain(after.states.iter()) {
+            if state.hidden {
+                fill_bounds(image, monitor, state.bounds);
+            }
+        }
+        return;
     }
-    for states in snapshots.into_iter().flatten() {
+    // A window that moved between the snapshots may have been framed at an intermediate position
+    // that is inside neither rectangle. Fill the union without subtracting occluders, since they
+    // may have moved too. A window that did not move is handled by the per-snapshot masks below.
+    let after_bounds: HashMap<isize, Bounds> = after
+        .states
+        .iter()
+        .filter(|state| state.hidden)
+        .map(|state| (state.handle, state.bounds))
+        .collect();
+    for state in before.states.iter().filter(|state| state.hidden) {
+        if let Some(other) = after_bounds.get(&state.handle)
+            && *other != state.bounds
+        {
+            fill_bounds(image, monitor, state.bounds.union(*other));
+        }
+    }
+    for states in [before, after] {
         let mut occluders: Vec<Bounds> = Vec::new();
-        for state in states {
+        for state in states.states {
             if state.hidden {
                 for part in visible_parts(state.bounds, &occluders) {
                     fill_bounds(image, monitor, part);
@@ -348,6 +440,16 @@ impl Bounds {
             top: self.top + by,
             right: self.right - by,
             bottom: self.bottom - by,
+        }
+    }
+
+    /// The smallest rectangle containing both, used for a window that moved between snapshots.
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
         }
     }
 
@@ -832,6 +934,95 @@ mod tests {
         let excluded = bounds(900, 0, 1_100, 100);
         let clipped = excluded.clipped(bounds(0, 0, 1_000, 1_080));
         assert_eq!(clipped, bounds(900, 0, 1_000, 100));
+    }
+
+    fn state(handle: isize, bounds: Bounds, hidden: bool) -> WindowState {
+        WindowState {
+            handle,
+            bounds,
+            hidden,
+            occluder: None,
+        }
+    }
+
+    fn snapshot(states: Vec<WindowState>) -> WindowSnapshot {
+        WindowSnapshot {
+            states,
+            blind: false,
+        }
+    }
+
+    fn picture() -> RgbImage {
+        RgbImage::from_pixel(100, 100, image::Rgb([100, 100, 100]))
+    }
+
+    const MONITOR: Bounds = Bounds {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 100,
+    };
+
+    #[test]
+    fn an_excluded_window_that_moved_is_masked_across_both_positions() {
+        // The frame may have caught the window between the two samples, inside neither
+        // rectangle: the union is filled, occluders not subtracted (#164 F4).
+        let before = snapshot(vec![state(7, bounds(0, 0, 10, 10), true)]);
+        let after = snapshot(vec![state(7, bounds(50, 50, 60, 60), true)]);
+        let mut image = picture();
+        mask_excluded_windows(&mut image, MONITOR, [Some(before), Some(after)]);
+        assert_eq!(image.get_pixel(5, 5).0, MASK);
+        assert_eq!(image.get_pixel(55, 55).0, MASK);
+        assert_eq!(
+            image.get_pixel(30, 30).0,
+            MASK,
+            "the intermediate position is covered"
+        );
+        assert_eq!(image.get_pixel(90, 90).0, [100, 100, 100]);
+    }
+
+    #[test]
+    fn a_still_window_still_respects_the_windows_above_it() {
+        let snap = || {
+            snapshot(vec![
+                WindowState {
+                    handle: 1,
+                    bounds: bounds(0, 0, 100, 100),
+                    hidden: false,
+                    occluder: Some(bounds(0, 0, 100, 100)),
+                },
+                state(2, bounds(10, 10, 20, 20), true),
+            ])
+        };
+        let mut image = picture();
+        mask_excluded_windows(&mut image, MONITOR, [Some(snap()), Some(snap())]);
+        assert_eq!(
+            image.get_pixel(15, 15).0,
+            [100, 100, 100],
+            "a window that did not move keeps its occluders"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_non_excluded_window_keeps_the_rest_of_the_frame() {
+        // Nothing above an excluded window can be trusted, so its full bounds are filled, but the
+        // frame is not blanked (#164 F6).
+        let blind = || WindowSnapshot {
+            states: vec![state(2, bounds(10, 10, 20, 20), true)],
+            blind: true,
+        };
+        let mut image = picture();
+        mask_excluded_windows(&mut image, MONITOR, [Some(blind()), Some(blind())]);
+        assert_eq!(image.get_pixel(15, 15).0, MASK);
+        assert_eq!(image.get_pixel(90, 90).0, [100, 100, 100]);
+    }
+
+    #[test]
+    fn an_excluded_windows_unknown_geometry_blanks_the_frame() {
+        let snapshot = snapshot(vec![]);
+        let mut image = picture();
+        mask_excluded_windows(&mut image, MONITOR, [Some(snapshot), None]);
+        assert!(image.pixels().all(|pixel| pixel.0 == MASK));
     }
 
     #[test]

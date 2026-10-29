@@ -8,6 +8,7 @@
 //! Exit code: 0 when no case failed, 1 when any selected case failed (probation ones too, so a
 //! nightly notices them), 2 on a usage or tree error.
 
+mod eval;
 mod expect;
 mod judge;
 mod report;
@@ -31,6 +32,9 @@ const USAGE: &str =
                        [--agent claude-code|anthropic-api|openai-compatible] [--no-agent]
                        [--judge claude-code|anthropic-api|openai-compatible] [--judge-model M]
                        [--repeats N] [--out DIR] [--tree DIR]
+       tweakie-usecase eval [--tree DIR] [--agent BACKEND --model M ...] [--judge BACKEND]
+                       [--judge-model M] [--base-url URL] [--repeats N] [--scenario ID ...]
+                       [--arms raw,compiled] [--out DIR]
        tweakie-usecase list [--tree DIR]";
 
 struct Options {
@@ -50,6 +54,9 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    if command == "eval" {
+        return eval::eval(&args[1..]);
+    }
     let options = match parse(&args[1..]) {
         Ok(o) => o,
         Err(e) => {
@@ -167,15 +174,19 @@ fn current_driver() -> Arc<dyn OsDriver> {
     Arc::new(tweakie_driver::UnsupportedDriver)
 }
 
-fn provider(
+/// One provider for a backend, its key from the OS store (or the backend's environment fallback),
+/// and the run's system proxy. `base_url` overrides the backend's default endpoint.
+pub(crate) fn provider(
     driver: &dyn OsDriver,
     choice: AgentChoice,
     model: Option<String>,
+    base_url: Option<String>,
 ) -> Option<Arc<dyn AgentProvider>> {
     let key = choice
         .secret_account()
         .and_then(|account| driver.secret_get(account).ok().flatten());
     let config = ModelConfig {
+        base_url,
         model,
         ..Default::default()
     };
@@ -193,11 +204,13 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
     let run_id = format!("{}-{}", o.tier, started_at.replace([':', '-'], ""));
     let driver = current_driver();
     let agents = Agents {
-        answer: o.agent.and_then(|c| provider(driver.as_ref(), c, None)),
+        answer: o
+            .agent
+            .and_then(|c| provider(driver.as_ref(), c, None, None)),
         judge: o
             .agent
             .and(o.judge)
-            .and_then(|c| provider(driver.as_ref(), c, o.judge_model.clone())),
+            .and_then(|c| provider(driver.as_ref(), c, o.judge_model.clone(), None)),
     };
     if o.agent.is_some() && agents.answer.is_none() {
         eprintln!("tweakie-usecase: the agent is not configured; run with --no-agent or set it up");
@@ -272,6 +285,7 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
         sha: git_sha(),
         platform: platform().into(),
         agent: o.agent.map(label),
+        base_url: None,
         judge: o.agent.and(o.judge).map(|j| JudgeInfo {
             agent: label(j),
             model: o.judge_model.clone(),

@@ -61,7 +61,10 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         None
     };
     let Some(pid) = app_process(foreground_pid, foreground_path.as_deref(), hosted) else {
+        // No name or id (so a non-empty excluded list fails closed), but keep the window's
+        // process: the selection can still be bound to it and tails can tell when it leaves.
         return Ok(FocusedApp {
+            pid: Some(foreground_pid),
             window_title: title,
             display,
             ..Default::default()
