@@ -40,6 +40,12 @@ pub fn capture_context_traced(
     let mut focused = None;
     trace("focused_app");
     match driver.focused_app() {
+        Ok(app) if !has_identity(&app) => {
+            // The list can only match an identity. Without one the app cannot be ruled out.
+            identified = false;
+            excluded = true;
+            issues.note("the focused app could not be identified");
+        }
         Ok(app) => {
             excluded = driver.is_excluded(&app);
             if excluded {
@@ -115,6 +121,8 @@ pub fn capture_context_traced(
     } else {
         let request = ScreenshotRequest {
             display: cursor.map(|c| c.display),
+            // The cursor may be over the excluded app: do not draw it into a model-bound image.
+            include_cursor: !excluded && identified,
             ..Default::default()
         };
         trace("screenshot");
@@ -125,16 +133,33 @@ pub fn capture_context_traced(
     packet
 }
 
+/// Whether a focus read carries a key the excluded list can match: a non-blank id or name.
+fn has_identity(app: &FocusedApp) -> bool {
+    app.id
+        .iter()
+        .chain(app.name.iter())
+        .any(|value| !value.trim().is_empty())
+}
+
 /// Whether two focus reads name the same app. The pid is the strongest key; ids and names are
-/// fallbacks for drivers that cannot read it.
+/// fallbacks for drivers that cannot read it. Two reads with no shared key are never the same:
+/// an unidentified app could be any app, including an excluded one.
 fn same_identity(before: &FocusedApp, now: &FocusedApp) -> bool {
     match (before.pid, now.pid) {
         (Some(before), Some(now)) => before == now,
-        _ => match (&before.id, &now.id) {
+        _ => match (key(&before.id), key(&now.id)) {
             (Some(before), Some(now)) => before == now,
-            _ => before.name == now.name,
+            _ => match (key(&before.name), key(&now.name)) {
+                (Some(before), Some(now)) => before == now,
+                _ => false,
+            },
         },
     }
+}
+
+/// A non-blank identity value; blank values are as useless as a missing one.
+fn key(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.trim().is_empty())
 }
 
 /// Drops every field that describes the focused app, after its identity stopped being certain.
@@ -326,6 +351,7 @@ mod tests {
             driver.screenshot_requests.lock().unwrap().as_slice(),
             [ScreenshotRequest {
                 display: Some(DisplayId(7)),
+                include_cursor: false,
                 ..Default::default()
             }]
         );
@@ -372,6 +398,58 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("focused_app failed"))
         );
+    }
+
+    #[test]
+    fn an_app_without_an_identity_leaves_no_text() {
+        for app in [
+            FocusedApp {
+                window_title: Some("Bank - transfer".into()),
+                document_path: Some(r"C:\statements.pdf".into()),
+                ..Default::default()
+            },
+            FocusedApp {
+                name: Some("   ".into()),
+                window_title: Some("Bank - transfer".into()),
+                ..Default::default()
+            },
+        ] {
+            let driver = FakeDriver {
+                app: Ok(app),
+                ..Default::default()
+            };
+            driver.set_excluded_apps(vec!["bank".into()]);
+            let p = capture_context(&driver);
+
+            assert_eq!(p.app_name, None);
+            assert_eq!(p.app_id, None);
+            assert_eq!(p.window_title, None);
+            assert_eq!(p.document_path, None);
+            assert_eq!(p.url, None);
+            assert_eq!(p.selected_text, None);
+            assert_eq!(p.cursor_in_screenshot, None);
+            assert_eq!(p.screenshot_jpeg, Some(vec![0xFF, 0xD8]));
+            assert_eq!(
+                p.capture_issues,
+                ["the focused app could not be identified"]
+            );
+        }
+    }
+
+    #[test]
+    fn two_unidentified_apps_are_not_the_same() {
+        assert!(!same_identity(
+            &FocusedApp::default(),
+            &FocusedApp::default()
+        ));
+
+        let named = |name: &str| FocusedApp {
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        assert!(same_identity(&named("Mail"), &named("Mail")));
+        assert!(!same_identity(&named("Mail"), &FocusedApp::default()));
+        assert!(!same_identity(&named(" "), &named(" ")));
     }
 
     #[test]

@@ -66,15 +66,16 @@ pub trait OsDriver: Send + Sync {
     /// a full-resolution crop around that point, from the same capture.
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot>;
 
-    /// Replace the apps whose pixels and text must never leave the device (#164). Drivers that
-    /// capture keep this policy and apply it to every screenshot; the default is for drivers
-    /// with no capture path.
+    /// Replace the apps whose pixels and text must never leave the device (#164). A driver keeps
+    /// this policy and applies it to its captures: text capture uses [`Self::is_excluded`], and
+    /// [`OsDriver::ui_tree`] refuses an excluded foreground app. The default is for drivers with
+    /// no capture path.
     fn set_excluded_apps(&self, apps: Vec<String>) {
         let _ = apps;
     }
 
-    /// Whether `app` is on the user's excluded list. Text capture uses this; image capture uses
-    /// the same policy inside [`OsDriver::screenshot`].
+    /// Whether `app` is on the user's excluded list. Text capture and [`OsDriver::ui_tree`] use
+    /// this policy; image capture uses the same list inside [`OsDriver::screenshot`].
     fn is_excluded(&self, app: &FocusedApp) -> bool {
         let _ = app;
         false
@@ -90,7 +91,9 @@ pub trait OsDriver: Send + Sync {
 
     // ---- UI tree -----------------------------------------------------------------------
 
-    /// Accessibility tree of the focused window (AX on macOS, UI Automation on Windows).
+    /// Accessibility tree of the focused window (AX on macOS, UI Automation on Windows). A
+    /// driver with an excluded-app policy returns an error instead of the tree when an excluded
+    /// app is in front, or when that app's identity cannot be read (fail closed).
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode>;
 
     // ---- input and actions -------------------------------------------------------------
@@ -290,10 +293,11 @@ pub struct FocusedApp {
 
 /// The apps whose pixels and text must never leave the device (#164).
 ///
-/// One policy for both context paths: [`OsDriver::screenshot`] applies it to images, and text
-/// capture uses [`Self::is_excluded`]. Entries are matched case-insensitively against the stable
-/// id (bundle id on macOS, executable path on Windows) and, for entries saved before stable ids,
-/// the display name. The display name is only a compatibility key: it is never the primary key.
+/// One policy for every model-bound capture: text capture and [`OsDriver::ui_tree`] use
+/// [`Self::is_excluded`], and image capture applies the same list. Entries are matched
+/// case-insensitively against the stable id (bundle id on macOS, executable path on Windows) and,
+/// for entries saved before stable ids, the display name. The display name is only a
+/// compatibility key: it is never the primary key.
 #[derive(Debug, Default)]
 pub struct ExcludedApps {
     keys: RwLock<HashSet<String>>,
