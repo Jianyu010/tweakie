@@ -4,5 +4,5 @@
   URL, selection, cursor and tree; every screenshot masks its visible pixels on every display
   (`SCContentFilter` on macOS, visible-region fill before the cursor crop on Windows); recent
   activity keeps recording around it without naming it or keeping its clicks; and Settings picks
-  apps from `running_apps()`, upgrading or flagging legacy names. Privacy gate:
-  `docs/ops/2026-10-27-privacy-ship-gate.md`.
+  apps from `running_apps()`, tying a legacy entry when its text is exactly one running app's id
+  and flagging the rest name-only. Privacy gate: `docs/ops/2026-10-27-privacy-ship-gate.md`.
