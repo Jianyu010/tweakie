@@ -13,6 +13,9 @@
 //! while a click's hit-test is slow, and again in the worker as the macOS driver does. The worker
 //! normalizes points to the display they are on, names the element under a click through the
 //! driver's dedicated hit-test UI Automation client, and only then calls the Recorder's callback.
+//! The hook records the window under the point, so every event carries the app it belonged to at
+//! the moment it happened: a hit-test that runs after the user switched away cannot move an
+//! excluded app's click into the app they returned to (#164).
 //! That callback must not call back into the driver (`unwatch_input`/`watch_input`): stop waits for
 //! an in-flight callback, and std's mutex is not reentrant. A stop that times out keeps the watch
 //! id, so a retry waits for the same callback instead of reporting success too early.
@@ -25,17 +28,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use tweakie_driver::{DriverError, InputEvent, InputEventCallback, Result, WatchId};
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use tweakie_driver::{AppRef, DriverError, InputEvent, InputEventCallback, Result, WatchId};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    CallNextHookEx, GA_ROOT, GetAncestor, GetMessageW, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WindowFromPoint,
 };
 
-use crate::screen;
 use crate::uia::Uia;
+use crate::{process, screen};
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,10 +51,20 @@ const SCROLL_INTERVAL: Duration = Duration::from_millis(500);
 /// The same interval in milliseconds, applied before the queue (see `Context::scroll_allowed`).
 const SCROLL_MS: u64 = 500;
 
-/// What the hook thread hands to the worker. The point is in physical screen coordinates.
+/// What the hook thread hands to the worker. The point is in physical screen coordinates; the
+/// window (as its raw handle, so the queue is `Send`) is the one under it when the event
+/// happened, which the worker turns into an app.
 enum Raw {
-    Click { at: SystemTime, point: POINT },
-    Scroll { at: SystemTime, point: POINT },
+    Click {
+        at: SystemTime,
+        point: POINT,
+        window: isize,
+    },
+    Scroll {
+        at: SystemTime,
+        point: POINT,
+        window: isize,
+    },
 }
 
 struct Context {
@@ -354,10 +368,22 @@ fn forward(message: u32, lparam: LPARAM) {
     // MSLLHOOKSTRUCT.
     let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
     let at = SystemTime::now();
+    // A cheap user32 call, so the window is the one the event happened in even when the queue
+    // and the hit-test delay reporting it (#164).
+    // SAFETY: no borrowed state; an unhit point yields the desktop window.
+    let window = unsafe { WindowFromPoint(info.pt) }.0 as isize;
     let _ = if is_click(message) {
-        context.tx.try_send(Raw::Click { at, point: info.pt })
+        context.tx.try_send(Raw::Click {
+            at,
+            point: info.pt,
+            window,
+        })
     } else if context.scroll_allowed() {
-        context.tx.try_send(Raw::Scroll { at, point: info.pt })
+        context.tx.try_send(Raw::Scroll {
+            at,
+            point: info.pt,
+            window,
+        })
     } else {
         Ok(())
     };
@@ -385,7 +411,7 @@ fn run_worker(
             break;
         }
         let event = match raw {
-            Raw::Scroll { at, point } => {
+            Raw::Scroll { at, point, window } => {
                 if last_scroll.is_some_and(|t| t.elapsed() < SCROLL_INTERVAL) {
                     continue;
                 }
@@ -393,9 +419,13 @@ fn run_worker(
                     continue;
                 };
                 last_scroll = Some(Instant::now());
-                InputEvent::Scroll { at, display }
+                InputEvent::Scroll {
+                    at,
+                    display,
+                    app: event_app(window),
+                }
             }
-            Raw::Click { at, point } => {
+            Raw::Click { at, point, window } => {
                 let Some((display, x, y)) = screen::point_fractions(point) else {
                     continue;
                 };
@@ -407,6 +437,7 @@ fn run_worker(
                     x,
                     y,
                     element,
+                    app: event_app(window),
                 }
             }
         };
@@ -419,6 +450,24 @@ fn run_worker(
         let _ = catch_unwind(AssertUnwindSafe(|| on_event(event)));
         drop(gate);
     }
+}
+
+/// The app a click or scroll belonged to: the process owning the window under the point, with a
+/// UWP frame host resolved to its hosted app. `None` when it cannot be named, which the Recorder
+/// treats as excluded while a list exists (#164).
+fn event_app(window: isize) -> Option<AppRef> {
+    // SAFETY: the raw handle was read from `WindowFromPoint` for this event; reading a window
+    // that has since closed only fails, it does not touch freed memory.
+    let window = HWND(window as *mut _);
+    // The top level, so a UWP app's frame host is found from any child under the point.
+    let window = unsafe { GetAncestor(window, GA_ROOT) };
+    let (pid, path) = process::window_app(window);
+    let path = path?;
+    Some(AppRef {
+        name: process::display_name(&path),
+        id: Some(path.to_string_lossy().into_owned()),
+        pid: Some(pid),
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

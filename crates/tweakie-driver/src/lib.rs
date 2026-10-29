@@ -156,7 +156,9 @@ pub trait OsDriver: Send + Sync {
     // ---- attention (ADR-0003) ------------------------------------------------------------
 
     /// Watch the user's clicks and scrolls without changing them (a listen-only tap).
-    /// `on_event` runs on a driver-owned thread. Key presses are never reported.
+    /// `on_event` runs on a driver-owned thread. Key presses are never reported. Each event names
+    /// the app it belonged to, read when it happened ([`AppRef`]), so a caller can leave an
+    /// excluded app's input out without depending on the frontmost app when it is reported.
     fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
         let _ = on_event;
         Err(DriverError::unsupported("watch_input", self.platform()))
@@ -637,12 +639,38 @@ pub enum InputEvent {
         y: f64,
         /// The accessibility element under the point ("AXButton \"Next\""), when known.
         element: Option<String>,
+        /// The app whose window was under the point when the click happened.
+        app: Option<AppRef>,
     },
     /// A scroll-wheel or trackpad scroll.
     Scroll {
         at: std::time::SystemTime,
         display: DisplayId,
+        /// The app whose window was under the pointer when the scroll happened.
+        app: Option<AppRef>,
     },
+}
+
+/// The app an [`InputEvent`] belonged to, read when it happened rather than when it is reported.
+/// Naming the element under a click can take long enough for the user to switch back to another
+/// app, so the frontmost app at report time cannot tell whose input this was (#164).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppRef {
+    /// The stable id: bundle id on macOS, executable path on Windows.
+    pub id: Option<String>,
+    /// The display name, which the excluded list accepts as a legacy fallback.
+    pub name: Option<String>,
+    pub pid: Option<u32>,
+}
+
+impl From<&FocusedApp> for AppRef {
+    fn from(app: &FocusedApp) -> Self {
+        Self {
+            id: app.id.clone(),
+            name: app.name.clone(),
+            pid: app.pid,
+        }
+    }
 }
 
 pub type InputEventCallback = Arc<dyn Fn(InputEvent) + Send + Sync>;

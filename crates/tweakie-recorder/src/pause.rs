@@ -17,12 +17,13 @@ pub(crate) fn issue(reason: PauseReason) -> Issue {
     )
 }
 
-/// The note while the app in front is excluded (#164). It never names the app: the note itself
-/// is context.
+/// The note while the app in front is excluded, or cannot be identified against the list (#164).
+/// It never names the app: the note itself is context.
 pub(crate) fn excluded() -> Issue {
     Issue::new(
         IssueKind::PermissionDenied,
-        "recent activity: the frontmost app is excluded, so its name and input are left out",
+        "recent activity: the frontmost app is excluded or cannot be identified, so its name and \
+         input are left out",
     )
 }
 
@@ -57,7 +58,8 @@ mod tests {
         );
         assert_eq!(
             excluded().message,
-            "recent activity: the frontmost app is excluded, so its name and input are left out"
+            "recent activity: the frontmost app is excluded or cannot be identified, so its name \
+             and input are left out"
         );
         assert_eq!(excluded().kind, IssueKind::PermissionDenied);
     }
