@@ -100,6 +100,9 @@ mod tests {
         pause_fails: std::sync::atomic::AtomicBool,
         /// The focus check fails, as on a transient driver or permission error.
         focus_fails: std::sync::atomic::AtomicBool,
+        /// The focused app has no name or id, as when a UWP app's hosted process cannot be
+        /// resolved or an elevated app's image path cannot be read.
+        nameless: std::sync::atomic::AtomicBool,
         /// The next capture happens while the user switches to this app.
         switch_during_capture: Mutex<Option<String>>,
         /// Every capture happens while the user switches to another app, so all frames are
@@ -166,6 +169,12 @@ mod tests {
         fn switch_to(&self, name: &str, id: &str) {
             *self.app.lock().unwrap() = name.into();
             *self.app_id.lock().unwrap() = Some(id.into());
+            self.nameless.store(false, Ordering::Relaxed);
+        }
+
+        /// The frontmost app cannot be named or identified.
+        fn switch_to_unidentified(&self) {
+            self.nameless.store(true, Ordering::Relaxed);
         }
     }
 
@@ -186,9 +195,14 @@ mod tests {
                     message: "no answer".into(),
                 });
             }
+            let nameless = self.nameless.load(Ordering::Relaxed);
             Ok(FocusedApp {
-                name: Some(self.app.lock().unwrap().clone()),
-                id: self.app_id.lock().unwrap().clone(),
+                name: (!nameless).then(|| self.app.lock().unwrap().clone()),
+                id: if nameless {
+                    None
+                } else {
+                    self.app_id.lock().unwrap().clone()
+                },
                 window_title: Some("Doc".into()),
                 pid: Some(if self.own_front.load(Ordering::Relaxed) {
                     std::process::id()
@@ -498,6 +512,44 @@ mod tests {
                 AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
             )),
             "the executable path excludes the app by name too"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn an_unidentifiable_app_fails_closed_when_a_list_exists() {
+        // Windows can report a window's process but not its app (an unresolved UWP host, or an
+        // elevated process whose image path cannot be read). Such an app cannot be ruled out, so
+        // it leaves no name or input while the list is non-empty (#164).
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        let entered_at = SystemTime::now();
+        driver.switch_to_unidentified();
+        assert!(eventually(|| {
+            r.snapshot(window())
+                .issues
+                .iter()
+                .any(|i| i.message.contains("cannot be identified"))
+        }));
+        driver.click();
+        let clip = r.snapshot(window());
+        assert!(
+            !clip.events.iter().any(|event| event.at >= entered_at
+                && matches!(
+                    &event.kind,
+                    AttentionEventKind::FocusChanged { app: Some(_), .. }
+                        | AttentionEventKind::Click { .. }
+                )),
+            "an app that cannot be ruled out is never named and leaves no input"
+        );
+        assert!(
+            !clip.frames.is_empty(),
+            "the rest of the screen is still recorded"
         );
         r.stop();
     }

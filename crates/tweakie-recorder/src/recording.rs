@@ -927,11 +927,17 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
     }
 }
 
-/// Whether `app` is on the user's deny list, matching the stable id or the display name,
-/// case-insensitively. Tweakie itself is never matched: its own windows are already excluded.
+/// Whether `app` must be treated as excluded: it is on the user's deny list, matching the stable
+/// id or the display name case-insensitively, or — with a non-empty list — it has neither, so it
+/// cannot be ruled out (#164). Tweakie itself is never matched: its own windows are already
+/// excluded.
 fn is_denied(app: &FocusedApp, deny: &[String]) -> bool {
-    if app.pid == Some(std::process::id()) {
+    if app.pid == Some(std::process::id()) || deny.is_empty() {
         return false;
+    }
+    let readable = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+    if !readable(app.name.as_deref()) && !readable(app.id.as_deref()) {
+        return true;
     }
     let listed = |value: Option<&str>| {
         value
