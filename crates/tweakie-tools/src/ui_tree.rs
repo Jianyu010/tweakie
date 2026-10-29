@@ -430,7 +430,10 @@ mod tests {
             fn focused_app(&self) -> tweakie_driver::Result<tweakie_driver::FocusedApp> {
                 Err(DriverError::unsupported("focused_app", Platform::Windows))
             }
-            fn selected_text(&self) -> tweakie_driver::Result<Option<String>> {
+            fn selected_text(
+                &self,
+                _: Option<&tweakie_driver::FocusedApp>,
+            ) -> tweakie_driver::Result<Option<String>> {
                 Ok(None)
             }
             fn browser_url(

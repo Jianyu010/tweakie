@@ -200,7 +200,7 @@ mod tests {
                 ..Default::default()
             })
         }
-        fn selected_text(&self) -> Result<Option<String>> {
+        fn selected_text(&self, _: Option<&FocusedApp>) -> Result<Option<String>> {
             Ok(None)
         }
         fn browser_url(&self, _: &FocusedApp) -> Result<Option<String>> {
