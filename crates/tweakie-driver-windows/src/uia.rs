@@ -103,6 +103,8 @@ enum Request {
     },
     ElementAt {
         point: POINT,
+        /// Only accept the element when it belongs to this process.
+        pid: u32,
         reply: Sender<Result<Option<String>>>,
     },
 }
@@ -141,10 +143,12 @@ impl Uia {
     }
 
     /// A short label for the element at a physical screen point (`Button "Next"`), for a click
-    /// event. `Ok(None)` when nothing is there or the point is outside every window.
-    pub(crate) fn element_from_point(&self, point: POINT) -> Result<Option<String>> {
+    /// event, but only when the element belongs to `pid`. `Ok(None)` when nothing is there, the
+    /// point is outside every window, or the window under it is no longer the click's app: the
+    /// hit-test runs after the click, and the point may now be covered by another app (#164).
+    pub(crate) fn element_from_point(&self, point: POINT, pid: u32) -> Result<Option<String>> {
         self.request(
-            |reply| Request::ElementAt { point, reply },
+            |reply| Request::ElementAt { point, pid, reply },
             ELEMENT_AT_TIMEOUT,
             "element_from_point",
         )
@@ -314,18 +318,19 @@ fn serve(automation: &IUIAutomation, request: Request) {
                 .unwrap_or_else(|_| Err(os("ui_tree", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
-        Request::ElementAt { point, reply } => {
-            let result = catch_unwind(AssertUnwindSafe(|| element_at(automation, point)))
+        Request::ElementAt { point, pid, reply } => {
+            let result = catch_unwind(AssertUnwindSafe(|| element_at(automation, point, pid)))
                 .unwrap_or_else(|_| Err(os("element_from_point", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
     }
 }
 
-/// The element under a physical screen point, as a short label. An unavailable element is
-/// `Ok(None)`; any other failure is an error, which the input worker ignores (the click still
-/// counts, it just cannot be named).
-fn element_at(automation: &IUIAutomation, point: POINT) -> Result<Option<String>> {
+/// The element under a physical screen point, as a short label, when it belongs to `pid`. An
+/// element of another app is `Ok(None)` before any of its properties are read; an unavailable
+/// element is `Ok(None)`; any other failure is an error, which the input worker ignores (the
+/// click still counts, it just cannot be named).
+fn element_at(automation: &IUIAutomation, point: POINT, pid: u32) -> Result<Option<String>> {
     // SAFETY: a hit-test on a live client; it reads geometry and does not change focus.
     let element = match unsafe { automation.ElementFromPoint(point) } {
         Ok(element) => element,
@@ -342,6 +347,11 @@ fn element_at(automation: &IUIAutomation, point: POINT) -> Result<Option<String>
             ));
         }
     };
+    // The click's window is known from when it happened; the point now points at whatever is on
+    // top. Reading a name from another app here would put an excluded app's text into the event.
+    if !belongs_to(&element, pid) {
+        return Ok(None);
+    }
     let role = unsafe { element.CurrentControlType() }
         .ok()
         .map(|control_type| classify(control_type.0).1)

@@ -15,7 +15,8 @@
 //! driver's dedicated hit-test UI Automation client, and only then calls the Recorder's callback.
 //! The hook records the window under the point, so every event carries the app it belonged to at
 //! the moment it happened: a hit-test that runs after the user switched away cannot move an
-//! excluded app's click into the app they returned to (#164).
+//! excluded app's click into the app they returned to (#164). For the same reason the hit-test
+//! itself only names a click's element when that element belongs to the click's app.
 //! That callback must not call back into the driver (`unwatch_input`/`watch_input`): stop waits for
 //! an in-flight callback, and std's mutex is not reentrant. A stop that times out keeps the watch
 //! id, so a retry waits for the same callback instead of reporting success too early.
@@ -429,15 +430,21 @@ fn run_worker(
                 let Some((display, x, y)) = screen::point_fractions(point) else {
                     continue;
                 };
+                let app = event_app(window);
                 // A failed hit-test puts no element in the event; the click itself still counts.
-                let element = uia.element_from_point(point).ok().flatten();
+                // The element is accepted only from the app the click belonged to: a window that
+                // moved under the point since cannot name it (#164).
+                let element = app
+                    .as_ref()
+                    .and_then(|app| app.pid)
+                    .and_then(|pid| uia.element_from_point(point, pid).ok().flatten());
                 InputEvent::Click {
                     at,
                     display,
                     x,
                     y,
                     element,
-                    app: event_app(window),
+                    app,
                 }
             }
         };

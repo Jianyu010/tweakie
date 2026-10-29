@@ -122,7 +122,10 @@ pub fn document_path(window: &AXUIElement) -> Result<Option<String>> {
 }
 
 /// The element under a global point, as its role and name: `AXButton "Next"`.
-pub fn element_at(x: f64, y: f64) -> Result<Option<String>> {
+/// The element under a point, as a short label, when it belongs to `expected_pid`. The hit-test
+/// runs after the click, so the point may now be over another app; reading its text then would
+/// leak an excluded app's label into the click (#164).
+pub fn element_at(x: f64, y: f64, expected_pid: u32) -> Result<Option<String>> {
     // SAFETY: no arguments; the system-wide element.
     let system = unsafe { AXUIElement::new_system_wide() };
     // SAFETY: valid element; failure only means the default timeout stays.
@@ -139,6 +142,9 @@ pub fn element_at(x: f64, y: f64) -> Result<Option<String>> {
     };
     // SAFETY: Copy rule: we own the returned reference.
     let hit = unsafe { CFRetained::from_raw(hit) };
+    if pid(&hit) != Some(expected_pid) {
+        return Ok(None);
+    }
     let role = string(&hit, "AXRole")?;
     let name = match string(&hit, "AXTitle")?.filter(|t| !t.is_empty()) {
         Some(t) => Some(t),
@@ -150,6 +156,17 @@ pub fn element_at(x: f64, y: f64) -> Result<Option<String>> {
         (None, Some(n)) => Some(format!("\"{}\"", clip(&n, 80))),
         (None, None) => None,
     })
+}
+
+/// The process an element belongs to, when Accessibility reports it. A failed read is `None`,
+/// which an ownership check treats as not the expected app.
+fn pid(element: &AXUIElement) -> Option<u32> {
+    let mut pid = 0i32;
+    // SAFETY: `pid` is a valid out-pointer for the element's process id.
+    let err = unsafe { element.pid(NonNull::from(&mut pid)) };
+    (err == AXError::Success)
+        .then_some(pid)
+        .and_then(|pid| u32::try_from(pid).ok())
 }
 
 fn clip(s: &str, max: usize) -> String {

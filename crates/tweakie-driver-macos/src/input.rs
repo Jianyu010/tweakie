@@ -2,9 +2,10 @@
 //! check (Secure Input, screen lock).
 //!
 //! One CGEventTap serves every watcher. It runs on its own thread with its own run loop and only
-//! forwards raw points: the tap is disabled by the system if its callback is slow, so the AX
-//! hit-test that names the element under a click runs on a second worker thread. Key events are
-//! never in the tap's mask.
+//! forwards raw points and the window the event belongs to: the tap is disabled by the system if
+//! its callback is slow, so the AX hit-test that names the element under a click runs on a second
+//! worker thread, and only names it when the element is still the click's own app's (#164). Key
+//! events are never in the tap's mask.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -265,10 +266,11 @@ fn run_worker(rx: Receiver<Raw>) {
             }
             Raw::Click { at, x, y, window } => {
                 let (display, fx, fy) = screen::normalize(x, y);
-                let element = if ax::trusted() {
-                    ax::element_at(x, y).ok().flatten()
-                } else {
-                    None
+                let app = window.and_then(event_app);
+                // The AX hit-test runs after the tap: only the click's own app may name it (#164).
+                let element = match app.as_ref().and_then(|app| app.pid) {
+                    Some(pid) if ax::trusted() => ax::element_at(x, y, pid).ok().flatten(),
+                    _ => None,
                 };
                 InputEvent::Click {
                     at,
@@ -276,7 +278,7 @@ fn run_worker(rx: Receiver<Raw>) {
                     x: fx,
                     y: fy,
                     element,
-                    app: window.and_then(event_app),
+                    app,
                 }
             }
         };
@@ -287,11 +289,19 @@ fn run_worker(rx: Receiver<Raw>) {
 }
 
 /// The window number under the pointer when the event happened. Read in the tap itself, because
-/// the window under the pointer can change before the worker runs (#164).
+/// the window under the pointer can change before the worker runs (#164). The window that can
+/// handle the event comes first: a click-through overlay or tooltip under the point is not where
+/// the click goes.
 fn window_under(event: &CGEvent) -> Option<u32> {
-    let window =
-        CGEvent::integer_value_field(Some(event), CGEventField::MouseEventWindowUnderMousePointer);
-    u32::try_from(window).ok().filter(|window| *window != 0)
+    [
+        CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+        CGEventField::MouseEventWindowUnderMousePointer,
+    ]
+    .into_iter()
+    .find_map(|field| {
+        let window = CGEvent::integer_value_field(Some(event), field);
+        u32::try_from(window).ok().filter(|window| *window != 0)
+    })
 }
 
 /// The app a click or scroll belonged to: the process that owned the window under the pointer

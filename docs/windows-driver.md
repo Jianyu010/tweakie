@@ -98,7 +98,10 @@ to start from.
      cannot block the ask flow's worker. The hook records the window under the point
      (`WindowFromPoint`), so every event names the app it belonged to when it happened, with a UWP
      frame host resolved to its hosted app (#164): a hit-test that finishes after the user
-     switched back cannot move an excluded app's click into the app they returned to. Keys are
+     switched back cannot move an excluded app's click into the app they returned to. The
+     hit-test likewise names a click only when the element under the point still belongs to that
+     app (process id, or the UWP app its window resolves to); otherwise the click is kept without
+     an element, so a window that moved over the point cannot contribute its text. Keys are
      never in the hook's message set. Every mouse event is reported, including one another tool
      injects (an on-screen keyboard, automation, remote desktop); once `perform` exists it must
      suppress the events Tweakie itself injects (#17). `unwatch_input` posts `WM_QUIT`, which
