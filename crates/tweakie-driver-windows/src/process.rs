@@ -285,7 +285,7 @@ fn is_visible_with_title(window: HWND) -> bool {
 }
 
 /// The executable's friendly name from its version resource, falling back to the file stem.
-fn display_name(path: &Path) -> Option<String> {
+pub(crate) fn display_name(path: &Path) -> Option<String> {
     version_description(path).or_else(|| fallback_name(path))
 }
 

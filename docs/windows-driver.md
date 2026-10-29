@@ -141,8 +141,9 @@ be read while the list is non-empty, is an error instead of a tree. The window i
 and read directly, so a focus change during the walk cannot swap in another app's tree. It walks
 the control view's direct children per node (`ControlViewCondition` +
 `FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the real hierarchy instead of a
-flat list and stays bounded by `max_depth` / `max_nodes` (hard caps: 16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
-only add noise and provider calls. The walk also stops after 8 s, before the 10 s caller timeout,
+flat list and stays bounded by `max_depth` / `max_nodes` (hard caps: 16 levels and 4000 nodes).
+Offscreen children are skipped: virtualized lists and hidden menus only add noise and provider
+calls. The walk also stops after 8 s, before the 10 s caller timeout,
 so a slow provider yields a partial tree instead of an error and releases the worker; each node
 inspects at most the remaining node budget plus 256 offscreen or unreadable children, so one very
 wide node cannot cause thousands of cross-process calls.
@@ -182,7 +183,8 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
   There is no DXGI Desktop Duplication fallback.
 - Excluded apps (#164): Windows.Graphics.Capture has no per-window exclusion for another process,
   so after the capture and before the crop, `screenshot.rs` walks the top-level windows in Z order,
-  matches their executable paths (`ApplicationFrameHost.exe` resolves to the hosted UWP app) and
+  matches their executable path or display name (`ApplicationFrameHost.exe` resolves to the
+  hosted UWP app) and
   fills the visible part of each excluded window with an opaque neutral colour. Regions covered by
   a higher opaque window are not filled; layered, transparent and unknown windows are not treated
   as occluders. A window whose owner cannot be read is treated as excluded, and a missing geometry

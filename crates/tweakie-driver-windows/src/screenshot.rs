@@ -229,6 +229,7 @@ fn mask_excluded_windows(image: &mut RgbImage, monitor: Bounds, excluded: &Exclu
         }
         let hidden = match &path {
             Some(path) => excluded.is_excluded(&FocusedApp {
+                name: process::display_name(path),
                 id: Some(path.to_string_lossy().into_owned()),
                 pid: Some(pid),
                 ..Default::default()
