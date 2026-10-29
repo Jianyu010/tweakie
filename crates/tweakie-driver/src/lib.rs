@@ -52,8 +52,13 @@ pub trait OsDriver: Send + Sync {
     /// The app and window the user is looking at.
     fn focused_app(&self) -> Result<FocusedApp>;
 
-    /// Text selected in the focused element, or `None` when nothing is selected.
-    fn selected_text(&self) -> Result<Option<String>>;
+    /// Text selected in `app`'s focused element, or `None` when nothing is selected.
+    ///
+    /// Drivers read the selection from `app` itself where the platform allows it, so a focus
+    /// change while the read runs cannot return another app's text (#164). `None` reads the app
+    /// in front right now; callers pass it only when the user excludes no app, so an excluded
+    /// app cannot be behind it.
+    fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>>;
 
     /// URL of the active tab when `app` is a supported browser, else `None`.
     fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>>;
@@ -662,7 +667,7 @@ impl OsDriver for UnsupportedDriver {
     fn focused_app(&self) -> Result<FocusedApp> {
         Err(DriverError::unsupported("focused_app", self.platform()))
     }
-    fn selected_text(&self) -> Result<Option<String>> {
+    fn selected_text(&self, _: Option<&FocusedApp>) -> Result<Option<String>> {
         Err(DriverError::unsupported("selected_text", self.platform()))
     }
     fn browser_url(&self, _: &FocusedApp) -> Result<Option<String>> {

@@ -48,7 +48,9 @@ to start from.
      + `QueryFullProcessImageNameW`; the display name comes from the executable's version resource
      (`FileDescription`, falling back to the file stem); `GetWindowTextW` gives the window title.
      `id` is the executable path (the contract allows this; AUMID is deferred). UWP apps hosted by
-     `ApplicationFrameHost.exe` resolve to the child process. `display` is the foreground window's
+     `ApplicationFrameHost.exe` resolve to the child process; when that child cannot be resolved
+     the app stays unidentified rather than being named after the frame host, so a non-empty
+     excluded list fails closed (#164). `display` is the foreground window's
      monitor (`MonitorFromWindow`), not the cursor's. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
@@ -60,8 +62,10 @@ to start from.
    - `displays`: **done** — `EnumDisplayMonitors` returns every attached `HMONITOR`; the Recorder
      captures the display under the cursor at 2 fps and the others at one frame every 2 s (#103).
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
-     -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. Password fields, no pattern or no
-     selection are `Ok(None)`; the driver never sends Ctrl+C or touches the clipboard.
+     -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. The caller names the app that was
+     checked and the driver drops the element unless it belongs to that app, so a focus change
+     during the read cannot return another app's selection (#164). Password fields, no pattern or
+     no selection are `Ok(None)`; the driver never sends Ctrl+C or touches the clipboard.
    - `browser_url`: **done** — UI Automation address bar of Chromium browsers
      (Chrome/Chromium/Edge/Brave/Vivaldi/Arc) and Firefox. Non-browsers return `Ok(None)` before
      UI Automation starts. See the UI Automation section below.
@@ -112,9 +116,13 @@ connection and transaction timeouts and turns off `AutoSetFocus`, so a hung prov
 capture for long and reading a control never moves focus. A request that times out causes the
 worker handle to be dropped; the next call starts a fresh one.
 
-- `selected_text` asks for the focused element and its `TextPattern` (or `TextPattern2`). A
-  password field, a provider without the pattern, or an empty selection is `Ok(None)`. A failed
-  `IsPassword` read is treated as a password (fail closed), so unreadable text is never forwarded.
+- `selected_text` asks for the focused element and its `TextPattern` (or `TextPattern2`). When the
+  caller named an app, the element must belong to it: its `ProcessId`, or the process of its
+  window resolved like the foreground app (so a UWP app hosted by `ApplicationFrameHost.exe`
+  still matches). A focus change that moved to another app reads `Ok(None)` instead of that app's
+  selection (#164). A password field, a
+  provider without the pattern, or an empty selection is `Ok(None)`. A failed `IsPassword` read is
+  treated as a password (fail closed), so unreadable text is never forwarded.
 - `browser_url` first matches the exe against the browser whitelist, then reads `ValuePattern`s of
   the window's Edit controls. `browser.rs` ranks them: a locale-independent automation-id/class
   hint (`omnibox`, `urlbar`, `address`) **and** a URL-shaped value are required, with top-of-window

@@ -146,17 +146,22 @@ impl OsDriver for MacDriver {
         })
     }
 
-    fn selected_text(&self) -> Result<Option<String>> {
+    fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
         if !ax::trusted() {
             return Err(DriverError::PermissionDenied(Permission::Accessibility));
         }
-        // The frontmost app's focused element, as in the Swift app. (The system-wide element's
-        // AXFocusedUIElement often answers kAXErrorCannotComplete.)
-        let pid = autoreleasepool(|_| {
-            NSWorkspace::sharedWorkspace()
-                .frontmostApplication()
-                .map(|app| app.processIdentifier())
-        });
+        // The app's focused element, as in the Swift app. (The system-wide element's
+        // AXFocusedUIElement often answers kAXErrorCannotComplete.) Reading the app's own tree
+        // binds the selection to the app that was checked: a focus change while this runs cannot
+        // return another app's text. Without a pid there is nothing to bind to, so no selection.
+        let pid = match app {
+            Some(app) => app.pid.and_then(|pid| i32::try_from(pid).ok()),
+            None => autoreleasepool(|_| {
+                NSWorkspace::sharedWorkspace()
+                    .frontmostApplication()
+                    .map(|app| app.processIdentifier())
+            }),
+        };
         match pid {
             Some(pid) => ax::selected_text(&ax::application(pid)),
             None => Ok(None),

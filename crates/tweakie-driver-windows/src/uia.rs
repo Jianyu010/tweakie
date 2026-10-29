@@ -87,7 +87,11 @@ pub(crate) struct Uia {
 }
 
 enum Request {
-    SelectedText(Sender<Result<Option<String>>>),
+    SelectedText {
+        /// Only accept the focused element when it belongs to this process.
+        pid: Option<u32>,
+        reply: Sender<Result<Option<String>>>,
+    },
     BrowserUrl {
         window: isize,
         reply: Sender<Result<Option<String>>>,
@@ -108,9 +112,9 @@ impl Uia {
         Self::default()
     }
 
-    pub(crate) fn selected_text(&self) -> Result<Option<String>> {
+    pub(crate) fn selected_text(&self, pid: Option<u32>) -> Result<Option<String>> {
         self.request(
-            Request::SelectedText,
+            |reply| Request::SelectedText { pid, reply },
             SELECTED_TEXT_TIMEOUT,
             "selected_text",
         )
@@ -290,9 +294,9 @@ fn harden(automation: &IUIAutomation) {
 
 fn serve(automation: &IUIAutomation, request: Request) {
     match request {
-        Request::SelectedText(reply) => {
+        Request::SelectedText { pid, reply } => {
             // A panic must not unwind through the worker loop or kill later captures.
-            let result = catch_unwind(AssertUnwindSafe(|| selected_text(automation)))
+            let result = catch_unwind(AssertUnwindSafe(|| selected_text(automation, pid)))
                 .unwrap_or_else(|_| Err(os("selected_text", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
@@ -370,7 +374,7 @@ fn clip(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn selected_text(automation: &IUIAutomation) -> Result<Option<String>> {
+fn selected_text(automation: &IUIAutomation, pid: Option<u32>) -> Result<Option<String>> {
     // SAFETY: reads the focused element from a live client; no state is changed.
     let focused = match unsafe { automation.GetFocusedElement() } {
         Ok(focused) => focused,
@@ -387,6 +391,14 @@ fn selected_text(automation: &IUIAutomation) -> Result<Option<String>> {
             ));
         }
     };
+
+    // The caller checked an app before reading; the element in front now must be that app's.
+    // Otherwise focus moved while the capture ran and the selection belongs to another app.
+    if let Some(pid) = pid
+        && !belongs_to(&focused, pid)
+    {
+        return Ok(None);
+    }
 
     // A password selection must never reach the model, even if the provider exposes TextPattern.
     if is_password(&focused) {
@@ -798,6 +810,24 @@ fn property(value: windows::core::Result<windows::core::BSTR>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
 }
 
+/// Whether `element` belongs to the process `pid`. A UWP app's element can report
+/// `ApplicationFrameHost.exe` as its process, so the element's window is resolved the same way
+/// `focused_app` resolves the foreground window; a property read that fails is a mismatch.
+fn belongs_to(element: &IUIAutomationElement, pid: u32) -> bool {
+    // SAFETY: reads a property of a live element; no state is changed.
+    let element_pid = unsafe { element.CurrentProcessId() }
+        .ok()
+        .and_then(|element_pid| u32::try_from(element_pid).ok());
+    if element_pid == Some(pid) {
+        return true;
+    }
+    // SAFETY: reads a property of a live element; no state is changed.
+    let Ok(window) = (unsafe { element.CurrentNativeWindowHandle() }) else {
+        return false;
+    };
+    crate::process::window_app(window).0 == pid
+}
+
 /// Whether a control is a password field. A failed property read counts as a password: text we
 /// cannot prove is safe must never reach the model.
 fn is_password(element: &IUIAutomationElement) -> bool {
@@ -1028,8 +1058,8 @@ mod tests {
     #[ignore = "needs an interactive desktop with a text selection"]
     fn selected_text_live() {
         let driver = crate::WindowsDriver::new();
-        println!("{:?}", driver.selected_text());
-        assert!(driver.selected_text().is_ok());
+        println!("{:?}", driver.selected_text(None));
+        assert!(driver.selected_text(None).is_ok());
     }
 
     /// A focused browser works, or pass `TWEAKIE_TEST_BROWSER_PID` to test a window that is not
