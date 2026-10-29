@@ -223,7 +223,10 @@ function renderDeniedApps(apps, stale = []) {
 function renderRunningApps(apps) {
   runningApps = apps;
   const query = appSearch.value.trim().toLowerCase();
-  const excluded = new Set(deniedApps.map((app) => (app.id ?? app.label).toLowerCase()));
+  const tied = new Set(deniedApps.filter((app) => app.id).map((app) => app.id.toLowerCase()));
+  const named = new Set(
+    deniedApps.filter((app) => !app.id).map((app) => app.label.trim().toLowerCase()),
+  );
   const shown = apps.filter((app) => !query
     || app.label.toLowerCase().includes(query)
     || app.id.toLowerCase().includes(query));
@@ -241,9 +244,14 @@ function renderRunningApps(apps) {
     const windows = app.windows == null
       ? ""
       : ` · ${app.windows} window${app.windows === 1 ? "" : "s"}`;
-    const already = excluded.has(app.id.toLowerCase()) || excluded.has(app.label.toLowerCase());
+    const already = tied.has(app.id.toLowerCase());
+    // A name-only entry keeps its app selectable: picking it is how the entry becomes exact.
+    const namedOnly = !already
+      && (named.has(app.id.toLowerCase()) || named.has(app.label.toLowerCase()));
     option.disabled = already;
-    option.textContent = `${app.label} — ${app.id}${windows}${already ? " (excluded)" : ""}`;
+    option.textContent = `${app.label} — ${app.id}${windows}${
+      already ? " (excluded)" : namedOnly ? " (name only — pick to tie)" : ""
+    }`;
     return option;
   }));
 }
@@ -352,7 +360,12 @@ $("running-app-add").onclick = () => {
   const picked = [...runningAppsSelect.selectedOptions]
     .filter((option) => !option.disabled)
     .map((option) => ({ id: option.value, label: option.dataset.label || option.value }));
-  if (picked.length > 0) saveDeniedApps([...deniedApps, ...picked]);
+  if (picked.length === 0) return;
+  // Picking makes the exclusion exact: a name-only entry the pick answers (by id or name) is
+  // replaced, so its over-matching text does not stay behind the tied id.
+  const texts = new Set(picked.flatMap((app) => [app.id.toLowerCase(), app.label.toLowerCase()]));
+  const kept = deniedApps.filter((app) => app.id || !texts.has(app.label.trim().toLowerCase()));
+  saveDeniedApps([...kept, ...picked]);
 };
 
 $("app-refresh").onclick = () => loadRunningApps();
