@@ -1,7 +1,7 @@
-//! Pauses recording during Secure Input, on lock and for a denied app (ADR-0003, Privacy). While
-//! paused the buffer is cleared and nothing is recorded.
+//! Pauses recording during Secure Input and on lock (ADR-0003, Privacy). While paused the buffer
+//! is cleared and nothing is recorded. An excluded app (#164) does not pause: it leaves no name
+//! or input, and its pixels are left out by the driver.
 
-use tweakie_common::one_line;
 use tweakie_contracts::{Issue, IssueKind};
 use tweakie_driver::{DriverError, PauseReason};
 
@@ -17,23 +17,13 @@ pub(crate) fn issue(reason: PauseReason) -> Issue {
     )
 }
 
-/// The note while the app in front is on the user's deny list.
-pub(crate) fn denied(name: Option<&str>, id: Option<&str>) -> Issue {
-    let app = name
-        .and_then(app_label)
-        .or_else(|| id.and_then(app_label))
-        .unwrap_or_else(|| "the frontmost app".into());
+/// The note while the app in front is excluded (#164). It never names the app: the note itself
+/// is context.
+pub(crate) fn excluded() -> Issue {
     Issue::new(
         IssueKind::PermissionDenied,
-        format!("recent activity paused: {app} is on your deny list"),
+        "recent activity: the frontmost app is excluded, so its name and input are left out",
     )
-}
-
-/// A window/app name or id as one sanitized line, or `None` when nothing readable is left.
-fn app_label(value: &str) -> Option<String> {
-    let value = one_line(value, 80);
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// The note while the driver cannot say when to pause, so nothing is recorded.
@@ -66,12 +56,9 @@ mod tests {
             IssueKind::PermissionDenied
         );
         assert_eq!(
-            denied(Some("Bank"), None).message,
-            "recent activity paused: Bank is on your deny list"
+            excluded().message,
+            "recent activity: the frontmost app is excluded, so its name and input are left out"
         );
-        assert_eq!(
-            denied(None, Some("com.bank.app")).message,
-            "recent activity paused: com.bank.app is on your deny list"
-        );
+        assert_eq!(excluded().kind, IssueKind::PermissionDenied);
     }
 }

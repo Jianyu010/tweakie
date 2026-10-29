@@ -42,13 +42,15 @@ impl Recorder {
         self.recording.is_running()
     }
 
-    /// Replaces the apps the user asked to keep out of recent activity (ADR-0003). Entries match
-    /// the stable app id (bundle id on macOS, AppUserModelID or executable path on Windows) or the
-    /// app name, case-insensitively. Any change clears the buffer, since it may already hold
-    /// frames or events from an app just denied; a denied app in front keeps it clear, and the
-    /// snapshot and tails stay empty with an issue. The list is kept across [`Recorder::stop`]
-    /// and [`Recorder::start`]. The same list is published to the shared driver as the capture
-    /// policy (#164), so the ask's on-demand text capture honours it too.
+    /// Replaces the apps whose pixels and text must never reach model-bound context (#164,
+    /// ADR-0003). Entries match the stable app id (bundle id on macOS, executable path on
+    /// Windows) or the app name, case-insensitively. Any change clears the buffer, since it may
+    /// already hold frames or events from an app just excluded. While an excluded app is in
+    /// front, recording goes on: the driver leaves its pixels out of the frames, its focus event
+    /// is generic, a tail keeps its safe frames with an unnamed `returned_to`, and its clicks
+    /// and scrolls are dropped. The list is kept across [`Recorder::stop`] and
+    /// [`Recorder::start`]. The same list is published to the shared driver as the capture
+    /// policy, so the ask's on-demand capture uses it too.
     pub fn set_denied_apps(&self, apps: Vec<String>) {
         self.recording.set_denied_apps(apps);
     }
@@ -421,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_app_clears_the_buffer_and_records_nothing() {
+    fn an_excluded_app_records_safe_frames_but_leaves_no_name() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
         let r = Recorder::with_config(driver.clone(), fast());
@@ -430,47 +432,72 @@ mod tests {
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
         driver.switch_to("Bank", "com.bank.app");
+        // Recording goes on: the driver leaves the app's pixels out, so the rest is useful.
         assert!(eventually(|| {
             let clip = r.snapshot(window());
-            clip.frames.is_empty()
-                && clip.events.is_empty()
-                && clip.issues.iter().any(|i| i.message.contains("deny list"))
+            !clip.frames.is_empty()
+                && clip
+                    .events
+                    .iter()
+                    .any(|e| matches!(e.kind, AttentionEventKind::FocusChanged { app: None, .. }))
         }));
+        assert!(
+            !r.snapshot(window()).events.iter().any(|e| matches!(
+                &e.kind,
+                AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
+            )),
+            "the excluded app is never named"
+        );
+        assert!(
+            r.snapshot(window())
+                .issues
+                .iter()
+                .any(|i| i.message.contains("excluded")),
+            "the clip says why the name is missing"
+        );
         driver.click();
         assert!(
-            r.snapshot(window()).events.is_empty(),
-            "input while a denied app is in front is dropped"
+            !r.snapshot(window())
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, AttentionEventKind::Click { .. })),
+            "input while an excluded app is in front is dropped"
         );
 
         driver.switch_to("Mail", "com.apple.mail");
-        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
-        assert!(
+        assert!(eventually(|| {
             !r.snapshot(window())
                 .issues
                 .iter()
-                .any(|i| i.message.contains("deny list"))
-        );
+                .any(|i| i.message.contains("excluded"))
+        }));
     }
 
     #[test]
     fn a_windows_executable_path_keeps_an_app_out() {
         // Windows has no bundle id: the driver supplies the executable path. Match it like any
-        // other stable id, ignoring case, so a hand-typed path still denies the app.
+        // other stable id, ignoring case, so a hand-typed path still excludes the app.
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Bank", r"C:\Program Files\Bank\bank.exe");
         let r = Recorder::with_config(driver.clone(), fast());
         r.set_denied_apps(vec![r"c:\program files\BANK\Bank.exe".into()]);
         r.start();
-        assert!(eventually(|| {
-            let clip = r.snapshot(window());
-            clip.frames.is_empty()
-                && clip.events.is_empty()
-                && clip.issues.iter().any(|i| i.message.contains("deny list"))
-        }));
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
         driver.click();
+        let clip = r.snapshot(window());
         assert!(
-            r.snapshot(window()).events.is_empty(),
-            "no click from the denied executable"
+            !clip
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, AttentionEventKind::Click { .. })),
+            "no click from the excluded executable"
+        );
+        assert!(
+            !clip.events.iter().any(|e| matches!(
+                &e.kind,
+                AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
+            )),
+            "the executable path excludes the app by name too"
         );
         r.stop();
     }
@@ -485,14 +512,26 @@ mod tests {
 
         driver.switch_to("Bank", "com.bank.app");
         // The name matches case-insensitively; the buffer clears without waiting for a tick.
+        let cleared_at = SystemTime::now();
         r.set_denied_apps(vec![" bank ".into()]);
         let clip = r.snapshot(window());
-        assert!(clip.frames.is_empty() && clip.events.is_empty());
-        assert!(clip.issues.iter().any(|i| i.message.contains("deny list")));
+        assert!(
+            clip.frames.iter().all(|frame| frame.at >= cleared_at)
+                && clip.events.iter().all(|event| event.at >= cleared_at),
+            "nothing from before the list change survives"
+        );
+        // Recording resumes: exclusion is not a pause.
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        assert!(
+            r.snapshot(window())
+                .issues
+                .iter()
+                .any(|i| i.message.contains("excluded"))
+        );
     }
 
     #[test]
-    fn a_tail_into_a_denied_app_is_empty_and_says_why() {
+    fn a_tail_into_an_excluded_app_keeps_safe_frames_without_naming_it() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
         let r = Recorder::with_config(driver.clone(), fast());
@@ -501,21 +540,20 @@ mod tests {
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
         driver.switch_to("Bank", "com.bank.app");
-        assert!(eventually(|| {
-            r.snapshot(window())
-                .issues
-                .iter()
-                .any(|i| i.message.contains("deny list"))
-        }));
         let tail = r.tail(
             TailKind::Return,
             SystemTime::now(),
-            Duration::from_millis(50),
+            Duration::from_millis(200),
             Cancel::default(),
         );
-        assert!(tail.returned_to.is_none(), "a denied app is never named");
-        assert!(tail.frames.is_empty() && tail.events.is_empty());
-        assert!(tail.issues.iter().any(|i| i.message.contains("deny list")));
+        let returned = tail.returned_to.expect("the return is still reported");
+        assert_eq!(returned.app, None, "an excluded app is never named");
+        assert_eq!(returned.window_title, None);
+        assert!(!tail.frames.is_empty(), "its safe frames are kept");
+        assert!(!tail.events.iter().any(|e| matches!(
+            &e.kind,
+            AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
+        )));
     }
 
     #[test]
@@ -560,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tail_drops_a_window_denied_while_it_was_recording() {
+    fn a_tail_does_not_name_an_app_excluded_while_it_was_recording() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
         let r = Arc::new(Recorder::with_config(driver.clone(), fast()));
@@ -580,11 +618,24 @@ mod tests {
             Cancel::default(),
         );
         assert!(
-            tail.returned_to.is_none(),
-            "the newly denied app is not named"
+            tail.returned_to.is_some(),
+            "the return itself is still reported"
         );
-        assert!(tail.frames.is_empty() && tail.events.is_empty());
-        assert!(tail.issues.iter().any(|i| i.message.contains("deny list")));
+        assert_eq!(
+            tail.returned_to
+                .as_ref()
+                .and_then(|target| target.app.clone()),
+            None,
+            "the newly excluded app is not named"
+        );
+        assert!(!tail.events.iter().any(|e| matches!(
+            &e.kind,
+            AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
+        )));
+        assert!(
+            !tail.issues.iter().any(|i| i.message.contains("Bank")),
+            "no note names the excluded app"
+        );
     }
 
     #[test]

@@ -16,9 +16,9 @@ manual check. Pass, deterministic only: timeline lines and earlier screens say "
 the display the user left, not the other monitor; focus changes, clicks and scrolls name their
 display. The focus display is the focused window's monitor; macOS falls back to the cursor only
 without Accessibility, and leaves it unknown when the window geometry cannot be read; a tail
-with an unknown returned display carries no screen. A denied app only stops recording while it
-is frontmost; if it is left open on another display, that display's frame may still contain it.
-Unplugging a display drops its buffered frames."""
+with an unknown returned display carries no screen. An excluded app is left out of every
+display's frame, including one left open on another display. Unplugging a display drops its
+buffered frames."""
 fixtures = []
 
 [setup]

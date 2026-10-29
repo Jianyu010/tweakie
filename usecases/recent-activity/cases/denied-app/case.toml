@@ -1,6 +1,6 @@
 id = "denied-app"
 uc = "UC-008"
-title = "A denied app leaves no trace"
+title = "An excluded app leaves no name or pixels"
 tier = "weekly"
 status = "documented"
 differs_by = "state"
@@ -10,9 +10,11 @@ repeats = 1
 budget_minutes = 3
 notes = """
 Needs the runner to drive Settings (or settings.json) and switch apps; Settings can edit the deny
-list, but the runner cannot click it yet. Pass, deterministic only: with an app on the deny list, a snapshot while it is frontmost has no
-frame or event and carries the deny-list note; a tail into it is empty with no returned_to; after
-focus returns to an allowed app, new frames appear and nothing from the denied stretch comes back.
+list, but the runner cannot click it yet. Pass, deterministic only: with an app on the deny list,
+a snapshot while it is frontmost still has frames and a generic focus event, but no app name,
+window title or click from it, and says it was left out; a tail into it keeps its safe frames with
+an unnamed returned_to; after focus returns to an allowed app, recording continues and nothing
+names the excluded app.
 """
 
 [setup]
