@@ -28,9 +28,9 @@ mod uia;
 use std::sync::Arc;
 
 use tweakie_driver::{
-    CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId, InputAction,
-    InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform, Result,
-    Screenshot, ScreenshotRequest, UiNode, UiTreeRequest, WatchId,
+    CursorPosition, DriverError, ExcludedApps, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
+    InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform,
+    Result, Screenshot, ScreenshotRequest, UiNode, UiTreeRequest, WatchId,
 };
 
 #[derive(Debug)]
@@ -41,6 +41,7 @@ pub struct WindowsDriver {
     /// recording cannot block the ask flow's worker or consume its abandoned-worker budget.
     hit_test: Arc<uia::Uia>,
     input: input::Manager,
+    excluded: ExcludedApps,
 }
 
 impl Default for WindowsDriver {
@@ -51,6 +52,7 @@ impl Default for WindowsDriver {
             uia: Arc::new(uia::Uia::new()),
             hit_test: Arc::new(uia::Uia::new()),
             input: input::Manager::default(),
+            excluded: ExcludedApps::default(),
         }
     }
 }
@@ -113,6 +115,14 @@ impl OsDriver for WindowsDriver {
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
         screenshot::screenshot(request)
+    }
+
+    fn set_excluded_apps(&self, apps: Vec<String>) {
+        self.excluded.set(apps);
+    }
+
+    fn is_excluded(&self, app: &FocusedApp) -> bool {
+        self.excluded.is_excluded(app)
     }
 
     fn displays(&self) -> Result<Vec<tweakie_driver::DisplayId>> {

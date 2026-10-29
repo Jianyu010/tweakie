@@ -25,8 +25,9 @@
 //!   thread for AppKit), the driver handles that internally.
 //! - **Blocking calls.** Methods block. Callers in async code run them on a blocking pool.
 
+use std::collections::HashSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub type Result<T> = std::result::Result<T, DriverError>;
 
@@ -64,6 +65,20 @@ pub trait OsDriver: Send + Sync {
     /// `request.max_dimension` pixels. When `request.cursor_crop` is set, the result also carries
     /// a full-resolution crop around that point, from the same capture.
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot>;
+
+    /// Replace the apps whose pixels and text must never leave the device (#164). Drivers that
+    /// capture keep this policy and apply it to every screenshot; the default is for drivers
+    /// with no capture path.
+    fn set_excluded_apps(&self, apps: Vec<String>) {
+        let _ = apps;
+    }
+
+    /// Whether `app` is on the user's excluded list. Text capture uses this; image capture uses
+    /// the same policy inside [`OsDriver::screenshot`].
+    fn is_excluded(&self, app: &FocusedApp) -> bool {
+        let _ = app;
+        false
+    }
 
     /// The displays that can be captured right now. Callers pass an id to
     /// [`ScreenshotRequest::display`]. The order is unspecified; a driver that cannot list them
@@ -267,6 +282,48 @@ pub struct FocusedApp {
     /// The display the focused window is on, when the driver can tell. This is the window's
     /// monitor, not the cursor's: a keyboard switch moves no pointer.
     pub display: Option<DisplayId>,
+}
+
+/// The apps whose pixels and text must never leave the device (#164).
+///
+/// One policy for both context paths: [`OsDriver::screenshot`] applies it to images, and text
+/// capture uses [`Self::is_excluded`]. Entries are matched case-insensitively against the stable
+/// id (bundle id on macOS, executable path on Windows) and, for entries saved before stable ids,
+/// the display name. The display name is only a compatibility key: it is never the primary key.
+#[derive(Debug, Default)]
+pub struct ExcludedApps {
+    keys: RwLock<HashSet<String>>,
+}
+
+impl ExcludedApps {
+    /// Replace the whole list. Empty and whitespace-only entries are ignored, and duplicate keys
+    /// collapse case-insensitively.
+    pub fn set(&self, apps: Vec<String>) {
+        let keys = apps.iter().filter_map(|app| normalized_key(app)).collect();
+        *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
+    }
+
+    /// Whether `app` is excluded. Tweakie itself is never matched: its windows are already kept
+    /// out of captures. An entry matches the app's stable id or its display name.
+    pub fn is_excluded(&self, app: &FocusedApp) -> bool {
+        if app.pid == Some(std::process::id()) {
+            return false;
+        }
+        let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        if keys.is_empty() {
+            return false;
+        }
+        let id = app.id.as_deref().and_then(normalized_key);
+        let name = app.name.as_deref().and_then(normalized_key);
+        id.as_ref().is_some_and(|id| keys.contains(id))
+            || name.as_ref().is_some_and(|name| keys.contains(name))
+    }
+}
+
+/// One matching key: trimmed and lowercased, or `None` for an empty value.
+fn normalized_key(value: &str) -> Option<String> {
+    let value = value.trim().to_lowercase();
+    (!value.is_empty()).then_some(value)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -653,5 +710,51 @@ mod tests {
             d.focused_app(),
             Err(DriverError::Unsupported { .. })
         ));
+    }
+
+    fn app(id: Option<&str>, name: Option<&str>) -> FocusedApp {
+        FocusedApp {
+            id: id.map(str::to_owned),
+            name: name.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn excluded_apps_match_ids_and_names_case_insensitively() {
+        let policy = ExcludedApps::default();
+        policy.set(vec![
+            " COM.APPLE.MAIL ".into(),
+            "Mail".into(),
+            r" C:\Program Files\Bank\Bank.exe ".into(),
+            "Notes".into(),
+            "  ".into(),
+        ]);
+
+        assert!(policy.is_excluded(&app(Some("com.apple.mail"), Some("Other"))));
+        assert!(policy.is_excluded(&app(None, Some("Mail"))));
+        assert!(policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
+        assert!(policy.is_excluded(&app(None, Some("notes"))));
+        assert!(!policy.is_excluded(&app(Some("com.apple.Safari"), Some("Safari"))));
+    }
+
+    #[test]
+    fn replacing_the_excluded_apps_removes_old_keys() {
+        let policy = ExcludedApps::default();
+        policy.set(vec!["Mail".into()]);
+        assert!(policy.is_excluded(&app(None, Some("Mail"))));
+        policy.set(vec![]);
+        assert!(!policy.is_excluded(&app(None, Some("Mail"))));
+    }
+
+    #[test]
+    fn tweakie_is_never_excluded_from_its_own_list() {
+        let policy = ExcludedApps::default();
+        policy.set(vec!["app.tweakie".into()]);
+        assert!(!policy.is_excluded(&FocusedApp {
+            id: Some("app.tweakie".into()),
+            pid: Some(std::process::id()),
+            ..Default::default()
+        }));
     }
 }

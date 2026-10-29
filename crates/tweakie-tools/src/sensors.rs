@@ -31,19 +31,26 @@ pub fn capture_context_traced(
     let accessibility_off = denied(Permission::Accessibility);
     let screen_off = denied(Permission::ScreenCapture);
 
-    // The app name and id need no permission; the window details do.
+    // The app name and id need no permission; the window details do. The exclusion check comes
+    // first: an excluded app contributes no text at all, not even its name (#164).
+    let mut excluded = false;
     trace("focused_app");
     match driver.focused_app() {
         Ok(app) => {
-            packet.app_name = app.name.clone();
-            packet.app_id = app.id.clone();
-            if !accessibility_off {
-                packet.window_title = app.window_title.clone();
-                packet.document_path = app.document_path.clone();
-            }
-            if app.id.is_some() {
-                trace("browser_url");
-                packet.url = issues.take(driver.browser_url(&app)).flatten();
+            excluded = driver.is_excluded(&app);
+            if excluded {
+                issues.note("the focused app is excluded");
+            } else {
+                packet.app_name = app.name.clone();
+                packet.app_id = app.id.clone();
+                if !accessibility_off {
+                    packet.window_title = app.window_title.clone();
+                    packet.document_path = app.document_path.clone();
+                }
+                if app.id.is_some() {
+                    trace("browser_url");
+                    packet.url = issues.take(driver.browser_url(&app)).flatten();
+                }
             }
         }
         Err(e) => issues.push(e),
@@ -51,14 +58,18 @@ pub fn capture_context_traced(
 
     if accessibility_off {
         issues.push(DriverError::PermissionDenied(Permission::Accessibility));
-    } else {
+    } else if !excluded {
         trace("selected_text");
         packet.selected_text = issues.take(driver.selected_text()).flatten();
     }
 
     trace("cursor");
     let cursor = issues.take(driver.cursor());
-    if let Some(c) = cursor {
+    if let Some(c) = cursor
+        && !excluded
+    {
+        // The position belongs to the excluded app's window, so it is not model text. The
+        // screenshot below still uses its display, and the image is cleaned by the driver.
         packet.cursor_in_screenshot = Some((c.x, c.y));
     }
     if screen_off {
@@ -82,9 +93,12 @@ struct Issues(Vec<String>);
 
 impl Issues {
     fn push(&mut self, error: DriverError) {
-        let note = error.to_string();
-        if !self.0.contains(&note) {
-            self.0.push(note);
+        self.note(&error.to_string());
+    }
+
+    fn note(&mut self, note: &str) {
+        if !self.0.iter().any(|n| n == note) {
+            self.0.push(note.to_owned());
         }
     }
 
@@ -107,6 +121,7 @@ mod tests {
         url: Result<Option<String>>,
         screenshot: Result<Screenshot>,
         screenshot_requests: Mutex<Vec<ScreenshotRequest>>,
+        excluded: ExcludedApps,
     }
 
     impl Default for FakeDriver {
@@ -131,6 +146,7 @@ mod tests {
                     cursor_crop: None,
                 }),
                 screenshot_requests: Mutex::new(vec![]),
+                excluded: ExcludedApps::default(),
             }
         }
     }
@@ -164,6 +180,12 @@ mod tests {
         fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
             self.screenshot_requests.lock().unwrap().push(*request);
             self.screenshot.clone()
+        }
+        fn set_excluded_apps(&self, apps: Vec<String>) {
+            self.excluded.set(apps);
+        }
+        fn is_excluded(&self, app: &FocusedApp) -> bool {
+            self.excluded.is_excluded(app)
         }
         fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
             Ok(UiNode::default())
@@ -210,6 +232,43 @@ mod tests {
         assert_eq!(
             driver.screenshot_requests.lock().unwrap()[0].display,
             Some(DisplayId(7))
+        );
+    }
+
+    #[test]
+    fn an_excluded_frontmost_app_leaves_no_text_but_keeps_the_screenshot() {
+        let driver = FakeDriver::default();
+        driver.set_excluded_apps(vec!["msedge".into()]);
+        let p = capture_context(&driver);
+
+        assert_eq!(p.app_name, None);
+        assert_eq!(p.app_id, None);
+        assert_eq!(p.window_title, None);
+        assert_eq!(p.document_path, None);
+        assert_eq!(p.url, None);
+        assert_eq!(p.selected_text, None);
+        assert_eq!(p.cursor_in_screenshot, None);
+        // Only the excluded app's pixels are a problem; the rest of the screen is still useful.
+        assert_eq!(p.screenshot_jpeg, Some(vec![0xFF, 0xD8]));
+        assert_eq!(p.capture_issues, ["the focused app is excluded"]);
+        assert_eq!(
+            driver.screenshot_requests.lock().unwrap().as_slice(),
+            [ScreenshotRequest {
+                display: Some(DisplayId(7)),
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_excluded_app_skips_the_text_reads() {
+        let driver = FakeDriver::default();
+        driver.set_excluded_apps(vec!["Edge".into()]);
+        let mut steps = Vec::new();
+        capture_context_traced(&driver, &mut |step| steps.push(step));
+        assert_eq!(
+            steps,
+            ["permissions", "focused_app", "cursor", "screenshot"]
         );
     }
 

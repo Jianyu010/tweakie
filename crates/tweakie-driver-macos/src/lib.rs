@@ -23,14 +23,16 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_core_graphics::CGRequestScreenCaptureAccess;
 use objc2_foundation::{NSString, NSURL};
 use tweakie_driver::{
-    CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
-    InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
+    CursorPosition, DisplayId, DriverError, ExcludedApps, FocusedApp, HotKey, HotKeyCallback,
+    HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
     PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode,
     UiTreeRequest, WatchId,
 };
 
 #[derive(Debug, Default)]
-pub struct MacDriver {}
+pub struct MacDriver {
+    excluded: ExcludedApps,
+}
 
 impl MacDriver {
     pub fn new() -> Self {
@@ -174,6 +176,14 @@ impl OsDriver for MacDriver {
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
         screen::screenshot(request)
+    }
+
+    fn set_excluded_apps(&self, apps: Vec<String>) {
+        self.excluded.set(apps);
+    }
+
+    fn is_excluded(&self, app: &FocusedApp) -> bool {
+        self.excluded.is_excluded(app)
     }
 
     fn displays(&self) -> Result<Vec<DisplayId>> {

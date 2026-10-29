@@ -6,8 +6,9 @@
 //! `--ui-tree-evidence` prints the tree the way the context compiler would hand it over, as one
 //! untrusted text evidence item. With `--attention`, it first runs the Recorder for that many
 //! seconds (switch windows and click around meanwhile) and adds its recent activity, as an ask
-//! would, and keeps it running while the packet is captured; with `--attention`, `--deny` apps
-//! leave no frame or event, as the Settings deny list does. `--stop-recorder` stops the Recorder
+//! would, and keeps it running while the packet is captured. `--deny` apps are left out of both
+//! the Recorder and the packet, with or without `--attention`, as the Settings list does.
+//! `--stop-recorder` stops the Recorder
 //! before the packet instead, for a run whose own captures must not overlap the packet's. The
 //! Each main-thread step is announced on stderr before it runs -- starting and waiting on the
 //! Recorder, the clip's snapshot and printing, the context-capture steps, attaching the clip, the
@@ -62,18 +63,14 @@ fn main() -> ExitCode {
             _ => return usage(),
         }
     }
-    // The deny list only reaches the Recorder, which only runs with `--attention`: a run without
-    // it would silently test nothing.
-    if !denied.is_empty() && attention.is_none() {
-        eprintln!("--deny applies to --attention: it is the Recorder's list");
-        return usage();
-    }
     if stop_recorder && attention.is_none() {
         eprintln!("--stop-recorder applies to --attention: there is no Recorder without it");
         return usage();
     }
 
     let driver = current_driver();
+    // The packet's capture also honours the list, even without `--attention` (#164).
+    driver.set_excluded_apps(denied.clone());
     println!("driver: {}", driver.platform().name());
     for p in driver.permissions() {
         println!("permission: {:?} = {:?}", p.permission, p.state);
