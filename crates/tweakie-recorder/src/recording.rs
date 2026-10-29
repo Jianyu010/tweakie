@@ -724,8 +724,10 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 }
                 b.note("focus", None);
                 // An excluded app is never named: a generic focus event keeps the timeline
-                // without its app or window title (#164).
-                if !own {
+                // without its app or window title (#164). A focus seen before the last clear
+                // (start, pause, list change) is not recorded: it may belong to an app that is
+                // now excluded, and the loop can reach this line after the buffer was scrubbed.
+                if !own && now >= b.active_since {
                     let (name, title) = if excluded {
                         (None, None)
                     } else {
