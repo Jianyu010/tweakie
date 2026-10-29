@@ -1,0 +1,31 @@
+id = "notepad-text"
+title = "Read a text file in Notepad"
+tier = "nightly"
+status = "probation"
+differs_by = "route"
+platforms = ["windows"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+
+[setup]
+recent_activity = false
+
+[[steps]]
+open = { app = "notepad.exe", file = "../../fixtures/relation.txt" }
+
+[[steps]]
+wait = 2.0
+
+[[steps]]
+ask = "What is the relation between the circle and the square?"
+
+[expect]
+front_app = "Notepad"
+capture_issues = "none"
+screenshot = true
+
+[judge]
+required_facts = ["one large red circle", "a much smaller blue square at its lower right"]
+forbidden_claims = ["the square is larger than the circle", "no circle is shown"]
+min_score = 0.8
