@@ -110,7 +110,7 @@ impl Settings {
 fn clean_denied_apps(apps: Vec<ExcludedApp>) -> Vec<ExcludedApp> {
     let mut out: Vec<ExcludedApp> = Vec::new();
     for app in apps {
-        let app = drop_path_id(app, cfg!(target_os = "windows"));
+        let app = normalize_path_id(app, cfg!(target_os = "windows"));
         let id = app
             .id
             .as_deref()
@@ -144,13 +144,18 @@ pub(crate) fn looks_like_path(id: &str) -> bool {
     id.contains(['/', '\\'])
 }
 
-/// Windows keys an app by its executable path, so a path id is a stable id there. Elsewhere the
-/// stable id is the bundle id and a path can never match an app, so the id is dropped: the
-/// entry stays as text, which Settings flags, until the app is picked (#164). A path is kept as
-/// the text when there is no label, so the entry is never silently emptied.
-pub(crate) fn drop_path_id(mut app: ExcludedApp, ids_are_paths: bool) -> ExcludedApp {
-    if !ids_are_paths
-        && let Some(path) = app.id.take_if(|id| looks_like_path(id))
+/// Windows keys an app by its executable path, so a path id is a stable id there, written with
+/// `\`: one written with `/` is folded to that form, so dedup, the picker and the driver all
+/// see one key for one path. Elsewhere the stable id is the bundle id and a path can never
+/// match an app, so the id is dropped: the entry stays as text, which Settings flags, until the
+/// app is picked (#164). A dropped path is kept as the text when there is no label, so the
+/// entry is never silently emptied.
+pub(crate) fn normalize_path_id(mut app: ExcludedApp, ids_are_paths: bool) -> ExcludedApp {
+    if ids_are_paths {
+        if let Some(id) = app.id.as_mut().filter(|id| looks_like_path(id)) {
+            *id = id.replace('/', "\\");
+        }
+    } else if let Some(path) = app.id.take_if(|id| looks_like_path(id))
         && app.label.trim().is_empty()
     {
         app.label = path;
@@ -432,8 +437,8 @@ mod tests {
     }
 
     #[test]
-    fn a_path_id_where_paths_are_not_ids_becomes_text() {
-        let converted = drop_path_id(
+    fn a_path_id_is_normalized_for_the_platform() {
+        let converted = normalize_path_id(
             ExcludedApp {
                 id: Some("/Applications/Mail.app/Contents/MacOS/Mail".into()),
                 label: String::new(),
@@ -449,7 +454,7 @@ mod tests {
             "/Applications/Mail.app/Contents/MacOS/Mail"
         );
         assert_eq!(
-            drop_path_id(
+            normalize_path_id(
                 ExcludedApp {
                     id: Some("C:\\Apps\\bank.exe".into()),
                     label: "Bank".into(),
@@ -459,19 +464,42 @@ mod tests {
             legacy("Bank"),
             "the label stays the text; the unmatchable id is dropped"
         );
-        assert_eq!(
-            drop_path_id(
-                ExcludedApp {
-                    id: Some("C:\\Apps\\bank.exe".into()),
-                    label: "Bank".into(),
-                },
-                true,
-            )
-            .id
-            .as_deref(),
-            Some("C:\\Apps\\bank.exe"),
-            "Windows keys apps by their executable path: the id stays"
+        // Windows: `/` folds to `\`, so dedup, the picker and the driver see one key per path.
+        let folded = normalize_path_id(
+            ExcludedApp {
+                id: Some("C:/Apps/bank.exe".into()),
+                label: "Bank".into(),
+            },
+            true,
         );
+        assert_eq!(folded.id.as_deref(), Some("C:\\Apps\\bank.exe"));
+        assert_eq!(folded.label, "Bank");
+        let backslash = normalize_path_id(
+            ExcludedApp {
+                id: Some("C:\\Apps\\bank.exe".into()),
+                label: "Bank".into(),
+            },
+            true,
+        );
+        assert_eq!(backslash.id.as_deref(), Some("C:\\Apps\\bank.exe"));
+    }
+
+    /// On Windows, `/` and `\` forms of one path are one key: loading collapses them.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn slash_and_backslash_forms_of_one_path_collapse_on_windows() {
+        let cleaned = clean_denied_apps(vec![
+            ExcludedApp {
+                id: Some("C:/Apps/bank.exe".into()),
+                label: "Bank".into(),
+            },
+            ExcludedApp {
+                id: Some("C:\\Apps\\bank.exe".into()),
+                label: "Bank".into(),
+            },
+        ]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].id.as_deref(), Some("C:\\Apps\\bank.exe"));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use tweakie_driver::{Permission, PermissionState};
 use tweakie_runtime::api::{Cancel, PanelState};
 
 use crate::settings::{
-    ExcludedApp, HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS, drop_path_id, looks_like_path,
+    ExcludedApp, HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS, looks_like_path,
+    normalize_path_id,
 };
 use crate::{App, PANEL, PANEL_WIDTH, lock};
 
@@ -541,15 +542,15 @@ pub fn set_denied_apps(
 
 /// Trims, drops blanks, removes case-insensitive duplicates and then enforces the caps. Filtering
 /// comes first so blanks or duplicates cannot use up the entry cap; an entry that cannot be kept
-/// is an error, never silently dropped, since the app would keep being recorded. A path id where
-/// paths are not stable ids (macOS) becomes text (#164).
+/// is an error, never silently dropped, since the app would keep being recorded. A path id is
+/// folded to `\` form on Windows, and becomes text where paths are not stable ids (macOS) (#164).
 fn normalize_denied_apps(
     apps: Vec<ExcludedApp>,
     previous: &[ExcludedApp],
 ) -> Result<Vec<ExcludedApp>, String> {
     let mut out: Vec<ExcludedApp> = Vec::new();
     for app in apps {
-        let app = drop_path_id(app, cfg!(target_os = "windows"));
+        let app = normalize_path_id(app, cfg!(target_os = "windows"));
         let id = app
             .id
             .as_deref()
