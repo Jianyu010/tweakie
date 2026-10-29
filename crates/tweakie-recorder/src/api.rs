@@ -138,6 +138,12 @@ mod tests {
         }
 
         fn click_on(&self, display: DisplayId, at: SystemTime) {
+            self.click_from(display, at, self.app_ref());
+        }
+
+        /// A click the driver attributes to `app`, as a driver that names the app when the input
+        /// happens does, even when it is reported after the user switched elsewhere.
+        fn click_from(&self, display: DisplayId, at: SystemTime, app: Option<AppRef>) {
             let cb = self.input.lock().unwrap().clone().expect("watching");
             cb(InputEvent::Click {
                 at,
@@ -145,7 +151,27 @@ mod tests {
                 x: 0.5,
                 y: 0.25,
                 element: Some("AXButton \"Next\"".into()),
+                app,
             });
+        }
+
+        /// The app the driver would name for a click right now.
+        fn app_ref(&self) -> Option<AppRef> {
+            if self.nameless.load(Ordering::Relaxed) {
+                return Some(AppRef {
+                    pid: Some(1),
+                    ..Default::default()
+                });
+            }
+            Some(AppRef {
+                id: self.app_id.lock().unwrap().clone(),
+                name: Some(self.app.lock().unwrap().clone()),
+                pid: Some(if self.own_front.load(Ordering::Relaxed) {
+                    std::process::id()
+                } else {
+                    1
+                }),
+            })
         }
 
         fn set_displays(&self, displays: &[u64]) {
@@ -818,25 +844,33 @@ mod tests {
     }
 
     #[test]
-    fn a_late_click_from_a_denied_app_is_dropped_after_focus_returns() {
+    fn a_click_from_a_visit_no_poll_saw_is_dropped_after_the_return() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
-        // The loop sleeps for ten seconds after its first frame: it sees the excluded app
-        // (through the list change) but never the return, so only the callback's own reads decide.
+        // The loop sleeps for ten seconds after its first frame, so it never sees the visit to
+        // the excluded app at all: only the app the driver names on the event can tell.
         let mut config = fast();
         config.tick = Duration::from_secs(10);
         config.frame_interval = Duration::from_secs(10);
         let r = Recorder::with_config(driver.clone(), config);
+        r.set_denied_apps(vec!["com.bank.app".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
+        let during_visit = SystemTime::now();
         driver.switch_to("Bank", "com.bank.app");
-        r.set_denied_apps(vec!["com.bank.app".into()]);
         // The click was made inside the excluded app; its element lookup made it report late,
         // after the user had already switched back.
-        let during_bank = SystemTime::now();
         driver.switch_to("Mail", "com.apple.mail");
-        driver.click_at(during_bank);
+        driver.click_from(
+            DisplayId(1),
+            during_visit,
+            Some(AppRef {
+                id: Some("com.bank.app".into()),
+                name: Some("Bank".into()),
+                pid: Some(1),
+            }),
+        );
 
         let clip = r.snapshot(window());
         assert!(
@@ -844,7 +878,35 @@ mod tests {
                 .events
                 .iter()
                 .any(|e| matches!(e.kind, AttentionEventKind::Click { .. })),
-            "a late click from the excluded app leaves no event"
+            "a click from the excluded app leaves no event"
+        );
+    }
+
+    #[test]
+    fn an_allowed_apps_click_is_kept_while_an_excluded_app_is_in_front() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Bank", "com.bank.app");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.start();
+        // The user clicks another allowed window while the excluded app stays frontmost: the
+        // window under the pointer is what the click belonged to.
+        driver.click_from(
+            DisplayId(1),
+            SystemTime::now(),
+            Some(AppRef {
+                id: Some("com.apple.mail".into()),
+                name: Some("Mail".into()),
+                pid: Some(1),
+            }),
+        );
+        assert!(
+            eventually(|| r
+                .snapshot(window())
+                .events
+                .iter()
+                .any(|e| matches!(e.kind, AttentionEventKind::Click { .. }))),
+            "an allowed app's click is kept"
         );
     }
 

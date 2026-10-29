@@ -14,8 +14,8 @@ use tweakie_contracts::{
     Issue, IssueKind, TailKind,
 };
 use tweakie_driver::{
-    CursorCropRequest, DisplayId, DriverError, FocusedApp, InputEvent, OsDriver, PauseReason,
-    ScreenshotRequest, WatchId,
+    AppRef, CursorCropRequest, DisplayId, DriverError, FocusedApp, InputEvent, OsDriver,
+    PauseReason, ScreenshotRequest, WatchId,
 };
 
 use crate::events::EventTrack;
@@ -91,8 +91,9 @@ struct Buffer {
     /// the screen did not change.
     tail_displays: Vec<(u64, u64, bool)>,
     /// Input from before this moment is dropped: it is when recording started or last came back
-    /// from a pause, from not knowing, an excluded app, or Tweakie being in front. A click the
-    /// driver reports late can then never land in a stretch that was not being recorded.
+    /// from a pause, from not knowing, or from Tweakie being in front. A click the driver reports
+    /// late can then never land in a stretch that was not being recorded. Leaving an excluded app
+    /// does not move it: an event names the app it belonged to (#164).
     active_since: SystemTime,
     /// When the buffer was last cleared. Frames and events stamped before it never leave the
     /// buffer even when the loop pushed them after the clear, since a focus read that began
@@ -133,7 +134,7 @@ impl Buffer {
     }
 
     /// Whether input may be recorded right now. An excluded app in front does not stop it: the
-    /// callback re-reads focus and drops that app's own clicks and scrolls.
+    /// callback checks the app each event carries and drops that app's own clicks and scrolls.
     fn listening(&self) -> bool {
         self.recording
             && self.paused.is_none()
@@ -293,16 +294,16 @@ impl Recording {
             }
         }
         let buffer = self.buffer.clone();
-        let input_driver = self.driver.clone();
         let own = std::process::id();
         let watch = self.driver.watch_input(Arc::new(move |event| {
-            let (at, kind) = match event {
+            let (at, kind, app) = match event {
                 InputEvent::Click {
                     at,
                     display,
                     x,
                     y,
                     element,
+                    app,
                 } => (
                     at,
                     AttentionEventKind::Click {
@@ -311,26 +312,30 @@ impl Recording {
                         y,
                         element,
                     },
+                    app,
                 ),
-                InputEvent::Scroll { at, display } => {
-                    (at, AttentionEventKind::Scroll { display: display.0 })
+                InputEvent::Scroll { at, display, app } => {
+                    (at, AttentionEventKind::Scroll { display: display.0 }, app)
                 }
             };
-            // Re-read focus when input happens: a visit to an excluded app shorter than one poll
-            // must not leave a click (with its element text) or scroll behind. Focus is read
-            // before the buffer lock, as the loop does.
-            let front = input_driver.focused_app();
             let mut b = lock(&buffer);
-            // An app the loop still has in front as excluded holds input back even when the
-            // re-read already shows the return: a click made there can be delivered after the
-            // user switched back but before the next poll has seen it (#164).
-            if !b.listening() || b.denied || at < b.active_since {
+            if !b.listening() || at < b.active_since {
                 return;
             }
-            match front {
-                Ok(app) if app.pid == Some(own) || is_denied(&app, &b.deny) => return,
-                Err(_) => return,
-                _ => {}
+            // The driver names the app the input belonged to as it happened. Re-reading focus
+            // here would be too late: an excluded app visited between two polls, or a click
+            // reported after the user switched back, would then be judged by the app they
+            // returned to and its element text would land in that stretch (#164).
+            match app {
+                Some(app) if app.pid == Some(own) => return,
+                Some(app) => {
+                    if is_denied(&app, &b.deny) {
+                        return;
+                    }
+                }
+                // An app that cannot be named with a list to check fails closed.
+                None if !b.deny.is_empty() => return,
+                None => {}
             }
             b.events.push(at, kind);
         }));
@@ -492,7 +497,7 @@ impl Recording {
         // useful for the safe frames it carries (#164).
         let deny = lock(&self.buffer).deny.clone();
         let mut returned_to = returned.as_ref().and_then(|app| {
-            if is_denied(app, &deny) {
+            if is_denied(&AppRef::from(app), &deny) {
                 Some(unnamed_target())
             } else {
                 focus_target(app.clone())
@@ -572,7 +577,10 @@ impl Recording {
         }
         // The list may have changed while the tail ran: whatever it now excludes is left out,
         // starting with the returned app's name.
-        if returned.as_ref().is_some_and(|app| is_denied(app, &b.deny)) {
+        if returned
+            .as_ref()
+            .is_some_and(|app| is_denied(&AppRef::from(app), &b.deny))
+        {
             returned_to = Some(unnamed_target());
         }
         if hold {
@@ -941,7 +949,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
 /// id or the display name case-insensitively, or — with a non-empty list — it has neither, so it
 /// cannot be ruled out (#164). Tweakie itself is never matched: its own windows are already
 /// excluded.
-fn is_denied(app: &FocusedApp, deny: &[String]) -> bool {
+fn is_denied(app: &AppRef, deny: &[String]) -> bool {
     if app.pid == Some(std::process::id()) || deny.is_empty() {
         return false;
     }
@@ -961,16 +969,16 @@ fn is_denied(app: &FocusedApp, deny: &[String]) -> bool {
     listed(app.id.as_deref()) || listed(app.name.as_deref())
 }
 
-/// Records whether the frontmost app is excluded; coming out of one starts a new stretch so no
-/// late input from the excluded app lands in it. Going in keeps the buffer: the driver already
-/// left the app's pixels out of the frames (#164). Returns the new answer.
+/// Records whether the frontmost app is excluded. Going in or out keeps the buffer: the driver
+/// already left the app's pixels out of the frames, and each input event names the app it
+/// belonged to, so no stretch has to be restarted for a visit (#164). Returns the new answer.
 fn update_denied(b: &mut Buffer, app: &FocusedApp, now: SystemTime) -> bool {
-    let denied = is_denied(app, &b.deny);
-    let was = b.denied;
+    let denied = is_denied(&AppRef::from(app), &b.deny);
     let was_unknown = b.focus_unknown;
     b.denied = denied;
     b.focus_unknown = false;
-    if !denied && (was || was_unknown) {
+    // Input from while focus was unreadable cannot be tied to an app; it stays out.
+    if !denied && was_unknown {
         b.active_since = now;
     }
     b.note("deny", denied.then(pause::excluded));
