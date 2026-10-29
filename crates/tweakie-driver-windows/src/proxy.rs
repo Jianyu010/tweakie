@@ -1,6 +1,8 @@
 //! The system HTTP(S) proxy: the manual proxy of the user's Internet Options (Settings → Network
 //! → Proxy), read with `WinHttpGetIEProxyConfigForCurrentUser`. A proxy auto-config (PAC) script
-//! or auto-detect would need a per-URL lookup and is not followed.
+//! or auto-detect would need a per-URL lookup and is not followed: when one is on and no manual
+//! proxy is set, [`system_proxy`] reports an error rather than an empty proxy, so the caller can
+//! tell a PAC-managed machine from one with no proxy instead of connecting directly.
 
 use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows::Win32::Networking::WinHttp::{
@@ -17,13 +19,32 @@ pub(crate) fn system_proxy() -> Result<SystemProxy> {
         operation: "system_proxy",
         message: e.message(),
     })?;
+    // Read the flags before the strings are freed; they live in the struct, not the strings.
+    let auto_detect = config.fAutoDetect.as_bool();
+    let auto_config = !config.lpszAutoConfigUrl.is_null();
     // SAFETY: each string is null or a NUL-terminated wide string WinHTTP allocated.
-    let proxy = unsafe { take(config.lpszProxy) };
-    unsafe {
-        take(config.lpszProxyBypass);
-        take(config.lpszAutoConfigUrl);
+    let proxy = unsafe {
+        let proxy = take(config.lpszProxy);
+        let _ = take(config.lpszProxyBypass);
+        let _ = take(config.lpszAutoConfigUrl);
+        proxy
+    };
+    from_config(proxy, auto_detect, auto_config)
+}
+
+/// What a WinHTTP answer means once its strings are read: a manual list is parsed; auto-detect or
+/// a PAC script with no manual proxy is an error, not an empty proxy.
+fn from_config(proxy: Option<String>, auto_detect: bool, auto_config: bool) -> Result<SystemProxy> {
+    match proxy {
+        Some(list) => Ok(parse(&list)),
+        None if auto_detect || auto_config => Err(DriverError::Os {
+            operation: "system_proxy",
+            message: "the proxy is set by a PAC script or auto-detect, which Tweakie does not \
+                      follow"
+                .into(),
+        }),
+        None => Ok(SystemProxy::default()),
     }
-    Ok(proxy.map(|list| parse(&list)).unwrap_or_default())
 }
 
 /// Reads and frees one string WinHTTP allocated with `GlobalAlloc`.
@@ -42,8 +63,8 @@ unsafe fn take(s: PWSTR) -> Option<String> {
 }
 
 /// Parses a WinINet proxy list: entries separated by `;` or whitespace, each `host:port` (every
-/// protocol) or `scheme=host:port` (one protocol), the address optionally prefixed `http://`.
-/// A per-scheme entry wins over a shared one; a missing port is 80.
+/// protocol) or `scheme=host:port` (one protocol), the address optionally prefixed `http://` or
+/// `https://` in any case. A per-scheme entry wins over a shared one; a missing port is 80.
 fn parse(list: &str) -> SystemProxy {
     let (mut shared, mut https, mut http) = (None, None, None);
     for entry in list
@@ -72,10 +93,7 @@ fn parse(list: &str) -> SystemProxy {
 
 fn server(address: &str) -> Option<ProxyServer> {
     let address = address.trim();
-    let address = address
-        .strip_prefix("http://")
-        .unwrap_or(address)
-        .trim_end_matches('/');
+    let address = strip_scheme(address).trim_end_matches('/');
     let (host, port) = match address.rsplit_once(':') {
         // Not the colon inside a bare IPv6 address.
         Some((host, port)) if !port.contains(']') && !host.ends_with(':') => {
@@ -87,6 +105,19 @@ fn server(address: &str) -> Option<ProxyServer> {
         host: host.to_string(),
         port,
     })
+}
+
+/// Drops an `http://` or `https://` prefix in any case; anything else is returned unchanged.
+fn strip_scheme(address: &str) -> &str {
+    ["http://", "https://"]
+        .into_iter()
+        .find_map(|scheme| {
+            address
+                .get(..scheme.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+                .map(|_| &address[scheme.len()..])
+        })
+        .unwrap_or(address)
 }
 
 #[cfg(test)]
@@ -119,6 +150,24 @@ mod tests {
         let proxy = parse("shared:1 https=http://secure:2/");
         assert_eq!(proxy.https, at("secure", 2));
         assert_eq!(proxy.http, at("shared", 1));
+    }
+
+    #[test]
+    fn scheme_prefix_in_any_case() {
+        assert_eq!(parse("https=HTTP://secure:2").https, at("secure", 2));
+        assert_eq!(parse("http=HTTPS://web:1").http, at("web", 1));
+        assert_eq!(parse("HTTPS://shared:3").http, at("shared", 3));
+        assert_eq!(parse("https=HtTpS://s:4/").https, at("s", 4));
+    }
+
+    #[test]
+    fn auto_config_without_manual_proxy_is_an_error() {
+        assert!(from_config(None, true, false).is_err());
+        assert!(from_config(None, false, true).is_err());
+        assert_eq!(from_config(None, false, false), Ok(SystemProxy::default()));
+        // A manual proxy is used even when auto-detect is also on.
+        let proxy = from_config(Some("127.0.0.1:7890".into()), true, true).unwrap();
+        assert_eq!(proxy.https, at("127.0.0.1", 7890));
     }
 
     #[test]

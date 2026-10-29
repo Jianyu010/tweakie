@@ -96,9 +96,11 @@ to start from.
 4. **Network** — **done** (#161):
    - `system_proxy`: **done** — `WinHttpGetIEProxyConfigForCurrentUser` reads the manual proxy of
      Internet Options and `proxy.rs` parses its list (`host:port` for every protocol or
-     `http=…;https=…`, a per-scheme entry winning, port 80 when omitted). A PAC script or
-     auto-detect is not followed. The app passes the result to the Claude Code CLI as
-     `HTTPS_PROXY` when its environment has none.
+     `http=…;https=…`, a per-scheme entry winning, port 80 when omitted, an `http://` or
+     `https://` prefix in any case accepted). A PAC script or auto-detect is not followed: a
+     machine configured only that way yields a `DriverError`, not an empty proxy, so a PAC-managed
+     network is not mistaken for one that needs none. The app passes the result to the Claude Code
+     CLI as `HTTPS_PROXY` when its environment has none.
 
 ## UI Automation
 
