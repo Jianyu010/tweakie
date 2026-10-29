@@ -12,6 +12,9 @@ pub struct Run {
     pub sha: String,
     pub platform: String,
     pub agent: Option<String>,
+    /// The endpoint the answer models used, when it is not the provider's default. Never a key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     pub judge: Option<JudgeInfo>,
     pub started_at: String,
     pub finished_at: String,

@@ -373,7 +373,7 @@ fn front_is(app: &str, focused: &tweakie_driver::FocusedApp) -> bool {
 
 /// Sends one question; returns time to first text, the whole answer, total time, and the token
 /// usage the backend reported, if it did.
-async fn ask(
+pub(crate) async fn ask(
     provider: &dyn AgentProvider,
     question: &str,
     context: ContextPacket,
