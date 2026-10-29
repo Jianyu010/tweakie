@@ -184,11 +184,13 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
 - Excluded apps (#164): Windows.Graphics.Capture has no per-window exclusion for another process,
   so after the capture and before the crop, `screenshot.rs` walks the top-level windows in Z order,
   matches their executable path or display name (`ApplicationFrameHost.exe` resolves to the
-  hosted UWP app) and
-  fills the visible part of each excluded window with an opaque neutral colour. Regions covered by
-  a higher opaque window are not filled; layered, transparent and unknown windows are not treated
-  as occluders. A window whose owner cannot be read is treated as excluded, and a missing geometry
-  fills the whole frame. This keeps the cursor crop free of excluded pixels.
+  hosted UWP app) and fills the visible part of each excluded window with an opaque neutral
+  colour. The window list is read before and after the frame and both are masked, so a window
+  that closes or opens during the capture is still covered. Regions covered by a higher opaque
+  window are not filled; layered, transparent, region-shaped, Mica/Acrylic and unreadable-style
+  windows are not treated as occluders, and an occluder is inset by its DPI-scaled corner radius.
+  A window whose owner cannot be read is treated as excluded, and a missing geometry fills the
+  whole frame. This keeps the cursor crop free of excluded pixels.
 - `SetIsCursorCaptureEnabled` and `SetIsBorderRequired(false)` are best effort: older builds do not
   implement the border setter.
 - Live check: `cargo test -p tweakie-driver-windows -- --ignored screenshot_live` prints the JPEG

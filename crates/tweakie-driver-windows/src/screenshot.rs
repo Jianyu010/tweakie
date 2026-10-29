@@ -30,7 +30,9 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{
+    E_ACCESSDENIED, ERROR_SUCCESS, GetLastError, HMODULE, HWND, LPARAM, RECT, SetLastError, TRUE,
+};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
     D3D_FEATURE_LEVEL_11_1,
@@ -41,16 +43,17 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, HMONITOR};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED,
@@ -66,9 +69,6 @@ const FRAME_POLL: Duration = Duration::from_millis(16);
 const FEATURE_LEVELS: [D3D_FEATURE_LEVEL; 2] = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
 /// The opaque fill for an excluded app's visible pixels: a neutral dark grey.
 const MASK: [u8; 3] = [32, 32, 32];
-/// Rounded corners make a higher window's full rect slightly larger than its opaque pixels, so
-/// shrink it before subtracting it: over-masking the sliver is safe, leaving it uncovered is not.
-const OCCLUDER_INSET: i32 = 1;
 
 pub(crate) fn screenshot(
     request: &ScreenshotRequest,
@@ -80,12 +80,18 @@ pub(crate) fn screenshot(
     exclude_own_windows();
     ensure_winrt();
 
+    // Snapshot the windows on both sides of the frame and mask both, so a window that closes or
+    // appears between them is still covered. The residual race is a window that appears and
+    // disappears entirely within the capture.
+    let monitor_bounds = Bounds::from_rect(monitor_rect);
+    let before = window_states(monitor_bounds, excluded);
     let (rgb, width, height) = capture(monitor, request.include_cursor)?;
+    let after = window_states(monitor_bounds, excluded);
     let mut image = RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| os("screenshot", "capture produced an invalid buffer".into()))?;
     // Fill the excluded apps' visible pixels before any crop, so the full-resolution cursor crop
     // cannot contain them either.
-    mask_excluded_windows(&mut image, Bounds::from_rect(monitor_rect), excluded);
+    mask_excluded_windows(&mut image, monitor_bounds, [before, after]);
     // The crop comes from the full-resolution image, before the display is scaled down.
     let cursor_crop = optional_crop(&image, request.cursor_crop);
     let (out_width, out_height) = fit(width, height, request.max_dimension);
@@ -181,17 +187,30 @@ unsafe extern "system" fn exclude_window(window: HWND, _: LPARAM) -> BOOL {
     TRUE
 }
 
-/// Fill the visible pixels of every window owned by an excluded app.
+/// One top-level window as seen just before the frame: what to mask, and whether it can hide
+/// the windows below it.
+struct WindowState {
+    bounds: Bounds,
+    hidden: bool,
+    occluder: Option<Bounds>,
+}
+
+/// Snapshot the visible top-level windows before the capture.
 ///
 /// Windows.Graphics.Capture has no per-window exclusion for another process, so the image is
 /// cleaned after the capture and before any crop. EnumWindows lists top-level windows from the top
 /// of the Z order down: a window is subtracted from the excluded windows already seen, then joins
-/// the occluders for the windows below it. Layered, transparent and unknown windows are not
-/// treated as occluders (their pixels may let what is behind them show through). An owner that
-/// cannot be resolved is treated as excluded, and a missing geometry fills the whole frame.
-fn mask_excluded_windows(image: &mut RgbImage, monitor: Bounds, excluded: &ExcludedApps) {
+/// the occluders for the windows below it. Layered, transparent, shaped, backdrop and unknown
+/// windows are not treated as occluders (their pixels may let what is behind them show through).
+/// An owner that cannot be resolved is treated as excluded, and a missing geometry (`None`) means
+/// only a fully masked frame is safe.
+///
+/// The capture takes one of these snapshots before and one after the frame and masks both, so a
+/// window that closes, opens or moves in between is still covered. The residual race is a window
+/// that both appears and disappears entirely within the capture.
+fn window_states(monitor: Bounds, excluded: &ExcludedApps) -> Option<Vec<WindowState>> {
     if excluded.is_empty() {
-        return;
+        return Some(Vec::new());
     }
 
     let mut windows: Vec<HWND> = Vec::new();
@@ -204,7 +223,7 @@ fn mask_excluded_windows(image: &mut RgbImage, monitor: Bounds, excluded: &Exclu
     }
 
     let own_pid = std::process::id();
-    let mut occluders: Vec<Bounds> = Vec::new();
+    let mut states = Vec::new();
     for window in windows {
         // SAFETY: plain state queries on a handle from EnumWindows.
         if !unsafe { IsWindowVisible(window) }.as_bool()
@@ -219,11 +238,7 @@ fn mask_excluded_windows(image: &mut RgbImage, monitor: Bounds, excluded: &Exclu
             // occlude anything in the resulting image.
             continue;
         }
-        let Some(bounds) = window_bounds(window).map(|bounds| bounds.clipped(monitor)) else {
-            // With no geometry, the only safe image is one without any of this window's pixels.
-            fill_whole(image);
-            return;
-        };
+        let bounds = window_bounds(window)?.clipped(monitor);
         if bounds.is_empty() {
             continue;
         }
@@ -237,14 +252,43 @@ fn mask_excluded_windows(image: &mut RgbImage, monitor: Bounds, excluded: &Exclu
             // The owner cannot be read, so the window cannot be ruled out.
             None => true,
         };
-        if hidden {
-            for part in visible_parts(bounds, &occluders) {
-                fill_bounds(image, monitor, part);
+        let occluder = if is_opaque(window) {
+            let inset = bounds.inset(corner_inset(unsafe { GetDpiForWindow(window) }));
+            (!inset.is_empty()).then_some(inset)
+        } else {
+            None
+        };
+        states.push(WindowState {
+            bounds,
+            hidden,
+            occluder,
+        });
+    }
+    Some(states)
+}
+
+/// Fill the visible pixels of every window owned by an excluded app, from each snapshot. A
+/// snapshot of `None` means the windows could not be read safely, so the whole frame is filled.
+/// Each snapshot is applied independently: the union of what either one would mask is safe, even
+/// when Z order or geometry changed between them.
+fn mask_excluded_windows(
+    image: &mut RgbImage,
+    monitor: Bounds,
+    snapshots: [Option<Vec<WindowState>>; 2],
+) {
+    if snapshots.iter().any(Option::is_none) {
+        fill_whole(image);
+        return;
+    }
+    for states in snapshots.into_iter().flatten() {
+        let mut occluders: Vec<Bounds> = Vec::new();
+        for state in states {
+            if state.hidden {
+                for part in visible_parts(state.bounds, &occluders) {
+                    fill_bounds(image, monitor, part);
+                }
             }
-        }
-        if is_opaque(window) {
-            let occluder = bounds.inset(OCCLUDER_INSET);
-            if !occluder.is_empty() {
+            if let Some(occluder) = state.occluder {
                 occluders.push(occluder);
             }
         }
@@ -399,12 +443,53 @@ fn is_cloaked(window: HWND) -> bool {
     result.is_ok() && cloaked != 0
 }
 
-/// A normal opaque window can hide the windows below it. Layered and transparent windows may show
-/// what is behind them, so they are never subtracted as occluders.
+/// A normal opaque window can hide the windows below it. Layered, transparent, region-shaped and
+/// backdrop windows may show what is behind them, so they are never subtracted as occluders. A
+/// failed style read is not trusted either.
 fn is_opaque(window: HWND) -> bool {
-    // SAFETY: a plain style query; an invalid handle only yields a zero style.
-    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    // SAFETY: a plain style query. GetWindowLongW returns 0 both for an empty style and on
+    // failure, so clear the error first and treat a failed read as not opaque.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) };
+    if style == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
+        return false;
+    }
+    let style = style as u32;
     style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) == 0
+        && !has_window_region(window)
+        && !has_system_backdrop(window)
+}
+
+/// Windows 11 rounds top-level corners; inset an occluder by the corner radius for its DPI.
+/// Over-masking the sliver is safe; leaving it unmasked is not.
+fn corner_inset(dpi: u32) -> i32 {
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    (8 * dpi).div_ceil(96) as i32 + 1
+}
+
+/// Whether the window is clipped to a region (`SetWindowRgn`), so its rect is not its shape.
+fn has_window_region(window: HWND) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out-pointer; ERROR (0) means the window has no region.
+    (unsafe { GetWindowRgnBox(window, &mut rect) }).0 != 0
+}
+
+/// Whether DWM draws a Mica/Acrylic backdrop, which samples what is behind the window.
+fn has_system_backdrop(window: HWND) -> bool {
+    let mut backdrop = 0i32;
+    // SAFETY: `backdrop` is a valid out-pointer of the documented size; older DWM fails, which
+    // means there is no backdrop to account for.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &mut backdrop as *mut i32 as *mut _,
+            size_of::<i32>() as u32,
+        )
+    };
+    // DWMSBT_AUTO (0) and DWMSBT_NONE (1) are opaque; MAINWINDOW/TRANSIENTWINDOW/TABBEDWINDOW
+    // (Mica/Acrylic) are not.
+    result.is_ok() && backdrop >= 2
 }
 
 fn fill_whole(image: &mut RgbImage) {
@@ -683,6 +768,13 @@ mod tests {
         assert_eq!(fit(2940, 1912, 1568), (1568, 1020));
         assert_eq!(fit(1000, 3000, 1568), (523, 1568));
         assert_eq!(fit(800, 600, 1568), (800, 600));
+    }
+
+    #[test]
+    fn the_occluder_inset_covers_rounded_corners_at_every_dpi() {
+        assert_eq!(corner_inset(0), corner_inset(96));
+        assert_eq!(corner_inset(96), 9);
+        assert_eq!(corner_inset(192), 17);
     }
 
     #[test]
