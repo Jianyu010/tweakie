@@ -172,15 +172,19 @@ fn current_driver() -> Arc<dyn OsDriver> {
     Arc::new(tweakie_driver::UnsupportedDriver)
 }
 
-fn provider(
+/// One provider for a backend, its key from the OS store (or the backend's environment fallback),
+/// and the run's system proxy. `base_url` overrides the backend's default endpoint.
+pub(crate) fn provider(
     driver: &dyn OsDriver,
     choice: AgentChoice,
     model: Option<String>,
+    base_url: Option<String>,
 ) -> Option<Arc<dyn AgentProvider>> {
     let key = choice
         .secret_account()
         .and_then(|account| driver.secret_get(account).ok().flatten());
     let config = ModelConfig {
+        base_url,
         model,
         ..Default::default()
     };
@@ -198,11 +202,13 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
     let run_id = format!("{}-{}", o.tier, started_at.replace([':', '-'], ""));
     let driver = current_driver();
     let agents = Agents {
-        answer: o.agent.and_then(|c| provider(driver.as_ref(), c, None)),
+        answer: o
+            .agent
+            .and_then(|c| provider(driver.as_ref(), c, None, None)),
         judge: o
             .agent
             .and(o.judge)
-            .and_then(|c| provider(driver.as_ref(), c, o.judge_model.clone())),
+            .and_then(|c| provider(driver.as_ref(), c, o.judge_model.clone(), None)),
     };
     if o.agent.is_some() && agents.answer.is_none() {
         eprintln!("tweakie-usecase: the agent is not configured; run with --no-agent or set it up");

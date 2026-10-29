@@ -141,6 +141,10 @@ cargo run -p tweakie-usecase -- eval \
 - The compiled arm reads `scenario.json`'s evidence and passes it through the compiler when #4
   lands; before that, the evidence is the prompt's text tier and the arm is the `ideal` ceiling.
 - Results are written to `target/evals/`, never committed; the summary table in §9 is.
+- Exit codes follow data completeness, not the scores: 0 when every requested cell produced a
+  judged answer, 1 when an agent or judge call failed, 2 on a setup error (no scenarios, an
+  unreadable fixture, or a cell that could not be built). A low score is a result: the raw arm is
+  expected to fail scenarios whose answer is below the fold.
 
 ## 9. Baseline
 
@@ -158,7 +162,9 @@ cargo run -p tweakie-usecase -- eval \
 ```
 
 This is a smoke baseline: **one repeat per cell**, not the three of §4, so it gives direction,
-not a noise estimate. The raw `run.json` is in `target/evals/2026-10-28-baseline/`, not committed.
+not a noise estimate. The key came from the environment (`ANTHROPIC_API_KEY` or
+`ANTHROPIC_AUTH_TOKEN`); neither it nor a credential-bearing URL is written to `run.json`. The raw
+`run.json` is in `target/evals/2026-10-28-baseline/`, not committed.
 
 **DeepSeek-V4.1-Flash-1017**
 
