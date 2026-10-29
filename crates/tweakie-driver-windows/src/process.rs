@@ -185,7 +185,7 @@ fn app_process(owner: u32, owner_path: Option<&Path>, hosted: Option<u32>) -> Op
 }
 
 /// The first child process of `parent` that is not `frame_pid` and whose image path is readable.
-fn hosted_pid(parent: HWND, frame_pid: u32) -> Option<u32> {
+pub(crate) fn hosted_pid(parent: HWND, frame_pid: u32) -> Option<u32> {
     let mut search = Hosted {
         frame_pid,
         found: None,
@@ -221,7 +221,7 @@ unsafe extern "system" fn find_hosted(window: HWND, param: LPARAM) -> BOOL {
 }
 
 /// The executable path of a process, if it can be opened.
-fn exe_path(pid: u32) -> Option<PathBuf> {
+pub(crate) fn exe_path(pid: u32) -> Option<PathBuf> {
     // SAFETY: asks for query access to a pid; the returned handle is owned by `Handle`.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let handle = Handle(handle);
@@ -319,7 +319,7 @@ fn is_visible_with_title(window: HWND) -> bool {
 }
 
 /// The executable's friendly name from its version resource, falling back to the file stem.
-fn display_name(path: &Path) -> Option<String> {
+pub(crate) fn display_name(path: &Path) -> Option<String> {
     version_description(path).or_else(|| fallback_name(path))
 }
 
@@ -400,7 +400,7 @@ fn wide(units: impl IntoIterator<Item = u16>) -> Vec<u16> {
     units.into_iter().chain(std::iter::once(0)).collect()
 }
 
-fn is_frame_host(path: &Path) -> bool {
+pub(crate) fn is_frame_host(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case(FRAME_HOST))

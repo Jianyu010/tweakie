@@ -124,7 +124,7 @@ impl OsDriver for WindowsDriver {
     }
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
-        screenshot::screenshot(request)
+        screenshot::screenshot(request, &self.excluded)
     }
 
     fn set_excluded_apps(&self, apps: Vec<String>) {

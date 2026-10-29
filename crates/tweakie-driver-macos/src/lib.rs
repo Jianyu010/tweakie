@@ -180,7 +180,7 @@ impl OsDriver for MacDriver {
     }
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
-        screen::screenshot(request)
+        screen::screenshot(request, &self.excluded)
     }
 
     fn set_excluded_apps(&self, apps: Vec<String>) {

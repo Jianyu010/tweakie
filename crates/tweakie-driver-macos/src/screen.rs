@@ -24,7 +24,8 @@ use objc2_screen_capture_kit::{
     SCWindow,
 };
 use tweakie_driver::{
-    CursorPosition, DisplayId, DriverError, Permission, Result, Screenshot, ScreenshotRequest,
+    CursorPosition, DisplayId, DriverError, ExcludedApps, FocusedApp, Permission, Result,
+    Screenshot, ScreenshotRequest,
 };
 
 const JPEG_QUALITY: f64 = 0.8;
@@ -97,7 +98,7 @@ fn display_at(x: f64, y: f64) -> CGDirectDisplayID {
     }
 }
 
-pub fn screenshot(request: &ScreenshotRequest) -> Result<Screenshot> {
+pub fn screenshot(request: &ScreenshotRequest, excluded: &ExcludedApps) -> Result<Screenshot> {
     if !screen_capture_granted() {
         return Err(DriverError::PermissionDenied(Permission::ScreenCapture));
     }
@@ -107,7 +108,7 @@ pub fn screenshot(request: &ScreenshotRequest) -> Result<Screenshot> {
         }
         None => cursor().map_or_else(|_| CGMainDisplayID(), |c| c.display.0 as u32),
     };
-    autoreleasepool(|_| capture(display_id, request))
+    autoreleasepool(|_| capture(display_id, request, excluded))
 }
 
 /// Retained Objective-C or CF objects handed from ScreenCaptureKit's queue to the caller.
@@ -115,7 +116,11 @@ struct Reply<T>(T);
 // SAFETY: the objects are immutable results, only touched by the receiving thread afterwards.
 unsafe impl<T> Send for Reply<T> {}
 
-fn capture(display_id: CGDirectDisplayID, request: &ScreenshotRequest) -> Result<Screenshot> {
+fn capture(
+    display_id: CGDirectDisplayID,
+    request: &ScreenshotRequest,
+    policy: &ExcludedApps,
+) -> Result<Screenshot> {
     let content = shareable_content()?;
     // SAFETY: plain property reads on a valid SCShareableContent.
     let displays = unsafe { content.displays() };
@@ -126,23 +131,45 @@ fn capture(display_id: CGDirectDisplayID, request: &ScreenshotRequest) -> Result
         .or_else(|| displays.firstObject())
         .ok_or_else(|| os("screenshot", "no display found"))?;
 
-    // Never capture Tweakie's own windows.
+    // Never capture Tweakie's own windows, and leave out every window owned by an excluded app.
+    // ScreenCaptureKit removes the windows from the capture; the rest of the display is kept.
     let own_pid = std::process::id() as i32;
     // SAFETY: as above.
-    let own_windows: Vec<Retained<SCWindow>> = unsafe { content.windows() }
-        .iter()
-        .filter(|w| {
-            // SAFETY: as above.
-            unsafe { w.owningApplication() }.is_some_and(|a| unsafe { a.processID() } == own_pid)
-        })
-        .collect();
-    let excluded = NSArray::from_retained_slice(&own_windows);
+    let mut hidden: Vec<Retained<SCWindow>> = Vec::new();
+    for window in unsafe { content.windows() }.iter() {
+        // SAFETY: as above.
+        let Some(owner) = (unsafe { window.owningApplication() }) else {
+            // With no policy there is nothing to rule out. With a list, an owner that cannot be
+            // read cannot be ruled out, so leave the window out (#164).
+            if !policy.is_empty() {
+                hidden.push(window);
+            }
+            continue;
+        };
+        // SAFETY: as above.
+        let pid = unsafe { owner.processID() };
+        if pid == own_pid {
+            hidden.push(window);
+            continue;
+        }
+        // SAFETY: the owner is a valid SCRunningApplication; names are only for legacy entries.
+        let app = FocusedApp {
+            name: Some(unsafe { owner.applicationName() }.to_string()),
+            id: Some(unsafe { owner.bundleIdentifier() }.to_string()),
+            pid: u32::try_from(pid).ok(),
+            ..Default::default()
+        };
+        if policy.is_excluded(&app) {
+            hidden.push(window);
+        }
+    }
+    let excluded_windows = NSArray::from_retained_slice(&hidden);
     // SAFETY: valid display and window array.
     let filter = unsafe {
         SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
             &display,
-            &excluded,
+            &excluded_windows,
         )
     };
 

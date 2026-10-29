@@ -55,10 +55,11 @@ to start from.
      monitor (`MonitorFromWindow`), not the cursor's. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
-   - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows excluded,
-     long edge at most 1568 px, JPEG. A `ScreenshotRequest::cursor_crop` is taken from the same
-     full-resolution frame, clamped to the display and never scaled (#141). See the Windows
-     Graphics Capture section below.
+   - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows and
+     excluded apps' visible pixels excluded, long edge at most 1568 px, JPEG. A
+     `ScreenshotRequest::cursor_crop` is taken from the same full-resolution frame after the
+     exclusion, clamped to the display and never scaled (#141). See the Windows Graphics Capture
+     section below.
    - `displays`: **done** — `EnumDisplayMonitors` returns every attached `HMONITOR`; the Recorder
      captures the display under the cursor at 2 fps and the others at one frame every 2 s (#103).
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
@@ -149,8 +150,9 @@ be read while the list is non-empty, is an error instead of a tree. The window i
 and read directly, so a focus change during the walk cannot swap in another app's tree. It walks
 the control view's direct children per node (`ControlViewCondition` +
 `FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the real hierarchy instead of a
-flat list and stays bounded by `max_depth` / `max_nodes` (hard caps: 16 levels and 4000 nodes). Offscreen children are skipped: virtualized lists and hidden menus
-only add noise and provider calls. The walk also stops after 8 s, before the 10 s caller timeout,
+flat list and stays bounded by `max_depth` / `max_nodes` (hard caps: 16 levels and 4000 nodes).
+Offscreen children are skipped: virtualized lists and hidden menus only add noise and provider
+calls. The walk also stops after 8 s, before the 10 s caller timeout,
 so a slow provider yields a partial tree instead of an error and releases the worker; each node
 inspects at most the remaining node budget plus 256 offscreen or unreadable children, so one very
 wide node cannot cause thousands of cross-process calls.
@@ -188,6 +190,28 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
 - Tweakie's visible top-level windows get `WDA_EXCLUDEFROMCAPTURE` before the capture. That needs
   Windows 10 2004 or later and is best effort; the ask flow also captures before showing the panel.
   There is no DXGI Desktop Duplication fallback.
+- Excluded apps (#164): Windows.Graphics.Capture has no per-window exclusion for another process,
+  so after the capture and before the crop, `screenshot.rs` walks the top-level windows in Z order,
+  matches their executable path or display name (`ApplicationFrameHost.exe` resolves to the
+  hosted UWP app) and fills the visible part of each excluded window with an opaque neutral
+  colour. The window list is read before and after the frame and both are masked, so a window
+  that closes or opens during the capture is still covered; a window present in both snapshots at
+  different positions is also masked across the union of the two rectangles, because the frame may
+  have caught it in between, and that holds under every fallback, including when occluders are
+  distrusted. Regions covered by a higher opaque window are not filled; layered, transparent,
+  composition-surface (`WS_EX_NOREDIRECTIONBITMAP`), region-shaped, Mica/Acrylic,
+  display-affinity-excluded and unreadable-style windows are not treated as occluders, and an
+  occluder is inset by its DPI-scaled corner radius. A window whose owner cannot be read is
+  treated as excluded. An excluded window whose own geometry is missing fills the whole frame; a
+  non-excluded window with missing geometry only makes the mask distrust occluders (every excluded
+  window is then filled in full), so the rest of the screen is kept. An excluded window that was
+  in front of the frame but is gone from the walk after it (closed, hidden, minimized, destroyed,
+  or destroyed while that walk read it) fills the whole frame, since it may have moved before it
+  vanished; only the pre-frame walk skips a destroyed window, because the frame comes after it.
+  Each app's image path and display name is
+  resolved once per frame, shared by both snapshots, and cached by the app's own process rather
+  than the window's owner: one `ApplicationFrameHost.exe` hosts several UWP apps, so a frame-host
+  window's hosted app is resolved per window. This keeps the cursor crop free of excluded pixels.
 - `SetIsCursorCaptureEnabled` and `SetIsBorderRequired(false)` are best effort: older builds do not
   implement the border setter.
 - Live check: `cargo test -p tweakie-driver-windows -- --ignored screenshot_live` prints the JPEG

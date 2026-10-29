@@ -73,15 +73,14 @@ pub trait OsDriver: Send + Sync {
 
     /// Replace the apps whose pixels and text must never leave the device (#164). A driver keeps
     /// this policy and applies it to its captures: text capture uses [`Self::is_excluded`], and
-    /// [`OsDriver::ui_tree`] refuses an excluded foreground app. Masking the app out of
-    /// [`OsDriver::screenshot`] is the image-capture slice of #164. The default is for drivers
-    /// with no capture path.
+    /// [`OsDriver::ui_tree`] refuses an excluded foreground app, and [`OsDriver::screenshot`]
+    /// leaves the app's pixels out of the image. The default is for drivers with no capture path.
     fn set_excluded_apps(&self, apps: Vec<String>) {
         let _ = apps;
     }
 
     /// Whether `app` is on the user's excluded list. Text capture and [`OsDriver::ui_tree`] use
-    /// this policy.
+    /// this policy, and [`OsDriver::screenshot`] applies the same list to the image.
     fn is_excluded(&self, app: &FocusedApp) -> bool {
         let _ = app;
         false
@@ -307,9 +306,9 @@ pub struct FocusedApp {
 /// The apps whose pixels and text must never leave the device (#164).
 ///
 /// One policy for every model-bound capture: text capture and [`OsDriver::ui_tree`] use
-/// [`Self::is_excluded`]; the screenshot slice of #164 applies the same list to images. Entries
-/// are matched case-insensitively against the stable id (bundle id on macOS, executable path on
-/// Windows) and, for entries saved before stable ids, the display name. The display name is only
+/// [`Self::is_excluded`], and image capture applies the same list. Entries are matched
+/// case-insensitively against the stable id (bundle id on macOS, executable path on Windows) and,
+/// for entries saved before stable ids, the display name. The display name is only
 /// a compatibility key: it is never the primary key.
 #[derive(Debug, Default)]
 pub struct ExcludedApps {
@@ -335,15 +334,26 @@ impl ExcludedApps {
     /// Whether `app` is excluded. Tweakie itself is never matched: its windows are already kept
     /// out of captures. An entry matches the app's stable id or its display name.
     pub fn is_excluded(&self, app: &FocusedApp) -> bool {
-        if app.pid == Some(std::process::id()) {
+        self.is_excluded_parts(app.id.as_deref(), app.name.as_deref(), app.pid)
+    }
+
+    /// [`Self::is_excluded`] for parts already read, so a caller with a borrowed identity (a
+    /// window's owner, a cached app) need not build a [`FocusedApp`].
+    pub fn is_excluded_parts(
+        &self,
+        id: Option<&str>,
+        name: Option<&str>,
+        pid: Option<u32>,
+    ) -> bool {
+        if pid == Some(std::process::id()) {
             return false;
         }
         let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
         if keys.is_empty() {
             return false;
         }
-        let id = app.id.as_deref().and_then(normalized_key);
-        let name = app.name.as_deref().and_then(normalized_key);
+        let id = id.and_then(normalized_key);
+        let name = name.and_then(normalized_key);
         id.as_ref().is_some_and(|id| keys.contains(id))
             || name.as_ref().is_some_and(|name| keys.contains(name))
     }
