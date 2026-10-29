@@ -199,11 +199,14 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
   different positions is also masked across the union of the two rectangles, because the frame may
   have caught it in between, and that holds under every fallback, including when occluders are
   distrusted. Regions covered by a higher opaque window are not filled; layered,
-  transparent, region-shaped, Mica/Acrylic and unreadable-style windows are not treated as
-  occluders, and an occluder is inset by its DPI-scaled corner radius. A window whose owner cannot
+  transparent, composition-surface (`WS_EX_NOREDIRECTIONBITMAP`), region-shaped, Mica/Acrylic,
+  display-affinity-excluded and unreadable-style windows are not treated as occluders, and an
+  occluder is inset by its DPI-scaled corner radius. A window whose owner cannot
   be read is treated as excluded. An excluded window whose own geometry is missing fills the whole
   frame; a non-excluded window with missing geometry only makes the mask distrust occluders (every
-  excluded window is then filled in full), so the rest of the screen is kept. Each app's image
+  excluded window is then filled in full), so the rest of the screen is kept; a window destroyed
+  while it is being read is skipped rather than treated as unreadable, since it cannot be in a
+  frame taken afterwards. Each app's image
   path and display name is resolved once per frame, shared by both snapshots, and cached by the
   app's own process rather than the window's owner: one `ApplicationFrameHost.exe` hosts several
   UWP apps, so a frame-host window's hosted app is resolved per window. This keeps the
