@@ -475,8 +475,9 @@ pub struct RunningAppRow {
     windows: Option<usize>,
 }
 
-/// The apps running now, for the Settings picker (#164).
-#[tauri::command]
+/// The apps running now, for the Settings picker (#164). `async` keeps the window walk and the
+/// per-app name lookups off the main thread, so the page does not freeze while they run.
+#[tauri::command(async)]
 pub fn running_apps(state: State<'_, App>) -> Result<Vec<RunningAppRow>, String> {
     state
         .driver
@@ -515,7 +516,9 @@ pub struct DeniedAppsState {
 /// dropped and duplicates (ignoring case, by id or legacy name) removed. Saved and applied at
 /// once, even while recording. Returns what is now saved, after any legacy entry whose text is
 /// a running app's id was tied to it, so the page shows the stable ids it will match by.
-#[tauri::command]
+/// `async` for the same reason as `running_apps`: saving applies the list at once, which may
+/// walk the windows.
+#[tauri::command(async)]
 pub fn set_denied_apps(
     state: State<'_, App>,
     apps: Vec<ExcludedApp>,

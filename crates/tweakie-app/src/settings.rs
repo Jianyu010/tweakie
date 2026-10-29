@@ -145,19 +145,22 @@ pub(crate) fn looks_like_path(id: &str) -> bool {
 }
 
 /// Windows keys an app by its executable path, so a path id is a stable id there, written with
-/// `\`: one written with `/` is folded to that form, so dedup, the picker and the driver all
-/// see one key for one path. Elsewhere the stable id is the bundle id and a path can never
-/// match an app, so the id is dropped: the entry stays as text, which Settings flags, until the
-/// app is picked (#164). A dropped path is kept as the text when there is no label, so the
-/// entry is never silently emptied.
+/// `\`: an id, or a legacy text, written with `/` is folded to that form, so dedup, the picker,
+/// the legacy tie and the driver all see one key for one path. Elsewhere the stable id is the
+/// bundle id and a path can never match an app, so the id is dropped and the full path becomes
+/// the entry's text, which Settings flags, until the app is picked — the path's basename would
+/// be a name that likely matches nothing and might match the wrong app (#164).
 pub(crate) fn normalize_path_id(mut app: ExcludedApp, ids_are_paths: bool) -> ExcludedApp {
     if ids_are_paths {
         if let Some(id) = app.id.as_mut().filter(|id| looks_like_path(id)) {
             *id = id.replace('/', "\\");
+        } else if app.id.is_none() {
+            let text = app.label.trim();
+            if looks_like_path(text) {
+                app.label = text.replace('/', "\\");
+            }
         }
-    } else if let Some(path) = app.id.take_if(|id| looks_like_path(id))
-        && app.label.trim().is_empty()
-    {
+    } else if let Some(path) = app.id.take_if(|id| looks_like_path(id)) {
         app.label = path;
     }
     app
@@ -461,8 +464,12 @@ mod tests {
                 },
                 false,
             ),
-            legacy("Bank"),
-            "the label stays the text; the unmatchable id is dropped"
+            ExcludedApp {
+                id: None,
+                label: "C:\\Apps\\bank.exe".into(),
+            },
+            "the full path stays the text: a basename would be a name that likely matches \
+             nothing, or the wrong app"
         );
         // Windows: `/` folds to `\`, so dedup, the picker and the driver see one key per path.
         let folded = normalize_path_id(
@@ -500,6 +507,24 @@ mod tests {
         ]);
         assert_eq!(cleaned.len(), 1);
         assert_eq!(cleaned[0].id.as_deref(), Some("C:\\Apps\\bank.exe"));
+    }
+
+    /// An entry saved before stable ids holds its path in the text; on Windows it is folded to
+    /// the form the driver reports, so it can still tie to the app (#164).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_legacy_path_entry_folds_and_ties_on_windows() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"deniedApps":[" C:/Apps/bank.exe "]}"#).unwrap();
+        let mut apps = clean_denied_apps(settings.denied_apps);
+        assert_eq!(apps[0].label, "C:\\Apps\\bank.exe");
+        let running = [RunningApp {
+            id: "C:\\Apps\\bank.exe".into(),
+            label: "Bank".into(),
+            windows: Some(1),
+        }];
+        assert!(resolve_legacy_apps(&mut apps, &running));
+        assert_eq!(apps[0].id.as_deref(), Some("C:\\Apps\\bank.exe"));
     }
 
     #[test]
