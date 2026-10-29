@@ -453,10 +453,14 @@ fn run_worker(
                 let Some((display, x, y)) = screen::point_fractions(point) else {
                     continue;
                 };
-                // The top level, so the hit-test can accept helper-process content inside the
-                // clicked window and a UWP app's frame host is found from any child.
-                let window = root_window(window);
+                // The app comes from the raw hook-time handle: its owner is the window the pid
+                // was read from, and `event_app` resolves the top level itself — rooting first
+                // would make a helper-process content window (WebView2, CEF) disagree with the
+                // hook-time pid and name the helper instead of the host app (#164).
                 let app = event_app(pid, window);
+                // The top level, so the hit-test can accept helper-process content inside the
+                // clicked window.
+                let window = root_window(window);
                 // A failed hit-test puts no element in the event; the click itself still counts.
                 // The element is accepted only from the app the click belonged to, or from
                 // helper-process content inside its window: a window that moved under the point
