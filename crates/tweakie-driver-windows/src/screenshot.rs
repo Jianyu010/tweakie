@@ -57,9 +57,9 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    EnumWindows, GWL_EXSTYLE, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetWindowDisplayAffinity,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, Interface, factory};
 
@@ -328,6 +328,12 @@ fn window_states(
             continue;
         }
         let Some(bounds) = window_bounds(window).map(|bounds| bounds.clipped(monitor)) else {
+            // A handle that no longer names a window was destroyed while its owner was being
+            // read. The frame is taken after this snapshot, so it cannot contain that window's
+            // pixels: skip it instead of degrading the frame (#164 F12).
+            if !unsafe { IsWindow(Some(window)) }.as_bool() {
+                continue;
+            }
             if hidden {
                 // The excluded window's own position is unknown: this snapshot cannot be used.
                 return None;
@@ -569,9 +575,10 @@ fn is_cloaked(window: HWND) -> bool {
     result.is_ok() && cloaked != 0
 }
 
-/// A normal opaque window can hide the windows below it. Layered, transparent, region-shaped and
-/// backdrop windows may show what is behind them, so they are never subtracted as occluders. A
-/// failed style read is not trusted either.
+/// A normal opaque window can hide the windows below it. Layered, transparent, composition-
+/// surface, region-shaped, backdrop and capture-excluded windows may show what is behind them (or
+/// leave a hole to it in the frame), so they are never subtracted as occluders. A failed read is
+/// not trusted either.
 fn is_opaque(window: HWND) -> bool {
     // SAFETY: a plain style query. GetWindowLongW returns 0 both for an empty style and on
     // failure, so clear the error first and treat a failed read as not opaque.
@@ -581,9 +588,20 @@ fn is_opaque(window: HWND) -> bool {
         return false;
     }
     let style = style as u32;
-    style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) == 0
+    style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOREDIRECTIONBITMAP.0) == 0
         && !has_window_region(window)
         && !has_system_backdrop(window)
+        && !excluded_from_capture(window)
+}
+
+/// Whether Windows.Graphics.Capture leaves the window out of the frame. Such a window is a hole
+/// to whatever is behind it, even though its rect is fully opaque, so it cannot be subtracted as
+/// an occluder (#164 F11). A failed read counts as excluded for the same reason.
+fn excluded_from_capture(window: HWND) -> bool {
+    let mut affinity = WDA_NONE.0;
+    // SAFETY: `affinity` is a valid out-pointer; the call reads the window's display affinity.
+    let read = unsafe { GetWindowDisplayAffinity(window, &mut affinity) };
+    read.is_err() || affinity != WDA_NONE.0
 }
 
 /// Windows 11 rounds top-level corners; inset an occluder by the corner radius for its DPI.
