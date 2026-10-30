@@ -192,10 +192,11 @@ ActionOutcome::NeedsConfirmation(ticket)
    focus target as text plus the tail's last frame), fenced as untrusted data (§6 rule 10) and
    counted against the bundle's budget.
 
-   > Until the Hunter path is wired, the Quick lane's `ContextPacket` (the minimal bundle) carries
-   > the same two values as `return_tail` and `post_tail`; they move to `ContextBundle` with the
-   > wiring. There is no hunt to overlap yet, so today the app spends the grace before
-   > `provider.ask` instead of hiding it.
+   > Until the Hunter path is wired, the Runtime wraps the captured `ContextPacket` into a
+   > `ContextBundle` (`tweakie_hunter::api::v0_bundle`, #12) once the tails are attached, and the
+   > provider renders that bundle; the two tails are items of it for now and move to
+   > `ContextBundle::return_tail` with the wiring (#4). There is no hunt to overlap yet, so today
+   > the app spends the grace before `provider.ask` instead of hiding it.
 5. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
    Tweaker, each with what is left of the session budget.
 6. On `Done` the Runtime saves the turn (question, answer, text description of the context; never

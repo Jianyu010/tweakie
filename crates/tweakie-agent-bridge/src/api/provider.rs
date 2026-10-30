@@ -1,6 +1,6 @@
 use std::fmt;
 
-use tweakie_contracts::ContextPacket;
+use tweakie_contracts::ContextBundle;
 use tweakie_store::api::ConversationTurn;
 
 use crate::stream::AnswerStream;
@@ -19,7 +19,9 @@ pub trait AgentProvider: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct AskRequest {
     pub question: String,
-    pub context: ContextPacket,
+    /// The evidence for this turn (#12): what the Quick lane captured, or what the Hunter
+    /// assembled once it is wired (#4).
+    pub bundle: ContextBundle,
     pub history: Vec<ConversationTurn>,
 }
 

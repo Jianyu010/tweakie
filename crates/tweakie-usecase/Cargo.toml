@@ -11,6 +11,7 @@ tweakie-agent-bridge.workspace = true
 tweakie-common.workspace = true
 tweakie-contracts.workspace = true
 tweakie-driver.workspace = true
+tweakie-hunter.workspace = true
 tweakie-recorder.workspace = true
 tweakie-runtime.workspace = true
 tweakie-tools.workspace = true

@@ -14,5 +14,6 @@ mod check;
 mod http;
 mod model;
 mod prompt;
+mod render;
 mod stream;
 mod tools;

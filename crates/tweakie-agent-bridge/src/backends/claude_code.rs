@@ -231,14 +231,14 @@ impl ClaudeCodeProvider {
     /// newline-terminated. Headless input takes user messages only, so earlier turns go in as
     /// a text block.
     pub(crate) fn input_line(request: &AskRequest) -> Vec<u8> {
-        let mut content = Vec::new();
-        content.extend(image_blocks(&request.context));
+        let rendered = crate::render::render(&request.bundle, true);
+        let mut content = image_blocks(&rendered.images);
         if let Some(past) = TweakiePrompt::history_text(&request.history) {
             content.push(json!({ "type": "text", "text": past }));
         }
         content.push(json!({
             "type": "text",
-            "text": TweakiePrompt::user_text(&request.question, &request.context),
+            "text": TweakiePrompt::user_text(&request.question, &rendered.text),
         }));
         let message = json!({ "type": "user", "message": { "role": "user", "content": content } });
         let mut line = serde_json::to_vec(&message).expect("JSON values serialize");
@@ -488,7 +488,7 @@ pub(crate) mod stream {
 mod tests {
     use super::stream::{Event, parse, status_for_tool};
     use super::*;
-    use tweakie_contracts::ContextPacket;
+    use tweakie_contracts::ContextBundle;
     use tweakie_store::api::ConversationTurn;
 
     #[test]
@@ -542,22 +542,24 @@ mod tests {
         assert_eq!(parse("not json"), None);
     }
 
-    fn request(question: &str, context: ContextPacket) -> AskRequest {
+    fn request(question: &str, bundle: ContextBundle) -> AskRequest {
         AskRequest {
             question: question.into(),
-            context,
+            bundle,
             history: vec![],
         }
     }
 
+    fn packet() -> ContextBundle {
+        crate::render::fixtures::bundle(vec![
+            crate::render::fixtures::window("Preview"),
+            crate::render::fixtures::image("Current screen", &[0xFF, 0xD8]),
+        ])
+    }
+
     #[test]
     fn input_line_carries_image_and_question() {
-        let packet = ContextPacket {
-            app_name: Some("Preview".into()),
-            screenshot_jpeg: Some(vec![0xFF, 0xD8]),
-            ..Default::default()
-        };
-        let data = ClaudeCodeProvider::input_line(&request("What is this?", packet));
+        let data = ClaudeCodeProvider::input_line(&request("What is this?", packet()));
         assert_eq!(data.last(), Some(&b'\n'));
         let json: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(json["type"], "user");
@@ -572,7 +574,7 @@ mod tests {
 
     #[test]
     fn sends_earlier_turns_as_text() {
-        let mut req = request("And the river?", ContextPacket::default());
+        let mut req = request("And the river?", ContextBundle::default());
         req.history = vec![ConversationTurn::new(
             "What is this?",
             "A map of Paris.",
@@ -756,10 +758,7 @@ mod tests {
         let provider = ClaudeCodeProvider::new(ClaudeCodeProvider::locate().expect("claude CLI"));
         let mut req = request(
             "Reply with exactly: pong",
-            ContextPacket {
-                app_name: Some("Preview".into()),
-                ..Default::default()
-            },
+            crate::render::fixtures::bundle(vec![crate::render::fixtures::window("Preview")]),
         );
         let answer = provider.ask(req.clone()).collect_text().await.unwrap();
         assert!(answer.to_lowercase().contains("pong"), "{answer}");

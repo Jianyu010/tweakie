@@ -5,6 +5,7 @@ use tweakie_contracts::{Budget, EvidenceHandle, HuntOutcome, HuntRequest, Issue}
 
 pub use crate::attention::{MAX_FRAMES, Visit, visits};
 pub use crate::ports::{ModelPort, Ports, RecorderPort, ToolRegistryPort};
+pub use crate::v0::bundle_from_packet as v0_bundle;
 
 pub struct Hunter {
     #[expect(dead_code, reason = "read once the stages are built (#53)")]
