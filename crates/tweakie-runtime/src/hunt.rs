@@ -21,6 +21,7 @@ use tweakie_hunter::api::{
     v0_screen, v0_seed,
 };
 
+use crate::diff::{self, DiffBaseline};
 use crate::lanes::Lane;
 
 /// What one ask's hunt reads: the capture taken before any Tweakie UI appeared, the clip the
@@ -36,6 +37,9 @@ pub struct HuntInput<'a> {
     /// The cache session captured when the ask began. The hunt's inserts carry it, so a hunt
     /// abandoned by a new ask or a conversation switch cannot write into the next session.
     pub cache_session: u64,
+    /// The previous finished turn's baseline, captured when the ask began. When it is still a
+    /// valid base, the description-backed text becomes a diff of what changed (#4, slice F).
+    pub previous: Option<DiffBaseline>,
 }
 
 /// Runs the lane's hunt and returns the assembled bundle plus its issues and trace. Every full
@@ -56,6 +60,7 @@ pub fn hunt(
         supports_images,
         recording,
         cache_session,
+        previous,
     } = input;
     let target = lane.target(supports_images);
     let mut budget = lane.budget();
@@ -70,6 +75,9 @@ pub fn hunt(
     let tools = Arc::new(PacketTools {
         screen: v0_screen(packet),
     });
+    // The diff mints its item's handle after the hunt, so it needs its own reference to the
+    // same cache the Hunter stores into.
+    let diff_cache = Arc::clone(&cache);
     let hunter = Hunter::new(Ports {
         model: Arc::new(NoModel),
         tools,
@@ -77,7 +85,7 @@ pub fn hunt(
         cache,
         cache_session,
     });
-    hunter.hunt(
+    let mut outcome = hunter.hunt(
         HuntRequest {
             question: question.into(),
             // Moved, not copied: the clip shares the session's frames.
@@ -87,7 +95,22 @@ pub fn hunt(
         },
         budget,
         cancel,
-    )
+    );
+    // On a follow-up whose base is still valid, the description-backed text becomes a line diff
+    // against the previous turn; images are untouched (#4, slice F). The traces reach the panel
+    // notes with the hunt's.
+    // The hunt's issues name handles for items the bundle dropped or truncated; the diff keeps
+    // them live, so expanding one still works after the text became a diff.
+    let trace = diff::apply(
+        &mut outcome.bundle,
+        previous.as_ref(),
+        packet,
+        diff_cache.as_ref(),
+        cache_session,
+        &outcome.issues,
+    );
+    outcome.trace.extend(trace);
+    outcome
 }
 
 /// The Runtime's route for an API provider's `context.expand` (#4, slice E): the full item the
@@ -295,6 +318,7 @@ mod tests {
                 supports_images,
                 recording,
                 cache_session,
+                previous: None,
             },
             cache,
             Cancel::default(),
@@ -410,6 +434,7 @@ mod tests {
                 supports_images: true,
                 recording: false,
                 cache_session,
+                previous: None,
             },
             cache.clone(),
             Cancel::default(),
@@ -446,6 +471,7 @@ mod tests {
                 supports_images: true,
                 recording: false,
                 cache_session: stale,
+                previous: None,
             },
             cache.clone(),
             Cancel::default(),
@@ -473,6 +499,7 @@ mod tests {
                 supports_images: true,
                 recording: false,
                 cache_session,
+                previous: None,
             },
             cache.clone(),
             Cancel::default(),
@@ -483,6 +510,88 @@ mod tests {
         let expired = expand(cache, handle, Budget::default(), TargetModel::default());
         assert_eq!(expired.issues[0].kind, IssueKind::Expired);
         assert!(expired.bundle.evidence.is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_sends_a_diff_instead_of_the_whole_text() {
+        let at = SystemTime::UNIX_EPOCH;
+        let selection = (1..=30)
+            .map(|line| format!("line {line} of the paper"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut first_packet = packet();
+        first_packet.captured_at = at;
+        first_packet.selected_text = Some(selection.clone());
+        let first = run(&first_packet, true, false);
+        let full_chars: usize = first
+            .bundle
+            .evidence
+            .iter()
+            .map(|item| match &item.content {
+                EvidenceContent::Text(text) => text.chars().count(),
+                EvidenceContent::Image(_) => 0,
+            })
+            .sum();
+
+        // The session sets this when the turn finishes.
+        let baseline = DiffBaseline::of(&first_packet);
+
+        let mut second_packet = first_packet.clone();
+        second_packet.captured_at = at + Duration::from_secs(10);
+        second_packet.selected_text = Some(format!("{selection}\nline 31, added later"));
+        let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let cache_session = cache.session();
+        let second = hunt(
+            HuntInput {
+                packet: &second_packet,
+                clip: Arc::new(AttentionClip::default()),
+                question: "And now?",
+                lane: Lane::Quick,
+                supports_images: true,
+                recording: false,
+                cache_session,
+                previous: Some(baseline),
+            },
+            cache,
+            Cancel::default(),
+        );
+
+        assert!(
+            second
+                .bundle
+                .evidence
+                .iter()
+                .any(|item| item.provenance.tool == "diff"),
+            "the description-backed text is a diff"
+        );
+        assert!(
+            !second
+                .bundle
+                .evidence
+                .iter()
+                .any(|item| matches!(item.provenance.tool.as_str(), "sensors" | "selected_text")),
+            "the full text items were replaced"
+        );
+        let diff_chars: usize = second
+            .bundle
+            .evidence
+            .iter()
+            .map(|item| match &item.content {
+                EvidenceContent::Text(text) => text.chars().count(),
+                EvidenceContent::Image(_) => 0,
+            })
+            .sum();
+        assert!(
+            diff_chars < full_chars,
+            "the follow-up sends less text: {diff_chars} < {full_chars}"
+        );
+        assert!(
+            second
+                .trace
+                .iter()
+                .any(|event| event.source == "hunter.diff"),
+            "the diff reaches the trace"
+        );
     }
 
     #[test]

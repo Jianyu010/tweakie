@@ -63,11 +63,13 @@ pub fn attempt(
             Metrics::default(),
         );
     }
-    if case.file.setup.allow.is_empty() {
+    if case.file.setup.allow.is_empty()
+        || case.file.setup.allow.iter().any(|id| id.trim().is_empty())
+    {
         return failed(
             repeat,
             "FAIL",
-            Some("setup.allow must list the stable app ids this case may capture".into()),
+            Some("setup.allow must list non-blank stable app ids this case may capture".into()),
             Metrics::default(),
         );
     }
@@ -616,31 +618,33 @@ mod tests {
     }
 
     #[test]
-    fn a_case_without_an_allowlist_fails_before_opening_anything() {
+    fn a_case_without_a_usable_allowlist_fails_before_opening_anything() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
-        let mut case = crate::tree::load(&root)
-            .unwrap()
-            .into_iter()
-            .find(|c| c.id() == "recent-activity/before-switch")
-            .unwrap();
-        case.file.setup.allow.clear();
-        let mac = Arc::new(FakeMac::default());
-        let driver: Arc<dyn OsDriver> =
-            Arc::new(FakeDriver(mac.clone(), false, CapturePolicy::default()));
-        let agents = Agents {
-            answer: None,
-            judge: None,
-        };
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let attempt = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
-        assert_eq!(attempt.verdict, "FAIL");
-        assert!(
-            attempt
-                .reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("setup.allow"))
-        );
-        assert!(mac.opened.lock().unwrap().is_empty());
+        for allow in [vec![], vec!["  ".into()]] {
+            let mut case = crate::tree::load(&root)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id() == "recent-activity/before-switch")
+                .unwrap();
+            case.file.setup.allow = allow;
+            let mac = Arc::new(FakeMac::default());
+            let driver: Arc<dyn OsDriver> =
+                Arc::new(FakeDriver(mac.clone(), false, CapturePolicy::default()));
+            let agents = Agents {
+                answer: None,
+                judge: None,
+            };
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let attempt = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
+            assert_eq!(attempt.verdict, "FAIL");
+            assert!(
+                attempt
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("setup.allow"))
+            );
+            assert!(mac.opened.lock().unwrap().is_empty());
+        }
     }
 
     #[test]

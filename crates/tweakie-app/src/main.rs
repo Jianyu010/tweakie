@@ -428,7 +428,9 @@ pub fn ask(app: AppHandle) {
         // Do not repopulate a Session cleared by Settings with a clip from the old policy.
         let change = lock(&state.policy_change);
         if state.driver.capture_policy_revision() != policy_revision {
-            eprintln!("tweakie: app access changed during capture; ask again");
+            lock(&state.session).clear_for_policy_change();
+            drop(change);
+            show_panel(&app);
             return;
         }
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the

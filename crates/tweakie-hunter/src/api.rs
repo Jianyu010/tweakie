@@ -9,6 +9,7 @@ use crate::assembler;
 use crate::executor;
 use crate::plan;
 
+pub use crate::assembler::text_tokens;
 pub use crate::attention::{MAX_FRAMES, Visit, visits};
 pub use crate::ports::{
     EvidenceCachePort, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
@@ -89,10 +90,13 @@ impl Hunter {
     ) -> HuntOutcome {
         let Some(item) = self.ports.cache.get(&handle) else {
             return HuntOutcome {
-                issues: vec![Issue::new(
-                    IssueKind::Expired,
-                    format!("{} is no longer in this session's evidence cache", handle.0),
-                )],
+                issues: vec![
+                    Issue::new(
+                        IssueKind::Expired,
+                        format!("{} is no longer in this session's evidence cache", handle.0),
+                    )
+                    .with_handle(handle),
+                ],
                 ..HuntOutcome::default()
             };
         };

@@ -56,7 +56,15 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     // The cache session this ask belongs to, captured before anything else can switch the
     // conversation: a later clear makes it stale and the hunt's inserts are refused (#4).
     let cache_session = state.evidence_cache.session();
-    let Some(run) = lock(&state.session).begin(&question) else {
+    // The previous finished turn's base for this ask's text diff (#4, slice F), read under the
+    // same lock as `begin`: a turn finishing between the two would otherwise leave this ask with
+    // the turn before it as its base. Once `begin` takes the run, a later `finish` of the old
+    // run is refused, so the cloned base is the one the model sees last in history.
+    let Some((run, previous)) = ({
+        let mut session = lock(&state.session);
+        let previous = session.baseline();
+        session.begin(&question).map(|run| (run, previous))
+    }) else {
         return;
     };
     // A stale return tail from an abandoned submit must not keep recording. Do this only after
@@ -112,6 +120,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     supports_images,
                     recording,
                     cache_session,
+                    previous,
                 },
                 cache,
                 hunt_cancel,
@@ -231,7 +240,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         let send = lock(&state.policy_change);
         if state.driver.capture_policy_revision() != policy_revision {
             drop(send);
-            lock(&state.session).cancel();
+            lock(&state.session).fail(run, "app access changed; ask again".into());
             emit_panel(&handle);
             return;
         }
@@ -247,6 +256,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             drop(session);
             log_smoke(&state);
             if !live {
+                emit_panel(&handle);
                 return;
             }
             emit_panel(&handle);
@@ -354,12 +364,10 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
         .find(|c| c.id.to_string().eq_ignore_ascii_case(&id))
         .cloned()
         .ok_or("That conversation is no longer in history.")?;
-    if !same_allowlist(
+    let can_resume = same_allowlist(
         past.allowed_apps.as_deref(),
         &lock(&state.settings).allowed_apps,
-    ) {
-        return Err("App access changed since this conversation; it cannot be resumed.".into());
-    }
+    );
     state.cancel_tails();
     abort_task(&state);
     // A resumed conversation brings its own context; the previous hunt's notes do not apply.
@@ -367,7 +375,11 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     lock(&state.hunt_trace).take();
     // And its handles are gone with the session that minted them (#4, slice E).
     state.evidence_cache.clear();
-    lock(&state.session).resume(past);
+    if can_resume {
+        lock(&state.session).resume(past);
+    } else {
+        lock(&state.session).resume_read_only(past);
+    }
     emit_panel(&app);
     Ok(())
 }
@@ -690,6 +702,7 @@ pub struct AllowedAppsState {
 /// display-only. Saved and applied at once, even while recording.
 #[tauri::command(async)]
 pub fn set_allowed_apps(
+    app: AppHandle,
     state: State<'_, App>,
     apps: Vec<AllowedApp>,
 ) -> Result<AllowedAppsState, String> {
@@ -706,6 +719,7 @@ pub fn set_allowed_apps(
         return Err(e);
     }
     state.apply_allowed_apps_locked();
+    emit_panel(&app);
     let apps = lock(&state.settings).allowed_apps.clone();
     Ok(AllowedAppsState {
         stale_apps: stale_apps(&apps),

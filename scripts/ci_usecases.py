@@ -306,8 +306,14 @@ def check_case(c: Case) -> list[str]:
     if isinstance(setup, dict):
         if "allow" in setup and not nested_ok(setup["allow"], "strs"):
             out.append(f"{where}: `setup.allow` must be a list of stable app id strings")
-        if c.runnable and not setup.get("allow"):
-            out.append(f"{where}: a runnable case needs `setup.allow` stable app ids")
+        if c.runnable:
+            allow = setup.get("allow")
+            if (
+                not isinstance(allow, list)
+                or not allow
+                or not all(isinstance(v, str) and v.strip() for v in allow)
+            ):
+                out.append(f"{where}: a runnable case needs non-blank `setup.allow` stable app ids")
     for f in d.get("fixtures", []):
         if not (c.path / f).is_file():
             out.append(f"{where}: fixture `{f}` does not exist")

@@ -8,6 +8,8 @@ use tweakie_agent_bridge::api::{AgentOutput, AskRequest};
 use tweakie_contracts::{AttentionClip, AttentionTail, ContextBundle, ContextPacket, TailKind};
 use tweakie_store::api::{Conversation, ConversationTurn};
 
+use crate::diff::DiffBaseline;
+
 #[derive(Debug, Default)]
 pub struct Session {
     context: ContextPacket,
@@ -19,12 +21,17 @@ pub struct Session {
     /// it becomes `ContextBundle::return_tail` of this turn's request (#4, slice D).
     return_tail: Option<AttentionTail>,
     conversation: Conversation,
+    /// The previous finished turn's description and the facts the next turn's diff compares,
+    /// kept in memory only: a new conversation or a resume clears it (#4, slice F).
+    baseline: Option<DiffBaseline>,
     /// The question being answered (or that failed), shown below the finished turns.
     pending: Option<String>,
     answer: String,
     status: Option<String>,
     error: Option<String>,
     busy: bool,
+    /// A past conversation shown for reading only, never replayed to a provider (#177 F8).
+    read_only: bool,
     /// Bumped whenever a run starts or is abandoned, so late output from it is dropped.
     run: u64,
 }
@@ -96,7 +103,23 @@ impl Session {
     pub fn resume(&mut self, conversation: Conversation) {
         self.cancel();
         self.conversation = conversation;
+        self.read_only = false;
+        // A resumed conversation has no in-memory base (the baseline is never written to disk),
+        // and a new one has none either: the first turn sends the full text (#4, slice F).
+        self.baseline = None;
         self.clear_pending();
+    }
+
+    /// Shows a past conversation without making its turns available to a provider (#177 F8).
+    pub fn resume_read_only(&mut self, conversation: Conversation) {
+        self.resume(conversation);
+        self.read_only = true;
+        self.error = Some("Read-only: app access changed since this conversation.".into());
+    }
+
+    /// The previous finished turn's baseline for the next turn's diff, if this session has one.
+    pub fn baseline(&self) -> Option<DiffBaseline> {
+        self.baseline.clone()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -153,7 +176,7 @@ impl Session {
     /// that arrive during the grace are attached, so the bundle carries them.
     pub fn begin(&mut self, question: &str) -> Option<u64> {
         let question = question.trim();
-        if question.is_empty() || self.busy {
+        if question.is_empty() || self.busy || self.read_only {
             return None;
         }
         self.run += 1;
@@ -207,6 +230,9 @@ impl Session {
             answer,
             &self.context.describe_for_history(),
         ));
+        // Only a finished turn leaves a base: the history stores this turn's description, so the
+        // next request's diff can count on the model having it (#4, slice F).
+        self.baseline = Some(DiffBaseline::of(&self.context));
         self.clear_pending();
         Some(self.conversation.clone())
     }
@@ -436,6 +462,28 @@ mod tests {
     }
 
     #[test]
+    fn read_only_history_is_visible_but_cannot_be_submitted() {
+        let mut s = session();
+        let run = s.begin("first").unwrap();
+        let past = {
+            s.apply(run, AgentOutput::Text("one".into()));
+            s.finish(run).unwrap()
+        };
+        s.resume_read_only(past);
+        let shown = s.snapshot(vec![]);
+        assert_eq!(shown.turns.len(), 1);
+        assert!(
+            shown
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Read-only"))
+        );
+        assert!(s.begin("second").is_none());
+        s.new_conversation();
+        assert!(s.begin("second").is_some());
+    }
+
+    #[test]
     fn a_new_conversation_or_resume_moves_the_panel_past_a_run() {
         // Notes stored for a hunt are keyed to its run; these are the moves that must hide them.
         let mut s = session();
@@ -533,5 +581,58 @@ mod tests {
         for secret in ["SecretBank", "Statement", "Account number", "jpeg"] {
             assert!(!raw.contains(secret), "{secret} leaked to disk: {raw}");
         }
+    }
+
+    #[test]
+    fn a_finished_turn_leaves_a_baseline_for_the_next_diff() {
+        let mut s = session();
+        let run = s.begin("What is this?").unwrap();
+        s.apply(run, AgentOutput::Text("A paper.".into()));
+        let saved = s.finish(run).unwrap();
+        let baseline = s.baseline().expect("a finished turn leaves a base");
+        assert_eq!(
+            baseline.text, saved.turns[0].context_description,
+            "the base is the description history stores for that turn"
+        );
+        assert_eq!(baseline.app.as_deref(), Some("Preview"));
+        assert_eq!(baseline.at, s.context.captured_at);
+        assert!(!baseline.truncated);
+    }
+
+    #[test]
+    fn a_new_conversation_or_resume_clears_the_baseline() {
+        let mut s = session();
+        let run = s.begin("What is this?").unwrap();
+        s.apply(run, AgentOutput::Text("A paper.".into()));
+        s.finish(run).unwrap();
+        assert!(s.baseline().is_some());
+        s.new_conversation();
+        assert!(s.baseline().is_none(), "a new conversation has no base");
+
+        let run = s.begin("And this?").unwrap();
+        s.apply(run, AgentOutput::Text("A map.".into()));
+        s.finish(run).unwrap();
+        assert!(s.baseline().is_some());
+        s.resume(Conversation::default());
+        assert!(
+            s.baseline().is_none(),
+            "a resume starts without an in-memory base"
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_keeps_the_last_finished_baseline() {
+        let mut s = session();
+        let run = s.begin("first").unwrap();
+        s.apply(run, AgentOutput::Text("one".into()));
+        s.finish(run).unwrap();
+        let base = s.baseline().unwrap();
+        let run = s.begin("second").unwrap();
+        assert!(s.fail(run, "the agent failed".into()));
+        assert_eq!(
+            s.baseline(),
+            Some(base),
+            "the stored history still ends at the finished turn"
+        );
     }
 }
