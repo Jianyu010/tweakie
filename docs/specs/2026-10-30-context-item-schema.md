@@ -61,9 +61,11 @@ catalog provides, most preferred first. A step carries the tier its tool declare
 steps in order and stops at the first one that yields content it is sure of (medium or high
 confidence); a low-confidence item is kept *and* the next rung is tried. An empty, unsupported or
 failed rung is left behind with a `Downgraded` note next to the tool's own issue, which keeps its
-kind (a denied permission still reaches the user). An image the remaining budget cannot pay for,
-or an exhausted time budget, stops the walk and gives every untried tier an `OverBudget` note;
-cancellation stops it with a `Cancelled` note. The assembler then ranks, dedupes and fits the
+kind (a denied permission still reaches the user). An exhausted budget — time, tokens, cost or
+actions — stops the walk and gives every untried tier an `OverBudget` note; cancellation stops it
+with a `Cancelled` note. An image whose real price is above what is left is not kept, and the
+walk goes on, because the assembler cannot truncate an image. The plan never schedules a tool
+that mutates the user's state (spec §6 rule 7). The assembler then ranks, dedupes and fits the
 kept evidence to the budget.
 
 ## 3. Trust and redaction

@@ -9,13 +9,15 @@
 //! adapters (#14), and choosing between two tools on one rung needs the Strategist; until then the
 //! first tool of a tier in catalog order is the one planned (#170 §3).
 //!
-//! A tier with no tool, or an image tier a text-only target cannot take, is left out with a trace
-//! event rather than a silent gap. A step that *runs* and finds nothing is the executor's
-//! business, not the plan's.
+//! A tier with no tool, an image tier a text-only target cannot take, or a rung whose only tools
+//! mutate the user's state is left out with a trace event rather than a silent gap. A step that
+//! *runs* and finds nothing is the executor's business, not the plan's.
 
 use std::time::SystemTime;
 
-use tweakie_contracts::{Budget, HuntPlan, HuntStep, TargetModel, Tier, ToolManifest, TraceEvent};
+use tweakie_contracts::{
+    Budget, HuntPlan, HuntStep, SideEffect, TargetModel, Tier, ToolManifest, TraceEvent,
+};
 
 /// The ladder in walk order (#170 §3): cheapest and most precise first, a full screenshot last.
 const LADDER: [Tier; 5] = [
@@ -52,14 +54,28 @@ pub(crate) fn build(catalog: &[ToolManifest], target: TargetModel) -> Planned {
             });
             continue;
         }
-        let Some(manifest) = catalog.iter().find(|manifest| manifest.tier == tier) else {
+        let on_tier: Vec<&ToolManifest> = catalog
+            .iter()
+            .filter(|manifest| manifest.tier == tier)
+            .collect();
+        let Some(manifest) = on_tier
+            .iter()
+            .copied()
+            .find(|manifest| manifest.side_effect <= SideEffect::MutatesShadowView)
+        else {
             trace.push(TraceEvent {
                 at,
                 source: "hunter.plan".into(),
-                message: format!(
-                    "no tool in the catalog provides the {} tier",
-                    tier_label(tier)
-                ),
+                message: if on_tier.is_empty() {
+                    format!("no tool in the catalog provides the {} tier", tier_label(tier))
+                } else {
+                    // A hunt is read-only by construction (spec §6 rule 6): a tool that changes
+                    // the user's own state is never scheduled, however useful its tier.
+                    format!(
+                        "every tool on the {} tier mutates the user's state; the Hunter may use up to MutatesShadowView",
+                        tier_label(tier)
+                    )
+                },
             });
             continue;
         };
@@ -175,6 +191,28 @@ mod tests {
         catalog.push(manifest("dom", Tier::UiTree));
         let planned = build(&catalog, TargetModel::default());
         assert_eq!(tools(&planned)[0], "ui_tree", "catalog order decides");
+    }
+
+    #[test]
+    fn a_tool_that_mutates_is_never_planned() {
+        let mut mutating = manifest("applescript", Tier::UiTree);
+        mutating.side_effect = SideEffect::Mutates;
+        let catalog = vec![mutating, manifest("ui_tree", Tier::UiTree)];
+        let planned = build(&catalog, TargetModel::default());
+        assert_eq!(tools(&planned)[0], "ui_tree", "the read-only tool wins");
+    }
+
+    #[test]
+    fn a_rung_with_only_mutating_tools_is_left_out() {
+        let mut mutating = manifest("applescript", Tier::UiTree);
+        mutating.side_effect = SideEffect::Mutates;
+        let planned = build(&[mutating], TargetModel::default());
+        assert!(planned.plan.steps.is_empty());
+        assert!(
+            notes(&planned).contains("mutates the user's state"),
+            "{}",
+            notes(&planned)
+        );
     }
 
     #[test]

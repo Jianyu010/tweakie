@@ -9,20 +9,23 @@
 //!   [`IssueKind::Downgraded`] note, so a missing permission still reaches the user.
 //! - **Low confidence**: keep the item *and* try the next rung; the assembler ranks both.
 //! - **Over budget**: stop, and every rung that was not tried gets an [`IssueKind::OverBudget`]
-//!   note, so "not done" is explainable.
+//!   note, so "not done" is explainable. An image whose real price is above what is left is not
+//!   kept, and the walk goes on: the assembler cannot truncate an image.
 //! - **Cancelled**: stop, with one [`IssueKind::Cancelled`] note and a trace naming the rungs left
 //!   untried.
 //!
 //! The walk is sequential: a fallback ladder cannot run its rungs in parallel. The parallel DAG
-//! over independent steps waits for the Strategist (#53). The walk does not do the final fit —
-//! it tracks the token budget only so it does not pay for an image it cannot afford; the assembler
-//! decides what the bundle holds.
+//! over independent steps waits for the Strategist (#53). The walk does not do the final fit: it
+//! tracks what is left of the caller's budget so no step is given more than the hunt was, and so
+//! an image it could not keep is never gathered in the first place; the assembler decides what
+//! the bundle actually holds.
 
 use std::time::{Instant, SystemTime};
 
 use tweakie_common::Cancel;
 use tweakie_contracts::{
-    Budget, Confidence, Evidence, HuntPlan, HuntStep, Issue, IssueKind, TargetModel, TraceEvent,
+    Budget, Confidence, Evidence, EvidenceContent, HuntPlan, HuntStep, Issue, IssueKind,
+    TargetModel, TraceEvent,
 };
 
 use crate::assembler;
@@ -53,6 +56,8 @@ enum Stop {
     Cancelled,
     OutOfTime,
     OutOfTokens,
+    OutOfCost,
+    OutOfActions,
 }
 
 /// Runs `plan`'s steps in order and returns what they found.
@@ -65,9 +70,12 @@ pub(crate) fn run(
 ) -> Execution {
     let mut execution = Execution::default();
     let deadline = budget.time.map(|time| Instant::now() + time);
-    // What is left of the token budget. The assembler fits the same budget again at the end; the
-    // walk only avoids spending tokens on an image it already cannot pay for.
-    let mut left = budget.tokens;
+    // What is left of the hunt's budget. The assembler fits the tokens again at the end; the walk
+    // tracks them only to avoid invoking a step it could not keep, and never gives a step more
+    // than the caller gave the hunt (spec §6 rule 9).
+    let mut left_tokens = budget.tokens;
+    let mut left_cost = budget.cost_micro_usd;
+    let mut left_actions = budget.actions;
     let mut stop = None;
     let mut untried_from = 0;
 
@@ -81,18 +89,32 @@ pub(crate) fn run(
             stop = Some(Stop::OutOfTime);
             break;
         }
-        if let Some(remaining) = left
+        // An image needs its reserve up front; a text step is priced after it runs, but with no
+        // tokens left its item could not be kept, so it is not worth running.
+        if left_tokens == Some(0) {
+            stop = Some(Stop::OutOfTokens);
+            break;
+        }
+        if let Some(remaining) = left_tokens
             && let Some(reserve) = step.budget.tokens
             && reserve > remaining
         {
             stop = Some(Stop::OutOfTokens);
             break;
         }
+        if left_cost == Some(0) {
+            stop = Some(Stop::OutOfCost);
+            break;
+        }
+        if left_actions == Some(0) {
+            stop = Some(Stop::OutOfActions);
+            break;
+        }
 
         match tools.invoke(
             &step.tool,
             &step.args,
-            narrowed(step, left, deadline),
+            narrowed(step, left_tokens, left_cost, left_actions, deadline),
             cancel,
         ) {
             Ok(evidence) if assembler::is_empty(&evidence) => {
@@ -113,25 +135,51 @@ pub(crate) fn run(
                     },
                 ));
             }
-            Ok(evidence) if evidence.provenance.confidence == Confidence::Low => {
-                left = spend(left, &evidence, target);
-                execution.note(format!(
-                    "{}: kept a low-confidence {} item and trying the next tier",
-                    step.tool,
-                    tier_label(evidence.tier)
-                ));
-                execution.evidence.push(evidence);
-            }
             Ok(evidence) => {
-                // The walk ends here: what this item costs is the assembler's fit to do.
-                let untried = plan.steps.len() - index - 1;
-                execution.note(format!(
-                    "{}: answered at the {} tier; {untried} later tier(s) not tried",
-                    step.tool,
-                    tier_label(evidence.tier)
-                ));
-                execution.evidence.push(evidence);
-                return execution;
+                // An image above what is left cannot be kept: the assembler fits text by
+                // truncation but drops an image, which would end the walk with nothing.
+                if let Some((cost, left)) = overspent(left_tokens, &evidence, target) {
+                    let tier = tier_label(evidence.tier);
+                    execution.note(format!(
+                        "{}: an image costing ~{cost} tokens does not fit the ~{left} left",
+                        step.tool
+                    ));
+                    execution.issues.push(Issue::new(
+                        IssueKind::OverBudget,
+                        match plan.steps.get(index + 1) {
+                            Some(next) => format!(
+                                "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left; trying the {} tier",
+                                tier_label(next.tier)
+                            ),
+                            None => format!(
+                                "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left; it was the last tier"
+                            ),
+                        },
+                    ));
+                    continue;
+                }
+                left_tokens = spend(left_tokens, assembler::estimate_tokens(&evidence, target));
+                left_cost = left_cost
+                    .map(|left| left.saturating_sub(evidence.cost.cost_micro_usd.unwrap_or(0)));
+                left_actions = left_actions
+                    .map(|left| left.saturating_sub(evidence.cost.actions.unwrap_or(0)));
+                if evidence.provenance.confidence == Confidence::Low {
+                    execution.note(format!(
+                        "{}: kept a low-confidence {} item and trying the next tier",
+                        step.tool,
+                        tier_label(evidence.tier)
+                    ));
+                    execution.evidence.push(evidence);
+                } else {
+                    let untried = plan.steps.len() - index - 1;
+                    execution.note(format!(
+                        "{}: answered at the {} tier; {untried} later tier(s) not tried",
+                        step.tool,
+                        tier_label(evidence.tier)
+                    ));
+                    execution.evidence.push(evidence);
+                    return execution;
+                }
             }
             Err(issue) => {
                 execution.note(format!("{}: {}", step.tool, issue.message));
@@ -181,19 +229,53 @@ pub(crate) fn run(
             execution.note(format!("out of time; {} tier(s) not tried", untried.len()));
         }
         Stop::OutOfTokens => {
-            let remaining = left.unwrap_or_default();
+            let remaining = left_tokens.unwrap_or_default();
             for step in untried {
-                let reserve = step.budget.tokens.unwrap_or(target.image_tokens);
+                // An image tier states what it needs; a text tier is priced after it runs, so the
+                // only fact is that nothing is left for it.
+                let message = match step.budget.tokens {
+                    Some(reserve) => format!(
+                        "the token budget has ~{remaining} left, less than the ~{reserve} a {} needs",
+                        tier_label(step.tier)
+                    ),
+                    None => format!(
+                        "the token budget is spent; the {} tier was not tried",
+                        tier_label(step.tier)
+                    ),
+                };
+                execution
+                    .issues
+                    .push(Issue::new(IssueKind::OverBudget, message));
+            }
+            execution.note(format!(
+                "out of tokens; {} tier(s) not tried",
+                untried.len()
+            ));
+        }
+        Stop::OutOfCost => {
+            for step in untried {
                 execution.issues.push(Issue::new(
                     IssueKind::OverBudget,
                     format!(
-                        "the token budget has ~{remaining} left, less than the ~{reserve} a {} needs",
+                        "the hunt's cost budget is spent; the {} tier was not tried",
+                        tier_label(step.tier)
+                    ),
+                ));
+            }
+            execution.note(format!("out of cost; {} tier(s) not tried", untried.len()));
+        }
+        Stop::OutOfActions => {
+            for step in untried {
+                execution.issues.push(Issue::new(
+                    IssueKind::OverBudget,
+                    format!(
+                        "the hunt's action budget is spent; the {} tier was not tried",
                         tier_label(step.tier)
                     ),
                 ));
             }
             execution.note(format!(
-                "out of tokens; {} tier(s) not tried",
+                "out of actions; {} tier(s) not tried",
                 untried.len()
             ));
         }
@@ -201,25 +283,54 @@ pub(crate) fn run(
     execution
 }
 
-/// The budget one step may see: what is left of the hunt's time, and of its tokens. A text step
-/// gets the whole remainder as a hint (its own cost is known only after it runs); an image step is
-/// capped by its reserve.
-fn narrowed(step: &HuntStep, left: Option<u64>, deadline: Option<Instant>) -> Budget {
-    let tokens = match (step.budget.tokens, left) {
-        (Some(reserve), Some(left)) => Some(reserve.min(left)),
-        (Some(reserve), None) => Some(reserve),
-        (None, left) => left,
-    };
+/// The budget one step may see: the tightest of what the step allows and what the hunt has left,
+/// on every axis. A text step gets the whole token remainder as a hint (its own cost is known only
+/// after it runs); an image step is capped by its reserve.
+fn narrowed(
+    step: &HuntStep,
+    left_tokens: Option<u64>,
+    left_cost: Option<u64>,
+    left_actions: Option<u32>,
+    deadline: Option<Instant>,
+) -> Budget {
     Budget {
-        time: deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
-        tokens,
-        ..step.budget
+        time: tightest(
+            step.budget.time,
+            deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
+        ),
+        tokens: match (step.budget.tokens, left_tokens) {
+            (Some(reserve), Some(left)) => Some(reserve.min(left)),
+            (Some(reserve), None) => Some(reserve),
+            (None, left) => left,
+        },
+        cost_micro_usd: tightest(step.budget.cost_micro_usd, left_cost),
+        actions: tightest(step.budget.actions, left_actions),
+    }
+}
+
+/// The smaller of two optional limits; `None` means unlimited, so the other one wins.
+fn tightest<T: Ord>(limit: Option<T>, left: Option<T>) -> Option<T> {
+    match (limit, left) {
+        (Some(limit), Some(left)) => Some(limit.min(left)),
+        (limit, None) => limit,
+        (None, left) => left,
     }
 }
 
 /// Subtract what a kept item costs from the remaining token budget.
-fn spend(left: Option<u64>, evidence: &Evidence, target: TargetModel) -> Option<u64> {
-    left.map(|left| left.saturating_sub(assembler::estimate_tokens(evidence, target)))
+fn spend(left: Option<u64>, spent: u64) -> Option<u64> {
+    left.map(|left| left.saturating_sub(spent))
+}
+
+/// An image whose price is above what is left, as `(cost, left)`. The assembler can truncate text
+/// but not an image, so keeping one would lose the evidence without a fallback.
+fn overspent(left: Option<u64>, evidence: &Evidence, target: TargetModel) -> Option<(u64, u64)> {
+    let EvidenceContent::Image(_) = &evidence.content else {
+        return None;
+    };
+    let left = left?;
+    let cost = assembler::estimate_tokens(evidence, target);
+    (cost > left).then_some((cost, left))
 }
 
 #[cfg(test)]
@@ -562,6 +673,137 @@ mod tests {
         assert!(
             seen.time
                 .is_some_and(|time| time <= Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn a_spent_token_budget_stops_before_a_text_tier() {
+        let registry = Registry::new(|_| panic!("nothing must run"));
+        let plan = plan(vec![step(1, Tier::Text, "document")]);
+        let budget = Budget {
+            tokens: Some(0),
+            ..Budget::default()
+        };
+        let execution = run_plan(&plan, &registry, budget, &Cancel::default());
+        assert!(registry.calls().is_empty());
+        assert_eq!(execution.issues.len(), 1);
+        assert_eq!(execution.issues[0].kind, IssueKind::OverBudget);
+        assert!(
+            execution.issues[0]
+                .message
+                .contains("token budget is spent"),
+            "{}",
+            execution.issues[0].message
+        );
+    }
+
+    #[test]
+    fn a_low_confidence_item_can_spend_the_last_tokens() {
+        let registry = Registry::new(|tool| match tool {
+            // "abcd" prices at one token, the whole budget.
+            "document" => Ok(evidence(Tier::Text, "document", Confidence::Low, "abcd")),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Text, "document"),
+            step(2, Tier::Text, "notes"),
+        ]);
+        let budget = Budget {
+            tokens: Some(1),
+            ..Budget::default()
+        };
+        let execution = run_plan(&plan, &registry, budget, &Cancel::default());
+        assert_eq!(registry.calls(), ["document"]);
+        assert_eq!(execution.evidence.len(), 1);
+        assert!(
+            execution.issues.iter().any(|issue| issue
+                .message
+                .contains("token budget is spent; the text tier")),
+            "{:?}",
+            execution.issues
+        );
+    }
+
+    #[test]
+    fn a_step_sees_the_hunt_cost_actions_and_its_own_time_limit() {
+        let registry =
+            Registry::new(|_| Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, "tree")));
+        let mut step = step(1, Tier::UiTree, "ui_tree");
+        step.budget.time = Some(Duration::from_secs(5));
+        let plan = plan(vec![step]);
+        let budget = Budget {
+            time: Some(Duration::from_secs(30)),
+            cost_micro_usd: Some(500),
+            actions: Some(2),
+            ..Budget::default()
+        };
+        run_plan(&plan, &registry, budget, &Cancel::default());
+        let seen = registry.budgets()[0];
+        assert_eq!(
+            seen.cost_micro_usd,
+            Some(500),
+            "the hunt's cost cap reaches the tool"
+        );
+        assert_eq!(
+            seen.actions,
+            Some(2),
+            "the hunt's action cap reaches the tool"
+        );
+        assert!(
+            seen.time.is_some_and(|time| time <= Duration::from_secs(5)),
+            "the step's own limit is the tighter one"
+        );
+    }
+
+    #[test]
+    fn spending_cost_narrows_the_next_step() {
+        let registry = Registry::new(|tool| match tool {
+            "ui_tree" => {
+                let mut item = evidence(Tier::UiTree, "ui_tree", Confidence::Low, "tree");
+                item.cost.cost_micro_usd = Some(300);
+                Ok(item)
+            }
+            "crop" => Ok(image(Tier::Crop, "crop")),
+            other => panic!("{other}"),
+        });
+        let budget = Budget {
+            cost_micro_usd: Some(500),
+            ..Budget::default()
+        };
+        run_plan(&ladder(), &registry, budget, &Cancel::default());
+        assert_eq!(registry.budgets()[1].cost_micro_usd, Some(200));
+    }
+
+    #[test]
+    fn a_sure_image_that_cannot_fit_falls_through() {
+        let registry = Registry::new(|tool| match tool {
+            "crop" => {
+                let mut item = image(Tier::Crop, "crop");
+                item.estimate_tokens = Some(2_500);
+                Ok(item)
+            }
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other}"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Crop, "crop"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let budget = Budget {
+            tokens: Some(2_000),
+            ..Budget::default()
+        };
+        let execution = run_plan(&plan, &registry, budget, &Cancel::default());
+        assert_eq!(registry.calls(), ["crop", "screenshot"]);
+        assert_eq!(execution.evidence.len(), 1);
+        assert_eq!(execution.evidence[0].tier, Tier::Screenshot);
+        assert_eq!(execution.issues[0].kind, IssueKind::OverBudget);
+        assert!(
+            execution.issues[0].message.contains(
+                "needs ~2500 tokens, more than the ~2000 left; trying the screenshot tier"
+            ),
+            "{}",
+            execution.issues[0].message
         );
     }
 

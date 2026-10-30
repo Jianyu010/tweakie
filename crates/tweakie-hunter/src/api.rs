@@ -24,7 +24,8 @@ impl Hunter {
     /// is the deterministic ladder over the catalog (#4, slice C). The executor gathers what it
     /// can and explains what it could not; the assembler ranks, dedupes and fits the budget.
     pub fn hunt(&self, request: HuntRequest, budget: Budget, cancel: Cancel) -> HuntOutcome {
-        let planned = plan::build(&self.ports.tools.catalog(), request.target);
+        let catalog = self.ports.tools.catalog();
+        let planned = plan::build(&catalog, request.target);
         let execution = executor::run(
             &planned.plan,
             self.ports.tools.as_ref(),
@@ -36,13 +37,14 @@ impl Hunter {
 
         let mut issues = execution.issues;
         if planned.plan.steps.is_empty() {
-            issues.insert(
-                0,
-                Issue::new(
-                    IssueKind::Unsupported,
-                    "no hunt tool in the catalog provides any tier of the ladder",
-                ),
-            );
+            // Either nothing is installed, or what is installed cannot serve this target (only
+            // image tools for a text-only model, only mutating tools). The trace says which.
+            let message = if catalog.is_empty() {
+                "no hunt tool in the catalog provides any tier of the ladder"
+            } else {
+                "no tier of the ladder is usable with this catalog and target model"
+            };
+            issues.insert(0, Issue::new(IssueKind::Unsupported, message));
         }
         issues.extend(outcome.issues);
         outcome.issues = issues;
@@ -68,8 +70,8 @@ mod tests {
 
     use tweakie_contracts::{
         AttentionClip, Budget, CaptureMethod, Confidence, Evidence, EvidenceContent,
-        EvidenceHandle, Provenance, Redaction, RedactionStatus, SideEffect, Tier, ToolManifest,
-        Trust,
+        EvidenceHandle, Provenance, Redaction, RedactionStatus, SideEffect, TargetModel, Tier,
+        ToolManifest, Trust,
     };
 
     use super::*;
@@ -231,6 +233,57 @@ mod tests {
                 .count(),
             5,
             "each rung says why it is absent"
+        );
+    }
+
+    /// A catalog with only an image tool, for a target that takes no images.
+    struct ImageOnly;
+
+    impl ToolRegistryPort for ImageOnly {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            vec![ToolManifest {
+                name: "screenshot".into(),
+                description: "the display".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Screenshot,
+                side_effect: SideEffect::ReadsUserState,
+            }]
+        }
+        fn invoke(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<Evidence, Issue> {
+            panic!("no step must run");
+        }
+    }
+
+    #[test]
+    fn a_text_only_target_is_told_the_catalog_cannot_serve_it() {
+        let h = hunter(Arc::new(ImageOnly));
+        let request = HuntRequest {
+            target: TargetModel {
+                supports_images: false,
+                ..TargetModel::default()
+            },
+            ..HuntRequest::default()
+        };
+        let out = h.hunt(request, Budget::default(), Cancel::default());
+        assert!(out.bundle.evidence.is_empty());
+        assert_eq!(out.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            out.issues[0]
+                .message
+                .contains("no tier of the ladder is usable with this catalog and target model"),
+            "{:?}",
+            out.issues
+        );
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("the target model takes no images"))
         );
     }
 
