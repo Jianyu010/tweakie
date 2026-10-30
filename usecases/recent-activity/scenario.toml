@@ -4,8 +4,8 @@ goal = """
 With recent activity on, an ask carries what the user did in the moments before the hotkey (the
 windows they left, clicks, scrolls) as a timeline and earlier screens, and the window they went
 back to just after asking as an after-asking tail. It keeps none of it in history, and records
-nothing while a password field is up or the screen is locked; an app on the user's deny list is
-left out of every frame and never named in the timeline (ADR-0003, #164). Across displays, the
+nothing while a password field is up or the screen is locked; an app without an explicit allowance
+is left out of every frame and never named in the timeline (ADR-0003, #177). Across displays, the
 timeline and earlier screens name the display they came from."""
 family = "recent-activity"
 feature_issue = 100

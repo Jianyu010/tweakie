@@ -22,6 +22,7 @@ pub fn capture_context_traced(
 ) -> ContextPacket {
     let mut packet = ContextPacket::default();
     let mut issues = Issues::default();
+    let policy_revision = driver.capture_policy_revision();
 
     trace("permissions");
     let permissions = driver.permissions();
@@ -33,21 +34,16 @@ pub fn capture_context_traced(
     let accessibility_off = denied(Permission::Accessibility);
     let screen_off = denied(Permission::ScreenCapture);
 
-    // The app name and id need no permission; the window details do. The exclusion check comes
-    // first: an excluded app contributes no text at all, not even its name (#164).
+    // The app name and id need no permission; the window details do. The allow check comes
+    // first: an unlisted or unidentified app contributes no text at all (#177).
     let mut excluded;
     let mut identified = true;
-    // The app the reads are bound to, kept even when it has no identity to compare by.
+    // The app the reads are bound to, kept only after its stable id is allowed.
     let mut read_from = None;
     trace("focused_app");
     let focus = driver.focused_app();
-    // Read the policy after the focus read, so a Settings change that lands during that (possibly
-    // slow) read still applies to the app it returned. With no entries there is nothing to rule
-    // out, so an app without an identity is captured normally (#164).
-    let excludes_any = driver.has_excluded_apps();
     match focus {
-        Ok(app) if excludes_any && !has_identity(&app) => {
-            // The list can only match an identity. Without one the app cannot be ruled out.
+        Ok(app) if !has_identity(&app) => {
             identified = false;
             excluded = true;
             issues.note("the focused app could not be identified");
@@ -63,23 +59,16 @@ pub fn capture_context_traced(
                     packet.window_title = app.window_title.clone();
                     packet.document_path = app.document_path.clone();
                 }
-                if app.id.is_some() {
-                    trace("browser_url");
-                    packet.url = issues.take(driver.browser_url(&app)).flatten();
-                }
+                trace("browser_url");
+                packet.url = issues.take(driver.browser_url(&app)).flatten();
                 read_from = Some(app);
             }
         }
         Err(e) => {
-            // The app cannot be checked against the list without an identity. Fail closed only
-            // when the list has entries: with no policy there is nothing to rule out, so keep
-            // the rest of the capture, as before #164.
-            excluded = excludes_any;
-            identified = !excludes_any;
+            excluded = true;
+            identified = false;
             issues.push(e);
-            if excludes_any {
-                issues.note("the focused app could not be identified");
-            }
+            issues.note("the focused app could not be identified");
         }
     }
 
@@ -120,27 +109,22 @@ pub fn capture_context_traced(
                         drop_text(&mut packet);
                         issues.note("the focused app changed during capture");
                     }
-                    // With no policy a failed second read rules nothing out, so keep what was read.
+                    // A failed second read cannot confirm that the allowed app is still in front.
                     Err(e) => {
                         issues.push(e);
-                        if driver.has_excluded_apps() {
-                            identified = false;
-                            excluded = true;
-                            drop_text(&mut packet);
-                            issues.note("the focused app could not be identified");
-                        }
+                        identified = false;
+                        excluded = true;
+                        drop_text(&mut packet);
+                        issues.note("the focused app could not be identified");
                     }
                 }
             }
-            // The first read left no app to compare by, so the selection read is unbound. If the
-            // list gained entries while the reads ran, that text cannot be ruled out: fail closed.
+            // The first read left no allowed app whose selection could be bound.
             None => {
-                if driver.has_excluded_apps() {
-                    identified = false;
-                    excluded = true;
-                    drop_text(&mut packet);
-                    issues.note("the focused app could not be identified");
-                }
+                identified = false;
+                excluded = true;
+                drop_text(&mut packet);
+                issues.note("the focused app could not be identified");
             }
         }
     }
@@ -168,16 +152,22 @@ pub fn capture_context_traced(
         packet.screenshot_jpeg = issues.take(driver.screenshot(&request)).map(|s| s.jpeg);
     }
 
+    if driver.capture_policy_revision() != policy_revision {
+        return ContextPacket {
+            capture_issues: vec!["app access changed during capture; ask again".into()],
+            ..Default::default()
+        };
+    }
+
     packet.capture_issues = issues.0;
     packet
 }
 
-/// Whether a focus read carries a key the excluded list can match: a non-blank id or name.
+/// Whether a focus read carries the stable id required for an allow decision.
 fn has_identity(app: &FocusedApp) -> bool {
     app.id
-        .iter()
-        .chain(app.name.iter())
-        .any(|value| !value.trim().is_empty())
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
 }
 
 /// Whether two focus reads name the same app. The pid is the strongest key; ids and names are
@@ -248,18 +238,20 @@ mod tests {
         selection: Result<Option<String>>,
         /// Every app the selection was asked for (`None` for the frontmost read).
         selected_for: Mutex<Vec<Option<FocusedApp>>>,
-        /// Added to `excluded` during the next selection read, as a Settings change would.
-        exclude_during_selection: Mutex<Option<Vec<String>>>,
+        /// Replaces the allowlist during the next selection read, as a Settings change would.
+        allow_during_selection: Mutex<Option<Vec<String>>>,
         url: Result<Option<String>>,
         screenshot: Result<Screenshot>,
         screenshot_requests: Mutex<Vec<ScreenshotRequest>>,
-        excluded: ExcludedApps,
-        /// Added to `excluded` during the next focus read, as a Settings change would.
-        exclude_during_focus: Mutex<Option<Vec<String>>>,
+        policy: CapturePolicy,
+        /// Replaces the allowlist during the next focus read, as a Settings change would.
+        allow_during_focus: Mutex<Option<Vec<String>>>,
     }
 
     impl Default for FakeDriver {
         fn default() -> Self {
+            let policy = CapturePolicy::default();
+            policy.set(vec!["msedge".into()]);
             Self {
                 permissions: vec![],
                 app: Ok(FocusedApp {
@@ -274,7 +266,7 @@ mod tests {
                 focus_reads: AtomicUsize::new(0),
                 selection: Ok(Some("hello".into())),
                 selected_for: Mutex::new(vec![]),
-                exclude_during_selection: Mutex::new(None),
+                allow_during_selection: Mutex::new(None),
                 url: Ok(Some("https://github.com/x".into())),
                 screenshot: Ok(Screenshot {
                     jpeg: vec![0xFF, 0xD8],
@@ -284,8 +276,8 @@ mod tests {
                     cursor_crop: None,
                 }),
                 screenshot_requests: Mutex::new(vec![]),
-                excluded: ExcludedApps::default(),
-                exclude_during_focus: Mutex::new(None),
+                policy,
+                allow_during_focus: Mutex::new(None),
             }
         }
     }
@@ -301,8 +293,8 @@ mod tests {
             Ok(())
         }
         fn focused_app(&self) -> Result<FocusedApp> {
-            if let Some(apps) = self.exclude_during_focus.lock().unwrap().take() {
-                self.excluded.set(apps);
+            if let Some(apps) = self.allow_during_focus.lock().unwrap().take() {
+                self.policy.set(apps);
             }
             if self.focus_reads.fetch_add(1, Ordering::SeqCst) > 0
                 && let Some(next) = self.focus_after.lock().unwrap().take()
@@ -313,8 +305,8 @@ mod tests {
         }
         fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
             self.selected_for.lock().unwrap().push(app.cloned());
-            if let Some(apps) = self.exclude_during_selection.lock().unwrap().take() {
-                self.excluded.set(apps);
+            if let Some(apps) = self.allow_during_selection.lock().unwrap().take() {
+                self.policy.set(apps);
             }
             self.selection.clone()
         }
@@ -332,14 +324,11 @@ mod tests {
             self.screenshot_requests.lock().unwrap().push(*request);
             self.screenshot.clone()
         }
-        fn set_excluded_apps(&self, apps: Vec<String>) {
-            self.excluded.set(apps);
+        fn set_allowed_apps(&self, apps: Vec<String>) {
+            self.policy.set(apps);
         }
-        fn is_excluded(&self, app: &FocusedApp) -> bool {
-            self.excluded.is_excluded(app)
-        }
-        fn has_excluded_apps(&self) -> bool {
-            !self.excluded.is_empty()
+        fn capture_policy(&self) -> CapturePolicy {
+            self.policy.clone()
         }
         fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
             Ok(UiNode::default())
@@ -392,7 +381,7 @@ mod tests {
     #[test]
     fn an_excluded_frontmost_app_leaves_no_text_but_keeps_the_screenshot() {
         let driver = FakeDriver::default();
-        driver.set_excluded_apps(vec!["msedge".into()]);
+        driver.set_allowed_apps(vec![]);
         let p = capture_context(&driver);
 
         assert_eq!(p.app_name, None);
@@ -418,7 +407,7 @@ mod tests {
     #[test]
     fn an_excluded_app_skips_the_text_reads() {
         let driver = FakeDriver::default();
-        driver.set_excluded_apps(vec!["Edge".into()]);
+        driver.set_allowed_apps(vec![]);
         let mut steps = Vec::new();
         capture_context_traced(&driver, &mut |step| steps.push(step));
         assert_eq!(
@@ -436,7 +425,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        driver.set_excluded_apps(vec!["msedge".into()]);
+        driver.set_allowed_apps(vec!["msedge".into()]);
         let p = capture_context(&driver);
 
         assert_eq!(p.app_name, None);
@@ -476,7 +465,7 @@ mod tests {
                 app: Ok(app),
                 ..Default::default()
             };
-            driver.set_excluded_apps(vec!["bank".into()]);
+            driver.set_allowed_apps(vec![]);
             let p = capture_context(&driver);
 
             assert_eq!(p.app_name, None);
@@ -495,9 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unidentifiable_app_keeps_its_text_without_a_policy() {
-        // Nothing is excluded, so there is nothing to rule out: an app the driver cannot name
-        // still contributes its title, its selection and the cursor, as it did before #164.
+    fn an_unidentifiable_app_is_denied_even_with_an_empty_allowlist() {
         let driver = FakeDriver {
             app: Ok(FocusedApp {
                 pid: Some(9),
@@ -506,16 +493,18 @@ mod tests {
             }),
             ..Default::default()
         };
+        driver.set_allowed_apps(vec![]);
         let p = capture_context(&driver);
 
-        assert_eq!(p.window_title.as_deref(), Some("Tweakie - GitHub"));
-        assert_eq!(p.selected_text.as_deref(), Some("hello"));
-        // The selection is read from the app's process even though it has no name or id to match.
-        let asked = driver.selected_for.lock().unwrap();
-        assert_eq!(asked[0].as_ref().and_then(|app| app.pid), Some(9));
-        assert_eq!(p.cursor_in_screenshot, Some((0.25, 0.5)));
-        assert!(driver.screenshot_requests.lock().unwrap()[0].include_cursor);
-        assert!(p.capture_issues.is_empty());
+        assert_eq!(p.window_title, None);
+        assert_eq!(p.selected_text, None);
+        assert!(driver.selected_for.lock().unwrap().is_empty());
+        assert_eq!(p.cursor_in_screenshot, None);
+        assert!(!driver.screenshot_requests.lock().unwrap()[0].include_cursor);
+        assert_eq!(
+            p.capture_issues,
+            ["the focused app could not be identified"]
+        );
     }
 
     #[test]
@@ -536,9 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_focus_without_a_policy_keeps_the_rest_of_the_capture() {
-        // Nothing is excluded, so a transient focus error rules nothing out: the selection, the
-        // cursor and the drawn cursor stay, as they did before #164.
+    fn an_unreadable_focus_never_falls_back_to_an_unbound_selection() {
         let driver = FakeDriver {
             app: Err(DriverError::Os {
                 operation: "focused_app",
@@ -548,29 +535,26 @@ mod tests {
         };
         let p = capture_context(&driver);
 
-        assert_eq!(p.selected_text.as_deref(), Some("hello"));
-        assert_eq!(p.cursor_in_screenshot, Some((0.25, 0.5)));
-        assert!(driver.screenshot_requests.lock().unwrap()[0].include_cursor);
+        assert_eq!(p.selected_text, None);
+        assert_eq!(p.cursor_in_screenshot, None);
+        assert!(!driver.screenshot_requests.lock().unwrap()[0].include_cursor);
         assert!(
             p.capture_issues
                 .iter()
                 .any(|note| note.contains("focused_app failed"))
         );
         assert!(
-            !p.capture_issues
+            p.capture_issues
                 .iter()
                 .any(|note| note == "the focused app could not be identified")
         );
-        // There is no app to bind to, so the read is the frontmost one.
-        assert_eq!(*driver.selected_for.lock().unwrap(), [None]);
+        assert!(driver.selected_for.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn a_policy_added_during_the_selection_read_drops_the_text() {
-        // The user excludes the app while the selection is being read and focus stays put. The
-        // capture must not send text from an app that is excluded by the time it is sent.
+    fn a_policy_change_during_the_selection_read_discards_the_packet() {
         let driver = FakeDriver {
-            exclude_during_selection: Mutex::new(Some(vec!["msedge".into()])),
+            allow_during_selection: Mutex::new(Some(vec![])),
             ..Default::default()
         };
         let p = capture_context(&driver);
@@ -580,43 +564,17 @@ mod tests {
         assert_eq!(p.url, None);
         assert_eq!(p.selected_text, None);
         assert_eq!(p.cursor_in_screenshot, None);
-        assert_eq!(p.capture_issues, ["the focused app is excluded"]);
-    }
-
-    #[test]
-    fn a_policy_added_during_the_reads_fails_closed_for_an_unidentified_app() {
-        // The app could not be identified and the list was empty, so its text was read. The list
-        // gained entries while the reads ran, and there is no identity to check them against:
-        // drop the text rather than send something that may be excluded.
-        let driver = FakeDriver {
-            app: Ok(FocusedApp {
-                window_title: Some("Bank - transfer".into()),
-                ..Default::default()
-            }),
-            exclude_during_selection: Mutex::new(Some(vec!["bank".into()])),
-            ..Default::default()
-        };
-        let p = capture_context(&driver);
-
-        assert_eq!(p.window_title, None);
-        assert_eq!(p.selected_text, None);
-        assert_eq!(p.cursor_in_screenshot, None);
+        assert_eq!(p.screenshot_jpeg, None);
         assert_eq!(
             p.capture_issues,
-            ["the focused app could not be identified"]
+            ["app access changed during capture; ask again"]
         );
     }
 
     #[test]
-    fn a_policy_added_during_the_focus_read_still_applies() {
-        // The user adds an app to the excluded list while the focus read runs. The app read just
-        // before it must still be checked against the new list, not the empty one.
+    fn a_policy_change_during_the_focus_read_discards_the_packet() {
         let driver = FakeDriver {
-            app: Ok(FocusedApp {
-                window_title: Some("Bank - transfer".into()),
-                ..Default::default()
-            }),
-            exclude_during_focus: Mutex::new(Some(vec!["bank".into()])),
+            allow_during_focus: Mutex::new(Some(vec![])),
             ..Default::default()
         };
         let p = capture_context(&driver);
@@ -624,9 +582,10 @@ mod tests {
         assert_eq!(p.window_title, None);
         assert_eq!(p.selected_text, None);
         assert_eq!(p.cursor_in_screenshot, None);
+        assert_eq!(p.screenshot_jpeg, None);
         assert_eq!(
             p.capture_issues,
-            ["the focused app could not be identified"]
+            ["app access changed during capture; ask again"]
         );
     }
 
@@ -657,7 +616,6 @@ mod tests {
             })),
             ..Default::default()
         };
-        driver.set_excluded_apps(vec!["bank".into()]);
         let p = capture_context(&driver);
 
         assert_eq!(p.app_name, None);

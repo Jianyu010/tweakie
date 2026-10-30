@@ -51,6 +51,14 @@ impl Session {
         self.resume(Conversation::default());
     }
 
+    /// Drops everything captured under a previous app-access policy, including replayed turns.
+    pub fn clear_for_policy_change(&mut self) {
+        self.reset(ContextPacket {
+            capture_issues: vec!["app access changed; captured context was cleared".into()],
+            ..Default::default()
+        });
+    }
+
     /// Continues a past conversation: new questions are sent with its turns and the current
     /// screen.
     pub fn resume(&mut self, conversation: Conversation) {
@@ -230,6 +238,22 @@ mod tests {
             events: Vec::new(),
             issues: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_policy_change_clears_context_history_and_the_running_request() {
+        let mut s = session();
+        let run = s.begin("What is this?").unwrap();
+        assert!(s.request(run).is_some());
+
+        s.clear_for_policy_change();
+        assert!(s.request(run).is_none());
+        assert!(s.snapshot(Vec::new()).turns.is_empty());
+
+        let next = s.begin("Ask again").unwrap();
+        let request = s.request(next).unwrap();
+        assert!(request.history.is_empty());
+        assert!(!s.snapshot(Vec::new()).chip.contains("Preview"));
     }
 
     #[test]

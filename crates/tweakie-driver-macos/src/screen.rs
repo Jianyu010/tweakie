@@ -24,7 +24,7 @@ use objc2_screen_capture_kit::{
     SCWindow,
 };
 use tweakie_driver::{
-    CursorPosition, DisplayId, DriverError, ExcludedApps, FocusedApp, Permission, Result,
+    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, Permission, Result,
     Screenshot, ScreenshotRequest,
 };
 
@@ -98,9 +98,12 @@ fn display_at(x: f64, y: f64) -> CGDirectDisplayID {
     }
 }
 
-pub fn screenshot(request: &ScreenshotRequest, excluded: &ExcludedApps) -> Result<Screenshot> {
+pub fn screenshot(request: &ScreenshotRequest, policy: &CapturePolicy) -> Result<Screenshot> {
     if !screen_capture_granted() {
         return Err(DriverError::PermissionDenied(Permission::ScreenCapture));
+    }
+    if !policy.allows_any() {
+        return Err(os("screenshot", "no apps are allowed"));
     }
     let display_id = match request.display {
         Some(DisplayId(id)) => {
@@ -108,7 +111,7 @@ pub fn screenshot(request: &ScreenshotRequest, excluded: &ExcludedApps) -> Resul
         }
         None => cursor().map_or_else(|_| CGMainDisplayID(), |c| c.display.0 as u32),
     };
-    autoreleasepool(|_| capture(display_id, request, excluded))
+    autoreleasepool(|_| capture(display_id, request, policy))
 }
 
 /// Retained Objective-C or CF objects handed from ScreenCaptureKit's queue to the caller.
@@ -119,7 +122,7 @@ unsafe impl<T> Send for Reply<T> {}
 fn capture(
     display_id: CGDirectDisplayID,
     request: &ScreenshotRequest,
-    policy: &ExcludedApps,
+    policy: &CapturePolicy,
 ) -> Result<Screenshot> {
     let content = shareable_content()?;
     // SAFETY: plain property reads on a valid SCShareableContent.
@@ -131,45 +134,42 @@ fn capture(
         .or_else(|| displays.firstObject())
         .ok_or_else(|| os("screenshot", "no display found"))?;
 
-    // Never capture Tweakie's own windows, and leave out every window owned by an excluded app.
-    // ScreenCaptureKit removes the windows from the capture; the rest of the display is kept.
+    // Include only positively identified, explicitly allowed windows. An app that launches or
+    // opens a window after this snapshot is absent from the filter, so default-deny does not
+    // depend on finding every new window to exclude. Tweakie is never included.
     let own_pid = std::process::id() as i32;
     // SAFETY: as above.
-    let mut hidden: Vec<Retained<SCWindow>> = Vec::new();
+    let mut visible: Vec<Retained<SCWindow>> = Vec::new();
     for window in unsafe { content.windows() }.iter() {
         // SAFETY: as above.
         let Some(owner) = (unsafe { window.owningApplication() }) else {
-            // With no policy there is nothing to rule out. With a list, an owner that cannot be
-            // read cannot be ruled out, so leave the window out (#164).
-            if !policy.is_empty() {
-                hidden.push(window);
-            }
             continue;
         };
         // SAFETY: as above.
         let pid = unsafe { owner.processID() };
         if pid == own_pid {
-            hidden.push(window);
             continue;
         }
-        // SAFETY: the owner is a valid SCRunningApplication; names are only for legacy entries.
+        // SAFETY: the owner is a valid SCRunningApplication.
         let app = FocusedApp {
-            name: Some(unsafe { owner.applicationName() }.to_string()),
             id: Some(unsafe { owner.bundleIdentifier() }.to_string()),
             pid: u32::try_from(pid).ok(),
             ..Default::default()
         };
-        if policy.is_excluded(&app) {
-            hidden.push(window);
+        if !policy.is_excluded(&app) {
+            visible.push(window);
         }
     }
-    let excluded_windows = NSArray::from_retained_slice(&hidden);
+    if visible.is_empty() {
+        return Err(os("screenshot", "no allowed windows on this display"));
+    }
+    let included_windows = NSArray::from_retained_slice(&visible);
     // SAFETY: valid display and window array.
     let filter = unsafe {
-        SCContentFilter::initWithDisplay_excludingWindows(
+        SCContentFilter::initWithDisplay_includingWindows(
             SCContentFilter::alloc(),
             &display,
-            &excluded_windows,
+            &included_windows,
         )
     };
 
@@ -312,12 +312,28 @@ fn os(operation: &'static str, message: &str) -> DriverError {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{fit, screenshot};
+    use tweakie_driver::{CapturePolicy, ScreenshotRequest};
 
     #[test]
     fn fit_scales_the_long_edge_down_only() {
         assert_eq!(fit(2940.0, 1912.0, 1568), (1568, 1020));
         assert_eq!(fit(1000.0, 3000.0, 1568), (523, 1568));
         assert_eq!(fit(800.0, 600.0, 1568), (800, 600));
+    }
+
+    /// Requires Screen Recording and a TextEdit window. Writes the allowed-only frame for the
+    /// privacy ship gate's visual check, then proves that an empty allowlist returns no image.
+    #[test]
+    #[ignore]
+    fn allowlist_capture_live() {
+        let policy = CapturePolicy::default();
+        policy.set(vec!["com.apple.TextEdit".into()]);
+        let shot = screenshot(&ScreenshotRequest::default(), &policy).expect("allowed capture");
+        std::fs::write("/tmp/tweakie-allowlist-test.jpg", shot.jpeg).unwrap();
+        policy.set(vec!["com.example.no-such-app".into()]);
+        assert!(screenshot(&ScreenshotRequest::default(), &policy).is_err());
+        policy.set(vec![]);
+        assert!(screenshot(&ScreenshotRequest::default(), &policy).is_err());
     }
 }

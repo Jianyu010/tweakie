@@ -23,7 +23,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_core_graphics::CGRequestScreenCaptureAccess;
 use objc2_foundation::{NSString, NSURL};
 use tweakie_driver::{
-    CursorPosition, DisplayId, DriverError, ExcludedApps, FocusedApp, HotKey, HotKeyCallback,
+    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback,
     HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
     PermissionStatus, Platform, Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy,
     UiNode, UiTreeRequest, WatchId,
@@ -31,7 +31,7 @@ use tweakie_driver::{
 
 #[derive(Debug, Default)]
 pub struct MacDriver {
-    excluded: ExcludedApps,
+    policy: CapturePolicy,
 }
 
 impl MacDriver {
@@ -180,24 +180,20 @@ impl OsDriver for MacDriver {
     }
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
-        screen::screenshot(request, &self.excluded)
+        screen::screenshot(request, &self.policy)
     }
 
-    fn set_excluded_apps(&self, apps: Vec<String>) {
-        self.excluded.set(apps);
+    fn set_allowed_apps(&self, apps: Vec<String>) {
+        self.policy.set(apps);
     }
 
-    fn is_excluded(&self, app: &FocusedApp) -> bool {
-        self.excluded.is_excluded(app)
+    fn capture_policy(&self) -> CapturePolicy {
+        self.policy.clone()
     }
 
-    fn has_excluded_apps(&self) -> bool {
-        !self.excluded.is_empty()
-    }
-
-    // NSWorkspace's list, filtered to ordinary apps (not background agents) and deduplicated by
-    // bundle id: one app can have several processes. Window counts are not read here, which
-    // would need Screen Recording or Accessibility; the picker shows the label and id instead.
+    // NSWorkspace's list, filtered to ordinary and menu-bar apps and deduplicated by bundle id:
+    // one app can have several processes. Window counts are not read here, which would need
+    // Screen Recording or Accessibility; Settings shows the label and id instead.
     fn running_apps(&self) -> Result<Vec<RunningApp>> {
         autoreleasepool(|_| {
             let apps = NSWorkspace::sharedWorkspace().runningApplications();
@@ -207,7 +203,11 @@ impl OsDriver for MacDriver {
                 // SAFETY: `index` is below `apps.count()`.
                 let app = unsafe { apps.objectAtIndex_unchecked(index) };
                 if i64::from(app.processIdentifier()) == own
-                    || app.activationPolicy() != NSApplicationActivationPolicy::Regular
+                    || !matches!(
+                        app.activationPolicy(),
+                        NSApplicationActivationPolicy::Regular
+                            | NSApplicationActivationPolicy::Accessory
+                    )
                 {
                     continue;
                 }

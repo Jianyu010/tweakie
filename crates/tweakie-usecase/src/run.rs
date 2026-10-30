@@ -461,11 +461,17 @@ mod tests {
         }
     }
 
-    struct FakeDriver(Arc<FakeMac>, bool);
+    struct FakeDriver(Arc<FakeMac>, bool, CapturePolicy);
 
     impl OsDriver for FakeDriver {
         fn platform(&self) -> Platform {
             Platform::MacOs
+        }
+        fn set_allowed_apps(&self, apps: Vec<String>) {
+            self.2.set(apps);
+        }
+        fn capture_policy(&self) -> CapturePolicy {
+            self.2.clone()
         }
         fn permissions(&self) -> Vec<PermissionStatus> {
             vec![]
@@ -477,7 +483,8 @@ mod tests {
             let app = self.0.front.lock().unwrap().clone();
             Ok(FocusedApp {
                 window_title: Some(format!("{app} window")),
-                name: Some(app),
+                name: Some(app.clone()),
+                id: Some(format!("com.test.{app}")),
                 pid: Some(7),
                 ..Default::default()
             })
@@ -543,7 +550,9 @@ mod tests {
             .find(|c| c.id() == "recent-activity/before-switch")
             .unwrap();
         let mac = Arc::new(FakeMac::default());
-        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), false));
+        let policy = CapturePolicy::default();
+        policy.set(vec!["com.test.textedit".into(), "com.test.preview".into()]);
+        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), false, policy));
         let agents = Agents {
             answer: None,
             judge: None,
@@ -603,7 +612,8 @@ mod tests {
             .find(|c| c.id() == "read-screen/picture-subject")
             .unwrap();
         let mac = Arc::new(FakeMac::default());
-        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), true));
+        let driver: Arc<dyn OsDriver> =
+            Arc::new(FakeDriver(mac.clone(), true, CapturePolicy::default()));
         let agents = Agents {
             answer: None,
             judge: None,

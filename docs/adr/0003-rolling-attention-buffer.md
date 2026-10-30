@@ -1,9 +1,9 @@
 # ADR-0003: A rolling, in-memory attention buffer
 
 - Status: Accepted (2026-10-22, #79); amended 2026-10-29 (#164: an excluded app is masked, not
-  a pause)
+  a pause) and 2026-10-30 (#177: default-deny app access)
 - Date: 2026-10-22 (revised 2026-10-22, #79: tiers, cursor crops, the tail after submit; revised
-  2026-10-29, #164: capture-level exclusion)
+  2026-10-29, #164: capture-level exclusion; revised 2026-10-30, #177: explicit allowances)
 - Supersedes: AGENTS.md §4 invariant 6 ("Capture on demand, before any Tweakie UI
   appears")
 - Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
@@ -114,11 +114,15 @@ on. The event track is the backbone; frames are the evidence for what accessibil
   A Secure Input target leaves no trace at all. Tails follow the same rules: a return to a private
   window gives a focus target with the app only, and a return to a password prompt gives an empty
   tail with no `returned_to`, carrying an issue that says why.
-- **Excluded apps** (#164) are not a pause. Their windows are left out of every frame on every
-  display by the driver, on the ask capture and the Recorder alike; the buffer keeps the safe rest
-  of the screen. Their focus events are generic (no app or title), their clicks and scrolls are
-  dropped, and a tail into one keeps its safe frames with an unnamed `returned_to`. A change to the
-  list still clears the buffer, since it may already hold data from an app just excluded.
+- **App access** (#177) is default deny. Only explicitly allowed stable app ids may contribute
+  pixels or text; an empty list allows nothing, and a missing or unreadable id is denied. macOS
+  builds its capture from allowed windows only, while Windows masks every unallowed window. Focus
+  events for unallowed apps are generic, their clicks and scrolls are dropped, and a tail into one
+  keeps safe frames with an unnamed `returned_to`. A policy revision discards in-flight captures,
+  and a change clears the buffer, tails and the open Session's captured context and replayed turns.
+  The final provider send is serialized with revocation. A stored conversation resumes only under
+  the same allowlist it was saved with; legacy conversations without that binding remain readable
+  but cannot be replayed. Tweakie's own windows remain excluded unconditionally.
 - **Consent and control**: off until the user turns it on (offered at onboarding), with a
   menu-bar indicator while it records and a one-click pause. The copy says it includes the moment
   right after the user asks. With it off, Tweakie falls back to today's on-demand capture at the
@@ -147,7 +151,7 @@ windows. The buffer and its tails are never written to disk."
   a listen-only mouse tap. Each one missing degrades into an `Issue` (invariant 8).
 - macOS shows its recurring screen-recording reminders more often for an app that records
   continuously; the Settings copy and the indicator must explain why.
-- The deny list, the Secure Input pause, the tails' exclusion of Tweakie's windows and "never on
+- The app allowlist, the Secure Input pause, the tails' exclusion of Tweakie's windows and "never on
   disk" need tests in `tweakie-recorder`, and the "what Tweakie saw" view should show the clip
   used for each ask.
 - Windows needs equivalents for the event track and Secure Input detection before the Recorder is

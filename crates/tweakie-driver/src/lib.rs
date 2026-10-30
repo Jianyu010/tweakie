@@ -27,6 +27,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub type Result<T> = std::result::Result<T, DriverError>;
@@ -55,9 +56,8 @@ pub trait OsDriver: Send + Sync {
     /// Text selected in `app`'s focused element, or `None` when nothing is selected.
     ///
     /// Drivers read the selection from `app` itself where the platform allows it, so a focus
-    /// change while the read runs cannot return another app's text (#164). `None` reads the app
-    /// in front right now; callers pass it only when the user excludes no app, so an excluded
-    /// app cannot be behind it.
+    /// change while the read runs cannot return another app's text (#164). Callers pass the app
+    /// only after its stable id is allowed; `None` is reserved for an unbound driver probe.
     fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>>;
 
     /// URL of the active tab when `app` is a supported browser, else `None`.
@@ -71,31 +71,32 @@ pub trait OsDriver: Send + Sync {
     /// a full-resolution crop around that point, from the same capture.
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot>;
 
-    /// Replace the apps whose pixels and text must never leave the device (#164). A driver keeps
-    /// this policy and applies it to its captures: text capture uses [`Self::is_excluded`], and
-    /// [`OsDriver::ui_tree`] refuses an excluded foreground app, and [`OsDriver::screenshot`]
-    /// leaves the app's pixels out of the image. The default is for drivers with no capture path.
-    fn set_excluded_apps(&self, apps: Vec<String>) {
+    /// Replace the stable ids of apps whose pixels and text may leave the device (#177). Empty
+    /// means no app is allowed. A driver applies this policy to text, UI trees and screenshots;
+    /// unidentified apps are always excluded. The default is for drivers with no capture path.
+    fn set_allowed_apps(&self, apps: Vec<String>) {
         let _ = apps;
     }
 
-    /// Whether `app` is on the user's excluded list. Text capture and [`OsDriver::ui_tree`] use
-    /// this policy, and [`OsDriver::screenshot`] applies the same list to the image.
+    /// The shared, cheap-to-clone policy. Clones observe the same allowances and revision.
+    fn capture_policy(&self) -> CapturePolicy {
+        CapturePolicy::default()
+    }
+
+    /// Whether `app` is not on the user's allowlist.
     fn is_excluded(&self, app: &FocusedApp) -> bool {
-        let _ = app;
-        false
+        self.capture_policy().is_excluded(app)
     }
 
-    /// Whether the user excludes any app at all. A capture that cannot identify the foreground
-    /// app can only fail closed when the list is non-empty: with no entries there is nothing to
-    /// rule out, and dropping the text would lose context for every unidentifiable app (#164).
-    fn has_excluded_apps(&self) -> bool {
-        false
+    /// Changes whenever the allowances change. Captures compare it before and after slow reads.
+    fn capture_policy_revision(&self) -> u64 {
+        self.capture_policy().revision()
     }
 
-    /// The apps running now, for the Settings picker: stable id, label and visible window count.
+    /// The apps running now, for the Settings switches: stable id, label and visible window count.
     /// Tweakie itself is never listed. A driver that cannot list them returns
-    /// [`DriverError::Unsupported`], and Settings falls back to a typed id or path.
+    /// [`DriverError::Unsupported`]; Settings keeps showing the saved allowances without adding
+    /// any new ones.
     fn running_apps(&self) -> Result<Vec<RunningApp>> {
         Err(DriverError::unsupported("running_apps", self.platform()))
     }
@@ -111,8 +112,8 @@ pub trait OsDriver: Send + Sync {
     // ---- UI tree -----------------------------------------------------------------------
 
     /// Accessibility tree of the focused window (AX on macOS, UI Automation on Windows). A
-    /// driver with an excluded-app policy returns an error instead of the tree when an excluded
-    /// app is in front, or when that app's identity cannot be read (fail closed).
+    /// driver returns an error instead of the tree when the foreground app is unallowed or its
+    /// stable identity cannot be read (fail closed).
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode>;
 
     // ---- input and actions -------------------------------------------------------------
@@ -323,59 +324,66 @@ pub struct RunningApp {
     pub windows: Option<usize>,
 }
 
-/// The apps whose pixels and text must never leave the device (#164).
+/// The default-deny policy for every model-bound capture (#177).
 ///
-/// One policy for every model-bound capture: text capture and [`OsDriver::ui_tree`] use
-/// [`Self::is_excluded`], and image capture applies the same list. Entries are matched
-/// case-insensitively against the stable id (bundle id on macOS, executable path on Windows) and,
-/// for entries saved before stable ids, the display name. The display name is only
-/// a compatibility key: it is never the primary key.
-#[derive(Debug, Default)]
-pub struct ExcludedApps {
-    keys: RwLock<HashSet<String>>,
+/// Only stable ids grant access: bundle ids on macOS and executable paths on Windows. Empty,
+/// missing and unreadable identities grant nothing. Display names are labels, never keys.
+/// Clones share the same allowances and revision, so the driver and Recorder see one decision.
+#[derive(Debug, Clone, Default)]
+pub struct CapturePolicy {
+    keys: Arc<RwLock<HashSet<String>>>,
+    revision: Arc<AtomicU64>,
 }
 
-impl ExcludedApps {
-    /// Replace the whole list. Empty and whitespace-only entries are ignored, and duplicate keys
-    /// collapse case-insensitively.
+impl CapturePolicy {
+    /// Replace the whole allowlist. Empty and whitespace-only entries are ignored, and duplicate
+    /// ids collapse case-insensitively. An unchanged list does not invalidate in-flight captures.
     pub fn set(&self, apps: Vec<String>) {
         let keys = apps.iter().filter_map(|app| normalized_key(app)).collect();
-        *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
+        let mut current = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        if *current == keys {
+            return;
+        }
+        *current = keys;
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Whether no app is excluded, so a capture can skip window enumeration entirely.
-    pub fn is_empty(&self) -> bool {
-        self.keys
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Whether at least one app may appear. Capture can return no image when this is false.
+    pub fn allows_any(&self) -> bool {
+        !self
+            .keys
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
     }
 
-    /// Whether `app` is excluded. Tweakie itself is never matched: its windows are already kept
-    /// out of captures. An entry matches the app's stable id or its display name.
+    /// Whether `app` is denied. Tweakie itself is denied even if its id was somehow allowed.
     pub fn is_excluded(&self, app: &FocusedApp) -> bool {
-        self.is_excluded_parts(app.id.as_deref(), app.name.as_deref(), app.pid)
+        self.is_excluded_parts(app.id.as_deref(), app.pid)
     }
 
-    /// [`Self::is_excluded`] for parts already read, so a caller with a borrowed identity (a
-    /// window's owner, a cached app) need not build a [`FocusedApp`].
-    pub fn is_excluded_parts(
-        &self,
-        id: Option<&str>,
-        name: Option<&str>,
-        pid: Option<u32>,
-    ) -> bool {
+    /// [`Self::is_excluded`] for an input event's app.
+    pub fn is_excluded_ref(&self, app: &AppRef) -> bool {
+        self.is_excluded_parts(app.id.as_deref(), app.pid)
+    }
+
+    /// [`Self::is_excluded`] for parts already read from a window owner.
+    pub fn is_excluded_parts(&self, id: Option<&str>, pid: Option<u32>) -> bool {
         if pid == Some(std::process::id()) {
-            return false;
+            return true;
         }
-        let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
-        if keys.is_empty() {
-            return false;
-        }
-        let id = id.and_then(normalized_key);
-        let name = name.and_then(normalized_key);
-        id.as_ref().is_some_and(|id| keys.contains(id))
-            || name.as_ref().is_some_and(|name| keys.contains(name))
+        let Some(id) = id.and_then(normalized_key) else {
+            return true;
+        };
+        !self
+            .keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
     }
 }
 
@@ -666,7 +674,7 @@ pub enum InputEvent {
 pub struct AppRef {
     /// The stable id: bundle id on macOS, executable path on Windows.
     pub id: Option<String>,
-    /// The display name, which the excluded list accepts as a legacy fallback.
+    /// The display name, used for labels and focus-change detection but never for access.
     pub name: Option<String>,
     pub pid: Option<u32>,
 }
@@ -814,46 +822,53 @@ mod tests {
     }
 
     #[test]
-    fn excluded_apps_match_ids_and_names_case_insensitively() {
-        let policy = ExcludedApps::default();
+    fn only_allowed_stable_ids_are_captured() {
+        let policy = CapturePolicy::default();
+        assert!(policy.is_excluded(&app(Some("com.apple.mail"), Some("Mail"))));
+        assert!(policy.is_excluded(&app(None, Some("Mail"))));
+
         policy.set(vec![
             " COM.APPLE.MAIL ".into(),
-            "Mail".into(),
             r" C:\Program Files\Bank\Bank.exe ".into(),
-            "Notes".into(),
             "  ".into(),
         ]);
-
-        assert!(policy.is_excluded(&app(Some("com.apple.mail"), Some("Other"))));
+        assert!(!policy.is_excluded(&app(Some("com.apple.mail"), Some("Other"))));
         assert!(policy.is_excluded(&app(None, Some("Mail"))));
-        assert!(policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
-        assert!(policy.is_excluded(&app(None, Some("notes"))));
-        assert!(!policy.is_excluded(&app(Some("com.apple.Safari"), Some("Safari"))));
+        assert!(!policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
+        assert!(policy.is_excluded(&app(Some("com.apple.Safari"), Some("Mail"))));
+        assert!(policy.is_excluded(&app(Some("   "), Some("com.apple.mail"))));
     }
 
-    /// Windows reports executable paths with `\`; a `/` form a user typed is the same path.
+    /// Windows reports executable paths with `\`; a `/` form of the same path still matches.
     #[cfg(target_os = "windows")]
     #[test]
     fn a_forward_slash_path_key_matches_the_reported_backslash_path() {
-        let policy = ExcludedApps::default();
+        let policy = CapturePolicy::default();
         policy.set(vec!["C:/Program Files/Bank/Bank.exe".into()]);
-        assert!(policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
+        assert!(!policy.is_excluded(&app(Some(r"c:\program files\bank\bank.exe"), None)));
     }
 
     #[test]
-    fn replacing_the_excluded_apps_removes_old_keys() {
-        let policy = ExcludedApps::default();
-        policy.set(vec!["Mail".into()]);
-        assert!(policy.is_excluded(&app(None, Some("Mail"))));
+    fn only_real_policy_changes_bump_the_revision() {
+        let policy = CapturePolicy::default();
+        let initial = policy.revision();
         policy.set(vec![]);
-        assert!(!policy.is_excluded(&app(None, Some("Mail"))));
+        assert_eq!(policy.revision(), initial);
+        policy.set(vec!["com.apple.mail".into()]);
+        let allowed = policy.revision();
+        assert!(allowed > initial);
+        policy.set(vec![" COM.APPLE.MAIL ".into()]);
+        assert_eq!(policy.revision(), allowed);
+        policy.set(vec![]);
+        assert!(policy.revision() > allowed);
+        assert!(policy.is_excluded(&app(Some("com.apple.mail"), None)));
     }
 
     #[test]
-    fn tweakie_is_never_excluded_from_its_own_list() {
-        let policy = ExcludedApps::default();
+    fn tweakie_is_excluded_even_when_its_id_is_allowed() {
+        let policy = CapturePolicy::default();
         policy.set(vec!["app.tweakie".into()]);
-        assert!(!policy.is_excluded(&FocusedApp {
+        assert!(policy.is_excluded(&FocusedApp {
             id: Some("app.tweakie".into()),
             pid: Some(std::process::id()),
             ..Default::default()

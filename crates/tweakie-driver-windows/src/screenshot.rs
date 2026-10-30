@@ -24,7 +24,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ExtendedColorType, RgbImage};
 use tweakie_driver::{
-    CursorCropRequest, DriverError, ExcludedApps, Permission, Result, Screenshot, ScreenshotCrop,
+    CapturePolicy, CursorCropRequest, DriverError, Permission, Result, Screenshot, ScreenshotCrop,
     ScreenshotRequest,
 };
 use windows::Graphics::Capture::{
@@ -74,7 +74,7 @@ const MASK: [u8; 3] = [32, 32, 32];
 
 pub(crate) fn screenshot(
     request: &ScreenshotRequest,
-    excluded: &ExcludedApps,
+    excluded: &CapturePolicy,
 ) -> Result<Screenshot> {
     let (monitor, monitor_rect) = screen::monitor_rect(request.display)
         .ok_or_else(|| os("screenshot", "no monitor to capture".into()))?;
@@ -225,15 +225,15 @@ struct AppCache {
     /// Owner pid -> its executable path. `None` means the path could not be read, so the window
     /// cannot be ruled out.
     owners: HashMap<u32, Option<PathBuf>>,
-    /// App pid -> stable id and display name. `None` means the image path could not be read, so
-    /// the window cannot be ruled out.
-    apps: HashMap<u32, Option<(String, Option<String>)>>,
+    /// App pid -> stable id. `None` means the image path could not be read, so the window is
+    /// always denied.
+    apps: HashMap<u32, Option<String>>,
 }
 
 impl AppCache {
     /// The owning pid and whether the window's app is excluded. An owner that cannot be read is
     /// treated as excluded, because it cannot be ruled out.
-    fn excluded(&mut self, window: HWND, policy: &ExcludedApps) -> (u32, bool) {
+    fn excluded(&mut self, window: HWND, policy: &CapturePolicy) -> (u32, bool) {
         let mut pid = 0u32;
         // SAFETY: `pid` is a valid out-pointer.
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
@@ -262,16 +262,10 @@ impl AppCache {
             let path = path
                 .map(Path::to_path_buf)
                 .or_else(|| process::exe_path(app_pid))?;
-            Some((
-                path.to_string_lossy().into_owned(),
-                process::display_name(&path),
-            ))
+            Some(path.to_string_lossy().into_owned())
         });
         match identity {
-            Some((id, name)) => (
-                app_pid,
-                policy.is_excluded_parts(Some(id), name.as_deref(), Some(app_pid)),
-            ),
+            Some(id) => (app_pid, policy.is_excluded_parts(Some(id), Some(app_pid))),
             None => (app_pid, true),
         }
     }
@@ -294,17 +288,10 @@ impl AppCache {
 /// the screen is kept (#164 F6).
 fn window_states(
     monitor: Bounds,
-    excluded: &ExcludedApps,
+    excluded: &CapturePolicy,
     apps: &mut AppCache,
     earlier: Option<&WindowSnapshot>,
 ) -> Option<WindowSnapshot> {
-    if excluded.is_empty() {
-        return Some(WindowSnapshot {
-            states: Vec::new(),
-            blind: false,
-        });
-    }
-
     let mut windows: Vec<HWND> = Vec::new();
     // SAFETY: the callback only appends to `windows`, which outlives the enumeration.
     unsafe {
@@ -1242,7 +1229,7 @@ mod tests {
     #[test]
     #[ignore = "captures the screen; needs an interactive desktop session"]
     fn screenshot_live() {
-        let shot = screenshot(&ScreenshotRequest::default(), &ExcludedApps::default())
+        let shot = screenshot(&ScreenshotRequest::default(), &CapturePolicy::default())
             .expect("screenshot");
         println!("{shot:?}");
         assert!(shot.jpeg.starts_with(&[0xFF, 0xD8]));
