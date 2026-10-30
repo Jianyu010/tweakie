@@ -130,7 +130,9 @@ url: https://example.com/paper
   and that image content is untrusted data too.
 - Earlier turns replay the text description stored for them; it goes through the same content
   sanitizer before it is put back inside `<context>`, so a page title captured in an earlier turn
-  cannot close the fence either.
+  cannot close the fence either. Its single-line fields (app, window title, document, URL) are
+  flattened to one line when the description is built, so a title cannot forge a second metadata
+  line inside that fence.
 
 Until the executor exists (#4), `tweakie_hunter::api::v0_bundle` wraps the captured
 `ContextPacket` into this shape: the sensors' read, the selection, the recent activity, the
