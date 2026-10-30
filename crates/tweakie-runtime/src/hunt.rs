@@ -33,6 +33,9 @@ pub struct HuntInput<'a> {
     pub supports_images: bool,
     /// Whether a return tail may attach one more screen after the fit.
     pub recording: bool,
+    /// The cache session captured when the ask began. The hunt's inserts carry it, so a hunt
+    /// abandoned by a new ask or a conversation switch cannot write into the next session.
+    pub cache_session: u64,
 }
 
 /// Runs the lane's hunt and returns the assembled bundle plus its issues and trace. Every full
@@ -52,6 +55,7 @@ pub fn hunt(
         lane,
         supports_images,
         recording,
+        cache_session,
     } = input;
     let target = lane.target(supports_images);
     let mut budget = lane.budget();
@@ -71,6 +75,7 @@ pub fn hunt(
         tools,
         recorder: Arc::new(NoRecorder),
         cache,
+        cache_session,
     });
     hunter.hunt(
         HuntRequest {
@@ -100,6 +105,7 @@ pub fn expand(
         // Nothing is gathered: the item is already in the cache.
         tools: Arc::new(NoTools),
         recorder: Arc::new(NoRecorder),
+        cache_session: cache.session(),
         cache,
     })
     .expand(handle, budget, target)
@@ -113,10 +119,15 @@ pub fn fallback(
     packet: &ContextPacket,
     issue: Issue,
     cache: &dyn EvidenceCachePort,
+    session: u64,
 ) -> HuntOutcome {
     let mut bundle = tweakie_hunter::api::v0_bundle(packet);
-    for item in &mut bundle.evidence {
-        item.handle = cache.insert(item);
+    let refs: Vec<&Evidence> = bundle.evidence.iter().collect();
+    let handles = cache.insert_all(session, &refs);
+    for (item, handle) in bundle.evidence.iter_mut().zip(handles) {
+        if let Some(handle) = handle {
+            item.handle = handle;
+        }
     }
     HuntOutcome {
         bundle,
@@ -273,6 +284,8 @@ mod tests {
     }
 
     fn run(packet: &ContextPacket, supports_images: bool, recording: bool) -> HuntOutcome {
+        let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let cache_session = cache.session();
         hunt(
             HuntInput {
                 packet,
@@ -281,8 +294,9 @@ mod tests {
                 lane: Lane::Quick,
                 supports_images,
                 recording,
+                cache_session,
             },
-            Arc::new(tweakie_store::api::EvidenceCache::new()),
+            cache,
             Cancel::default(),
         )
     }
@@ -386,6 +400,7 @@ mod tests {
     #[test]
     fn a_hunts_handle_expands_back_to_the_item_it_named() {
         let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let cache_session = cache.session();
         let out = hunt(
             HuntInput {
                 packet: &packet(),
@@ -394,6 +409,7 @@ mod tests {
                 lane: Lane::Quick,
                 supports_images: true,
                 recording: false,
+                cache_session,
             },
             cache.clone(),
             Cancel::default(),
@@ -417,8 +433,10 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_from_before_a_session_switch_is_expired() {
+    fn a_hunt_from_a_cleared_session_writes_nothing() {
         let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let stale = cache.session();
+        cache.clear();
         let out = hunt(
             HuntInput {
                 packet: &packet(),
@@ -427,6 +445,34 @@ mod tests {
                 lane: Lane::Quick,
                 supports_images: true,
                 recording: false,
+                cache_session: stale,
+            },
+            cache.clone(),
+            Cancel::default(),
+        );
+        assert!(!out.bundle.evidence.is_empty(), "the hunt still assembles");
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .all(|item| cache.get(&item.handle).is_none()),
+            "but nothing from the abandoned ask reached the new session"
+        );
+    }
+
+    #[test]
+    fn a_handle_from_before_a_session_switch_is_expired() {
+        let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let cache_session = cache.session();
+        let out = hunt(
+            HuntInput {
+                packet: &packet(),
+                clip: Arc::new(AttentionClip::default()),
+                question: "What is this?",
+                lane: Lane::Quick,
+                supports_images: true,
+                recording: false,
+                cache_session,
             },
             cache.clone(),
             Cancel::default(),
@@ -446,6 +492,7 @@ mod tests {
             &packet(),
             Issue::new(IssueKind::Failed, "the hunt did not finish"),
             &cache,
+            cache.session(),
         );
         assert!(
             out.bundle

@@ -77,4 +77,8 @@ pub struct Ports {
     /// Where the assembler stores every full item it emits or drops, keyed by the handle the
     /// item carries (#4, slice E). `expand` reads it back.
     pub cache: Arc<dyn EvidenceCachePort>,
+    /// The cache session this hunt was started in. The Runtime captures it when the ask begins;
+    /// an insert carrying a session the cache has already left is refused, so a hunt abandoned
+    /// by a new ask or a conversation switch cannot write into the next session (#4, slice E).
+    pub cache_session: u64,
 }

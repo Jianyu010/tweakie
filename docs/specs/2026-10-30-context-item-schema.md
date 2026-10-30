@@ -206,9 +206,16 @@ cache in full — the untruncated text, the whole image — before the fit, and 
 the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never take a handle.
 
 - **Lifetime.** The cache belongs to one conversation: it lives in memory only (invariant 4),
-  holds at most 64 items or 32 MiB of content with LRU, and is cleared when a new ask, a new
-  conversation or a resume ends the session. A clear starts a new session id, so a handle from
-  before it can never resolve to a later item.
+  holds at most 64 items or 32 MiB of content with LRU, and is cleared when the panel starts a
+  new conversation (a hotkey ask or the new-conversation button) or resumes another. A clear
+  starts a new session id, so a handle from
+  before it can never resolve to a later item. An insert carries the session the ask began in;
+  once the cache has moved on, a hunt abandoned by that switch gets no handles and cannot write
+  into the next session — a blocking hunt cannot be aborted, so the session check is what stops
+  it.
+- **Admission.** One assembly is stored as a batch: the cache evicts older entries to make room
+  and never evicts an item of the batch it is storing, so every handle the hunt emits resolves.
+  An assembly larger than the cap is admitted whole; the next assembly evicts it in turn.
 - **Expand.** `Hunter::expand(handle, budget, target)` returns the cached item, re-trimmed to the
   remaining budget by the same fit the hunt used: text may be cut again (with an `OverBudget`
   note), and an image is returned whole or dropped for a text-only target, priced by `TargetModel`.

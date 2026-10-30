@@ -40,29 +40,32 @@ const TRUNCATION: char = '…';
 const MIN_IMAGE_TOKENS: u64 = 1;
 
 /// Compile `evidence` into a bundle that fits `budget`, storing every item in `cache` in full
-/// and carrying the handle the cache mints for it.
+/// under the session the ask began in, and carrying the handle the cache mints for it.
 pub(crate) fn assemble(
     evidence: Vec<Evidence>,
     budget: Budget,
     target: TargetModel,
     cache: &dyn EvidenceCachePort,
+    session: u64,
 ) -> HuntOutcome {
     let total = evidence.len();
     let (evidence, empty) = drop_empty(evidence);
     let ranked_total = total - empty;
     let ranked = rank(evidence);
-    let (ranked, duplicates) = dedupe(ranked);
-    // Mint before the fit, so a text item the budget truncates — or one it drops whole — is
+    let (mut ranked, duplicates) = dedupe(ranked);
+    // Store before the fit, so a text item the budget truncates — or one it drops whole — is
     // still in the cache untouched, under the handle its issue names. Empty and duplicate items
     // never reach this point: no handle names content that was never emitted or is reachable
-    // through another item's handle.
-    let ranked: Vec<(Tier, Evidence)> = ranked
-        .into_iter()
-        .map(|(tier, mut evidence)| {
-            evidence.handle = cache.insert(&evidence);
-            (tier, evidence)
-        })
-        .collect();
+    // through another item's handle. One batch, so the cache admits the whole assembly and never
+    // evicts its own highest-ranked items; a hunt abandoned by a session switch gets no handles
+    // and cannot write into the next session.
+    let refs: Vec<&Evidence> = ranked.iter().map(|(_, evidence)| evidence).collect();
+    let handles = cache.insert_all(session, &refs);
+    for ((_, evidence), handle) in ranked.iter_mut().zip(handles) {
+        if let Some(handle) = handle {
+            evidence.handle = handle;
+        }
+    }
     let (kept, issues, tokens) = fit(ranked, budget, target);
 
     let at = SystemTime::now();
@@ -400,8 +403,15 @@ mod tests {
     struct KeepHandles;
 
     impl EvidenceCachePort for KeepHandles {
-        fn insert(&self, evidence: &Evidence) -> EvidenceHandle {
-            evidence.handle.clone()
+        fn session(&self) -> u64 {
+            0
+        }
+
+        fn insert_all(&self, _: u64, items: &[&Evidence]) -> Vec<Option<EvidenceHandle>> {
+            items
+                .iter()
+                .map(|evidence| Some(evidence.handle.clone()))
+                .collect()
         }
 
         fn get(&self, _: &EvidenceHandle) -> Option<Evidence> {
@@ -410,7 +420,7 @@ mod tests {
     }
 
     fn assemble_with(evidence: Vec<Evidence>, budget: Budget, target: TargetModel) -> HuntOutcome {
-        assemble(evidence, budget, target, &KeepHandles)
+        assemble(evidence, budget, target, &KeepHandles, 0)
     }
 
     fn handles(outcome: &HuntOutcome) -> Vec<&str> {
@@ -768,6 +778,7 @@ mod tests {
             Budget::default(),
             TargetModel::default(),
             &cache,
+            cache.session(),
         );
         for (item, body) in outcome.bundle.evidence.iter().zip(["first", "second"]) {
             assert_ne!(item.handle.0, "t1", "the producer's handle is replaced");
@@ -788,6 +799,7 @@ mod tests {
             budget(5),
             TargetModel::default(),
             &cache,
+            cache.session(),
         );
         let emitted = &outcome.bundle.evidence[0];
         let EvidenceContent::Text(shortened) = &emitted.content else {
@@ -811,6 +823,7 @@ mod tests {
             budget(0),
             TargetModel::default(),
             &cache,
+            cache.session(),
         );
         assert!(outcome.bundle.evidence.is_empty());
         let handle = outcome
@@ -838,6 +851,7 @@ mod tests {
             Budget::default(),
             TargetModel::default(),
             &cache,
+            cache.session(),
         );
         assert_eq!(outcome.bundle.evidence.len(), 1);
         assert!(

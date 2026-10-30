@@ -47,7 +47,13 @@ impl Hunter {
         let seeded = !seed.is_empty();
         let mut evidence = execution.evidence;
         evidence.extend(seed);
-        let mut outcome = assembler::assemble(evidence, budget, target, self.ports.cache.as_ref());
+        let mut outcome = assembler::assemble(
+            evidence,
+            budget,
+            target,
+            self.ports.cache.as_ref(),
+            self.ports.cache_session,
+        );
 
         let mut issues = execution.issues;
         if planned.plan.steps.is_empty() && !seeded {
@@ -146,12 +152,14 @@ mod tests {
 
     fn hunter_with(tools: Arc<dyn ToolRegistryPort>) -> (Hunter, Arc<EvidenceCache>) {
         let cache = Arc::new(EvidenceCache::new());
+        let session = cache.session();
         let fake = Arc::new(Fake);
         let hunter = Hunter::new(Ports {
             model: fake.clone(),
             tools,
             recorder: fake,
             cache: cache.clone(),
+            cache_session: session,
         });
         (hunter, cache)
     }
@@ -426,7 +434,7 @@ mod tests {
     fn expand_returns_the_full_item_a_budget_cut() {
         let (h, cache) = hunter_with(Arc::new(Fake));
         let full = long_tree();
-        let handle = cache.insert(&full);
+        let handle = cache.insert(cache.session(), &full).unwrap();
 
         let tight = h.expand(handle.clone(), Budget::default(), TargetModel::default());
         assert_eq!(tight.bundle.evidence.len(), 1);
@@ -470,7 +478,7 @@ mod tests {
         assert_eq!(unknown.issues[0].kind, IssueKind::Expired);
         assert!(unknown.bundle.evidence.is_empty());
 
-        let handle = cache.insert(&tree());
+        let handle = cache.insert(cache.session(), &tree()).unwrap();
         cache.clear();
         let cleared = h.expand(handle, Budget::default(), TargetModel::default());
         assert_eq!(cleared.issues[0].kind, IssueKind::Expired);
@@ -478,9 +486,33 @@ mod tests {
     }
 
     #[test]
+    fn a_hunt_abandoned_by_a_session_switch_stores_nothing() {
+        let cache = Arc::new(EvidenceCache::new());
+        let stale = cache.session();
+        cache.clear();
+        let fake = Arc::new(Fake);
+        let h = Hunter::new(Ports {
+            model: fake.clone(),
+            tools: Arc::new(OneTool { answer: Ok(tree()) }),
+            recorder: fake,
+            cache: cache.clone(),
+            cache_session: stale,
+        });
+        let out = h.hunt(HuntRequest::default(), Budget::default(), Cancel::default());
+        assert_eq!(out.bundle.evidence.len(), 1, "the hunt still assembles");
+        let handle = out.bundle.evidence[0].handle.clone();
+        assert!(
+            cache.get(&handle).is_none(),
+            "but the item was not written into the new session"
+        );
+        let expired = h.expand(handle, Budget::default(), TargetModel::default());
+        assert_eq!(expired.issues[0].kind, IssueKind::Expired);
+    }
+
+    #[test]
     fn expand_honours_a_text_only_target() {
         let (h, cache) = hunter_with(Arc::new(Fake));
-        let handle = cache.insert(&shot("h-screen", 3));
+        let handle = cache.insert(cache.session(), &shot("h-screen", 3)).unwrap();
         let out = h.expand(
             handle,
             Budget::default(),
