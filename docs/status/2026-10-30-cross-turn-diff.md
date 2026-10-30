@@ -5,6 +5,9 @@
   the previous description was not clipped, the shared lines are still in the same order, and the
   line diff is under 60% of the full text and cheaper than the text it replaces, both measured in
   the assembler's tokens (#109). Images are always resent; a new conversation, a resume, a changed
-  app/window/URL, a long gap, a reordered description or a big diff sends the full text. The diff item is cached
-  like any other, so `context.expand` works on it, and the trace carries a summary plus one
-  "unchanged, omitted" note per replaced item. The system prompt explains a `diff` item.
+  app/window/URL, a long gap, a reordered description or a big diff sends the full text. The diff
+  item is cached through `insert_keeping`, which never evicts a handle the bundle still carries,
+  so `context.expand` works on it and the turn's own handles stay resolvable; the trace carries a
+  summary plus one "unchanged, omitted" note per replaced item. The system prompt explains a
+  `diff` item. The app still sends the packet captured when the panel opened, so a follow-up
+  normally reports the context unchanged; per-turn re-capture is not built.

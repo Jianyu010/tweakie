@@ -216,6 +216,10 @@ the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never t
 - **Admission.** One assembly is stored as a batch: the cache evicts older entries to make room
   and never evicts an item of the batch it is storing, so every handle the hunt emits resolves.
   An assembly larger than the cap is admitted whole; the next assembly evicts it in turn.
+  An item minted after the assembly — the cross-turn diff (§8) — is admitted with the bundle's
+  handles declared live (`insert_keeping`): the cache evicts only entries the bundle dropped,
+  and refuses when there are none, so the diff is not sent and the full text stands rather than
+  a handle the turn just emitted answering `context.expand` with `Expired`.
 - **Expand.** `Hunter::expand(handle, budget, target)` returns the cached item, re-trimmed to the
   remaining budget by the same fit the hunt used: text may be cut again (with an `OverBudget`
   note), and an image is returned whole or dropped for a text-only target, priced by `TargetModel`.
@@ -238,8 +242,9 @@ all of these hold:
 - the app, window and URL are the same and the capture is at most 120 s later;
 - the previous description was not clipped;
 - the items are untrusted;
-- the lines both descriptions share are still in the same order (a moved block is a change,
-  and the model would read the omitted lines in the previous turn's order);
+- the lines both descriptions share can still be matched in their original order (a moved
+  block is a change, and the model would read the omitted lines in the previous turn's order;
+  removing one occurrence of a repeated line is not a move);
 - the line diff (added and removed lines only; the unchanged lines are in the previous turn's
   context in the history) is under 60% of the full description and cheaper than the text it
   replaces, both in the assembler's token estimate (#109) — the budget's basis, so a short
@@ -249,10 +254,15 @@ Otherwise, and for the first turn after a new conversation or a resume, the full
 Images are always resent: a model sent no pixels for a turn has nothing to look at. Only the
 description-backed tools are diffed: a UI tree or an adapter's read is not in the stored
 description, so omitting its unchanged lines would lose them. The diff item is minted in the
-evidence cache like any other, so `context.expand` works on it; it is untrusted and fenced. A
-summary and one "unchanged, omitted" note per replaced item go to the hunt's trace. The baseline
-and the diff are memory only: `history.json` keeps finished turns' text descriptions, never the
-baseline.
+evidence cache with the bundle's handles kept live (§7), so `context.expand` works on it and it
+cannot take a handle back from the turn that emitted it; it is untrusted and fenced. A summary
+and one "unchanged, omitted" note per replaced item go to the hunt's trace. The baseline and the
+diff are memory only: `history.json` keeps finished turns' text descriptions, never the baseline.
+
+Today the app sends the packet captured when the panel opened (invariant 6: nothing is captured
+while Tweakie is up), so a follow-up's description is the previous turn's and the diff is the
+"unchanged" note. Per-turn re-capture is not built; the changed-description paths are covered by
+the runtime's tests.
 
 ## 9. Producer obligations
 

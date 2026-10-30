@@ -144,7 +144,14 @@ pub(crate) fn apply(
     // turn, in that turn's order. The longest common subsequence is shorter than what the texts
     // share exactly when some shared lines were reordered, so a moved block sends the full text.
     // (The multiset diff cannot see this itself: a moved line looks like an unchanged one.)
-    if lcs_len(&previous.text, &full) != shared {
+    // An empty body shares every line, so its order check is the line sequences themselves — a
+    // linear comparison that is exact, and the path the common identical context takes.
+    let order_kept = if body.is_empty() {
+        previous.text.lines().eq(full.lines())
+    } else {
+        shared == 0 || lcs_len(&previous.text, &full) == shared
+    };
+    if !order_kept {
         return Vec::new();
     }
 
@@ -167,8 +174,16 @@ pub(crate) fn apply(
         cost: Budget::default(),
         estimate_tokens: None,
     };
-    // A diff the session no longer owns must not be handed out with a handle that answers None.
-    let Some(handle) = cache.insert(session, &item) else {
+    // The diff is minted after the hunt's assembly, so it must not evict a handle the bundle it
+    // is joining still carries: `insert_keeping` takes the whole bundle as live, and when the
+    // hunt's own assembly filled the cache it refuses and the full text stands. A diff the
+    // session no longer owns is refused too.
+    let keep: Vec<EvidenceHandle> = bundle
+        .evidence
+        .iter()
+        .map(|item| item.handle.clone())
+        .collect();
+    let Some(handle) = cache.insert_keeping(session, &item, &keep) else {
         return Vec::new();
     };
     item.handle = handle;
@@ -498,6 +513,62 @@ mod tests {
         );
         assert!(trace.is_empty());
         assert!(!tools(&bundle).contains(&"diff"));
+    }
+
+    /// A cache that cannot admit a post-assembly item without taking back a live handle, as the
+    /// real cache does when the hunt's own assembly filled it.
+    struct RefusingCache(EvidenceCache);
+
+    impl EvidenceCachePort for RefusingCache {
+        fn session(&self) -> u64 {
+            self.0.session()
+        }
+
+        fn insert_all(&self, session: u64, items: &[&Evidence]) -> Vec<Option<EvidenceHandle>> {
+            self.0.insert_all(session, items)
+        }
+
+        fn get(&self, handle: &EvidenceHandle) -> Option<Evidence> {
+            self.0.get(handle)
+        }
+    }
+
+    #[test]
+    fn a_diff_the_cache_cannot_hold_without_eviction_is_not_sent() {
+        let (previous, current) = small_change();
+        let mut bundle = v0_bundle(&current);
+        let cache = RefusingCache(EvidenceCache::new());
+        let trace = apply(
+            &mut bundle,
+            Some(&DiffBaseline::of(&previous)),
+            &current,
+            &cache,
+            cache.session(),
+        );
+        assert!(trace.is_empty(), "no handle that would evict a live one");
+        assert!(!tools(&bundle).contains(&"diff"));
+        assert!(tools(&bundle).contains(&"sensors"), "the full text stands");
+    }
+
+    #[test]
+    fn a_reordered_context_without_other_changes_is_sent_in_full() {
+        // No timestamp change either: the multiset diff is empty, and only the line sequences
+        // show the reorder (the empty-body path in `apply`).
+        let at = SystemTime::UNIX_EPOCH;
+        let first = packet("one\ntwo\nthree", at);
+        let second = packet("three\ntwo\none", at);
+        let mut bundle = v0_bundle(&second);
+        let cache = EvidenceCache::new();
+        let trace = apply(
+            &mut bundle,
+            Some(&DiffBaseline::of(&first)),
+            &second,
+            &cache,
+            cache.session(),
+        );
+        assert!(trace.is_empty());
+        assert!(!tools(&bundle).contains(&"diff"));
+        assert!(tools(&bundle).contains(&"sensors"));
     }
 
     #[test]
