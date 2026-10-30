@@ -1,14 +1,18 @@
 //! The facade: everything other crates may use from `tweakie-hunter`.
 
 use tweakie_common::Cancel;
-use tweakie_contracts::{Budget, EvidenceHandle, HuntOutcome, HuntRequest, Issue, IssueKind};
+use tweakie_contracts::{
+    Budget, EvidenceHandle, HuntOutcome, HuntRequest, Issue, IssueKind, TargetModel,
+};
 
 use crate::assembler;
 use crate::executor;
 use crate::plan;
 
 pub use crate::attention::{MAX_FRAMES, Visit, visits};
-pub use crate::ports::{ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort};
+pub use crate::ports::{
+    EvidenceCachePort, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
+};
 pub use crate::v0::bundle_from_packet as v0_bundle;
 pub use crate::v0::screen_from_packet as v0_screen;
 pub use crate::v0::seed_from_packet as v0_seed;
@@ -43,7 +47,13 @@ impl Hunter {
         let seeded = !seed.is_empty();
         let mut evidence = execution.evidence;
         evidence.extend(seed);
-        let mut outcome = assembler::assemble(evidence, budget, target);
+        let mut outcome = assembler::assemble(
+            evidence,
+            budget,
+            target,
+            self.ports.cache.as_ref(),
+            self.ports.cache_session,
+        );
 
         let mut issues = execution.issues;
         if planned.plan.steps.is_empty() && !seeded {
@@ -67,10 +77,26 @@ impl Hunter {
         outcome
     }
 
-    /// More of one piece of evidence, for `context.expand`. Not built (slice E, #4).
-    pub fn expand(&self, handle: EvidenceHandle, budget: Budget) -> HuntOutcome {
-        let _ = (handle, budget);
-        HuntOutcome::issue(Issue::unsupported("hunter.expand"))
+    /// More of one piece of evidence, for `context.expand` (#4, slice E): the full item the
+    /// cache stored before the hunt's fit, re-trimmed to `budget` for `target`. The handle is not
+    /// minted again, so expanding the same handle twice works. A handle the session no longer
+    /// holds — cleared at a session switch, evicted, or from another session — is `Expired`.
+    pub fn expand(
+        &self,
+        handle: EvidenceHandle,
+        budget: Budget,
+        target: TargetModel,
+    ) -> HuntOutcome {
+        let Some(item) = self.ports.cache.get(&handle) else {
+            return HuntOutcome {
+                issues: vec![Issue::new(
+                    IssueKind::Expired,
+                    format!("{} is no longer in this session's evidence cache", handle.0),
+                )],
+                ..HuntOutcome::default()
+            };
+        };
+        assembler::expand(item, budget, target)
     }
 }
 
@@ -84,6 +110,8 @@ mod tests {
         EvidenceHandle, Image, ImageRegion, Provenance, Redaction, RedactionStatus, SideEffect,
         TargetModel, Tier, ToolManifest, Trust,
     };
+
+    use tweakie_store::api::EvidenceCache;
 
     use super::*;
 
@@ -122,13 +150,22 @@ mod tests {
         }
     }
 
-    fn hunter(tools: Arc<dyn ToolRegistryPort>) -> Hunter {
+    fn hunter_with(tools: Arc<dyn ToolRegistryPort>) -> (Hunter, Arc<EvidenceCache>) {
+        let cache = Arc::new(EvidenceCache::new());
+        let session = cache.session();
         let fake = Arc::new(Fake);
-        Hunter::new(Ports {
+        let hunter = Hunter::new(Ports {
             model: fake.clone(),
             tools,
             recorder: fake,
-        })
+            cache: cache.clone(),
+            cache_session: session,
+        });
+        (hunter, cache)
+    }
+
+    fn hunter(tools: Arc<dyn ToolRegistryPort>) -> Hunter {
+        hunter_with(tools).0
     }
 
     fn tree_manifest() -> ToolManifest {
@@ -185,10 +222,14 @@ mod tests {
 
     #[test]
     fn hunt_assembles_the_executors_evidence() {
-        let h = hunter(Arc::new(OneTool { answer: Ok(tree()) }));
+        let (h, cache) = hunter_with(Arc::new(OneTool { answer: Ok(tree()) }));
         let out = h.hunt(HuntRequest::default(), Budget::default(), Cancel::default());
         assert_eq!(out.bundle.evidence.len(), 1);
-        assert_eq!(out.bundle.evidence[0].handle, EvidenceHandle("h-1".into()));
+        assert_eq!(
+            cache.get(&out.bundle.evidence[0].handle).unwrap().content,
+            tree().content,
+            "the handle names the full item in the cache, not the producer's placeholder"
+        );
         assert!(out.issues.is_empty(), "{:?}", out.issues);
         assert!(
             out.bundle.return_tail.is_none(),
@@ -269,21 +310,24 @@ mod tests {
             ..Budget::default()
         };
         let out = hunter(Arc::new(ScreenTool)).hunt(request, budget, Cancel::default());
-        let handles: Vec<&str> = out
+        let jpegs: Vec<u8> = out
             .bundle
             .evidence
             .iter()
-            .map(|item| item.handle.0.as_str())
+            .map(|item| match &item.content {
+                EvidenceContent::Image(image) => image.jpeg[0],
+                EvidenceContent::Text(_) => panic!("a screenshot was expected"),
+            })
             .collect();
-        assert_eq!(handles.len(), 2, "two images fit: {handles:?}");
+        assert_eq!(jpegs.len(), 2, "two images fit: {jpegs:?}");
         assert!(
-            handles.contains(&"h-screen"),
-            "the screen this hunt gathered survives a tight budget: {handles:?}"
+            jpegs.contains(&3),
+            "the screen this hunt gathered survives a tight budget: {jpegs:?}"
         );
         assert_eq!(
-            handles.iter().filter(|h| h.starts_with("h-0-")).count(),
+            jpegs.iter().filter(|&&jpeg| jpeg == 1 || jpeg == 2).count(),
             1,
-            "one of the seed's older screens is the one dropped: {handles:?}"
+            "one of the seed's screens is the one dropped: {jpegs:?}"
         );
     }
 
@@ -380,10 +424,104 @@ mod tests {
         );
     }
 
+    fn long_tree() -> Evidence {
+        let mut item = tree();
+        item.content = EvidenceContent::Text("a".repeat(400));
+        item
+    }
+
     #[test]
-    fn expand_is_still_unsupported() {
-        let h = hunter(Arc::new(Fake));
-        let out = h.expand(EvidenceHandle("e1".into()), Budget::default());
-        assert_eq!(out.issues, [Issue::unsupported("hunter.expand")]);
+    fn expand_returns_the_full_item_a_budget_cut() {
+        let (h, cache) = hunter_with(Arc::new(Fake));
+        let full = long_tree();
+        let handle = cache.insert(cache.session(), &full).unwrap();
+
+        let tight = h.expand(handle.clone(), Budget::default(), TargetModel::default());
+        assert_eq!(tight.bundle.evidence.len(), 1);
+        assert_eq!(tight.bundle.evidence[0].handle, handle);
+        assert_eq!(
+            tight.bundle.evidence[0].content, full.content,
+            "a large budget returns the item as it was cached"
+        );
+
+        let small = Budget {
+            tokens: Some(5),
+            ..Budget::default()
+        };
+        let trimmed = h.expand(handle.clone(), small, TargetModel::default());
+        assert_eq!(trimmed.issues[0].kind, IssueKind::OverBudget);
+        assert!(
+            trimmed.bundle.evidence[0].handle == handle,
+            "the handle is not minted again"
+        );
+        assert_eq!(
+            cache.get(&handle).unwrap().content,
+            full.content,
+            "a trim does not overwrite the cached item, so a second expand still has it whole"
+        );
+        assert!(
+            trimmed
+                .trace
+                .iter()
+                .any(|event| event.source == "hunter.expand")
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_cleared_handle_is_expired() {
+        let (h, cache) = hunter_with(Arc::new(Fake));
+        let unknown = h.expand(
+            EvidenceHandle("h-0-404".into()),
+            Budget::default(),
+            TargetModel::default(),
+        );
+        assert_eq!(unknown.issues[0].kind, IssueKind::Expired);
+        assert!(unknown.bundle.evidence.is_empty());
+
+        let handle = cache.insert(cache.session(), &tree()).unwrap();
+        cache.clear();
+        let cleared = h.expand(handle, Budget::default(), TargetModel::default());
+        assert_eq!(cleared.issues[0].kind, IssueKind::Expired);
+        assert!(cleared.bundle.evidence.is_empty());
+    }
+
+    #[test]
+    fn a_hunt_abandoned_by_a_session_switch_stores_nothing() {
+        let cache = Arc::new(EvidenceCache::new());
+        let stale = cache.session();
+        cache.clear();
+        let fake = Arc::new(Fake);
+        let h = Hunter::new(Ports {
+            model: fake.clone(),
+            tools: Arc::new(OneTool { answer: Ok(tree()) }),
+            recorder: fake,
+            cache: cache.clone(),
+            cache_session: stale,
+        });
+        let out = h.hunt(HuntRequest::default(), Budget::default(), Cancel::default());
+        assert_eq!(out.bundle.evidence.len(), 1, "the hunt still assembles");
+        let handle = out.bundle.evidence[0].handle.clone();
+        assert!(
+            cache.get(&handle).is_none(),
+            "but the item was not written into the new session"
+        );
+        let expired = h.expand(handle, Budget::default(), TargetModel::default());
+        assert_eq!(expired.issues[0].kind, IssueKind::Expired);
+    }
+
+    #[test]
+    fn expand_honours_a_text_only_target() {
+        let (h, cache) = hunter_with(Arc::new(Fake));
+        let handle = cache.insert(cache.session(), &shot("h-screen", 3)).unwrap();
+        let out = h.expand(
+            handle,
+            Budget::default(),
+            TargetModel {
+                supports_images: false,
+                ..TargetModel::default()
+            },
+        );
+        assert!(out.bundle.evidence.is_empty());
+        assert_eq!(out.issues[0].kind, IssueKind::Unsupported);
     }
 }

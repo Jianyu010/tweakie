@@ -64,7 +64,7 @@ the recording.
 The core exists (#107): ranking, dedupe, budget.
 
 - [ ] Redaction, trust tags, untrusted text fenced as data.
-- [ ] Drill-down handles stored in `tweakie-store::evidence_cache`, and `context.expand`.
+- [x] Drill-down handles stored in `tweakie-store::evidence_cache`, and `context.expand` (#179).
 - [ ] Wire `Hunter::hunt` end to end, then switch the ask flow from `capture_context` to the Hunter
       in the Quick and Deep lanes.
 - **Done when** the Deep lane's bundle fits its budget, carries no duplicates, and beats the raw

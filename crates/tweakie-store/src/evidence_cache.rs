@@ -1,1 +1,403 @@
-//! The evidence cache behind drill-down handles. Not built yet (#53).
+//! The in-memory evidence cache behind drill-down handles (#4, slice E).
+//!
+//! The assembler stores every item it emits — and every item it had to truncate or drop — here
+//! in full, before the bundle is trimmed, and gives the bundle a handle `h-<session>-<n>`. A
+//! later `context.expand` asks this cache for the whole item, so a truncation or a tight budget
+//! never loses content the user could still want. The cache belongs to one conversation: it is
+//! cleared on a session end or switch, lives in memory only (invariant 4), and is capped with
+//! LRU so a long session cannot grow without bound.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use tweakie_contracts::{Evidence, EvidenceContent, EvidenceHandle};
+
+/// The most items one session keeps. Past it the least recently used is evicted; its handle
+/// then answers `None`, which the Hunter reports as `IssueKind::Expired`.
+const MAX_ITEMS: usize = 64;
+
+/// The most content bytes one session keeps. Full screenshots dominate, so the item count alone
+/// could pin a hundred megabytes of pixels; an item larger than this cap still goes in (a cache
+/// of nothing cannot hand back the item the ask just stored), and the next insert makes room.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// What the Hunter uses to mint a handle and to resolve one later, without naming the cache's
+/// concrete type (spec §6 rule 11).
+pub trait EvidenceCachePort: Send + Sync {
+    /// The session inserts are currently attributed to, captured when an ask starts.
+    fn session(&self) -> u64;
+
+    /// Stores every item of one assembly and returns a handle for each, or `None` for each when
+    /// `session` is no longer current: a hunt abandoned by a new ask or a conversation switch
+    /// must not write its evidence into the next session (#4, slice E). Older entries make room;
+    /// an assembly larger than the cap is still held whole, so every handle the hunt emits
+    /// resolves, and the next assembly evicts it in turn.
+    fn insert_all(&self, session: u64, items: &[&Evidence]) -> Vec<Option<EvidenceHandle>>;
+
+    /// Stores one item, for a caller that has no assembly.
+    fn insert(&self, session: u64, evidence: &Evidence) -> Option<EvidenceHandle> {
+        self.insert_all(session, &[evidence])
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    /// The full item behind `handle`, if this session still holds it.
+    fn get(&self, handle: &EvidenceHandle) -> Option<Evidence>;
+}
+
+/// Session ids across the process: a cleared cache starts a new session, and its new handles
+/// can never collide with a handle from before the clear.
+static SESSIONS: AtomicU64 = AtomicU64::new(1);
+
+fn next_session() -> u64 {
+    SESSIONS.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One conversation's evidence, in memory only.
+#[derive(Debug)]
+pub struct EvidenceCache {
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    session: u64,
+    next: u64,
+    items: HashMap<String, Evidence>,
+    /// Least recently inserted or read first.
+    order: VecDeque<String>,
+    /// The content bytes of everything in `items`.
+    bytes: usize,
+}
+
+/// What an item adds to the cache: its text or its pixels, the two unbounded fields.
+fn item_bytes(evidence: &Evidence) -> usize {
+    match &evidence.content {
+        EvidenceContent::Text(text) => text.len(),
+        EvidenceContent::Image(image) => image.jpeg.len(),
+    }
+}
+
+impl EvidenceCache {
+    /// Opens a cache in a new session.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                session: next_session(),
+                next: 1,
+                items: HashMap::new(),
+                order: VecDeque::new(),
+                bytes: 0,
+            }),
+        }
+    }
+
+    /// Ends this session: every handle minted so far expires, and the next item starts a new
+    /// session id at `n = 1`, so a stale handle can never resolve to a later item.
+    pub fn clear(&self) {
+        let mut state = lock(&self.state);
+        state.session = next_session();
+        state.next = 1;
+        state.items.clear();
+        state.order.clear();
+        state.bytes = 0;
+    }
+}
+
+impl Default for EvidenceCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EvidenceCachePort for EvidenceCache {
+    fn session(&self) -> u64 {
+        lock(&self.state).session
+    }
+
+    fn insert_all(&self, session: u64, items: &[&Evidence]) -> Vec<Option<EvidenceHandle>> {
+        // An empty assembly makes room for nothing: without this, a cache left over the cap by
+        // an earlier oversized assembly would evict a live item for zero new ones.
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut state = lock(&self.state);
+        if state.session != session {
+            return vec![None; items.len()];
+        }
+        // Reserve the whole assembly before inserting any of it, so the insert loop never
+        // evicts an item this same assembly already added: the highest-ranked items would be
+        // the first to go, and the bundle would carry handles that already answer `None`.
+        // An assembly bigger than the cap is still admitted whole; the next one makes room.
+        let sizes: Vec<usize> = items.iter().map(|item| item_bytes(item)).collect();
+        let batch_bytes = sizes.iter().copied().fold(0, usize::saturating_add);
+        while !state.items.is_empty()
+            && (state.items.len().saturating_add(items.len()) > MAX_ITEMS
+                || state.bytes.saturating_add(batch_bytes) > MAX_BYTES)
+        {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = state.items.remove(&oldest) {
+                state.bytes = state.bytes.saturating_sub(item_bytes(&evicted));
+            }
+        }
+        let mut handles = Vec::with_capacity(items.len());
+        for (evidence, size) in items.iter().zip(sizes) {
+            let handle = EvidenceHandle(format!("h-{}-{}", state.session, state.next));
+            state.next += 1;
+            let mut stored = (*evidence).clone();
+            stored.handle = handle.clone();
+            state.order.push_back(handle.0.clone());
+            state.items.insert(handle.0.clone(), stored);
+            state.bytes = state.bytes.saturating_add(size);
+            handles.push(Some(handle));
+        }
+        handles
+    }
+
+    fn get(&self, handle: &EvidenceHandle) -> Option<Evidence> {
+        let mut state = lock(&self.state);
+        let item = state.items.get(&handle.0)?.clone();
+        if let Some(index) = state.order.iter().position(|held| held == &handle.0) {
+            state.order.remove(index);
+            state.order.push_back(handle.0.clone());
+        }
+        Some(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use tweakie_contracts::{
+        Budget, CaptureMethod, Confidence, EvidenceContent, Provenance, Redaction, RedactionStatus,
+        Tier, Trust,
+    };
+
+    use super::*;
+
+    fn text(body: &str) -> Evidence {
+        Evidence {
+            // A producer's placeholder: the cache replaces it with the handle it mints.
+            handle: EvidenceHandle("placeholder".into()),
+            tier: Tier::Text,
+            content: EvidenceContent::Text(body.into()),
+            provenance: Provenance {
+                tool: "sensors".into(),
+                source: None,
+                at: SystemTime::UNIX_EPOCH,
+                method: CaptureMethod::Sensor,
+                confidence: Confidence::High,
+            },
+            trust: Trust::Untrusted,
+            redaction: Redaction {
+                status: RedactionStatus::None,
+            },
+            cost: Budget::default(),
+            estimate_tokens: None,
+        }
+    }
+
+    /// The `h-<session>-<n>` parts, so a test can tell a new session from the next item.
+    fn parts(handle: &EvidenceHandle) -> (&str, &str) {
+        let rest = handle.0.strip_prefix("h-").expect("a cache handle");
+        rest.rsplit_once('-').expect("session and number")
+    }
+
+    /// One item in the cache's current session.
+    fn put(cache: &EvidenceCache, item: &Evidence) -> EvidenceHandle {
+        cache
+            .insert(cache.session(), item)
+            .expect("the test session is current")
+    }
+
+    #[test]
+    fn handles_are_session_scoped_and_sequential() {
+        let cache = EvidenceCache::new();
+        let first = put(&cache, &text("one"));
+        let second = put(&cache, &text("two"));
+
+        let (session, number) = parts(&first);
+        assert_eq!(number, "1");
+        assert_eq!(parts(&second), (session, "2"));
+        assert_eq!(
+            cache.get(&first).unwrap().content,
+            EvidenceContent::Text("one".into())
+        );
+        assert_eq!(
+            cache.get(&first).unwrap().handle,
+            first,
+            "the stored item names the handle it is reached by"
+        );
+    }
+
+    #[test]
+    fn a_producer_handle_is_replaced_by_the_minted_one() {
+        let cache = EvidenceCache::new();
+        let item = text("body");
+        let minted = put(&cache, &item);
+        assert_ne!(
+            minted, item.handle,
+            "the producer's placeholder is not kept"
+        );
+        assert_eq!(
+            cache.get(&item.handle),
+            None,
+            "and it never resolves in the cache"
+        );
+    }
+
+    #[test]
+    fn clearing_ends_the_session_and_starts_a_new_one() {
+        let cache = EvidenceCache::new();
+        let old = put(&cache, &text("old"));
+        cache.clear();
+
+        assert_eq!(cache.get(&old), None, "a cleared handle is gone");
+        let fresh = put(&cache, &text("fresh"));
+        let (old_session, _) = parts(&old);
+        let (new_session, number) = parts(&fresh);
+        assert_ne!(old_session, new_session, "the session id changed");
+        assert_eq!(number, "1", "the new session counts from its first item");
+    }
+
+    #[test]
+    fn two_caches_never_share_a_handle() {
+        let first_cache = EvidenceCache::new();
+        let second_cache = EvidenceCache::new();
+        let first = put(&first_cache, &text("a"));
+        let second = put(&second_cache, &text("b"));
+        assert_ne!(parts(&first).0, parts(&second).0);
+    }
+
+    #[test]
+    fn a_stale_session_cannot_insert() {
+        let cache = EvidenceCache::new();
+        let stale = cache.session();
+        cache.clear();
+
+        assert_eq!(
+            cache.insert(stale, &text("previous ask")),
+            None,
+            "the hunt started before the switch gets no handle"
+        );
+        let current = put(&cache, &text("this ask"));
+        assert_ne!(
+            parts(&current).0.parse::<u64>().unwrap(),
+            stale,
+            "the new session is the one that got the item"
+        );
+    }
+
+    #[test]
+    fn the_cache_is_bounded_by_bytes_as_well_as_items() {
+        let cache = EvidenceCache::new();
+        // Two items, each over half the byte cap: the second insert has to make room.
+        let big = "x".repeat(MAX_BYTES / 2 + 1);
+        let first = put(&cache, &text(&big));
+        let second = put(&cache, &text(&big));
+        assert_eq!(cache.get(&first), None, "the older item gave way");
+        assert!(cache.get(&second).is_some());
+
+        // One item larger than the whole cap is still kept: the ask that just stored it must be
+        // able to expand it.
+        cache.clear();
+        let huge = "y".repeat(MAX_BYTES + 1);
+        let only = put(&cache, &text(&huge));
+        assert!(cache.get(&only).is_some());
+    }
+
+    #[test]
+    fn one_assembly_is_admitted_whole_even_past_the_caps() {
+        let cache = EvidenceCache::new();
+        // More items than the cache keeps, inserted as one assembly: none of the assembly's own
+        // entries may be evicted while the later ones are still going in.
+        let items: Vec<Evidence> = (0..MAX_ITEMS + 1).map(|n| text(&n.to_string())).collect();
+        let refs: Vec<&Evidence> = items.iter().collect();
+        let handles = cache.insert_all(cache.session(), &refs);
+        assert_eq!(handles.len(), items.len());
+        for handle in &handles {
+            assert!(
+                cache.get(handle.as_ref().unwrap()).is_some(),
+                "every handle the assembly emits resolves"
+            );
+        }
+
+        // The next assembly makes room by evicting the oldest entries of the previous one.
+        let next = put(&cache, &text("next"));
+        assert_eq!(
+            cache.get(handles[0].as_ref().unwrap()),
+            None,
+            "the oldest entry of the earlier assembly is the one that gave way"
+        );
+        assert!(cache.get(&next).is_some());
+
+        // The same for bytes: two items over half the cap each, stored as one assembly.
+        let big = "x".repeat(MAX_BYTES / 2 + 1);
+        let oversized = [text(&big), text(&big)];
+        let refs: Vec<&Evidence> = oversized.iter().collect();
+        let handles = cache.insert_all(cache.session(), &refs);
+        for handle in &handles {
+            assert!(cache.get(handle.as_ref().unwrap()).is_some());
+        }
+    }
+
+    #[test]
+    fn an_empty_assembly_evicts_nothing() {
+        let cache = EvidenceCache::new();
+        // A single item over the byte cap is admitted whole, leaving the cache over its cap.
+        let huge = "y".repeat(MAX_BYTES + 1);
+        let kept = put(&cache, &text(&huge));
+        assert!(cache.insert_all(cache.session(), &[]).is_empty());
+        assert!(
+            cache.get(&kept).is_some(),
+            "an empty assembly must not evict a live item"
+        );
+
+        // The same after an item-count oversized assembly.
+        cache.clear();
+        let items: Vec<Evidence> = (0..MAX_ITEMS + 1).map(|n| text(&n.to_string())).collect();
+        let refs: Vec<&Evidence> = items.iter().collect();
+        let handles = cache.insert_all(cache.session(), &refs);
+        assert!(cache.insert_all(cache.session(), &[]).is_empty());
+        assert!(
+            handles
+                .iter()
+                .all(|handle| cache.get(handle.as_ref().unwrap()).is_some()),
+            "the admitted assembly is still whole"
+        );
+    }
+
+    #[test]
+    fn the_least_recently_used_item_is_evicted() {
+        let cache = EvidenceCache::new();
+        let handles: Vec<EvidenceHandle> = (0..MAX_ITEMS)
+            .map(|n| put(&cache, &text(&n.to_string())))
+            .collect();
+
+        assert!(cache.get(&handles[0]).is_some(), "a read keeps the item");
+        let extra = put(&cache, &text("extra"));
+
+        assert!(
+            cache.get(&handles[1]).is_none(),
+            "the next oldest item made room"
+        );
+        assert!(
+            cache.get(&handles[0]).is_some(),
+            "the one just read survived"
+        );
+        assert!(cache.get(&extra).is_some());
+        assert!(
+            cache.get(&handles[MAX_ITEMS - 1]).is_some(),
+            "the newest item before the insert survives"
+        );
+    }
+}

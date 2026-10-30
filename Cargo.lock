@@ -4320,6 +4320,7 @@ dependencies = [
  "serde_json",
  "tweakie-common",
  "tweakie-contracts",
+ "tweakie-store",
 ]
 
 [[package]]
@@ -4379,6 +4380,7 @@ dependencies = [
  "humantime",
  "serde",
  "serde_json",
+ "tweakie-contracts",
  "uuid",
 ]
 
