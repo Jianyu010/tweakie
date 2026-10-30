@@ -4414,6 +4414,7 @@ dependencies = [
  "tweakie-driver",
  "tweakie-driver-macos",
  "tweakie-driver-windows",
+ "tweakie-hunter",
  "tweakie-recorder",
  "tweakie-runtime",
  "tweakie-tools",

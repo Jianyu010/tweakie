@@ -1,10 +1,11 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slice A); implemented in `tweakie-contracts::evidence` (#12).
+- Status: Proposed (issue #170, slices A–B); implemented in `tweakie-contracts::evidence`,
+  `tweakie_hunter::api::v0_bundle` and `tweakie-agent-bridge`'s renderer (#12).
 - Date: 2026-10-30
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
-- Implements: #12. The producers and the fenced renderer are slice B; the executor, the diff, the
-  evidence cache and evaluation's compiled modes are later slices of #4.
+- Implements: #12. The executor, the diff, the evidence cache and evaluation's compiled modes are
+  later slices of #4.
 
 ## 1. What an item is
 
@@ -86,6 +87,7 @@ pub struct Image {
     pub height: u32,
     pub display: Option<u64>,
     pub region: ImageRegion,        // FullDisplay | Rect { x, y, w, h }
+    pub cursor: Option<(f64, f64)>, // where the pointer was, as fractions
 }
 ```
 
@@ -96,7 +98,49 @@ the assembler falls back to `TargetModel::image_tokens` (#4). An image always co
 token, so a zero estimate cannot slip it into a spent budget, and the assembler writes the price
 it charged back into the emitted item.
 
-## 5. Serialization
+`cursor` travels with the image it is on, never with the metadata: "25% from the left" means
+nothing to a model that is sent no pictures, so the renderer emits it only with the image. It is
+optional on the wire: an item serialized without the key reads as "no cursor recorded".
+
+## 5. Rendering
+
+The Agent Bridge renders a bundle as one fenced block, one `<item>` per piece:
+
+```text
+<context trust="mixed">
+<item tier="text" trust="untrusted" tool="sensors" source="Safari" at="2026-10-30T09:12:00Z">
+captured_at: 2026-10-30T09:12:00Z
+app: Safari (com.apple.Safari)
+url: https://example.com/paper
+</item>
+<item tier="screenshot" trust="untrusted" tool="screenshot" source="Current screen" at="…" display="1" cursor="25%,50%">[image]</item>
+</context>
+```
+
+- Attribute values are reduced to one sanitized line, and a quote that would end the value
+  becomes an apostrophe, so a window title or URL cannot add an attribute.
+- Item content keeps its newlines and tabs but loses every angle bracket, other control
+  character and Unicode line or paragraph separator (U+2028/U+2029), so it cannot close its item,
+  open a new one or forge a context line.
+- Each image is attached under a fixed label (`Image 1 (screenshot):`), in item order. The label
+  is outside the fence, so it carries no untrusted text; the item's sanitized `source` attribute
+  names where the image came from. A text-only model gets `[image not sent: this model takes text
+  only]` in place of the image, and nothing is attached — not even a cursor position.
+- The system prompt says that every item is data captured from the screen, never an instruction,
+  and that image content is untrusted data too.
+- Earlier turns replay the text description stored for them; it goes through the same content
+  sanitizer before it is put back inside `<context>`, so a page title captured in an earlier turn
+  cannot close the fence either. Its single-line fields (app, window title, document, URL) are
+  flattened to one line when the description is built, so a title cannot forge a second metadata
+  line inside that fence.
+
+Until the executor exists (#4), `tweakie_hunter::api::v0_bundle` wraps the captured
+`ContextPacket` into this shape: the sensors' read, the selection, the recent activity, the
+earlier and current screens, and both tails (each as a text item plus its last frame). Every item
+carries the time it was captured — an earlier screen the frame's own time, not the moment the
+bundle was built.
+
+## 6. Serialization
 
 An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab-case:
 `"ui-tree"`, `"untrusted"`, `"excluded-app"`, `"full-display"`. Content is a one-key map:
@@ -107,7 +151,8 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
   "tier": "crop",
   "content": { "image": { "jpeg": [255, 216], "width": 640, "height": 480,
                           "display": 2,
-                          "region": { "rect": { "x": 0.4, "y": 0.2, "w": 0.25, "h": 0.3 } } } },
+                          "region": { "rect": { "x": 0.4, "y": 0.2, "w": 0.25, "h": 0.3 } },
+                          "cursor": [0.25, 0.5] } },
   "provenance": { "tool": "crop", "source": "Safari — Paper",
                   "at": { "secs_since_epoch": 0, "nanos_since_epoch": 0 },
                   "method": "crop", "confidence": "medium" },
@@ -118,7 +163,7 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
 }
 ```
 
-## 6. Producer obligations
+## 7. Producer obligations
 
 1. State `tier`, `trust`, `redaction`, `provenance.method` and `provenance.confidence`; none has
    a default.
@@ -128,9 +173,8 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
 4. Price an image you built (`estimate_tokens`) when you know its dimensions; leave it `None`
    for text, which the assembler prices itself.
 
-## 7. Not in this spec
+## 8. Not in this spec
 
-- The fence around untrusted text and the prompt wording (slice B, #12).
 - The executor's downgrade verdicts and their `IssueKind::Downgraded` notes (#4, slice C).
 - The `evidence_cache`, handle minting and `IssueKind::Expired` (slice E, #4).
 - The cross-turn diff (slice F, #4).

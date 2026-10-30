@@ -11,7 +11,6 @@ use base64::Engine;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tweakie_contracts::ContextPacket;
 use tweakie_store::api::ConversationTurn;
 
 use crate::api::{AgentError, AgentProvider, AskRequest};
@@ -89,16 +88,12 @@ impl AnthropicProvider {
     }
 
     pub(crate) fn make_request(&self, request: &AskRequest) -> ApiRequest {
-        let mut content = Vec::new();
-        if self.supports_images {
-            content.extend(image_blocks(&request.context));
-        }
-        let text = if self.supports_images {
-            TweakiePrompt::user_text(&request.question, &request.context)
-        } else {
-            TweakiePrompt::user_text_without_images(&request.question, &request.context)
-        };
-        content.push(json!({ "type": "text", "text": text }));
+        let rendered = crate::render::render(&request.bundle, self.supports_images);
+        let mut content = image_blocks(&rendered.images);
+        content.push(json!({
+            "type": "text",
+            "text": TweakiePrompt::user_text(&request.question, &rendered.text),
+        }));
         let mut messages = Self::messages(&request.history);
         messages.push(json!({ "role": "user", "content": content }));
 
@@ -145,9 +140,8 @@ impl AnthropicProvider {
     }
 }
 
-/// Every image, each after a text block naming it: the previous turn's tail, the earlier screens,
-/// the current screen, then this turn's return tail.
-pub(crate) fn image_blocks(context: &ContextPacket) -> Vec<Value> {
+/// Every image, each after a text block naming it, in the bundle's order.
+pub(crate) fn image_blocks(images: &[(String, &[u8])]) -> Vec<Value> {
     let image = |jpeg: &[u8]| {
         json!({
             "type": "image",
@@ -159,7 +153,7 @@ pub(crate) fn image_blocks(context: &ContextPacket) -> Vec<Value> {
         })
     };
     let mut blocks = Vec::new();
-    for (label, jpeg) in TweakiePrompt::labelled_images(context) {
+    for (label, jpeg) in images {
         blocks.push(json!({ "type": "text", "text": label }));
         blocks.push(image(jpeg));
     }
@@ -348,6 +342,7 @@ pub(crate) mod sse {
 mod tests {
     use super::sse::{Event, parse};
     use super::*;
+    use tweakie_contracts::ContextBundle;
 
     #[test]
     fn text_delta() {
@@ -429,37 +424,31 @@ mod tests {
         assert_eq!(sse::error_message("<html>"), None);
     }
 
-    fn packet() -> ContextPacket {
-        ContextPacket {
-            app_name: Some("Preview".into()),
-            screenshot_jpeg: Some(vec![0xFF, 0xD8]),
-            ..Default::default()
-        }
+    fn packet() -> ContextBundle {
+        use crate::render::fixtures;
+        fixtures::bundle(vec![
+            fixtures::window("Preview"),
+            fixtures::image("Current screen", &[0xFF, 0xD8]),
+        ])
     }
 
     #[test]
-    fn earlier_screens_come_first_with_their_labels() {
-        let context = ContextPacket {
-            earlier_frames: vec![tweakie_contracts::EarlierFrame {
-                display: 1,
-                label: "Safari — \"Paper\", before switching to Xcode 2.0 s ago".into(),
-                jpeg: vec![1],
-            }],
-            ..packet()
-        };
-        let blocks = image_blocks(&context);
+    fn earlier_screens_come_first_under_fixed_labels() {
+        use crate::render::fixtures;
+        let earlier = "Safari — \"Paper\", before switching to Xcode 2.0 s ago";
+        let bundle = fixtures::bundle(vec![
+            fixtures::image(earlier, &[1]),
+            fixtures::image("Current screen", &[9]),
+        ]);
+        let rendered = crate::render::render(&bundle, true);
+        let blocks = image_blocks(&rendered.images);
         let kinds: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["text", "image", "text", "image"]);
-        assert!(
-            blocks[0]["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("Earlier screen: Safari")
-        );
-        assert_eq!(blocks[2]["text"], "Current screen:");
-        let current_only = image_blocks(&packet());
-        assert_eq!(current_only.len(), 2, "the current screen is labelled too");
-        assert_eq!(current_only[0]["text"], "Current screen:");
+        // The window title stays inside the fenced item's `source` attribute, not in the label.
+        assert_eq!(blocks[0]["text"], "Image 1 (screenshot):");
+        assert_eq!(blocks[1]["source"]["data"], "AQ==");
+        assert_eq!(blocks[2]["text"], "Image 2 (screenshot):");
+        assert_eq!(blocks[3]["source"]["data"], "CQ==");
     }
 
     #[test]
@@ -467,7 +456,7 @@ mod tests {
         let provider = AnthropicProvider::new("test-key");
         let request = provider.make_request(&AskRequest {
             question: "Where is this?".into(),
-            context: packet(),
+            bundle: packet(),
             history: vec![],
         });
 
@@ -487,7 +476,7 @@ mod tests {
         assert_eq!(body["fallbacks"], "default");
 
         let content = body["messages"][0]["content"].as_array().unwrap();
-        assert_eq!(content[0]["text"], "Current screen:");
+        assert_eq!(content[0]["text"], "Image 1 (screenshot):");
         assert_eq!(content[1]["type"], "image");
         assert_eq!(content[1]["source"]["data"], "/9g=");
         let text = content.last().unwrap()["text"].as_str().unwrap();
@@ -526,7 +515,7 @@ mod tests {
         };
         let request = provider.make_request(&AskRequest {
             question: "What is this?".into(),
-            context: packet(),
+            bundle: packet(),
             history: vec![],
         });
 
@@ -547,7 +536,7 @@ mod tests {
         let turn = ConversationTurn::new("What is this?", "A map of Paris.", "app: Preview");
         let request = provider.make_request(&AskRequest {
             question: "And the river?".into(),
-            context: packet(),
+            bundle: packet(),
             history: vec![turn],
         });
         let messages = request.body["messages"].as_array().unwrap();
@@ -557,7 +546,7 @@ mod tests {
         assert!(first.ends_with("What is this?"));
         assert!(first.contains("app: Preview"));
         assert_eq!(messages[1]["content"], "A map of Paris.");
-        assert_eq!(messages[2]["content"][0]["text"], "Current screen:");
+        assert_eq!(messages[2]["content"][0]["text"], "Image 1 (screenshot):");
         assert_eq!(messages[2]["content"][1]["type"], "image");
     }
 

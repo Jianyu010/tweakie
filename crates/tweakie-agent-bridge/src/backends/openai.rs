@@ -10,7 +10,6 @@ use base64::Engine;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tweakie_contracts::ContextPacket;
 use tweakie_store::api::ConversationTurn;
 
 use crate::api::{AgentError, AgentProvider, AskRequest};
@@ -65,16 +64,9 @@ impl OpenAiProvider {
         }));
         messages.extend(Self::history_messages(&request.history));
 
-        let text = if self.supports_images {
-            TweakiePrompt::user_text(&request.question, &request.context)
-        } else {
-            TweakiePrompt::user_text_without_images(&request.question, &request.context)
-        };
-        let images = if self.supports_images {
-            image_parts(&request.context)
-        } else {
-            Vec::new()
-        };
+        let rendered = crate::render::render(&request.bundle, self.supports_images);
+        let text = TweakiePrompt::user_text(&request.question, &rendered.text);
+        let images = image_parts(&rendered.images);
         let content = if images.is_empty() {
             json!(text)
         } else {
@@ -123,9 +115,8 @@ impl OpenAiProvider {
     }
 }
 
-/// Every image, each after a text part naming it: the previous turn's tail, the earlier screens,
-/// the current screen, then this turn's return tail.
-fn image_parts(context: &ContextPacket) -> Vec<Value> {
+/// Every image, each after a text part naming it, in the bundle's order.
+fn image_parts(images: &[(String, &[u8])]) -> Vec<Value> {
     let image = |jpeg: &[u8]| {
         let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
         json!({
@@ -134,7 +125,7 @@ fn image_parts(context: &ContextPacket) -> Vec<Value> {
         })
     };
     let mut parts = Vec::new();
-    for (label, jpeg) in TweakiePrompt::labelled_images(context) {
+    for (label, jpeg) in images {
         parts.push(json!({ "type": "text", "text": label }));
         parts.push(image(jpeg));
     }
@@ -320,13 +311,14 @@ pub(crate) mod sse {
 mod tests {
     use super::sse::{Event, parse};
     use super::*;
+    use tweakie_contracts::ContextBundle;
 
-    fn packet() -> ContextPacket {
-        ContextPacket {
-            app_name: Some("Preview".into()),
-            screenshot_jpeg: Some(vec![0xFF, 0xD8]),
-            ..Default::default()
-        }
+    fn packet() -> ContextBundle {
+        use crate::render::fixtures;
+        fixtures::bundle(vec![
+            fixtures::window("Preview"),
+            fixtures::image("Current screen", &[0xFF, 0xD8]),
+        ])
     }
 
     fn provider() -> OpenAiProvider {
@@ -341,7 +333,7 @@ mod tests {
     fn request(provider: &OpenAiProvider) -> ApiRequest {
         provider.make_request(&AskRequest {
             question: "Where is this?".into(),
-            context: packet(),
+            bundle: packet(),
             history: vec![],
         })
     }
@@ -359,7 +351,7 @@ mod tests {
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[1]["role"], "user");
         let content = messages[1]["content"].as_array().unwrap();
-        assert_eq!(content[0]["text"], "Current screen:");
+        assert_eq!(content[0]["text"], "Image 1 (screenshot):");
         assert_eq!(content[1]["type"], "image_url");
         assert_eq!(
             content[1]["image_url"]["url"],
@@ -399,7 +391,7 @@ mod tests {
         let turn = ConversationTurn::new("What is this?", "A map of Paris.", "app: Preview");
         let request = provider().make_request(&AskRequest {
             question: "And the river?".into(),
-            context: packet(),
+            bundle: packet(),
             history: vec![turn],
         });
         let messages = request.body["messages"].as_array().unwrap();

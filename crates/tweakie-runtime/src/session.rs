@@ -102,9 +102,10 @@ impl Session {
         self.context.post_tail = None;
     }
 
-    /// Starts answering `question`. Returns the run id and the request to send, or `None` when
-    /// the question is empty or an answer is already coming.
-    pub fn begin(&mut self, question: &str) -> Option<(u64, AskRequest)> {
+    /// Starts answering `question` and returns the run id, or `None` when the question is empty
+    /// or an answer is already coming. The request is built by [`Self::request`] once the tails
+    /// that arrive during the grace are attached, so the bundle carries them.
+    pub fn begin(&mut self, question: &str) -> Option<u64> {
         let question = question.trim();
         if question.is_empty() || self.busy {
             return None;
@@ -113,14 +114,21 @@ impl Session {
         self.clear_pending();
         self.pending = Some(question.to_owned());
         self.busy = true;
-        Some((
-            self.run,
-            AskRequest {
-                question: question.to_owned(),
-                context: self.context.clone(),
-                history: self.conversation.turns.clone(),
-            },
-        ))
+        Some(self.run)
+    }
+
+    /// The request to send for run `run`, with the context and tails as they are now, or `None`
+    /// when that run was abandoned or has not started.
+    pub fn request(&self, run: u64) -> Option<AskRequest> {
+        if run != self.run || !self.busy {
+            return None;
+        }
+        Some(AskRequest {
+            question: self.pending.clone()?,
+            // The Quick lane has no hunt yet: the packet's own items are the bundle (#12).
+            bundle: tweakie_hunter::api::v0_bundle(&self.context),
+            history: self.conversation.turns.clone(),
+        })
     }
 
     /// Applies one output of run `run`. Returns false if that run was abandoned.
@@ -237,9 +245,16 @@ mod tests {
         let mut s = session();
         s.context.return_tail = Some(tail.clone());
         s.context.post_tail = Some(tail);
-        let (_, req) = s.begin("Next?").unwrap();
-        assert!(req.context.return_tail.is_none());
-        assert!(req.context.post_tail.is_none());
+        let run = s.begin("Next?").unwrap();
+        let next = s.request(run).unwrap();
+        assert!(
+            !next
+                .bundle
+                .evidence
+                .iter()
+                .any(|e| e.provenance.tool == "attention_tail"),
+            "no tail item in the next request"
+        );
         s.cancel();
 
         // The finish path clears them from the session too.
@@ -251,7 +266,7 @@ mod tests {
             events: Vec::new(),
             issues: Vec::new(),
         });
-        let run = s.begin("One more?").unwrap().0;
+        let run = s.begin("One more?").unwrap();
         s.apply(
             run,
             tweakie_agent_bridge::api::AgentOutput::Text("ok".into()),
@@ -263,7 +278,7 @@ mod tests {
     #[test]
     fn tails_attached_to_the_running_ask_show_in_the_chip() {
         let mut s = session();
-        let run = s.begin("What?").unwrap().0;
+        let run = s.begin("What?").unwrap();
         // A tail from an abandoned run is refused and does not reach the chip.
         assert!(!s.attach_tail(run + 1, tail(TailKind::Return)));
         assert!(!s.snapshot(vec![]).chip.contains("after asking"));
@@ -277,7 +292,7 @@ mod tests {
     #[test]
     fn a_failed_turn_drops_its_tails() {
         let mut s = session();
-        let run = s.begin("What?").unwrap().0;
+        let run = s.begin("What?").unwrap();
         assert!(s.attach_tail(run, tail(TailKind::Return)));
         assert!(s.attach_tail(run, tail(TailKind::Post)));
         assert!(s.snapshot(vec![]).chip.contains("after asking"));
@@ -291,7 +306,8 @@ mod tests {
     #[test]
     fn answer_streams_then_becomes_a_turn() {
         let mut s = session();
-        let (run, req) = s.begin("  What is this? ").unwrap();
+        let run = s.begin("  What is this? ").unwrap();
+        let req = s.request(run).unwrap();
         assert_eq!(req.question, "What is this?");
         assert!(req.history.is_empty());
         assert!(s.begin("again").is_none(), "one answer at a time");
@@ -313,14 +329,15 @@ mod tests {
         assert!(saved.turns[0].context_description.contains("app: Preview"));
         assert!(!s.is_busy());
 
-        let (_, follow_up) = s.begin("And the river?").unwrap();
+        let run = s.begin("And the river?").unwrap();
+        let follow_up = s.request(run).unwrap();
         assert_eq!(follow_up.history.len(), 1, "follow-ups carry earlier turns");
     }
 
     #[test]
     fn cancelled_run_output_is_dropped() {
         let mut s = session();
-        let (run, _) = s.begin("q").unwrap();
+        let run = s.begin("q").unwrap();
         s.cancel();
         assert!(!s.apply(run, AgentOutput::Text("late".into())));
         assert!(s.finish(run).is_none());
@@ -330,7 +347,7 @@ mod tests {
     #[test]
     fn failure_keeps_question_and_allows_retry() {
         let mut s = session();
-        let (run, _) = s.begin("q").unwrap();
+        let run = s.begin("q").unwrap();
         assert!(s.fail(run, "Agent error: boom".into()));
         let shown = s.snapshot(vec![]);
         assert_eq!(shown.pending.as_deref(), Some("q"));
@@ -341,7 +358,7 @@ mod tests {
     #[test]
     fn resume_continues_a_past_conversation() {
         let mut s = session();
-        let (run, _) = s.begin("first").unwrap();
+        let run = s.begin("first").unwrap();
         let past = {
             s.apply(run, AgentOutput::Text("one".into()));
             s.finish(run).unwrap()
@@ -349,7 +366,8 @@ mod tests {
         s.new_conversation();
         assert!(s.snapshot(vec![]).turns.is_empty());
         s.resume(past);
-        assert_eq!(s.begin("second").unwrap().1.history.len(), 1);
+        let run = s.begin("second").unwrap();
+        assert_eq!(s.request(run).unwrap().history.len(), 1);
     }
 
     #[test]
@@ -390,13 +408,14 @@ mod tests {
             app_name: Some("Preview".into()),
             recent_activity: Some("switched to SecretBank".into()),
             earlier_frames: vec![EarlierFrame {
+                at,
                 display: 1,
                 label: "before switching to SecretBank".into(),
                 jpeg: vec![0xBE, 0xEF],
             }],
             ..Default::default()
         });
-        let run = s.begin("What is this?").unwrap().0;
+        let run = s.begin("What is this?").unwrap();
         // Attach after `begin`, as the real flow does: `reset`/`begin` clear tails, so a tail
         // put on the packet before them would never reach `finish` and the assertions below
         // would pass without testing anything.

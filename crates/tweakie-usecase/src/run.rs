@@ -382,7 +382,7 @@ pub(crate) async fn ask(
     let started = Instant::now();
     let request = AskRequest {
         question: question.to_owned(),
-        context,
+        bundle: tweakie_hunter::api::v0_bundle(&context),
         history: Vec::new(),
     };
     let collect = async {

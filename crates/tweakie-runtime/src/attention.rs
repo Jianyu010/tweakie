@@ -208,6 +208,8 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
     api::visits(clip)
         .iter()
         .map(|visit| EarlierFrame {
+            // The screen's own time, not the ask's: a visit can end seconds before the hotkey.
+            at: visit.frame.at,
             display: visit.frame.display,
             label: visit_label(now, visit, displays),
             jpeg: visit.frame.jpeg.clone(),

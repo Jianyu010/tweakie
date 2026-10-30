@@ -48,7 +48,7 @@ pub fn panel_state(state: State<'_, App>) -> PanelState {
 
 #[tauri::command]
 pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
-    let Some((run, mut request)) = lock(&state.session).begin(&question) else {
+    let Some(run) = lock(&state.session).begin(&question) else {
         return;
     };
     // A stale return tail from an abandoned submit must not keep recording. Do this only after
@@ -61,9 +61,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         return emit_panel(&app);
     };
     // The tail captured after the previous turn belongs to this one.
-    request.context.post_tail = state.take_post_tail();
-    if let Some(tail) = &request.context.post_tail {
-        lock(&state.session).attach_tail(run, tail.clone());
+    if let Some(tail) = state.take_post_tail() {
+        lock(&state.session).attach_tail(run, tail);
     }
     emit_panel(&app);
 
@@ -100,13 +99,16 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             return;
         }
         if let Some(tail) = tail {
-            if !lock(&state.session).attach_tail(run, tail.clone()) {
+            if !lock(&state.session).attach_tail(run, tail) {
                 return;
             }
-            request.context.return_tail = Some(tail);
             emit_panel(&handle);
         }
 
+        // Built here, after the tails settled, so the bundle carries both of them.
+        let Some(request) = lock(&state.session).request(run) else {
+            return;
+        };
         let mut stream = provider.ask(request);
         while let Some(item) = stream.next().await {
             let mut session = lock(&state.session);
