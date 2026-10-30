@@ -28,6 +28,11 @@ const QUARTERS_PER_TOKEN: u64 = 4;
 /// Appended to text that had to shrink; counts against the tokens it was allowed.
 const TRUNCATION: char = '…';
 
+/// No image is free. A producer's estimate may price a crop below a display, but a zero (or a
+/// target configured for zero) would let an image into a spent budget and make the accounting
+/// lie; one token is the floor.
+const MIN_IMAGE_TOKENS: u64 = 1;
+
 /// Compile `evidence` into a bundle that fits `budget`.
 ///
 /// Crate-private until `Hunter::hunt` can call it: the executor that produces the evidence is
@@ -242,7 +247,10 @@ fn fit(
 fn estimate(evidence: &Evidence, target: TargetModel) -> u64 {
     match &evidence.content {
         EvidenceContent::Text(text) => text_tokens(text),
-        EvidenceContent::Image(_) => evidence.estimate_tokens.unwrap_or(target.image_tokens),
+        EvidenceContent::Image(_) => evidence
+            .estimate_tokens
+            .unwrap_or(target.image_tokens)
+            .max(MIN_IMAGE_TOKENS),
     }
 }
 
@@ -407,6 +415,35 @@ mod tests {
         let outcome = assemble(vec![zero], budget(0), TargetModel::default());
         assert!(outcome.bundle.evidence.is_empty());
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn an_image_is_never_free() {
+        // A zero estimate cannot buy a place in a spent budget…
+        let mut free = image(Tier::Crop, "crop", "c1", b"crop");
+        free.estimate_tokens = Some(0);
+        let outcome = assemble(vec![free], budget(0), TargetModel::default());
+        assert!(outcome.bundle.evidence.is_empty());
+        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+
+        // …but one token admits it, and the trace says so.
+        let mut cheap = image(Tier::Crop, "crop", "c2", b"other");
+        cheap.estimate_tokens = Some(0);
+        let outcome = assemble(vec![cheap], budget(1), TargetModel::default());
+        assert_eq!(handles(&outcome), ["c2"]);
+        assert!(outcome.trace[1].message.contains("~1 of 1 tokens"));
+
+        // A target configured for zero is floored too.
+        let zero_target = TargetModel {
+            image_tokens: 0,
+            ..TargetModel::default()
+        };
+        let outcome = assemble(
+            vec![image(Tier::Screenshot, "screenshot", "s1", b"jpeg")],
+            budget(0),
+            zero_target,
+        );
+        assert!(outcome.bundle.evidence.is_empty());
     }
 
     #[test]

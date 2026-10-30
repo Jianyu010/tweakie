@@ -92,7 +92,8 @@ pub struct Image {
 `region` is in fractions of the display, origin top-left, each in `0..=1`, so "this crop of that
 display" is expressible without pixel coordinates that a different display's scale would
 invalidate. The producer that knows the dimensions sets `estimate_tokens`; when it does not,
-the assembler falls back to `TargetModel::image_tokens` (#4).
+the assembler falls back to `TargetModel::image_tokens` (#4). An image always costs at least one
+token, so a zero estimate cannot slip it into a spent budget.
 
 ## 5. Serialization
 

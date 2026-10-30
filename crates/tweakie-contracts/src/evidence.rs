@@ -23,7 +23,8 @@ pub struct Evidence {
     /// What gathering it spent.
     pub cost: Budget,
     /// What the producer estimates the content costs in tokens. Honoured for an image, whose
-    /// cost depends on its dimensions and region; when absent, the assembler falls back to
+    /// cost depends on its dimensions and region (floored at one token: no image is free); when
+    /// absent, the assembler falls back to
     /// [`TargetModel::image_tokens`](crate::TargetModel::image_tokens). Text is always priced by
     /// the assembler's own estimate (#109), which must match the one truncation uses, so a text
     /// producer leaves this `None`.
