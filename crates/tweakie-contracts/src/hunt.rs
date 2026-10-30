@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, TraceEvent};
+use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, Tier, TraceEvent};
 
 /// What the Runtime asks the Hunter for: the question, the clip taken before any Tweakie UI
 /// appeared, and what the model that receives the bundle can take.
@@ -41,6 +41,9 @@ pub struct HuntStep {
     pub id: u32,
     /// A `ToolManifest::name` from the catalog.
     pub tool: String,
+    /// The tier the tool declares, copied from its manifest at planning time (#4, #170
+    /// principle 2). The executor reads it to decide whether to stop or to try the next rung.
+    pub tier: Tier,
     pub args: serde_json::Value,
     pub reason: String,
     /// Steps that must finish first.
