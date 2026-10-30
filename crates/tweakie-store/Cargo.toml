@@ -1,6 +1,6 @@
 [package]
 name = "tweakie-store"
-description = "L1 storage: conversation history (history.json), later the evidence cache and settings."
+description = "L1 storage: conversation history (history.json) and the in-memory evidence cache for drill-down handles."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 humantime = "2"
+tweakie-contracts.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["serde", "v4"] }

@@ -1,8 +1,9 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slices A–D); implemented in `tweakie-contracts::evidence`,
-  `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan and executor, the runtime's hunt and
-  `tweakie-agent-bridge`'s renderer (#12, #4).
+- Status: Proposed (issue #170, slices A–E); implemented in `tweakie-contracts::evidence`,
+  `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan, executor, assembler and `expand`,
+  `tweakie_store::evidence_cache`, the runtime's hunt and `tweakie-agent-bridge`'s renderer
+  (#12, #4).
 - Date: 2026-10-30
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
 - Implements: #12 and the executor half of #4. The diff, the evidence cache, the ask wiring and
@@ -29,7 +30,7 @@ pub struct Evidence {
 
 | Field | Why it exists |
 |---|---|
-| `handle` | `context.expand` needs a stable way back to the full item (#4). The assembler will mint it (slice E); until then the caller passes one in, and a producer never invents one. |
+| `handle` | `context.expand` needs a stable way back to the full item (#4). The assembler mints it from the evidence cache (`h-<session>-<n>`) before the fit; a producer's value is a placeholder and never reaches an emitted item. |
 | `tier` | The rank in the ladder is **declared**, never guessed from `provenance.tool` (#170 principle 2). The assembler sorts by it. |
 | `content` | Text or an image. An image is self-describing (§4), so a crop is not mistaken for a screenshot. |
 | `provenance` | Which tool read it, from what, when, how, and how sure it is. |
@@ -157,6 +158,11 @@ url: https://example.com/paper
   model that takes images). A frame with no bytes is not attached and the block says none was
   sent.
 
+Every item that survives the empty and duplicate checks is stored in the evidence cache in full
+before the fit, and the assembled item carries the handle the cache minted for it. A truncated or
+dropped item's handle appears in the `Issue` that says so, so the agent can ask for the whole item
+through `context.expand` (§7).
+
 The Runtime runs `Hunter::hunt` on submit (#4, slice D). The captured `ContextPacket` supplies
 two things: its always-on pieces — the sensors' read, the selection, the recent activity, the
 earlier screens and the post tail — travel as `HuntRequest::seed`, because no ladder rung
@@ -193,17 +199,40 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
 }
 ```
 
-## 7. Producer obligations
+## 7. Drill-down handles and `context.expand`
+
+The assembler stores every item that survives the empty and duplicate checks in the evidence
+cache in full — the untruncated text, the whole image — before the fit, and gives the emitted item
+the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never take a handle.
+
+- **Lifetime.** The cache belongs to one conversation: it lives in memory only (invariant 4),
+  holds at most 64 items or 32 MiB of content with LRU, and is cleared when a new ask, a new
+  conversation or a resume ends the session. A clear starts a new session id, so a handle from
+  before it can never resolve to a later item.
+- **Expand.** `Hunter::expand(handle, budget, target)` returns the cached item, re-trimmed to the
+  remaining budget by the same fit the hunt used: text may be cut again (with an `OverBudget`
+  note), and an image is returned whole or dropped for a text-only target, priced by `TargetModel`.
+  It never mints a new handle, so the same handle can be expanded again.
+- **Expiry.** An unknown, evicted or cleared handle returns `IssueKind::Expired` and no item.
+- **Exposure.** The Runtime routes `context.expand` for API providers through the cache. Claude
+  Code stays read-only and is not given the tool (the M3 open question); the tool-call loop that
+  would deliver it is not built yet.
+- **Never on disk.** The cache holds pixels and full text; it has no path and no serializer, and
+  history keeps only the text description (invariant 4).
+
+## 8. Producer obligations
 
 1. State `tier`, `trust`, `redaction`, `provenance.method` and `provenance.confidence`; none has
    a default.
 2. Keep the content raw. Truncation, dedupe, ranking, fencing and redaction markers are the
    assembler's job; a producer only reports what it redacted.
-3. Do not mint handles; the assembler does, so a handle always names an item the cache holds.
+3. Do not mint a handle for expansion: a producer's value is a placeholder that the assembler
+   replaces with the cache-backed one before an item is emitted, so an emitted handle always names
+   an item the cache holds.
 4. Price an image you built (`estimate_tokens`) when you know its dimensions; leave it `None`
    for text, which the assembler prices itself.
 
-## 8. Not in this spec
+## 9. Not in this spec
 
-- The `evidence_cache`, handle minting and `IssueKind::Expired` (slice E, #4).
 - The cross-turn diff (slice F, #4).
+- The tool-call loop that delivers `context.expand` to an API provider, and the MCP server (#6).

@@ -26,7 +26,7 @@ use tweakie_recorder::api::Recorder;
 use tweakie_runtime::api::{
     Cancel, PanelState, PostTail, Session, Tails, attach_attention, system_proxy,
 };
-use tweakie_store::api::ConversationStore;
+use tweakie_store::api::{ConversationStore, EvidenceCache};
 
 use crate::settings::{ExcludedApp, Settings, resolve_legacy_apps};
 
@@ -58,6 +58,9 @@ pub struct App {
     proxy: Mutex<ProxySettings>,
     pub store: Mutex<ConversationStore>,
     pub session: Mutex<Session>,
+    /// The full items behind this conversation's drill-down handles (#4, slice E). Memory only,
+    /// and cleared whenever the panel starts a new conversation or resumes another.
+    pub evidence_cache: Arc<EvidenceCache>,
     pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// The in-memory recent-activity buffer (ADR-0003); runs only while the setting is on.
     pub recorder: Arc<Recorder>,
@@ -426,6 +429,9 @@ pub fn ask(app: AppHandle) {
             attach_attention(&mut context, clip);
         }
         commands::abort_task(&state);
+        // A new ask starts a new conversation: the previous one's handles expire with its cache
+        // (#4, slice E), so a stale handle can never reach this ask's evidence.
+        state.evidence_cache.clear();
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
         lock(&state.session).reset_with_clip(context, clip.unwrap_or_default());
@@ -697,6 +703,7 @@ fn main() {
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::default()),
+                evidence_cache: Arc::new(EvidenceCache::new()),
                 task: Mutex::new(None),
                 recorder,
                 tails,

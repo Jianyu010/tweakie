@@ -8,6 +8,9 @@
 //!
 //! Evidence that does not fit is never silently lost: a truncation or budget drop becomes an
 //! `Issue` carrying the item's handle, so the brain can ask for more through `context.expand`.
+//! Every item that survives the empty and duplicate checks is stored in the evidence cache in
+//! full before the fit, and the handle the cache mints is the one the bundle carries (#4, slice
+//! E): a truncated or dropped item is still reachable whole.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -20,6 +23,7 @@ use tweakie_contracts::{
 };
 
 use crate::plan::tier_label;
+use crate::ports::EvidenceCachePort;
 
 /// Token accounting for text, in quarters so one helper drives both the estimate and the
 /// truncation length (#109). Latin text packs about four characters into a token; a non-ASCII
@@ -35,17 +39,30 @@ const TRUNCATION: char = '…';
 /// lie; one token is the floor.
 const MIN_IMAGE_TOKENS: u64 = 1;
 
-/// Compile `evidence` into a bundle that fits `budget`.
+/// Compile `evidence` into a bundle that fits `budget`, storing every item in `cache` in full
+/// and carrying the handle the cache mints for it.
 pub(crate) fn assemble(
     evidence: Vec<Evidence>,
     budget: Budget,
     target: TargetModel,
+    cache: &dyn EvidenceCachePort,
 ) -> HuntOutcome {
     let total = evidence.len();
     let (evidence, empty) = drop_empty(evidence);
     let ranked_total = total - empty;
     let ranked = rank(evidence);
     let (ranked, duplicates) = dedupe(ranked);
+    // Mint before the fit, so a text item the budget truncates — or one it drops whole — is
+    // still in the cache untouched, under the handle its issue names. Empty and duplicate items
+    // never reach this point: no handle names content that was never emitted or is reachable
+    // through another item's handle.
+    let ranked: Vec<(Tier, Evidence)> = ranked
+        .into_iter()
+        .map(|(tier, mut evidence)| {
+            evidence.handle = cache.insert(&evidence);
+            (tier, evidence)
+        })
+        .collect();
     let (kept, issues, tokens) = fit(ranked, budget, target);
 
     let at = SystemTime::now();
@@ -79,6 +96,40 @@ pub(crate) fn assemble(
                 message: dropped,
             },
         ],
+    }
+}
+
+/// Return a cached item to the caller, re-trimmed to `budget` by the same fit the hunt uses
+/// (#4, slice E). The item keeps the handle it was cached under, so a second expand of the same
+/// handle still works; the cache is not written again.
+pub(crate) fn expand(item: Evidence, budget: Budget, target: TargetModel) -> HuntOutcome {
+    let handle = item.handle.clone();
+    let tier = item.tier;
+    let (kept, issues, tokens) = fit(vec![(tier, item)], budget, target);
+    let at = SystemTime::now();
+    let message = match budget.tokens {
+        Some(limit) => format!(
+            "expanded {}: kept {} of 1 item, ~{tokens} of {limit} tokens",
+            handle.0,
+            kept.len()
+        ),
+        None => format!(
+            "expanded {}: kept {} of 1 item, ~{tokens} tokens, no token limit",
+            handle.0,
+            kept.len()
+        ),
+    };
+    HuntOutcome {
+        bundle: ContextBundle {
+            evidence: kept,
+            return_tail: None,
+        },
+        issues,
+        trace: vec![TraceEvent {
+            at,
+            source: "hunter.expand".into(),
+            message,
+        }],
     }
 }
 
@@ -344,6 +395,24 @@ mod tests {
         }
     }
 
+    /// The flat assembler tests keep each producer's handle, so they read the same either way:
+    /// minting has its own tests below, against the store's real cache.
+    struct KeepHandles;
+
+    impl EvidenceCachePort for KeepHandles {
+        fn insert(&self, evidence: &Evidence) -> EvidenceHandle {
+            evidence.handle.clone()
+        }
+
+        fn get(&self, _: &EvidenceHandle) -> Option<Evidence> {
+            None
+        }
+    }
+
+    fn assemble_with(evidence: Vec<Evidence>, budget: Budget, target: TargetModel) -> HuntOutcome {
+        assemble(evidence, budget, target, &KeepHandles)
+    }
+
     fn handles(outcome: &HuntOutcome) -> Vec<&str> {
         outcome
             .bundle
@@ -362,7 +431,7 @@ mod tests {
             text(Tier::Text, "selected_text", "t1", "first"),
             image(Tier::Crop, "crop", "c1", b"crop"),
         ];
-        let outcome = assemble(evidence, Budget::default(), TargetModel::default());
+        let outcome = assemble_with(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["t2", "t1", "u1", "c1", "s1"]);
         assert!(outcome.issues.is_empty());
     }
@@ -375,7 +444,7 @@ mod tests {
             text(Tier::Screenshot, "mystery", "t1", "text"),
             text(Tier::Text, "mystery", "t2", "more text"),
         ];
-        let outcome = assemble(evidence, Budget::default(), TargetModel::default());
+        let outcome = assemble_with(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["t2", "t1"]);
     }
 
@@ -386,7 +455,7 @@ mod tests {
         let mut dear = image(Tier::Crop, "crop", "c2", b"other");
         dear.estimate_tokens = Some(40);
         // The target's per-image cost (1,600) is never consulted: the producer priced both.
-        let outcome = assemble(vec![cheap, dear], budget(20), TargetModel::default());
+        let outcome = assemble_with(vec![cheap, dear], budget(20), TargetModel::default());
         assert_eq!(handles(&outcome), ["c1"]);
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
         assert!(outcome.issues[0].message.contains("~40 tokens"));
@@ -403,7 +472,7 @@ mod tests {
         // An over-estimate must not cut text that fits: the text pricing says 2 tokens.
         let mut over = text(Tier::Text, "document", "a", "abcdefgh");
         over.estimate_tokens = Some(1_000);
-        let outcome = assemble(vec![over], budget(2), TargetModel::default());
+        let outcome = assemble_with(vec![over], budget(2), TargetModel::default());
         assert_eq!(handles(&outcome), ["a"]);
         assert!(outcome.issues.is_empty());
         assert_eq!(
@@ -414,7 +483,7 @@ mod tests {
         // An under-estimate must not admit text the budget cannot pay for.
         let mut under = text(Tier::Text, "document", "b", "abcdefgh");
         under.estimate_tokens = Some(0);
-        let outcome = assemble(vec![under], budget(1), TargetModel::default());
+        let outcome = assemble_with(vec![under], budget(1), TargetModel::default());
         assert_eq!(outcome.issues.len(), 1);
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
         assert!(outcome.trace[1].message.contains("~1 of 1 tokens"));
@@ -422,7 +491,7 @@ mod tests {
         // A zero estimate cannot buy a zero budget.
         let mut zero = text(Tier::Text, "document", "c", "abcdefgh");
         zero.estimate_tokens = Some(0);
-        let outcome = assemble(vec![zero], budget(0), TargetModel::default());
+        let outcome = assemble_with(vec![zero], budget(0), TargetModel::default());
         assert!(outcome.bundle.evidence.is_empty());
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
     }
@@ -432,14 +501,14 @@ mod tests {
         // A zero estimate cannot buy a place in a spent budget…
         let mut free = image(Tier::Crop, "crop", "c1", b"crop");
         free.estimate_tokens = Some(0);
-        let outcome = assemble(vec![free], budget(0), TargetModel::default());
+        let outcome = assemble_with(vec![free], budget(0), TargetModel::default());
         assert!(outcome.bundle.evidence.is_empty());
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
 
         // …but one token admits it, and both the trace and the item say so.
         let mut cheap = image(Tier::Crop, "crop", "c2", b"other");
         cheap.estimate_tokens = Some(0);
-        let outcome = assemble(vec![cheap], budget(1), TargetModel::default());
+        let outcome = assemble_with(vec![cheap], budget(1), TargetModel::default());
         assert_eq!(handles(&outcome), ["c2"]);
         assert!(outcome.trace[1].message.contains("~1 of 1 tokens"));
         assert_eq!(outcome.bundle.evidence[0].estimate_tokens, Some(1));
@@ -449,14 +518,14 @@ mod tests {
             image_tokens: 0,
             ..TargetModel::default()
         };
-        let outcome = assemble(
+        let outcome = assemble_with(
             vec![image(Tier::Screenshot, "screenshot", "s1", b"jpeg")],
             budget(0),
             zero_target,
         );
         assert!(outcome.bundle.evidence.is_empty());
 
-        let outcome = assemble(
+        let outcome = assemble_with(
             vec![image(Tier::Screenshot, "screenshot", "s2", b"jpeg")],
             budget(1),
             zero_target,
@@ -470,7 +539,7 @@ mod tests {
         whole.estimate_tokens = Some(3);
         let mut cut = text(Tier::Text, "document", "b", &"x".repeat(40)); // 10 tokens, cut to 5
         cut.estimate_tokens = Some(3);
-        let outcome = assemble(vec![whole, cut], budget(7), TargetModel::default());
+        let outcome = assemble_with(vec![whole, cut], budget(7), TargetModel::default());
         assert_eq!(handles(&outcome), ["a", "b"]);
         assert!(
             outcome
@@ -488,7 +557,7 @@ mod tests {
             image(Tier::Screenshot, "screenshot", "none", b""),
             text(Tier::Text, "selected_text", "real", "hello"),
         ];
-        let outcome = assemble(evidence, Budget::default(), TargetModel::default());
+        let outcome = assemble_with(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["real"]);
         assert!(outcome.issues.is_empty());
         assert!(outcome.trace[0].message.contains("dropped 2 empty"));
@@ -502,7 +571,7 @@ mod tests {
             image(Tier::Screenshot, "screenshot", "c", b"jpeg"),
             image(Tier::Screenshot, "screenshot", "d", b"jpeg"),
         ];
-        let outcome = assemble(evidence, Budget::default(), TargetModel::default());
+        let outcome = assemble_with(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["a", "c"]);
         assert!(outcome.trace[0].message.contains("2 duplicate"));
     }
@@ -513,7 +582,7 @@ mod tests {
             text(Tier::Text, "selected_text", "a", &"x".repeat(10_000)),
             image(Tier::Screenshot, "screenshot", "b", b"jpeg"),
         ];
-        let outcome = assemble(evidence, Budget::default(), TargetModel::default());
+        let outcome = assemble_with(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["a", "b"]);
         assert!(outcome.trace[1].message.contains("no token limit"));
     }
@@ -528,7 +597,7 @@ mod tests {
             supports_images: false,
             ..TargetModel::default()
         };
-        let outcome = assemble(evidence, Budget::default(), target);
+        let outcome = assemble_with(evidence, Budget::default(), target);
         assert_eq!(handles(&outcome), ["a"]);
         assert_eq!(outcome.issues.len(), 1);
         assert_eq!(outcome.issues[0].kind, IssueKind::Unsupported);
@@ -541,7 +610,7 @@ mod tests {
             text(Tier::Text, "selected_text", "a", "abcdefgh"), // 2 tokens
             text(Tier::Text, "selected_text", "b", "ijklmnop"), // 2 tokens, no room left
         ];
-        let outcome = assemble(evidence, budget(2), TargetModel::default());
+        let outcome = assemble_with(evidence, budget(2), TargetModel::default());
         assert_eq!(handles(&outcome), ["a"]);
         assert_eq!(outcome.issues.len(), 1);
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
@@ -551,7 +620,7 @@ mod tests {
     #[test]
     fn truncates_text_to_the_remaining_tokens() {
         let evidence = vec![text(Tier::Text, "selected_text", "a", &"x".repeat(40))]; // 10 tokens
-        let outcome = assemble(evidence, budget(5), TargetModel::default());
+        let outcome = assemble_with(evidence, budget(5), TargetModel::default());
         let EvidenceContent::Text(text) = &outcome.bundle.evidence[0].content else {
             panic!("text evidence");
         };
@@ -570,7 +639,7 @@ mod tests {
             text(Tier::Text, "selected_text", "a", "abcdefgh"), // 2 tokens
             text(Tier::Text, "selected_text", "b", &"x".repeat(40)), // 10 tokens, 3 left
         ];
-        let outcome = assemble(evidence, budget(5), TargetModel::default());
+        let outcome = assemble_with(evidence, budget(5), TargetModel::default());
         assert_eq!(handles(&outcome), ["a", "b"]);
         let EvidenceContent::Text(b) = &outcome.bundle.evidence[1].content else {
             panic!("text evidence");
@@ -585,7 +654,7 @@ mod tests {
             text(Tier::Text, "selected_text", "a", "hello"),
             image(Tier::Screenshot, "screenshot", "b", b"jpeg"),
         ];
-        let outcome = assemble(evidence, budget(0), TargetModel::default());
+        let outcome = assemble_with(evidence, budget(0), TargetModel::default());
         assert!(outcome.bundle.evidence.is_empty());
         assert_eq!(outcome.issues.len(), 2);
         assert!(
@@ -602,7 +671,7 @@ mod tests {
             image_tokens: 51,
             ..TargetModel::default()
         };
-        let outcome = assemble(
+        let outcome = assemble_with(
             vec![image(Tier::Screenshot, "screenshot", "shot", b"jpeg")],
             budget(50),
             over,
@@ -614,7 +683,7 @@ mod tests {
             image_tokens: 50,
             ..TargetModel::default()
         };
-        let outcome = assemble(
+        let outcome = assemble_with(
             vec![image(Tier::Screenshot, "screenshot", "shot", b"jpeg")],
             budget(50),
             fits,
@@ -632,7 +701,7 @@ mod tests {
     #[test]
     fn a_mostly_non_latin_text_fits_its_budget() {
         let body = format!("{} abc", "中".repeat(40)); // 41 tokens: 40 + space and three letters
-        let fits = assemble(
+        let fits = assemble_with(
             vec![text(Tier::Text, "selected_text", "a", &body)],
             budget(41),
             TargetModel::default(),
@@ -640,7 +709,7 @@ mod tests {
         assert_eq!(handles(&fits), ["a"]);
         assert!(fits.issues.is_empty());
 
-        let tight = assemble(
+        let tight = assemble_with(
             vec![text(Tier::Text, "selected_text", "a", &body)],
             budget(40),
             TargetModel::default(),
@@ -659,7 +728,7 @@ mod tests {
             text(Tier::Text, "selected_text", "a", &"x".repeat(40)), // 10 tokens; cut to 7
             text(Tier::UiTree, "ui_tree", "b", "日本語のテキスト"),  // 8 tokens; no room left
         ];
-        let outcome = assemble(evidence, budget(7), TargetModel::default());
+        let outcome = assemble_with(evidence, budget(7), TargetModel::default());
         let emitted: u64 = outcome
             .bundle
             .evidence
@@ -679,12 +748,102 @@ mod tests {
 
     #[test]
     fn empty_text_is_dropped_even_with_a_zero_budget() {
-        let outcome = assemble(
+        let outcome = assemble_with(
             vec![text(Tier::Text, "selected_text", "empty-text", "")],
             budget(0),
             TargetModel::default(),
         );
         assert!(outcome.bundle.evidence.is_empty());
         assert!(outcome.trace[0].message.contains("dropped 1 empty"));
+    }
+
+    #[test]
+    fn every_emitted_item_is_stored_under_the_handle_it_carries() {
+        let cache = tweakie_store::api::EvidenceCache::new();
+        let outcome = assemble(
+            vec![
+                text(Tier::Text, "selected_text", "t1", "first"),
+                text(Tier::Text, "selected_text", "t2", "second"),
+            ],
+            Budget::default(),
+            TargetModel::default(),
+            &cache,
+        );
+        for (item, body) in outcome.bundle.evidence.iter().zip(["first", "second"]) {
+            assert_ne!(item.handle.0, "t1", "the producer's handle is replaced");
+            assert_eq!(
+                cache.get(&item.handle).unwrap().content,
+                EvidenceContent::Text(body.into()),
+                "the cache holds the item the bundle names"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_item_expands_to_its_whole_text() {
+        let cache = tweakie_store::api::EvidenceCache::new();
+        let body = "a".repeat(40);
+        let outcome = assemble(
+            vec![text(Tier::Text, "selected_text", "t", &body)],
+            budget(5),
+            TargetModel::default(),
+            &cache,
+        );
+        let emitted = &outcome.bundle.evidence[0];
+        let EvidenceContent::Text(shortened) = &emitted.content else {
+            panic!("the item is text");
+        };
+        assert!(shortened.chars().count() < body.len());
+        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+        assert_eq!(
+            cache.get(&emitted.handle).unwrap().content,
+            EvidenceContent::Text(body),
+            "the cache kept what the bundle had to cut"
+        );
+    }
+
+    #[test]
+    fn a_dropped_item_is_reachable_through_the_handle_its_issue_names() {
+        let cache = tweakie_store::api::EvidenceCache::new();
+        let body = "x".repeat(400);
+        let outcome = assemble(
+            vec![text(Tier::Text, "selected_text", "t", &body)],
+            budget(0),
+            TargetModel::default(),
+            &cache,
+        );
+        assert!(outcome.bundle.evidence.is_empty());
+        let handle = outcome
+            .issues
+            .iter()
+            .flat_map(|issue| issue.message.split_whitespace())
+            .find(|word| word.starts_with("h-"))
+            .expect("the drop note names the handle");
+        assert_eq!(
+            cache.get(&EvidenceHandle(handle.into())).unwrap().content,
+            EvidenceContent::Text(body),
+            "the whole item is still there to expand"
+        );
+    }
+
+    #[test]
+    fn empty_and_duplicate_items_never_take_a_handle() {
+        let cache = tweakie_store::api::EvidenceCache::new();
+        let outcome = assemble(
+            vec![
+                text(Tier::Text, "selected_text", "empty", ""),
+                text(Tier::Text, "selected_text", "a", "same"),
+                text(Tier::Text, "selected_text", "b", "same"),
+            ],
+            Budget::default(),
+            TargetModel::default(),
+            &cache,
+        );
+        assert_eq!(outcome.bundle.evidence.len(), 1);
+        assert!(
+            outcome.bundle.evidence[0].handle.0.ends_with("-1"),
+            "the one surviving item was the cache's first insert: {}",
+            outcome.bundle.evidence[0].handle.0
+        );
     }
 }

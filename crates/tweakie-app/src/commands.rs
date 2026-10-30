@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 use tweakie_agent_bridge::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
 use tweakie_contracts::{Issue, IssueKind};
 use tweakie_driver::{Permission, PermissionState};
-use tweakie_runtime::api::{Cancel, Lane, PanelState, fallback, hunt};
+use tweakie_runtime::api::{Cancel, HuntInput, Lane, PanelState, fallback, hunt};
 
 use crate::settings::{
     ExcludedApp, HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS, looks_like_path,
@@ -94,14 +94,20 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // had rather than an empty bundle (#4).
         let packet = Arc::new(packet);
         let hunting = Arc::clone(&packet);
+        // The ask's full items go here, so its handles can be expanded later in this session
+        // (#4, slice E).
+        let cache = Arc::clone(&state.evidence_cache);
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             hunt(
-                &hunting,
-                clip,
-                &asked,
-                Lane::Quick,
-                supports_images,
-                recording,
+                HuntInput {
+                    packet: &hunting,
+                    clip,
+                    question: &asked,
+                    lane: Lane::Quick,
+                    supports_images,
+                    recording,
+                },
+                cache,
                 hunt_cancel,
             )
         });
@@ -146,6 +152,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             Err(e) => fallback(
                 &packet,
                 Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
+                state.evidence_cache.as_ref(),
             ),
         };
         // A newer submit owns the slot by now if this run was abandoned: its notes and its hunt
@@ -257,6 +264,8 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     // The previous hunt's notes and trace describe a context this conversation no longer has.
     lock(&state.hunt_notes).take();
     lock(&state.hunt_trace).take();
+    // So do its handles: the new conversation's items start a new cache session (#4, slice E).
+    state.evidence_cache.clear();
     lock(&state.session).new_conversation();
     emit_panel(&app);
 }
@@ -301,6 +310,8 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     // A resumed conversation brings its own context; the previous hunt's notes do not apply.
     lock(&state.hunt_notes).take();
     lock(&state.hunt_trace).take();
+    // And its handles are gone with the session that minted them (#4, slice E).
+    state.evidence_cache.clear();
     lock(&state.session).resume(past);
     emit_panel(&app);
     Ok(())

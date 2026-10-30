@@ -4,6 +4,8 @@ use std::time::Duration;
 use tweakie_common::Cancel;
 use tweakie_contracts::{AttentionClip, Budget, Evidence, Issue, ToolManifest};
 
+pub use tweakie_store::api::EvidenceCachePort;
+
 /// Structured one-shot model calls (`tweakie-inference`), for the model leaves.
 pub trait ModelPort: Send + Sync {
     /// The model's answer as JSON matching `schema`.
@@ -72,4 +74,7 @@ pub struct Ports {
     pub model: Arc<dyn ModelPort>,
     pub tools: Arc<dyn ToolRegistryPort>,
     pub recorder: Arc<dyn RecorderPort>,
+    /// Where the assembler stores every full item it emits or drops, keyed by the handle the
+    /// item carries (#4, slice E). `expand` reads it back.
+    pub cache: Arc<dyn EvidenceCachePort>,
 }
