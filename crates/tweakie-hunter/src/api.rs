@@ -37,10 +37,12 @@ impl Hunter {
             &cancel,
         );
         // The seed is not a rung: it is what the Runtime already had, ranked and fitted with the
-        // hunted evidence under the same budget (#4, slice D).
+        // hunted evidence under the same budget (#4, slice D). The hunted items come first: the
+        // assembler's rank is stable within a tier, so the screen this hunt gathered outranks the
+        // seed's older screens when the budget cannot hold them all.
         let seeded = !seed.is_empty();
-        let mut evidence = seed;
-        evidence.extend(execution.evidence);
+        let mut evidence = execution.evidence;
+        evidence.extend(seed);
         let mut outcome = assembler::assemble(evidence, budget, target);
 
         let mut issues = execution.issues;
@@ -79,8 +81,8 @@ mod tests {
 
     use tweakie_contracts::{
         AttentionClip, Budget, CaptureMethod, Confidence, Evidence, EvidenceContent,
-        EvidenceHandle, Provenance, Redaction, RedactionStatus, SideEffect, TargetModel, Tier,
-        ToolManifest, Trust,
+        EvidenceHandle, Image, ImageRegion, Provenance, Redaction, RedactionStatus, SideEffect,
+        TargetModel, Tier, ToolManifest, Trust,
     };
 
     use super::*;
@@ -201,6 +203,87 @@ mod tests {
             out.trace
                 .iter()
                 .any(|event| event.source == "hunter.assembler")
+        );
+    }
+
+    fn shot(handle: &str, jpeg: u8) -> Evidence {
+        Evidence {
+            handle: EvidenceHandle(handle.into()),
+            tier: Tier::Screenshot,
+            content: EvidenceContent::Image(Image {
+                jpeg: vec![jpeg],
+                width: 1,
+                height: 1,
+                display: None,
+                region: ImageRegion::FullDisplay,
+                cursor: None,
+            }),
+            provenance: Provenance {
+                tool: "screenshot".into(),
+                source: None,
+                at: SystemTime::UNIX_EPOCH,
+                method: CaptureMethod::Screenshot,
+                confidence: Confidence::High,
+            },
+            trust: Trust::Untrusted,
+            redaction: Redaction {
+                status: RedactionStatus::None,
+            },
+            cost: Budget::default(),
+            estimate_tokens: None,
+        }
+    }
+
+    /// A registry offering one screenshot tool, for the seed-vs-hunted ordering.
+    struct ScreenTool;
+
+    impl ToolRegistryPort for ScreenTool {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            vec![ToolManifest {
+                name: "screenshot".into(),
+                description: "the screen".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Screenshot,
+                side_effect: SideEffect::ReadsUserState,
+            }]
+        }
+        fn invoke(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<Evidence, ToolFailure> {
+            Ok(shot("h-screen", 3))
+        }
+    }
+
+    #[test]
+    fn the_hunted_screen_outranks_the_seeds_screens() {
+        let request = HuntRequest {
+            seed: vec![shot("h-0-1", 1), shot("h-0-2", 2)],
+            ..HuntRequest::default()
+        };
+        let budget = Budget {
+            tokens: Some(2 * TargetModel::default().image_tokens),
+            ..Budget::default()
+        };
+        let out = hunter(Arc::new(ScreenTool)).hunt(request, budget, Cancel::default());
+        let handles: Vec<&str> = out
+            .bundle
+            .evidence
+            .iter()
+            .map(|item| item.handle.0.as_str())
+            .collect();
+        assert_eq!(handles.len(), 2, "two images fit: {handles:?}");
+        assert!(
+            handles.contains(&"h-screen"),
+            "the screen this hunt gathered survives a tight budget: {handles:?}"
+        );
+        assert_eq!(
+            handles.iter().filter(|h| h.starts_with("h-0-")).count(),
+            1,
+            "one of the seed's older screens is the one dropped: {handles:?}"
         );
     }
 

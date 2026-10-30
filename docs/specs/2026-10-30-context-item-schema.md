@@ -153,13 +153,17 @@ url: https://example.com/paper
 - `ContextBundle::return_tail` — what the user did just after asking — is the last block of
   `<context>`: an `after_asking:` label, its own `<tail trust="untrusted">` fence with the same
   sanitizing as the packet's tails, and its last frame under the image label when the model takes
-  images (the Runtime keeps one image's price unspent while the recorder can produce a tail).
+  images (the Runtime keeps one image's price unspent while the recorder can produce a tail for a
+  model that takes images). A frame with no bytes is not attached and the block says none was
+  sent.
 
 The Runtime runs `Hunter::hunt` on submit (#4, slice D). The captured `ContextPacket` supplies
 two things: its always-on pieces — the sensors' read, the selection, the recent activity, the
 earlier screens and the post tail — travel as `HuntRequest::seed`, because no ladder rung
 produces them and a rung that replaces the screen must not remove them; the current screen is the
-screenshot rung, served by the runtime's packet-backed tool registry. The return tail arrives
+screenshot rung, served by the runtime's packet-backed tool registry. The hunted evidence precedes
+the seed inside a tier (the rank is stable), so a budget too small for every image drops the seed's
+older screens before the screen the ask gathered. The return tail arrives
 after the hunt and is set on `ContextBundle::return_tail`, rendered above as its own block. Every
 item carries the time it was captured — an earlier screen the frame's own time, not the moment the
 bundle was built. `tweakie_hunter::api::v0_bundle` still builds a complete bundle without a

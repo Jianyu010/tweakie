@@ -58,7 +58,7 @@ pub(crate) fn render<'a>(bundle: &'a ContextBundle, images: bool) -> Rendered<'a
     {
         text.push_str(&block);
         text.push('\n');
-        if images && let Some(frame) = tail.frames.last() {
+        if images && let Some(frame) = tail.frames.last().filter(|frame| !frame.jpeg.is_empty()) {
             attached.push((
                 label(attached.len(), Tier::Screenshot),
                 frame.jpeg.as_slice(),
@@ -478,6 +478,29 @@ mod tests {
         assert!(
             text_only.images.is_empty(),
             "a text-only model gets neither the screen nor the tail frame"
+        );
+    }
+
+    #[test]
+    fn a_tail_with_no_frame_bytes_is_not_reported_as_sent() {
+        let mut tail = return_tail("main.rs");
+        tail.frames[0].jpeg.clear();
+        let mut bundle = bundle(vec![text(Some("Safari"), "app: Safari")]);
+        bundle.return_tail = Some(tail);
+        let rendered = render(&bundle, true);
+        assert!(
+            rendered.images.is_empty(),
+            "no empty image block is sent to the provider"
+        );
+        assert!(
+            rendered.text.contains("screens: 1 captured, none sent"),
+            "{}",
+            rendered.text
+        );
+        assert!(
+            !rendered.text.contains("attached"),
+            "the model is not told a frame it never gets is attached: {}",
+            rendered.text
         );
     }
 

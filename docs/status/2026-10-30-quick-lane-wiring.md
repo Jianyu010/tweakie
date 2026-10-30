@@ -5,5 +5,6 @@
   target (the Deep lane is defined with a larger one). The return tail is no longer an item: the
   session sets it on `ContextBundle::return_tail` and the Agent Bridge renders it as its own
   fenced `after_asking:` block, its last frame under the fixed image label. A provider reports
-  `supports_images`, so a text-only model gets no image tier, and the hunt's issues appear as
-  panel notes.
+  `supports_images`, so a text-only model gets no image tier and a text-only hunt keeps the whole
+  token budget; a failed hunt still sends the captured context. The hunt's issues and its plan and
+  executor trace appear as panel notes, and both are cleared with the conversation they describe.

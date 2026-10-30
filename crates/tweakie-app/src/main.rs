@@ -69,6 +69,8 @@ pub struct App {
     pub hunt_cancel: Mutex<Option<(u64, Cancel)>>,
     /// Why the last hunt could not gather what it wanted, shown under the panel's chip.
     pub hunt_notes: Mutex<Vec<String>>,
+    /// What the last hunt's plan and executor decided (#170 rule 12), shown beside the notes.
+    pub hunt_trace: Mutex<Vec<String>>,
     /// Held while the recorder and tray are brought in line with the setting, so overlapping
     /// toggles take turns and the last one decides.
     recorder_control: Mutex<()>,
@@ -220,6 +222,7 @@ impl App {
             .map(|note| format!("{note}. Open the panel from the tray menu instead."))
             .collect();
         notes.extend(lock(&self.hunt_notes).iter().cloned());
+        notes.extend(lock(&self.hunt_trace).iter().cloned());
         notes
     }
 
@@ -389,6 +392,7 @@ pub fn ask(app: AppHandle) {
         // A new ask starts a new conversation: no tail from the previous one carries over.
         state.cancel_tails();
         lock(&state.hunt_notes).clear();
+        lock(&state.hunt_trace).clear();
         // Capture before any Tweakie UI appears, so we see what the user saw. The recent-activity
         // snapshot is a copy of memory, taken first.
         let clip = state
@@ -683,6 +687,7 @@ fn main() {
                 return_tail_cancel: Mutex::new(None),
                 hunt_cancel: Mutex::new(None),
                 hunt_notes: Mutex::new(Vec::new()),
+                hunt_trace: Mutex::new(Vec::new()),
                 recorder_control: Mutex::new(()),
                 hotkey_id: Mutex::new(None),
                 hotkey_note: Mutex::new(None),

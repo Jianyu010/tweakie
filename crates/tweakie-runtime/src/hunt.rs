@@ -37,9 +37,10 @@ pub fn hunt(
 ) -> HuntOutcome {
     let target = lane.target(supports_images);
     let mut budget = lane.budget();
-    if recording {
+    if recording && target.supports_images {
         // The session sets the return tail after the hunt, and the bridge attaches its last
-        // frame; hold one image's worth of the budget so the bundle still fits.
+        // frame; hold one image's worth of the budget so the bundle still fits. A text-only
+        // model is sent no frame, so nothing is held back from its text.
         budget.tokens = budget
             .tokens
             .map(|tokens| tokens.saturating_sub(target.image_tokens));
@@ -62,6 +63,16 @@ pub fn hunt(
         budget,
         cancel,
     )
+}
+
+/// What a failed hunt sends instead: everything the capture had, with the failure noted. A panic
+/// or abort in the hunt must not turn the ask into one with no context at all.
+pub fn fallback(packet: &ContextPacket, issue: Issue) -> HuntOutcome {
+    HuntOutcome {
+        bundle: tweakie_hunter::api::v0_bundle(packet),
+        issues: vec![issue],
+        trace: Vec::new(),
+    }
 }
 
 /// The read-only tools over the captured packet. Only the screen exists today; the catalog
@@ -127,7 +138,12 @@ impl RecorderPort for NoRecorder {
 
 #[cfg(test)]
 mod tests {
-    use tweakie_contracts::{Confidence, EvidenceContent, IssueKind};
+    use std::time::SystemTime;
+
+    use tweakie_contracts::{
+        Confidence, EarlierFrame, EvidenceContent, FocusTarget, Frame, FrameTier, IssueKind,
+        TailKind,
+    };
 
     use super::*;
 
@@ -136,6 +152,51 @@ mod tests {
             app_name: Some("Safari".into()),
             window_title: Some("Paper".into()),
             selected_text: Some("the fold".into()),
+            screenshot_jpeg: Some(vec![9]),
+            ..Default::default()
+        }
+    }
+
+    /// A packet with every always-on image: two earlier screens, the previous turn's tail screen
+    /// and the current one, plus a selection at the capture's cap.
+    fn rich_packet() -> ContextPacket {
+        let at = SystemTime::UNIX_EPOCH;
+        ContextPacket {
+            captured_at: at,
+            app_name: Some("Safari".into()),
+            selected_text: Some("x".repeat(ContextPacket::MAX_SELECTED_TEXT_CHARS)),
+            earlier_frames: vec![
+                EarlierFrame {
+                    at,
+                    display: 1,
+                    label: "before switching".into(),
+                    jpeg: vec![1],
+                },
+                EarlierFrame {
+                    at,
+                    display: 2,
+                    label: "before that".into(),
+                    jpeg: vec![2],
+                },
+            ],
+            post_tail: Some(tweakie_contracts::AttentionTail {
+                kind: TailKind::Post,
+                left_at: at,
+                returned_to: Some(FocusTarget {
+                    app: Some("Xcode".into()),
+                    window_title: Some("main.rs".into()),
+                    element: None,
+                }),
+                frames: vec![Frame {
+                    at,
+                    display: 1,
+                    tier: FrameTier::Tail,
+                    jpeg: vec![3],
+                    cursor_crop: None,
+                }],
+                events: Vec::new(),
+                issues: Vec::new(),
+            }),
             screenshot_jpeg: Some(vec![9]),
             ..Default::default()
         }
@@ -179,6 +240,79 @@ mod tests {
                 .iter()
                 .any(|event| event.source == "hunter.executor"),
             "the executors trail reaches the outcome"
+        );
+    }
+
+    #[test]
+    fn a_recorded_quick_hunt_keeps_the_current_screen() {
+        let out = run(&rich_packet(), true, true);
+        let screens: Vec<&tweakie_contracts::Evidence> = out
+            .bundle
+            .evidence
+            .iter()
+            .filter(|e| matches!(e.content, EvidenceContent::Image(_)))
+            .collect();
+        assert!(
+            screens
+                .iter()
+                .any(|e| e.provenance.source.as_deref() == Some("Current screen")),
+            "the screen the user is on survives a bundle that cannot hold every image: {:?}",
+            screens
+                .iter()
+                .map(|e| e.provenance.source.as_deref())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            screens.len(),
+            3,
+            "the budget drops a seed screen, never the screen the user is on"
+        );
+    }
+
+    #[test]
+    fn a_text_only_hunt_keeps_its_whole_token_budget() {
+        let mut packet = packet();
+        // 40,000 Latin characters, ~10,000 tokens: more than either budget, so the kept length
+        // shows how much the assembler was allowed to spend.
+        packet.recent_activity = Some("a".repeat(40_000));
+        let out = run(&packet, false, true);
+        let activity = out
+            .bundle
+            .evidence
+            .iter()
+            .find(|e| e.provenance.tool == "recorder")
+            .expect("the recent activity survives");
+        let EvidenceContent::Text(text) = &activity.content else {
+            panic!("the activity is text");
+        };
+        assert!(
+            text.chars().count() > 36_000,
+            "a text-only model gets no tail frame, so nothing is held back from its text: kept {}",
+            text.chars().count()
+        );
+    }
+
+    #[test]
+    fn a_failed_hunt_still_sends_the_captured_context() {
+        let out = fallback(
+            &packet(),
+            Issue::new(IssueKind::Failed, "the hunt did not finish"),
+        );
+        assert_eq!(out.issues.len(), 1);
+        assert_eq!(out.issues[0].kind, IssueKind::Failed);
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .any(|e| e.provenance.tool == "sensors"),
+            "the metadata is still sent"
+        );
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .any(|e| matches!(e.content, EvidenceContent::Image(_))),
+            "and the screen"
         );
     }
 

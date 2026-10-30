@@ -244,8 +244,17 @@ pub fn describe_tail(label: &str, tail: &AttentionTail, images: bool) -> Option<
     }
     if !tail.frames.is_empty() {
         let count = tail.frames.len();
-        lines.push(if images {
+        // Only a non-empty last frame is attached; a capture that produced no bytes must not be
+        // reported as sent.
+        let attached = images
+            && tail
+                .frames
+                .last()
+                .is_some_and(|frame| !frame.jpeg.is_empty());
+        lines.push(if attached {
             format!("  screens: {count} captured, the last one is attached")
+        } else if images {
+            format!("  screens: {count} captured, none sent")
         } else {
             format!("  screens: {count} captured, none sent (this model takes text only)")
         });
