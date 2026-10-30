@@ -20,9 +20,8 @@ use crate::{App, PANEL, PANEL_WIDTH, lock};
 
 pub fn emit_panel(app: &AppHandle) {
     let state = app.state::<App>();
-    // Notes before the session lock: `panel_notes` reads the session's run.
-    let notes = state.panel_notes();
-    let snapshot = lock(&state.session).snapshot(notes);
+    // Notes and snapshot under one lock: notes for one run never show under another.
+    let snapshot = state.panel_snapshot();
     let _ = app.emit_to(PANEL, "panel-state", snapshot);
 }
 
@@ -35,8 +34,7 @@ pub fn abort_task(state: &App) {
 /// Debug builds under `TWEAKIE_SMOKE_QUESTION`: log the panel state once an answer ends.
 fn log_smoke(state: &App) {
     if cfg!(debug_assertions) && std::env::var_os("TWEAKIE_SMOKE_QUESTION").is_some() {
-        let notes = state.panel_notes();
-        let shown = lock(&state.session).snapshot(notes);
+        let shown = state.panel_snapshot();
         if !shown.busy {
             eprintln!(
                 "tweakie smoke: {}",
@@ -48,8 +46,7 @@ fn log_smoke(state: &App) {
 
 #[tauri::command]
 pub fn panel_state(state: State<'_, App>) -> PanelState {
-    let notes = state.panel_notes();
-    lock(&state.session).snapshot(notes)
+    state.panel_snapshot()
 }
 
 #[tauri::command]
@@ -172,37 +169,44 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 }
             }
         }
-        // Keyed to this run: if a new conversation or resume got in first, the panel will not
-        // show notes for an ask that is no longer there (#4).
-        *lock(&state.hunt_notes) = Some((
-            run,
-            outcome
-                .issues
-                .iter()
-                .map(|issue| issue.message.clone())
-                .collect(),
-        ));
+        let notes: Vec<String> = outcome
+            .issues
+            .iter()
+            .map(|issue| issue.message.clone())
+            .collect();
         // The trace is the hunt's only upward channel (#170 rule 12): keep what the plan and the
         // executor decided beside the issues.
-        *lock(&state.hunt_trace) = Some((
-            run,
-            outcome
-                .trace
-                .iter()
-                .map(|event| {
-                    let box_name = event
-                        .source
-                        .strip_prefix("hunter.")
-                        .unwrap_or(&event.source);
-                    format!("{box_name}: {}", event.message)
-                })
-                .collect(),
-        ));
+        let trace: Vec<String> = outcome
+            .trace
+            .iter()
+            .map(|event| {
+                let box_name = event
+                    .source
+                    .strip_prefix("hunter.")
+                    .unwrap_or(&event.source);
+                format!("{box_name}: {}", event.message)
+            })
+            .collect();
+        // Keyed to this run, and written only while it is still the panel's: a task preempted by
+        // a new conversation, a resume or a newer submit must not put its notes back over that
+        // one's. The session lock comes first, as in `App::panel_snapshot` (#4).
+        {
+            let session = lock(&state.session);
+            if session.run_id() == run {
+                *lock(&state.hunt_notes) = Some((run, notes));
+                *lock(&state.hunt_trace) = Some((run, trace));
+            }
+        }
         let Some(request) = lock(&state.session).request(run, outcome.bundle) else {
             // The run ended between the slot check and here: its hunt's notes describe an ask
-            // that will never be sent.
-            lock(&state.hunt_notes).take();
-            lock(&state.hunt_trace).take();
+            // that will never be sent. Clear only what this run wrote: a newer ask may already
+            // own the slots.
+            for slot in [&state.hunt_notes, &state.hunt_trace] {
+                let mut slot = lock(slot);
+                if slot.as_ref().is_some_and(|(owner, _)| *owner == run) {
+                    *slot = None;
+                }
+            }
             return;
         };
         emit_panel(&handle);

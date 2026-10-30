@@ -10,10 +10,10 @@ pub trait AgentProvider: Send + Sync {
     fn display_name(&self) -> String;
 
     /// Whether this provider is sent images. The Hunter plans no image tier for a text-only
-    /// model, so the bundle it assembles is what the provider can actually carry (#4).
-    fn supports_images(&self) -> bool {
-        true
-    }
+    /// model, so the bundle it assembles is what the provider can actually carry (#4). Required,
+    /// not defaulted: every provider must state what its renderer does, so a text-only backend
+    /// can never inherit image support by omission.
+    fn supports_images(&self) -> bool;
 
     /// Streams the answer as text chunks, interleaved with progress statuses. Must be called
     /// inside a Tokio runtime. Dropping the stream cancels the request.

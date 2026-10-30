@@ -23,7 +23,9 @@ use tweakie_agent_bridge::api::{AgentChoice, AgentProvider, ProxySettings};
 use tweakie_contracts::AttentionTail;
 use tweakie_driver::{DriverError, HotKeyId, OsDriver};
 use tweakie_recorder::api::Recorder;
-use tweakie_runtime::api::{Cancel, PostTail, Session, Tails, attach_attention, system_proxy};
+use tweakie_runtime::api::{
+    Cancel, PanelState, PostTail, Session, Tails, attach_attention, system_proxy,
+};
 use tweakie_store::api::ConversationStore;
 
 use crate::settings::{ExcludedApp, Settings, resolve_legacy_apps};
@@ -216,17 +218,23 @@ impl App {
         *lock(&self.proxy) = proxy;
     }
 
-    /// Notes shown at the top of the panel. The hunt's notes are shown only while its run is the
-    /// panel's: a task preempted across a new conversation or a resume can still write them, and
-    /// they belong to an ask that is no longer there.
-    ///
-    /// Takes the session lock, so callers must take it *after* this, never around it.
-    pub fn panel_notes(&self) -> Vec<String> {
+    /// The panel's notes and snapshot, taken together under one session lock: the run the notes
+    /// are matched to is the run the snapshot shows, so a new conversation, a resume or a newer
+    /// submit cannot slip between the match and the snapshot. The hunt's notes are shown only
+    /// while its run is the panel's: a task preempted across one of those moves can still write
+    /// them, and they belong to an ask that is no longer there.
+    pub fn panel_snapshot(&self) -> PanelState {
+        let session = lock(&self.session);
+        session.snapshot(self.panel_notes_for(session.run_id()))
+    }
+
+    /// Notes shown at the top of the panel for run `run`. Reads the hunt slots without locking
+    /// the session, so [`Self::panel_snapshot`] can call it while holding that lock.
+    fn panel_notes_for(&self, run: u64) -> Vec<String> {
         let mut notes: Vec<String> = lock(&self.hotkey_note)
             .iter()
             .map(|note| format!("{note}. Open the panel from the tray menu instead."))
             .collect();
-        let run = { lock(&self.session).run_id() };
         for slot in [&self.hunt_notes, &self.hunt_trace] {
             if let Some((_, lines)) = lock(slot).as_ref().filter(|(owner, _)| *owner == run) {
                 notes.extend(lines.iter().cloned());
