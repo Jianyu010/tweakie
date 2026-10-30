@@ -235,6 +235,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             }
             emit_panel(&handle);
         }
+        let change = lock(&state.policy_change);
         let finished = lock(&state.session).finish(run);
         if let Some(mut conversation) = finished {
             conversation.allowed_apps = Some(current_allowlist(&state));
@@ -244,6 +245,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             emit_panel(&handle);
             log_smoke(&state);
         }
+        drop(change);
     });
     abort_task(&state);
     *lock(&state.task) = Some(task);
@@ -327,6 +329,7 @@ fn same_allowlist(saved: Option<&[String]>, current: &[AllowedApp]) -> bool {
 
 #[tauri::command]
 pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), String> {
+    let _change = lock(&state.policy_change);
     let past = lock(&state.store)
         .conversations()
         .iter()
@@ -670,6 +673,7 @@ pub fn set_allowed_apps(
     state: State<'_, App>,
     apps: Vec<AllowedApp>,
 ) -> Result<AllowedAppsState, String> {
+    let _change = lock(&state.policy_change);
     let apps = normalize_allowed_apps(apps)?;
     let before = {
         let mut settings = lock(&state.settings);
@@ -681,7 +685,7 @@ pub fn set_allowed_apps(
         lock(&state.settings).allowed_apps = before;
         return Err(e);
     }
-    state.apply_allowed_apps();
+    state.apply_allowed_apps_locked();
     let apps = lock(&state.settings).allowed_apps.clone();
     Ok(AllowedAppsState {
         stale_apps: stale_apps(&apps),

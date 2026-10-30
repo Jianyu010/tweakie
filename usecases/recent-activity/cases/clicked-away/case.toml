@@ -12,6 +12,7 @@ notes = "The stray click is Finder brought to the front until the driver can pos
 
 [setup]
 recent_activity = true
+allow = ["com.apple.Preview", "com.apple.finder"]
 
 [[steps]]
 open = { app = "Preview", file = "../../../read-screen/fixtures/picture.png" }

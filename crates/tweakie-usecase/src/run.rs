@@ -63,6 +63,15 @@ pub fn attempt(
             Metrics::default(),
         );
     }
+    if case.file.setup.allow.is_empty() {
+        return failed(
+            repeat,
+            "FAIL",
+            Some("setup.allow must list the stable app ids this case may capture".into()),
+            Metrics::default(),
+        );
+    }
+    driver.set_allowed_apps(case.file.setup.allow.clone());
     // A neutral name: the path shows up in the captured context (the document path, window
     // titles), and naming the case there would hint at the answer.
     static ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -484,7 +493,7 @@ mod tests {
             Ok(FocusedApp {
                 window_title: Some(format!("{app} window")),
                 name: Some(app.clone()),
-                id: Some(format!("com.test.{app}")),
+                id: Some(format!("com.apple.{app}")),
                 pid: Some(7),
                 ..Default::default()
             })
@@ -551,7 +560,10 @@ mod tests {
             .unwrap();
         let mac = Arc::new(FakeMac::default());
         let policy = CapturePolicy::default();
-        policy.set(vec!["com.test.textedit".into(), "com.test.preview".into()]);
+        policy.set(vec![
+            "com.apple.textedit".into(),
+            "com.apple.preview".into(),
+        ]);
         let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), false, policy));
         let agents = Agents {
             answer: None,
@@ -601,6 +613,34 @@ mod tests {
         assert!(front_is("C:/Edge/MSEDGE.EXE", &edge));
         assert!(!front_is("chrome.exe", &edge));
         assert!(!front_is("", &edge));
+    }
+
+    #[test]
+    fn a_case_without_an_allowlist_fails_before_opening_anything() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+        let mut case = crate::tree::load(&root)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id() == "recent-activity/before-switch")
+            .unwrap();
+        case.file.setup.allow.clear();
+        let mac = Arc::new(FakeMac::default());
+        let driver: Arc<dyn OsDriver> =
+            Arc::new(FakeDriver(mac.clone(), false, CapturePolicy::default()));
+        let agents = Agents {
+            answer: None,
+            judge: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let attempt = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
+        assert_eq!(attempt.verdict, "FAIL");
+        assert!(
+            attempt
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("setup.allow"))
+        );
+        assert!(mac.opened.lock().unwrap().is_empty());
     }
 
     #[test]

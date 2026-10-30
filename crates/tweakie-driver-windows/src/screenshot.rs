@@ -76,6 +76,9 @@ pub(crate) fn screenshot(
     request: &ScreenshotRequest,
     excluded: &CapturePolicy,
 ) -> Result<Screenshot> {
+    if !excluded.allows_any() {
+        return Err(os("screenshot", "no apps are allowed".into()));
+    }
     let (monitor, monitor_rect) = screen::monitor_rect(request.display)
         .ok_or_else(|| os("screenshot", "no monitor to capture".into()))?;
 
@@ -1227,10 +1230,17 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_allowlist_returns_no_image() {
+        assert!(screenshot(&ScreenshotRequest::default(), &CapturePolicy::default()).is_err());
+    }
+
+    #[test]
     #[ignore = "captures the screen; needs an interactive desktop session"]
     fn screenshot_live() {
-        let shot = screenshot(&ScreenshotRequest::default(), &CapturePolicy::default())
-            .expect("screenshot");
+        let app = process::focused_app().expect("frontmost app");
+        let policy = CapturePolicy::default();
+        policy.set(vec![app.id.expect("stable app id")]);
+        let shot = screenshot(&ScreenshotRequest::default(), &policy).expect("screenshot");
         println!("{shot:?}");
         assert!(shot.jpeg.starts_with(&[0xFF, 0xD8]));
         assert!(shot.jpeg.ends_with(&[0xFF, 0xD9]));

@@ -17,6 +17,7 @@ switches got a screen, so this case fails on the old selection."""
 
 [setup]
 recent_activity = true
+allow = ["com.apple.TextEdit", "com.apple.Preview"]
 
 [[steps]]
 open = { app = "TextEdit", file = "../../fixtures/grocery-list.txt" }

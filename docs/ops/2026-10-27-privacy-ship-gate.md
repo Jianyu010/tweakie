@@ -62,17 +62,19 @@ cargo test -p tweakie-app
 
 ## Manual Windows run (before a release)
 
-1. `cargo run -p tweakie-probe -- --attention 8` with a window switch and a click: the clip has
-   frames, focus events and a click, and no Tweakie window.
+1. `cargo run -p tweakie-probe -- --attention 8 --allow "C:\\path\\to\\first.exe" --allow "C:\\path\\to\\second.exe"`
+   with a window switch between those two apps and a click: the clip has frames, focus events and
+   a click, and no Tweakie window.
 2. Run `cargo run -p tweakie-probe -- --attention 8 --allow "C:\\path\\to\\allowed.exe"` with an
    unallowed app focused for the whole run (`--allow` takes the executable path and repeats):
    the clip keeps only safe frames, has no event that names the app, and carries the generic
    "excluded" note. Then run one more time with the same allowance: start with the unallowed app
    focused for about 3 s, switch to the allowed app and keep working there. The note is there, the
    printed `event:` lines never name the unallowed app, and nothing from its stretch comes back.
-3. Start `cargo run -p tweakie-probe -- --attention 15`, press Win+L immediately, wait about
-   5 s, unlock: no printed `frame:` or `event:` line falls between the lock and the unlock (each
-   line says how long before the snapshot it happened, and events are not printed past a crash).
+3. Start `cargo run -p tweakie-probe -- --attention 15 --allow "C:\\path\\to\\allowed.exe"`,
+   press Win+L immediately, wait about 5 s, unlock: no printed `frame:` or `event:` line falls
+   between the lock and the unlock (each line says how long before the snapshot it happened, and
+   events are not printed past a crash).
    The probe prints each main-thread step to stderr before it runs; if it dies instead, the last
    `probe:`/`capture:` line names the step (the recording phase, the clip's snapshot or printing,
    one driver call, attaching the clip, the Recorder stop or the packet print) — add it to #149.

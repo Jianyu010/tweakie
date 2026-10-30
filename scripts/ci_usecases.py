@@ -301,8 +301,13 @@ def check_case(c: Case) -> list[str]:
     ):
         out.append(f"{where}: `budget_minutes` must be in (0, {MAX_BUDGET_MINUTES}]")
     setup = d.get("setup", {})
-    if not isinstance(setup, dict) or set(setup) - {"recent_activity"}:
-        out.append(f"{where}: `setup` takes only `recent_activity`")
+    if not isinstance(setup, dict) or set(setup) - {"recent_activity", "allow"}:
+        out.append(f"{where}: `setup` takes only `recent_activity` and `allow`")
+    if isinstance(setup, dict):
+        if "allow" in setup and not nested_ok(setup["allow"], "strs"):
+            out.append(f"{where}: `setup.allow` must be a list of stable app id strings")
+        if c.runnable and not setup.get("allow"):
+            out.append(f"{where}: a runnable case needs `setup.allow` stable app ids")
     for f in d.get("fixtures", []):
         if not (c.path / f).is_file():
             out.append(f"{where}: fixture `{f}` does not exist")

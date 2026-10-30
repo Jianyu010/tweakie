@@ -298,6 +298,11 @@ impl App {
     /// drops the open Session: its packet and replayed turns were captured under the old rules.
     pub fn apply_allowed_apps(&self) {
         let _change = lock(&self.policy_change);
+        self.apply_allowed_apps_locked();
+    }
+
+    /// [`Self::apply_allowed_apps`] with `policy_change` already held by the caller.
+    pub fn apply_allowed_apps_locked(&self) {
         let keys: Vec<String> = lock(&self.settings)
             .allowed_apps
             .iter()
@@ -393,6 +398,7 @@ pub fn ask(app: AppHandle) {
             return;
         }
         // A new ask starts a new conversation: no tail from the previous one carries over.
+        let policy_revision = state.driver.capture_policy_revision();
         state.cancel_tails();
         lock(&state.hunt_notes).take();
         lock(&state.hunt_trace).take();
@@ -412,9 +418,16 @@ pub fn ask(app: AppHandle) {
             attach_attention(&mut context, clip);
         }
         commands::abort_task(&state);
+        // Do not repopulate a Session cleared by Settings with a clip from the old policy.
+        let change = lock(&state.policy_change);
+        if state.driver.capture_policy_revision() != policy_revision {
+            eprintln!("tweakie: app access changed during capture; ask again");
+            return;
+        }
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
         lock(&state.session).reset_with_clip(context, clip.unwrap_or_default());
+        drop(change);
         show_panel(&app);
     });
 }

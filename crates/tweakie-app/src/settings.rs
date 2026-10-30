@@ -22,6 +22,7 @@ pub struct Settings {
     /// the switch.
     pub record_notice_shown: bool,
     /// Apps whose pixels and text may leave the device. Empty denies every app (#177).
+    #[serde(default, deserialize_with = "allowed_apps_from_json")]
     pub allowed_apps: Vec<AllowedApp>,
 }
 
@@ -30,6 +31,7 @@ pub struct Settings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllowedApp {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub label: String,
@@ -39,6 +41,27 @@ impl AllowedApp {
     pub fn key(&self) -> &str {
         &self.id
     }
+}
+
+/// Drops malformed grant entries without discarding the rest of the settings file (#177 F5).
+fn allowed_apps_from_json<'de, D>(deserializer: D) -> Result<Vec<AllowedApp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        App(AllowedApp),
+        Invalid(serde_json::Value),
+    }
+    Ok(Vec::<Entry>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::App(app) => Some(app),
+            Entry::Invalid(_) => None,
+        })
+        .collect())
 }
 
 /// Keep the list and its entries small: the Recorder checks them on every focus poll.
@@ -237,6 +260,17 @@ mod tests {
                 .unwrap();
         assert!(strings.allowed_apps.is_empty());
         assert!(entries.allowed_apps.is_empty());
+    }
+
+    #[test]
+    fn malformed_grants_do_not_reset_the_other_settings() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"agent":"anthropic-api","hotkey":"ctrlOptK","allowedApps":[{"label":"Mail"},{"id":42,"label":"Bank"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+        assert_eq!(settings.hotkey, HotKeyPreset::CtrlOptK);
+        assert!(clean_allowed_apps(settings.allowed_apps).is_empty());
     }
 
     #[test]

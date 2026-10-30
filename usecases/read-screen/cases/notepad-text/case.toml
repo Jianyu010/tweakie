@@ -10,6 +10,7 @@ budget_minutes = 3
 
 [setup]
 recent_activity = false
+allow = ["C:\\Windows\\System32\\notepad.exe"]
 
 [[steps]]
 open = { app = "notepad.exe", file = "../../fixtures/relation.txt" }

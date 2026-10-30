@@ -11,6 +11,7 @@ budget_minutes = 3
 
 [setup]
 recent_activity = true
+allow = ["com.apple.TextEdit", "com.apple.Preview"]
 
 [[steps]]
 open = { app = "TextEdit", file = "../../fixtures/grocery-list.txt" }
