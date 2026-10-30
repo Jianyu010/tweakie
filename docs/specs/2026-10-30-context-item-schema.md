@@ -1,11 +1,12 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slices A–B); implemented in `tweakie-contracts::evidence`,
-  `tweakie_hunter::api::v0_bundle` and `tweakie-agent-bridge`'s renderer (#12).
+- Status: Proposed (issue #170, slices A–D); implemented in `tweakie-contracts::evidence`,
+  `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan and executor, the runtime's hunt and
+  `tweakie-agent-bridge`'s renderer (#12, #4).
 - Date: 2026-10-30
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
-- Implements: #12. The executor, the diff, the evidence cache and evaluation's compiled modes are
-  later slices of #4.
+- Implements: #12 and the executor half of #4. The diff, the evidence cache, the ask wiring and
+  evaluation's compiled modes are later slices of #4.
 
 ## 1. What an item is
 
@@ -53,6 +54,22 @@ The ladder, most preferred first. The enum's declaration order is the rank order
 The ladder is an **ordering here, not a fallback**: choosing which tier to try, and what to try
 when one is empty or unsupported, belongs to the executor in #4 (#170 principle 3). A missing or
 empty tier does not silently become the next one; the executor records an `Issue`.
+
+The Quick lane's plan is deterministic until the Strategist exists (#53): one step per tier the
+catalog provides, most preferred first. A step carries the tier its tool declared in
+`ToolManifest::tier`, so the plan never guesses one from a tool's name. The executor walks the
+steps in order and stops at the first one that yields content it is sure of (medium or high
+confidence); a low-confidence item is kept *and* the next rung is tried. An empty, unsupported or
+failed rung is left behind with a `Downgraded` note next to the tool's own issue, which keeps its
+kind (a denied permission still reaches the user); the note is written only once the next rung
+actually runs, so a budget that stops the walk does not also promise a tier it never tries. A
+tool's cost and actions are debited even when its item is not kept: an empty read, an image too
+large to keep or a failed call that reports its spend still spent them. An exhausted budget — time, tokens, cost or
+actions — stops the walk and gives every untried tier an `OverBudget` note; cancellation stops it
+with a `Cancelled` note. An image whose real price is above what is left is not kept, and the
+walk goes on, because the assembler cannot truncate an image. The plan never schedules a tool
+that mutates the user's state (spec §6 rule 7). The assembler then ranks, dedupes and fits the
+kept evidence to the budget.
 
 ## 3. Trust and redaction
 
@@ -133,12 +150,25 @@ url: https://example.com/paper
   cannot close the fence either. Its single-line fields (app, window title, document, URL) are
   flattened to one line when the description is built, so a title cannot forge a second metadata
   line inside that fence.
+- `ContextBundle::return_tail` — what the user did just after asking — is the last block of
+  `<context>`: an `after_asking:` label, its own `<tail trust="untrusted">` fence with the same
+  sanitizing as the packet's tails, and its last frame under the image label when the model takes
+  images (the Runtime keeps one image's price unspent while the recorder can produce a tail for a
+  model that takes images). A frame with no bytes is not attached and the block says none was
+  sent.
 
-Until the executor exists (#4), `tweakie_hunter::api::v0_bundle` wraps the captured
-`ContextPacket` into this shape: the sensors' read, the selection, the recent activity, the
-earlier and current screens, and both tails (each as a text item plus its last frame). Every item
-carries the time it was captured — an earlier screen the frame's own time, not the moment the
-bundle was built.
+The Runtime runs `Hunter::hunt` on submit (#4, slice D). The captured `ContextPacket` supplies
+two things: its always-on pieces — the sensors' read, the selection, the recent activity, the
+earlier screens and the post tail — travel as `HuntRequest::seed`, because no ladder rung
+produces them and a rung that replaces the screen must not remove them; the current screen is the
+screenshot rung, served by the runtime's packet-backed tool registry. The hunted evidence precedes
+the seed inside a tier and the seed's screens are ordered newest first (the rank is stable), so a
+budget too small for every image drops the oldest screens before the one the ask gathered. The
+return tail arrives
+after the hunt and is set on `ContextBundle::return_tail`, rendered above as its own block. Every
+item carries the time it was captured — an earlier screen the frame's own time, not the moment the
+bundle was built. `tweakie_hunter::api::v0_bundle` still builds a complete bundle without a
+Hunter (the use-case runner and tests).
 
 ## 6. Serialization
 
@@ -175,6 +205,5 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
 
 ## 8. Not in this spec
 
-- The executor's downgrade verdicts and their `IssueKind::Downgraded` notes (#4, slice C).
 - The `evidence_cache`, handle minting and `IssueKind::Expired` (slice E, #4).
 - The cross-turn diff (slice F, #4).

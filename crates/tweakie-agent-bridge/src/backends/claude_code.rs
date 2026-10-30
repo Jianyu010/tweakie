@@ -291,6 +291,12 @@ impl AgentProvider for ClaudeCodeProvider {
         }
     }
 
+    /// The CLI's stream-json input always carries image blocks, and this choice has no
+    /// text-only switch in Settings; `input_line` renders with images unconditionally.
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let mut args = Self::arguments();
         if let Some(model) = self.endpoint.as_ref().and_then(|e| e.model.clone()) {
@@ -540,6 +546,18 @@ mod tests {
     #[test]
     fn non_json_ignored() {
         assert_eq!(parse("not json"), None);
+    }
+
+    #[test]
+    fn the_cli_reports_image_support() {
+        // `input_line` always sends image blocks and Settings hides the switch for this choice,
+        // so the hunt must plan its image tiers.
+        let provider = ClaudeCodeProvider {
+            executable: PathBuf::from("claude"),
+            system_proxy: ProxySettings::default(),
+            endpoint: None,
+        };
+        assert!(provider.supports_images());
     }
 
     fn request(question: &str, bundle: ContextBundle) -> AskRequest {

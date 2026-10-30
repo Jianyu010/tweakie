@@ -76,8 +76,8 @@ L0 SHARED       ┌ contracts (boundary data types) ┐ ┌ common (errors, ids,
 | Sub-module | Owns | Never does |
 |---|---|---|
 | Attention | `AttentionClip` → `AttentionReport`: ranked focus hypotheses and the referent of "this". Local heuristics first (dwell per window and region, last meaningful interaction); a vision model only when they are ambiguous. | Choose tools. |
-| Strategist | `AttentionReport` + question → `HuntPlan`: a small DAG of catalog steps, each with a reason, a budget and a stop rule. | Run anything. The plan is data, validated against the catalog and Guard. |
-| Executor | Runs the plan's steps in parallel with timeouts and returns `Evidence[]`; replans at most a bounded number of rounds (default 1). | Call action engines. Hunter does not depend on that crate. |
+| Strategist | `AttentionReport` + question → `HuntPlan`: a small DAG of catalog steps, each with a reason, a budget and a stop rule. Until the model-backed planner lands (#53), the Quick lane's plan is deterministic: one step per tier the catalog provides, in ladder order, each carrying the tier its manifest declares. | Run anything. The plan is data, validated against the catalog and Guard. |
+| Executor | Runs the plan's steps in order (a fallback ladder cannot run its rungs in parallel) with timeouts and returns `Evidence[]`; replans at most a bounded number of rounds (default 1, later). Stops at the first tier it is sure of, keeps a low-confidence item and tries the next rung, and records `Downgraded`, `OverBudget` and `Cancelled` for every rung it could not use (`2026-10-30-context-item-schema.md` §2). | Call action engines. Hunter does not depend on that crate. |
 | Assembler | Ranks, dedupes, compresses to budget, redacts and trust-tags evidence into a `ContextBundle` with drill-down handles. It ranks by the item's declared `tier` and never guesses one; which tier to try, and what to try after an empty or unsupported one, is the Executor's decision. Untrusted text is fenced as data (`2026-10-30-context-item-schema.md`). | Talk to the agent. |
 
 ### L3 Agent Bridge
@@ -154,7 +154,9 @@ Tweaker::confirm(ticket: ConfirmTicket) -> ActionOutcome
 ```
 
 The **contracts** crate (L0) holds only the types that cross a boundary: `AttentionClip`,
-`AttentionReport`, `HuntPlan`, `ToolManifest`, `Evidence` (handle, `Tier`, content, provenance
+`AttentionReport`, `HuntPlan`/`HuntStep` (a step names its tool and the `Tier` that tool
+declares), `ToolManifest` (name, input schema, declared `Tier`, side-effect class),
+`Evidence` (handle, `Tier`, content, provenance
 with `CaptureMethod` and `Confidence`, `Trust`, `Redaction`, cost, token estimate), `ContextBundle`,
 `ActionRequest`, `ActionOutcome`, `Budget`, `TargetModel` (image capability and per-image token
 estimate), `Issue` and `TraceEvent`. The evidence item's schema is
@@ -189,14 +191,15 @@ ActionOutcome::NeedsConfirmation(ticket)
    Quick lane (about 1–2 s) and the Deep lane it adds no wait. The hunt does not wait for a return
    tail and Attention is not re-run: the Runtime sets the tail as the bundle's `return_tail`, and
    the Agent Bridge renders it as its own labelled block, "where the user went after asking" (the
-   focus target as text plus the tail's last frame), fenced as untrusted data (§6 rule 10) and
-   counted against the bundle's budget.
+   focus target as text plus the tail's last frame), fenced as untrusted data (§6 rule 10). The
+   Runtime holds one image's price back from the hunt's budget so the frame still fits; the
+   block's text (at most eight one-line events) is bounded and appended after the fit.
 
-   > Until the Hunter path is wired, the Runtime wraps the captured `ContextPacket` into a
-   > `ContextBundle` (`tweakie_hunter::api::v0_bundle`, #12) once the tails are attached, and the
-   > provider renders that bundle; the two tails are items of it for now and move to
-   > `ContextBundle::return_tail` with the wiring (#4). There is no hunt to overlap yet, so today
-   > the app spends the grace before `provider.ask` instead of hiding it.
+   > The Runtime starts the hunt beside the grace (#4, slice D): the packet captured before any
+   > Tweakie UI is the hunt's seed (metadata, selection, recent activity, earlier screens, the
+   > post tail) and its current screen is the screenshot rung, so `hunter::api::hunt` returns the
+   > bundle while the tail settles. The provider renders it with the return tail as its own
+   > block; `v0_bundle` remains for callers with no Hunter (the use-case runner).
 5. While the answer streams, `ToolCall` events are routed: `context.*` to Hunter, `act` to
    Tweaker, each with what is left of the session budget.
 6. On `Done` the Runtime saves the turn (question, answer, text description of the context; never
@@ -225,9 +228,11 @@ ActionOutcome::NeedsConfirmation(ticket)
 6. **Reading and acting are different types.** `HuntTool` and `ActionEngine` are separate traits
    in separate crates, and Hunter cannot depend on engines: the read-only property of hunting is
    structural.
-7. **Every manifest declares a side-effect class**: `Pure`, `ReadsUserState`,
-   `MutatesShadowView` or `Mutates`. Hunter may use up to `MutatesShadowView`: it may scroll a
-   copy of a document in a hidden window or headless browser, never the user's own window.
+7. **Every manifest declares a side-effect class and the tier it provides**: `Pure`,
+   `ReadsUserState`, `MutatesShadowView` or `Mutates`, and one `Tier` so the plan can put the
+   tool on the ladder without guessing from its name. Hunter may use up to `MutatesShadowView`:
+   it may scroll a copy of a document in a hidden window or headless browser, never the user's own
+   window.
 8. **Partial results plus issues, never a hard failure.** Every stage returns what it has and an
    `Issue` for what it lacks (today's `captureIssues`, generalised).
 9. **Budgets and cancellation flow down.** Every facade call takes a `Budget` (time, tokens, cost,

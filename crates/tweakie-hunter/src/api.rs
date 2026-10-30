@@ -1,14 +1,19 @@
 //! The facade: everything other crates may use from `tweakie-hunter`.
 
 use tweakie_common::Cancel;
-use tweakie_contracts::{Budget, EvidenceHandle, HuntOutcome, HuntRequest, Issue};
+use tweakie_contracts::{Budget, EvidenceHandle, HuntOutcome, HuntRequest, Issue, IssueKind};
+
+use crate::assembler;
+use crate::executor;
+use crate::plan;
 
 pub use crate::attention::{MAX_FRAMES, Visit, visits};
-pub use crate::ports::{ModelPort, Ports, RecorderPort, ToolRegistryPort};
+pub use crate::ports::{ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort};
 pub use crate::v0::bundle_from_packet as v0_bundle;
+pub use crate::v0::screen_from_packet as v0_screen;
+pub use crate::v0::seed_from_packet as v0_seed;
 
 pub struct Hunter {
-    #[expect(dead_code, reason = "read once the stages are built (#53)")]
     ports: Ports,
 }
 
@@ -17,14 +22,52 @@ impl Hunter {
         Self { ports }
     }
 
-    /// Attention → Strategist → Executor → Assembler. Not built: an empty outcome with an
-    /// `Unsupported` issue.
+    /// Attention → Strategist → Executor → Assembler. There is no Strategist yet (#53): the plan
+    /// is the deterministic ladder over the catalog (#4, slice C). The executor gathers what it
+    /// can and explains what it could not; the assembler ranks, dedupes and fits the budget.
     pub fn hunt(&self, request: HuntRequest, budget: Budget, cancel: Cancel) -> HuntOutcome {
-        let _ = (request, budget, cancel);
-        HuntOutcome::issue(Issue::unsupported("hunter.hunt"))
+        let HuntRequest { target, seed, .. } = request;
+        let catalog = self.ports.tools.catalog();
+        let planned = plan::build(&catalog, target);
+        let execution = executor::run(
+            &planned.plan,
+            self.ports.tools.as_ref(),
+            target,
+            budget,
+            &cancel,
+        );
+        // The seed is not a rung: it is what the Runtime already had, ranked and fitted with the
+        // hunted evidence under the same budget (#4, slice D). The hunted items come first: the
+        // assembler's rank is stable within a tier, so the screen this hunt gathered outranks the
+        // seed's older screens when the budget cannot hold them all.
+        let seeded = !seed.is_empty();
+        let mut evidence = execution.evidence;
+        evidence.extend(seed);
+        let mut outcome = assembler::assemble(evidence, budget, target);
+
+        let mut issues = execution.issues;
+        if planned.plan.steps.is_empty() && !seeded {
+            // Either nothing is installed, or what is installed cannot serve this target (only
+            // image tools for a text-only model, only mutating tools). The trace says which. A
+            // seed means the bundle still has context, so a missing rung is not an error.
+            let message = if catalog.is_empty() {
+                "no hunt tool in the catalog provides any tier of the ladder"
+            } else {
+                "no tier of the ladder is usable with this catalog and target model"
+            };
+            issues.insert(0, Issue::new(IssueKind::Unsupported, message));
+        }
+        issues.extend(outcome.issues);
+        outcome.issues = issues;
+
+        let mut trace = planned.trace;
+        trace.extend(execution.trace);
+        trace.extend(outcome.trace);
+        outcome.trace = trace;
+        outcome
     }
 
-    /// More of one piece of evidence, for `context.expand`. Not built.
+    /// More of one piece of evidence, for `context.expand`. Not built (slice E, #4).
     pub fn expand(&self, handle: EvidenceHandle, budget: Budget) -> HuntOutcome {
         let _ = (handle, budget);
         HuntOutcome::issue(Issue::unsupported("hunter.expand"))
@@ -34,13 +77,17 @@ impl Hunter {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
-    use tweakie_contracts::{AttentionClip, Evidence, ToolManifest};
+    use tweakie_contracts::{
+        AttentionClip, Budget, CaptureMethod, Confidence, Evidence, EvidenceContent,
+        EvidenceHandle, Image, ImageRegion, Provenance, Redaction, RedactionStatus, SideEffect,
+        TargetModel, Tier, ToolManifest, Trust,
+    };
 
     use super::*;
 
-    /// Fake L2s (spec §6 rule 13).
+    /// Fake L2s (spec §6 rule 13): no catalog, every tool call unsupported.
     struct Fake;
 
     impl ModelPort for Fake {
@@ -58,8 +105,14 @@ mod tests {
         fn catalog(&self) -> Vec<ToolManifest> {
             vec![]
         }
-        fn invoke(&self, _: &str, _: &serde_json::Value, _: Budget) -> Result<Evidence, Issue> {
-            Err(Issue::unsupported("fake.invoke"))
+        fn invoke(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<Evidence, ToolFailure> {
+            Err(Issue::unsupported("fake.invoke").into())
         }
     }
 
@@ -69,21 +122,267 @@ mod tests {
         }
     }
 
-    fn hunter() -> Hunter {
+    fn hunter(tools: Arc<dyn ToolRegistryPort>) -> Hunter {
         let fake = Arc::new(Fake);
         Hunter::new(Ports {
             model: fake.clone(),
-            tools: fake.clone(),
+            tools,
             recorder: fake,
         })
     }
 
+    fn tree_manifest() -> ToolManifest {
+        ToolManifest {
+            name: "ui_tree".into(),
+            description: "the accessibility tree".into(),
+            input_schema: serde_json::json!({}),
+            tier: Tier::UiTree,
+            side_effect: SideEffect::ReadsUserState,
+        }
+    }
+
+    /// A registry with one UI-tree tool that returns `answer`.
+    struct OneTool {
+        answer: Result<Evidence, ToolFailure>,
+    }
+
+    impl ToolRegistryPort for OneTool {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            vec![tree_manifest()]
+        }
+        fn invoke(
+            &self,
+            tool: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<Evidence, ToolFailure> {
+            assert_eq!(tool, "ui_tree");
+            self.answer.clone()
+        }
+    }
+
+    fn tree() -> Evidence {
+        Evidence {
+            handle: EvidenceHandle("h-1".into()),
+            tier: Tier::UiTree,
+            content: EvidenceContent::Text("Window \"Notepad\"\n".into()),
+            provenance: Provenance {
+                tool: "ui_tree".into(),
+                source: Some("Notepad".into()),
+                at: SystemTime::UNIX_EPOCH,
+                method: CaptureMethod::UiTree,
+                confidence: Confidence::High,
+            },
+            trust: Trust::Untrusted,
+            redaction: Redaction {
+                status: RedactionStatus::None,
+            },
+            cost: Budget::default(),
+            estimate_tokens: None,
+        }
+    }
+
     #[test]
-    fn hunt_and_expand_are_unsupported_notes() {
-        let h = hunter();
+    fn hunt_assembles_the_executors_evidence() {
+        let h = hunter(Arc::new(OneTool { answer: Ok(tree()) }));
+        let out = h.hunt(HuntRequest::default(), Budget::default(), Cancel::default());
+        assert_eq!(out.bundle.evidence.len(), 1);
+        assert_eq!(out.bundle.evidence[0].handle, EvidenceHandle("h-1".into()));
+        assert!(out.issues.is_empty(), "{:?}", out.issues);
+        assert!(
+            out.bundle.return_tail.is_none(),
+            "the runtime sets the tail"
+        );
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.source == "hunter.executor")
+        );
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.source == "hunter.assembler")
+        );
+    }
+
+    fn shot(handle: &str, jpeg: u8) -> Evidence {
+        Evidence {
+            handle: EvidenceHandle(handle.into()),
+            tier: Tier::Screenshot,
+            content: EvidenceContent::Image(Image {
+                jpeg: vec![jpeg],
+                width: 1,
+                height: 1,
+                display: None,
+                region: ImageRegion::FullDisplay,
+                cursor: None,
+            }),
+            provenance: Provenance {
+                tool: "screenshot".into(),
+                source: None,
+                at: SystemTime::UNIX_EPOCH,
+                method: CaptureMethod::Screenshot,
+                confidence: Confidence::High,
+            },
+            trust: Trust::Untrusted,
+            redaction: Redaction {
+                status: RedactionStatus::None,
+            },
+            cost: Budget::default(),
+            estimate_tokens: None,
+        }
+    }
+
+    /// A registry offering one screenshot tool, for the seed-vs-hunted ordering.
+    struct ScreenTool;
+
+    impl ToolRegistryPort for ScreenTool {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            vec![ToolManifest {
+                name: "screenshot".into(),
+                description: "the screen".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Screenshot,
+                side_effect: SideEffect::ReadsUserState,
+            }]
+        }
+        fn invoke(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<Evidence, ToolFailure> {
+            Ok(shot("h-screen", 3))
+        }
+    }
+
+    #[test]
+    fn the_hunted_screen_outranks_the_seeds_screens() {
+        let request = HuntRequest {
+            seed: vec![shot("h-0-1", 1), shot("h-0-2", 2)],
+            ..HuntRequest::default()
+        };
+        let budget = Budget {
+            tokens: Some(2 * TargetModel::default().image_tokens),
+            ..Budget::default()
+        };
+        let out = hunter(Arc::new(ScreenTool)).hunt(request, budget, Cancel::default());
+        let handles: Vec<&str> = out
+            .bundle
+            .evidence
+            .iter()
+            .map(|item| item.handle.0.as_str())
+            .collect();
+        assert_eq!(handles.len(), 2, "two images fit: {handles:?}");
+        assert!(
+            handles.contains(&"h-screen"),
+            "the screen this hunt gathered survives a tight budget: {handles:?}"
+        );
+        assert_eq!(
+            handles.iter().filter(|h| h.starts_with("h-0-")).count(),
+            1,
+            "one of the seed's older screens is the one dropped: {handles:?}"
+        );
+    }
+
+    #[test]
+    fn hunt_explains_a_tier_it_could_not_use() {
+        let h = hunter(Arc::new(OneTool {
+            answer: Err(Issue::new(
+                tweakie_contracts::IssueKind::PermissionDenied,
+                "Accessibility is off",
+            )
+            .into()),
+        }));
         let out = h.hunt(HuntRequest::default(), Budget::default(), Cancel::default());
         assert!(out.bundle.evidence.is_empty());
-        assert_eq!(out.issues, [Issue::unsupported("hunter.hunt")]);
+        assert_eq!(
+            out.issues[0].kind,
+            tweakie_contracts::IssueKind::PermissionDenied,
+            "the tool's own issue survives"
+        );
+    }
+
+    #[test]
+    fn a_catalog_with_no_tier_is_a_noted_unsupported() {
+        let fake = Arc::new(Fake);
+        let h = hunter(fake);
+        let out = h.hunt(HuntRequest::default(), Budget::default(), Cancel::default());
+        assert!(out.bundle.evidence.is_empty());
+        assert_eq!(out.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            out.issues[0]
+                .message
+                .contains("no hunt tool in the catalog provides any tier"),
+            "{:?}",
+            out.issues
+        );
+        assert_eq!(
+            out.trace
+                .iter()
+                .filter(|event| event.source == "hunter.plan")
+                .count(),
+            5,
+            "each rung says why it is absent"
+        );
+    }
+
+    /// A catalog with only an image tool, for a target that takes no images.
+    struct ImageOnly;
+
+    impl ToolRegistryPort for ImageOnly {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            vec![ToolManifest {
+                name: "screenshot".into(),
+                description: "the display".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Screenshot,
+                side_effect: SideEffect::ReadsUserState,
+            }]
+        }
+        fn invoke(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<Evidence, ToolFailure> {
+            panic!("no step must run");
+        }
+    }
+
+    #[test]
+    fn a_text_only_target_is_told_the_catalog_cannot_serve_it() {
+        let h = hunter(Arc::new(ImageOnly));
+        let request = HuntRequest {
+            target: TargetModel {
+                supports_images: false,
+                ..TargetModel::default()
+            },
+            ..HuntRequest::default()
+        };
+        let out = h.hunt(request, Budget::default(), Cancel::default());
+        assert!(out.bundle.evidence.is_empty());
+        assert_eq!(out.issues[0].kind, IssueKind::Unsupported);
+        assert!(
+            out.issues[0]
+                .message
+                .contains("no tier of the ladder is usable with this catalog and target model"),
+            "{:?}",
+            out.issues
+        );
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("the target model takes no images"))
+        );
+    }
+
+    #[test]
+    fn expand_is_still_unsupported() {
+        let h = hunter(Arc::new(Fake));
         let out = h.expand(EvidenceHandle("e1".into()), Budget::default());
         assert_eq!(out.issues, [Issue::unsupported("hunter.expand")]);
     }

@@ -1,14 +1,24 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, TraceEvent};
+use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, Tier, TraceEvent};
 
 /// What the Runtime asks the Hunter for: the question, the clip taken before any Tweakie UI
 /// appeared, and what the model that receives the bundle can take.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HuntRequest {
     pub question: String,
-    pub clip: AttentionClip,
+    /// Shared, not copied: a clip holds the recorder's frames (up to ~15 MB) and the Runtime
+    /// keeps the conversation's clip for the Attention step (#4).
+    pub clip: Arc<AttentionClip>,
     pub target: TargetModel,
+    /// Evidence the Runtime already holds when the hunt starts, which no ladder rung produces:
+    /// the packet's metadata, selection, recent activity, earlier screens and the post tail
+    /// (#4). The assembler ranks and fits it with the hunted evidence under the same budget, so
+    /// a rung that replaces the screen (a UI tree) does not remove what was always sent.
+    #[serde(default)]
+    pub seed: Vec<Evidence>,
 }
 
 /// The model receiving the assembled bundle (#4). The assembler drops tiers the model cannot
@@ -41,6 +51,9 @@ pub struct HuntStep {
     pub id: u32,
     /// A `ToolManifest::name` from the catalog.
     pub tool: String,
+    /// The tier the tool declares, copied from its manifest at planning time (#4, #170
+    /// principle 2). The executor reads it to decide whether to stop or to try the next rung.
+    pub tier: Tier,
     pub args: serde_json::Value,
     pub reason: String,
     /// Steps that must finish first.
@@ -56,9 +69,11 @@ pub struct HuntStep {
 pub struct ContextBundle {
     pub evidence: Vec<Evidence>,
     /// Where the user went right after asking (ADR-0003; `kind` is always `Return`): set by the
-    /// Runtime when the tail settles, after the hunt. The Agent Bridge renders it as its own labelled block, fenced as
-    /// untrusted data like page evidence (spec §6 rule 10): titles, URLs and elements come from
-    /// pages. Only its last frame is sent, counted against the bundle's budget.
+    /// Runtime when the tail settles, after the hunt. The Agent Bridge renders it as its own
+    /// labelled block, fenced as untrusted data like page evidence (spec §6 rule 10): titles,
+    /// URLs and elements come from pages. Only its last frame is sent; the Runtime holds one
+    /// image's price back from the hunt's budget for it, and the block's bounded text is rendered
+    /// after the fit.
     pub return_tail: Option<AttentionTail>,
 }
 

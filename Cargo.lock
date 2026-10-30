@@ -4362,6 +4362,7 @@ name = "tweakie-runtime"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "tweakie-agent-bridge",
  "tweakie-common",
  "tweakie-contracts",
