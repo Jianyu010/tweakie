@@ -238,9 +238,12 @@ all of these hold:
 - the app, window and URL are the same and the capture is at most 120 s later;
 - the previous description was not clipped;
 - the items are untrusted;
+- the lines both descriptions share are still in the same order (a moved block is a change,
+  and the model would read the omitted lines in the previous turn's order);
 - the line diff (added and removed lines only; the unchanged lines are in the previous turn's
-  context in the history) is under 60% of the full description and smaller than the text it
-  replaces.
+  context in the history) is under 60% of the full description and cheaper than the text it
+  replaces, both in the assembler's token estimate (#109) — the budget's basis, so a short
+  string of CJK characters cannot pass for cheaper ASCII.
 
 Otherwise, and for the first turn after a new conversation or a resume, the full text is sent.
 Images are always resent: a model sent no pixels for a turn has nothing to look at. Only the

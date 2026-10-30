@@ -312,7 +312,9 @@ fn settle(evidence: &mut Evidence, charged: u64) {
     };
 }
 
-fn text_tokens(text: &str) -> u64 {
+/// What `text` costs in tokens: the one basis the assembler prices text with (#109), exported so
+/// anything that compares two texts by cost (the runtime's cross-turn diff) uses the same one.
+pub fn text_tokens(text: &str) -> u64 {
     text_quarters(text).div_ceil(QUARTERS_PER_TOKEN)
 }
 

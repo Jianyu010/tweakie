@@ -200,9 +200,10 @@ ActionOutcome::NeedsConfirmation(ticket)
    description-backed text: the session keeps the previous finished turn's description in memory,
    and after the hunt it replaces the metadata and selection items with a line diff when the app,
    window and URL are the same, the capture is at most 120 s later, the previous description was
-   not clipped, and the diff is under 60% of the full text (and smaller than the text it
-   replaces). Images are always resent, and every reset — a new conversation, a resume, a changed
-   view, a long gap — sends the full text. The baseline is never written to disk; the diff item
+   not clipped, the lines both descriptions share are still in the same order, and the diff is
+   under 60% of the full text and cheaper in tokens than the text it replaces (the assembler's
+   estimate, #109). Images are always resent, and every reset — a new conversation, a resume, a
+   changed view, a long gap, a reordered description — sends the full text. The baseline is never written to disk; the diff item
    is cached like any other, so it can be expanded.
 
    > The Runtime starts the hunt beside the grace (#4, slice D): the packet captured before any

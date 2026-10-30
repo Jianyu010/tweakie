@@ -14,13 +14,14 @@ use tweakie_contracts::{
     Budget, CaptureMethod, Confidence, ContextBundle, ContextPacket, Evidence, EvidenceContent,
     EvidenceHandle, Provenance, Redaction, RedactionStatus, Tier, TraceEvent, Trust,
 };
-use tweakie_hunter::api::EvidenceCachePort;
+use tweakie_hunter::api::{EvidenceCachePort, text_tokens};
 
 /// The longest gap between captures that still lets the previous description be the diff base.
 const MAX_GAP: Duration = Duration::from_secs(120);
 
-/// The diff is sent only when it is under this share of the full text, in characters.
-const MAX_DIFF_PERCENT: usize = 60;
+/// The diff is sent only when it is under this share of the full text, in tokens — the basis the
+/// assembler prices text with (#109), so the two comparisons agree with the budget.
+const MAX_DIFF_PERCENT: u64 = 60;
 
 /// The tools whose text is part of the stored history description. The model has the previous
 /// turn's copy in the conversation history, so these are the only items a diff may replace: a UI
@@ -92,11 +93,15 @@ pub(crate) fn apply(
         return Vec::new();
     }
     let full = packet.describe_for_history();
-    let full_chars = full.chars().count();
-    if full_chars == 0 {
+    let full_tokens = text_tokens(&full);
+    if full_tokens == 0 {
         return Vec::new();
     }
-    let body = line_diff(&previous.text, &full);
+    // Lines that moved are not "unchanged": the model reads the omitted lines in the order the
+    // previous turn had them, so a reordered description is sent in full.
+    let Some(body) = line_diff(&previous.text, &full) else {
+        return Vec::new();
+    };
     let text = if body.is_empty() {
         "The context is unchanged from the previous turn; its full text is in that turn's \
          context.\n"
@@ -107,8 +112,8 @@ pub(crate) fn apply(
              are in that turn's context:\n{body}"
         )
     };
-    let diff_chars = text.chars().count();
-    if diff_chars.saturating_mul(100) >= full_chars.saturating_mul(MAX_DIFF_PERCENT) {
+    let diff_tokens = text_tokens(&text);
+    if diff_tokens.saturating_mul(100) >= full_tokens.saturating_mul(MAX_DIFF_PERCENT) {
         return Vec::new();
     }
 
@@ -130,12 +135,13 @@ pub(crate) fn apply(
         return Vec::new();
     }
     // Never grow the bundle: the budget fit already chose the text it sent, and the diff has to
-    // be smaller than what it removes.
-    let replaced_chars: usize = replaced
+    // cost less than what it removes — measured in the tokens the assembler charged, so a short
+    // string of CJK characters cannot pass for a cheaper one than the ASCII it replaces.
+    let replaced_tokens: u64 = replaced
         .iter()
-        .map(|&index| text_chars(&bundle.evidence[index]))
+        .map(|&index| text_tokens_of(&bundle.evidence[index]))
         .sum();
-    if diff_chars >= replaced_chars {
+    if diff_tokens >= replaced_tokens {
         return Vec::new();
     }
 
@@ -175,13 +181,13 @@ pub(crate) fn apply(
         .insert(first.min(bundle.evidence.len()), item);
 
     let at = SystemTime::now();
-    let percent = diff_chars.saturating_mul(100) / full_chars;
+    let percent = diff_tokens.saturating_mul(100) / full_tokens;
     let mut trace = vec![TraceEvent {
         at,
         source: "hunter.diff".into(),
         message: format!(
             "replaced {} description item(s) with a {percent}% diff of the previous turn \
-             (~{diff_chars} of ~{full_chars} characters)",
+             (~{diff_tokens} of ~{full_tokens} tokens)",
             tools.len()
         ),
     }];
@@ -203,36 +209,49 @@ fn is_described(item: &Evidence) -> bool {
         && DESCRIBED_TOOLS.contains(&item.provenance.tool.as_str())
 }
 
-fn text_chars(item: &Evidence) -> usize {
+fn text_tokens_of(item: &Evidence) -> u64 {
     match &item.content {
-        EvidenceContent::Text(text) => text.chars().count(),
+        EvidenceContent::Text(text) => text_tokens(text),
         EvidenceContent::Image(_) => 0,
     }
 }
 
 /// A line-level diff with the unchanged lines left out: `- ` for a line only the previous text
-/// has, `+ ` for a line only this text has. A multiset comparison, so repeated lines are counted;
-/// the description is metadata plus a selection, where order moves rarely.
-fn line_diff(previous: &str, current: &str) -> String {
+/// has, `+ ` for a line only this text has. Lines are matched as a multiset, so repeated lines
+/// are counted, but the matched lines must keep their relative order: the omitted lines are read
+/// back from the previous turn in *its* order, so `None` means "send the full text" — the
+/// description is metadata plus a selection, and a moved block (a reordered list, a paragraph
+/// moved) is a real change that a multiset diff would drop.
+fn line_diff(previous: &str, current: &str) -> Option<String> {
     let mut remaining: HashMap<&str, usize> = HashMap::new();
     for line in previous.lines() {
         *remaining.entry(line).or_default() += 1;
     }
     let mut added = Vec::new();
+    let mut current_common = Vec::new();
     for line in current.lines() {
         match remaining.get_mut(line) {
-            Some(count) if *count > 0 => *count -= 1,
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                current_common.push(line);
+            }
             _ => added.push(line),
         }
     }
+    // What is left unmatched in `previous` is what only it has; the rest is common, in its order.
     let mut removed = Vec::new();
+    let mut previous_common = Vec::new();
     for line in previous.lines() {
-        if let Some(count) = remaining.get_mut(line)
-            && *count > 0
-        {
-            *count -= 1;
-            removed.push(line);
+        match remaining.get_mut(line) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                removed.push(line);
+            }
+            _ => previous_common.push(line),
         }
+    }
+    if current_common != previous_common {
+        return None;
     }
     let mut body = String::new();
     for line in removed {
@@ -245,7 +264,7 @@ fn line_diff(previous: &str, current: &str) -> String {
         body.push_str(line);
         body.push('\n');
     }
-    body
+    Some(body)
 }
 
 #[cfg(test)]
@@ -500,11 +519,75 @@ mod tests {
     fn the_line_diff_keeps_only_what_changed() {
         let previous = "a\nb\nc\n";
         let current = "a\nc\nd\n";
-        let body = line_diff(previous, current);
-        assert_eq!(body, "- b\n+ d\n");
-        assert_eq!(line_diff("same", "same"), "");
+        assert_eq!(line_diff(previous, current).as_deref(), Some("- b\n+ d\n"));
+        assert_eq!(line_diff("same", "same").as_deref(), Some(""));
         // Repeated lines are counted, not collapsed.
-        assert_eq!(line_diff("x\nx", "x"), "- x\n");
-        assert_eq!(line_diff("x", "x\nx"), "+ x\n");
+        assert_eq!(line_diff("x\nx", "x").as_deref(), Some("- x\n"));
+        assert_eq!(line_diff("x", "x\nx").as_deref(), Some("+ x\n"));
+    }
+
+    #[test]
+    fn a_reordered_selection_is_sent_in_full() {
+        // The same lines in another order is a real change; omitting them as "unchanged" would
+        // leave the model reading the previous turn's order from the history.
+        let at = SystemTime::UNIX_EPOCH;
+        let lines: Vec<String> = (1..=30)
+            .map(|line| format!("line {line} of the paper"))
+            .collect();
+        let previous = packet(&lines.join("\n"), at);
+        let mut moved = lines;
+        moved.reverse();
+        let current = packet(&moved.join("\n"), at + Duration::from_secs(10));
+        let mut bundle = v0_bundle(&current);
+        let cache = EvidenceCache::new();
+        let trace = apply(
+            &mut bundle,
+            Some(&DiffBaseline::of(&previous)),
+            &current,
+            &cache,
+            cache.session(),
+        );
+
+        assert!(
+            trace.is_empty(),
+            "no diff when the shared lines moved, got {trace:?}"
+        );
+        assert!(!tools(&bundle).contains(&"diff"));
+        assert!(tools(&bundle).contains(&"sensors"), "the full text is sent");
+        assert_eq!(
+            line_diff("a\nb", "b\na"),
+            None,
+            "moved lines are not an empty diff"
+        );
+    }
+
+    #[test]
+    fn a_cheap_in_characters_diff_is_not_cheaper_in_tokens() {
+        // 300 CJK characters are ~300 tokens; the 800+ ASCII characters they replace are ~200.
+        // The diff wins on characters and loses on tokens, which is what the budget charges.
+        let at = SystemTime::UNIX_EPOCH;
+        let ascii: String = (1..=40)
+            .map(|line| format!("line {line} of the paper"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cjk = "中文测试".repeat(75);
+        let previous = packet(&format!("{cjk}\n{ascii}"), at);
+        let current = packet(&ascii, at + Duration::from_secs(10));
+        let mut bundle = v0_bundle(&current);
+        let cache = EvidenceCache::new();
+        let trace = apply(
+            &mut bundle,
+            Some(&DiffBaseline::of(&previous)),
+            &current,
+            &cache,
+            cache.session(),
+        );
+
+        assert!(
+            trace.is_empty(),
+            "a token-expensive diff is not sent, got {trace:?}"
+        );
+        assert!(!tools(&bundle).contains(&"diff"));
+        assert!(tools(&bundle).contains(&"sensors"), "the full text is sent");
     }
 }
