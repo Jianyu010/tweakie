@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use tweakie_contracts::{
     Budget, CaptureMethod, Confidence, ContextBundle, ContextPacket, Evidence, EvidenceContent,
-    EvidenceHandle, Provenance, Redaction, RedactionStatus, Tier, TraceEvent, Trust,
+    EvidenceHandle, Issue, Provenance, Redaction, RedactionStatus, Tier, TraceEvent, Trust,
 };
 use tweakie_hunter::api::{EvidenceCachePort, text_tokens};
 
@@ -61,14 +61,17 @@ impl DiffBaseline {
 }
 
 /// Replace `bundle`'s description-backed text with a line diff against `previous`, when every
-/// reset rule allows it and the diff is worth sending. Returns the traces to append: a summary
-/// and one note per omitted item. A reset sends the full text and adds nothing.
+/// reset rule allows it and the diff is worth sending. `issues` is the hunt's own list: their
+/// handles name cached items the bundle may not carry, so they count as live. Returns the traces
+/// to append: a summary and one note per omitted item. A reset sends the full text and adds
+/// nothing.
 pub(crate) fn apply(
     bundle: &mut ContextBundle,
     previous: Option<&DiffBaseline>,
     packet: &ContextPacket,
     cache: &dyn EvidenceCachePort,
     session: u64,
+    issues: &[Issue],
 ) -> Vec<TraceEvent> {
     let Some(previous) = previous else {
         return Vec::new();
@@ -174,14 +177,17 @@ pub(crate) fn apply(
         cost: Budget::default(),
         estimate_tokens: None,
     };
-    // The diff is minted after the hunt's assembly, so it must not evict a handle the bundle it
-    // is joining still carries: `insert_keeping` takes the whole bundle as live, and when the
-    // hunt's own assembly filled the cache it refuses and the full text stands. A diff the
-    // session no longer owns is refused too.
+    // The diff is minted after the hunt's assembly, so it must not evict a handle this turn still
+    // advertises: `insert_keeping` takes the items the bundle keeps after the replacement and
+    // every handle an issue names (a dropped or truncated item the model may still expand) as
+    // live, and when the hunt's own assembly filled the cache it refuses and the full text
+    // stands. A diff the session no longer owns is refused too.
     let keep: Vec<EvidenceHandle> = bundle
         .evidence
         .iter()
+        .filter(|item| !is_described(item))
         .map(|item| item.handle.clone())
+        .chain(issues.iter().filter_map(|issue| issue.handle.clone()))
         .collect();
     let Some(handle) = cache.insert_keeping(session, &item, &keep) else {
         return Vec::new();
@@ -310,7 +316,7 @@ fn lcs_len(previous: &str, current: &str) -> usize {
 mod tests {
     use std::time::Duration;
 
-    use tweakie_contracts::{ContextPacket, EvidenceContent};
+    use tweakie_contracts::{ContextPacket, EvidenceContent, IssueKind};
     use tweakie_hunter::api::v0_bundle;
     use tweakie_store::api::EvidenceCache;
 
@@ -365,6 +371,7 @@ mod tests {
             &current,
             &cache,
             cache.session(),
+            &[],
         );
 
         assert_eq!(
@@ -407,6 +414,7 @@ mod tests {
             &current,
             &cache,
             cache.session(),
+            &[],
         );
         assert!(
             bundle
@@ -477,7 +485,14 @@ mod tests {
         ];
         for (name, previous, packet) in cases {
             let mut bundle = v0_bundle(&packet);
-            let trace = apply(&mut bundle, previous.as_ref(), &packet, &cache, session);
+            let trace = apply(
+                &mut bundle,
+                previous.as_ref(),
+                &packet,
+                &cache,
+                session,
+                &[],
+            );
             assert!(
                 trace.is_empty(),
                 "{name}: a reset adds no diff trace, got {trace:?}"
@@ -510,6 +525,7 @@ mod tests {
             &current,
             &cache,
             cache.session(),
+            &[],
         );
         assert!(trace.is_empty());
         assert!(!tools(&bundle).contains(&"diff"));
@@ -533,6 +549,85 @@ mod tests {
         }
     }
 
+    /// A cache that records the handles it was told are live.
+    #[derive(Default)]
+    struct RecordingKeep {
+        inner: EvidenceCache,
+        keep: std::sync::Mutex<Vec<EvidenceHandle>>,
+    }
+
+    impl EvidenceCachePort for RecordingKeep {
+        fn session(&self) -> u64 {
+            self.inner.session()
+        }
+
+        fn insert_all(&self, session: u64, items: &[&Evidence]) -> Vec<Option<EvidenceHandle>> {
+            self.inner.insert_all(session, items)
+        }
+
+        fn insert_keeping(
+            &self,
+            session: u64,
+            evidence: &Evidence,
+            keep: &[EvidenceHandle],
+        ) -> Option<EvidenceHandle> {
+            self.keep
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(keep);
+            self.inner.insert_keeping(session, evidence, keep)
+        }
+
+        fn get(&self, handle: &EvidenceHandle) -> Option<Evidence> {
+            self.inner.get(handle)
+        }
+    }
+
+    #[test]
+    fn the_diff_keeps_the_issue_handles_live_but_not_the_replaced_ones() {
+        let (previous, current) = small_change();
+        let mut bundle = v0_bundle(&current);
+        let replaced: Vec<EvidenceHandle> = bundle
+            .evidence
+            .iter()
+            .filter(|item| is_described(item))
+            .map(|item| item.handle.clone())
+            .collect();
+        let kept: Vec<EvidenceHandle> = bundle
+            .evidence
+            .iter()
+            .filter(|item| !is_described(item))
+            .map(|item| item.handle.clone())
+            .collect();
+        // A dropped item's handle, named by an issue: it is still expandable this turn.
+        let dropped = Issue::new(IssueKind::OverBudget, "dropped")
+            .with_handle(EvidenceHandle("h-9-99".into()));
+
+        let cache = RecordingKeep::default();
+        apply(
+            &mut bundle,
+            Some(&DiffBaseline::of(&previous)),
+            &current,
+            &cache,
+            cache.session(),
+            &[dropped],
+        );
+
+        let keep = cache.keep.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            keep.contains(&EvidenceHandle("h-9-99".into())),
+            "an advertised handle stays live, got {keep:?}"
+        );
+        assert!(
+            kept.iter().all(|handle| keep.contains(handle)),
+            "the items the bundle keeps stay live"
+        );
+        assert!(
+            replaced.iter().all(|handle| !keep.contains(handle)),
+            "the replaced items may give way to the diff"
+        );
+    }
+
     #[test]
     fn a_diff_the_cache_cannot_hold_without_eviction_is_not_sent() {
         let (previous, current) = small_change();
@@ -544,6 +639,7 @@ mod tests {
             &current,
             &cache,
             cache.session(),
+            &[],
         );
         assert!(trace.is_empty(), "no handle that would evict a live one");
         assert!(!tools(&bundle).contains(&"diff"));
@@ -565,6 +661,7 @@ mod tests {
             &second,
             &cache,
             cache.session(),
+            &[],
         );
         assert!(trace.is_empty());
         assert!(!tools(&bundle).contains(&"diff"));
@@ -584,6 +681,7 @@ mod tests {
             &current,
             &cache,
             stale,
+            &[],
         );
         assert!(trace.is_empty(), "no handle that answers None");
         assert!(!tools(&bundle).contains(&"diff"));
@@ -602,6 +700,7 @@ mod tests {
             &packet,
             &cache,
             cache.session(),
+            &[],
         );
         assert_eq!(trace.len(), 3, "it still replaces the two text items");
         let EvidenceContent::Text(text) = &bundle.evidence[0].content else {
@@ -653,6 +752,7 @@ mod tests {
             &current,
             &cache,
             cache.session(),
+            &[],
         );
 
         assert!(
@@ -689,6 +789,7 @@ mod tests {
             &current,
             &cache,
             cache.session(),
+            &[],
         );
 
         assert!(

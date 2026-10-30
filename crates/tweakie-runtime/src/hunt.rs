@@ -99,12 +99,15 @@ pub fn hunt(
     // On a follow-up whose base is still valid, the description-backed text becomes a line diff
     // against the previous turn; images are untouched (#4, slice F). The traces reach the panel
     // notes with the hunt's.
+    // The hunt's issues name handles for items the bundle dropped or truncated; the diff keeps
+    // them live, so expanding one still works after the text became a diff.
     let trace = diff::apply(
         &mut outcome.bundle,
         previous.as_ref(),
         packet,
         diff_cache.as_ref(),
         cache_session,
+        &outcome.issues,
     );
     outcome.trace.extend(trace);
     outcome

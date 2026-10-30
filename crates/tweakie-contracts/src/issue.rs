@@ -2,6 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::evidence::EvidenceHandle;
+
 /// Why part of a result is missing: today's `ContextPacket::capture_issues`, generalised
 /// (spec §6 rule 8). Every stage returns what it has plus an `Issue` for what it lacks; a short
 /// note the user can read, never a hard failure.
@@ -9,6 +11,11 @@ use serde::{Deserialize, Serialize};
 pub struct Issue {
     pub kind: IssueKind,
     pub message: String,
+    /// The item this issue is about, when it is about one: a truncated or dropped item keeps
+    /// the handle it was cached under, so `context.expand` can still return it whole (#4, slice
+    /// E). None for an issue that is not about a cached item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<EvidenceHandle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +42,14 @@ impl Issue {
         Self {
             kind,
             message: message.into(),
+            handle: None,
         }
+    }
+
+    /// The issue is about the item cached under `handle`.
+    pub fn with_handle(mut self, handle: EvidenceHandle) -> Self {
+        self.handle = Some(handle);
+        self
     }
 
     /// `"<operation> is not supported yet"`, the note an unbuilt facade method returns.
@@ -64,6 +78,18 @@ mod tests {
         let issue = Issue::unsupported("hunt");
         assert_eq!(issue.kind, IssueKind::Unsupported);
         assert_eq!(issue.to_string(), "hunt is not supported yet");
+    }
+
+    #[test]
+    fn an_issue_about_an_item_names_its_handle() {
+        let issue = Issue::new(IssueKind::OverBudget, "dropped")
+            .with_handle(EvidenceHandle("h-1-2".into()));
+        let json = serde_json::to_string(&issue).unwrap();
+        assert!(json.contains(r#""handle":"h-1-2""#), "{json}");
+        assert_eq!(serde_json::from_str::<Issue>(&json).unwrap(), issue);
+        // An issue written before the field, or one not about an item, has no handle.
+        let plain: Issue = serde_json::from_str(r#"{"kind":"failed","message":"x"}"#).unwrap();
+        assert_eq!(plain.handle, None);
     }
 
     #[test]

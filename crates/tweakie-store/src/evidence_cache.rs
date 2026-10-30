@@ -196,19 +196,35 @@ impl EvidenceCachePort for EvidenceCache {
         // Evict only entries the bundle no longer carries: the oldest one first, as the ordinary
         // admission does, but never a handle the caller says is live. An empty cache still takes
         // an item larger than the byte cap, as `insert_all` does.
-        while !state.items.is_empty()
-            && (state.items.len().saturating_add(1) > MAX_ITEMS
-                || state.bytes.saturating_add(size) > MAX_BYTES)
-        {
-            let oldest = state
-                .order
-                .iter()
-                .find(|held| !keep.iter().any(|handle| &handle.0 == *held))?
-                .clone();
-            if let Some(evicted) = state.items.remove(&oldest) {
+        //
+        // The candidates are chosen before anything is removed: a refusal must leave the cache
+        // exactly as it found it, or the turn pays for entries it did not get an item from.
+        let mut evictions = Vec::new();
+        let mut items = state.items.len();
+        let mut bytes = state.bytes;
+        if items > 0 {
+            for held in &state.order {
+                if items.saturating_add(1) <= MAX_ITEMS && bytes.saturating_add(size) <= MAX_BYTES {
+                    break;
+                }
+                if keep.iter().any(|handle| &handle.0 == held) {
+                    continue;
+                }
+                if let Some(item) = state.items.get(held) {
+                    items -= 1;
+                    bytes = bytes.saturating_sub(item_bytes(item));
+                    evictions.push(held.clone());
+                }
+            }
+            if items.saturating_add(1) > MAX_ITEMS || bytes.saturating_add(size) > MAX_BYTES {
+                return None;
+            }
+        }
+        for handle in evictions {
+            if let Some(evicted) = state.items.remove(&handle) {
                 state.bytes = state.bytes.saturating_sub(item_bytes(&evicted));
             }
-            if let Some(index) = state.order.iter().position(|held| held == &oldest) {
+            if let Some(index) = state.order.iter().position(|held| held == &handle) {
                 state.order.remove(index);
             }
         }
@@ -501,6 +517,31 @@ mod tests {
             cache.get(assembly[0].as_ref().unwrap()),
             None,
             "with nothing declared live, the oldest entry gave way"
+        );
+    }
+
+    #[test]
+    fn a_refused_insert_keeping_evicts_nothing() {
+        let cache = EvidenceCache::new();
+        // One oversized item admitted whole in the same assembly as two small ones: the cache
+        // is over its byte cap, so a later insert cannot fit even after every live-safe eviction.
+        let huge = text(&"y".repeat(MAX_BYTES + 1));
+        let first = text("first");
+        let second = text("second");
+        let items = [&huge, &first, &second];
+        let handles = cache.insert_all(cache.session(), &items);
+        let huge_handle = handles[0].clone().unwrap();
+        let first_handle = handles[1].clone().unwrap();
+        let keep = [huge_handle, handles[2].clone().unwrap()];
+
+        assert_eq!(
+            cache.insert_keeping(cache.session(), &text("third"), &keep),
+            None,
+            "the keep set leaves no room"
+        );
+        assert!(
+            cache.get(&first_handle).is_some(),
+            "a refused insert must not have evicted the entry it tried to make room with"
         );
     }
 

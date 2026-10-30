@@ -223,14 +223,17 @@ fn fit(
     for (tier, mut evidence) in items {
         let image = matches!(&evidence.content, EvidenceContent::Image(_));
         if image && !target.supports_images {
-            issues.push(Issue::new(
-                IssueKind::Unsupported,
-                format!(
-                    "the target model takes no images; dropped {} ({})",
-                    evidence.handle.0,
-                    tier_label(tier)
-                ),
-            ));
+            issues.push(
+                Issue::new(
+                    IssueKind::Unsupported,
+                    format!(
+                        "the target model takes no images; dropped {} ({})",
+                        evidence.handle.0,
+                        tier_label(tier)
+                    ),
+                )
+                .with_handle(evidence.handle.clone()),
+            );
             continue;
         }
         let estimate = estimate_tokens(&evidence, target);
@@ -254,24 +257,31 @@ fn fit(
             left = Some(available - reduced);
             used += reduced;
             settle(&mut evidence, reduced);
-            issues.push(Issue::new(
-                IssueKind::OverBudget,
-                format!(
-                    "truncated {} from {original} to {shortened} characters to fit the token budget",
-                    evidence.handle.0
-                ),
-            ));
+            issues.push(
+                Issue::new(
+                    IssueKind::OverBudget,
+                    format!(
+                        "truncated {} from {original} to {shortened} characters to fit the token \
+                         budget",
+                        evidence.handle.0
+                    ),
+                )
+                .with_handle(evidence.handle.clone()),
+            );
             kept.push(evidence);
             continue;
         }
-        issues.push(Issue::new(
-            IssueKind::OverBudget,
-            format!(
-                "the token budget is full; dropped {} ({}, ~{estimate} tokens)",
-                evidence.handle.0,
-                tier_label(tier)
-            ),
-        ));
+        issues.push(
+            Issue::new(
+                IssueKind::OverBudget,
+                format!(
+                    "the token budget is full; dropped {} ({}, ~{estimate} tokens)",
+                    evidence.handle.0,
+                    tier_label(tier)
+                ),
+            )
+            .with_handle(evidence.handle.clone()),
+        );
     }
     (kept, issues, used)
 }

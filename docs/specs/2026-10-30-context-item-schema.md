@@ -160,8 +160,10 @@ url: https://example.com/paper
 
 Every item that survives the empty and duplicate checks is stored in the evidence cache in full
 before the fit, and the assembled item carries the handle the cache minted for it. A truncated or
-dropped item's handle appears in the `Issue` that says so, so the agent can ask for the whole item
-through `context.expand` (§7).
+dropped item's handle is the `Issue::handle` of the issue that says so (and is named in its
+message), so the agent can ask for the whole item through `context.expand` (§7), and a later
+insert must keep that entry alive (§7 admission). An issue not about a cached item has no handle;
+the field is omitted when it is empty, so an issue serializes as before.
 
 The Runtime runs `Hunter::hunt` on submit (#4, slice D). The captured `ContextPacket` supplies
 two things: its always-on pieces — the sensors' read, the selection, the recent activity, the
@@ -216,10 +218,12 @@ the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never t
 - **Admission.** One assembly is stored as a batch: the cache evicts older entries to make room
   and never evicts an item of the batch it is storing, so every handle the hunt emits resolves.
   An assembly larger than the cap is admitted whole; the next assembly evicts it in turn.
-  An item minted after the assembly — the cross-turn diff (§8) — is admitted with the bundle's
-  handles declared live (`insert_keeping`): the cache evicts only entries the bundle dropped,
-  and refuses when there are none, so the diff is not sent and the full text stands rather than
-  a handle the turn just emitted answering `context.expand` with `Expired`.
+  An item minted after the assembly — the cross-turn diff (§8) — is admitted through
+  `insert_keeping` with two sets declared live: the handles the bundle keeps after the item
+  replaces its text, and those its issues advertise (`Issue::handle`, §5). The cache evicts only
+  entries in neither set and refuses when there are none, leaving the cache untouched, so the
+  diff is not sent and the full text stands rather than a handle the turn just emitted answering
+  `context.expand` with `Expired`.
 - **Expand.** `Hunter::expand(handle, budget, target)` returns the cached item, re-trimmed to the
   remaining budget by the same fit the hunt used: text may be cut again (with an `OverBudget`
   note), and an image is returned whole or dropped for a text-only target, priced by `TargetModel`.
