@@ -122,6 +122,11 @@ impl EvidenceCachePort for EvidenceCache {
     }
 
     fn insert_all(&self, session: u64, items: &[&Evidence]) -> Vec<Option<EvidenceHandle>> {
+        // An empty assembly makes room for nothing: without this, a cache left over the cap by
+        // an earlier oversized assembly would evict a live item for zero new ones.
+        if items.is_empty() {
+            return Vec::new();
+        }
         let mut state = lock(&self.state);
         if state.session != session {
             return vec![None; items.len()];
@@ -343,6 +348,32 @@ mod tests {
         for handle in &handles {
             assert!(cache.get(handle.as_ref().unwrap()).is_some());
         }
+    }
+
+    #[test]
+    fn an_empty_assembly_evicts_nothing() {
+        let cache = EvidenceCache::new();
+        // A single item over the byte cap is admitted whole, leaving the cache over its cap.
+        let huge = "y".repeat(MAX_BYTES + 1);
+        let kept = put(&cache, &text(&huge));
+        assert!(cache.insert_all(cache.session(), &[]).is_empty());
+        assert!(
+            cache.get(&kept).is_some(),
+            "an empty assembly must not evict a live item"
+        );
+
+        // The same after an item-count oversized assembly.
+        cache.clear();
+        let items: Vec<Evidence> = (0..MAX_ITEMS + 1).map(|n| text(&n.to_string())).collect();
+        let refs: Vec<&Evidence> = items.iter().collect();
+        let handles = cache.insert_all(cache.session(), &refs);
+        assert!(cache.insert_all(cache.session(), &[]).is_empty());
+        assert!(
+            handles
+                .iter()
+                .all(|handle| cache.get(handle.as_ref().unwrap()).is_some()),
+            "the admitted assembly is still whole"
+        );
     }
 
     #[test]
