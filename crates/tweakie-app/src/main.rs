@@ -67,10 +67,11 @@ pub struct App {
     pub return_tail_cancel: Mutex<Option<(u64, Cancel)>>,
     /// The run and token that stop the hunt still running for it (#4).
     pub hunt_cancel: Mutex<Option<(u64, Cancel)>>,
-    /// Why the last hunt could not gather what it wanted, shown under the panel's chip.
-    pub hunt_notes: Mutex<Vec<String>>,
+    /// Why the last hunt could not gather what it wanted, keyed to its run so notes written
+    /// after a new conversation or resume cannot show under another ask.
+    pub hunt_notes: Mutex<Option<(u64, Vec<String>)>>,
     /// What the last hunt's plan and executor decided (#170 rule 12), shown beside the notes.
-    pub hunt_trace: Mutex<Vec<String>>,
+    pub hunt_trace: Mutex<Option<(u64, Vec<String>)>>,
     /// Held while the recorder and tray are brought in line with the setting, so overlapping
     /// toggles take turns and the last one decides.
     recorder_control: Mutex<()>,
@@ -215,14 +216,22 @@ impl App {
         *lock(&self.proxy) = proxy;
     }
 
-    /// Notes shown at the top of the panel.
+    /// Notes shown at the top of the panel. The hunt's notes are shown only while its run is the
+    /// panel's: a task preempted across a new conversation or a resume can still write them, and
+    /// they belong to an ask that is no longer there.
+    ///
+    /// Takes the session lock, so callers must take it *after* this, never around it.
     pub fn panel_notes(&self) -> Vec<String> {
         let mut notes: Vec<String> = lock(&self.hotkey_note)
             .iter()
             .map(|note| format!("{note}. Open the panel from the tray menu instead."))
             .collect();
-        notes.extend(lock(&self.hunt_notes).iter().cloned());
-        notes.extend(lock(&self.hunt_trace).iter().cloned());
+        let run = { lock(&self.session).run_id() };
+        for slot in [&self.hunt_notes, &self.hunt_trace] {
+            if let Some((_, lines)) = lock(slot).as_ref().filter(|(owner, _)| *owner == run) {
+                notes.extend(lines.iter().cloned());
+            }
+        }
         notes
     }
 
@@ -391,8 +400,8 @@ pub fn ask(app: AppHandle) {
         }
         // A new ask starts a new conversation: no tail from the previous one carries over.
         state.cancel_tails();
-        lock(&state.hunt_notes).clear();
-        lock(&state.hunt_trace).clear();
+        lock(&state.hunt_notes).take();
+        lock(&state.hunt_trace).take();
         // Capture before any Tweakie UI appears, so we see what the user saw. The recent-activity
         // snapshot is a copy of memory, taken first.
         let clip = state
@@ -686,8 +695,8 @@ fn main() {
                 post_tail: Mutex::new(None),
                 return_tail_cancel: Mutex::new(None),
                 hunt_cancel: Mutex::new(None),
-                hunt_notes: Mutex::new(Vec::new()),
-                hunt_trace: Mutex::new(Vec::new()),
+                hunt_notes: Mutex::new(None),
+                hunt_trace: Mutex::new(None),
                 recorder_control: Mutex::new(()),
                 hotkey_id: Mutex::new(None),
                 hotkey_note: Mutex::new(None),

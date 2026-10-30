@@ -8,4 +8,7 @@
   fenced `after_asking:` block, its last frame under the fixed image label. A provider reports
   `supports_images`, so a text-only model gets no image tier and a text-only hunt keeps the whole
   token budget; a failed hunt still sends the captured context. The hunt's issues and its plan and
-  executor trace appear as panel notes, and both are cleared with the conversation they describe.
+  executor trace appear as panel notes, keyed to their run and shown only while it is the panel's,
+  and both are cleared with the conversation they describe. The session shares its clip with the
+  hunt (`Arc`) and the packet is copied on the worker, not the command thread, so a full recorder
+  buffer is not copied on the UI thread.

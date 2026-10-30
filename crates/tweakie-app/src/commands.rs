@@ -20,7 +20,9 @@ use crate::{App, PANEL, PANEL_WIDTH, lock};
 
 pub fn emit_panel(app: &AppHandle) {
     let state = app.state::<App>();
-    let snapshot = lock(&state.session).snapshot(state.panel_notes());
+    // Notes before the session lock: `panel_notes` reads the session's run.
+    let notes = state.panel_notes();
+    let snapshot = lock(&state.session).snapshot(notes);
     let _ = app.emit_to(PANEL, "panel-state", snapshot);
 }
 
@@ -33,7 +35,8 @@ pub fn abort_task(state: &App) {
 /// Debug builds under `TWEAKIE_SMOKE_QUESTION`: log the panel state once an answer ends.
 fn log_smoke(state: &App) {
     if cfg!(debug_assertions) && std::env::var_os("TWEAKIE_SMOKE_QUESTION").is_some() {
-        let shown = lock(&state.session).snapshot(state.panel_notes());
+        let notes = state.panel_notes();
+        let shown = lock(&state.session).snapshot(notes);
         if !shown.busy {
             eprintln!(
                 "tweakie smoke: {}",
@@ -45,7 +48,8 @@ fn log_smoke(state: &App) {
 
 #[tauri::command]
 pub fn panel_state(state: State<'_, App>) -> PanelState {
-    lock(&state.session).snapshot(state.panel_notes())
+    let notes = state.panel_notes();
+    lock(&state.session).snapshot(notes)
 }
 
 #[tauri::command]
@@ -59,8 +63,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     state.cancel_return_tail();
     state.refresh_proxy();
     // The hunt's notes and trace belong to this ask.
-    lock(&state.hunt_notes).clear();
-    lock(&state.hunt_trace).clear();
+    lock(&state.hunt_notes).take();
+    lock(&state.hunt_trace).take();
     let Some(provider) = lock(&state.provider).clone() else {
         lock(&state.session).fail(run, AgentError::NotConfigured.to_string());
         return emit_panel(&app);
@@ -78,24 +82,25 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     *lock(&state.return_tail_cancel) = Some((run, tail_cancel.clone()));
     let hunt_cancel = Cancel::default();
     *lock(&state.hunt_cancel) = Some((run, hunt_cancel.clone()));
-    // The hunt reads the packet captured before any Tweakie UI appeared, never the screen again
-    // (invariant 6), so it runs on a blocking worker beside the grace (#4).
-    let (packet, clip) = {
-        let session = lock(&state.session);
-        (session.context().clone(), session.clip().clone())
-    };
-    // Shared with the hunt: if it panics or is aborted, the ask still sends what the capture had
-    // rather than an empty bundle (#4).
-    let packet = Arc::new(packet);
     let asked = question.trim().to_owned();
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let state = handle.state::<App>();
-        let hunting = packet.clone();
+        // The hunt reads the packet captured before any Tweakie UI appeared, never the screen
+        // again (invariant 6), so it runs on a blocking worker beside the grace (#4). The copies
+        // happen here, off the command thread: the packet and clip carry screen frames.
+        let (packet, clip) = {
+            let session = lock(&state.session);
+            (session.context().clone(), session.clip())
+        };
+        // Shared with the hunt: if it panics or is aborted, the ask still sends what the capture
+        // had rather than an empty bundle (#4).
+        let packet = Arc::new(packet);
+        let hunting = Arc::clone(&packet);
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             hunt(
                 &hunting,
-                &clip,
+                clip,
                 &asked,
                 Lane::Quick,
                 supports_images,
@@ -167,29 +172,37 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 }
             }
         }
-        *lock(&state.hunt_notes) = outcome
-            .issues
-            .iter()
-            .map(|issue| issue.message.clone())
-            .collect();
+        // Keyed to this run: if a new conversation or resume got in first, the panel will not
+        // show notes for an ask that is no longer there (#4).
+        *lock(&state.hunt_notes) = Some((
+            run,
+            outcome
+                .issues
+                .iter()
+                .map(|issue| issue.message.clone())
+                .collect(),
+        ));
         // The trace is the hunt's only upward channel (#170 rule 12): keep what the plan and the
         // executor decided beside the issues.
-        *lock(&state.hunt_trace) = outcome
-            .trace
-            .iter()
-            .map(|event| {
-                let box_name = event
-                    .source
-                    .strip_prefix("hunter.")
-                    .unwrap_or(&event.source);
-                format!("{box_name}: {}", event.message)
-            })
-            .collect();
+        *lock(&state.hunt_trace) = Some((
+            run,
+            outcome
+                .trace
+                .iter()
+                .map(|event| {
+                    let box_name = event
+                        .source
+                        .strip_prefix("hunter.")
+                        .unwrap_or(&event.source);
+                    format!("{box_name}: {}", event.message)
+                })
+                .collect(),
+        ));
         let Some(request) = lock(&state.session).request(run, outcome.bundle) else {
             // The run ended between the slot check and here: its hunt's notes describe an ask
             // that will never be sent.
-            lock(&state.hunt_notes).clear();
-            lock(&state.hunt_trace).clear();
+            lock(&state.hunt_notes).take();
+            lock(&state.hunt_trace).take();
             return;
         };
         emit_panel(&handle);
@@ -238,8 +251,8 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
     abort_task(&state);
     // The previous hunt's notes and trace describe a context this conversation no longer has.
-    lock(&state.hunt_notes).clear();
-    lock(&state.hunt_trace).clear();
+    lock(&state.hunt_notes).take();
+    lock(&state.hunt_trace).take();
     lock(&state.session).new_conversation();
     emit_panel(&app);
 }
@@ -282,8 +295,8 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     state.cancel_tails();
     abort_task(&state);
     // A resumed conversation brings its own context; the previous hunt's notes do not apply.
-    lock(&state.hunt_notes).clear();
-    lock(&state.hunt_trace).clear();
+    lock(&state.hunt_notes).take();
+    lock(&state.hunt_trace).take();
     lock(&state.session).resume(past);
     emit_panel(&app);
     Ok(())

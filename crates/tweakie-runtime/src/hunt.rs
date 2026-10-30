@@ -28,7 +28,7 @@ use crate::lanes::Lane;
 /// its price stays unspent while the recorder can produce one.
 pub fn hunt(
     packet: &ContextPacket,
-    clip: &AttentionClip,
+    clip: Arc<AttentionClip>,
     question: &str,
     lane: Lane,
     supports_images: bool,
@@ -56,7 +56,8 @@ pub fn hunt(
     hunter.hunt(
         HuntRequest {
             question: question.into(),
-            clip: clip.clone(),
+            // Moved, not copied: the clip shares the session's frames.
+            clip,
             target,
             seed: v0_seed(packet),
         },
@@ -206,7 +207,7 @@ mod tests {
     fn run(packet: &ContextPacket, supports_images: bool, recording: bool) -> HuntOutcome {
         hunt(
             packet,
-            &AttentionClip::default(),
+            Arc::new(AttentionClip::default()),
             "What is this?",
             Lane::Quick,
             supports_images,

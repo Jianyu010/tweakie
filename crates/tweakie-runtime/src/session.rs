@@ -1,6 +1,8 @@
 //! The ask panel's model: one conversation about the screen captured when the panel opened.
 //! Port of `AskModel` in `AskPanel.swift`, without any UI so it can be tested.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 use tweakie_agent_bridge::api::{AgentOutput, AskRequest};
 use tweakie_contracts::{AttentionClip, AttentionTail, ContextBundle, ContextPacket, TailKind};
@@ -10,8 +12,9 @@ use tweakie_store::api::{Conversation, ConversationTurn};
 pub struct Session {
     context: ContextPacket,
     /// The rolling buffer's clip taken before any Tweakie UI appeared, for the hunt's Attention
-    /// step (#4, slice D). Empty when the recorder was off or the app had none.
-    clip: AttentionClip,
+    /// step (#4, slice D). Empty when the recorder was off or the app had none. Shared, because
+    /// it can hold the recorder's frames (up to ~15 MB) and a submit must not copy them.
+    clip: Arc<AttentionClip>,
     /// What the user did right after asking, once the tail settles. It is not part of the packet:
     /// it becomes `ContextBundle::return_tail` of this turn's request (#4, slice D).
     return_tail: Option<AttentionTail>,
@@ -55,7 +58,7 @@ impl Session {
     /// Opens a new conversation about `context`, keeping the clip the hunt's Attention step reads.
     pub fn reset_with_clip(&mut self, context: ContextPacket, clip: AttentionClip) {
         self.context = context;
-        self.clip = clip;
+        self.clip = Arc::new(clip);
         self.new_conversation();
     }
 
@@ -64,9 +67,16 @@ impl Session {
         &self.context
     }
 
-    /// The clip captured before any Tweakie UI appeared, for `HuntRequest::clip`.
-    pub fn clip(&self) -> &AttentionClip {
-        &self.clip
+    /// The clip captured before any Tweakie UI appeared, for `HuntRequest::clip`. A pointer
+    /// clone: the frames are not copied.
+    pub fn clip(&self) -> Arc<AttentionClip> {
+        Arc::clone(&self.clip)
+    }
+
+    /// The run the panel is on. Stored notes keyed to another run belong to an earlier ask and
+    /// are not shown (#4).
+    pub fn run_id(&self) -> u64 {
+        self.run
     }
 
     pub fn new_conversation(&mut self) {
@@ -399,6 +409,18 @@ mod tests {
         s.resume(past);
         let run = s.begin("second").unwrap();
         assert_eq!(s.request(run, bundle(&s)).unwrap().history.len(), 1);
+    }
+
+    #[test]
+    fn a_new_conversation_or_resume_moves_the_panel_past_a_run() {
+        // Notes stored for a hunt are keyed to its run; these are the moves that must hide them.
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        s.new_conversation();
+        assert_ne!(s.run_id(), run, "a new conversation drops the old run");
+        let run = s.begin("q2").unwrap();
+        s.resume(Conversation::default());
+        assert_ne!(s.run_id(), run, "a resume drops the old run");
     }
 
     #[test]
