@@ -288,14 +288,14 @@ mod tests {
     fn a_policy_change_clears_context_history_and_the_running_request() {
         let mut s = session();
         let run = s.begin("What is this?").unwrap();
-        assert!(s.request(run).is_some());
+        assert!(s.request(run, bundle(&s)).is_some());
 
         s.clear_for_policy_change();
-        assert!(s.request(run).is_none());
+        assert!(s.request(run, bundle(&s)).is_none());
         assert!(s.snapshot(Vec::new()).turns.is_empty());
 
         let next = s.begin("Ask again").unwrap();
-        let request = s.request(next).unwrap();
+        let request = s.request(next, bundle(&s)).unwrap();
         assert!(request.history.is_empty());
         assert!(!s.snapshot(Vec::new()).chip.contains("Preview"));
     }
