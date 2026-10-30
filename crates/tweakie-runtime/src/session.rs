@@ -98,6 +98,14 @@ impl Session {
         });
     }
 
+    /// Shows a question whose provider send was revoked before it could start (#177 F10).
+    pub fn reject_for_policy_change(&mut self, question: &str) {
+        self.clear_for_policy_change();
+        if let Some(run) = self.begin(question) {
+            self.fail(run, "app access changed; ask again".into());
+        }
+    }
+
     /// Continues a past conversation: new questions are sent with its turns and the current
     /// screen.
     pub fn resume(&mut self, conversation: Conversation) {
@@ -324,6 +332,24 @@ mod tests {
         let request = s.request(next, bundle(&s)).unwrap();
         assert!(request.history.is_empty());
         assert!(!s.snapshot(Vec::new()).chip.contains("Preview"));
+    }
+
+    #[test]
+    fn a_revoked_submit_keeps_its_question_and_error_visible() {
+        let mut s = session();
+        let run = s.begin("What is this?").unwrap();
+        s.clear_for_policy_change();
+        assert!(!s.fail(run, "too late".into()));
+
+        s.reject_for_policy_change("What is this?");
+        let shown = s.snapshot(Vec::new());
+        assert_eq!(shown.pending.as_deref(), Some("What is this?"));
+        assert_eq!(
+            shown.error.as_deref(),
+            Some("app access changed; ask again")
+        );
+        assert!(!shown.busy);
+        assert!(shown.turns.is_empty());
     }
 
     #[test]

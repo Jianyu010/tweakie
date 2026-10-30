@@ -93,6 +93,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     let hunt_cancel = Cancel::default();
     *lock(&state.hunt_cancel) = Some((run, hunt_cancel.clone()));
     let asked = question.trim().to_owned();
+    let asked_for_error = asked.clone();
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let state = handle.state::<App>();
@@ -240,7 +241,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         let send = lock(&state.policy_change);
         if state.driver.capture_policy_revision() != policy_revision {
             drop(send);
-            lock(&state.session).fail(run, "app access changed; ask again".into());
+            lock(&state.session).reject_for_policy_change(&asked_for_error);
             emit_panel(&handle);
             return;
         }
