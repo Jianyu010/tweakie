@@ -113,7 +113,7 @@ fn attribute(value: &str) -> String {
 /// Text as it may sit inside an item: no angle bracket (so no tag can be forged), no control
 /// character but the newline and tab that keep a tree or a selection readable, and no Unicode
 /// line or paragraph separator, which `char::is_control` does not cover.
-fn fence_safe(content: &str) -> String {
+pub(crate) fn fence_safe(content: &str) -> String {
     content
         .chars()
         .map(|c| {
