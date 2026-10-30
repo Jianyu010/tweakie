@@ -97,11 +97,7 @@ pub(crate) fn apply(
     if full_tokens == 0 {
         return Vec::new();
     }
-    // Lines that moved are not "unchanged": the model reads the omitted lines in the order the
-    // previous turn had them, so a reordered description is sent in full.
-    let Some(body) = line_diff(&previous.text, &full) else {
-        return Vec::new();
-    };
+    let (body, shared) = line_diff(&previous.text, &full);
     let text = if body.is_empty() {
         "The context is unchanged from the previous turn; its full text is in that turn's \
          context.\n"
@@ -142,6 +138,13 @@ pub(crate) fn apply(
         .map(|&index| text_tokens_of(&bundle.evidence[index]))
         .sum();
     if diff_tokens >= replaced_tokens {
+        return Vec::new();
+    }
+    // Lines that moved are not "unchanged": the model reads the omitted lines from the previous
+    // turn, in that turn's order. The longest common subsequence is shorter than what the texts
+    // share exactly when some shared lines were reordered, so a moved block sends the full text.
+    // (The multiset diff cannot see this itself: a moved line looks like an unchanged one.)
+    if lcs_len(&previous.text, &full) != shared {
         return Vec::new();
     }
 
@@ -218,40 +221,34 @@ fn text_tokens_of(item: &Evidence) -> u64 {
 
 /// A line-level diff with the unchanged lines left out: `- ` for a line only the previous text
 /// has, `+ ` for a line only this text has. Lines are matched as a multiset, so repeated lines
-/// are counted, but the matched lines must keep their relative order: the omitted lines are read
-/// back from the previous turn in *its* order, so `None` means "send the full text" — the
-/// description is metadata plus a selection, and a moved block (a reordered list, a paragraph
-/// moved) is a real change that a multiset diff would drop.
-fn line_diff(previous: &str, current: &str) -> Option<String> {
+/// are counted. Returns the body and how many lines the two texts share; comparing that count
+/// with [`lcs_len`] says whether the shared lines can still be omitted (see `apply`).
+fn line_diff(previous: &str, current: &str) -> (String, usize) {
     let mut remaining: HashMap<&str, usize> = HashMap::new();
     for line in previous.lines() {
         *remaining.entry(line).or_default() += 1;
     }
     let mut added = Vec::new();
-    let mut current_common = Vec::new();
+    let mut shared = 0;
     for line in current.lines() {
         match remaining.get_mut(line) {
             Some(count) if *count > 0 => {
                 *count -= 1;
-                current_common.push(line);
+                shared += 1;
             }
             _ => added.push(line),
         }
     }
-    // What is left unmatched in `previous` is what only it has; the rest is common, in its order.
+    // What is left unmatched in `previous` is what only it has.
     let mut removed = Vec::new();
-    let mut previous_common = Vec::new();
     for line in previous.lines() {
         match remaining.get_mut(line) {
             Some(count) if *count > 0 => {
                 *count -= 1;
                 removed.push(line);
             }
-            _ => previous_common.push(line),
+            _ => {}
         }
-    }
-    if current_common != previous_common {
-        return None;
     }
     let mut body = String::new();
     for line in removed {
@@ -264,7 +261,34 @@ fn line_diff(previous: &str, current: &str) -> Option<String> {
         body.push_str(line);
         body.push('\n');
     }
-    Some(body)
+    (body, shared)
+}
+
+/// The length of the longest common subsequence of the two texts' lines, order-sensitive: equal
+/// to the number of shared lines exactly when the shared lines kept their relative order, which
+/// is what lets the diff omit them and have the model read them back from the previous turn.
+fn lcs_len(previous: &str, current: &str) -> usize {
+    let previous: Vec<&str> = previous.lines().collect();
+    let current: Vec<&str> = current.lines().collect();
+    // Walk the shorter sequence along the row so the two rows stay small.
+    let (rows, columns) = if previous.len() <= current.len() {
+        (&previous, &current)
+    } else {
+        (&current, &previous)
+    };
+    let mut above = vec![0usize; rows.len() + 1];
+    let mut row = vec![0usize; rows.len() + 1];
+    for outer in columns {
+        for (index, inner) in rows.iter().enumerate() {
+            row[index + 1] = if inner == outer {
+                above[index] + 1
+            } else {
+                row[index].max(above[index + 1])
+            };
+        }
+        std::mem::swap(&mut above, &mut row);
+    }
+    above[rows.len()]
 }
 
 #[cfg(test)]
@@ -519,11 +543,23 @@ mod tests {
     fn the_line_diff_keeps_only_what_changed() {
         let previous = "a\nb\nc\n";
         let current = "a\nc\nd\n";
-        assert_eq!(line_diff(previous, current).as_deref(), Some("- b\n+ d\n"));
-        assert_eq!(line_diff("same", "same").as_deref(), Some(""));
+        assert_eq!(line_diff(previous, current), ("- b\n+ d\n".to_owned(), 2));
+        assert_eq!(line_diff("same", "same"), (String::new(), 1));
         // Repeated lines are counted, not collapsed.
-        assert_eq!(line_diff("x\nx", "x").as_deref(), Some("- x\n"));
-        assert_eq!(line_diff("x", "x\nx").as_deref(), Some("+ x\n"));
+        assert_eq!(line_diff("x\nx", "x"), ("- x\n".to_owned(), 1));
+        assert_eq!(line_diff("x", "x\nx"), ("+ x\n".to_owned(), 1));
+    }
+
+    #[test]
+    fn removing_one_of_several_repeated_lines_keeps_the_diff() {
+        // The shared lines still have an order-preserving matching (the second blank line is the
+        // one removed), so this is a valid `- ` diff, not a reorder.
+        let previous = "p1\n\np2\n\np3";
+        let current = "p1\n\np2\np3";
+        let (body, shared) = line_diff(previous, current);
+        assert_eq!(body, "- \n");
+        assert_eq!(shared, 4);
+        assert_eq!(lcs_len(previous, current), shared, "nothing moved");
     }
 
     #[test]
@@ -554,10 +590,11 @@ mod tests {
         );
         assert!(!tools(&bundle).contains(&"diff"));
         assert!(tools(&bundle).contains(&"sensors"), "the full text is sent");
-        assert_eq!(
-            line_diff("a\nb", "b\na"),
-            None,
-            "moved lines are not an empty diff"
+        let (body, shared) = line_diff("a\nb", "b\na");
+        assert!(body.is_empty(), "a multiset diff sees nothing changed");
+        assert!(
+            lcs_len("a\nb", "b\na") < shared,
+            "but the shared lines moved"
         );
     }
 
