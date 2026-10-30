@@ -1,13 +1,12 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slices A–E); implemented in `tweakie-contracts::evidence`,
+- Status: Proposed (issue #170, slices A–F); implemented in `tweakie-contracts::evidence`,
   `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan, executor, assembler and `expand`,
-  `tweakie_store::evidence_cache`, the runtime's hunt and `tweakie-agent-bridge`'s renderer
-  (#12, #4).
+  `tweakie_store::evidence_cache`, the runtime's hunt and cross-turn diff, and
+  `tweakie-agent-bridge`'s renderer and prompt (#12, #4).
 - Date: 2026-10-30
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
-- Implements: #12 and the executor half of #4. The diff, the evidence cache, the ask wiring and
-  evaluation's compiled modes are later slices of #4.
+- Implements: #12 and #4's compiler slices A–F. Evaluation's compiled modes are slice G.
 
 ## 1. What an item is
 
@@ -148,7 +147,8 @@ url: https://example.com/paper
   and that image content is untrusted data too.
 - Earlier turns replay the text description stored for them; it goes through the same content
   sanitizer before it is put back inside `<context>`, so a page title captured in an earlier turn
-  cannot close the fence either. Its single-line fields (app, window title, document, URL) are
+  cannot close the fence either. The cross-turn diff (§8) relies on this replay: it omits the
+  unchanged lines, which the previous turn's stored description carries. Its single-line fields (app, window title, document, URL) are
   flattened to one line when the description is built, so a title cannot forge a second metadata
   line inside that fence.
 - `ContextBundle::return_tail` — what the user did just after asking — is the last block of
@@ -227,7 +227,31 @@ the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never t
 - **Never on disk.** The cache holds pixels and full text; it has no path and no serializer, and
   history keeps only the text description (invariant 4).
 
-## 8. Producer obligations
+## 8. Cross-turn diff
+
+A follow-up in the same conversation does not resend the description-backed text. The session
+keeps an in-memory baseline for the previous finished turn — the exact description the history
+stores, the app, window and URL, the capture time and whether that description was clipped — and
+after the hunt replaces the `sensors` and `selected_text` items with one `tool="diff"` item when
+all of these hold:
+
+- the app, window and URL are the same and the capture is at most 120 s later;
+- the previous description was not clipped;
+- the items are untrusted;
+- the line diff (added and removed lines only; the unchanged lines are in the previous turn's
+  context in the history) is under 60% of the full description and smaller than the text it
+  replaces.
+
+Otherwise, and for the first turn after a new conversation or a resume, the full text is sent.
+Images are always resent: a model sent no pixels for a turn has nothing to look at. Only the
+description-backed tools are diffed: a UI tree or an adapter's read is not in the stored
+description, so omitting its unchanged lines would lose them. The diff item is minted in the
+evidence cache like any other, so `context.expand` works on it; it is untrusted and fenced. A
+summary and one "unchanged, omitted" note per replaced item go to the hunt's trace. The baseline
+and the diff are memory only: `history.json` keeps finished turns' text descriptions, never the
+baseline.
+
+## 9. Producer obligations
 
 1. State `tier`, `trust`, `redaction`, `provenance.method` and `provenance.confidence`; none has
    a default.
@@ -239,7 +263,7 @@ the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never t
 4. Price an image you built (`estimate_tokens`) when you know its dimensions; leave it `None`
    for text, which the assembler prices itself.
 
-## 9. Not in this spec
+## 10. Not in this spec
 
-- The cross-turn diff (slice F, #4).
+- Evaluation's compiled modes and the measured two-turn saving (slice G, #4).
 - The tool-call loop that delivers `context.expand` to an API provider, and the MCP server (#6).

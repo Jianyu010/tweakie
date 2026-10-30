@@ -196,6 +196,15 @@ ActionOutcome::NeedsConfirmation(ticket)
    Runtime holds one image's price back from the hunt's budget so the frame still fits; the
    block's text (at most eight one-line events) is bounded and appended after the fit.
 
+   On a follow-up in the same conversation the Runtime sends only what changed in the
+   description-backed text: the session keeps the previous finished turn's description in memory,
+   and after the hunt it replaces the metadata and selection items with a line diff when the app,
+   window and URL are the same, the capture is at most 120 s later, the previous description was
+   not clipped, and the diff is under 60% of the full text (and smaller than the text it
+   replaces). Images are always resent, and every reset — a new conversation, a resume, a changed
+   view, a long gap — sends the full text. The baseline is never written to disk; the diff item
+   is cached like any other, so it can be expanded.
+
    > The Runtime starts the hunt beside the grace (#4, slice D): the packet captured before any
    > Tweakie UI is the hunt's seed (metadata, selection, recent activity, earlier screens, the
    > post tail) and its current screen is the screenshot rung, so `hunter::api::hunt` returns the

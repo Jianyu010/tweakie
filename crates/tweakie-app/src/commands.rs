@@ -55,6 +55,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     // The cache session this ask belongs to, captured before anything else can switch the
     // conversation: a later clear makes it stale and the hunt's inserts are refused (#4).
     let cache_session = state.evidence_cache.session();
+    // The previous finished turn's base for this ask's text diff (#4, slice F). Cloned here, so
+    // a turn finishing while this hunt waits cannot move the base under it.
+    let previous = lock(&state.session).baseline();
     let Some(run) = lock(&state.session).begin(&question) else {
         return;
     };
@@ -111,6 +114,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     supports_images,
                     recording,
                     cache_session,
+                    previous,
                 },
                 cache,
                 hunt_cancel,
