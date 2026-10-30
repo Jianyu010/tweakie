@@ -37,15 +37,31 @@ pub fn ui_tree_evidence(
 ) -> Result<Evidence, Issue> {
     let started = Instant::now();
     let tree = driver.ui_tree(request).map_err(issue_from)?;
-    let text = render(&tree);
+    let rendered = render(&tree);
     let elapsed = started.elapsed();
-    Ok(evidence_from(tree.name.as_deref(), text, handle, elapsed))
+    // A tree the character cap stopped is partial: say so rather than presenting it as a
+    // complete read (#4 reads this to decide whether another tier is worth trying). The driver
+    // does not report whether its own `max_depth`/`max_nodes` stopped the walk, so only this
+    // cap is visible here.
+    let confidence = if rendered.truncated {
+        Confidence::Low
+    } else {
+        Confidence::High
+    };
+    Ok(evidence_from(
+        tree.name.as_deref(),
+        rendered.text,
+        handle,
+        confidence,
+        elapsed,
+    ))
 }
 
 fn evidence_from(
     window_title: Option<&str>,
     text: String,
     handle: EvidenceHandle,
+    confidence: Confidence,
     elapsed: Duration,
 ) -> Evidence {
     Evidence {
@@ -60,7 +76,7 @@ fn evidence_from(
                 .map(str::to_owned),
             at: SystemTime::now(),
             method: CaptureMethod::UiTree,
-            confidence: Confidence::High,
+            confidence,
         },
         trust: Trust::Untrusted,
         redaction: Redaction {
@@ -84,17 +100,23 @@ fn issue_from(error: DriverError) -> Issue {
     Issue::new(kind, error.to_string())
 }
 
+/// The rendered block, and whether the character cap stopped the walk before the tree ended.
+struct Rendered {
+    text: String,
+    truncated: bool,
+}
+
 /// Render the tree one line per element, children indented two spaces, within the cap.
-fn render(root: &UiNode) -> String {
-    let mut out = String::new();
+fn render(root: &UiNode) -> Rendered {
+    let mut text = String::new();
     let mut chars = 0;
     let mut truncated = false;
-    write_node(root, 0, &mut out, &mut chars, &mut truncated);
+    write_node(root, 0, &mut text, &mut chars, &mut truncated);
     if truncated {
-        out.push_str(TRUNCATED);
-        out.push('\n');
+        text.push_str(TRUNCATED);
+        text.push('\n');
     }
-    out
+    Rendered { text, truncated }
 }
 
 fn write_node(
@@ -214,10 +236,17 @@ mod tests {
 
     fn evidence(tree: UiNode) -> Evidence {
         let elapsed = Duration::from_millis(7);
+        let rendered = render(&tree);
+        let confidence = if rendered.truncated {
+            Confidence::Low
+        } else {
+            Confidence::High
+        };
         evidence_from(
             tree.name.as_deref(),
-            render(&tree),
+            rendered.text,
             EvidenceHandle("h1".into()),
+            confidence,
             elapsed,
         )
     }
@@ -251,7 +280,7 @@ mod tests {
         root.children = vec![body, menu];
 
         assert_eq!(
-            render(&root),
+            render(&root).text,
             "Window \"Notes\" [0.10,0.20 0.50x0.60]\n  \
              Document \"Body\" focused\n    \
              TextField \"Search\" value=\"tweakie\"\n  \
@@ -267,7 +296,7 @@ mod tests {
             node(UiRole::Image, ""),       // an unnamed leaf
             node(UiRole::Button, "Close"), // a real control
         ];
-        assert_eq!(render(&root), "Group\n  Button \"Close\"\n");
+        assert_eq!(render(&root).text, "Group\n  Button \"Close\"\n");
     }
 
     #[test]
@@ -275,7 +304,7 @@ mod tests {
         let long = "a".repeat(MAX_NAME_CHARS + 10);
         let mut root = node(UiRole::TextField, &long);
         root.value = Some("line one\nline two".into());
-        let text = render(&root);
+        let text = render(&root).text;
         assert!(text.contains("\\n"), "{text}");
         assert!(
             !text.contains(&format!("\"{long}\"")),
@@ -291,7 +320,7 @@ mod tests {
         // 960 characters if the cap were applied before escaping.
         let mut root = node(UiRole::Button, &"\u{1b}".repeat(MAX_NAME_CHARS));
         root.name = Some("\u{1b}".repeat(MAX_NAME_CHARS));
-        let text = render(&root);
+        let text = render(&root).text;
         let line = text.lines().next().expect("one line");
         let quoted = &line[line.find('"').expect("a quoted name")..];
         assert!(
@@ -318,12 +347,12 @@ mod tests {
     fn unknown_roles_keep_the_platform_name() {
         let mut root = node(UiRole::Unknown, "Custom");
         root.platform_role = "UIA 50042".into();
-        assert_eq!(render(&root), "Unknown \"UIA 50042\" \"Custom\"\n");
+        assert_eq!(render(&root).text, "Unknown \"UIA 50042\" \"Custom\"\n");
     }
 
     #[test]
     fn an_empty_tree_renders_nothing() {
-        assert_eq!(render(&UiNode::default()), "");
+        assert_eq!(render(&UiNode::default()).text, "");
     }
 
     #[test]
@@ -332,7 +361,8 @@ mod tests {
         root.children = (0..2_000)
             .map(|i| node(UiRole::Button, &format!("button {i}")))
             .collect();
-        let text = render(&root);
+        let rendered = render(&root);
+        let text = rendered.text;
         assert!(
             text.chars().count() <= MAX_TEXT_CHARS,
             "{} chars",
@@ -343,6 +373,19 @@ mod tests {
             "truncation is marked"
         );
         assert!(text.contains("Button \"button 0\"\n"));
+        assert!(rendered.truncated, "the cap reports itself");
+    }
+
+    #[test]
+    fn a_capped_tree_is_low_confidence_and_a_whole_one_is_high() {
+        let mut capped = node(UiRole::Group, "Root");
+        capped.children = (0..2_000)
+            .map(|i| node(UiRole::Button, &format!("button {i}")))
+            .collect();
+        assert_eq!(evidence(capped).provenance.confidence, Confidence::Low);
+
+        let whole = node(UiRole::Window, "Notes");
+        assert_eq!(evidence(whole).provenance.confidence, Confidence::High);
     }
 
     #[test]

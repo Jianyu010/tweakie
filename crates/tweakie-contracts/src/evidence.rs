@@ -22,10 +22,11 @@ pub struct Evidence {
     pub redaction: Redaction,
     /// What gathering it spent.
     pub cost: Budget,
-    /// What the producer estimates the content costs in tokens. An image's producer prices it
-    /// from dimensions and region; when absent, the assembler falls back to
-    /// [`TargetModel::image_tokens`](crate::TargetModel::image_tokens) for an image and to its
-    /// own estimate for text.
+    /// What the producer estimates the content costs in tokens. Honoured for an image, whose
+    /// cost depends on its dimensions and region; when absent, the assembler falls back to
+    /// [`TargetModel::image_tokens`](crate::TargetModel::image_tokens). Text is always priced by
+    /// the assembler's own estimate (#109), which must match the one truncation uses, so a text
+    /// producer leaves this `None`.
     pub estimate_tokens: Option<u64>,
 }
 
@@ -121,6 +122,7 @@ pub enum RedactionStatus {
     ExcludedApp,
 }
 
+/// What an item carries: text, or an image with the facts that describe it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EvidenceContent {

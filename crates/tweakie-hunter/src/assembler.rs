@@ -173,6 +173,11 @@ fn fit(
     let mut used = 0;
     let mut left = budget.tokens;
     for (tier, mut evidence) in items {
+        // Text is priced here, so a producer's estimate on it is not a fact the bundle can
+        // carry: it would either contradict the budget or (after a cut) the content.
+        if matches!(&evidence.content, EvidenceContent::Text(_)) {
+            evidence.estimate_tokens = None;
+        }
         let image = matches!(&evidence.content, EvidenceContent::Image(_));
         if image && !target.supports_images {
             issues.push(Issue::new(
@@ -229,16 +234,15 @@ fn fit(
     (kept, issues, used)
 }
 
-/// What an item costs. The producer's estimate wins when it has one (an image's depends on its
-/// dimensions and region, #12); text falls back to this module's estimate, an image to the
-/// target's conservative per-image cost.
+/// What an item costs. Text is always priced here: the admission check and [`truncate`] must
+/// share one basis, so a producer's characters-per-token guess could only disagree with the
+/// budget it is measured against (and [`fit`] drops such an estimate from the item it emits).
+/// An image is priced by its producer's estimate when it set one (its cost depends on dimensions
+/// and region, #12), else by the target's conservative cost.
 fn estimate(evidence: &Evidence, target: TargetModel) -> u64 {
-    if let Some(estimate) = evidence.estimate_tokens {
-        return estimate;
-    }
     match &evidence.content {
         EvidenceContent::Text(text) => text_tokens(text),
-        EvidenceContent::Image(_) => target.image_tokens,
+        EvidenceContent::Image(_) => evidence.estimate_tokens.unwrap_or(target.image_tokens),
     }
 }
 
@@ -363,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn the_producers_token_estimate_wins_over_the_fallback() {
+    fn an_images_producer_estimate_wins_over_the_target_fallback() {
         let mut cheap = image(Tier::Crop, "crop", "c1", b"crop");
         cheap.estimate_tokens = Some(10);
         let mut dear = image(Tier::Crop, "crop", "c2", b"other");
@@ -374,6 +378,52 @@ mod tests {
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
         assert!(outcome.issues[0].message.contains("~40 tokens"));
         assert!(outcome.trace[1].message.contains("~10 of 20 tokens"));
+    }
+
+    #[test]
+    fn a_text_estimate_never_moves_the_text_budget() {
+        // An over-estimate must not cut text that fits: the text pricing says 2 tokens.
+        let mut over = text(Tier::Text, "document", "a", "abcdefgh");
+        over.estimate_tokens = Some(1_000);
+        let outcome = assemble(vec![over], budget(2), TargetModel::default());
+        assert_eq!(handles(&outcome), ["a"]);
+        assert!(outcome.issues.is_empty());
+        assert_eq!(
+            outcome.bundle.evidence[0].content,
+            EvidenceContent::Text("abcdefgh".into())
+        );
+
+        // An under-estimate must not admit text the budget cannot pay for.
+        let mut under = text(Tier::Text, "document", "b", "abcdefgh");
+        under.estimate_tokens = Some(0);
+        let outcome = assemble(vec![under], budget(1), TargetModel::default());
+        assert_eq!(outcome.issues.len(), 1);
+        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+        assert!(outcome.trace[1].message.contains("~1 of 1 tokens"));
+
+        // A zero estimate cannot buy a zero budget.
+        let mut zero = text(Tier::Text, "document", "c", "abcdefgh");
+        zero.estimate_tokens = Some(0);
+        let outcome = assemble(vec![zero], budget(0), TargetModel::default());
+        assert!(outcome.bundle.evidence.is_empty());
+        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn a_text_item_never_carries_a_producer_estimate() {
+        let mut whole = text(Tier::Text, "document", "a", "abcdefgh"); // 2 tokens, fits
+        whole.estimate_tokens = Some(3);
+        let mut cut = text(Tier::Text, "document", "b", &"x".repeat(40)); // 10 tokens, cut to 5
+        cut.estimate_tokens = Some(3);
+        let outcome = assemble(vec![whole, cut], budget(7), TargetModel::default());
+        assert_eq!(handles(&outcome), ["a", "b"]);
+        assert!(
+            outcome
+                .bundle
+                .evidence
+                .iter()
+                .all(|evidence| evidence.estimate_tokens.is_none())
+        );
     }
 
     #[test]

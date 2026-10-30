@@ -1,6 +1,6 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Accepted (issue #170, slice A). Implemented in `tweakie-contracts::evidence` (#12).
+- Status: Proposed (issue #170, slice A); implemented in `tweakie-contracts::evidence` (#12).
 - Date: 2026-10-30
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
 - Implements: #12. The producers and the fenced renderer are slice B; the executor, the diff, the
@@ -19,7 +19,7 @@ pub struct Evidence {
     pub content: EvidenceContent,   // Text(String) | Image(Image)
     pub provenance: Provenance,     // tool, source, at, method, confidence
     pub trust: Trust,               // Trusted | Untrusted
-    pub redaction: Redaction,       // None | Applied { rule } | ExcludedApp
+    pub redaction: Redaction,       // status: None | Applied { rule } | ExcludedApp
     pub cost: Budget,
     pub estimate_tokens: Option<u64>,
 }
@@ -27,14 +27,14 @@ pub struct Evidence {
 
 | Field | Why it exists |
 |---|---|
-| `handle` | `context.expand` needs a stable way back to the full item (#4). The assembler mints it; a producer only receives one. |
+| `handle` | `context.expand` needs a stable way back to the full item (#4). The assembler will mint it (slice E); until then the caller passes one in, and a producer never invents one. |
 | `tier` | The rank in the ladder is **declared**, never guessed from `provenance.tool` (#170 principle 2). The assembler sorts by it. |
 | `content` | Text or an image. An image is self-describing (§4), so a crop is not mistaken for a screenshot. |
 | `provenance` | Which tool read it, from what, when, how, and how sure it is. |
 | `trust` | Whether the content may be followed as instructions. Required, with no default: a producer cannot forget it (#170 principle 5). |
 | `redaction` | What was removed before the item was built (#164). Required for the same reason. |
 | `cost` | What gathering it spent, in `Budget` terms (spec §6 rule 9). |
-| `estimate_tokens` | What the producer thinks it costs. An image's producer can price it from its dimensions and region; text usually leaves it `None` and the assembler estimates (#109). |
+| `estimate_tokens` | What the producer thinks it costs. Honoured for an image, which its producer can price from dimensions and region. Text is always priced by the assembler (#109), because truncation and the budget must share one basis, so a text producer leaves it `None`. |
 
 ## 2. Tiers
 
@@ -103,7 +103,7 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
 {
   "handle": "h-3-7",
   "tier": "crop",
-  "content": { "image": { "jpeg": [], "width": 640, "height": 480,
+  "content": { "image": { "jpeg": [255, 216], "width": 640, "height": 480,
                           "display": 2,
                           "region": { "rect": { "x": 0.4, "y": 0.2, "w": 0.25, "h": 0.3 } } } },
   "provenance": { "tool": "crop", "source": "Safari — Paper",
@@ -111,7 +111,7 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
                   "method": "crop", "confidence": "medium" },
   "trust": "untrusted",
   "redaction": { "status": "none" },
-  "cost": {},
+  "cost": { "time": null, "tokens": null, "cost_micro_usd": null, "actions": null },
   "estimate_tokens": 320
 }
 ```
@@ -123,7 +123,8 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
 2. Keep the content raw. Truncation, dedupe, ranking, fencing and redaction markers are the
    assembler's job; a producer only reports what it redacted.
 3. Do not mint handles; the assembler does, so a handle always names an item the cache holds.
-4. Price an image you built (`estimate_tokens`) when you know its dimensions.
+4. Price an image you built (`estimate_tokens`) when you know its dimensions; leave it `None`
+   for text, which the assembler prices itself.
 
 ## 7. Not in this spec
 
