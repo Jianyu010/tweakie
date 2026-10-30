@@ -65,9 +65,11 @@ pub struct HuntStep {
 pub struct ContextBundle {
     pub evidence: Vec<Evidence>,
     /// Where the user went right after asking (ADR-0003; `kind` is always `Return`): set by the
-    /// Runtime when the tail settles, after the hunt. The Agent Bridge renders it as its own labelled block, fenced as
-    /// untrusted data like page evidence (spec §6 rule 10): titles, URLs and elements come from
-    /// pages. Only its last frame is sent, counted against the bundle's budget.
+    /// Runtime when the tail settles, after the hunt. The Agent Bridge renders it as its own
+    /// labelled block, fenced as untrusted data like page evidence (spec §6 rule 10): titles,
+    /// URLs and elements come from pages. Only its last frame is sent; the Runtime holds one
+    /// image's price back from the hunt's budget for it, and the block's bounded text is rendered
+    /// after the fit.
     pub return_tail: Option<AttentionTail>,
 }
 

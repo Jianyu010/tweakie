@@ -152,7 +152,19 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             let mut slot = lock(&state.hunt_cancel);
             match slot.as_ref() {
                 Some((owner, _)) if *owner == run => *slot = None,
-                _ => return,
+                _ => {
+                    // The hunt was stopped after the grace settled — recording turned off, a
+                    // close, a new conversation. If the run is still live, end it here: nothing
+                    // else would, and the panel would stay busy with no answer.
+                    let ended = lock(&state.session).fail(
+                        run,
+                        "The hunt was stopped before this question could be sent.".into(),
+                    );
+                    if ended {
+                        emit_panel(&handle);
+                    }
+                    return;
+                }
             }
         }
         *lock(&state.hunt_notes) = outcome
@@ -174,6 +186,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             })
             .collect();
         let Some(request) = lock(&state.session).request(run, outcome.bundle) else {
+            // The run ended between the slot check and here: its hunt's notes describe an ask
+            // that will never be sent.
+            lock(&state.hunt_notes).clear();
+            lock(&state.hunt_trace).clear();
             return;
         };
         emit_panel(&handle);

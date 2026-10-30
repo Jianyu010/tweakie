@@ -138,7 +138,7 @@ impl RecorderPort for NoRecorder {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     use tweakie_contracts::{
         Confidence, EarlierFrame, EvidenceContent, FocusTarget, Frame, FrameTier, IssueKind,
@@ -161,8 +161,9 @@ mod tests {
     /// and the current one, plus a selection at the capture's cap.
     fn rich_packet() -> ContextPacket {
         let at = SystemTime::UNIX_EPOCH;
+        let later = |secs| at + Duration::from_secs(secs);
         ContextPacket {
-            captured_at: at,
+            captured_at: later(3),
             app_name: Some("Safari".into()),
             selected_text: Some("x".repeat(ContextPacket::MAX_SELECTED_TEXT_CHARS)),
             earlier_frames: vec![
@@ -173,7 +174,7 @@ mod tests {
                     jpeg: vec![1],
                 },
                 EarlierFrame {
-                    at,
+                    at: later(1),
                     display: 2,
                     label: "before that".into(),
                     jpeg: vec![2],
@@ -181,14 +182,14 @@ mod tests {
             ],
             post_tail: Some(tweakie_contracts::AttentionTail {
                 kind: TailKind::Post,
-                left_at: at,
+                left_at: later(2),
                 returned_to: Some(FocusTarget {
                     app: Some("Xcode".into()),
                     window_title: Some("main.rs".into()),
                     element: None,
                 }),
                 frames: vec![Frame {
-                    at,
+                    at: later(2),
                     display: 1,
                     tier: FrameTier::Tail,
                     jpeg: vec![3],
@@ -266,6 +267,24 @@ mod tests {
             screens.len(),
             3,
             "the budget drops a seed screen, never the screen the user is on"
+        );
+        let sources: Vec<Option<&str>> = screens
+            .iter()
+            .map(|e| e.provenance.source.as_deref())
+            .collect();
+        assert!(
+            sources.contains(&Some("before that")),
+            "the screen just before the ask survives: {sources:?}"
+        );
+        assert!(
+            !sources.contains(&Some("before switching")),
+            "the oldest screen is the one dropped: {sources:?}"
+        );
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.is_some_and(|s| s.starts_with("after_previous_question"))),
+            "the previous tail's screen is newer than both visits: {sources:?}"
         );
     }
 

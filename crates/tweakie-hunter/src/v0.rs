@@ -51,6 +51,10 @@ pub fn bundle_from_packet(packet: &ContextPacket) -> ContextBundle {
 /// metadata, the selection, the recent activity, the earlier screens and the post tail. The
 /// current screen is left out because the screenshot rung gathers it, so a rung that replaces it
 /// (a UI tree) does not duplicate it.
+///
+/// The screens are newest first: the assembler keeps this order within `Tier::Screenshot` and
+/// drops from the end when the budget is tight, so the oldest screens go first and the shot the
+/// user was on just before asking stays. The text keeps its reading order.
 pub fn seed_from_packet(packet: &ContextPacket) -> Vec<Evidence> {
     let mut builder = Builder::default();
     builder.window(packet);
@@ -58,7 +62,14 @@ pub fn seed_from_packet(packet: &ContextPacket) -> Vec<Evidence> {
     builder.recent_activity(packet);
     builder.earlier_frames(packet);
     builder.tail("after_previous_question", packet.post_tail.as_ref());
-    builder.evidence
+    let (mut evidence, mut screens): (Vec<Evidence>, Vec<Evidence>) = builder
+        .evidence
+        .into_iter()
+        .partition(|item| !matches!(&item.content, EvidenceContent::Image(_)));
+    // Stable: equal times keep the capture's order.
+    screens.sort_by_key(|screen| std::cmp::Reverse(screen.provenance.at));
+    evidence.extend(screens);
+    evidence
 }
 
 /// The current screen as the screenshot rung's evidence, or `None` when the capture has none.
@@ -488,6 +499,34 @@ mod tests {
         assert!(
             seed.iter()
                 .any(|e| e.provenance.source.as_deref() == Some("after_previous_question"))
+        );
+    }
+
+    #[test]
+    fn the_seeds_screens_are_newest_first() {
+        let mut packet = packet();
+        // A visit closer to the ask than the older screen but older than the previous tail.
+        packet.earlier_frames.push(EarlierFrame {
+            at: at(500),
+            display: 1,
+            label: "before that".into(),
+            jpeg: vec![4],
+        });
+        let seed = seed_from_packet(&packet);
+        let screens: Vec<&Evidence> = seed
+            .iter()
+            .filter(|e| matches!(e.content, EvidenceContent::Image(_)))
+            .collect();
+        assert_eq!(screens.len(), 3, "two earlier screens and the post tail's");
+        let times: Vec<SystemTime> = screens.iter().map(|e| e.provenance.at).collect();
+        assert!(
+            times.windows(2).all(|pair| pair[0] >= pair[1]),
+            "the newest screen comes first, so a tight budget drops the oldest: {times:?}"
+        );
+        assert_eq!(
+            screens.last().unwrap().provenance.at,
+            at(0),
+            "the oldest screen is the first to be dropped"
         );
     }
 

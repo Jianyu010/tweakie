@@ -162,8 +162,9 @@ two things: its always-on pieces — the sensors' read, the selection, the recen
 earlier screens and the post tail — travel as `HuntRequest::seed`, because no ladder rung
 produces them and a rung that replaces the screen must not remove them; the current screen is the
 screenshot rung, served by the runtime's packet-backed tool registry. The hunted evidence precedes
-the seed inside a tier (the rank is stable), so a budget too small for every image drops the seed's
-older screens before the screen the ask gathered. The return tail arrives
+the seed inside a tier and the seed's screens are ordered newest first (the rank is stable), so a
+budget too small for every image drops the oldest screens before the one the ask gathered. The
+return tail arrives
 after the hunt and is set on `ContextBundle::return_tail`, rendered above as its own block. Every
 item carries the time it was captured — an earlier screen the frame's own time, not the moment the
 bundle was built. `tweakie_hunter::api::v0_bundle` still builds a complete bundle without a

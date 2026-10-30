@@ -1,7 +1,8 @@
 - 2026-10-30 — **The ask flow hunts (#4)**: on submit the Runtime runs `Hunter::hunt` beside the
   tail grace, over the packet captured before any Tweakie UI appeared: a read-only registry whose
   only tool is the current screen (the Screenshot rung), the packet's metadata, selection, recent
-  activity, earlier screens and post tail as the hunt's seed, and `Lane::Quick`'s budget and
+  activity, earlier screens and post tail as the hunt's seed (hunted evidence first, seed screens
+  newest first, so a tight budget drops the oldest screens, never the live one), and `Lane::Quick`'s budget and
   target (the Deep lane is defined with a larger one). The return tail is no longer an item: the
   session sets it on `ContextBundle::return_tail` and the Agent Bridge renders it as its own
   fenced `after_asking:` block, its last frame under the fixed image label. A provider reports
