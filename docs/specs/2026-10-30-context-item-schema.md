@@ -1,11 +1,12 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slices A–B); implemented in `tweakie-contracts::evidence`,
-  `tweakie_hunter::api::v0_bundle` and `tweakie-agent-bridge`'s renderer (#12).
+- Status: Proposed (issue #170, slices A–C); implemented in `tweakie-contracts::evidence`,
+  `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan and executor, and
+  `tweakie-agent-bridge`'s renderer (#12, #4).
 - Date: 2026-10-30
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
-- Implements: #12. The executor, the diff, the evidence cache and evaluation's compiled modes are
-  later slices of #4.
+- Implements: #12 and the executor half of #4. The diff, the evidence cache, the ask wiring and
+  evaluation's compiled modes are later slices of #4.
 
 ## 1. What an item is
 
@@ -53,6 +54,17 @@ The ladder, most preferred first. The enum's declaration order is the rank order
 The ladder is an **ordering here, not a fallback**: choosing which tier to try, and what to try
 when one is empty or unsupported, belongs to the executor in #4 (#170 principle 3). A missing or
 empty tier does not silently become the next one; the executor records an `Issue`.
+
+The Quick lane's plan is deterministic until the Strategist exists (#53): one step per tier the
+catalog provides, most preferred first. A step carries the tier its tool declared in
+`ToolManifest::tier`, so the plan never guesses one from a tool's name. The executor walks the
+steps in order and stops at the first one that yields content it is sure of (medium or high
+confidence); a low-confidence item is kept *and* the next rung is tried. An empty, unsupported or
+failed rung is left behind with a `Downgraded` note next to the tool's own issue, which keeps its
+kind (a denied permission still reaches the user). An image the remaining budget cannot pay for,
+or an exhausted time budget, stops the walk and gives every untried tier an `OverBudget` note;
+cancellation stops it with a `Cancelled` note. The assembler then ranks, dedupes and fits the
+kept evidence to the budget.
 
 ## 3. Trust and redaction
 
@@ -134,11 +146,11 @@ url: https://example.com/paper
   flattened to one line when the description is built, so a title cannot forge a second metadata
   line inside that fence.
 
-Until the executor exists (#4), `tweakie_hunter::api::v0_bundle` wraps the captured
-`ContextPacket` into this shape: the sensors' read, the selection, the recent activity, the
-earlier and current screens, and both tails (each as a text item plus its last frame). Every item
-carries the time it was captured — an earlier screen the frame's own time, not the moment the
-bundle was built.
+Until the ask flow runs the Hunter's ladder (slice D, #4), `tweakie_hunter::api::v0_bundle`
+wraps the captured `ContextPacket` into this shape: the sensors' read, the selection, the recent
+activity, the earlier and current screens, and both tails (each as a text item plus its last
+frame). Every item carries the time it was captured — an earlier screen the frame's own time, not
+the moment the bundle was built.
 
 ## 6. Serialization
 
@@ -175,6 +187,5 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
 
 ## 8. Not in this spec
 
-- The executor's downgrade verdicts and their `IssueKind::Downgraded` notes (#4, slice C).
 - The `evidence_cache`, handle minting and `IssueKind::Expired` (slice E, #4).
 - The cross-turn diff (slice F, #4).

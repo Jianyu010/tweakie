@@ -19,6 +19,8 @@ use tweakie_contracts::{
     Tier, TraceEvent,
 };
 
+use crate::plan::tier_label;
+
 /// Token accounting for text, in quarters so one helper drives both the estimate and the
 /// truncation length (#109). Latin text packs about four characters into a token; a non-ASCII
 /// character (CJK, emoji) costs about one token. Calibrated on the evaluation set (#15), not a
@@ -34,13 +36,6 @@ const TRUNCATION: char = '…';
 const MIN_IMAGE_TOKENS: u64 = 1;
 
 /// Compile `evidence` into a bundle that fits `budget`.
-///
-/// Crate-private until `Hunter::hunt` can call it: the executor that produces the evidence is
-/// still a stub (#4).
-#[allow(
-    dead_code,
-    reason = "called by Hunter::hunt once the executor lands (#4)"
-)]
 pub(crate) fn assemble(
     evidence: Vec<Evidence>,
     budget: Budget,
@@ -92,17 +87,22 @@ fn drop_empty(evidence: Vec<Evidence>) -> (Vec<Evidence>, usize) {
     let mut kept = Vec::with_capacity(evidence.len());
     let mut empty = 0;
     for evidence in evidence {
-        let is_empty = match &evidence.content {
-            EvidenceContent::Text(text) => text.trim().is_empty(),
-            EvidenceContent::Image(image) => image.jpeg.is_empty(),
-        };
-        if is_empty {
+        if is_empty(&evidence) {
             empty += 1;
         } else {
             kept.push(evidence);
         }
     }
     (kept, empty)
+}
+
+/// Whether an item carries no content. Shared with the executor, which treats an empty tier as a
+/// reason to try the next one.
+pub(crate) fn is_empty(evidence: &Evidence) -> bool {
+    match &evidence.content {
+        EvidenceContent::Text(text) => text.trim().is_empty(),
+        EvidenceContent::Image(image) => image.jpeg.is_empty(),
+    }
 }
 
 /// Sort by the declared tier, keeping the caller's order within a tier (the executor's ranking).
@@ -155,17 +155,6 @@ fn fingerprint(evidence: &Evidence) -> u64 {
     hasher.finish()
 }
 
-/// A tier's name for an issue message.
-fn tier_label(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Text => "text",
-        Tier::UiTree => "UI tree",
-        Tier::Ocr => "OCR",
-        Tier::Crop => "crop",
-        Tier::Screenshot => "screenshot",
-    }
-}
-
 /// Keep what fits, truncate text when some room is left, drop the rest. Returns the kept evidence
 /// in rank order, the notes for what was lost, and the estimated token count.
 fn fit(
@@ -190,7 +179,7 @@ fn fit(
             ));
             continue;
         }
-        let estimate = estimate(&evidence, target);
+        let estimate = estimate_tokens(&evidence, target);
         let Some(available) = left else {
             used += estimate;
             settle(&mut evidence, estimate);
@@ -237,7 +226,8 @@ fn fit(
 /// share one basis, so a producer's characters-per-token guess could only disagree with the
 /// budget it is measured against. An image is priced by its producer's estimate when it set one
 /// (its cost depends on dimensions and region, #12), else by the target's conservative cost.
-fn estimate(evidence: &Evidence, target: TargetModel) -> u64 {
+/// The executor tracks its running budget with the same function, so the walk and the fit agree.
+pub(crate) fn estimate_tokens(evidence: &Evidence, target: TargetModel) -> u64 {
     match &evidence.content {
         EvidenceContent::Text(text) => text_tokens(text),
         EvidenceContent::Image(_) => evidence

@@ -3,15 +3,16 @@
 //! construction: it never depends on `tweakie-engines` (spec §6 rule 6). [`api`] is the only
 //! public surface; the L2 pieces it uses come in through [`api::Ports`].
 //!
-//! The facade is still a stub (#53): `hunt` and `expand` return an `Unsupported` issue. The
-//! assembler's core — tier ranking, exact dedupe and the token budget (#107) — is built behind
-//! it, ready for `hunt` once the executor exists.
+//! `hunt` runs the Quick lane end to end (#4): the deterministic ladder plan, the executor's
+//! downgrade walk and the assembler's ranking, dedupe and token budget. The model-backed
+//! Strategist (#53) and `expand`'s evidence cache (#4, slice E) are still stubs.
 
 pub mod api;
 
 mod assembler;
 mod attention;
 mod executor;
+mod plan;
 mod ports;
 mod strategist;
 mod v0;
