@@ -119,6 +119,7 @@ impl Builder {
         for frame in &packet.earlier_frames {
             self.image(
                 "screenshot",
+                frame.at,
                 Some(frame.display),
                 Some(frame.label.clone()),
                 frame.jpeg.clone(),
@@ -128,6 +129,7 @@ impl Builder {
         if let Some(jpeg) = &packet.screenshot_jpeg {
             self.image(
                 "screenshot",
+                packet.captured_at,
                 None,
                 Some("Current screen".into()),
                 jpeg.clone(),
@@ -183,6 +185,7 @@ impl Builder {
             };
             self.image(
                 "screenshot",
+                frame.at,
                 Some(frame.display),
                 Some(source),
                 frame.jpeg.clone(),
@@ -206,7 +209,7 @@ impl Builder {
             EvidenceContent::Text(content),
             Tier::Text,
             tool,
-            at,
+            at.unwrap_or_else(SystemTime::now),
             source,
             method,
         );
@@ -215,6 +218,7 @@ impl Builder {
     fn image(
         &mut self,
         tool: &str,
+        at: SystemTime,
         display: Option<u64>,
         source: Option<String>,
         jpeg: Vec<u8>,
@@ -236,7 +240,7 @@ impl Builder {
             EvidenceContent::Image(image),
             Tier::Screenshot,
             tool,
-            None,
+            at,
             source,
             CaptureMethod::Screenshot,
         );
@@ -247,7 +251,7 @@ impl Builder {
         content: EvidenceContent,
         tier: Tier,
         tool: &str,
-        at: Option<SystemTime>,
+        at: SystemTime,
         source: Option<String>,
         method: CaptureMethod,
     ) {
@@ -259,7 +263,7 @@ impl Builder {
             provenance: Provenance {
                 tool: tool.into(),
                 source,
-                at: at.unwrap_or_else(SystemTime::now),
+                at,
                 method,
                 confidence: Confidence::High,
             },
@@ -370,7 +374,8 @@ mod tests {
 
     fn packet() -> ContextPacket {
         ContextPacket {
-            captured_at: at(0),
+            // The ask comes ten seconds after the earlier screen.
+            captured_at: at(10),
             app_name: Some("Safari".into()),
             app_id: Some("com.apple.Safari".into()),
             window_title: Some("Paper".into()),
@@ -380,6 +385,7 @@ mod tests {
             screenshot_jpeg: Some(vec![9]),
             recent_activity: Some("-6 s  switched to Safari".into()),
             earlier_frames: vec![EarlierFrame {
+                at: at(0),
                 display: 2,
                 label: "before switching to Safari, 6 s ago: Xcode".into(),
                 jpeg: vec![1],
@@ -435,6 +441,33 @@ mod tests {
         assert_eq!(
             bundle.evidence[0].provenance.source.as_deref(),
             Some("Safari")
+        );
+        assert_eq!(bundle.evidence[0].provenance.at, at(10), "the ask's time");
+    }
+
+    #[test]
+    fn each_image_carries_its_capture_time() {
+        let bundle = bundle_from_packet(&packet());
+        let image_at = |display: Option<u64>| {
+            bundle
+                .evidence
+                .iter()
+                .find(|e| match &e.content {
+                    EvidenceContent::Image(image) => image.display == display,
+                    EvidenceContent::Text(_) => false,
+                })
+                .map(|e| e.provenance.at)
+        };
+        assert_eq!(image_at(Some(2)), Some(at(0)), "the earlier screen");
+        assert_eq!(image_at(None), Some(at(10)), "the current screen");
+        // Both tails' screens were captured 1.2 s after they began.
+        assert!(
+            bundle
+                .evidence
+                .iter()
+                .filter(|e| matches!(&e.content, EvidenceContent::Image(image) if image.display == Some(1)))
+                .all(|e| e.provenance.at == at(1_200)),
+            "a tail's screen carries the frame's time, not the bundle's"
         );
     }
 

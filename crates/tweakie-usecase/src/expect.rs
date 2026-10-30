@@ -124,6 +124,7 @@ mod tests {
                     .into(),
             ),
             earlier_frames: vec![EarlierFrame {
+                at: std::time::SystemTime::UNIX_EPOCH,
                 display: 1,
                 label: "Preview — \"picture.png\", before switching to TextEdit 1.0 s ago".into(),
                 jpeg: vec![2],

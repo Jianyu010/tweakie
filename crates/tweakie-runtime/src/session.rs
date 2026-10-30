@@ -408,6 +408,7 @@ mod tests {
             app_name: Some("Preview".into()),
             recent_activity: Some("switched to SecretBank".into()),
             earlier_frames: vec![EarlierFrame {
+                at,
                 display: 1,
                 label: "before switching to SecretBank".into(),
                 jpeg: vec![0xBE, 0xEF],

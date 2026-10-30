@@ -99,7 +99,8 @@ token, so a zero estimate cannot slip it into a spent budget, and the assembler 
 it charged back into the emitted item.
 
 `cursor` travels with the image it is on, never with the metadata: "25% from the left" means
-nothing to a model that is sent no pictures, so the renderer emits it only with the image.
+nothing to a model that is sent no pictures, so the renderer emits it only with the image. It is
+optional on the wire: an item serialized without the key reads as "no cursor recorded".
 
 ## 5. Rendering
 
@@ -130,7 +131,9 @@ url: https://example.com/paper
 
 Until the executor exists (#4), `tweakie_hunter::api::v0_bundle` wraps the captured
 `ContextPacket` into this shape: the sensors' read, the selection, the recent activity, the
-earlier and current screens, and both tails (each as a text item plus its last frame).
+earlier and current screens, and both tails (each as a text item plus its last frame). Every item
+carries the time it was captured — an earlier screen the frame's own time, not the moment the
+bundle was built.
 
 ## 6. Serialization
 

@@ -286,6 +286,8 @@ fn window_name(app: &Option<String>, title: &Option<String>) -> String {
 /// One earlier screen sent with the current one, with what it shows in words.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EarlierFrame {
+    /// When the screen was captured, which can be well before the ask.
+    pub at: SystemTime,
     /// Display the frame shows, as the driver numbers them.
     pub display: u64,
     /// E.g. "before switching to Xcode, 6 s ago: Safari — Paper".
@@ -384,6 +386,7 @@ mod tests {
         let packet = ContextPacket {
             recent_activity: Some("-6 s  switched to Xcode".into()),
             earlier_frames: vec![EarlierFrame {
+                at: SystemTime::now(),
                 display: 1,
                 label: "before switching to Xcode, 6 s ago: Safari".into(),
                 jpeg: vec![1],

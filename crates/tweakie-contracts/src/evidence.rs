@@ -144,7 +144,9 @@ pub struct Image {
     pub region: ImageRegion,
     /// Where the pointer was in the image, as fractions of the display (origin top-left), when
     /// the capture recorded it. It travels with the image: a model that is sent no images never
-    /// learns a cursor position for a screenshot it cannot see.
+    /// learns a cursor position for a screenshot it cannot see. Optional on the wire too: an
+    /// older payload with no `cursor` key reads as no recorded cursor.
+    #[serde(default)]
     pub cursor: Option<(f64, f64)>,
 }
 
@@ -218,6 +220,16 @@ mod tests {
             estimate_tokens: Some(320),
         };
         round_trip(&evidence);
+    }
+
+    #[test]
+    fn an_older_image_without_a_cursor_still_deserializes() {
+        // An item serialized before `cursor` existed has no key for it; it reads as "no cursor
+        // recorded" rather than failing the whole bundle.
+        let json = r#"{"jpeg":[1],"width":1,"height":1,"display":null,"region":"full-display"}"#;
+        let image: Image = serde_json::from_str(json).unwrap();
+        assert_eq!(image.cursor, None);
+        assert_eq!(image.region, ImageRegion::FullDisplay);
     }
 
     #[test]
