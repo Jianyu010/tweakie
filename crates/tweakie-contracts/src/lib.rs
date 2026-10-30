@@ -19,7 +19,10 @@ pub use attention::{
     FocusHypothesis, FocusTarget, Frame, FrameTier, TailKind,
 };
 pub use budget::Budget;
-pub use evidence::{Evidence, EvidenceContent, EvidenceHandle, Provenance};
+pub use evidence::{
+    CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Image, ImageRegion,
+    Provenance, Redaction, RedactionStatus, Tier, Trust,
+};
 pub use hunt::{ContextBundle, HuntOutcome, HuntPlan, HuntRequest, HuntStep, TargetModel};
 pub use issue::{Issue, IssueKind};
 pub use packet::{ContextPacket, EarlierFrame};
