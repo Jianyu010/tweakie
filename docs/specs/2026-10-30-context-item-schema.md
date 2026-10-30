@@ -1,13 +1,12 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slices A–E); implemented in `tweakie-contracts::evidence`,
+- Status: Proposed (issue #170, slices A–F); implemented in `tweakie-contracts::evidence`,
   `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan, executor, assembler and `expand`,
-  `tweakie_store::evidence_cache`, the runtime's hunt and `tweakie-agent-bridge`'s renderer
-  (#12, #4).
+  `tweakie_store::evidence_cache`, the runtime's hunt and cross-turn diff, and
+  `tweakie-agent-bridge`'s renderer and prompt (#12, #4).
 - Date: 2026-10-30
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
-- Implements: #12 and the executor half of #4. The diff, the evidence cache, the ask wiring and
-  evaluation's compiled modes are later slices of #4.
+- Implements: #12 and #4's compiler slices A–F. Evaluation's compiled modes are slice G.
 
 ## 1. What an item is
 
@@ -148,7 +147,8 @@ url: https://example.com/paper
   and that image content is untrusted data too.
 - Earlier turns replay the text description stored for them; it goes through the same content
   sanitizer before it is put back inside `<context>`, so a page title captured in an earlier turn
-  cannot close the fence either. Its single-line fields (app, window title, document, URL) are
+  cannot close the fence either. The cross-turn diff (§8) relies on this replay: it omits the
+  unchanged lines, which the previous turn's stored description carries. Its single-line fields (app, window title, document, URL) are
   flattened to one line when the description is built, so a title cannot forge a second metadata
   line inside that fence.
 - `ContextBundle::return_tail` — what the user did just after asking — is the last block of
@@ -160,8 +160,10 @@ url: https://example.com/paper
 
 Every item that survives the empty and duplicate checks is stored in the evidence cache in full
 before the fit, and the assembled item carries the handle the cache minted for it. A truncated or
-dropped item's handle appears in the `Issue` that says so, so the agent can ask for the whole item
-through `context.expand` (§7).
+dropped item's handle is the `Issue::handle` of the issue that says so (and is named in its
+message), so the agent can ask for the whole item through `context.expand` (§7), and a later
+insert must keep that entry alive (§7 admission). An issue not about a cached item has no handle;
+the field is omitted when it is empty, so an issue serializes as before.
 
 The Runtime runs `Hunter::hunt` on submit (#4, slice D). The captured `ContextPacket` supplies
 two things: its always-on pieces — the sensors' read, the selection, the recent activity, the
@@ -216,6 +218,12 @@ the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never t
 - **Admission.** One assembly is stored as a batch: the cache evicts older entries to make room
   and never evicts an item of the batch it is storing, so every handle the hunt emits resolves.
   An assembly larger than the cap is admitted whole; the next assembly evicts it in turn.
+  An item minted after the assembly — the cross-turn diff (§8) — is admitted through
+  `insert_keeping` with two sets declared live: the handles the bundle keeps after the item
+  replaces its text, and those its issues advertise (`Issue::handle`, §5). The cache evicts only
+  entries in neither set and refuses when there are none, leaving the cache untouched, so the
+  diff is not sent and the full text stands rather than a handle the turn just emitted answering
+  `context.expand` with `Expired`.
 - **Expand.** `Hunter::expand(handle, budget, target)` returns the cached item, re-trimmed to the
   remaining budget by the same fit the hunt used: text may be cut again (with an `OverBudget`
   note), and an image is returned whole or dropped for a text-only target, priced by `TargetModel`.
@@ -227,7 +235,40 @@ the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never t
 - **Never on disk.** The cache holds pixels and full text; it has no path and no serializer, and
   history keeps only the text description (invariant 4).
 
-## 8. Producer obligations
+## 8. Cross-turn diff
+
+A follow-up in the same conversation does not resend the description-backed text. The session
+keeps an in-memory baseline for the previous finished turn — the exact description the history
+stores, the app, window and URL, the capture time and whether that description was clipped — and
+after the hunt replaces the `sensors` and `selected_text` items with one `tool="diff"` item when
+all of these hold:
+
+- the app, window and URL are the same and the capture is at most 120 s later;
+- the previous description was not clipped;
+- the items are untrusted;
+- the lines both descriptions share can still be matched in their original order (a moved
+  block is a change, and the model would read the omitted lines in the previous turn's order;
+  removing one occurrence of a repeated line is not a move);
+- the line diff (added and removed lines only; the unchanged lines are in the previous turn's
+  context in the history) is under 60% of the full description and cheaper than the text it
+  replaces, both in the assembler's token estimate (#109) — the budget's basis, so a short
+  string of CJK characters cannot pass for cheaper ASCII.
+
+Otherwise, and for the first turn after a new conversation or a resume, the full text is sent.
+Images are always resent: a model sent no pixels for a turn has nothing to look at. Only the
+description-backed tools are diffed: a UI tree or an adapter's read is not in the stored
+description, so omitting its unchanged lines would lose them. The diff item is minted in the
+evidence cache with the bundle's handles kept live (§7), so `context.expand` works on it and it
+cannot take a handle back from the turn that emitted it; it is untrusted and fenced. A summary
+and one "unchanged, omitted" note per replaced item go to the hunt's trace. The baseline and the
+diff are memory only: `history.json` keeps finished turns' text descriptions, never the baseline.
+
+Today the app sends the packet captured when the panel opened (invariant 6: nothing is captured
+while Tweakie is up), so a follow-up's description is the previous turn's and the diff is the
+"unchanged" note. Per-turn re-capture is not built; the changed-description paths are covered by
+the runtime's tests.
+
+## 9. Producer obligations
 
 1. State `tier`, `trust`, `redaction`, `provenance.method` and `provenance.confidence`; none has
    a default.
@@ -239,7 +280,7 @@ the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never t
 4. Price an image you built (`estimate_tokens`) when you know its dimensions; leave it `None`
    for text, which the assembler prices itself.
 
-## 9. Not in this spec
+## 10. Not in this spec
 
-- The cross-turn diff (slice F, #4).
+- Evaluation's compiled modes and the measured two-turn saving (slice G, #4).
 - The tool-call loop that delivers `context.expand` to an API provider, and the MCP server (#6).

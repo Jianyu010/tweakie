@@ -43,6 +43,22 @@ pub trait EvidenceCachePort: Send + Sync {
             .flatten()
     }
 
+    /// Stores one item without evicting any handle in `keep` — the items the bundle still
+    /// carries — and returns `None` when the cache has no other entry to make room with. A
+    /// caller that mints an item after the assembly (the cross-turn diff, #4 slice F) uses this
+    /// so it can never take a handle out from under the bundle it is part of: giving up the
+    /// item is always better than leaving an emitted handle unanswered. The default refuses,
+    /// because only a cache that knows its own eviction order can promise this.
+    fn insert_keeping(
+        &self,
+        session: u64,
+        evidence: &Evidence,
+        keep: &[EvidenceHandle],
+    ) -> Option<EvidenceHandle> {
+        let _ = (session, evidence, keep);
+        None
+    }
+
     /// The full item behind `handle`, if this session still holds it.
     fn get(&self, handle: &EvidenceHandle) -> Option<Evidence>;
 }
@@ -82,6 +98,18 @@ fn item_bytes(evidence: &Evidence) -> usize {
         EvidenceContent::Text(text) => text.len(),
         EvidenceContent::Image(image) => image.jpeg.len(),
     }
+}
+
+/// Stores one item under a freshly minted handle and returns that handle.
+fn store(state: &mut State, evidence: &Evidence) -> EvidenceHandle {
+    let handle = EvidenceHandle(format!("h-{}-{}", state.session, state.next));
+    state.next += 1;
+    let mut stored = evidence.clone();
+    stored.handle = handle.clone();
+    state.bytes = state.bytes.saturating_add(item_bytes(evidence));
+    state.order.push_back(handle.0.clone());
+    state.items.insert(handle.0.clone(), stored);
+    handle
 }
 
 impl EvidenceCache {
@@ -148,18 +176,59 @@ impl EvidenceCachePort for EvidenceCache {
                 state.bytes = state.bytes.saturating_sub(item_bytes(&evicted));
             }
         }
-        let mut handles = Vec::with_capacity(items.len());
-        for (evidence, size) in items.iter().zip(sizes) {
-            let handle = EvidenceHandle(format!("h-{}-{}", state.session, state.next));
-            state.next += 1;
-            let mut stored = (*evidence).clone();
-            stored.handle = handle.clone();
-            state.order.push_back(handle.0.clone());
-            state.items.insert(handle.0.clone(), stored);
-            state.bytes = state.bytes.saturating_add(size);
-            handles.push(Some(handle));
+        items
+            .iter()
+            .map(|evidence| Some(store(&mut state, evidence)))
+            .collect()
+    }
+
+    fn insert_keeping(
+        &self,
+        session: u64,
+        evidence: &Evidence,
+        keep: &[EvidenceHandle],
+    ) -> Option<EvidenceHandle> {
+        let mut state = lock(&self.state);
+        if state.session != session {
+            return None;
         }
-        handles
+        let size = item_bytes(evidence);
+        // Evict only entries the bundle no longer carries: the oldest one first, as the ordinary
+        // admission does, but never a handle the caller says is live. An empty cache still takes
+        // an item larger than the byte cap, as `insert_all` does.
+        //
+        // The candidates are chosen before anything is removed: a refusal must leave the cache
+        // exactly as it found it, or the turn pays for entries it did not get an item from.
+        let mut evictions = Vec::new();
+        let mut items = state.items.len();
+        let mut bytes = state.bytes;
+        if items > 0 {
+            for held in &state.order {
+                if items.saturating_add(1) <= MAX_ITEMS && bytes.saturating_add(size) <= MAX_BYTES {
+                    break;
+                }
+                if keep.iter().any(|handle| &handle.0 == held) {
+                    continue;
+                }
+                if let Some(item) = state.items.get(held) {
+                    items -= 1;
+                    bytes = bytes.saturating_sub(item_bytes(item));
+                    evictions.push(held.clone());
+                }
+            }
+            if items.saturating_add(1) > MAX_ITEMS || bytes.saturating_add(size) > MAX_BYTES {
+                return None;
+            }
+        }
+        for handle in evictions {
+            if let Some(evicted) = state.items.remove(&handle) {
+                state.bytes = state.bytes.saturating_sub(item_bytes(&evicted));
+            }
+            if let Some(index) = state.order.iter().position(|held| held == &handle) {
+                state.order.remove(index);
+            }
+        }
+        Some(store(&mut state, evidence))
     }
 
     fn get(&self, handle: &EvidenceHandle) -> Option<Evidence> {
@@ -373,6 +442,117 @@ mod tests {
                 .iter()
                 .all(|handle| cache.get(handle.as_ref().unwrap()).is_some()),
             "the admitted assembly is still whole"
+        );
+    }
+
+    #[test]
+    fn an_insert_keeping_a_live_handle_evicts_an_older_entry_instead() {
+        let cache = EvidenceCache::new();
+        let older = put(&cache, &text("an earlier turn"));
+        let items: Vec<Evidence> = (0..MAX_ITEMS - 1).map(|n| text(&n.to_string())).collect();
+        let refs: Vec<&Evidence> = items.iter().collect();
+        let assembly = cache.insert_all(cache.session(), &refs);
+        // The cache is exactly full and every assembly item is live.
+        let keep: Vec<EvidenceHandle> = assembly.iter().flatten().cloned().collect();
+
+        let minted = cache
+            .insert_keeping(cache.session(), &text("the diff"), &keep)
+            .expect("the earlier entry makes room");
+
+        assert_eq!(
+            cache.get(&older),
+            None,
+            "the entry the bundle dropped gave way"
+        );
+        assert!(cache.get(&minted).is_some());
+        assert!(
+            keep.iter().all(|handle| cache.get(handle).is_some()),
+            "every live handle still resolves"
+        );
+    }
+
+    #[test]
+    fn an_insert_keeping_refuses_when_every_entry_is_live() {
+        let cache = EvidenceCache::new();
+        let items: Vec<Evidence> = (0..MAX_ITEMS).map(|n| text(&n.to_string())).collect();
+        let refs: Vec<&Evidence> = items.iter().collect();
+        let assembly = cache.insert_all(cache.session(), &refs);
+        let keep: Vec<EvidenceHandle> = assembly.iter().flatten().cloned().collect();
+
+        assert_eq!(
+            cache.insert_keeping(cache.session(), &text("the diff"), &keep),
+            None,
+            "it gives up rather than take back a live handle"
+        );
+        assert!(
+            keep.iter().all(|handle| cache.get(handle).is_some()),
+            "the assembly is untouched"
+        );
+
+        // The byte cap behaves the same: an item admitted whole past it leaves no room.
+        cache.clear();
+        let huge = put(&cache, &text(&"y".repeat(MAX_BYTES + 1)));
+        assert_eq!(
+            cache.insert_keeping(
+                cache.session(),
+                &text("the diff"),
+                std::slice::from_ref(&huge)
+            ),
+            None
+        );
+        assert!(cache.get(&huge).is_some());
+
+        // Nothing marked live is a caller saying nothing will be expanded: the oldest entry
+        // makes room as usual.
+        cache.clear();
+        let items: Vec<Evidence> = (0..MAX_ITEMS).map(|n| text(&n.to_string())).collect();
+        let refs: Vec<&Evidence> = items.iter().collect();
+        let assembly = cache.insert_all(cache.session(), &refs);
+        assert!(
+            cache
+                .insert_keeping(cache.session(), &text("the diff"), &[])
+                .is_some()
+        );
+        assert_eq!(
+            cache.get(assembly[0].as_ref().unwrap()),
+            None,
+            "with nothing declared live, the oldest entry gave way"
+        );
+    }
+
+    #[test]
+    fn a_refused_insert_keeping_evicts_nothing() {
+        let cache = EvidenceCache::new();
+        // One oversized item admitted whole in the same assembly as two small ones: the cache
+        // is over its byte cap, so a later insert cannot fit even after every live-safe eviction.
+        let huge = text(&"y".repeat(MAX_BYTES + 1));
+        let first = text("first");
+        let second = text("second");
+        let items = [&huge, &first, &second];
+        let handles = cache.insert_all(cache.session(), &items);
+        let huge_handle = handles[0].clone().unwrap();
+        let first_handle = handles[1].clone().unwrap();
+        let keep = [huge_handle, handles[2].clone().unwrap()];
+
+        assert_eq!(
+            cache.insert_keeping(cache.session(), &text("third"), &keep),
+            None,
+            "the keep set leaves no room"
+        );
+        assert!(
+            cache.get(&first_handle).is_some(),
+            "a refused insert must not have evicted the entry it tried to make room with"
+        );
+    }
+
+    #[test]
+    fn an_insert_keeping_an_empty_cache_admits_an_oversized_item() {
+        let cache = EvidenceCache::new();
+        let huge = text(&"y".repeat(MAX_BYTES + 1));
+        let minted = cache.insert_keeping(cache.session(), &huge, &[]);
+        assert!(
+            minted.is_some_and(|handle| cache.get(&handle).is_some()),
+            "as `insert_all` does: a cache of nothing still takes the item that asks"
         );
     }
 

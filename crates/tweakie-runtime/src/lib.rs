@@ -7,6 +7,7 @@ pub mod api;
 
 mod attention;
 mod budget;
+mod diff;
 mod hunt;
 mod lanes;
 mod router;
