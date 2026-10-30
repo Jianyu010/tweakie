@@ -137,6 +137,10 @@ impl AgentProvider for OpenAiProvider {
         format!("OpenAI-compatible ({})", self.model)
     }
 
+    fn supports_images(&self) -> bool {
+        self.supports_images
+    }
+
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let api = self.make_request(&request);
         AnswerStream::spawn(|sink| stream(api, sink))

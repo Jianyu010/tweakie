@@ -27,8 +27,8 @@ pub struct ContextPacket {
     /// screenshot. Never kept in history (invariant 4).
     pub earlier_frames: Vec<EarlierFrame>,
     /// The screen the user went back to after **this** question (ADR-0003), once the grace has
-    /// settled. The packer meanwhile treats the packet as the Quick-lane bundle; when the Hunter
-    /// path lands this moves to `ContextBundle::return_tail`.
+    /// settled. The request carries it on `ContextBundle::return_tail`: the session mirrors it
+    /// here only so the chip can name it (#4, slice D).
     pub return_tail: Option<AttentionTail>,
     /// The first window the user went back to after the **previous** question, carried to this
     /// turn. Never kept in history.
@@ -210,7 +210,17 @@ fn one_line_field(value: &str) -> Option<String> {
 
 /// The text block for one tail, or `None` when it carries nothing.
 fn tail_block(label: &str, tail: Option<&AttentionTail>, images: bool) -> Option<String> {
-    let tail = tail?;
+    describe_tail(label, tail?, images)
+}
+
+/// One tail as its own fenced, labelled block: where the user went and what they did there, with
+/// a line saying whether its last screen is attached. `None` when the tail carries nothing.
+///
+/// Every value is reduced to one sanitized line and the block is fenced as untrusted data, so a
+/// window title or URL cannot forge a line or close the fence (spec §6 rule 10). The Agent Bridge
+/// renders `ContextBundle::return_tail` with it, and the packet's own description uses it for both
+/// tails.
+pub fn describe_tail(label: &str, tail: &AttentionTail, images: bool) -> Option<String> {
     if tail.returned_to.is_none() && tail.events.is_empty() && tail.frames.is_empty() {
         return None;
     }
@@ -234,8 +244,17 @@ fn tail_block(label: &str, tail: Option<&AttentionTail>, images: bool) -> Option
     }
     if !tail.frames.is_empty() {
         let count = tail.frames.len();
-        lines.push(if images {
+        // Only a non-empty last frame is attached; a capture that produced no bytes must not be
+        // reported as sent.
+        let attached = images
+            && tail
+                .frames
+                .last()
+                .is_some_and(|frame| !frame.jpeg.is_empty());
+        lines.push(if attached {
             format!("  screens: {count} captured, the last one is attached")
+        } else if images {
+            format!("  screens: {count} captured, none sent")
         } else {
             format!("  screens: {count} captured, none sent (this model takes text only)")
         });

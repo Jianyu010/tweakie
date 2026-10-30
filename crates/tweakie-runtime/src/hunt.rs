@@ -1,0 +1,402 @@
+//! The ask flow's hunt (#4, slice D): the Runtime runs `Hunter::hunt` over the packet captured
+//! before any Tweakie UI appeared, while the tail grace runs beside it.
+//!
+//! No producer beyond the screen exists yet (a UI tree, OCR and adapters come with M2), so the
+//! registry has one tool: the screen the user was on, which is the screenshot rung. The packet's
+//! always-on pieces — metadata, selection, recent activity, earlier screens, the post tail — are
+//! the hunt's seed, not a rung: a rung that finds a richer read (a UI tree) replaces the screen
+//! without removing them. The return tail arrives after the hunt and is set on the bundle by the
+//! session, not gathered here (it is rendered as its own block).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tweakie_common::Cancel;
+use tweakie_contracts::{
+    AttentionClip, Budget, ContextPacket, Evidence, HuntOutcome, HuntRequest, Issue, SideEffect,
+    Tier, ToolManifest,
+};
+use tweakie_hunter::api::{
+    Hunter, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort, v0_screen, v0_seed,
+};
+
+use crate::lanes::Lane;
+
+/// Runs the lane's hunt over `packet` and returns the assembled bundle plus its issues and trace.
+///
+/// `recording` matters to the budget: a return tail may attach one more screen after the fit, so
+/// its price stays unspent while the recorder can produce one.
+pub fn hunt(
+    packet: &ContextPacket,
+    clip: Arc<AttentionClip>,
+    question: &str,
+    lane: Lane,
+    supports_images: bool,
+    recording: bool,
+    cancel: Cancel,
+) -> HuntOutcome {
+    let target = lane.target(supports_images);
+    let mut budget = lane.budget();
+    if recording && target.supports_images {
+        // The session sets the return tail after the hunt, and the bridge attaches its last
+        // frame; hold one image's worth of the budget so the bundle still fits. A text-only
+        // model is sent no frame, so nothing is held back from its text.
+        budget.tokens = budget
+            .tokens
+            .map(|tokens| tokens.saturating_sub(target.image_tokens));
+    }
+    let tools = Arc::new(PacketTools {
+        screen: v0_screen(packet),
+    });
+    let hunter = Hunter::new(Ports {
+        model: Arc::new(NoModel),
+        tools,
+        recorder: Arc::new(NoRecorder),
+    });
+    hunter.hunt(
+        HuntRequest {
+            question: question.into(),
+            // Moved, not copied: the clip shares the session's frames.
+            clip,
+            target,
+            seed: v0_seed(packet),
+        },
+        budget,
+        cancel,
+    )
+}
+
+/// What a failed hunt sends instead: everything the capture had, with the failure noted. A panic
+/// or abort in the hunt must not turn the ask into one with no context at all.
+pub fn fallback(packet: &ContextPacket, issue: Issue) -> HuntOutcome {
+    HuntOutcome {
+        bundle: tweakie_hunter::api::v0_bundle(packet),
+        issues: vec![issue],
+        trace: Vec::new(),
+    }
+}
+
+/// The read-only tools over the captured packet. Only the screen exists today; the catalog
+/// therefore offers just the screenshot rung.
+struct PacketTools {
+    screen: Option<Evidence>,
+}
+
+impl ToolRegistryPort for PacketTools {
+    fn catalog(&self) -> Vec<ToolManifest> {
+        self.screen
+            .is_some()
+            .then(|| ToolManifest {
+                name: "screenshot".into(),
+                description: "the screen the user was on when they asked, captured before any \
+                              Tweakie UI appeared"
+                    .into(),
+                input_schema: serde_json::json!({"type": "object", "properties": {}}),
+                tier: Tier::Screenshot,
+                side_effect: SideEffect::ReadsUserState,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    fn invoke(
+        &self,
+        tool: &str,
+        _: &serde_json::Value,
+        _: Budget,
+        _: &Cancel,
+    ) -> Result<Evidence, ToolFailure> {
+        match (&self.screen, tool) {
+            // Already in memory: no OS call, nothing to spend, nothing to cancel.
+            (Some(screen), "screenshot") => Ok(screen.clone()),
+            _ => Err(Issue::unsupported("runtime.tools.invoke").into()),
+        }
+    }
+}
+
+/// No model leaf runs in the Quick lane yet (#53): the planner is deterministic.
+struct NoModel;
+
+impl ModelPort for NoModel {
+    fn infer(
+        &self,
+        _: &str,
+        _: &[Vec<u8>],
+        _: &serde_json::Value,
+    ) -> Result<serde_json::Value, Issue> {
+        Err(Issue::unsupported("runtime.hunt.model"))
+    }
+}
+
+/// Attention comes from the clip the app captured; the hunt itself does not read the recorder.
+struct NoRecorder;
+
+impl RecorderPort for NoRecorder {
+    fn snapshot(&self, _: Duration) -> AttentionClip {
+        AttentionClip::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use tweakie_contracts::{
+        Confidence, EarlierFrame, EvidenceContent, FocusTarget, Frame, FrameTier, IssueKind,
+        TailKind,
+    };
+
+    use super::*;
+
+    fn packet() -> ContextPacket {
+        ContextPacket {
+            app_name: Some("Safari".into()),
+            window_title: Some("Paper".into()),
+            selected_text: Some("the fold".into()),
+            screenshot_jpeg: Some(vec![9]),
+            ..Default::default()
+        }
+    }
+
+    /// A packet with every always-on image: two earlier screens, the previous turn's tail screen
+    /// and the current one, plus a selection at the capture's cap.
+    fn rich_packet() -> ContextPacket {
+        let at = SystemTime::UNIX_EPOCH;
+        let later = |secs| at + Duration::from_secs(secs);
+        ContextPacket {
+            captured_at: later(3),
+            app_name: Some("Safari".into()),
+            selected_text: Some("x".repeat(ContextPacket::MAX_SELECTED_TEXT_CHARS)),
+            earlier_frames: vec![
+                EarlierFrame {
+                    at,
+                    display: 1,
+                    label: "before switching".into(),
+                    jpeg: vec![1],
+                },
+                EarlierFrame {
+                    at: later(1),
+                    display: 2,
+                    label: "before that".into(),
+                    jpeg: vec![2],
+                },
+            ],
+            post_tail: Some(tweakie_contracts::AttentionTail {
+                kind: TailKind::Post,
+                left_at: later(2),
+                returned_to: Some(FocusTarget {
+                    app: Some("Xcode".into()),
+                    window_title: Some("main.rs".into()),
+                    element: None,
+                }),
+                frames: vec![Frame {
+                    at: later(2),
+                    display: 1,
+                    tier: FrameTier::Tail,
+                    jpeg: vec![3],
+                    cursor_crop: None,
+                }],
+                events: Vec::new(),
+                issues: Vec::new(),
+            }),
+            screenshot_jpeg: Some(vec![9]),
+            ..Default::default()
+        }
+    }
+
+    fn run(packet: &ContextPacket, supports_images: bool, recording: bool) -> HuntOutcome {
+        hunt(
+            packet,
+            Arc::new(AttentionClip::default()),
+            "What is this?",
+            Lane::Quick,
+            supports_images,
+            recording,
+            Cancel::default(),
+        )
+    }
+
+    #[test]
+    fn a_quick_hunt_keeps_the_packets_text_and_its_screen() {
+        let out = run(&packet(), true, false);
+        assert!(out.issues.is_empty(), "{:?}", out.issues);
+        let tools: Vec<&str> = out
+            .bundle
+            .evidence
+            .iter()
+            .map(|e| e.provenance.tool.as_str())
+            .collect();
+        assert!(tools.contains(&"sensors"), "{tools:?}");
+        assert!(tools.contains(&"selected_text"), "{tools:?}");
+        assert_eq!(
+            out.bundle
+                .evidence
+                .iter()
+                .filter(|e| matches!(e.content, EvidenceContent::Image(_)))
+                .count(),
+            1,
+            "the screen is gathered once, by the screenshot rung"
+        );
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.source == "hunter.executor"),
+            "the executors trail reaches the outcome"
+        );
+    }
+
+    #[test]
+    fn a_recorded_quick_hunt_keeps_the_current_screen() {
+        let out = run(&rich_packet(), true, true);
+        let screens: Vec<&tweakie_contracts::Evidence> = out
+            .bundle
+            .evidence
+            .iter()
+            .filter(|e| matches!(e.content, EvidenceContent::Image(_)))
+            .collect();
+        assert!(
+            screens
+                .iter()
+                .any(|e| e.provenance.source.as_deref() == Some("Current screen")),
+            "the screen the user is on survives a bundle that cannot hold every image: {:?}",
+            screens
+                .iter()
+                .map(|e| e.provenance.source.as_deref())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            screens.len(),
+            3,
+            "the budget drops a seed screen, never the screen the user is on"
+        );
+        let sources: Vec<Option<&str>> = screens
+            .iter()
+            .map(|e| e.provenance.source.as_deref())
+            .collect();
+        assert!(
+            sources.contains(&Some("before that")),
+            "the screen just before the ask survives: {sources:?}"
+        );
+        assert!(
+            !sources.contains(&Some("before switching")),
+            "the oldest screen is the one dropped: {sources:?}"
+        );
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.is_some_and(|s| s.starts_with("after_previous_question"))),
+            "the previous tail's screen is newer than both visits: {sources:?}"
+        );
+    }
+
+    #[test]
+    fn a_text_only_hunt_keeps_its_whole_token_budget() {
+        let mut packet = packet();
+        // 40,000 Latin characters, ~10,000 tokens: more than either budget, so the kept length
+        // shows how much the assembler was allowed to spend.
+        packet.recent_activity = Some("a".repeat(40_000));
+        let out = run(&packet, false, true);
+        let activity = out
+            .bundle
+            .evidence
+            .iter()
+            .find(|e| e.provenance.tool == "recorder")
+            .expect("the recent activity survives");
+        let EvidenceContent::Text(text) = &activity.content else {
+            panic!("the activity is text");
+        };
+        assert!(
+            text.chars().count() > 36_000,
+            "a text-only model gets no tail frame, so nothing is held back from its text: kept {}",
+            text.chars().count()
+        );
+    }
+
+    #[test]
+    fn a_failed_hunt_still_sends_the_captured_context() {
+        let out = fallback(
+            &packet(),
+            Issue::new(IssueKind::Failed, "the hunt did not finish"),
+        );
+        assert_eq!(out.issues.len(), 1);
+        assert_eq!(out.issues[0].kind, IssueKind::Failed);
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .any(|e| e.provenance.tool == "sensors"),
+            "the metadata is still sent"
+        );
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .any(|e| matches!(e.content, EvidenceContent::Image(_))),
+            "and the screen"
+        );
+    }
+
+    #[test]
+    fn a_capture_without_a_screen_still_sends_its_text() {
+        let mut packet = packet();
+        packet.screenshot_jpeg = None;
+        let out = run(&packet, true, false);
+        assert!(
+            out.issues.is_empty(),
+            "a seed is context, not a missing tool: {:?}",
+            out.issues
+        );
+        assert!(out.bundle.evidence.iter().all(|e| e.tier == Tier::Text));
+    }
+
+    #[test]
+    fn a_text_only_model_gets_no_screen() {
+        let out = run(&packet(), false, false);
+        assert!(out.bundle.evidence.iter().all(|e| e.tier == Tier::Text));
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("takes no images"))
+        );
+    }
+
+    #[test]
+    fn the_screen_keeps_its_capture_facts() {
+        let packet = packet();
+        let out = run(&packet, true, false);
+        let screen = out
+            .bundle
+            .evidence
+            .iter()
+            .find(|e| matches!(e.content, EvidenceContent::Image(_)))
+            .unwrap();
+        assert_eq!(screen.tier, Tier::Screenshot);
+        assert_eq!(
+            screen.provenance.at, packet.captured_at,
+            "the capture's own time, not the hunt's"
+        );
+        assert_eq!(screen.provenance.confidence, Confidence::High);
+    }
+
+    #[test]
+    fn an_unknown_tool_is_an_unsupported_note() {
+        let tools = PacketTools {
+            screen: v0_screen(&packet()),
+        };
+        let failure = tools
+            .invoke(
+                "ui_tree",
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap_err();
+        assert_eq!(failure.issue.kind, IssueKind::Unsupported);
+        assert_eq!(
+            failure.spent,
+            Budget::default(),
+            "nothing ran, nothing spent"
+        );
+        assert_eq!(tools.catalog().len(), 1, "only the screen is offered");
+    }
+}

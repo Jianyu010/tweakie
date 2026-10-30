@@ -1,14 +1,23 @@
 //! The ask panel's model: one conversation about the screen captured when the panel opened.
 //! Port of `AskModel` in `AskPanel.swift`, without any UI so it can be tested.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 use tweakie_agent_bridge::api::{AgentOutput, AskRequest};
-use tweakie_contracts::{AttentionTail, ContextPacket, TailKind};
+use tweakie_contracts::{AttentionClip, AttentionTail, ContextBundle, ContextPacket, TailKind};
 use tweakie_store::api::{Conversation, ConversationTurn};
 
 #[derive(Debug, Default)]
 pub struct Session {
     context: ContextPacket,
+    /// The rolling buffer's clip taken before any Tweakie UI appeared, for the hunt's Attention
+    /// step (#4, slice D). Empty when the recorder was off or the app had none. Shared, because
+    /// it can hold the recorder's frames (up to ~15 MB) and a submit must not copy them.
+    clip: Arc<AttentionClip>,
+    /// What the user did right after asking, once the tail settles. It is not part of the packet:
+    /// it becomes `ContextBundle::return_tail` of this turn's request (#4, slice D).
+    return_tail: Option<AttentionTail>,
     conversation: Conversation,
     /// The question being answered (or that failed), shown below the finished turns.
     pending: Option<String>,
@@ -43,8 +52,31 @@ pub struct TurnView {
 impl Session {
     /// Opens a new conversation about `context`.
     pub fn reset(&mut self, context: ContextPacket) {
+        self.reset_with_clip(context, AttentionClip::default());
+    }
+
+    /// Opens a new conversation about `context`, keeping the clip the hunt's Attention step reads.
+    pub fn reset_with_clip(&mut self, context: ContextPacket, clip: AttentionClip) {
         self.context = context;
+        self.clip = Arc::new(clip);
         self.new_conversation();
+    }
+
+    /// The context captured when the panel opened, for the Runtime's hunt.
+    pub fn context(&self) -> &ContextPacket {
+        &self.context
+    }
+
+    /// The clip captured before any Tweakie UI appeared, for `HuntRequest::clip`. A pointer
+    /// clone: the frames are not copied.
+    pub fn clip(&self) -> Arc<AttentionClip> {
+        Arc::clone(&self.clip)
+    }
+
+    /// The run the panel is on. Stored notes keyed to another run belong to an earlier ask and
+    /// are not shown (#4).
+    pub fn run_id(&self) -> u64 {
+        self.run
     }
 
     pub fn new_conversation(&mut self) {
@@ -71,7 +103,12 @@ impl Session {
             return false;
         }
         match tail.kind {
-            TailKind::Return => self.context.return_tail = Some(tail),
+            TailKind::Return => {
+                // Mirrored on the packet so the chip can name it; the request takes the bundle's
+                // own `return_tail` field instead of an item.
+                self.context.return_tail = Some(tail.clone());
+                self.return_tail = Some(tail);
+            }
             TailKind::Post => self.context.post_tail = Some(tail),
         }
         true
@@ -98,6 +135,7 @@ impl Session {
     /// turn that consumes it. Neither carries into a later request, and neither stays in memory
     /// once the turn ends, failed or not.
     fn clear_tails(&mut self) {
+        self.return_tail = None;
         self.context.return_tail = None;
         self.context.post_tail = None;
     }
@@ -117,16 +155,17 @@ impl Session {
         Some(self.run)
     }
 
-    /// The request to send for run `run`, with the context and tails as they are now, or `None`
-    /// when that run was abandoned or has not started.
-    pub fn request(&self, run: u64) -> Option<AskRequest> {
+    /// The request to send for run `run`, built from the hunt's `bundle` and the tails as they are
+    /// now, or `None` when that run was abandoned or has not started. The return tail is set here,
+    /// after the hunt, as the bundle's own field (#4, slice D).
+    pub fn request(&self, run: u64, mut bundle: ContextBundle) -> Option<AskRequest> {
         if run != self.run || !self.busy {
             return None;
         }
+        bundle.return_tail = self.return_tail.clone();
         Some(AskRequest {
             question: self.pending.clone()?,
-            // The Quick lane has no hunt yet: the packet's own items are the bundle (#12).
-            bundle: tweakie_hunter::api::v0_bundle(&self.context),
+            bundle,
             history: self.conversation.turns.clone(),
         })
     }
@@ -232,41 +271,43 @@ mod tests {
         }
     }
 
+    /// The bundle the hunt produced, as the app hands it over; the session only adds the tail.
+    fn bundle(s: &Session) -> ContextBundle {
+        tweakie_hunter::api::v0_bundle(s.context())
+    }
+
     #[test]
     fn a_tail_never_carries_into_the_next_request() {
-        let tail = AttentionTail {
-            kind: TailKind::Return,
-            left_at: SystemTime::now(),
-            returned_to: None,
-            frames: Vec::new(),
-            events: Vec::new(),
-            issues: Vec::new(),
-        };
         let mut s = session();
-        s.context.return_tail = Some(tail.clone());
-        s.context.post_tail = Some(tail);
         let run = s.begin("Next?").unwrap();
-        let next = s.request(run).unwrap();
+        assert!(s.attach_tail(run, tail(TailKind::Return)));
+        let next = s.request(run, bundle(&s)).unwrap();
+        assert!(
+            next.bundle.return_tail.is_some(),
+            "this ask's tail is its own block"
+        );
         assert!(
             !next
                 .bundle
                 .evidence
                 .iter()
-                .any(|e| e.provenance.tool == "attention_tail"),
-            "no tail item in the next request"
+                .any(|e| e.provenance.source.as_deref() == Some("after_asking")),
+            "and not an item"
         );
         s.cancel();
 
-        // The finish path clears them from the session too.
-        s.context.return_tail = Some(AttentionTail {
-            kind: TailKind::Return,
-            left_at: SystemTime::now(),
-            returned_to: None,
-            frames: Vec::new(),
-            events: Vec::new(),
-            issues: Vec::new(),
-        });
         let run = s.begin("One more?").unwrap();
+        assert!(
+            s.request(run, bundle(&s))
+                .unwrap()
+                .bundle
+                .return_tail
+                .is_none(),
+            "a cancelled turn's tail does not carry"
+        );
+
+        // The finish path clears them from the session too.
+        assert!(s.attach_tail(run, tail(TailKind::Return)));
         s.apply(
             run,
             tweakie_agent_bridge::api::AgentOutput::Text("ok".into()),
@@ -307,7 +348,7 @@ mod tests {
     fn answer_streams_then_becomes_a_turn() {
         let mut s = session();
         let run = s.begin("  What is this? ").unwrap();
-        let req = s.request(run).unwrap();
+        let req = s.request(run, bundle(&s)).unwrap();
         assert_eq!(req.question, "What is this?");
         assert!(req.history.is_empty());
         assert!(s.begin("again").is_none(), "one answer at a time");
@@ -330,7 +371,7 @@ mod tests {
         assert!(!s.is_busy());
 
         let run = s.begin("And the river?").unwrap();
-        let follow_up = s.request(run).unwrap();
+        let follow_up = s.request(run, bundle(&s)).unwrap();
         assert_eq!(follow_up.history.len(), 1, "follow-ups carry earlier turns");
     }
 
@@ -367,7 +408,19 @@ mod tests {
         assert!(s.snapshot(vec![]).turns.is_empty());
         s.resume(past);
         let run = s.begin("second").unwrap();
-        assert_eq!(s.request(run).unwrap().history.len(), 1);
+        assert_eq!(s.request(run, bundle(&s)).unwrap().history.len(), 1);
+    }
+
+    #[test]
+    fn a_new_conversation_or_resume_moves_the_panel_past_a_run() {
+        // Notes stored for a hunt are keyed to its run; these are the moves that must hide them.
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        s.new_conversation();
+        assert_ne!(s.run_id(), run, "a new conversation drops the old run");
+        let run = s.begin("q2").unwrap();
+        s.resume(Conversation::default());
+        assert_ne!(s.run_id(), run, "a resume drops the old run");
     }
 
     #[test]

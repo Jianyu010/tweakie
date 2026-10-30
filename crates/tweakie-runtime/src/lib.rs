@@ -1,11 +1,13 @@
 //! L4 Session Runtime (spec §2, §5, issue #50): runs one session end to end and is the composition
-//! root. Today it holds the ask panel's session model, moved from `tweakie-app`; lanes, budgets,
-//! the tool-call router and the wiring are not built yet. [`api`] is the only public surface.
+//! root. Today it holds the ask panel's session model and the Quick lane's hunt (the packet as a
+//! read-only tool registry, seeded with what the capture always contributes); the tool-call router
+//! and the job lane are not built yet. [`api`] is the only public surface.
 
 pub mod api;
 
 mod attention;
 mod budget;
+mod hunt;
 mod lanes;
 mod router;
 mod session;

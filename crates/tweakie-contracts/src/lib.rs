@@ -25,6 +25,6 @@ pub use evidence::{
 };
 pub use hunt::{ContextBundle, HuntOutcome, HuntPlan, HuntRequest, HuntStep, TargetModel};
 pub use issue::{Issue, IssueKind};
-pub use packet::{ContextPacket, EarlierFrame};
+pub use packet::{ContextPacket, EarlierFrame, describe_tail};
 pub use tool::{SideEffect, ToolManifest};
 pub use trace::TraceEvent;

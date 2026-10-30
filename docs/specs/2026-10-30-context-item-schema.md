@@ -1,7 +1,7 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slices A–C); implemented in `tweakie-contracts::evidence`,
-  `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan and executor, and
+- Status: Proposed (issue #170, slices A–D); implemented in `tweakie-contracts::evidence`,
+  `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan and executor, the runtime's hunt and
   `tweakie-agent-bridge`'s renderer (#12, #4).
 - Date: 2026-10-30
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
@@ -150,12 +150,25 @@ url: https://example.com/paper
   cannot close the fence either. Its single-line fields (app, window title, document, URL) are
   flattened to one line when the description is built, so a title cannot forge a second metadata
   line inside that fence.
+- `ContextBundle::return_tail` — what the user did just after asking — is the last block of
+  `<context>`: an `after_asking:` label, its own `<tail trust="untrusted">` fence with the same
+  sanitizing as the packet's tails, and its last frame under the image label when the model takes
+  images (the Runtime keeps one image's price unspent while the recorder can produce a tail for a
+  model that takes images). A frame with no bytes is not attached and the block says none was
+  sent.
 
-Until the ask flow runs the Hunter's ladder (slice D, #4), `tweakie_hunter::api::v0_bundle`
-wraps the captured `ContextPacket` into this shape: the sensors' read, the selection, the recent
-activity, the earlier and current screens, and both tails (each as a text item plus its last
-frame). Every item carries the time it was captured — an earlier screen the frame's own time, not
-the moment the bundle was built.
+The Runtime runs `Hunter::hunt` on submit (#4, slice D). The captured `ContextPacket` supplies
+two things: its always-on pieces — the sensors' read, the selection, the recent activity, the
+earlier screens and the post tail — travel as `HuntRequest::seed`, because no ladder rung
+produces them and a rung that replaces the screen must not remove them; the current screen is the
+screenshot rung, served by the runtime's packet-backed tool registry. The hunted evidence precedes
+the seed inside a tier and the seed's screens are ordered newest first (the rank is stable), so a
+budget too small for every image drops the oldest screens before the one the ask gathered. The
+return tail arrives
+after the hunt and is set on `ContextBundle::return_tail`, rendered above as its own block. Every
+item carries the time it was captured — an earlier screen the frame's own time, not the moment the
+bundle was built. `tweakie_hunter::api::v0_bundle` still builds a complete bundle without a
+Hunter (the use-case runner and tests).
 
 ## 6. Serialization
 
