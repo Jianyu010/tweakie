@@ -21,9 +21,9 @@
 //!
 //! The walk is sequential: a fallback ladder cannot run its rungs in parallel. The parallel DAG
 //! over independent steps waits for the Strategist (#53). The walk does not do the final fit: it
-//! tracks what is left of the caller's budget so no step is given more than the hunt was, and so
-//! an image it could not keep is never gathered in the first place; the assembler decides what
-//! the bundle actually holds.
+//! tracks what is left of the caller's budget so no step is given more than the hunt was, and
+//! drops an image whose real price does not fit once the producer reports it; the assembler
+//! decides what the bundle actually holds.
 
 use std::time::{Instant, SystemTime};
 
@@ -76,8 +76,8 @@ pub(crate) fn run(
     let mut execution = Execution::default();
     let deadline = budget.time.map(|time| Instant::now() + time);
     // What is left of the hunt's budget. The assembler fits the tokens again at the end; the walk
-    // tracks them only to avoid invoking a step it could not keep, and never gives a step more
-    // than the caller gave the hunt (spec §6 rule 9).
+    // tracks them only to stop when nothing is left, and never gives a step more than the caller
+    // gave the hunt (spec §6 rule 9).
     let mut left_tokens = budget.tokens;
     let mut left_cost = budget.cost_micro_usd;
     let mut left_actions = budget.actions;
@@ -87,6 +87,9 @@ pub(crate) fn run(
     // written only once the next rung passes its checks and actually runs, so a note never
     // promises a tier that a spent budget or a cancel then skips.
     let mut descent: Option<(usize, IssueKind, String)> = None;
+    // The same for a low-confidence rung: the kept item is noted at once, but "trying the next
+    // tier" waits until that tier actually runs (F9).
+    let mut retry: Option<usize> = None;
 
     for (index, step) in plan.steps.iter().enumerate() {
         untried_from = index;
@@ -98,16 +101,10 @@ pub(crate) fn run(
             stop = Some(Stop::OutOfTime);
             break;
         }
-        // An image needs its reserve up front; a text step is priced after it runs, but with no
-        // tokens left its item could not be kept, so it is not worth running.
+        // With no tokens left, not even a text item could be kept. An image's reserve is only an
+        // upper bound: its producer may price it lower, so the walk lets it run and the
+        // `overspent` check drops it if its real price does not fit (F8).
         if left_tokens == Some(0) {
-            stop = Some(Stop::OutOfTokens);
-            break;
-        }
-        if let Some(remaining) = left_tokens
-            && let Some(reserve) = step.budget.tokens
-            && reserve > remaining
-        {
             stop = Some(Stop::OutOfTokens);
             break;
         }
@@ -120,7 +117,8 @@ pub(crate) fn run(
             break;
         }
 
-        // The next rung is about to run: now the earlier descent can be announced.
+        // The next rung is about to run: now the earlier descent can be announced, and a
+        // low-confidence item can be said to be followed by this tier.
         if let Some((from, kind, reason)) = descent.take() {
             execution.issues.push(Issue::new(
                 kind,
@@ -129,6 +127,13 @@ pub(crate) fn run(
                     tier_label(plan.steps[from].tier),
                     tier_label(step.tier)
                 ),
+            ));
+        }
+        if let Some(from) = retry.take() {
+            execution.note(format!(
+                "trying the {} tier after a low-confidence {} item",
+                tier_label(step.tier),
+                tier_label(plan.steps[from].tier)
             ));
         }
 
@@ -173,12 +178,17 @@ pub(crate) fn run(
                 left_tokens = spend(left_tokens, assembler::estimate_tokens(&evidence, target));
                 charge(&evidence.cost, &mut left_cost, &mut left_actions);
                 if evidence.provenance.confidence == Confidence::Low {
+                    // The kept item is a fact; "trying the next tier" is announced only once that
+                    // tier actually runs (F9), and the last tier has none.
                     execution.note(format!(
-                        "{}: kept a low-confidence {} item and trying the next tier",
+                        "{}: kept a low-confidence {} item",
                         step.tool,
                         tier_label(evidence.tier)
                     ));
                     execution.evidence.push(evidence);
+                    if plan.steps.get(index + 1).is_some() {
+                        retry = Some(index);
+                    }
                 } else {
                     let untried = plan.steps.len() - index - 1;
                     execution.note(format!(
@@ -232,23 +242,14 @@ pub(crate) fn run(
             execution.note(format!("out of time; {} tier(s) not tried", untried.len()));
         }
         Stop::OutOfTokens => {
-            let remaining = left_tokens.unwrap_or_default();
             for step in untried {
-                // An image tier states what it needs; a text tier is priced after it runs, so the
-                // only fact is that nothing is left for it.
-                let message = match step.budget.tokens {
-                    Some(reserve) => format!(
-                        "the token budget has ~{remaining} left, less than the ~{reserve} a {} needs",
-                        tier_label(step.tier)
-                    ),
-                    None => format!(
+                execution.issues.push(Issue::new(
+                    IssueKind::OverBudget,
+                    format!(
                         "the token budget is spent; the {} tier was not tried",
                         tier_label(step.tier)
                     ),
-                };
-                execution
-                    .issues
-                    .push(Issue::new(IssueKind::OverBudget, message));
+                ));
             }
             execution.note(format!(
                 "out of tokens; {} tier(s) not tried",
@@ -580,6 +581,71 @@ mod tests {
             execution.issues.is_empty(),
             "a partial read is not an error"
         );
+        assert!(
+            execution.trace.iter().any(|event| event
+                .message
+                .contains("trying the crop tier after a low-confidence UI tree item")),
+            "the trail names the retry once it runs"
+        );
+    }
+
+    #[test]
+    fn a_low_confidence_last_tier_does_not_promise_another() {
+        let registry = Registry::new(|_| {
+            Ok(evidence(
+                Tier::Screenshot,
+                "screenshot",
+                Confidence::Low,
+                "partial",
+            ))
+        });
+        let plan = plan(vec![step(1, Tier::Screenshot, "screenshot")]);
+        let execution = run_plan(&plan, &registry, Budget::default(), &Cancel::default());
+        assert_eq!(execution.evidence.len(), 1);
+        assert!(execution.trace.iter().any(|event| {
+            event
+                .message
+                .contains("kept a low-confidence screenshot item")
+        }));
+        assert!(
+            !execution
+                .trace
+                .iter()
+                .any(|event| event.message.contains("trying the")),
+            "there is no next tier to promise"
+        );
+    }
+
+    #[test]
+    fn a_low_confidence_item_whose_next_tier_stops_does_not_promise_it() {
+        let registry = Registry::new(|tool| match tool {
+            "ui_tree" => {
+                let mut item = evidence(Tier::UiTree, "ui_tree", Confidence::Low, "tree");
+                item.cost.cost_micro_usd = Some(1);
+                Ok(item)
+            }
+            other => panic!("{other} must not run"),
+        });
+        let budget = Budget {
+            cost_micro_usd: Some(1),
+            ..Budget::default()
+        };
+        let execution = run_plan(&ladder(), &registry, budget, &Cancel::default());
+        assert_eq!(registry.calls(), ["ui_tree"]);
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message.contains("kept a low-confidence UI tree item"))
+        );
+        assert!(
+            !execution
+                .trace
+                .iter()
+                .any(|event| event.message.contains("trying the")),
+            "the cost budget stopped the next tier: {:?}",
+            execution.trace
+        );
     }
 
     #[test]
@@ -606,26 +672,65 @@ mod tests {
     }
 
     #[test]
-    fn an_image_the_budget_cannot_pay_for_stops_the_walk() {
+    fn an_image_the_budget_cannot_pay_for_falls_through() {
         let registry = Registry::new(|tool| match tool {
             "ui_tree" => Ok(evidence(Tier::UiTree, "ui_tree", Confidence::Low, "tree")),
-            other => panic!("{other} must not run"),
+            "crop" => Ok(image(Tier::Crop, "crop")),
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other}"),
         });
         let budget = Budget {
             tokens: Some(10),
             ..Budget::default()
         };
         let execution = run_plan(&ladder(), &registry, budget, &Cancel::default());
-        assert_eq!(registry.calls(), ["ui_tree"], "the crop is never gathered");
-        assert_eq!(execution.evidence.len(), 1);
-        // The crop (1,600) and the screenshot (1,600) are both untried and both explained.
+        // The reserve is an upper bound, so each image is gathered and then dropped for its real
+        // price; the walk does not stop before seeing what the producer charges (F8).
+        assert_eq!(registry.calls(), ["ui_tree", "crop", "screenshot"]);
+        assert_eq!(
+            execution.evidence.len(),
+            1,
+            "only the low-confidence text is kept"
+        );
         let over: Vec<&Issue> = execution
             .issues
             .iter()
             .filter(|issue| issue.kind == IssueKind::OverBudget)
             .collect();
         assert_eq!(over.len(), 2);
-        assert!(over[0].message.contains("less than the ~1600 a crop needs"));
+        assert!(
+            over[0]
+                .message
+                .contains("needs ~1600 tokens, more than the ~9 left"),
+            "{}",
+            over[0].message
+        );
+        assert!(over[1].message.contains("it was the last tier"));
+    }
+
+    #[test]
+    fn a_cheap_image_fits_even_below_its_reserve() {
+        let registry = Registry::new(|tool| match tool {
+            "crop" => {
+                let mut item = image(Tier::Crop, "crop");
+                item.estimate_tokens = Some(100);
+                Ok(item)
+            }
+            other => panic!("{other}"),
+        });
+        let plan = plan(vec![step(1, Tier::Crop, "crop")]);
+        let budget = Budget {
+            tokens: Some(1_000),
+            ..Budget::default()
+        };
+        let execution = run_plan(&plan, &registry, budget, &Cancel::default());
+        assert_eq!(
+            registry.calls(),
+            ["crop"],
+            "the 1,600 reserve is an upper bound, not a price"
+        );
+        assert_eq!(execution.evidence.len(), 1);
+        assert!(execution.issues.is_empty(), "{:?}", execution.issues);
     }
 
     #[test]
@@ -894,11 +999,15 @@ mod tests {
     #[test]
     fn a_downgrade_note_is_not_made_when_the_next_tier_never_runs() {
         let registry = Registry::new(|tool| match tool {
-            "ui_tree" => Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, "  ")),
+            "ui_tree" => {
+                let mut item = evidence(Tier::UiTree, "ui_tree", Confidence::High, "  ");
+                item.cost.cost_micro_usd = Some(1);
+                Ok(item)
+            }
             other => panic!("{other} must not run"),
         });
         let budget = Budget {
-            tokens: Some(1_000),
+            cost_micro_usd: Some(1),
             ..Budget::default()
         };
         let execution = run_plan(&ladder(), &registry, budget, &Cancel::default());
