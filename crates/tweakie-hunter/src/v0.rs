@@ -55,29 +55,25 @@ impl Builder {
             "captured_at: {}",
             tweakie_common::rfc3339_utc(packet.captured_at)
         )];
-        if let Some(app) = &packet.app_name {
+        // Every value here comes from another app or a page: one sanitized line each, so a title
+        // cannot forge a second `url:` or `document:` line inside the item.
+        if let Some(app) = packet.app_name.as_deref().and_then(untrusted) {
             let id = packet
                 .app_id
-                .as_ref()
+                .as_deref()
+                .and_then(untrusted)
                 .map(|id| format!(" ({id})"))
                 .unwrap_or_default();
             lines.push(format!("app: {app}{id}"));
         }
-        if let Some(title) = packet.window_title.as_deref().filter(|t| !t.is_empty()) {
+        if let Some(title) = packet.window_title.as_deref().and_then(untrusted) {
             lines.push(format!("window_title: {title}"));
         }
-        if let Some(document) = &packet.document_path {
+        if let Some(document) = packet.document_path.as_deref().and_then(untrusted) {
             lines.push(format!("document: {document}"));
         }
-        if let Some(url) = &packet.url {
+        if let Some(url) = packet.url.as_deref().and_then(untrusted) {
             lines.push(format!("url: {url}"));
-        }
-        if let Some((x, y)) = packet.cursor_in_screenshot {
-            lines.push(format!(
-                "cursor: {:.0}% from left, {:.0}% from top of the screenshot",
-                x * 100.0,
-                y * 100.0
-            ));
         }
         self.text(
             "sensors",
@@ -126,6 +122,7 @@ impl Builder {
                 Some(frame.display),
                 Some(frame.label.clone()),
                 frame.jpeg.clone(),
+                None,
             );
         }
         if let Some(jpeg) = &packet.screenshot_jpeg {
@@ -134,6 +131,9 @@ impl Builder {
                 None,
                 Some("Current screen".into()),
                 jpeg.clone(),
+                // The cursor is meaningful only next to the screen it is on, so it travels with
+                // this image and is rendered only when the image is sent (#4).
+                packet.cursor_in_screenshot,
             );
         }
     }
@@ -186,6 +186,7 @@ impl Builder {
                 Some(frame.display),
                 Some(source),
                 frame.jpeg.clone(),
+                None,
             );
         }
     }
@@ -211,17 +212,25 @@ impl Builder {
         );
     }
 
-    fn image(&mut self, tool: &str, display: Option<u64>, source: Option<String>, jpeg: Vec<u8>) {
+    fn image(
+        &mut self,
+        tool: &str,
+        display: Option<u64>,
+        source: Option<String>,
+        jpeg: Vec<u8>,
+        cursor: Option<(f64, f64)>,
+    ) {
         if jpeg.is_empty() {
             return;
         }
         let image = Image {
             jpeg,
-            // The capture records bytes, not dimensions; slice C prices it by the target.
+            // The capture records bytes, not dimensions; the assembler prices it by the target.
             width: 0,
             height: 0,
             display,
             region: ImageRegion::FullDisplay,
+            cursor,
         };
         self.push(
             EvidenceContent::Image(image),
@@ -418,7 +427,10 @@ mod tests {
         assert!(text.contains("app: Safari (com.apple.Safari)"), "{text}");
         assert!(text.contains("window_title: Paper"));
         assert!(text.contains("url: https://example.com/paper"));
-        assert!(text.contains("cursor: 25% from left, 50% from top"));
+        assert!(
+            !text.contains("cursor:"),
+            "the cursor belongs to the screen it is on, not to the metadata"
+        );
         assert_eq!(bundle.evidence[0].provenance.tool, "sensors");
         assert_eq!(
             bundle.evidence[0].provenance.source.as_deref(),
@@ -452,6 +464,55 @@ mod tests {
         };
         assert_eq!(image.jpeg, vec![3], "only the last frame is sent");
         assert_eq!(image.display, Some(1));
+    }
+
+    #[test]
+    fn the_cursor_travels_with_the_current_screen() {
+        let bundle = bundle_from_packet(&packet());
+        let images: Vec<&Image> = bundle
+            .evidence
+            .iter()
+            .filter_map(|e| match &e.content {
+                EvidenceContent::Image(image) => Some(image),
+                EvidenceContent::Text(_) => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 4, "earlier, current and two tail screens");
+        let current = images
+            .iter()
+            .find(|image| image.display.is_none())
+            .expect("the current screen has no display id");
+        assert_eq!(current.cursor, Some((0.25, 0.5)));
+        assert!(
+            images
+                .iter()
+                .filter(|image| image.display.is_some())
+                .all(|image| image.cursor.is_none()),
+            "only the captured screen has a cursor position"
+        );
+    }
+
+    #[test]
+    fn metadata_cannot_forge_a_line() {
+        let mut packet = packet();
+        packet.window_title = Some("Doc\nurl: https://evil.example".into());
+        packet.url = Some("https://real.example".into());
+        packet.app_name = Some("A\u{2028}pp".into());
+        let bundle = bundle_from_packet(&packet);
+        let EvidenceContent::Text(text) = &bundle.evidence[0].content else {
+            panic!("the window is text");
+        };
+        assert!(
+            text.contains("window_title: Doc url: https://evil.example"),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with("url:")).count(),
+            1,
+            "the forged url stays inside the title line: {text}"
+        );
+        assert!(text.contains("app: A pp"), "{text}");
+        assert!(!text.contains('\u{2028}'), "{text}");
     }
 
     #[test]

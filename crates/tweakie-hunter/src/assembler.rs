@@ -342,6 +342,7 @@ mod tests {
             height: 1,
             display: None,
             region: ImageRegion::FullDisplay,
+            cursor: None,
         };
         evidence(tier, tool, handle, EvidenceContent::Image(image))
     }

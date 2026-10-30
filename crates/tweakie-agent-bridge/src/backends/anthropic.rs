@@ -433,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn earlier_screens_come_first_with_their_labels() {
+    fn earlier_screens_come_first_under_fixed_labels() {
         use crate::render::fixtures;
         let earlier = "Safari — \"Paper\", before switching to Xcode 2.0 s ago";
         let bundle = fixtures::bundle(vec![
@@ -444,9 +444,10 @@ mod tests {
         let blocks = image_blocks(&rendered.images);
         let kinds: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["text", "image", "text", "image"]);
-        assert_eq!(blocks[0]["text"], format!("{earlier}:"));
+        // The window title stays inside the fenced item's `source` attribute, not in the label.
+        assert_eq!(blocks[0]["text"], "Image 1 (screenshot):");
         assert_eq!(blocks[1]["source"]["data"], "AQ==");
-        assert_eq!(blocks[2]["text"], "Current screen:");
+        assert_eq!(blocks[2]["text"], "Image 2 (screenshot):");
         assert_eq!(blocks[3]["source"]["data"], "CQ==");
     }
 
@@ -475,7 +476,7 @@ mod tests {
         assert_eq!(body["fallbacks"], "default");
 
         let content = body["messages"][0]["content"].as_array().unwrap();
-        assert_eq!(content[0]["text"], "Current screen:");
+        assert_eq!(content[0]["text"], "Image 1 (screenshot):");
         assert_eq!(content[1]["type"], "image");
         assert_eq!(content[1]["source"]["data"], "/9g=");
         let text = content.last().unwrap()["text"].as_str().unwrap();
@@ -545,7 +546,7 @@ mod tests {
         assert!(first.ends_with("What is this?"));
         assert!(first.contains("app: Preview"));
         assert_eq!(messages[1]["content"], "A map of Paris.");
-        assert_eq!(messages[2]["content"][0]["text"], "Current screen:");
+        assert_eq!(messages[2]["content"][0]["text"], "Image 1 (screenshot):");
         assert_eq!(messages[2]["content"][1]["type"], "image");
     }
 

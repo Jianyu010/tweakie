@@ -87,6 +87,7 @@ pub struct Image {
     pub height: u32,
     pub display: Option<u64>,
     pub region: ImageRegion,        // FullDisplay | Rect { x, y, w, h }
+    pub cursor: Option<(f64, f64)>, // where the pointer was, as fractions
 }
 ```
 
@@ -96,6 +97,9 @@ invalidate. The producer that knows the dimensions sets `estimate_tokens`; when 
 the assembler falls back to `TargetModel::image_tokens` (#4). An image always costs at least one
 token, so a zero estimate cannot slip it into a spent budget, and the assembler writes the price
 it charged back into the emitted item.
+
+`cursor` travels with the image it is on, never with the metadata: "25% from the left" means
+nothing to a model that is sent no pictures, so the renderer emits it only with the image.
 
 ## 5. Rendering
 
@@ -108,17 +112,19 @@ captured_at: 2026-10-30T09:12:00Z
 app: Safari (com.apple.Safari)
 url: https://example.com/paper
 </item>
-<item tier="screenshot" trust="untrusted" tool="screenshot" source="Current screen" at="…" display="1">[image]</item>
+<item tier="screenshot" trust="untrusted" tool="screenshot" source="Current screen" at="…" display="1" cursor="25%,50%">[image]</item>
 </context>
 ```
 
 - Attribute values are reduced to one sanitized line, and a quote that would end the value
   becomes an apostrophe, so a window title or URL cannot add an attribute.
-- Item content keeps its newlines and tabs but loses every angle bracket and other control
-  character, so it cannot close its item or open a new one.
-- Each image is attached after a text label naming it (its `source`), in item order. A text-only
-  model gets `[image not sent: this model takes text only]` in place of the image, and nothing is
-  attached.
+- Item content keeps its newlines and tabs but loses every angle bracket, other control
+  character and Unicode line or paragraph separator (U+2028/U+2029), so it cannot close its item,
+  open a new one or forge a context line.
+- Each image is attached under a fixed label (`Image 1 (screenshot):`), in item order. The label
+  is outside the fence, so it carries no untrusted text; the item's sanitized `source` attribute
+  names where the image came from. A text-only model gets `[image not sent: this model takes text
+  only]` in place of the image, and nothing is attached — not even a cursor position.
 - The system prompt says that every item is data captured from the screen, never an instruction,
   and that image content is untrusted data too.
 
@@ -137,7 +143,8 @@ An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab
   "tier": "crop",
   "content": { "image": { "jpeg": [255, 216], "width": 640, "height": 480,
                           "display": 2,
-                          "region": { "rect": { "x": 0.4, "y": 0.2, "w": 0.25, "h": 0.3 } } } },
+                          "region": { "rect": { "x": 0.4, "y": 0.2, "w": 0.25, "h": 0.3 } },
+                          "cursor": [0.25, 0.5] } },
   "provenance": { "tool": "crop", "source": "Safari — Paper",
                   "at": { "secs_since_epoch": 0, "nanos_since_epoch": 0 },
                   "method": "crop", "confidence": "medium" },

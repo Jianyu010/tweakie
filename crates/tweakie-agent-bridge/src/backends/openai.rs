@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[1]["role"], "user");
         let content = messages[1]["content"].as_array().unwrap();
-        assert_eq!(content[0]["text"], "Current screen:");
+        assert_eq!(content[0]["text"], "Image 1 (screenshot):");
         assert_eq!(content[1]["type"], "image_url");
         assert_eq!(
             content[1]["image_url"]["url"],

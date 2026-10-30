@@ -142,6 +142,10 @@ pub struct Image {
     /// The display it was captured from, as the driver numbers them.
     pub display: Option<u64>,
     pub region: ImageRegion,
+    /// Where the pointer was in the image, as fractions of the display (origin top-left), when
+    /// the capture recorded it. It travels with the image: a model that is sent no images never
+    /// learns a cursor position for a screenshot it cannot see.
+    pub cursor: Option<(f64, f64)>,
 }
 
 /// Which part of a display an [`Image`] shows.
@@ -191,6 +195,7 @@ mod tests {
                 w: 0.25,
                 h: 0.3,
             },
+            cursor: Some((0.25, 0.5)),
         };
         let evidence = Evidence {
             handle: EvidenceHandle("h-1-3".into()),
