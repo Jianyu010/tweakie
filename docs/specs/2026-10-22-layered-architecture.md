@@ -78,7 +78,7 @@ L0 SHARED       ┌ contracts (boundary data types) ┐ ┌ common (errors, ids,
 | Attention | `AttentionClip` → `AttentionReport`: ranked focus hypotheses and the referent of "this". Local heuristics first (dwell per window and region, last meaningful interaction); a vision model only when they are ambiguous. | Choose tools. |
 | Strategist | `AttentionReport` + question → `HuntPlan`: a small DAG of catalog steps, each with a reason, a budget and a stop rule. | Run anything. The plan is data, validated against the catalog and Guard. |
 | Executor | Runs the plan's steps in parallel with timeouts and returns `Evidence[]`; replans at most a bounded number of rounds (default 1). | Call action engines. Hunter does not depend on that crate. |
-| Assembler | Ranks, dedupes, compresses to budget, redacts and trust-tags evidence into a `ContextBundle` with drill-down handles. Untrusted page text is fenced as data. | Talk to the agent. |
+| Assembler | Ranks, dedupes, compresses to budget, redacts and trust-tags evidence into a `ContextBundle` with drill-down handles. It ranks by the item's declared `tier` and never guesses one; which tier to try, and what to try after an empty or unsupported one, is the Executor's decision. Untrusted text is fenced as data (`2026-10-30-context-item-schema.md`). | Talk to the agent. |
 
 ### L3 Agent Bridge
 
@@ -154,9 +154,11 @@ Tweaker::confirm(ticket: ConfirmTicket) -> ActionOutcome
 ```
 
 The **contracts** crate (L0) holds only the types that cross a boundary: `AttentionClip`,
-`AttentionReport`, `HuntPlan`, `ToolManifest`, `Evidence` (content, provenance, trust, cost,
-handle), `ContextBundle`, `ActionRequest`, `ActionOutcome`, `Budget`, `TargetModel` (image
-capability and per-image token estimate), `Issue` and `TraceEvent`.
+`AttentionReport`, `HuntPlan`, `ToolManifest`, `Evidence` (handle, `Tier`, content, provenance
+with `CaptureMethod` and `Confidence`, `Trust`, `Redaction`, cost, token estimate), `ContextBundle`,
+`ActionRequest`, `ActionOutcome`, `Budget`, `TargetModel` (image capability and per-image token
+estimate), `Issue` and `TraceEvent`. The evidence item's schema is
+`2026-10-30-context-item-schema.md`.
 
 A child never calls its parent and siblings never call each other; anything that needs another
 box comes back as a return value or stream event, and the Runtime routes it:
@@ -229,8 +231,10 @@ ActionOutcome::NeedsConfirmation(ticket)
    `Issue` for what it lacks (today's `captureIssues`, generalised).
 9. **Budgets and cancellation flow down.** Every facade call takes a `Budget` (time, tokens, cost,
    actions) and a cancel token; a callee never spends more than it was given.
-10. **Provenance and trust on every evidence item.** Content from pages and documents is
-    `trusted: false` and reaches the agent fenced as data, never as instructions.
+10. **Provenance, trust and redaction on every evidence item.** Every item states them; none has
+    a default, so a new producer cannot omit the decision. Content from pages, documents and
+    images is `Trust::Untrusted`: it reaches the agent fenced as data, never as instructions
+    (`2026-10-30-context-item-schema.md`).
 11. **Only the composition root knows concrete types.** All wiring lives in the Runtime and the app
     binary; components see traits and registries.
 12. **Telemetry is the only upward channel.** Boxes emit `TraceEvent`s to a one-way sink, which

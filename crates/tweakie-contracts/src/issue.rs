@@ -24,6 +24,10 @@ pub enum IssueKind {
     OverBudget,
     /// The caller cancelled.
     Cancelled,
+    /// A higher tier was unavailable, empty or unsure; the next one was used instead (#4).
+    Downgraded,
+    /// A drill-down handle outlived the evidence cache (#4).
+    Expired,
 }
 
 impl Issue {

@@ -3,13 +3,14 @@
 //!
 //! The text is deliberately compact: one line per element, two spaces per level, the normalized
 //! role first, then the name, bounds, a text field's value, and focus or disabled state. Element
-//! names and values come from other apps and their pages, so the evidence is `trusted: false`
+//! names and values come from other apps and their pages, so the evidence is `Trust::Untrusted`
 //! (spec §6 rule 10); fencing is the assembler's job.
 
 use std::time::{Duration, Instant, SystemTime};
 
 use tweakie_contracts::{
-    Budget, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, Provenance,
+    Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
+    Provenance, Redaction, RedactionStatus, Tier, Trust,
 };
 use tweakie_driver::{DriverError, OsDriver, UiNode, UiRole, UiTreeRequest};
 
@@ -49,6 +50,7 @@ fn evidence_from(
 ) -> Evidence {
     Evidence {
         handle,
+        tier: Tier::UiTree,
         content: EvidenceContent::Text(text),
         provenance: Provenance {
             tool: "ui_tree".into(),
@@ -57,12 +59,19 @@ fn evidence_from(
                 .filter(|title| !title.is_empty())
                 .map(str::to_owned),
             at: SystemTime::now(),
+            method: CaptureMethod::UiTree,
+            confidence: Confidence::High,
         },
-        trusted: false,
+        trust: Trust::Untrusted,
+        redaction: Redaction {
+            status: RedactionStatus::None,
+        },
         cost: Budget {
             time: Some(elapsed),
             ..Budget::default()
         },
+        // The assembler estimates text itself (#109); the tree's producer does not price it.
+        estimate_tokens: None,
     }
 }
 
@@ -342,9 +351,13 @@ mod tests {
         root.children = vec![node(UiRole::Document, "Text")];
         let evidence = evidence(root);
         assert_eq!(evidence.handle, EvidenceHandle("h1".into()));
+        assert_eq!(evidence.tier, Tier::UiTree);
         assert_eq!(evidence.provenance.tool, "ui_tree");
         assert_eq!(evidence.provenance.source.as_deref(), Some("Notepad"));
-        assert!(!evidence.trusted);
+        assert_eq!(evidence.provenance.method, CaptureMethod::UiTree);
+        assert_eq!(evidence.trust, Trust::Untrusted);
+        assert_eq!(evidence.redaction.status, RedactionStatus::None);
+        assert_eq!(evidence.estimate_tokens, None);
         assert_eq!(evidence.cost.time, Some(Duration::from_millis(7)));
         let EvidenceContent::Text(text) = evidence.content else {
             panic!("the UI tree is text");

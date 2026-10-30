@@ -1,0 +1,133 @@
+# Context items: tier, provenance, trust and redaction
+
+- Status: Accepted (issue #170, slice A). Implemented in `tweakie-contracts::evidence` (#12).
+- Date: 2026-10-30
+- Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
+- Implements: #12. The producers and the fenced renderer are slice B; the executor, the diff, the
+  evidence cache and evaluation's compiled modes are later slices of #4.
+
+## 1. What an item is
+
+Everything the model receives is a `ContextBundle { evidence: Vec<Evidence> }`. One
+`Evidence` is one item of context: text or an image, with what it is, where it came from, what
+may be trusted about it, and what it cost.
+
+```rust
+pub struct Evidence {
+    pub handle: EvidenceHandle,
+    pub tier: Tier,
+    pub content: EvidenceContent,   // Text(String) | Image(Image)
+    pub provenance: Provenance,     // tool, source, at, method, confidence
+    pub trust: Trust,               // Trusted | Untrusted
+    pub redaction: Redaction,       // None | Applied { rule } | ExcludedApp
+    pub cost: Budget,
+    pub estimate_tokens: Option<u64>,
+}
+```
+
+| Field | Why it exists |
+|---|---|
+| `handle` | `context.expand` needs a stable way back to the full item (#4). The assembler mints it; a producer only receives one. |
+| `tier` | The rank in the ladder is **declared**, never guessed from `provenance.tool` (#170 principle 2). The assembler sorts by it. |
+| `content` | Text or an image. An image is self-describing (§4), so a crop is not mistaken for a screenshot. |
+| `provenance` | Which tool read it, from what, when, how, and how sure it is. |
+| `trust` | Whether the content may be followed as instructions. Required, with no default: a producer cannot forget it (#170 principle 5). |
+| `redaction` | What was removed before the item was built (#164). Required for the same reason. |
+| `cost` | What gathering it spent, in `Budget` terms (spec §6 rule 9). |
+| `estimate_tokens` | What the producer thinks it costs. An image's producer can price it from its dimensions and region; text usually leaves it `None` and the assembler estimates (#109). |
+
+## 2. Tiers
+
+The ladder, most preferred first. The enum's declaration order is the rank order, and
+`Tier` derives `Ord` from it.
+
+| Tier | Producer | Trust | Why it ranks here |
+|---|---|---|---|
+| `Text` | `selected_text`, the URL, document metadata, adapters (#14) | `Untrusted` | Cheapest and most precise; no pixels involved. |
+| `UiTree` | `ui_tree_evidence` (Windows built; macOS is #142) | `Untrusted` | Structured and cheap, but names and values are written by other apps. |
+| `Ocr` | platform OCR or a vision model (M2, #6) | `Untrusted` | Text at pixel cost and lower confidence. |
+| `Crop` | `Frame.cursor_crop` or `ScreenshotRequest::cursor_crop` | `Untrusted` | Fewer pixels than a display, so cheaper than a screenshot. |
+| `Screenshot` | `ContextPacket.screenshot_jpeg`, `Frame.jpeg` | `Untrusted` | The last resort: the most pixels for the least structure. |
+
+The ladder is an **ordering here, not a fallback**: choosing which tier to try, and what to try
+when one is empty or unsupported, belongs to the executor in #4 (#170 principle 3). A missing or
+empty tier does not silently become the next one; the executor records an `Issue`.
+
+## 3. Trust and redaction
+
+| Tier | Trust | Why |
+|---|---|---|
+| Text (adapters, selection, pages, documents) | `Untrusted` | Page and document content is written by someone else. |
+| UiTree / DOM | `Untrusted` | Element names, values and URLs are attacker-controlled. |
+| Ocr | `Untrusted` | It inherits the pixels it read. |
+| Crop / Screenshot | `Untrusted` | Images can carry injected text too. Fencing only covers text, so the prompt must say that image content is data. |
+
+There is no trusted producer today. The variant exists so the first one that deserves it (the
+user's own question, a Tweakie-built summary) has to say so explicitly rather than inherit a
+default.
+
+`Redaction` records what a producer did:
+
+| Status | Meaning |
+|---|---|
+| `None` | Nothing needed redacting. |
+| `Applied { rule }` | A rule removed or masked part of the content; `rule` names it (e.g. `"secure-field"`). |
+| `ExcludedApp` | The app the user excluded contributes nothing (#164). |
+
+Redaction in v1 covers password and secure fields (by UI-tree role), excluded apps (#164) and a
+marker for withheld or truncated items. There is no general PII engine (#170, out of scope).
+
+## 4. Images
+
+```rust
+pub struct Image {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub display: Option<u64>,
+    pub region: ImageRegion,        // FullDisplay | Rect { x, y, w, h }
+}
+```
+
+`region` is in fractions of the display, origin top-left, each in `0..=1`, so "this crop of that
+display" is expressible without pixel coordinates that a different display's scale would
+invalidate. The producer that knows the dimensions sets `estimate_tokens`; when it does not,
+the assembler falls back to `TargetModel::image_tokens` (#4).
+
+## 5. Serialization
+
+An item is a plain serde value (spec §6 rule 5). Enum values serialize in kebab-case:
+`"ui-tree"`, `"untrusted"`, `"excluded-app"`, `"full-display"`. Content is a one-key map:
+
+```json
+{
+  "handle": "h-3-7",
+  "tier": "crop",
+  "content": { "image": { "jpeg": [], "width": 640, "height": 480,
+                          "display": 2,
+                          "region": { "rect": { "x": 0.4, "y": 0.2, "w": 0.25, "h": 0.3 } } } },
+  "provenance": { "tool": "crop", "source": "Safari — Paper",
+                  "at": { "secs_since_epoch": 0, "nanos_since_epoch": 0 },
+                  "method": "crop", "confidence": "medium" },
+  "trust": "untrusted",
+  "redaction": { "status": "none" },
+  "cost": {},
+  "estimate_tokens": 320
+}
+```
+
+## 6. Producer obligations
+
+1. State `tier`, `trust`, `redaction`, `provenance.method` and `provenance.confidence`; none has
+   a default.
+2. Keep the content raw. Truncation, dedupe, ranking, fencing and redaction markers are the
+   assembler's job; a producer only reports what it redacted.
+3. Do not mint handles; the assembler does, so a handle always names an item the cache holds.
+4. Price an image you built (`estimate_tokens`) when you know its dimensions.
+
+## 7. Not in this spec
+
+- The fence around untrusted text and the prompt wording (slice B, #12).
+- The executor's downgrade verdicts and their `IssueKind::Downgraded` notes (#4, slice C).
+- The `evidence_cache`, handle minting and `IssueKind::Expired` (slice E, #4).
+- The cross-turn diff (slice F, #4).

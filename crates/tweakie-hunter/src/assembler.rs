@@ -1,10 +1,10 @@
 //! Assembler: evidence → `ContextBundle`, ranked, deduplicated and fitted to the caller's token
 //! budget (#4, #107).
 //!
-//! The tier ladder is extracted text → UI tree → OCR → crop → screenshot. For this slice the tier
-//! comes from `provenance.tool` (and the content type for unknown tools); a tool manifest declares
-//! it once the registry lands (#6). Fencing and redaction, diffing against a previous bundle and
-//! the model-backed compressor are later slices.
+//! The tier ladder is extracted text → UI tree → OCR → crop → screenshot. The producer declares
+//! the tier on the item (#12); the assembler ranks by it and never guesses one from
+//! `provenance.tool`. Fencing and redaction, diffing against a previous bundle and the
+//! model-backed compressor are later slices.
 //!
 //! Evidence that does not fit is never silently lost: a truncation or budget drop becomes an
 //! `Issue` carrying the item's handle, so the brain can ask for more through `context.expand`.
@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 use tweakie_contracts::{
     Budget, ContextBundle, Evidence, EvidenceContent, HuntOutcome, Issue, IssueKind, TargetModel,
-    TraceEvent,
+    Tier, TraceEvent,
 };
 
 /// Token accounting for text, in quarters so one helper drives both the estimate and the
@@ -82,28 +82,6 @@ pub(crate) fn assemble(
     }
 }
 
-/// The tier ladder, lowest (most preferred) first. The enum order is the rank order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Tier {
-    Text,
-    UiTree,
-    Ocr,
-    Crop,
-    Screenshot,
-}
-
-impl Tier {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::UiTree => "UI tree",
-            Self::Ocr => "OCR",
-            Self::Crop => "crop",
-            Self::Screenshot => "screenshot",
-        }
-    }
-}
-
 /// Drop items that carry nothing: a tool that found no tree, an empty selection.
 fn drop_empty(evidence: Vec<Evidence>) -> (Vec<Evidence>, usize) {
     let mut kept = Vec::with_capacity(evidence.len());
@@ -111,7 +89,7 @@ fn drop_empty(evidence: Vec<Evidence>) -> (Vec<Evidence>, usize) {
     for evidence in evidence {
         let is_empty = match &evidence.content {
             EvidenceContent::Text(text) => text.trim().is_empty(),
-            EvidenceContent::Jpeg(bytes) => bytes.is_empty(),
+            EvidenceContent::Image(image) => image.jpeg.is_empty(),
         };
         if is_empty {
             empty += 1;
@@ -122,31 +100,14 @@ fn drop_empty(evidence: Vec<Evidence>) -> (Vec<Evidence>, usize) {
     (kept, empty)
 }
 
-/// Sort by tier, keeping the caller's order within a tier (the executor's ranking).
+/// Sort by the declared tier, keeping the caller's order within a tier (the executor's ranking).
 fn rank(evidence: Vec<Evidence>) -> Vec<(Tier, Evidence)> {
     let mut ranked: Vec<(Tier, Evidence)> = evidence
         .into_iter()
-        .map(|evidence| (tier_for(&evidence), evidence))
+        .map(|evidence| (evidence.tier, evidence))
         .collect();
     ranked.sort_by_key(|(tier, _)| *tier);
     ranked
-}
-
-fn tier_for(evidence: &Evidence) -> Tier {
-    match evidence.provenance.tool.as_str() {
-        "selected_text" | "browser_url" | "focused_app" | "document" | "file" | "transcript"
-        | "adapter" => Tier::Text,
-        "ui_tree" | "ax_tree" | "dom" => Tier::UiTree,
-        "ocr" | "vision_ocr" => Tier::Ocr,
-        "crop" | "region" => Tier::Crop,
-        "screenshot" | "frame" => Tier::Screenshot,
-        // A tool the policy does not know yet: text is cheap, so prefer it; an image is the
-        // fallback tier. The manifest will name the tier once tools declare one (#6).
-        _ => match &evidence.content {
-            EvidenceContent::Text(_) => Tier::Text,
-            EvidenceContent::Jpeg(_) => Tier::Screenshot,
-        },
-    }
 }
 
 /// Drop exact duplicates, keeping the first in rank order. Not recorded as an issue: the same
@@ -181,12 +142,23 @@ fn fingerprint(evidence: &Evidence) -> u64 {
             0u8.hash(&mut hasher);
             text.hash(&mut hasher);
         }
-        EvidenceContent::Jpeg(bytes) => {
+        EvidenceContent::Image(image) => {
             1u8.hash(&mut hasher);
-            bytes.hash(&mut hasher);
+            image.jpeg.hash(&mut hasher);
         }
     }
     hasher.finish()
+}
+
+/// A tier's name for an issue message.
+fn tier_label(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Text => "text",
+        Tier::UiTree => "UI tree",
+        Tier::Ocr => "OCR",
+        Tier::Crop => "crop",
+        Tier::Screenshot => "screenshot",
+    }
 }
 
 /// Keep what fits, truncate text when some room is left, drop the rest. Returns the kept evidence
@@ -201,14 +173,14 @@ fn fit(
     let mut used = 0;
     let mut left = budget.tokens;
     for (tier, mut evidence) in items {
-        let image = matches!(&evidence.content, EvidenceContent::Jpeg(_));
+        let image = matches!(&evidence.content, EvidenceContent::Image(_));
         if image && !target.supports_images {
             issues.push(Issue::new(
                 IssueKind::Unsupported,
                 format!(
                     "the target model takes no images; dropped {} ({})",
                     evidence.handle.0,
-                    tier.label()
+                    tier_label(tier)
                 ),
             ));
             continue;
@@ -250,17 +222,23 @@ fn fit(
             format!(
                 "the token budget is full; dropped {} ({}, ~{estimate} tokens)",
                 evidence.handle.0,
-                tier.label()
+                tier_label(tier)
             ),
         ));
     }
     (kept, issues, used)
 }
 
+/// What an item costs. The producer's estimate wins when it has one (an image's depends on its
+/// dimensions and region, #12); text falls back to this module's estimate, an image to the
+/// target's conservative per-image cost.
 fn estimate(evidence: &Evidence, target: TargetModel) -> u64 {
+    if let Some(estimate) = evidence.estimate_tokens {
+        return estimate;
+    }
     match &evidence.content {
         EvidenceContent::Text(text) => text_tokens(text),
-        EvidenceContent::Jpeg(_) => target.image_tokens,
+        EvidenceContent::Image(_) => target.image_tokens,
     }
 }
 
@@ -301,34 +279,45 @@ fn truncate(text: &str, available: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tweakie_contracts::{EvidenceHandle, Provenance};
+    use tweakie_contracts::{
+        CaptureMethod, Confidence, EvidenceHandle, Image, ImageRegion, Provenance, Redaction,
+        RedactionStatus, Trust,
+    };
 
-    fn text(tool: &str, handle: &str, body: &str) -> Evidence {
+    fn evidence(tier: Tier, tool: &str, handle: &str, content: EvidenceContent) -> Evidence {
         Evidence {
             handle: EvidenceHandle(handle.into()),
-            content: EvidenceContent::Text(body.into()),
+            tier,
+            content,
             provenance: Provenance {
                 tool: tool.into(),
                 source: None,
                 at: SystemTime::UNIX_EPOCH,
+                method: CaptureMethod::Sensor,
+                confidence: Confidence::High,
             },
-            trusted: false,
+            trust: Trust::Untrusted,
+            redaction: Redaction {
+                status: RedactionStatus::None,
+            },
             cost: Budget::default(),
+            estimate_tokens: None,
         }
     }
 
-    fn image(tool: &str, handle: &str, bytes: &[u8]) -> Evidence {
-        Evidence {
-            handle: EvidenceHandle(handle.into()),
-            content: EvidenceContent::Jpeg(bytes.to_vec()),
-            provenance: Provenance {
-                tool: tool.into(),
-                source: None,
-                at: SystemTime::UNIX_EPOCH,
-            },
-            trusted: false,
-            cost: Budget::default(),
-        }
+    fn text(tier: Tier, tool: &str, handle: &str, body: &str) -> Evidence {
+        evidence(tier, tool, handle, EvidenceContent::Text(body.into()))
+    }
+
+    fn image(tier: Tier, tool: &str, handle: &str, bytes: &[u8]) -> Evidence {
+        let image = Image {
+            jpeg: bytes.to_vec(),
+            width: 1,
+            height: 1,
+            display: None,
+            region: ImageRegion::FullDisplay,
+        };
+        evidence(tier, tool, handle, EvidenceContent::Image(image))
     }
 
     fn budget(tokens: u64) -> Budget {
@@ -350,11 +339,11 @@ mod tests {
     #[test]
     fn ranks_the_ladder_and_keeps_input_order_within_a_tier() {
         let evidence = vec![
-            image("screenshot", "s1", b"jpeg"),
-            text("ui_tree", "u1", "tree"),
-            text("selected_text", "t2", "second"),
-            text("selected_text", "t1", "first"),
-            image("crop", "c1", b"crop"),
+            image(Tier::Screenshot, "screenshot", "s1", b"jpeg"),
+            text(Tier::UiTree, "ui_tree", "u1", "tree"),
+            text(Tier::Text, "selected_text", "t2", "second"),
+            text(Tier::Text, "selected_text", "t1", "first"),
+            image(Tier::Crop, "crop", "c1", b"crop"),
         ];
         let outcome = assemble(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["t2", "t1", "u1", "c1", "s1"]);
@@ -362,21 +351,37 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tools_fall_back_to_their_content_type() {
+    fn the_declared_tier_ranks_the_item_not_its_tool() {
+        // A tool name the assembler has never heard of is neither special-cased nor guessed at:
+        // a text item declared as the screenshot tier ranks last.
         let evidence = vec![
-            image("mystery", "i1", b"jpeg"),
-            text("mystery", "t1", "text"),
+            text(Tier::Screenshot, "mystery", "t1", "text"),
+            text(Tier::Text, "mystery", "t2", "more text"),
         ];
         let outcome = assemble(evidence, Budget::default(), TargetModel::default());
-        assert_eq!(handles(&outcome), ["t1", "i1"]);
+        assert_eq!(handles(&outcome), ["t2", "t1"]);
+    }
+
+    #[test]
+    fn the_producers_token_estimate_wins_over_the_fallback() {
+        let mut cheap = image(Tier::Crop, "crop", "c1", b"crop");
+        cheap.estimate_tokens = Some(10);
+        let mut dear = image(Tier::Crop, "crop", "c2", b"other");
+        dear.estimate_tokens = Some(40);
+        // The target's per-image cost (1,600) is never consulted: the producer priced both.
+        let outcome = assemble(vec![cheap, dear], budget(20), TargetModel::default());
+        assert_eq!(handles(&outcome), ["c1"]);
+        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+        assert!(outcome.issues[0].message.contains("~40 tokens"));
+        assert!(outcome.trace[1].message.contains("~10 of 20 tokens"));
     }
 
     #[test]
     fn drops_empty_items_without_an_issue() {
         let evidence = vec![
-            text("selected_text", "empty", "   "),
-            image("screenshot", "none", b""),
-            text("selected_text", "real", "hello"),
+            text(Tier::Text, "selected_text", "empty", "   "),
+            image(Tier::Screenshot, "screenshot", "none", b""),
+            text(Tier::Text, "selected_text", "real", "hello"),
         ];
         let outcome = assemble(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["real"]);
@@ -387,10 +392,10 @@ mod tests {
     #[test]
     fn dedupes_identical_content_and_keeps_the_first_ranked_item() {
         let evidence = vec![
-            text("selected_text", "a", "same"),
-            text("ui_tree", "b", "same"),
-            image("screenshot", "c", b"jpeg"),
-            image("screenshot", "d", b"jpeg"),
+            text(Tier::Text, "selected_text", "a", "same"),
+            text(Tier::UiTree, "ui_tree", "b", "same"),
+            image(Tier::Screenshot, "screenshot", "c", b"jpeg"),
+            image(Tier::Screenshot, "screenshot", "d", b"jpeg"),
         ];
         let outcome = assemble(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["a", "c"]);
@@ -400,8 +405,8 @@ mod tests {
     #[test]
     fn no_token_limit_keeps_everything() {
         let evidence = vec![
-            text("selected_text", "a", &"x".repeat(10_000)),
-            image("screenshot", "b", b"jpeg"),
+            text(Tier::Text, "selected_text", "a", &"x".repeat(10_000)),
+            image(Tier::Screenshot, "screenshot", "b", b"jpeg"),
         ];
         let outcome = assemble(evidence, Budget::default(), TargetModel::default());
         assert_eq!(handles(&outcome), ["a", "b"]);
@@ -411,8 +416,8 @@ mod tests {
     #[test]
     fn text_only_target_drops_images() {
         let evidence = vec![
-            text("selected_text", "a", "hello"),
-            image("screenshot", "b", b"jpeg"),
+            text(Tier::Text, "selected_text", "a", "hello"),
+            image(Tier::Screenshot, "screenshot", "b", b"jpeg"),
         ];
         let target = TargetModel {
             supports_images: false,
@@ -428,8 +433,8 @@ mod tests {
     #[test]
     fn drops_text_when_the_budget_is_exactly_spent() {
         let evidence = vec![
-            text("selected_text", "a", "abcdefgh"), // 2 tokens
-            text("selected_text", "b", "ijklmnop"), // 2 tokens, no room left
+            text(Tier::Text, "selected_text", "a", "abcdefgh"), // 2 tokens
+            text(Tier::Text, "selected_text", "b", "ijklmnop"), // 2 tokens, no room left
         ];
         let outcome = assemble(evidence, budget(2), TargetModel::default());
         assert_eq!(handles(&outcome), ["a"]);
@@ -440,7 +445,7 @@ mod tests {
 
     #[test]
     fn truncates_text_to_the_remaining_tokens() {
-        let evidence = vec![text("selected_text", "a", &"x".repeat(40))]; // 10 tokens
+        let evidence = vec![text(Tier::Text, "selected_text", "a", &"x".repeat(40))]; // 10 tokens
         let outcome = assemble(evidence, budget(5), TargetModel::default());
         let EvidenceContent::Text(text) = &outcome.bundle.evidence[0].content else {
             panic!("text evidence");
@@ -457,8 +462,8 @@ mod tests {
     #[test]
     fn truncation_leaves_earlier_items_intact() {
         let evidence = vec![
-            text("selected_text", "a", "abcdefgh"),      // 2 tokens
-            text("selected_text", "b", &"x".repeat(40)), // 10 tokens, 3 left
+            text(Tier::Text, "selected_text", "a", "abcdefgh"), // 2 tokens
+            text(Tier::Text, "selected_text", "b", &"x".repeat(40)), // 10 tokens, 3 left
         ];
         let outcome = assemble(evidence, budget(5), TargetModel::default());
         assert_eq!(handles(&outcome), ["a", "b"]);
@@ -472,8 +477,8 @@ mod tests {
     #[test]
     fn a_zero_budget_drops_text_and_images() {
         let evidence = vec![
-            text("selected_text", "a", "hello"),
-            image("screenshot", "b", b"jpeg"),
+            text(Tier::Text, "selected_text", "a", "hello"),
+            image(Tier::Screenshot, "screenshot", "b", b"jpeg"),
         ];
         let outcome = assemble(evidence, budget(0), TargetModel::default());
         assert!(outcome.bundle.evidence.is_empty());
@@ -492,7 +497,11 @@ mod tests {
             image_tokens: 51,
             ..TargetModel::default()
         };
-        let outcome = assemble(vec![image("screenshot", "shot", b"jpeg")], budget(50), over);
+        let outcome = assemble(
+            vec![image(Tier::Screenshot, "screenshot", "shot", b"jpeg")],
+            budget(50),
+            over,
+        );
         assert!(handles(&outcome).is_empty());
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
 
@@ -500,7 +509,11 @@ mod tests {
             image_tokens: 50,
             ..TargetModel::default()
         };
-        let outcome = assemble(vec![image("screenshot", "shot", b"jpeg")], budget(50), fits);
+        let outcome = assemble(
+            vec![image(Tier::Screenshot, "screenshot", "shot", b"jpeg")],
+            budget(50),
+            fits,
+        );
         assert_eq!(handles(&outcome), ["shot"]);
     }
 
@@ -515,7 +528,7 @@ mod tests {
     fn a_mostly_non_latin_text_fits_its_budget() {
         let body = format!("{} abc", "中".repeat(40)); // 41 tokens: 40 + space and three letters
         let fits = assemble(
-            vec![text("selected_text", "a", &body)],
+            vec![text(Tier::Text, "selected_text", "a", &body)],
             budget(41),
             TargetModel::default(),
         );
@@ -523,7 +536,7 @@ mod tests {
         assert!(fits.issues.is_empty());
 
         let tight = assemble(
-            vec![text("selected_text", "a", &body)],
+            vec![text(Tier::Text, "selected_text", "a", &body)],
             budget(40),
             TargetModel::default(),
         );
@@ -538,8 +551,8 @@ mod tests {
     #[test]
     fn the_trace_estimate_matches_the_bundle_it_describes() {
         let evidence = vec![
-            text("selected_text", "a", &"x".repeat(40)), // 10 tokens; cut to 7
-            text("ui_tree", "b", "日本語のテキスト"),    // 8 tokens; no room left
+            text(Tier::Text, "selected_text", "a", &"x".repeat(40)), // 10 tokens; cut to 7
+            text(Tier::UiTree, "ui_tree", "b", "日本語のテキスト"),  // 8 tokens; no room left
         ];
         let outcome = assemble(evidence, budget(7), TargetModel::default());
         let emitted: u64 = outcome
@@ -548,7 +561,7 @@ mod tests {
             .iter()
             .map(|evidence| match &evidence.content {
                 EvidenceContent::Text(text) => text_tokens(text),
-                EvidenceContent::Jpeg(_) => 0,
+                EvidenceContent::Image(_) => 0,
             })
             .sum();
         assert!(emitted <= 7);
@@ -562,7 +575,7 @@ mod tests {
     #[test]
     fn empty_text_is_dropped_even_with_a_zero_budget() {
         let outcome = assemble(
-            vec![text("selected_text", "empty-text", "")],
+            vec![text(Tier::Text, "selected_text", "empty-text", "")],
             budget(0),
             TargetModel::default(),
         );

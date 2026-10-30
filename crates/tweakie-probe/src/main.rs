@@ -200,7 +200,8 @@ fn main() -> ExitCode {
                 if let Some(source) = &evidence.provenance.source {
                     println!("source: {source}");
                 }
-                println!("trusted: {}", evidence.trusted);
+                println!("tier: {:?}", evidence.tier);
+                println!("trust: {:?}", evidence.trust);
                 if let Some(time) = evidence.cost.time {
                     println!("cost: {} ms", time.as_millis());
                 }
