@@ -6,13 +6,18 @@
 //!
 //! - **Empty** or **failed** (unsupported, denied, any error): keep what earlier rungs found,
 //!   note why, and try the next rung. The tool's own issue keeps its kind, next to a
-//!   [`IssueKind::Downgraded`] note, so a missing permission still reaches the user.
+//!   [`IssueKind::Downgraded`] note, so a missing permission still reaches the user. The note is
+//!   written only when the next rung actually runs; a rung left by a budget stop is explained by
+//!   its own `OverBudget` note, and the last tier has nowhere to fall, so it earns no note.
 //! - **Low confidence**: keep the item *and* try the next rung; the assembler ranks both.
 //! - **Over budget**: stop, and every rung that was not tried gets an [`IssueKind::OverBudget`]
 //!   note, so "not done" is explainable. An image whose real price is above what is left is not
 //!   kept, and the walk goes on: the assembler cannot truncate an image.
 //! - **Cancelled**: stop, with one [`IssueKind::Cancelled`] note and a trace naming the rungs left
 //!   untried.
+//!
+//! A tool's cost and actions are charged as soon as it returns, kept or not: an empty read and a
+//! discarded image cost what they cost, and a walk that forgot them could exceed the hunt's cap.
 //!
 //! The walk is sequential: a fallback ladder cannot run its rungs in parallel. The parallel DAG
 //! over independent steps waits for the Strategist (#53). The walk does not do the final fit: it
@@ -78,6 +83,10 @@ pub(crate) fn run(
     let mut left_actions = budget.actions;
     let mut stop = None;
     let mut untried_from = 0;
+    // A descent we have not announced yet: the rung it left, the kind of note, and why. It is
+    // written only once the next rung passes its checks and actually runs, so a note never
+    // promises a tier that a spent budget or a cancel then skips.
+    let mut descent: Option<(usize, IssueKind, String)> = None;
 
     for (index, step) in plan.steps.iter().enumerate() {
         untried_from = index;
@@ -111,6 +120,18 @@ pub(crate) fn run(
             break;
         }
 
+        // The next rung is about to run: now the earlier descent can be announced.
+        if let Some((from, kind, reason)) = descent.take() {
+            execution.issues.push(Issue::new(
+                kind,
+                format!(
+                    "the {} tier {reason}; trying the {} tier",
+                    tier_label(plan.steps[from].tier),
+                    tier_label(step.tier)
+                ),
+            ));
+        }
+
         match tools.invoke(
             &step.tool,
             &step.args,
@@ -118,51 +139,39 @@ pub(crate) fn run(
             cancel,
         ) {
             Ok(evidence) if assembler::is_empty(&evidence) => {
-                let next = plan.steps.get(index + 1);
+                // The tool ran and spent what it spent, even though it found nothing to keep.
+                charge(&evidence.cost, &mut left_cost, &mut left_actions);
                 execution.note(format!("{}: found nothing", step.tool));
-                execution.issues.push(Issue::new(
-                    IssueKind::Downgraded,
-                    match next {
-                        Some(next) => format!(
-                            "the {} tier found nothing; trying the {} tier",
-                            tier_label(step.tier),
-                            tier_label(next.tier)
-                        ),
-                        None => format!(
-                            "the {} tier found nothing; it was the last tier",
-                            tier_label(step.tier)
-                        ),
-                    },
-                ));
+                // Finding nothing on the last tier is not a downgrade: there is nowhere to fall.
+                if plan.steps.get(index + 1).is_some() {
+                    descent = Some((index, IssueKind::Downgraded, "found nothing".into()));
+                }
             }
             Ok(evidence) => {
                 // An image above what is left cannot be kept: the assembler fits text by
                 // truncation but drops an image, which would end the walk with nothing.
                 if let Some((cost, left)) = overspent(left_tokens, &evidence, target) {
                     let tier = tier_label(evidence.tier);
+                    // The image is not kept, but gathering it still spent the tool's cost.
+                    charge(&evidence.cost, &mut left_cost, &mut left_actions);
                     execution.note(format!(
                         "{}: an image costing ~{cost} tokens does not fit the ~{left} left",
                         step.tool
                     ));
-                    execution.issues.push(Issue::new(
-                        IssueKind::OverBudget,
-                        match plan.steps.get(index + 1) {
-                            Some(next) => format!(
-                                "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left; trying the {} tier",
-                                tier_label(next.tier)
-                            ),
-                            None => format!(
-                                "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left; it was the last tier"
-                            ),
-                        },
-                    ));
+                    let reason =
+                        format!("'s image needs ~{cost} tokens, more than the ~{left} left");
+                    if plan.steps.get(index + 1).is_some() {
+                        descent = Some((index, IssueKind::OverBudget, reason));
+                    } else {
+                        execution.issues.push(Issue::new(
+                            IssueKind::OverBudget,
+                            format!("the {tier} tier{reason}; it was the last tier"),
+                        ));
+                    }
                     continue;
                 }
                 left_tokens = spend(left_tokens, assembler::estimate_tokens(&evidence, target));
-                left_cost = left_cost
-                    .map(|left| left.saturating_sub(evidence.cost.cost_micro_usd.unwrap_or(0)));
-                left_actions = left_actions
-                    .map(|left| left.saturating_sub(evidence.cost.actions.unwrap_or(0)));
+                charge(&evidence.cost, &mut left_cost, &mut left_actions);
                 if evidence.provenance.confidence == Confidence::Low {
                     execution.note(format!(
                         "{}: kept a low-confidence {} item and trying the next tier",
@@ -184,15 +193,9 @@ pub(crate) fn run(
             Err(issue) => {
                 execution.note(format!("{}: {}", step.tool, issue.message));
                 execution.issues.push(issue);
-                if let Some(next) = plan.steps.get(index + 1) {
-                    execution.issues.push(Issue::new(
-                        IssueKind::Downgraded,
-                        format!(
-                            "the {} tier failed; trying the {} tier",
-                            tier_label(step.tier),
-                            tier_label(next.tier)
-                        ),
-                    ));
+                // A failure on the last tier has nowhere to fall, so it is not a downgrade.
+                if plan.steps.get(index + 1).is_some() {
+                    descent = Some((index, IssueKind::Downgraded, "failed".into()));
                 }
             }
         }
@@ -320,6 +323,14 @@ fn tightest<T: Ord>(limit: Option<T>, left: Option<T>) -> Option<T> {
 /// Subtract what a kept item costs from the remaining token budget.
 fn spend(left: Option<u64>, spent: u64) -> Option<u64> {
     left.map(|left| left.saturating_sub(spent))
+}
+
+/// Debit what a tool spent, whether or not its item is kept: an empty read, an image too large to
+/// keep and a kept item all cost the same to gather, and a step that ignores that could exhaust
+/// the hunt's cost or actions without the walk ever noticing.
+fn charge(cost: &Budget, left_cost: &mut Option<u64>, left_actions: &mut Option<u32>) {
+    *left_cost = left_cost.map(|left| left.saturating_sub(cost.cost_micro_usd.unwrap_or(0)));
+    *left_actions = left_actions.map(|left| left.saturating_sub(cost.actions.unwrap_or(0)));
 }
 
 /// An image whose price is above what is left, as `(cost, left)`. The assembler can truncate text
@@ -804,6 +815,101 @@ mod tests {
             ),
             "{}",
             execution.issues[0].message
+        );
+    }
+
+    #[test]
+    fn a_dropped_image_still_spends_its_cost_and_actions() {
+        let registry = Registry::new(|tool| match tool {
+            "crop" => {
+                let mut item = image(Tier::Crop, "crop");
+                item.estimate_tokens = Some(2_500);
+                item.cost.cost_micro_usd = Some(400);
+                item.cost.actions = Some(1);
+                Ok(item)
+            }
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other}"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Crop, "crop"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let budget = Budget {
+            tokens: Some(2_000),
+            cost_micro_usd: Some(500),
+            actions: Some(2),
+            ..Budget::default()
+        };
+        run_plan(&plan, &registry, budget, &Cancel::default());
+        let seen = registry.budgets()[1];
+        assert_eq!(
+            seen.cost_micro_usd,
+            Some(100),
+            "the dropped crop still cost"
+        );
+        assert_eq!(seen.actions, Some(1), "and still used an action");
+        assert_eq!(seen.tokens, Some(1_600), "no tokens for an item not kept");
+    }
+
+    #[test]
+    fn an_empty_tier_still_spends_its_cost() {
+        let registry = Registry::new(|tool| match tool {
+            "ui_tree" => {
+                let mut item = evidence(Tier::UiTree, "ui_tree", Confidence::High, "  ");
+                item.cost.cost_micro_usd = Some(300);
+                Ok(item)
+            }
+            "crop" => Ok(image(Tier::Crop, "crop")),
+            other => panic!("{other}"),
+        });
+        let budget = Budget {
+            cost_micro_usd: Some(500),
+            ..Budget::default()
+        };
+        run_plan(&ladder(), &registry, budget, &Cancel::default());
+        assert_eq!(registry.budgets()[1].cost_micro_usd, Some(200));
+    }
+
+    #[test]
+    fn a_last_tier_finding_nothing_is_not_a_downgrade() {
+        let registry = Registry::new(|_| {
+            Ok(evidence(
+                Tier::Screenshot,
+                "screenshot",
+                Confidence::High,
+                "",
+            ))
+        });
+        let plan = plan(vec![step(1, Tier::Screenshot, "screenshot")]);
+        let execution = run_plan(&plan, &registry, Budget::default(), &Cancel::default());
+        assert!(execution.evidence.is_empty());
+        assert!(
+            execution.issues.is_empty(),
+            "there is nowhere to fall: {:?}",
+            execution.issues
+        );
+    }
+
+    #[test]
+    fn a_downgrade_note_is_not_made_when_the_next_tier_never_runs() {
+        let registry = Registry::new(|tool| match tool {
+            "ui_tree" => Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, "  ")),
+            other => panic!("{other} must not run"),
+        });
+        let budget = Budget {
+            tokens: Some(1_000),
+            ..Budget::default()
+        };
+        let execution = run_plan(&ladder(), &registry, budget, &Cancel::default());
+        assert_eq!(registry.calls(), ["ui_tree"]);
+        assert!(
+            execution
+                .issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::OverBudget),
+            "no note promises a crop the budget stops: {:?}",
+            execution.issues
         );
     }
 
