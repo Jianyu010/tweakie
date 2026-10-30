@@ -178,11 +178,6 @@ fn fit(
     let mut used = 0;
     let mut left = budget.tokens;
     for (tier, mut evidence) in items {
-        // Text is priced here, so a producer's estimate on it is not a fact the bundle can
-        // carry: it would either contradict the budget or (after a cut) the content.
-        if matches!(&evidence.content, EvidenceContent::Text(_)) {
-            evidence.estimate_tokens = None;
-        }
         let image = matches!(&evidence.content, EvidenceContent::Image(_));
         if image && !target.supports_images {
             issues.push(Issue::new(
@@ -198,30 +193,29 @@ fn fit(
         let estimate = estimate(&evidence, target);
         let Some(available) = left else {
             used += estimate;
+            settle(&mut evidence, estimate);
             kept.push(evidence);
             continue;
         };
         if estimate <= available {
             left = Some(available - estimate);
             used += estimate;
+            settle(&mut evidence, estimate);
             kept.push(evidence);
             continue;
         }
         if available > 0
-            && let EvidenceContent::Text(text) = &mut evidence.content
+            && let Some((original, shortened, reduced)) = truncate_to(&mut evidence, available)
         {
-            let original = text.chars().count();
-            *text = truncate(text, available);
-            let reduced = text_tokens(text);
             debug_assert!(reduced <= available);
             left = Some(available - reduced);
             used += reduced;
+            settle(&mut evidence, reduced);
             issues.push(Issue::new(
                 IssueKind::OverBudget,
                 format!(
-                    "truncated {} from {original} to {} characters to fit the token budget",
-                    evidence.handle.0,
-                    text.chars().count()
+                    "truncated {} from {original} to {shortened} characters to fit the token budget",
+                    evidence.handle.0
                 ),
             ));
             kept.push(evidence);
@@ -241,9 +235,8 @@ fn fit(
 
 /// What an item costs. Text is always priced here: the admission check and [`truncate`] must
 /// share one basis, so a producer's characters-per-token guess could only disagree with the
-/// budget it is measured against (and [`fit`] drops such an estimate from the item it emits).
-/// An image is priced by its producer's estimate when it set one (its cost depends on dimensions
-/// and region, #12), else by the target's conservative cost.
+/// budget it is measured against. An image is priced by its producer's estimate when it set one
+/// (its cost depends on dimensions and region, #12), else by the target's conservative cost.
 fn estimate(evidence: &Evidence, target: TargetModel) -> u64 {
     match &evidence.content {
         EvidenceContent::Text(text) => text_tokens(text),
@@ -252,6 +245,27 @@ fn estimate(evidence: &Evidence, target: TargetModel) -> u64 {
             .unwrap_or(target.image_tokens)
             .max(MIN_IMAGE_TOKENS),
     }
+}
+
+/// Cut the item's text to `available` tokens. Returns the original character count, the new one
+/// and the tokens it now costs, or `None` when the item is not text.
+fn truncate_to(evidence: &mut Evidence, available: u64) -> Option<(usize, usize, u64)> {
+    let EvidenceContent::Text(text) = &mut evidence.content else {
+        return None;
+    };
+    let original = text.chars().count();
+    *text = truncate(text, available);
+    Some((original, text.chars().count(), text_tokens(text)))
+}
+
+/// The item as it is emitted states what it was charged: an image carries the price the budget
+/// used (its producer's estimate may have been floored), and text carries none — a stale
+/// producer number would contradict either the budget or a truncation.
+fn settle(evidence: &mut Evidence, charged: u64) {
+    evidence.estimate_tokens = match &evidence.content {
+        EvidenceContent::Text(_) => None,
+        EvidenceContent::Image(_) => Some(charged),
+    };
 }
 
 fn text_tokens(text: &str) -> u64 {
@@ -386,6 +400,11 @@ mod tests {
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
         assert!(outcome.issues[0].message.contains("~40 tokens"));
         assert!(outcome.trace[1].message.contains("~10 of 20 tokens"));
+        assert_eq!(
+            outcome.bundle.evidence[0].estimate_tokens,
+            Some(10),
+            "the emitted item states what it was charged"
+        );
     }
 
     #[test]
@@ -426,12 +445,13 @@ mod tests {
         assert!(outcome.bundle.evidence.is_empty());
         assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
 
-        // …but one token admits it, and the trace says so.
+        // …but one token admits it, and both the trace and the item say so.
         let mut cheap = image(Tier::Crop, "crop", "c2", b"other");
         cheap.estimate_tokens = Some(0);
         let outcome = assemble(vec![cheap], budget(1), TargetModel::default());
         assert_eq!(handles(&outcome), ["c2"]);
         assert!(outcome.trace[1].message.contains("~1 of 1 tokens"));
+        assert_eq!(outcome.bundle.evidence[0].estimate_tokens, Some(1));
 
         // A target configured for zero is floored too.
         let zero_target = TargetModel {
@@ -444,6 +464,13 @@ mod tests {
             zero_target,
         );
         assert!(outcome.bundle.evidence.is_empty());
+
+        let outcome = assemble(
+            vec![image(Tier::Screenshot, "screenshot", "s2", b"jpeg")],
+            budget(1),
+            zero_target,
+        );
+        assert_eq!(outcome.bundle.evidence[0].estimate_tokens, Some(1));
     }
 
     #[test]

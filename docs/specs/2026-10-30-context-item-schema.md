@@ -93,7 +93,8 @@ pub struct Image {
 display" is expressible without pixel coordinates that a different display's scale would
 invalidate. The producer that knows the dimensions sets `estimate_tokens`; when it does not,
 the assembler falls back to `TargetModel::image_tokens` (#4). An image always costs at least one
-token, so a zero estimate cannot slip it into a spent budget.
+token, so a zero estimate cannot slip it into a spent budget, and the assembler writes the price
+it charged back into the emitted item.
 
 ## 5. Serialization
 
