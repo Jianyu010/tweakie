@@ -14,7 +14,7 @@ use tweakie_contracts::{
     Issue, IssueKind, TailKind,
 };
 use tweakie_driver::{
-    AppRef, CursorCropRequest, DisplayId, DriverError, FocusedApp, InputEvent, OsDriver,
+    CapturePolicy, CursorCropRequest, DisplayId, DriverError, FocusedApp, InputEvent, OsDriver,
     PauseReason, ScreenshotRequest, WatchId,
 };
 
@@ -77,8 +77,8 @@ struct Buffer {
     /// The driver could not name the frontmost app, so it cannot be checked against the deny
     /// list: recording holds off rather than capturing an app it cannot rule out.
     focus_unknown: bool,
-    /// Lowercased stable ids and names the user asked to keep out of recent activity.
-    deny: Vec<String>,
+    /// Shared with the driver: only these stable app ids may be captured.
+    policy: CapturePolicy,
     /// Displays the driver listed at the last refresh; empty when it cannot list them.
     attached: Vec<u64>,
     /// While a tail runs, the returned window's display is captured at the main rate even when
@@ -105,7 +105,7 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn new(config: &RecorderConfig) -> Self {
+    fn new(config: &RecorderConfig, policy: CapturePolicy) -> Self {
         Self {
             frames: Frames::new(config.dense, config.sparse),
             events: EventTrack::new(config.events),
@@ -113,7 +113,7 @@ impl Buffer {
             blind: false,
             own_front: false,
             focus_unknown: false,
-            deny: Vec::new(),
+            policy,
             attached: Vec::new(),
             tail_displays: Vec::new(),
             active_since: SystemTime::UNIX_EPOCH,
@@ -186,12 +186,13 @@ impl Drop for TailCapture {
 /// in the loop: a snapshot or tail on another thread can find a pause that began during the
 /// capture, clear the buffer and set `paused`, and this frame must not refill it. An excluded
 /// app does not hold a frame back: the driver already left its pixels out.
-fn may_buffer(b: &Buffer, capture_started: SystemTime) -> bool {
+fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> bool {
     !b.own_front
         && !b.focus_unknown
         && b.paused.is_none()
         && !b.blind
         && capture_started >= b.active_since
+        && policy_revision == b.policy.revision()
 }
 
 /// Whether this tail captured `display` during the tail and found its screen unchanged.
@@ -216,7 +217,7 @@ fn note_unchanged_screen(b: &mut Buffer, display: u64) {
 impl Recording {
     pub(crate) fn new(driver: Arc<dyn OsDriver>, config: RecorderConfig) -> Self {
         Self {
-            buffer: Arc::new(Mutex::new(Buffer::new(&config))),
+            buffer: Arc::new(Mutex::new(Buffer::new(&config, driver.capture_policy()))),
             driver,
             config,
             state: Mutex::new(None),
@@ -231,32 +232,22 @@ impl Recording {
             .is_some()
     }
 
-    pub(crate) fn set_denied_apps(&self, apps: Vec<String>) {
-        // The same policy governs the ask's on-demand capture (#164): the Recorder and
-        // `capture_context` share this driver.
-        self.driver.set_excluded_apps(apps.clone());
-        let deny: Vec<String> = apps
-            .into_iter()
-            .map(|app| app.trim().to_lowercase())
-            .filter(|app| !app.is_empty())
-            .collect();
+    pub(crate) fn set_allowed_apps(&self, apps: Vec<String>) {
         let front = self.driver.focused_app();
         let now = SystemTime::now();
         let mut b = lock(&self.buffer);
-        // Any list change scrubs the buffer: it may already hold frames, titles or clicks from
-        // an app the user just denied, even when another app is in front now.
-        let changed = b.deny != deny;
-        b.deny = deny;
+        // Hold the buffer lock across publication and clearing. A snapshot therefore returns
+        // either the old buffer before the change or the cleared buffer after it, never a mixture.
+        let before = self.driver.capture_policy_revision();
+        self.driver.set_allowed_apps(apps);
+        let changed = self.driver.capture_policy_revision() != before;
         if changed {
             b.clear();
             b.active_since = now;
         }
-        if b.deny.is_empty() {
-            b.note("deny", None);
-        }
         match front {
             Ok(app) => {
-                update_denied(&mut b, &app, now);
+                update_access(&mut b, &app, now);
                 b.note("focus", None);
             }
             Err(error) => mark_focus_unknown(&mut b, &error),
@@ -282,7 +273,7 @@ impl Recording {
             // read holds recording off instead of guessing.
             match self.driver.focused_app() {
                 Ok(app) => {
-                    update_denied(&mut b, &app, now);
+                    update_access(&mut b, &app, now);
                     b.note("focus", None);
                 }
                 Err(error) => mark_focus_unknown(&mut b, &error),
@@ -324,13 +315,12 @@ impl Recording {
             match app {
                 Some(app) if app.pid == Some(own) => return,
                 Some(app) => {
-                    if is_denied(&app, &b.deny) {
+                    if b.policy.is_excluded_ref(&app) {
                         return;
                     }
                 }
-                // An app that cannot be named with a list to check fails closed.
-                None if !b.deny.is_empty() => return,
-                None => {}
+                // Input without a stable app identity is never allowed.
+                None => return,
             }
             b.events.push(at, kind);
         }));
@@ -490,9 +480,9 @@ impl Recording {
         };
         // An excluded app is never named. Its return is still reported, so the tail counts as
         // useful for the safe frames it carries (#164).
-        let deny = lock(&self.buffer).deny.clone();
+        let policy = lock(&self.buffer).policy.clone();
         let mut returned_to = returned.as_ref().and_then(|app| {
-            if is_denied(&AppRef::from(app), &deny) {
+            if policy.is_excluded(app) {
                 Some(unnamed_target())
             } else {
                 focus_target(app.clone())
@@ -574,7 +564,7 @@ impl Recording {
         // starting with the returned app's name.
         if returned
             .as_ref()
-            .is_some_and(|app| is_denied(&AppRef::from(app), &b.deny))
+            .is_some_and(|app| b.policy.is_excluded(app))
         {
             returned_to = Some(unnamed_target());
         }
@@ -736,7 +726,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     last_other = now;
                 }
                 b.own_front = own;
-                let excluded = update_denied(&mut b, &app, now);
+                let excluded = update_access(&mut b, &app, now);
                 if !was && b.listening() {
                     b.active_since = now;
                 }
@@ -819,10 +809,12 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                 cursor_crop,
             };
             let capture_started = SystemTime::now();
-            // Set when the main capture found a focus move or a pause: the screens of other
-            // displays are not worth taking this tick either.
+            let policy_revision = driver.capture_policy_revision();
+            // Set when the main capture found a focus move, policy change or pause: the screens
+            // of other displays are not worth taking this tick either.
             let mut hold_off = false;
             match driver.screenshot(&request) {
+                Ok(_) if driver.capture_policy_revision() != policy_revision => hold_off = true,
                 // A frame taken while focus moved may show the next window: dropped, so it is
                 // never picked as the screen before that switch.
                 Ok(_) if front.is_some() && moved(driver, front.as_ref()) => hold_off = true,
@@ -859,7 +851,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                     // user returned to, which the privacy rule excludes. A denied app, or one
                     // the focus read cannot rule out, is dropped the same way when that changed
                     // during the capture.
-                    if may_buffer(&b, capture_started) {
+                    if may_buffer(&b, capture_started, policy_revision) {
                         if !b.frames.push(frame) {
                             // The display's screen did not change: a tail may safely use its
                             // newest stored frame.
@@ -898,7 +890,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                         cursor_crop: None,
                     };
                     let capture_started = SystemTime::now();
+                    let policy_revision = driver.capture_policy_revision();
                     match driver.screenshot(&request) {
+                        Ok(_) if driver.capture_policy_revision() != policy_revision => {}
                         Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
                         Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
                             last_frame = None;
@@ -915,7 +909,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
                                 cursor_crop: None,
                             };
                             let mut b = lock(buffer);
-                            if may_buffer(&b, capture_started) {
+                            if may_buffer(&b, capture_started, policy_revision) {
                                 if !b.frames.push(frame) {
                                     note_unchanged_screen(&mut b, shot_display);
                                 }
@@ -940,47 +934,23 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
     }
 }
 
-/// Whether `app` must be treated as excluded: it is on the user's deny list, matching the stable
-/// id or the display name case-insensitively, or — with a non-empty list — it has neither, so it
-/// cannot be ruled out (#164). Tweakie itself is never matched: its own windows are already
-/// excluded.
-fn is_denied(app: &AppRef, deny: &[String]) -> bool {
-    if app.pid == Some(std::process::id()) || deny.is_empty() {
-        return false;
-    }
-    let readable = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
-    if !readable(app.name.as_deref()) && !readable(app.id.as_deref()) {
-        return true;
-    }
-    let listed = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .is_some_and(|value| {
-                let value = value.to_lowercase();
-                deny.iter().any(|entry| entry == &value)
-            })
-    };
-    listed(app.id.as_deref()) || listed(app.name.as_deref())
-}
-
 /// Records whether the frontmost app is excluded. Going in or out keeps the buffer: the driver
-/// already left the app's pixels out of the frames, and each input event names the app it
-/// belonged to, so no stretch has to be restarted for a visit (#164). Returns the new answer.
-fn update_denied(b: &mut Buffer, app: &FocusedApp, now: SystemTime) -> bool {
-    let denied = is_denied(&AppRef::from(app), &b.deny);
+/// already left unauthorized pixels out of the frames, and each input event names the app it
+/// belonged to. Returns the new answer.
+fn update_access(b: &mut Buffer, app: &FocusedApp, now: SystemTime) -> bool {
+    let denied = b.policy.is_excluded(app);
     let was_unknown = b.focus_unknown;
     b.focus_unknown = false;
     // Input from while focus was unreadable cannot be tied to an app; it stays out.
     if !denied && was_unknown {
         b.active_since = now;
     }
-    b.note("deny", denied.then(pause::excluded));
+    b.note("access", denied.then(pause::excluded));
     denied
 }
 
-/// Focus could not be read: hold off and scrub what is buffered, since the app cannot be
-/// checked against the deny list.
+/// Focus could not be read: hold off and scrub what is buffered, since no allow decision is
+/// possible without a stable identity.
 fn mark_focus_unknown(b: &mut Buffer, error: &DriverError) {
     if !b.focus_unknown {
         b.focus_unknown = true;
@@ -1049,16 +1019,17 @@ mod tests {
 
     #[test]
     fn a_frame_from_before_a_pause_never_enters_the_buffer() {
-        let mut b = Buffer::new(&RecorderConfig::default());
+        let mut b = Buffer::new(&RecorderConfig::default(), CapturePolicy::default());
         let started = SystemTime::now();
         b.active_since = started - Duration::from_secs(1);
-        assert!(may_buffer(&b, started));
+        let revision = b.policy.revision();
+        assert!(may_buffer(&b, started, revision));
 
         // A snapshot or tail on another thread found the lock screen after the capture began:
         // this frame must not refill the buffer its check just cleared.
         b.paused = Some(PauseReason::ScreenLocked);
         assert!(
-            !may_buffer(&b, started),
+            !may_buffer(&b, started, revision),
             "a pause found during the capture wins"
         );
         assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
@@ -1066,6 +1037,9 @@ mod tests {
         // The same for a driver that cannot say when to pause.
         b.paused = None;
         b.blind = true;
-        assert!(!may_buffer(&b, started), "an unknown pause state holds off");
+        assert!(
+            !may_buffer(&b, started, revision),
+            "an unknown pause state holds off"
+        );
     }
 }

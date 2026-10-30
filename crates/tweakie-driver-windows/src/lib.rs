@@ -29,7 +29,7 @@ mod uia;
 use std::sync::Arc;
 
 use tweakie_driver::{
-    CursorPosition, DriverError, ExcludedApps, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
+    CapturePolicy, CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
     InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform,
     Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, WatchId,
 };
@@ -42,7 +42,7 @@ pub struct WindowsDriver {
     /// recording cannot block the ask flow's worker or consume its abandoned-worker budget.
     hit_test: Arc<uia::Uia>,
     input: input::Manager,
-    excluded: ExcludedApps,
+    policy: CapturePolicy,
 }
 
 impl Default for WindowsDriver {
@@ -53,7 +53,7 @@ impl Default for WindowsDriver {
             uia: Arc::new(uia::Uia::new()),
             hit_test: Arc::new(uia::Uia::new()),
             input: input::Manager::default(),
-            excluded: ExcludedApps::default(),
+            policy: CapturePolicy::default(),
         }
     }
 }
@@ -124,19 +124,15 @@ impl OsDriver for WindowsDriver {
     }
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
-        screenshot::screenshot(request, &self.excluded)
+        screenshot::screenshot(request, &self.policy)
     }
 
-    fn set_excluded_apps(&self, apps: Vec<String>) {
-        self.excluded.set(apps);
+    fn set_allowed_apps(&self, apps: Vec<String>) {
+        self.policy.set(apps);
     }
 
-    fn is_excluded(&self, app: &FocusedApp) -> bool {
-        self.excluded.is_excluded(app)
-    }
-
-    fn has_excluded_apps(&self) -> bool {
-        !self.excluded.is_empty()
+    fn capture_policy(&self) -> CapturePolicy {
+        self.policy.clone()
     }
 
     fn running_apps(&self) -> Result<Vec<tweakie_driver::RunningApp>> {
@@ -153,7 +149,7 @@ impl OsDriver for WindowsDriver {
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
         // Resolve and check the window once; reading that same window afterwards means a focus
         // change cannot swap in an excluded app's tree.
-        let Some(window) = process::ui_tree_window(&self.excluded)? else {
+        let Some(window) = process::ui_tree_window(&self.policy)? else {
             return Ok(UiNode::default());
         };
         self.uia.ui_tree(*request, window.0 as isize)

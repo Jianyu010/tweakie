@@ -17,10 +17,16 @@
     .ok { color: #1f9d55; }
     .check input { flex: none; }
     .perm .name { flex: 1; }
-    .deny-list { display: flex; flex-direction: column; gap: 4px; }
-    .deny-entry { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-    .deny-entry > span { flex: none; overflow-wrap: anywhere; }
-    #running-apps { min-height: 140px; }
+    .app-access-list { display: flex; flex-direction: column; gap: 7px; }
+    .app-access-entry { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .app-access-entry > span { flex: none; overflow-wrap: anywhere; }
+    .app-switch { appearance: none; flex: none; position: relative; width: 34px; height: 20px; margin: 0; border: 1px solid var(--line); border-radius: 999px; background: var(--line); cursor: pointer; transition: background 120ms ease; }
+    .app-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform 120ms ease; }
+    .app-switch:checked { border-color: var(--accent); background: var(--accent); }
+    .app-switch:checked::after { transform: translateX(14px); }
+    .app-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .app-switch:disabled { cursor: default; opacity: 0.55; }
+    @media (prefers-reduced-motion: reduce) { .app-switch, .app-switch::after { transition: none; } }
   </style>
 </head>
 <body>
@@ -64,21 +70,14 @@
     <label class="row check"><input id="record-activity" type="checkbox"> Remember the last few seconds of what I do</label>
     <div class="small muted">Keeps a short buffer of recent screens, window switches and clicks, so Tweakie knows what you were looking at even if you clicked somewhere else just before asking. Memory only: nothing is saved to disk or history. It pauses while the screen is locked, and on macOS while a password field is active; the tray shows ● while it records. Needs Screen Recording; clicks need Accessibility.<span id="record-mac"> When you turn it on, macOS asks whether Tweakie may access your screen directly instead of through the system window picker: click “Allow”.</span></div>
     <div id="record-prompt" class="small warn" hidden>Because Tweakie keeps watching, macOS repeats this question from time to time. Click “Allow” each time to keep recent activity working.</div>
-    <div class="small muted">Never send these apps to the model. Their windows are masked out of every screenshot (the rest of the screen is kept), and their name, title, links, selection, clicks and cursor never leave the device, with recent activity on or off. Exclusion is app-level: every window and profile of the app. Tweakie itself is never listed.</div>
-    <div id="denied-apps" class="deny-list"></div>
-    <div id="denied-app-note" class="small muted"></div>
-    <div class="row">
-      <input id="app-search" type="text" autocomplete="off" spellcheck="false" placeholder="Search running apps">
-      <button id="app-refresh">Refresh</button>
-    </div>
-    <select id="running-apps" size="8" multiple aria-label="Running apps"></select>
-    <div class="row">
-      <button id="running-app-add">Add selected</button>
-    </div>
-    <div class="row">
-      <input id="denied-app-input" type="text" autocomplete="off" spellcheck="false" placeholder="Bundle id, full path, or app name for one that is not running">
-      <button id="denied-app-add">Add</button>
-    </div>
+  </section>
+
+  <section id="app-access">
+    <h2>App access</h2>
+    <div class="small muted">Tweakie can look only at apps you enable here. Every other app is blind by default, including apps launched later. Enabled apps can contribute window images, titles, links, selections and activity to your asks; turning an app off clears its buffered activity. Tweakie itself is never captured. Past conversations can resume only while this list stays unchanged.</div>
+    <div id="allowed-apps" class="app-access-list"></div>
+    <div class="row"><button id="app-refresh">Refresh apps</button></div>
+    <div id="allowed-app-note" class="small muted" aria-live="polite"></div>
   </section>
 
   <section>

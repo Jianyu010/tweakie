@@ -33,6 +33,9 @@ impl ConversationTurn {
 pub struct Conversation {
     pub id: Uuid,
     pub turns: Vec<ConversationTurn>,
+    /// Stable app ids whose content may be replayed. `None` is legacy and is never resumed (#177).
+    #[serde(default)]
+    pub allowed_apps: Option<Vec<String>>,
 }
 
 impl Default for Conversation {
@@ -40,6 +43,7 @@ impl Default for Conversation {
         Self {
             id: Uuid::new_v4(),
             turns: Vec::new(),
+            allowed_apps: None,
         }
     }
 }
@@ -207,6 +211,7 @@ mod tests {
         let json = r#"[{"id":"E621E1F8-C36C-495A-93FC-0C247A3E6E5F","turns":[{"question":"q","answer":"a","contextDescription":"app: Notes","askedAt":"2026-05-01T10:20:30Z"}]}]"#;
         let parsed: Vec<Conversation> = serde_json::from_str(json).unwrap();
         assert_eq!(parsed[0].turns[0].context_description, "app: Notes");
+        assert_eq!(parsed[0].allowed_apps, None);
         let back = serde_json::to_string(&parsed).unwrap();
         assert!(back.contains(r#""askedAt":"2026-05-01T10:20:30Z""#));
         assert!(back.contains(r#""contextDescription":"app: Notes""#));

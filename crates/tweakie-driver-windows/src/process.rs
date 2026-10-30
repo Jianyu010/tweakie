@@ -14,7 +14,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use tweakie_driver::{DriverError, ExcludedApps, FocusedApp, Result, RunningApp};
+use tweakie_driver::{CapturePolicy, DriverError, FocusedApp, Result, RunningApp};
 use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -115,16 +115,12 @@ fn window_title(window: HWND) -> Option<String> {
 }
 
 /// The foreground window to read for `ui_tree`. `Ok(None)` when there is no foreground window.
-/// With an excluded-app list, an app that cannot be identified is refused, because it cannot be
-/// ruled out against the list (#164).
-pub(crate) fn ui_tree_window(excluded: &ExcludedApps) -> Result<Option<HWND>> {
+/// Unidentified and unallowed apps are refused (#177).
+pub(crate) fn ui_tree_window(policy: &CapturePolicy) -> Result<Option<HWND>> {
     // SAFETY: no arguments; returns the current foreground window or null.
     let window = unsafe { GetForegroundWindow() };
     if window.0.is_null() {
         return Ok(None);
-    }
-    if excluded.is_empty() {
-        return Ok(Some(window));
     }
     let (pid, path) = window_app(window);
     let Some(path) = path else {
@@ -139,14 +135,14 @@ pub(crate) fn ui_tree_window(excluded: &ExcludedApps) -> Result<Option<HWND>> {
         pid: Some(pid),
         ..Default::default()
     };
-    if excluded.is_excluded(&app) {
+    if policy.is_excluded(&app) {
         return Err(os("ui_tree", "the foreground app is excluded".into()));
     }
     Ok(Some(window))
 }
 
-/// The apps running now: every visible, non-minimized top-level window's owner, by executable
-/// path, with its visible window count (#164). Tweakie itself and tool windows are not listed.
+/// The apps running now: every visible top-level window's owner, including minimized windows,
+/// by executable path, with its window count. Tweakie itself and tool windows are not listed.
 pub(crate) fn running_apps() -> Vec<RunningApp> {
     let mut search = Running {
         own: std::process::id(),
@@ -177,14 +173,8 @@ struct Running {
 unsafe extern "system" fn find_running(window: HWND, param: LPARAM) -> BOOL {
     // SAFETY: `param` is the pointer to `Running` passed to EnumWindows above.
     let search = unsafe { &mut *(param.0 as *mut Running) };
-    // SAFETY: plain state queries; no borrowed state.
-    let (visible, minimized) = unsafe {
-        (
-            IsWindowVisible(window).as_bool(),
-            IsIconic(window).as_bool(),
-        )
-    };
-    if !visible || minimized {
+    // SAFETY: plain state query; no borrowed state. Minimized apps stay in the permission list.
+    if !unsafe { IsWindowVisible(window) }.as_bool() {
         return TRUE;
     }
     let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;

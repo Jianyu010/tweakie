@@ -28,6 +28,7 @@ budget_minutes = {minutes}
 
 [setup]
 recent_activity = true
+allow = ["com.apple.Preview"]
 
 [[steps]]
 open = {{ app = "Preview", file = "../../fixtures/pic.png" }}
@@ -69,6 +70,15 @@ def test_a_valid_tree_passes_and_writes_its_index(tmp_path):
     assert main(["--tree", str(root), "--write"]) == 0
     assert "`one`" in (root / "README.md").read_text()
     assert main(["--tree", str(root)]) == 0
+
+
+def test_a_runnable_case_needs_an_allowlist(tmp_path):
+    missing = case().replace('allow = ["com.apple.Preview"]', "")
+    root = tree(tmp_path, ("one", missing))
+    assert any("setup.allow" in p for p in problems(root))
+    blank = case().replace('allow = ["com.apple.Preview"]', 'allow = ["  "]')
+    (root / "demo" / "cases" / "one" / "case.toml").write_text(blank)
+    assert any("non-blank `setup.allow`" in p for p in problems(root))
 
 
 def test_id_must_match_the_directory_and_be_a_slug(tmp_path):

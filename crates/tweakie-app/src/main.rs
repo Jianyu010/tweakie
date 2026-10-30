@@ -28,7 +28,7 @@ use tweakie_runtime::api::{
 };
 use tweakie_store::api::{ConversationStore, EvidenceCache};
 
-use crate::settings::{ExcludedApp, Settings, resolve_legacy_apps};
+use crate::settings::Settings;
 
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
@@ -70,6 +70,9 @@ pub struct App {
     pub post_tail: Mutex<Option<PostTail>>,
     /// The run and token that stop a return tail being recorded for the current submit.
     pub return_tail_cancel: Mutex<Option<(u64, Cancel)>>,
+    /// Serializes policy changes with the final provider-send check, so a cloned request cannot
+    /// cross a revocation boundary.
+    policy_change: Mutex<()>,
     /// The run and token that stop the hunt still running for it (#4).
     pub hunt_cancel: Mutex<Option<(u64, Cancel)>>,
     /// Why the last hunt could not gather what it wanted, keyed to its run so notes written
@@ -294,38 +297,27 @@ impl App {
         });
     }
 
-    /// Applies the saved deny list to the Recorder (ADR-0003) and to the shared driver policy
-    /// (#164), so the ask capture and `ui_tree` obey it too. Called at startup and after a
-    /// Settings change, including while recording, when it takes effect at once. A text entry
-    /// whose text is exactly one running app's id is tied to that app.
-    pub fn apply_denied_apps(&self) {
-        // Resolving needs the running apps, which is a full window walk on some platforms: pay
-        // for it only when a legacy entry could resolve, and outside the settings lock, which
-        // the Settings page holds while it renders (#164).
-        let running = if lock(&self.settings)
-            .denied_apps
+    /// Applies the saved allowlist to the shared driver and Recorder. A real policy change also
+    /// drops the open Session: its packet and replayed turns were captured under the old rules.
+    pub fn apply_allowed_apps(&self) {
+        let _change = lock(&self.policy_change);
+        self.apply_allowed_apps_locked();
+    }
+
+    /// [`Self::apply_allowed_apps`] with `policy_change` already held by the caller.
+    pub fn apply_allowed_apps_locked(&self) {
+        let keys: Vec<String> = lock(&self.settings)
+            .allowed_apps
             .iter()
-            .any(ExcludedApp::is_legacy)
-        {
-            self.driver.running_apps().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let (apps, changed) = {
-            let mut settings = lock(&self.settings);
-            let mut apps = settings.denied_apps.clone();
-            let changed = resolve_legacy_apps(&mut apps, &running);
-            if changed {
-                settings.denied_apps = apps.clone();
-            }
-            (apps, changed)
-        };
-        if changed && let Err(e) = self.save_settings() {
-            eprintln!("tweakie: could not save the resolved deny list: {e}");
+            .map(|app| app.id.clone())
+            .collect();
+        let before = self.driver.capture_policy_revision();
+        self.recorder.set_allowed_apps(keys);
+        if self.driver.capture_policy_revision() != before {
+            self.cancel_tails();
+            self.evidence_cache.clear();
+            lock(&self.session).clear_for_policy_change();
         }
-        let keys: Vec<String> = apps.iter().map(|app| app.key().to_owned()).collect();
-        self.driver.set_excluded_apps(keys.clone());
-        self.recorder.set_denied_apps(keys);
     }
 
     /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
@@ -410,6 +402,7 @@ pub fn ask(app: AppHandle) {
             return;
         }
         // A new ask starts a new conversation: no tail from the previous one carries over.
+        let policy_revision = state.driver.capture_policy_revision();
         state.cancel_tails();
         lock(&state.hunt_notes).take();
         lock(&state.hunt_trace).take();
@@ -432,9 +425,18 @@ pub fn ask(app: AppHandle) {
         // A new ask starts a new conversation: the previous one's handles expire with its cache
         // (#4, slice E), so a stale handle can never reach this ask's evidence.
         state.evidence_cache.clear();
+        // Do not repopulate a Session cleared by Settings with a clip from the old policy.
+        let change = lock(&state.policy_change);
+        if state.driver.capture_policy_revision() != policy_revision {
+            lock(&state.session).clear_for_policy_change();
+            drop(change);
+            show_panel(&app);
+            return;
+        }
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
         lock(&state.session).reset_with_clip(context, clip.unwrap_or_default());
+        drop(change);
         show_panel(&app);
     });
 }
@@ -681,7 +683,7 @@ fn main() {
             commands::claude_code_status,
             commands::set_hotkey,
             commands::set_record_activity,
-            commands::set_denied_apps,
+            commands::set_allowed_apps,
             commands::running_apps,
             commands::request_permission,
         ])
@@ -713,6 +715,7 @@ fn main() {
                 hunt_notes: Mutex::new(None),
                 hunt_trace: Mutex::new(None),
                 recorder_control: Mutex::new(()),
+                policy_change: Mutex::new(()),
                 hotkey_id: Mutex::new(None),
                 hotkey_note: Mutex::new(None),
                 ask_item: OnceLock::new(),
@@ -723,7 +726,7 @@ fn main() {
             build_tray(handle)?;
             let state = handle.state::<App>();
             state.reload_provider();
-            state.apply_denied_apps();
+            state.apply_allowed_apps();
             // Recording turned on before the note existed: show it once, since macOS repeats
             // its screen-access prompt.
             if cfg!(target_os = "macos")

@@ -78,6 +78,9 @@ fn three() -> u32 {
 pub struct Setup {
     #[serde(default)]
     pub recent_activity: bool,
+    /// Stable ids the case explicitly allows into model-bound capture (#177 F2).
+    #[serde(default)]
+    pub allow: Vec<String>,
 }
 
 /// One step; exactly one key each (spec §5.1).

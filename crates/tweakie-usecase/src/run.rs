@@ -63,6 +63,17 @@ pub fn attempt(
             Metrics::default(),
         );
     }
+    if case.file.setup.allow.is_empty()
+        || case.file.setup.allow.iter().any(|id| id.trim().is_empty())
+    {
+        return failed(
+            repeat,
+            "FAIL",
+            Some("setup.allow must list non-blank stable app ids this case may capture".into()),
+            Metrics::default(),
+        );
+    }
+    driver.set_allowed_apps(case.file.setup.allow.clone());
     // A neutral name: the path shows up in the captured context (the document path, window
     // titles), and naming the case there would hint at the answer.
     static ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -461,11 +472,17 @@ mod tests {
         }
     }
 
-    struct FakeDriver(Arc<FakeMac>, bool);
+    struct FakeDriver(Arc<FakeMac>, bool, CapturePolicy);
 
     impl OsDriver for FakeDriver {
         fn platform(&self) -> Platform {
             Platform::MacOs
+        }
+        fn set_allowed_apps(&self, apps: Vec<String>) {
+            self.2.set(apps);
+        }
+        fn capture_policy(&self) -> CapturePolicy {
+            self.2.clone()
         }
         fn permissions(&self) -> Vec<PermissionStatus> {
             vec![]
@@ -477,7 +494,8 @@ mod tests {
             let app = self.0.front.lock().unwrap().clone();
             Ok(FocusedApp {
                 window_title: Some(format!("{app} window")),
-                name: Some(app),
+                name: Some(app.clone()),
+                id: Some(format!("com.apple.{app}")),
                 pid: Some(7),
                 ..Default::default()
             })
@@ -543,7 +561,12 @@ mod tests {
             .find(|c| c.id() == "recent-activity/before-switch")
             .unwrap();
         let mac = Arc::new(FakeMac::default());
-        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), false));
+        let policy = CapturePolicy::default();
+        policy.set(vec![
+            "com.apple.textedit".into(),
+            "com.apple.preview".into(),
+        ]);
+        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), false, policy));
         let agents = Agents {
             answer: None,
             judge: None,
@@ -595,6 +618,36 @@ mod tests {
     }
 
     #[test]
+    fn a_case_without_a_usable_allowlist_fails_before_opening_anything() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+        for allow in [vec![], vec!["  ".into()]] {
+            let mut case = crate::tree::load(&root)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id() == "recent-activity/before-switch")
+                .unwrap();
+            case.file.setup.allow = allow;
+            let mac = Arc::new(FakeMac::default());
+            let driver: Arc<dyn OsDriver> =
+                Arc::new(FakeDriver(mac.clone(), false, CapturePolicy::default()));
+            let agents = Agents {
+                answer: None,
+                judge: None,
+            };
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let attempt = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
+            assert_eq!(attempt.verdict, "FAIL");
+            assert!(
+                attempt
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("setup.allow"))
+            );
+            assert!(mac.opened.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn a_locked_screen_blocks_the_case_instead_of_failing_it() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
         let case = crate::tree::load(&root)
@@ -603,7 +656,8 @@ mod tests {
             .find(|c| c.id() == "read-screen/picture-subject")
             .unwrap();
         let mac = Arc::new(FakeMac::default());
-        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), true));
+        let driver: Arc<dyn OsDriver> =
+            Arc::new(FakeDriver(mac.clone(), true, CapturePolicy::default()));
         let agents = Agents {
             answer: None,
             judge: None,

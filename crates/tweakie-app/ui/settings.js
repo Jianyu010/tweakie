@@ -9,14 +9,15 @@ const { listen } = TAURI.event;
 /**
  * @typedef {{ id: string, title: string }} Choice
  * @typedef {{ id: string, label: string, granted: boolean | null }} PermissionRow
- * @typedef {{ id: string | null, label: string }} ExcludedApp
- * @typedef {{ apps: ExcludedApp[], staleApps: string[] }} DeniedAppsState
+ * @typedef {{ id: string, label: string }} AllowedApp
+ * @typedef {{ apps: AllowedApp[], staleApps: string[] }} AllowedAppsState
  * @typedef {{ id: string, label: string, windows: number | null }} RunningApp
+ * @typedef {{ id: string, label: string, windows: number | null, running: boolean }} AppAccessRow
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
  *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
- *   deniedApps: ExcludedApp[], staleApps: string[], permissions: PermissionRow[],
+ *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string }} SettingsState
  */
 
@@ -24,17 +25,15 @@ const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.get
 const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
 const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
-const deniedAppInput = /** @type {HTMLInputElement} */ ($("denied-app-input"));
-const runningAppsSelect = /** @type {HTMLSelectElement} */ ($("running-apps"));
-const appSearch = /** @type {HTMLInputElement} */ ($("app-search"));
-/** @type {ExcludedApp[]} */
-let deniedApps = [];
+/** @type {AllowedApp[]} */
+let allowedApps = [];
 /** @type {string[]} */
 let staleApps = [];
 /** @type {RunningApp[]} */
 let runningApps = [];
-/** A save is in flight: ignore another Add/Remove so a stale list cannot overwrite it. */
-let savingDeniedApps = false;
+let runningAppsKnown = false;
+/** A save is in flight: all switches stay disabled so a stale list cannot overwrite it. */
+let savingAllowedApps = false;
 const baseUrl = /** @type {HTMLInputElement} */ ($("base-url"));
 const modelInput = /** @type {HTMLInputElement} */ ($("model"));
 const supportsImages = /** @type {HTMLInputElement} */ ($("supports-images"));
@@ -128,8 +127,11 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
-  staleApps = s.staleApps;
-  if (!savingDeniedApps) renderDeniedApps(s.deniedApps, staleApps);
+  if (!savingAllowedApps) {
+    allowedApps = s.allowedApps;
+    staleApps = s.staleApps;
+    renderAllowedApps();
+  }
   // The screen-access prompt is macOS's; other platforms don't ask.
   const mac = s.platform === "macOS";
   $("record-mac").hidden = !mac;
@@ -179,150 +181,114 @@ function renderPermissions(s) {
   }));
 }
 
-/** @param {ExcludedApp[]} apps @param {string[]} [stale] */
-function renderDeniedApps(apps, stale = []) {
-  deniedApps = apps;
-  const list = $("denied-apps");
-  if (apps.length === 0) {
+/** @param {string} id */
+function appKey(id) {
+  return id.trim().toLowerCase();
+}
+
+/** @returns {AppAccessRow[]} */
+function appAccessRows() {
+  /** @type {Map<string, AppAccessRow>} */
+  const rows = new Map();
+  for (const app of runningApps) {
+    rows.set(appKey(app.id), { ...app, running: true });
+  }
+  for (const app of allowedApps) {
+    const key = appKey(app.id);
+    if (!rows.has(key)) rows.set(key, { ...app, windows: null, running: false });
+  }
+  return [...rows.values()].sort((a, b) =>
+    a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+}
+
+function renderAllowedApps() {
+  const allowed = new Set(allowedApps.map((app) => appKey(app.id)));
+  const stale = new Set(staleApps.map(appKey));
+  const rows = appAccessRows();
+  const list = $("allowed-apps");
+  /** @type {HTMLButtonElement} */ ($("app-refresh")).disabled = savingAllowedApps;
+  if (rows.length === 0) {
     list.replaceChildren(Object.assign(document.createElement("div"), {
       className: "small muted",
-      textContent: "No apps are excluded.",
+      textContent: "No running apps to show. Open an app, then click Refresh apps.",
     }));
     return;
   }
-  list.replaceChildren(...apps.map((app) => {
+  list.replaceChildren(...rows.map((app) => {
     const row = document.createElement("div");
     row.className = "row";
     const text = document.createElement("div");
-    text.className = "deny-entry";
-    text.append(Object.assign(document.createElement("span"), { className: "name", textContent: app.label }));
-    if (app.id) {
-      text.append(Object.assign(document.createElement("span"), { className: "small muted", textContent: app.id }));
-    } else {
+    text.className = "app-access-entry";
+    text.append(Object.assign(document.createElement("span"), {
+      className: "name",
+      textContent: app.label,
+    }));
+    const status = app.running
+      ? app.windows == null ? "" : `${app.windows} window${app.windows === 1 ? "" : "s"}`
+      : runningAppsKnown ? "Not running" : "Running status unavailable";
+    if (status) {
+      text.append(Object.assign(document.createElement("span"), { className: "small muted", textContent: status }));
+    }
+    text.append(Object.assign(document.createElement("span"), { className: "small muted", textContent: app.id }));
+    if (stale.has(appKey(app.id))) {
       text.append(Object.assign(document.createElement("span"), {
         className: "small warn",
-        textContent: "Not tied to a running app: matched by this text. Pick the app below to make it exact.",
+        textContent: "This path no longer exists. Turn access off, then enable the app's new path if it reappears.",
       }));
     }
-    if (app.id && stale.includes(app.id)) {
-      text.append(Object.assign(document.createElement("span"), {
-        className: "small warn",
-        textContent: "This path no longer exists; the entry cannot match an app.",
-      }));
-    }
-    row.append(text);
-    const key = app.id ?? app.label;
-    const remove = Object.assign(document.createElement("button"), { textContent: "Remove" });
-    remove.onclick = () => saveDeniedApps(deniedApps.filter((entry) => (entry.id ?? entry.label) !== key));
-    row.append(remove);
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.className = "app-switch";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", `Allow Tweakie to look at ${app.label}`);
+    toggle.checked = allowed.has(appKey(app.id));
+    toggle.disabled = savingAllowedApps;
+    toggle.onchange = () => saveAppAccess(app, toggle.checked);
+    row.append(text, toggle);
     return row;
   }));
 }
 
-/** @param {RunningApp[]} apps */
-function renderRunningApps(apps) {
-  runningApps = apps;
-  const query = appSearch.value.trim().toLowerCase();
-  const tied = new Set(deniedApps.filter((app) => app.id).map((app) => app.id.toLowerCase()));
-  const named = new Set(
-    deniedApps.filter((app) => !app.id).map((app) => app.label.trim().toLowerCase()),
-  );
-  const shown = apps.filter((app) => !query
-    || app.label.toLowerCase().includes(query)
-    || app.id.toLowerCase().includes(query));
-  if (shown.length === 0) {
-    runningAppsSelect.replaceChildren(Object.assign(document.createElement("option"), {
-      textContent: query ? "No running app matches." : "No apps could be listed.",
-      disabled: true,
-    }));
-    return;
-  }
-  runningAppsSelect.replaceChildren(...shown.map((app) => {
-    const option = document.createElement("option");
-    option.value = app.id;
-    option.dataset.label = app.label;
-    const windows = app.windows == null
-      ? ""
-      : ` · ${app.windows} window${app.windows === 1 ? "" : "s"}`;
-    const already = tied.has(app.id.toLowerCase());
-    // A name-only entry keeps its app selectable: picking it is how the entry becomes exact.
-    const namedOnly = !already
-      && (named.has(app.id.toLowerCase()) || named.has(app.label.toLowerCase()));
-    option.disabled = already;
-    option.textContent = `${app.label} — ${app.id}${windows}${
-      already ? " (excluded)" : namedOnly ? " (name only — pick to tie)" : ""
-    }`;
-    return option;
-  }));
-}
-
 async function loadRunningApps() {
-  runningAppsSelect.replaceChildren(Object.assign(document.createElement("option"), {
-    textContent: "Loading…",
-    disabled: true,
-  }));
+  const note = $("allowed-app-note");
+  note.className = "small muted";
+  note.textContent = "Loading running apps…";
   try {
-    renderRunningApps(await invoke("running_apps"));
+    runningApps = await invoke("running_apps");
+    runningAppsKnown = true;
+    note.textContent = "";
   } catch (e) {
-    renderRunningApps([]);
-    const note = $("denied-app-note");
+    runningApps = [];
+    runningAppsKnown = false;
     note.className = "small warn";
-    note.textContent = `Could not list running apps: ${e}`;
+    note.textContent = `Could not list running apps: ${e}. Saved permissions are unchanged.`;
   }
+  renderAllowedApps();
 }
 
-/**
- * What to store for a hand-typed entry: the id of a running app, an executable path, or the text
- * itself, which the backend ties to an app when exactly one running app matches it. A dotted
- * value is not guessed to be a bundle id: on Windows "Notepad.exe" is a name, and a bundle id
- * stored as text still matches by id.
- * @param {string} value
- * @returns {ExcludedApp}
- */
-function typedEntry(value) {
-  const running = runningApps.find((app) => app.id.toLowerCase() === value.toLowerCase());
-  if (running) return { id: running.id, label: running.label };
-  if (value.includes("/") || value.includes("\\")) {
-    const name = value.split(/[\\/]/).filter(Boolean).pop() ?? value;
-    return { id: value, label: name };
-  }
-  return { id: null, label: value };
-}
-
-/** @param {ExcludedApp[]} apps @param {string} submitted */
-async function saveDeniedApps(apps, submitted = "") {
-  const note = $("denied-app-note");
+/** @param {AppAccessRow} app @param {boolean} allow */
+async function saveAppAccess(app, allow) {
+  if (savingAllowedApps) return;
+  const previous = allowedApps;
+  const kept = allowedApps.filter((entry) => appKey(entry.id) !== appKey(app.id));
+  allowedApps = allow ? [...kept, { id: app.id, label: app.label }] : kept;
+  savingAllowedApps = true;
+  const note = $("allowed-app-note");
   note.className = "small muted";
   note.textContent = "";
-  if (savingDeniedApps) return;
-  savingDeniedApps = true;
-  const add = /** @type {HTMLButtonElement} */ ($("denied-app-add"));
-  const pick = /** @type {HTMLButtonElement} */ ($("running-app-add"));
-  add.disabled = true;
-  pick.disabled = true;
-  runningAppsSelect.disabled = true;
-  for (const button of document.querySelectorAll("#denied-apps button")) {
-    /** @type {HTMLButtonElement} */ (button).disabled = true;
-  }
+  renderAllowedApps();
   try {
-    /** @type {DeniedAppsState} */
-    const saved = await invoke("set_denied_apps", { apps });
+    /** @type {AllowedAppsState} */
+    const saved = await invoke("set_allowed_apps", { apps: allowedApps });
+    allowedApps = saved.apps;
     staleApps = saved.staleApps;
-    renderDeniedApps(saved.apps, staleApps);
-    renderRunningApps(runningApps);
-    // Keep text typed for the next entry while this save was in flight.
-    if (submitted && deniedAppInput.value.trim() === submitted) deniedAppInput.value = "";
   } catch (e) {
+    allowedApps = previous;
     note.className = "small warn";
     note.textContent = String(e);
   } finally {
-    savingDeniedApps = false;
-    add.disabled = false;
-    pick.disabled = false;
-    runningAppsSelect.disabled = false;
-    for (const button of document.querySelectorAll("#denied-apps button")) {
-      /** @type {HTMLButtonElement} */ (button).disabled = false;
-    }
+    savingAllowedApps = false;
+    renderAllowedApps();
   }
 }
 
@@ -351,31 +317,7 @@ recordActivity.onchange = async () => {
   refresh();
 };
 
-$("denied-app-add").onclick = () => {
-  const value = deniedAppInput.value.trim();
-  if (value) saveDeniedApps([...deniedApps, typedEntry(value)], value);
-};
-
-$("running-app-add").onclick = () => {
-  const picked = [...runningAppsSelect.selectedOptions]
-    .filter((option) => !option.disabled)
-    .map((option) => ({ id: option.value, label: option.dataset.label || option.value }));
-  if (picked.length === 0) return;
-  // Picking makes the exclusion exact: a name-only entry the pick answers (by id or name) is
-  // replaced, so its over-matching text does not stay behind the tied id.
-  const texts = new Set(picked.flatMap((app) => [app.id.toLowerCase(), app.label.toLowerCase()]));
-  const kept = deniedApps.filter((app) => app.id || !texts.has(app.label.trim().toLowerCase()));
-  saveDeniedApps([...kept, ...picked]);
-};
-
 $("app-refresh").onclick = () => loadRunningApps();
-appSearch.oninput = () => renderRunningApps(runningApps);
-
-deniedAppInput.addEventListener("keydown", (event) => {
-  // Enter also confirms an IME candidate; only a plain Enter adds the entry.
-  if (event.isComposing || event.keyCode === 229) return;
-  if (event.key === "Enter") $("denied-app-add").click();
-});
 
 hotkeySelect.onchange = async () => {
   await invoke("set_hotkey", { hotkey: hotkeySelect.value }).catch(alert);

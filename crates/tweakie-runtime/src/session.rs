@@ -30,6 +30,8 @@ pub struct Session {
     status: Option<String>,
     error: Option<String>,
     busy: bool,
+    /// A past conversation shown for reading only, never replayed to a provider (#177 F8).
+    read_only: bool,
     /// Bumped whenever a run starts or is abandoned, so late output from it is dropped.
     run: u64,
 }
@@ -88,15 +90,39 @@ impl Session {
         self.resume(Conversation::default());
     }
 
+    /// Drops everything captured under a previous app-access policy, including replayed turns.
+    pub fn clear_for_policy_change(&mut self) {
+        self.reset(ContextPacket {
+            capture_issues: vec!["app access changed; captured context was cleared".into()],
+            ..Default::default()
+        });
+    }
+
+    /// Shows a question whose provider send was revoked before it could start (#177 F10).
+    pub fn reject_for_policy_change(&mut self, question: &str) {
+        self.clear_for_policy_change();
+        if let Some(run) = self.begin(question) {
+            self.fail(run, "app access changed; ask again".into());
+        }
+    }
+
     /// Continues a past conversation: new questions are sent with its turns and the current
     /// screen.
     pub fn resume(&mut self, conversation: Conversation) {
         self.cancel();
         self.conversation = conversation;
+        self.read_only = false;
         // A resumed conversation has no in-memory base (the baseline is never written to disk),
         // and a new one has none either: the first turn sends the full text (#4, slice F).
         self.baseline = None;
         self.clear_pending();
+    }
+
+    /// Shows a past conversation without making its turns available to a provider (#177 F8).
+    pub fn resume_read_only(&mut self, conversation: Conversation) {
+        self.resume(conversation);
+        self.read_only = true;
+        self.error = Some("Read-only: app access changed since this conversation.".into());
     }
 
     /// The previous finished turn's baseline for the next turn's diff, if this session has one.
@@ -158,7 +184,7 @@ impl Session {
     /// that arrive during the grace are attached, so the bundle carries them.
     pub fn begin(&mut self, question: &str) -> Option<u64> {
         let question = question.trim();
-        if question.is_empty() || self.busy {
+        if question.is_empty() || self.busy || self.read_only {
             return None;
         }
         self.run += 1;
@@ -290,6 +316,40 @@ mod tests {
     /// The bundle the hunt produced, as the app hands it over; the session only adds the tail.
     fn bundle(s: &Session) -> ContextBundle {
         tweakie_hunter::api::v0_bundle(s.context())
+    }
+
+    #[test]
+    fn a_policy_change_clears_context_history_and_the_running_request() {
+        let mut s = session();
+        let run = s.begin("What is this?").unwrap();
+        assert!(s.request(run, bundle(&s)).is_some());
+
+        s.clear_for_policy_change();
+        assert!(s.request(run, bundle(&s)).is_none());
+        assert!(s.snapshot(Vec::new()).turns.is_empty());
+
+        let next = s.begin("Ask again").unwrap();
+        let request = s.request(next, bundle(&s)).unwrap();
+        assert!(request.history.is_empty());
+        assert!(!s.snapshot(Vec::new()).chip.contains("Preview"));
+    }
+
+    #[test]
+    fn a_revoked_submit_keeps_its_question_and_error_visible() {
+        let mut s = session();
+        let run = s.begin("What is this?").unwrap();
+        s.clear_for_policy_change();
+        assert!(!s.fail(run, "too late".into()));
+
+        s.reject_for_policy_change("What is this?");
+        let shown = s.snapshot(Vec::new());
+        assert_eq!(shown.pending.as_deref(), Some("What is this?"));
+        assert_eq!(
+            shown.error.as_deref(),
+            Some("app access changed; ask again")
+        );
+        assert!(!shown.busy);
+        assert!(shown.turns.is_empty());
     }
 
     #[test]
@@ -425,6 +485,28 @@ mod tests {
         s.resume(past);
         let run = s.begin("second").unwrap();
         assert_eq!(s.request(run, bundle(&s)).unwrap().history.len(), 1);
+    }
+
+    #[test]
+    fn read_only_history_is_visible_but_cannot_be_submitted() {
+        let mut s = session();
+        let run = s.begin("first").unwrap();
+        let past = {
+            s.apply(run, AgentOutput::Text("one".into()));
+            s.finish(run).unwrap()
+        };
+        s.resume_read_only(past);
+        let shown = s.snapshot(vec![]);
+        assert_eq!(shown.turns.len(), 1);
+        assert!(
+            shown
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Read-only"))
+        );
+        assert!(s.begin("second").is_none());
+        s.new_conversation();
+        assert!(s.begin("second").is_some());
     }
 
     #[test]

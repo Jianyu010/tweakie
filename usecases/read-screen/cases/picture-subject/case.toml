@@ -11,6 +11,7 @@ budget_minutes = 3
 
 [setup]
 recent_activity = false
+allow = ["com.apple.Preview"]
 
 [[steps]]
 open = { app = "Preview", file = "../../fixtures/picture.png" }

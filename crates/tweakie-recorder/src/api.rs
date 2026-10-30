@@ -42,17 +42,15 @@ impl Recorder {
         self.recording.is_running()
     }
 
-    /// Replaces the apps whose pixels and text must never reach model-bound context (#164,
-    /// ADR-0003). Entries match the stable app id (bundle id on macOS, executable path on
-    /// Windows) or the app name, case-insensitively. Any change clears the buffer, since it may
-    /// already hold frames or events from an app just excluded. While an excluded app is in
-    /// front, recording goes on: the driver leaves its pixels out of the frames, its focus event
-    /// is generic, a tail keeps its safe frames with an unnamed `returned_to`, and its clicks
-    /// and scrolls are dropped. The list is kept across [`Recorder::stop`] and
-    /// [`Recorder::start`]. The same list is published to the shared driver as the capture
-    /// policy, so the ask's on-demand capture uses it too.
-    pub fn set_denied_apps(&self, apps: Vec<String>) {
-        self.recording.set_denied_apps(apps);
+    /// Replaces the stable app ids whose pixels and text may reach model-bound context (#177,
+    /// ADR-0003). Empty means no app is allowed; unidentified apps are always excluded. Any
+    /// change clears the buffer, since it may hold content captured under the old allowances.
+    /// Recording continues around an excluded app: the driver leaves its pixels out, its focus
+    /// event is generic, a tail has an unnamed `returned_to`, and its clicks and scrolls are
+    /// dropped. The list is kept across [`Recorder::stop`] and [`Recorder::start`], and shared
+    /// with the driver's on-demand capture.
+    pub fn set_allowed_apps(&self, apps: Vec<String>) {
+        self.recording.set_allowed_apps(apps);
     }
 
     /// The last `window` of every tier (dense and sparse frames, oldest first; events), frozen
@@ -89,6 +87,16 @@ mod tests {
     use tweakie_contracts::{AttentionEventKind, FrameTier, IssueKind};
     use tweakie_driver::*;
 
+    struct TestPolicy(CapturePolicy);
+
+    impl Default for TestPolicy {
+        fn default() -> Self {
+            let policy = CapturePolicy::default();
+            policy.set(vec!["com.apple.preview".into()]);
+            Self(policy)
+        }
+    }
+
     /// A driver whose screen, focus and pause state the test changes.
     #[derive(Default)]
     struct FakeDriver {
@@ -96,6 +104,7 @@ mod tests {
         app: Mutex<String>,
         app_id: Mutex<Option<String>>,
         paused: Mutex<Option<PauseReason>>,
+        policy: TestPolicy,
         /// The pause check fails, as on a driver that cannot read it.
         pause_fails: std::sync::atomic::AtomicBool,
         /// The focus check fails, as on a transient driver or permission error.
@@ -103,6 +112,8 @@ mod tests {
         /// The focused app has no name or id, as when a UWP app's hosted process cannot be
         /// resolved or an elevated app's image path cannot be read.
         nameless: std::sync::atomic::AtomicBool,
+        /// Replaces the allowlist while the next screenshot is in flight.
+        allow_during_capture: Mutex<Option<Vec<String>>>,
         /// The next capture happens while the user switches to this app.
         switch_during_capture: Mutex<Option<String>>,
         /// Every capture happens while the user switches to another app, so all frames are
@@ -164,7 +175,13 @@ mod tests {
                 });
             }
             Some(AppRef {
-                id: self.app_id.lock().unwrap().clone(),
+                id: Some(
+                    self.app_id
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| "com.apple.preview".into()),
+                ),
                 name: Some(self.app.lock().unwrap().clone()),
                 pid: Some(if self.own_front.load(Ordering::Relaxed) {
                     std::process::id()
@@ -208,6 +225,12 @@ mod tests {
         fn platform(&self) -> Platform {
             Platform::Other
         }
+        fn set_allowed_apps(&self, apps: Vec<String>) {
+            self.policy.0.set(apps);
+        }
+        fn capture_policy(&self) -> CapturePolicy {
+            self.policy.0.clone()
+        }
         fn permissions(&self) -> Vec<PermissionStatus> {
             vec![]
         }
@@ -227,7 +250,13 @@ mod tests {
                 id: if nameless {
                     None
                 } else {
-                    self.app_id.lock().unwrap().clone()
+                    Some(
+                        self.app_id
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "com.apple.preview".into()),
+                    )
                 },
                 window_title: Some("Doc".into()),
                 pid: Some(if self.own_front.load(Ordering::Relaxed) {
@@ -259,6 +288,9 @@ mod tests {
                 !request.include_cursor,
                 "the cursor is in the event track, not frames"
             );
+            if let Some(apps) = self.allow_during_capture.lock().unwrap().take() {
+                self.policy.0.set(apps);
+            }
             if let Some(app) = self.switch_during_capture.lock().unwrap().take() {
                 *self.app.lock().unwrap() = app;
             }
@@ -376,6 +408,46 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_allowlist_leaves_no_app_name_or_input() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.switch_to("Mail", "com.apple.mail");
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.set_allowed_apps(vec![]);
+        r.start();
+        assert!(eventually(|| {
+            r.snapshot(window())
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("excluded"))
+        }));
+        driver.click();
+        let clip = r.snapshot(window());
+        assert!(!clip.events.iter().any(|event| matches!(
+            &event.kind,
+            AttentionEventKind::FocusChanged { app: Some(_), .. }
+                | AttentionEventKind::Click { .. }
+        )));
+    }
+
+    #[test]
+    fn a_policy_change_during_capture_drops_the_stale_frame() {
+        let driver = Arc::new(FakeDriver::default());
+        *driver.allow_during_capture.lock().unwrap() = Some(vec![]);
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                tick: Duration::from_secs(60),
+                frame_interval: Duration::from_secs(60),
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(eventually(|| driver.captures.load(Ordering::Relaxed) == 1));
+        assert!(r.snapshot(window()).frames.is_empty());
+        r.stop();
+    }
+
+    #[test]
     fn records_changed_frames_focus_and_clicks() {
         let driver = Arc::new(FakeDriver::default());
         *driver.app.lock().unwrap() = "Safari".into();
@@ -467,7 +539,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
         let r = Recorder::with_config(driver.clone(), fast());
-        r.set_denied_apps(vec![" COM.BANK.APP ".into()]);
+        r.set_allowed_apps(vec![" COM.APPLE.MAIL ".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
@@ -518,7 +590,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
         let r = Recorder::with_config(driver.clone(), fast());
-        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
         r.start();
         // A frame and a named focus event from the allowed app.
         assert!(eventually(|| {
@@ -569,43 +641,40 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_executable_path_keeps_an_app_out() {
-        // Windows has no bundle id: the driver supplies the executable path. Match it like any
-        // other stable id, ignoring case, so a hand-typed path still excludes the app.
+    fn a_windows_executable_path_grants_access_case_insensitively() {
+        // Windows has no bundle id: the executable path is the stable allowance key.
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Bank", r"C:\Program Files\Bank\bank.exe");
         let r = Recorder::with_config(driver.clone(), fast());
-        r.set_denied_apps(vec![r"c:\program files\BANK\Bank.exe".into()]);
+        r.set_allowed_apps(vec![r"c:\program files\BANK\Bank.exe".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
         driver.click();
         let clip = r.snapshot(window());
         assert!(
-            !clip
-                .events
+            clip.events
                 .iter()
                 .any(|e| matches!(e.kind, AttentionEventKind::Click { .. })),
-            "no click from the excluded executable"
+            "the allowed executable's click is kept"
         );
         assert!(
-            !clip.events.iter().any(|e| matches!(
+            clip.events.iter().any(|e| matches!(
                 &e.kind,
                 AttentionEventKind::FocusChanged { app: Some(app), .. } if app == "Bank"
             )),
-            "the executable path excludes the app by name too"
+            "the allowed executable can be named"
         );
         r.stop();
     }
 
     #[test]
-    fn an_unidentifiable_app_fails_closed_when_a_list_exists() {
+    fn an_unidentifiable_app_always_fails_closed() {
         // Windows can report a window's process but not its app (an unresolved UWP host, or an
-        // elevated process whose image path cannot be read). Such an app cannot be ruled out, so
-        // it leaves no name or input while the list is non-empty (#164).
+        // elevated process whose image path cannot be read). It leaves no name or input (#177).
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
         let r = Recorder::with_config(driver.clone(), fast());
-        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
@@ -636,27 +705,26 @@ mod tests {
     }
 
     #[test]
-    fn setting_the_deny_list_clears_at_once_when_the_app_is_already_in_front() {
+    fn revoking_the_frontmost_app_clears_at_once() {
         let driver = Arc::new(FakeDriver::default());
-        driver.switch_to("Mail", "com.apple.mail");
+        driver.switch_to("Bank", "com.bank.app");
         let r = Recorder::with_config(driver.clone(), fast());
+        r.set_allowed_apps(vec!["com.bank.app".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
-        driver.switch_to("Bank", "com.bank.app");
-        // The name matches case-insensitively; the buffer clears without waiting for a tick.
         let cleared_at = SystemTime::now();
-        r.set_denied_apps(vec![" bank ".into()]);
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
         let clip = r.snapshot(window());
         assert!(
             clip.frames.iter().all(|frame| frame.at >= cleared_at),
-            "a frame from before the list change survived"
+            "a frame from before the policy change survived"
         );
         assert!(
             clip.events.iter().all(|event| event.at >= cleared_at),
-            "an event from before the list change survived"
+            "an event from before the policy change survived"
         );
-        // Recording resumes: exclusion is not a pause.
+        // Recording resumes with only the safe rest of the screen.
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
         assert!(
             r.snapshot(window())
@@ -671,7 +739,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
         let r = Recorder::with_config(driver.clone(), fast());
-        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
@@ -693,10 +761,11 @@ mod tests {
     }
 
     #[test]
-    fn changing_the_deny_list_scrubs_data_from_a_newly_denied_app() {
+    fn revoking_access_scrubs_data_from_that_app() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Bank", "com.bank.app");
         let r = Recorder::with_config(driver.clone(), fast());
+        r.set_allowed_apps(vec!["com.bank.app".into()]);
         r.start();
         assert!(eventually(|| {
             let clip = r.snapshot(window());
@@ -709,12 +778,12 @@ mod tests {
                 })
         }));
 
-        // Bank is no longer in front when it is added to the list: its old frames and events
+        // Bank is no longer in front when its allowance is revoked: its old frames and events
         // must still go.
         driver.switch_to("Mail", "com.apple.mail");
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
         let cleared_at = SystemTime::now();
-        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
         let clip = r.snapshot(window());
         // The loop may already have captured Mail again; what must not survive is anything from
         // before the list change.
@@ -738,6 +807,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
         let r = Arc::new(Recorder::with_config(driver.clone(), fast()));
+        r.set_allowed_apps(vec!["com.apple.mail".into(), "com.bank.app".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
@@ -745,7 +815,7 @@ mod tests {
         let changer = r.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            changer.set_denied_apps(vec!["com.bank.app".into()]);
+            changer.set_allowed_apps(vec!["com.apple.mail".into()]);
         });
         let tail = r.tail(
             TailKind::Return,
@@ -828,7 +898,7 @@ mod tests {
         );
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
-        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
 
         driver.switch_to("Bank", "com.bank.app");
         driver.click_at(SystemTime::now() + Duration::from_millis(5));
@@ -853,7 +923,7 @@ mod tests {
         config.tick = Duration::from_secs(10);
         config.frame_interval = Duration::from_secs(10);
         let r = Recorder::with_config(driver.clone(), config);
-        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
@@ -887,7 +957,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Bank", "com.bank.app");
         let r = Recorder::with_config(driver.clone(), fast());
-        r.set_denied_apps(vec!["com.bank.app".into()]);
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
         r.start();
         // The user clicks another allowed window while the excluded app stays frontmost: the
         // window under the pointer is what the click belonged to.
@@ -1073,6 +1143,7 @@ mod tests {
         driver.switch_to("Safari", "com.apple.Safari");
         driver.cursor_display.store(2, Ordering::Relaxed);
         let r = Recorder::with_config(driver.clone(), fast());
+        r.set_allowed_apps(vec!["com.apple.safari".into()]);
         r.start();
         assert!(eventually(|| {
             r.snapshot(window()).events.iter().any(|e| {

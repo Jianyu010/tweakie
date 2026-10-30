@@ -1,13 +1,14 @@
 //! `cargo run -p tweakie-probe [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
-//! [--attention <seconds>] [--deny <app-name-or-path>]... [--stop-recorder]`
+//! [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
 //! `--ui-tree-evidence` prints the tree the way the context compiler would hand it over, as one
 //! untrusted text evidence item. With `--attention`, it first runs the Recorder for that many
 //! seconds (switch windows and click around meanwhile) and adds its recent activity, as an ask
-//! would, and keeps it running while the packet is captured. `--deny` apps are left out of both
-//! the Recorder and the packet, with or without `--attention`, as the Settings list does.
+//! would, and keeps it running while the packet is captured. Only repeated `--allow` stable ids
+//! may appear in the Recorder or packet; every other app is left out, with or without
+//! `--attention`, as the Settings switches do.
 //! `--stop-recorder` stops the Recorder
 //! before the packet instead, for a run whose own captures must not overlap the packet's. The
 //! Each main-thread step is announced on stderr before it runs -- starting and waiting on the
@@ -41,7 +42,7 @@ fn main() -> ExitCode {
     let mut show_tree = false;
     let mut show_evidence = false;
     let mut attention: Option<u64> = None;
-    let mut denied: Vec<String> = Vec::new();
+    let mut allowed: Vec<String> = Vec::new();
     let mut stop_recorder = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -55,8 +56,8 @@ fn main() -> ExitCode {
                 Some(secs) => attention = Some(secs),
                 None => return usage(),
             },
-            "--deny" => match args.next() {
-                Some(app) => denied.push(app),
+            "--allow" => match args.next() {
+                Some(app) => allowed.push(app),
                 None => return usage(),
             },
             "--stop-recorder" => stop_recorder = true,
@@ -70,7 +71,7 @@ fn main() -> ExitCode {
 
     let driver = current_driver();
     // The packet's capture also honours the list, even without `--attention` (#164).
-    driver.set_excluded_apps(denied.clone());
+    driver.set_allowed_apps(allowed.clone());
     println!("driver: {}", driver.platform().name());
     for p in driver.permissions() {
         println!("permission: {:?} = {:?}", p.permission, p.state);
@@ -91,7 +92,7 @@ fn main() -> ExitCode {
         // The Recorder calls the driver from its own thread from here on; these markers are the
         // main thread's, so a crash on that thread may show the marker the main thread is at.
         eprintln!("probe: starting the Recorder");
-        recording.set_denied_apps(denied);
+        recording.set_allowed_apps(allowed);
         recording.start();
         eprintln!("probe: recording for {secs} s (the Recorder is running)");
         println!("recording recent activity for {secs} s…");
@@ -230,7 +231,7 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!(
         "usage: tweakie-probe [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
-         [--attention <seconds>] [--deny <app-name-or-path>]... [--stop-recorder]"
+         [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]"
     );
     ExitCode::from(2)
 }

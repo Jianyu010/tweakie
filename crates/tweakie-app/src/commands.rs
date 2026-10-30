@@ -12,7 +12,7 @@ use tweakie_runtime::api::{Cancel, HuntInput, Lane, PanelState, fallback, hunt};
 use tweakie_store::api::EvidenceCachePort;
 
 use crate::settings::{
-    ExcludedApp, HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS, looks_like_path,
+    AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, looks_like_path,
     normalize_path_id,
 };
 use crate::{App, PANEL, PANEL_WIDTH, lock};
@@ -52,6 +52,7 @@ pub fn panel_state(state: State<'_, App>) -> PanelState {
 
 #[tauri::command]
 pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
+    let policy_revision = state.driver.capture_policy_revision();
     // The cache session this ask belongs to, captured before anything else can switch the
     // conversation: a later clear makes it stale and the hunt's inserts are refused (#4).
     let cache_session = state.evidence_cache.session();
@@ -92,6 +93,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     let hunt_cancel = Cancel::default();
     *lock(&state.hunt_cancel) = Some((run, hunt_cancel.clone()));
     let asked = question.trim().to_owned();
+    let asked_for_error = asked.clone();
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let state = handle.state::<App>();
@@ -234,8 +236,18 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             }
             return;
         };
-        emit_panel(&handle);
+        // Publishing a policy change and starting the provider are serialized with Settings. If
+        // revocation landed while tails or the request were being prepared, this clone is stale.
+        let send = lock(&state.policy_change);
+        if state.driver.capture_policy_revision() != policy_revision {
+            drop(send);
+            lock(&state.session).reject_for_policy_change(&asked_for_error);
+            emit_panel(&handle);
+            return;
+        }
         let mut stream = provider.ask(request);
+        drop(send);
+        emit_panel(&handle);
         while let Some(item) = stream.next().await {
             let mut session = lock(&state.session);
             let live = match item {
@@ -245,18 +257,22 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             drop(session);
             log_smoke(&state);
             if !live {
+                emit_panel(&handle);
                 return;
             }
             emit_panel(&handle);
         }
+        let change = lock(&state.policy_change);
         let finished = lock(&state.session).finish(run);
-        if let Some(conversation) = finished {
+        if let Some(mut conversation) = finished {
+            conversation.allowed_apps = Some(current_allowlist(&state));
             if let Err(e) = lock(&state.store).save(&conversation) {
                 eprintln!("tweakie: could not save history: {e}");
             }
             emit_panel(&handle);
             log_smoke(&state);
         }
+        drop(change);
     });
     abort_task(&state);
     *lock(&state.task) = Some(task);
@@ -315,14 +331,44 @@ pub fn history(state: State<'_, App>) -> Vec<HistoryItem> {
         .collect()
 }
 
+fn current_allowlist(state: &App) -> Vec<String> {
+    normalized_ids(
+        &lock(&state.settings)
+            .allowed_apps
+            .iter()
+            .map(|app| app.id.clone())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn normalized_ids(ids: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|id| id.trim().to_lowercase()).collect();
+    ids.sort();
+    ids
+}
+
+/// Legacy history has no policy binding and cannot be replayed safely (#177).
+fn same_allowlist(saved: Option<&[String]>, current: &[AllowedApp]) -> bool {
+    let Some(saved) = saved else {
+        return false;
+    };
+    let current: Vec<String> = current.iter().map(|app| app.id.clone()).collect();
+    normalized_ids(saved) == normalized_ids(&current)
+}
+
 #[tauri::command]
 pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), String> {
+    let _change = lock(&state.policy_change);
     let past = lock(&state.store)
         .conversations()
         .iter()
         .find(|c| c.id.to_string().eq_ignore_ascii_case(&id))
         .cloned()
         .ok_or("That conversation is no longer in history.")?;
+    let can_resume = same_allowlist(
+        past.allowed_apps.as_deref(),
+        &lock(&state.settings).allowed_apps,
+    );
     state.cancel_tails();
     abort_task(&state);
     // A resumed conversation brings its own context; the previous hunt's notes do not apply.
@@ -330,7 +376,11 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     lock(&state.hunt_trace).take();
     // And its handles are gone with the session that minted them (#4, slice E).
     state.evidence_cache.clear();
-    lock(&state.session).resume(past);
+    if can_resume {
+        lock(&state.session).resume(past);
+    } else {
+        lock(&state.session).resume_read_only(past);
+    }
     emit_panel(&app);
     Ok(())
 }
@@ -392,9 +442,9 @@ pub struct SettingsState {
     record_activity: bool,
     /// False where the driver cannot pause recording; Settings then hides the switch.
     record_supported: bool,
-    /// Apps excluded from every model-bound capture, by stable id where one is known.
-    denied_apps: Vec<ExcludedApp>,
-    /// Excluded ids that are file paths which no longer exist, so they cannot match an app.
+    /// Apps allowed into model-bound capture, matched only by stable id. Empty denies every app.
+    allowed_apps: Vec<AllowedApp>,
+    /// Allowed path ids that no longer exist, so they cannot match an app.
     stale_apps: Vec<String>,
     permissions: Vec<PermissionRow>,
     platform: &'static str,
@@ -448,8 +498,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         hotkey_note: lock(&state.hotkey_note).clone(),
         record_activity: settings.record_activity && state.can_record(),
         record_supported: state.can_record(),
-        stale_apps: stale_apps(&settings.denied_apps),
-        denied_apps: settings.denied_apps,
+        stale_apps: stale_apps(&settings.allowed_apps),
+        allowed_apps: settings.allowed_apps,
         permissions: PERMISSIONS
             .iter()
             .filter_map(|(id, p)| {
@@ -633,103 +683,85 @@ pub fn running_apps(state: State<'_, App>) -> Result<Vec<RunningAppRow>, String>
 }
 
 /// Path ids that no longer exist. Such an entry can never match an app, so Settings says so.
-fn stale_apps(apps: &[ExcludedApp]) -> Vec<String> {
+fn stale_apps(apps: &[AllowedApp]) -> Vec<String> {
     apps.iter()
-        .filter_map(|app| app.id.as_deref())
+        .map(|app| app.id.as_str())
         .filter(|id| looks_like_path(id) && !std::path::Path::new(id).exists())
         .map(str::to_owned)
         .collect()
 }
 
-/// The exclusion list as saved, for the Settings page: entries after any legacy upgrade and the
-/// entries whose path no longer exists (#164).
+/// The allowlist as saved, plus path ids that no longer exist.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeniedAppsState {
-    apps: Vec<ExcludedApp>,
+pub struct AllowedAppsState {
+    apps: Vec<AllowedApp>,
     stale_apps: Vec<String>,
 }
 
-/// Replaces the apps kept out of model-bound context (#164). Entries are trimmed, empty ones
-/// dropped and duplicates (ignoring case, by id or legacy name) removed. Saved and applied at
-/// once, even while recording. Returns what is now saved, after any legacy entry whose text is
-/// a running app's id was tied to it, so the page shows the stable ids it will match by.
-/// `async` for the same reason as `running_apps`: saving applies the list at once, which may
-/// walk the windows.
+/// Replaces the apps allowed into model-bound context. Every grant needs a stable id; labels are
+/// display-only. Saved and applied at once, even while recording.
 #[tauri::command(async)]
-pub fn set_denied_apps(
+pub fn set_allowed_apps(
+    app: AppHandle,
     state: State<'_, App>,
-    apps: Vec<ExcludedApp>,
-) -> Result<DeniedAppsState, String> {
-    let previous = lock(&state.settings).denied_apps.clone();
-    let apps = normalize_denied_apps(apps, &previous)?;
+    apps: Vec<AllowedApp>,
+) -> Result<AllowedAppsState, String> {
+    let _change = lock(&state.policy_change);
+    let apps = normalize_allowed_apps(apps)?;
     let before = {
         let mut settings = lock(&state.settings);
-        let before = settings.denied_apps.clone();
-        settings.denied_apps = apps;
+        let before = settings.allowed_apps.clone();
+        settings.allowed_apps = apps;
         before
     };
     if let Err(e) = state.save_settings() {
-        lock(&state.settings).denied_apps = before;
+        lock(&state.settings).allowed_apps = before;
         return Err(e);
     }
-    state.apply_denied_apps();
-    let apps = lock(&state.settings).denied_apps.clone();
-    Ok(DeniedAppsState {
+    state.apply_allowed_apps_locked();
+    emit_panel(&app);
+    let apps = lock(&state.settings).allowed_apps.clone();
+    Ok(AllowedAppsState {
         stale_apps: stale_apps(&apps),
         apps,
     })
 }
 
-/// Trims, drops blanks, removes case-insensitive duplicates and then enforces the caps. Filtering
-/// comes first so blanks or duplicates cannot use up the entry cap; an entry that cannot be kept
-/// is an error, never silently dropped, since the app would keep being recorded. A path id is
-/// folded to `\` form on Windows, and becomes text where paths are not stable ids (macOS) (#164).
-fn normalize_denied_apps(
-    apps: Vec<ExcludedApp>,
-    previous: &[ExcludedApp],
-) -> Result<Vec<ExcludedApp>, String> {
-    let mut out: Vec<ExcludedApp> = Vec::new();
+/// Trims entries, requires stable ids, removes case-insensitive duplicates and enforces the caps.
+/// Invalid grants are errors rather than being silently broadened or retained.
+fn normalize_allowed_apps(apps: Vec<AllowedApp>) -> Result<Vec<AllowedApp>, String> {
+    let mut out: Vec<AllowedApp> = Vec::new();
     for app in apps {
-        let app = normalize_path_id(app, cfg!(target_os = "windows"));
-        let id = app
-            .id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
-        let label = app.label.trim().to_owned();
-        let key = id.as_deref().unwrap_or(&label);
-        if key.is_empty() {
-            continue;
+        let app = normalize_path_id(app, cfg!(target_os = "windows"))
+            .ok_or("An executable path cannot allow a macOS app; pick its bundle id instead.")?;
+        let id = app.id.trim();
+        if id.is_empty() {
+            return Err("Every allowed app needs a stable id.".into());
         }
-        let folded = key.to_lowercase();
-        // A hand-edited over-long entry is kept at load; let it pass here so it does not block
-        // removing or adding a different app. Only a newly introduced over-long entry is refused.
-        let already = previous
-            .iter()
-            .any(|seen| seen.key().to_lowercase() == folded);
-        if !already && key.chars().count() > MAX_DENIED_APP_CHARS {
+        if id.chars().count() > MAX_ALLOWED_APP_CHARS {
             return Err(format!(
-                "Entry is longer than {MAX_DENIED_APP_CHARS} characters."
+                "An app id is longer than {MAX_ALLOWED_APP_CHARS} characters."
             ));
         }
-        if out.iter().any(|seen| seen.key().to_lowercase() == folded) {
+        if out
+            .iter()
+            .any(|seen| seen.key().to_lowercase() == id.to_lowercase())
+        {
             continue;
         }
-        let label = if label.is_empty() {
-            key.to_owned()
+        if out.len() == MAX_ALLOWED_APPS {
+            return Err(format!("At most {MAX_ALLOWED_APPS} apps can be allowed."));
+        }
+        let label = if app.label.trim().is_empty() {
+            id.to_owned()
         } else {
-            label
+            app.label.trim().to_owned()
         };
-        out.push(ExcludedApp { id, label });
-    }
-    // A loaded list that is already over the cap must still be editable down; only a change that
-    // grows it is rejected.
-    if out.len() > MAX_DENIED_APPS && out.len() > previous.len() {
-        return Err(format!(
-            "At most {MAX_DENIED_APPS} apps can be denied; remove one first."
-        ));
+        out.push(AllowedApp {
+            id: id.to_owned(),
+            label,
+        });
     }
     Ok(out)
 }
@@ -750,6 +782,27 @@ pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), Strin
 mod tests {
     use super::*;
 
+    fn named(id: &str, label: &str) -> AllowedApp {
+        AllowedApp {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn history_replay_requires_the_same_allowlist() {
+        let current = vec![
+            named("com.apple.mail", "Mail"),
+            named("com.bank.app", "Bank"),
+        ];
+        assert!(same_allowlist(
+            Some(&[" COM.BANK.APP ".into(), "com.apple.mail".into()]),
+            &current,
+        ));
+        assert!(!same_allowlist(None, &current));
+        assert!(!same_allowlist(Some(&["com.apple.mail".into()]), &current,));
+    }
+
     #[test]
     fn settings_state_exposes_flat_model_fields() {
         let state = SettingsState {
@@ -767,7 +820,7 @@ mod tests {
             hotkey_note: None,
             record_activity: false,
             record_supported: false,
-            denied_apps: vec![legacy("Mail")],
+            allowed_apps: vec![named("com.apple.mail", "Mail")],
             stale_apps: Vec::new(),
             permissions: Vec::new(),
             platform: "Windows",
@@ -778,21 +831,11 @@ mod tests {
         assert_eq!(json["supportsImages"], false);
         assert_eq!(json["apiKeySaved"], true);
         assert_eq!(json["keyFromEnv"], false);
-        assert_eq!(json["deniedApps"], serde_json::json!([{ "label": "Mail" }]));
-    }
-
-    fn legacy(label: &str) -> ExcludedApp {
-        ExcludedApp {
-            id: None,
-            label: label.into(),
-        }
-    }
-
-    fn named(id: &str, label: &str) -> ExcludedApp {
-        ExcludedApp {
-            id: Some(id.into()),
-            label: label.into(),
-        }
+        assert_eq!(
+            json["allowedApps"],
+            serde_json::json!([{ "id": "com.apple.mail", "label": "Mail" }])
+        );
+        assert!(json.get("deniedApps").is_none());
     }
 
     #[test]
@@ -803,80 +846,69 @@ mod tests {
         let apps = [
             named(&missing.to_string_lossy(), "Gone"),
             named("com.bank.app", "Bank"),
-            legacy("Mail"),
         ];
         assert_eq!(stale_apps(&apps), [missing.to_string_lossy().into_owned()]);
     }
 
     #[test]
-    fn denied_apps_are_trimmed_and_deduplicated() {
+    fn allowed_apps_are_trimmed_and_deduplicated_by_stable_id() {
         assert_eq!(
-            normalize_denied_apps(
-                vec![
-                    legacy(" Mail "),
-                    legacy(""),
-                    legacy("mail"),
-                    named(" com.bank.app ", " Bank "),
-                    named("  ", "  "),
-                ],
-                &[]
-            )
+            normalize_allowed_apps(vec![
+                named(" com.bank.app ", " Bank "),
+                named("COM.BANK.APP", "Same app, another name"),
+            ])
             .unwrap(),
-            vec![legacy("Mail"), named("com.bank.app", "Bank")]
+            vec![named("com.bank.app", "Bank")]
         );
+    }
+
+    #[test]
+    fn a_name_only_grant_is_rejected() {
+        let error = normalize_allowed_apps(vec![named(" ", "Mail")]).unwrap_err();
+        assert!(error.contains("stable id"));
     }
 
     #[test]
     fn an_entry_without_a_label_shows_its_id() {
         assert_eq!(
-            normalize_denied_apps(vec![named("com.bank.app", " ")], &[]).unwrap(),
+            normalize_allowed_apps(vec![named("com.bank.app", " ")]).unwrap(),
             [named("com.bank.app", "com.bank.app")]
         );
     }
 
     #[test]
-    fn blanks_cannot_use_up_the_deny_list_cap() {
-        let mut apps = vec![legacy(""); MAX_DENIED_APPS];
-        apps.push(legacy("Mail"));
+    fn duplicates_cannot_use_up_the_allowlist_cap() {
+        let mut apps = vec![named("com.bank.app", "Bank"); MAX_ALLOWED_APPS];
+        apps.push(named("com.apple.mail", "Mail"));
         assert_eq!(
-            normalize_denied_apps(apps, &[]).unwrap(),
-            vec![legacy("Mail")]
+            normalize_allowed_apps(apps).unwrap(),
+            vec![
+                named("com.bank.app", "Bank"),
+                named("com.apple.mail", "Mail")
+            ]
         );
     }
 
     #[test]
-    fn an_entry_that_cannot_be_kept_is_an_error() {
-        let long = "secret".repeat(MAX_DENIED_APP_CHARS);
-        let error = normalize_denied_apps(vec![legacy(&long)], &[]).unwrap_err();
+    fn excessive_grants_are_errors() {
+        let long = "x".repeat(MAX_ALLOWED_APP_CHARS + 1);
+        let error = normalize_allowed_apps(vec![named(&long, "Too long")]).unwrap_err();
         assert!(!error.contains(&long), "the value is not echoed back");
 
-        let too_many: Vec<ExcludedApp> = (0..=MAX_DENIED_APPS)
-            .map(|i| legacy(&format!("app-{i}")))
+        let too_many: Vec<AllowedApp> = (0..=MAX_ALLOWED_APPS)
+            .map(|i| named(&format!("com.example.app-{i}"), "App"))
             .collect();
-        assert!(normalize_denied_apps(too_many, &[]).is_err());
+        assert!(normalize_allowed_apps(too_many).is_err());
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
-    fn a_stored_over_long_entry_does_not_block_other_edits() {
-        let long = "x".repeat(MAX_DENIED_APP_CHARS + 1);
-        let previous = vec![legacy(&long), legacy("Mail")];
-        let edited = vec![legacy(&long), legacy("Mail"), legacy("Bank")];
-        assert!(normalize_denied_apps(edited, &previous).is_ok());
-
-        let new_long = "y".repeat(MAX_DENIED_APP_CHARS + 1);
-        assert!(normalize_denied_apps(vec![legacy(&new_long)], &[]).is_err());
-    }
-
-    #[test]
-    fn a_loaded_list_over_the_cap_can_shrink() {
-        let previous: Vec<ExcludedApp> = (0..=MAX_DENIED_APPS)
-            .map(|i| legacy(&format!("app-{i}")))
-            .collect();
-        let mut shrinking = previous.clone();
-        shrinking.remove(0);
-        assert!(normalize_denied_apps(shrinking, &previous).is_ok());
-        let mut growing = previous.clone();
-        growing.push(legacy("another"));
-        assert!(normalize_denied_apps(growing, &previous).is_err());
+    fn windows_paths_are_normalized_before_deduplication() {
+        let apps = normalize_allowed_apps(vec![
+            named("C:/Apps/bank.exe", "Bank"),
+            named("C:\\Apps\\bank.exe", "Duplicate"),
+        ])
+        .unwrap();
+        assert_eq!(apps, [named("C:\\Apps\\bank.exe", "Bank")]);
     }
 }

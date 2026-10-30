@@ -49,14 +49,14 @@ to start from.
      (`FileDescription`, falling back to the file stem); `GetWindowTextW` gives the window title.
      `id` is the executable path (the contract allows this; AUMID is deferred). UWP apps hosted by
      `ApplicationFrameHost.exe` resolve to the child process; when that child cannot be resolved
-     the app keeps the window's process id but no name or id, so a non-empty excluded list fails
-     closed and the selection can still be bound when nothing is excluded (#164). `display` is the
+     the app keeps the window's process id but no name or id, so default-deny access fails closed
+     and the selection cannot be bound to an identified app (#177). `display` is the
      foreground window's
      monitor (`MonitorFromWindow`), not the cursor's. `document_path` stays `None`.
    - `cursor`: **done** — `GetCursorPos` -> `MonitorFromPoint` -> `GetMonitorInfoW`; the process is
      per-monitor DPI aware v2, so coordinates are physical pixels; `DisplayId` is the `HMONITOR`.
    - `screenshot`: **done** — Windows.Graphics.Capture of that monitor, Tweakie's windows and
-     excluded apps' visible pixels excluded, long edge at most 1568 px, JPEG. A
+     unallowed apps' visible pixels masked, long edge at most 1568 px, JPEG.
      `ScreenshotRequest::cursor_crop` is taken from the same full-resolution frame after the
      exclusion, clamped to the display and never scaled (#141). See the Windows Graphics Capture
      section below.
@@ -77,12 +77,12 @@ to start from.
      `cargo test -p tweakie-driver-windows -- --ignored`.
 2. **Tool API and actions** (not needed by the v0 ask flow)
    - `ui_tree`: **done** (#102) — the foreground window's UI Automation tree, for the Tool API
-     (#6) and the UI-tree tier of the context compiler (#4); refused for an excluded app (#164).
+     (#6) and the UI-tree tier of the context compiler (#4); refused for an unallowed app (#177).
      See the UI tree section below.
-   - `running_apps`: **done** (#164) — every visible, non-minimized top-level window's owner,
-     by executable path (`ApplicationFrameHost.exe` resolves to the hosted UWP app), with the
-     number of its visible windows, for the Settings picker. Tweakie and tool windows are left
-     out.
+   - `running_apps`: **done** (#164, #177) — every visible top-level window's owner, including
+     minimized windows, by executable path (`ApplicationFrameHost.exe` resolves to the hosted UWP
+     app), with the number of its windows, for the Settings switches. Tweakie and tool windows are
+     left out.
    - `perform`: later — `SendInput` for the action ladder (#17).
    - `permissions` / `request_permission`: only if a real block exists.
 3. **Recent activity (ADR-0003)** — both **done** (#124):
@@ -104,7 +104,7 @@ to start from.
      the app it belonged to when it happened — a click that closes its own window (a menu item, a
      dialog button) still names its app from that pid — with a UWP
      frame host resolved to its hosted app (#164): a hit-test that finishes after the user
-     switched back cannot move an excluded app's click into the app they returned to. The
+     switched back cannot move an unallowed app's click into the app they returned to. The
      hit-test likewise names a click only when the element under the point still belongs to that
      app (process id, or the UWP app its window resolves to), or when it is helper-process
      content inside the clicked window (WebView2, CEF report a helper's pid but live in the
@@ -162,8 +162,8 @@ worker handle to be dropped; the next call starts a fresh one.
 
 `ui_tree` runs on the same worker and reads the foreground window's element
 (`GetForegroundWindow` -> `ElementFromHandle`). The driver resolves that window's app and checks
-the excluded-app policy first (#164): an excluded app, or an owner whose executable path cannot
-be read while the list is non-empty, is an error instead of a tree. The window is resolved once
+the default-deny policy first (#177): an unallowed app, or an owner whose executable path cannot
+be read, is an error instead of a tree. The window is resolved once
 and read directly, so a focus change during the walk cannot swap in another app's tree. It walks
 the control view's direct children per node (`ControlViewCondition` +
 `FindAll(TreeScope_Children)`), so the returned `UiNode` keeps the real hierarchy instead of a
@@ -207,11 +207,11 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
 - Tweakie's visible top-level windows get `WDA_EXCLUDEFROMCAPTURE` before the capture. That needs
   Windows 10 2004 or later and is best effort; the ask flow also captures before showing the panel.
   There is no DXGI Desktop Duplication fallback.
-- Excluded apps (#164): Windows.Graphics.Capture has no per-window exclusion for another process,
-  so after the capture and before the crop, `screenshot.rs` walks the top-level windows in Z order,
-  matches their executable path or display name (`ApplicationFrameHost.exe` resolves to the
-  hosted UWP app) and fills the visible part of each excluded window with an opaque neutral
-  colour. The window list is read before and after the frame and both are masked, so a window
+- Default-deny app access (#177): Windows.Graphics.Capture has no per-window exclusion for another
+  process, so after the capture and before the crop, `screenshot.rs` walks the top-level windows
+  in Z order, matches only executable paths (`ApplicationFrameHost.exe` resolves to the hosted
+  UWP app) and fills the visible part of every unallowed or unidentified window with an opaque
+  neutral colour. The window list is read before and after the frame and both are masked, so a window
   that closes or opens during the capture is still covered; a window present in both snapshots at
   different positions is also masked across the union of the two rectangles, because the frame may
   have caught it in between, and that holds under every fallback, including when occluders are
