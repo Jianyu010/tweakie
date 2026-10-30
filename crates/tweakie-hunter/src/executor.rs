@@ -16,8 +16,9 @@
 //! - **Cancelled**: stop, with one [`IssueKind::Cancelled`] note and a trace naming the rungs left
 //!   untried.
 //!
-//! A tool's cost and actions are charged as soon as it returns, kept or not: an empty read and a
-//! discarded image cost what they cost, and a walk that forgot them could exceed the hunt's cap.
+//! A tool's cost and actions are charged as soon as it returns, kept or not: an empty read, a
+//! discarded image and a failed call that reports what it spent before failing all cost what they
+//! cost, and a walk that forgot them could exceed the hunt's cap.
 //!
 //! The walk is sequential: a fallback ladder cannot run its rungs in parallel. The parallel DAG
 //! over independent steps waits for the Strategist (#53). The walk does not do the final fit: it
@@ -35,7 +36,7 @@ use tweakie_contracts::{
 
 use crate::assembler;
 use crate::plan::tier_label;
-use crate::ports::ToolRegistryPort;
+use crate::ports::{ToolFailure, ToolRegistryPort};
 
 /// What the walk produced: the items to assemble, what it could not do, and the trail.
 #[derive(Default)]
@@ -53,6 +54,16 @@ impl Execution {
             message,
         });
     }
+}
+
+/// A trace that is only true once the next rung runs, so it is written at the top of that
+/// iteration and dropped when the walk stops instead.
+#[derive(Clone, Copy)]
+enum Pending {
+    /// The rung after a low-confidence item.
+    LowConfidence(usize),
+    /// The rung after an image whose real price did not fit.
+    Overspent(usize),
 }
 
 /// Why the walk stopped before the end of the plan.
@@ -74,7 +85,10 @@ pub(crate) fn run(
     cancel: &Cancel,
 ) -> Execution {
     let mut execution = Execution::default();
-    let deadline = budget.time.map(|time| Instant::now() + time);
+    // A duration too large to add is no practical deadline, never a panic on the ask path.
+    let deadline = budget
+        .time
+        .and_then(|time| Instant::now().checked_add(time));
     // What is left of the hunt's budget. The assembler fits the tokens again at the end; the walk
     // tracks them only to stop when nothing is left, and never gives a step more than the caller
     // gave the hunt (spec §6 rule 9).
@@ -87,9 +101,9 @@ pub(crate) fn run(
     // written only once the next rung passes its checks and actually runs, so a note never
     // promises a tier that a spent budget or a cancel then skips.
     let mut descent: Option<(usize, IssueKind, String)> = None;
-    // The same for a low-confidence rung: the kept item is noted at once, but "trying the next
-    // tier" waits until that tier actually runs (F9).
-    let mut retry: Option<usize> = None;
+    // A trace that is only true once the next rung runs: a low-confidence item is followed by it,
+    // or an image did not fit and the walk moves on (F9, F11).
+    let mut pending: Option<Pending> = None;
 
     for (index, step) in plan.steps.iter().enumerate() {
         untried_from = index;
@@ -129,9 +143,13 @@ pub(crate) fn run(
                 ),
             ));
         }
-        if let Some(from) = retry.take() {
+        if let Some(pending) = pending.take() {
+            let (from, after) = match pending {
+                Pending::LowConfidence(from) => (from, "a low-confidence item"),
+                Pending::Overspent(from) => (from, "an image that did not fit"),
+            };
             execution.note(format!(
-                "trying the {} tier after a low-confidence {} item",
+                "trying the {} tier after {after} at the {} tier",
                 tier_label(step.tier),
                 tier_label(plan.steps[from].tier)
             ));
@@ -163,16 +181,20 @@ pub(crate) fn run(
                         "{}: an image costing ~{cost} tokens does not fit the ~{left} left",
                         step.tool
                     ));
-                    let reason =
-                        format!("'s image needs ~{cost} tokens, more than the ~{left} left");
+                    // The fact is recorded at once: whether the walk can go on does not change
+                    // that this image was dropped (F11). Only the "trying the next tier" trace
+                    // waits for that tier to run.
+                    let mut message = format!(
+                        "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left"
+                    );
                     if plan.steps.get(index + 1).is_some() {
-                        descent = Some((index, IssueKind::OverBudget, reason));
+                        pending = Some(Pending::Overspent(index));
                     } else {
-                        execution.issues.push(Issue::new(
-                            IssueKind::OverBudget,
-                            format!("the {tier} tier{reason}; it was the last tier"),
-                        ));
+                        message.push_str("; it was the last tier");
                     }
+                    execution
+                        .issues
+                        .push(Issue::new(IssueKind::OverBudget, message));
                     continue;
                 }
                 left_tokens = spend(left_tokens, assembler::estimate_tokens(&evidence, target));
@@ -187,7 +209,7 @@ pub(crate) fn run(
                     ));
                     execution.evidence.push(evidence);
                     if plan.steps.get(index + 1).is_some() {
-                        retry = Some(index);
+                        pending = Some(Pending::LowConfidence(index));
                     }
                 } else {
                     let untried = plan.steps.len() - index - 1;
@@ -200,9 +222,12 @@ pub(crate) fn run(
                     return execution;
                 }
             }
-            Err(issue) => {
+            Err(ToolFailure { issue, spent }) => {
                 execution.note(format!("{}: {}", step.tool, issue.message));
                 execution.issues.push(issue);
+                // The attempt may have spent cost or actions before it failed; what it reports
+                // is debited like a kept item, so failing calls cannot exceed the hunt's cap.
+                charge(&spent, &mut left_cost, &mut left_actions);
                 // A failure on the last tier has nowhere to fall, so it is not a downgrade.
                 if plan.steps.get(index + 1).is_some() {
                     descent = Some((index, IssueKind::Downgraded, "failed".into()));
@@ -358,7 +383,7 @@ mod tests {
     use super::*;
     use crate::plan::is_image;
 
-    type Answer = Box<dyn Fn(&str) -> Result<Evidence, Issue> + Send + Sync>;
+    type Answer = Box<dyn Fn(&str) -> Result<Evidence, ToolFailure> + Send + Sync>;
 
     /// A registry that answers every tool through one closure and records the calls and budgets.
     struct Registry {
@@ -368,7 +393,9 @@ mod tests {
     }
 
     impl Registry {
-        fn new(answer: impl Fn(&str) -> Result<Evidence, Issue> + Send + Sync + 'static) -> Self {
+        fn new(
+            answer: impl Fn(&str) -> Result<Evidence, ToolFailure> + Send + Sync + 'static,
+        ) -> Self {
             Self {
                 answer: Box::new(answer),
                 calls: Mutex::new(Vec::new()),
@@ -396,7 +423,7 @@ mod tests {
             _: &serde_json::Value,
             budget: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, Issue> {
+        ) -> Result<Evidence, ToolFailure> {
             self.calls.lock().unwrap().push(tool.into());
             self.budgets.lock().unwrap().push(budget);
             (self.answer)(tool)
@@ -528,7 +555,7 @@ mod tests {
     #[test]
     fn an_unsupported_tool_keeps_its_kind_and_the_walk_goes_on() {
         let registry = Registry::new(|tool| match tool {
-            "ui_tree" => Err(Issue::unsupported("ui_tree")),
+            "ui_tree" => Err(Issue::unsupported("ui_tree").into()),
             _ => Ok(image(Tier::Crop, "crop")),
         });
         let execution = run_plan(&ladder(), &registry, Budget::default(), &Cancel::default());
@@ -545,10 +572,9 @@ mod tests {
     #[test]
     fn a_permission_denial_keeps_its_kind() {
         let registry = Registry::new(|tool| match tool {
-            "ui_tree" => Err(Issue::new(
-                IssueKind::PermissionDenied,
-                "Accessibility is off",
-            )),
+            "ui_tree" => {
+                Err(Issue::new(IssueKind::PermissionDenied, "Accessibility is off").into())
+            }
             _ => Ok(image(Tier::Crop, "crop")),
         });
         let execution = run_plan(&ladder(), &registry, Budget::default(), &Cancel::default());
@@ -584,7 +610,7 @@ mod tests {
         assert!(
             execution.trace.iter().any(|event| event
                 .message
-                .contains("trying the crop tier after a low-confidence UI tree item")),
+                .contains("trying the crop tier after a low-confidence item at the UI tree tier")),
             "the trail names the retry once it runs"
         );
     }
@@ -650,7 +676,8 @@ mod tests {
 
     #[test]
     fn a_failure_keeps_its_issue_and_the_last_tier_has_no_downgrade() {
-        let registry = Registry::new(|_| Err(Issue::new(IssueKind::Failed, "the driver hung")));
+        let registry =
+            Registry::new(|_| Err(Issue::new(IssueKind::Failed, "the driver hung").into()));
         let execution = run_plan(&ladder(), &registry, Budget::default(), &Cancel::default());
         assert!(execution.evidence.is_empty());
         // Each tier keeps the tool's own issue; the first two also explain the fallback.
@@ -750,6 +777,18 @@ mod tests {
                 .all(|issue| issue.kind == IssueKind::OverBudget)
         );
         assert!(execution.issues[0].message.contains("time budget"));
+    }
+
+    #[test]
+    fn an_absurd_time_budget_does_not_panic() {
+        let registry =
+            Registry::new(|_| Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, "tree")));
+        let budget = Budget {
+            time: Some(Duration::MAX),
+            ..Budget::default()
+        };
+        let execution = run_plan(&ladder(), &registry, budget, &Cancel::default());
+        assert_eq!(execution.evidence.len(), 1);
     }
 
     #[test]
@@ -872,6 +911,82 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_tool_debits_what_it_spent() {
+        let registry = Registry::new(|tool| match tool {
+            "ui_tree" => Err(ToolFailure::spent(
+                Issue::new(IssueKind::Failed, "the fetch timed out"),
+                Budget {
+                    cost_micro_usd: Some(300),
+                    actions: Some(1),
+                    ..Budget::default()
+                },
+            )),
+            "crop" => Ok(image(Tier::Crop, "crop")),
+            other => panic!("{other}"),
+        });
+        let budget = Budget {
+            cost_micro_usd: Some(500),
+            actions: Some(3),
+            ..Budget::default()
+        };
+        run_plan(&ladder(), &registry, budget, &Cancel::default());
+        let seen = registry.budgets()[1];
+        assert_eq!(
+            seen.cost_micro_usd,
+            Some(200),
+            "a failed call that reports its spend is debited"
+        );
+        assert_eq!(seen.actions, Some(2));
+    }
+
+    #[test]
+    fn running_out_of_actions_marks_every_untried_tier() {
+        let registry = Registry::new(|tool| match tool {
+            "ui_tree" => {
+                let mut item = evidence(Tier::UiTree, "ui_tree", Confidence::Low, "tree");
+                item.cost.actions = Some(1);
+                Ok(item)
+            }
+            other => panic!("{other} must not run"),
+        });
+        let budget = Budget {
+            actions: Some(1),
+            ..Budget::default()
+        };
+        let execution = run_plan(&ladder(), &registry, budget, &Cancel::default());
+        assert_eq!(registry.calls(), ["ui_tree"]);
+        let over: Vec<&Issue> = execution
+            .issues
+            .iter()
+            .filter(|issue| issue.kind == IssueKind::OverBudget)
+            .collect();
+        assert_eq!(over.len(), 2);
+        assert!(
+            over[0].message.contains("action budget"),
+            "{}",
+            over[0].message
+        );
+    }
+
+    #[test]
+    fn a_step_limits_its_own_cost_and_actions() {
+        let registry =
+            Registry::new(|_| Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, "tree")));
+        let mut step = step(1, Tier::UiTree, "ui_tree");
+        step.budget.cost_micro_usd = Some(100);
+        step.budget.actions = Some(1);
+        let budget = Budget {
+            cost_micro_usd: Some(500),
+            actions: Some(2),
+            ..Budget::default()
+        };
+        run_plan(&plan(vec![step]), &registry, budget, &Cancel::default());
+        let seen = registry.budgets()[0];
+        assert_eq!(seen.cost_micro_usd, Some(100), "the step's own cap wins");
+        assert_eq!(seen.actions, Some(1));
+    }
+
+    #[test]
     fn spending_cost_narrows_the_next_step() {
         let registry = Registry::new(|tool| match tool {
             "ui_tree" => {
@@ -915,11 +1030,67 @@ mod tests {
         assert_eq!(execution.evidence[0].tier, Tier::Screenshot);
         assert_eq!(execution.issues[0].kind, IssueKind::OverBudget);
         assert!(
-            execution.issues[0].message.contains(
-                "needs ~2500 tokens, more than the ~2000 left; trying the screenshot tier"
-            ),
+            execution.issues[0]
+                .message
+                .contains("needs ~2500 tokens, more than the ~2000 left"),
             "{}",
             execution.issues[0].message
+        );
+        assert!(
+            !execution.issues[0].message.contains("trying"),
+            "the fact does not promise a rung: {}",
+            execution.issues[0].message
+        );
+        assert!(
+            execution.trace.iter().any(|event| event
+                .message
+                .contains("trying the screenshot tier after an image that did not fit")),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn an_overspent_image_is_explained_even_when_the_walk_stops() {
+        let registry = Registry::new(|tool| match tool {
+            "crop" => {
+                let mut item = image(Tier::Crop, "crop");
+                item.estimate_tokens = Some(2_500);
+                item.cost.cost_micro_usd = Some(500);
+                Ok(item)
+            }
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Crop, "crop"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let budget = Budget {
+            tokens: Some(2_000),
+            cost_micro_usd: Some(500),
+            ..Budget::default()
+        };
+        let execution = run_plan(&plan, &registry, budget, &Cancel::default());
+        assert_eq!(
+            registry.calls(),
+            ["crop"],
+            "the dropped crop's cost stops the screenshot"
+        );
+        assert!(
+            execution
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget
+                    && issue.message.contains("needs ~2500 tokens")),
+            "the drop is explained even though the walk stops: {:?}",
+            execution.issues
+        );
+        assert!(
+            !execution
+                .trace
+                .iter()
+                .any(|event| event.message.contains("trying the screenshot")),
+            "no trace promises a rung that never runs"
         );
     }
 

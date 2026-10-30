@@ -8,7 +8,7 @@ use crate::executor;
 use crate::plan;
 
 pub use crate::attention::{MAX_FRAMES, Visit, visits};
-pub use crate::ports::{ModelPort, Ports, RecorderPort, ToolRegistryPort};
+pub use crate::ports::{ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort};
 pub use crate::v0::bundle_from_packet as v0_bundle;
 
 pub struct Hunter {
@@ -100,8 +100,8 @@ mod tests {
             _: &serde_json::Value,
             _: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, Issue> {
-            Err(Issue::unsupported("fake.invoke"))
+        ) -> Result<Evidence, ToolFailure> {
+            Err(Issue::unsupported("fake.invoke").into())
         }
     }
 
@@ -132,7 +132,7 @@ mod tests {
 
     /// A registry with one UI-tree tool that returns `answer`.
     struct OneTool {
-        answer: Result<Evidence, Issue>,
+        answer: Result<Evidence, ToolFailure>,
     }
 
     impl ToolRegistryPort for OneTool {
@@ -145,7 +145,7 @@ mod tests {
             _: &serde_json::Value,
             _: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, Issue> {
+        ) -> Result<Evidence, ToolFailure> {
             assert_eq!(tool, "ui_tree");
             self.answer.clone()
         }
@@ -201,7 +201,8 @@ mod tests {
             answer: Err(Issue::new(
                 tweakie_contracts::IssueKind::PermissionDenied,
                 "Accessibility is off",
-            )),
+            )
+            .into()),
         }));
         let out = h.hunt(HuntRequest::default(), Budget::default(), Cancel::default());
         assert!(out.bundle.evidence.is_empty());
@@ -255,7 +256,7 @@ mod tests {
             _: &serde_json::Value,
             _: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, Issue> {
+        ) -> Result<Evidence, ToolFailure> {
             panic!("no step must run");
         }
     }

@@ -203,6 +203,18 @@ mod tests {
     }
 
     #[test]
+    fn a_shadow_view_tool_is_allowed_on_the_ladder() {
+        let mut shadow = manifest("ocr_copy", Tier::Ocr);
+        shadow.side_effect = SideEffect::MutatesShadowView;
+        let planned = build(&[shadow], TargetModel::default());
+        assert_eq!(
+            tools(&planned),
+            ["ocr_copy"],
+            "rule 7 allows a copy, never the user's own window"
+        );
+    }
+
+    #[test]
     fn a_rung_with_only_mutating_tools_is_left_out() {
         let mut mutating = manifest("applescript", Tier::UiTree);
         mutating.side_effect = SideEffect::Mutates;

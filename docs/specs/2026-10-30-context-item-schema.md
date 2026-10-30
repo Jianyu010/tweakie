@@ -63,8 +63,8 @@ confidence); a low-confidence item is kept *and* the next rung is tried. An empt
 failed rung is left behind with a `Downgraded` note next to the tool's own issue, which keeps its
 kind (a denied permission still reaches the user); the note is written only once the next rung
 actually runs, so a budget that stops the walk does not also promise a tier it never tries. A
-tool's cost and actions are debited even when its item is not kept: an empty read or an image too
-large to keep still spent them. An exhausted budget — time, tokens, cost or
+tool's cost and actions are debited even when its item is not kept: an empty read, an image too
+large to keep or a failed call that reports its spend still spent them. An exhausted budget — time, tokens, cost or
 actions — stops the walk and gives every untried tier an `OverBudget` note; cancellation stops it
 with a `Cancelled` note. An image whose real price is above what is left is not kept, and the
 walk goes on, because the assembler cannot truncate an image. The plan never schedules a tool

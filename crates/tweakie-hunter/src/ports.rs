@@ -20,14 +20,45 @@ pub trait ToolRegistryPort: Send + Sync {
     fn catalog(&self) -> Vec<ToolManifest>;
 
     /// Runs one step. `budget` is narrowed to what is left of the hunt's; `cancel` lets a long
-    /// read stop early (spec §6 rule 9).
+    /// read stop early (spec §6 rule 9). A failed call says what it spent before failing, so the
+    /// walk debits it too: a tool that did work and then errored still spent the hunt's budget.
     fn invoke(
         &self,
         tool: &str,
         args: &serde_json::Value,
         budget: Budget,
         cancel: &Cancel,
-    ) -> Result<Evidence, Issue>;
+    ) -> Result<Evidence, ToolFailure>;
+}
+
+/// A failed invocation: the issue to record, and what the tool spent before it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolFailure {
+    pub issue: Issue,
+    /// Cost and actions the attempt spent. An issue alone (via [`From`]) reports nothing spent:
+    /// a check that refused to start, such as an unsupported tool.
+    pub spent: Budget,
+}
+
+impl ToolFailure {
+    /// A failure that spent nothing.
+    pub fn new(issue: Issue) -> Self {
+        Self {
+            issue,
+            spent: Budget::default(),
+        }
+    }
+
+    /// A failure that spent `spent` before it failed.
+    pub fn spent(issue: Issue, spent: Budget) -> Self {
+        Self { issue, spent }
+    }
+}
+
+impl From<Issue> for ToolFailure {
+    fn from(issue: Issue) -> Self {
+        Self::new(issue)
+    }
 }
 
 /// The rolling attention buffer (`tweakie-recorder`).

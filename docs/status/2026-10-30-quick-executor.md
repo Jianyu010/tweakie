@@ -6,5 +6,6 @@
   walk goes on, and an exhausted time, token, cost or action budget stops it and explains every
   untried tier as `OverBudget`; cancellation stops it with `Cancelled`; a low-confidence item is
   kept and the next rung is tried, with the trail naming the retry only once it runs; a tool's
-  cost and actions are charged even when its item is not kept. The plan is deterministic until
-  the Strategist lands (#53), and `expand` is still unsupported (slice E).
+  cost and actions are charged even when its item is not kept, including what a failed call
+  reports it spent. The plan is deterministic until the Strategist lands (#53), and `expand` is
+  still unsupported (slice E).
