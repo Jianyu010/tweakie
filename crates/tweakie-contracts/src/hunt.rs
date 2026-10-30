@@ -9,6 +9,12 @@ pub struct HuntRequest {
     pub question: String,
     pub clip: AttentionClip,
     pub target: TargetModel,
+    /// Evidence the Runtime already holds when the hunt starts, which no ladder rung produces:
+    /// the packet's metadata, selection, recent activity, earlier screens and the post tail
+    /// (#4). The assembler ranks and fits it with the hunted evidence under the same budget, so
+    /// a rung that replaces the screen (a UI tree) does not remove what was always sent.
+    #[serde(default)]
+    pub seed: Vec<Evidence>,
 }
 
 /// The model receiving the assembled bundle (#4). The assembler drops tiers the model cannot

@@ -10,6 +10,8 @@ use crate::plan;
 pub use crate::attention::{MAX_FRAMES, Visit, visits};
 pub use crate::ports::{ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort};
 pub use crate::v0::bundle_from_packet as v0_bundle;
+pub use crate::v0::screen_from_packet as v0_screen;
+pub use crate::v0::seed_from_packet as v0_seed;
 
 pub struct Hunter {
     ports: Ports,
@@ -24,21 +26,28 @@ impl Hunter {
     /// is the deterministic ladder over the catalog (#4, slice C). The executor gathers what it
     /// can and explains what it could not; the assembler ranks, dedupes and fits the budget.
     pub fn hunt(&self, request: HuntRequest, budget: Budget, cancel: Cancel) -> HuntOutcome {
+        let HuntRequest { target, seed, .. } = request;
         let catalog = self.ports.tools.catalog();
-        let planned = plan::build(&catalog, request.target);
+        let planned = plan::build(&catalog, target);
         let execution = executor::run(
             &planned.plan,
             self.ports.tools.as_ref(),
-            request.target,
+            target,
             budget,
             &cancel,
         );
-        let mut outcome = assembler::assemble(execution.evidence, budget, request.target);
+        // The seed is not a rung: it is what the Runtime already had, ranked and fitted with the
+        // hunted evidence under the same budget (#4, slice D).
+        let seeded = !seed.is_empty();
+        let mut evidence = seed;
+        evidence.extend(execution.evidence);
+        let mut outcome = assembler::assemble(evidence, budget, target);
 
         let mut issues = execution.issues;
-        if planned.plan.steps.is_empty() {
+        if planned.plan.steps.is_empty() && !seeded {
             // Either nothing is installed, or what is installed cannot serve this target (only
-            // image tools for a text-only model, only mutating tools). The trace says which.
+            // image tools for a text-only model, only mutating tools). The trace says which. A
+            // seed means the bundle still has context, so a missing rung is not an error.
             let message = if catalog.is_empty() {
                 "no hunt tool in the catalog provides any tier of the ladder"
             } else {

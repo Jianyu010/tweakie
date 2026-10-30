@@ -65,6 +65,10 @@ pub struct App {
     pub post_tail: Mutex<Option<PostTail>>,
     /// The run and token that stop a return tail being recorded for the current submit.
     pub return_tail_cancel: Mutex<Option<(u64, Cancel)>>,
+    /// The run and token that stop the hunt still running for it (#4).
+    pub hunt_cancel: Mutex<Option<(u64, Cancel)>>,
+    /// Why the last hunt could not gather what it wanted, shown under the panel's chip.
+    pub hunt_notes: Mutex<Vec<String>>,
     /// Held while the recorder and tray are brought in line with the setting, so overlapping
     /// toggles take turns and the last one decides.
     recorder_control: Mutex<()>,
@@ -109,6 +113,14 @@ impl App {
         }
     }
 
+    /// Stops the hunt in flight, if any. The hunt is read-only, so abandoning it loses nothing but
+    /// the work.
+    pub fn cancel_hunt(&self) {
+        if let Some((_, cancel)) = lock(&self.hunt_cancel).take() {
+            cancel.cancel();
+        }
+    }
+
     /// Ends the return-tail wait for `run`, optionally arming the post watcher for the next turn
     /// when the user stayed. Returns false when the run no longer owns the token: a cancel,
     /// close, reset or a newer submit took it first, or recording was turned off. The token slot
@@ -127,9 +139,11 @@ impl App {
         true
     }
 
-    /// Drops every tail that is in flight or waiting for the next turn.
+    /// Drops every tail that is in flight or waiting for the next turn, and stops the hunt that
+    /// no longer has a turn to fill.
     pub fn cancel_tails(&self) {
         self.cancel_return_tail();
+        self.cancel_hunt();
         drop(lock(&self.post_tail).take());
     }
 
@@ -201,10 +215,12 @@ impl App {
 
     /// Notes shown at the top of the panel.
     pub fn panel_notes(&self) -> Vec<String> {
-        lock(&self.hotkey_note)
+        let mut notes: Vec<String> = lock(&self.hotkey_note)
             .iter()
             .map(|note| format!("{note}. Open the panel from the tray menu instead."))
-            .collect()
+            .collect();
+        notes.extend(lock(&self.hunt_notes).iter().cloned());
+        notes
     }
 
     /// Turns the recent-activity buffer on or off, saves the choice and updates the tray: a
@@ -372,6 +388,7 @@ pub fn ask(app: AppHandle) {
         }
         // A new ask starts a new conversation: no tail from the previous one carries over.
         state.cancel_tails();
+        lock(&state.hunt_notes).clear();
         // Capture before any Tweakie UI appears, so we see what the user saw. The recent-activity
         // snapshot is a copy of memory, taken first.
         let clip = state
@@ -384,11 +401,13 @@ pub fn ask(app: AppHandle) {
         })
         .await
         .unwrap_or_default();
-        if let Some(clip) = clip {
-            attach_attention(&mut context, &clip);
+        if let Some(clip) = &clip {
+            attach_attention(&mut context, clip);
         }
         commands::abort_task(&state);
-        lock(&state.session).reset(context);
+        // The clip goes with the session: the hunt's Attention step reads it on submit, after the
+        // panel is up (#4).
+        lock(&state.session).reset_with_clip(context, clip.unwrap_or_default());
         show_panel(&app);
     });
 }
@@ -662,6 +681,8 @@ fn main() {
                 tails,
                 post_tail: Mutex::new(None),
                 return_tail_cancel: Mutex::new(None),
+                hunt_cancel: Mutex::new(None),
+                hunt_notes: Mutex::new(Vec::new()),
                 recorder_control: Mutex::new(()),
                 hotkey_id: Mutex::new(None),
                 hotkey_note: Mutex::new(None),

@@ -5,8 +5,9 @@ use std::time::UNIX_EPOCH;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 use tweakie_agent_bridge::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
+use tweakie_contracts::{HuntOutcome, Issue, IssueKind};
 use tweakie_driver::{Permission, PermissionState};
-use tweakie_runtime::api::{Cancel, PanelState};
+use tweakie_runtime::api::{Cancel, Lane, PanelState, hunt};
 
 use crate::settings::{
     ExcludedApp, HotKeyPreset, MAX_DENIED_APP_CHARS, MAX_DENIED_APPS, looks_like_path,
@@ -56,6 +57,8 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     // first one's tail.
     state.cancel_return_tail();
     state.refresh_proxy();
+    // The hunt's notes belong to this ask.
+    lock(&state.hunt_notes).clear();
     let Some(provider) = lock(&state.provider).clone() else {
         lock(&state.session).fail(run, AgentError::NotConfigured.to_string());
         return emit_panel(&app);
@@ -67,12 +70,33 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     emit_panel(&app);
 
     let recording = state.recorder.is_recording();
+    let supports_images = provider.supports_images();
     let tails = state.tails.clone();
     let tail_cancel = Cancel::default();
     *lock(&state.return_tail_cancel) = Some((run, tail_cancel.clone()));
+    let hunt_cancel = Cancel::default();
+    *lock(&state.hunt_cancel) = Some((run, hunt_cancel.clone()));
+    // The hunt reads the packet captured before any Tweakie UI appeared, never the screen again
+    // (invariant 6), so it runs on a blocking worker beside the grace (#4).
+    let (packet, clip) = {
+        let session = lock(&state.session);
+        (session.context().clone(), session.clip().clone())
+    };
+    let asked = question.trim().to_owned();
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let state = handle.state::<App>();
+        let hunt = tauri::async_runtime::spawn_blocking(move || {
+            hunt(
+                &packet,
+                &clip,
+                &asked,
+                Lane::Quick,
+                supports_images,
+                recording,
+                hunt_cancel,
+            )
+        });
         // The grace and the tail block; keep them off the async workers.
         let tail = if recording {
             let cancel = tail_cancel.clone();
@@ -105,10 +129,33 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             emit_panel(&handle);
         }
 
-        // Built here, after the tails settled, so the bundle carries both of them.
-        let Some(request) = lock(&state.session).request(run) else {
+        // The question waits for both: the hunt's bundle and the settled tails. The session puts
+        // the return tail on the bundle, as its own block (#4, slice D).
+        let outcome = match hunt.await {
+            Ok(outcome) => outcome,
+            Err(e) => HuntOutcome::issue(Issue::new(
+                IssueKind::Failed,
+                format!("the hunt did not finish: {e}"),
+            )),
+        };
+        // A newer submit owns the slot by now if this run was abandoned: its notes and its hunt
+        // are not ours to touch.
+        {
+            let mut slot = lock(&state.hunt_cancel);
+            match slot.as_ref() {
+                Some((owner, _)) if *owner == run => *slot = None,
+                _ => return,
+            }
+        }
+        *lock(&state.hunt_notes) = outcome
+            .issues
+            .iter()
+            .map(|issue| issue.message.clone())
+            .collect();
+        let Some(request) = lock(&state.session).request(run, outcome.bundle) else {
             return;
         };
+        emit_panel(&handle);
         let mut stream = provider.ask(request);
         while let Some(item) = stream.next().await {
             let mut session = lock(&state.session);
