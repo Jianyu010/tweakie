@@ -131,8 +131,9 @@ It never decides *what* to do; the agent does.
 - **Guard**: per-app and per-capability grants, budgets, confirmation for irreversible actions,
   the e-stop and an append-only audit log. The L2 registries call it on every invoke, so no caller
   can skip it (ADR-0004).
-- **Store**: conversation history, the evidence cache for drill-down handles, settings. Never
-  pixels.
+- **Store**: conversation history, the in-memory evidence cache for drill-down handles, settings.
+  History never holds pixels; the cache holds full items (images included) for one session, never
+  on disk, and is cleared on a session switch.
 - **Secrets/Config**: the Keychain (Credential Manager on Windows) through `OsDriver`, and config.
 
 ## 4. APIs between boxes
@@ -145,7 +146,7 @@ Recorder::new(driver: Arc<dyn OsDriver>) -> Recorder; start(); stop(); is_record
 Recorder::snapshot(window: Duration) -> AttentionClip   // the before part, frozen at the hotkey
 Recorder::tail(kind: TailKind, left_at: SystemTime, length: Duration, cancel: Cancel) -> AttentionTail
 Hunter::hunt(req: HuntRequest, budget: Budget, cancel: Cancel) -> HuntOutcome  // bundle, issues, trace
-Hunter::expand(handle: EvidenceHandle, budget: Budget) -> HuntOutcome
+Hunter::expand(handle: EvidenceHandle, budget: Budget, target: TargetModel) -> HuntOutcome
 AgentBridge::open(spec: SessionSpec) -> AgentSession
 AgentSession::send(turn: UserTurn) -> Stream<AgentEvent>        // Text | Status | ToolCall | Done
 AgentSession::reply(id: ToolCallId, result: ToolResult)
@@ -168,7 +169,7 @@ box comes back as a return value or stream event, and the Runtime routes it:
 ```rust
 // The agent wants more context mid-answer: the Bridge emits, it does not call Hunter.
 AgentEvent::ToolCall { id, call: TweakieTool::Expand(handle) }
-// Runtime: hunter.expand(handle, budget) → session.reply(id, result)
+// Runtime: hunter.expand(handle, budget, target) → session.reply(id, result)
 
 // The Tweaker needs the user's yes: it returns, it does not call the panel.
 ActionOutcome::NeedsConfirmation(ticket)

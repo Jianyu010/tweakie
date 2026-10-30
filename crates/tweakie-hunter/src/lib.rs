@@ -4,8 +4,9 @@
 //! public surface; the L2 pieces it uses come in through [`api::Ports`].
 //!
 //! `hunt` runs the Quick lane end to end (#4): the deterministic ladder plan, the executor's
-//! downgrade walk and the assembler's ranking, dedupe and token budget. The model-backed
-//! Strategist (#53) and `expand`'s evidence cache (#4, slice E) are still stubs.
+//! downgrade walk and the assembler's ranking, dedupe, token budget and cache-backed handles;
+//! `expand` returns a cached item in full through the same fit (slice E). The model-backed
+//! Strategist (#53) is still a stub.
 
 pub mod api;
 

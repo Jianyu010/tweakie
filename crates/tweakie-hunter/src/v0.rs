@@ -11,7 +11,10 @@
 //!
 //! What it cannot produce yet: crop items (`Frame.cursor_crop` has no display geometry to turn
 //! into an `ImageRegion`) and real image dimensions (the capture records JPEG bytes only, so
-//! `Image::width`/`height` are 0). Slice E replaces the `h-0-…` handles with a session id.
+//! `Image::width`/`height` are 0). The `h-0-…` handles are placeholders for bundles built
+//! without a Hunter: the assembler replaces every handle with the cache-backed one it mints
+//! before an item is emitted (#4, slice E), so only a `v0_bundle` that never went through a hunt
+//! carries them — and has no cache to expand against.
 
 use std::time::SystemTime;
 

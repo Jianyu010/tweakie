@@ -13,28 +13,50 @@ use std::time::Duration;
 
 use tweakie_common::Cancel;
 use tweakie_contracts::{
-    AttentionClip, Budget, ContextPacket, Evidence, HuntOutcome, HuntRequest, Issue, SideEffect,
-    Tier, ToolManifest,
+    AttentionClip, Budget, ContextPacket, Evidence, EvidenceHandle, HuntOutcome, HuntRequest,
+    Issue, SideEffect, TargetModel, Tier, ToolManifest,
 };
 use tweakie_hunter::api::{
-    Hunter, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort, v0_screen, v0_seed,
+    EvidenceCachePort, Hunter, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
+    v0_screen, v0_seed,
 };
 
 use crate::lanes::Lane;
 
-/// Runs the lane's hunt over `packet` and returns the assembled bundle plus its issues and trace.
+/// What one ask's hunt reads: the capture taken before any Tweakie UI appeared, the clip the
+/// recorder took with it, the question, the lane and what the receiving model can take.
+pub struct HuntInput<'a> {
+    pub packet: &'a ContextPacket,
+    pub clip: Arc<AttentionClip>,
+    pub question: &'a str,
+    pub lane: Lane,
+    pub supports_images: bool,
+    /// Whether a return tail may attach one more screen after the fit.
+    pub recording: bool,
+    /// The cache session captured when the ask began. The hunt's inserts carry it, so a hunt
+    /// abandoned by a new ask or a conversation switch cannot write into the next session.
+    pub cache_session: u64,
+}
+
+/// Runs the lane's hunt and returns the assembled bundle plus its issues and trace. Every full
+/// item is stored in `cache` under the handle the bundle carries (#4, slice E).
 ///
 /// `recording` matters to the budget: a return tail may attach one more screen after the fit, so
 /// its price stays unspent while the recorder can produce one.
 pub fn hunt(
-    packet: &ContextPacket,
-    clip: Arc<AttentionClip>,
-    question: &str,
-    lane: Lane,
-    supports_images: bool,
-    recording: bool,
+    input: HuntInput<'_>,
+    cache: Arc<dyn EvidenceCachePort>,
     cancel: Cancel,
 ) -> HuntOutcome {
+    let HuntInput {
+        packet,
+        clip,
+        question,
+        lane,
+        supports_images,
+        recording,
+        cache_session,
+    } = input;
     let target = lane.target(supports_images);
     let mut budget = lane.budget();
     if recording && target.supports_images {
@@ -52,6 +74,8 @@ pub fn hunt(
         model: Arc::new(NoModel),
         tools,
         recorder: Arc::new(NoRecorder),
+        cache,
+        cache_session,
     });
     hunter.hunt(
         HuntRequest {
@@ -66,11 +90,47 @@ pub fn hunt(
     )
 }
 
+/// The Runtime's route for an API provider's `context.expand` (#4, slice E): the full item the
+/// ask's cache stored before the hunt fitted it, re-trimmed to `budget` for `target`. The
+/// Runtime owns the cache the ask hunted into, so the handle resolves only in that session;
+/// Claude Code stays read-only and is not given this tool (the M3 open question).
+pub fn expand(
+    cache: Arc<dyn EvidenceCachePort>,
+    handle: EvidenceHandle,
+    budget: Budget,
+    target: TargetModel,
+) -> HuntOutcome {
+    Hunter::new(Ports {
+        model: Arc::new(NoModel),
+        // Nothing is gathered: the item is already in the cache.
+        tools: Arc::new(NoTools),
+        recorder: Arc::new(NoRecorder),
+        cache_session: cache.session(),
+        cache,
+    })
+    .expand(handle, budget, target)
+}
+
 /// What a failed hunt sends instead: everything the capture had, with the failure noted. A panic
-/// or abort in the hunt must not turn the ask into one with no context at all.
-pub fn fallback(packet: &ContextPacket, issue: Issue) -> HuntOutcome {
+/// or abort in the hunt must not turn the ask into one with no context at all. The bundle was not
+/// assembled, so its handles are minted here: a fallback item is expandable in the same session
+/// as one the hunt produced (#4, slice E).
+pub fn fallback(
+    packet: &ContextPacket,
+    issue: Issue,
+    cache: &dyn EvidenceCachePort,
+    session: u64,
+) -> HuntOutcome {
+    let mut bundle = tweakie_hunter::api::v0_bundle(packet);
+    let refs: Vec<&Evidence> = bundle.evidence.iter().collect();
+    let handles = cache.insert_all(session, &refs);
+    for (item, handle) in bundle.evidence.iter_mut().zip(handles) {
+        if let Some(handle) = handle {
+            item.handle = handle;
+        }
+    }
     HuntOutcome {
-        bundle: tweakie_hunter::api::v0_bundle(packet),
+        bundle,
         issues: vec![issue],
         trace: Vec::new(),
     }
@@ -111,6 +171,25 @@ impl ToolRegistryPort for PacketTools {
             (Some(screen), "screenshot") => Ok(screen.clone()),
             _ => Err(Issue::unsupported("runtime.tools.invoke").into()),
         }
+    }
+}
+
+/// An expand gathers nothing: the cache has the item.
+struct NoTools;
+
+impl ToolRegistryPort for NoTools {
+    fn catalog(&self) -> Vec<ToolManifest> {
+        Vec::new()
+    }
+
+    fn invoke(
+        &self,
+        _: &str,
+        _: &serde_json::Value,
+        _: Budget,
+        _: &Cancel,
+    ) -> Result<Evidence, ToolFailure> {
+        Err(Issue::unsupported("runtime.expand.tools").into())
     }
 }
 
@@ -205,13 +284,19 @@ mod tests {
     }
 
     fn run(packet: &ContextPacket, supports_images: bool, recording: bool) -> HuntOutcome {
+        let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let cache_session = cache.session();
         hunt(
-            packet,
-            Arc::new(AttentionClip::default()),
-            "What is this?",
-            Lane::Quick,
-            supports_images,
-            recording,
+            HuntInput {
+                packet,
+                clip: Arc::new(AttentionClip::default()),
+                question: "What is this?",
+                lane: Lane::Quick,
+                supports_images,
+                recording,
+                cache_session,
+            },
+            cache,
             Cancel::default(),
         )
     }
@@ -313,10 +398,108 @@ mod tests {
     }
 
     #[test]
+    fn a_hunts_handle_expands_back_to_the_item_it_named() {
+        let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let cache_session = cache.session();
+        let out = hunt(
+            HuntInput {
+                packet: &packet(),
+                clip: Arc::new(AttentionClip::default()),
+                question: "What is this?",
+                lane: Lane::Quick,
+                supports_images: true,
+                recording: false,
+                cache_session,
+            },
+            cache.clone(),
+            Cancel::default(),
+        );
+        let screen = out
+            .bundle
+            .evidence
+            .iter()
+            .find(|item| matches!(item.content, EvidenceContent::Image(_)))
+            .expect("the screen is in the bundle");
+        let expanded = expand(
+            cache,
+            screen.handle.clone(),
+            Budget::default(),
+            TargetModel::default(),
+        );
+        assert!(expanded.issues.is_empty(), "{:?}", expanded.issues);
+        assert_eq!(expanded.bundle.evidence.len(), 1);
+        assert_eq!(expanded.bundle.evidence[0].handle, screen.handle);
+        assert_eq!(expanded.bundle.evidence[0].content, screen.content);
+    }
+
+    #[test]
+    fn a_hunt_from_a_cleared_session_writes_nothing() {
+        let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let stale = cache.session();
+        cache.clear();
+        let out = hunt(
+            HuntInput {
+                packet: &packet(),
+                clip: Arc::new(AttentionClip::default()),
+                question: "What is this?",
+                lane: Lane::Quick,
+                supports_images: true,
+                recording: false,
+                cache_session: stale,
+            },
+            cache.clone(),
+            Cancel::default(),
+        );
+        assert!(!out.bundle.evidence.is_empty(), "the hunt still assembles");
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .all(|item| cache.get(&item.handle).is_none()),
+            "but nothing from the abandoned ask reached the new session"
+        );
+    }
+
+    #[test]
+    fn a_handle_from_before_a_session_switch_is_expired() {
+        let cache = Arc::new(tweakie_store::api::EvidenceCache::new());
+        let cache_session = cache.session();
+        let out = hunt(
+            HuntInput {
+                packet: &packet(),
+                clip: Arc::new(AttentionClip::default()),
+                question: "What is this?",
+                lane: Lane::Quick,
+                supports_images: true,
+                recording: false,
+                cache_session,
+            },
+            cache.clone(),
+            Cancel::default(),
+        );
+        let handle = out.bundle.evidence[0].handle.clone();
+        // The app ends the session on a new conversation or a resume.
+        cache.clear();
+        let expired = expand(cache, handle, Budget::default(), TargetModel::default());
+        assert_eq!(expired.issues[0].kind, IssueKind::Expired);
+        assert!(expired.bundle.evidence.is_empty());
+    }
+
+    #[test]
     fn a_failed_hunt_still_sends_the_captured_context() {
+        let cache = tweakie_store::api::EvidenceCache::new();
         let out = fallback(
             &packet(),
             Issue::new(IssueKind::Failed, "the hunt did not finish"),
+            &cache,
+            cache.session(),
+        );
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .all(|item| cache.get(&item.handle).is_some()),
+            "a fallback item is expandable too"
         );
         assert_eq!(out.issues.len(), 1);
         assert_eq!(out.issues[0].kind, IssueKind::Failed);
