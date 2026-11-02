@@ -128,9 +128,15 @@ pub fn attempt(
         blocked.notes = notes;
         return blocked;
     }
-    let mut done = judge_and_check(case, repeat, result, agents, runtime, deadline);
-    done.notes = notes;
-    done
+    let done = judge_and_check(case, repeat, result, agents, runtime, deadline);
+    with_cleanup_notes(done, notes)
+}
+
+/// Appends the attempt's cleanup notes to the ones its run produced (the hunt's issues, for
+/// example), instead of replacing them (#186 F2).
+fn with_cleanup_notes(mut attempt: Attempt, notes: Vec<String>) -> Attempt {
+    attempt.notes.extend(notes);
+    attempt
 }
 
 fn judge_and_check(
@@ -480,6 +486,17 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::sync::Mutex;
     use tweakie_driver::*;
+
+    #[test]
+    fn cleanup_notes_keep_the_hunts_notes() {
+        let mut attempt = failed(1, "FAIL", "nothing".to_string(), Metrics::default());
+        attempt.notes.push("hunt: dropped the screen".into());
+        let attempt = with_cleanup_notes(attempt, vec!["could not close the document".into()]);
+        assert_eq!(
+            attempt.notes,
+            ["hunt: dropped the screen", "could not close the document"]
+        );
+    }
 
     #[test]
     fn a_copy_gets_a_unique_name_and_keeps_its_extension() {

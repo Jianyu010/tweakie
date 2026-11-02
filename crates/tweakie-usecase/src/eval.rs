@@ -13,7 +13,7 @@
 //!     live capture.
 //! - **empty**: no context at all, the no-context prompt baseline (#15 §5 criterion 4).
 //!
-//! `--disable-tier` drops one tier's items before the fit, for a per-tier ablation. `--two-turn`
+//! `--disable-tier` drops one tier's items from the fitted bundle, for a per-tier ablation. `--two-turn`
 //! runs a scenario's `follow_up` after its first turn: on the `real` arm the runtime turns the
 //! unchanged description into a diff, and the notes record the text-token drop (#170 §5).
 //!
@@ -137,7 +137,7 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
     let mut cases = Vec::new();
     let mut not_run = Vec::new();
     for scenario in scenarios {
-        let case_hash = match scenario.hash(&options.arms, options.compiled) {
+        let case_hash = match scenario.hash(&options.arms, options.compiled, options.two_turn) {
             Ok(hash) => hash,
             Err(e) => {
                 eprintln!("{}: {e}", scenario.id);
@@ -342,7 +342,13 @@ fn one(
     let supports_images = provider.supports_images();
     let mut notes = Vec::new();
     let mut session = Session::default();
-    let packet = match scenario.packet(&scenario.raw, arm, &scenario.compiled, BASE_TIME) {
+    let packet = match scenario.packet(
+        &scenario.raw,
+        arm,
+        options.compiled,
+        &scenario.compiled,
+        BASE_TIME,
+    ) {
         Ok(packet) => packet,
         Err(e) => return failed(repeat, format!("context: {e}"), Vec::new()),
     };
@@ -359,9 +365,10 @@ fn one(
         Ok(built) => built,
         Err(e) => return failed(repeat, format!("context: {e}"), notes),
     };
-    let text_before = text_tokens_of(&first.bundle);
     notes.extend(first.notes);
     let bundle = ablate(first.bundle, &options.disable_tiers, &mut notes);
+    // The second turn is compared with the bundle turn 1 actually sent, after ablation (#186 F4).
+    let text_before = text_tokens_of(&bundle);
     notes.push(bundle_note(&bundle, arm, options.compiled));
     let turn1 = match ask_turn(&mut session, provider, &scenario.question, bundle, runtime) {
         Ok(done) => done,
@@ -375,6 +382,7 @@ fn one(
             let packet = match scenario.packet(
                 follow_up.raw.as_ref().unwrap_or(&scenario.raw),
                 arm,
+                options.compiled,
                 follow_up.evidence(scenario),
                 BASE_TIME + FOLLOW_UP_GAP,
             ) {
@@ -852,32 +860,47 @@ impl Scenario {
         &self,
         raw: &Raw,
         arm: Arm,
+        mode: CompiledMode,
         evidence: &[FixtureEvidence],
         at: Duration,
     ) -> Result<ContextPacket, String> {
-        let path = self.screenshot_path(raw)?;
-        let jpeg =
-            std::fs::read(&path).map_err(|e| format!("screenshot {}: {e}", path.display()))?;
-        let selection = match arm {
-            Arm::Raw | Arm::Empty => None,
-            Arm::Compiled => Some(
-                evidence
-                    .iter()
-                    .map(|item| item.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            ),
-        };
-        Ok(ContextPacket {
+        let mut packet = ContextPacket {
             captured_at: SystemTime::UNIX_EPOCH + at,
-            app_name: Some(raw.app.clone()),
-            window_title: Some(raw.title.clone()),
-            document_path: raw.document.clone(),
-            url: raw.url.clone(),
-            selected_text: selection,
-            screenshot_jpeg: Some(jpeg),
             ..Default::default()
-        })
+        };
+        match (arm, mode) {
+            // The empty arm sends nothing, so it reads nothing: a missing screenshot is not its
+            // problem.
+            (Arm::Empty, _) => {}
+            // The fixture arm is the ceiling: the evidence alone, with the old `[tool] source:`
+            // prefix and no screenshot or metadata. That is what the earlier baseline measured,
+            // and it is what keeps raw and compiled different in exactly one way (#186 F1).
+            (Arm::Compiled, CompiledMode::Fixture) => {
+                packet.selected_text = Some(evidence_text(evidence));
+            }
+            // The assembler reads the fixture evidence directly; the packet is only the
+            // conversation's baseline and history description.
+            (Arm::Compiled, CompiledMode::Assembler) => {
+                packet.selected_text = Some(plain_text(evidence));
+            }
+            // The raw arm and the real pipeline send the captured packet: metadata, the current
+            // screen and, for the compiled form, the producer's text as the selection.
+            (Arm::Raw, _) | (Arm::Compiled, CompiledMode::Real) => {
+                let path = self.screenshot_path(raw)?;
+                packet.screenshot_jpeg = Some(
+                    std::fs::read(&path)
+                        .map_err(|e| format!("screenshot {}: {e}", path.display()))?,
+                );
+                packet.app_name = Some(raw.app.clone());
+                packet.window_title = Some(raw.title.clone());
+                packet.document_path = raw.document.clone();
+                packet.url = raw.url.clone();
+                if arm == Arm::Compiled {
+                    packet.selected_text = Some(plain_text(evidence));
+                }
+            }
+        }
+        Ok(packet)
     }
 
     fn compiled_text(&self) -> String {
@@ -887,13 +910,23 @@ impl Scenario {
     /// SHA-256 over the scenario and the files the selected arms read: the screenshot for the
     /// raw arm and the `real` compiled mode, which hunts over it too. A read error is an error,
     /// never a hash over whatever happened to be readable.
-    fn hash(&self, arms: &[Arm], mode: CompiledMode) -> Result<String, String> {
+    fn hash(&self, arms: &[Arm], mode: CompiledMode, two_turn: bool) -> Result<String, String> {
         let mut hasher = Sha256::new();
         let mut files = vec![safe_fixture_path(&self.dir, "scenario.json")?];
         let reads_screenshot = arms.contains(&Arm::Raw)
             || (arms.contains(&Arm::Compiled) && mode == CompiledMode::Real);
         if reads_screenshot {
             files.push(self.screenshot_path(&self.raw)?);
+            // A two-turn run reads the follow-up's own screenshot too (#186 F5), so a changed
+            // fixture must change the baseline key.
+            if two_turn
+                && let Some(raw) = self
+                    .follow_up
+                    .as_ref()
+                    .and_then(|follow_up| follow_up.raw.as_ref())
+            {
+                files.push(self.screenshot_path(raw)?);
+            }
         }
         for path in files {
             let bytes =
@@ -913,6 +946,16 @@ fn evidence_text(evidence: &[FixtureEvidence]) -> String {
     evidence
         .iter()
         .map(|e| format!("[{}] source: {}\n{}", e.tool, e.source, e.text))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The evidence without the display-only `[tool] source:` prefix: what a producer would return
+/// for the real pipeline's selection.
+fn plain_text(evidence: &[FixtureEvidence]) -> String {
+    evidence
+        .iter()
+        .map(|e| e.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -1470,13 +1513,13 @@ mod tests {
         assert!(video.compiled_text().contains("Cape Kolp"));
         assert!(
             !video
-                .hash(&[Arm::Raw, Arm::Compiled], CompiledMode::Real)
+                .hash(&[Arm::Raw, Arm::Compiled], CompiledMode::Real, false)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             !video
-                .hash(&[Arm::Compiled], CompiledMode::Assembler)
+                .hash(&[Arm::Compiled], CompiledMode::Assembler, false)
                 .unwrap()
                 .is_empty()
         );
@@ -1488,7 +1531,13 @@ mod tests {
         let root = crate::repo_root().join("docs/research/fixtures/context-quality");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
-            .packet(&scenario.raw, Arm::Compiled, &scenario.compiled, BASE_TIME)
+            .packet(
+                &scenario.raw,
+                Arm::Compiled,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
             .unwrap();
         let built = build_bundle(
             Arm::Compiled,
@@ -1510,11 +1559,65 @@ mod tests {
     }
 
     #[test]
+    fn the_fixture_arm_sends_only_the_evidence() {
+        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
+        let packet = scenario
+            .packet(
+                &scenario.raw,
+                Arm::Compiled,
+                CompiledMode::Fixture,
+                &scenario.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        assert!(packet.screenshot_jpeg.is_none(), "the ceiling has no image");
+        assert!(packet.app_name.is_none(), "and no raw metadata");
+        assert_eq!(
+            packet.selected_text.as_deref(),
+            Some(scenario.compiled_text().as_str()),
+            "the evidence keeps its [tool] source prefix"
+        );
+        let built = build_bundle(
+            Arm::Compiled,
+            CompiledMode::Fixture,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            built
+                .bundle
+                .evidence
+                .iter()
+                .all(|item| !matches!(&item.content, EvidenceContent::Image(_))),
+            "no screenshot reaches the fixture bundle"
+        );
+        assert!(
+            built
+                .bundle
+                .evidence
+                .iter()
+                .all(|item| !matches!(&item.content, EvidenceContent::Text(text) if text.contains("app:"))),
+            "no raw metadata either"
+        );
+    }
+
+    #[test]
     fn the_empty_arm_sends_nothing() {
         let root = crate::repo_root().join("docs/research/fixtures/context-quality");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
-            .packet(&scenario.raw, Arm::Empty, &scenario.compiled, BASE_TIME)
+            .packet(
+                &scenario.raw,
+                Arm::Empty,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
             .unwrap();
         let built = build_bundle(
             Arm::Empty,
@@ -1535,7 +1638,13 @@ mod tests {
         let root = crate::repo_root().join("docs/research/fixtures/context-quality");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
-            .packet(&scenario.raw, Arm::Raw, &scenario.compiled, BASE_TIME)
+            .packet(
+                &scenario.raw,
+                Arm::Raw,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
             .unwrap();
         let built = build_bundle(
             Arm::Raw,
@@ -1572,7 +1681,13 @@ mod tests {
             .as_ref()
             .expect("long-page has a follow-up");
         let packet = scenario
-            .packet(&scenario.raw, Arm::Compiled, &scenario.compiled, BASE_TIME)
+            .packet(
+                &scenario.raw,
+                Arm::Compiled,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
             .unwrap();
         let mut session = Session::default();
         session.reset(packet.clone());
@@ -1595,6 +1710,7 @@ mod tests {
             .packet(
                 follow_up.raw.as_ref().unwrap_or(&scenario.raw),
                 Arm::Compiled,
+                CompiledMode::Real,
                 follow_up.evidence(&scenario),
                 BASE_TIME + FOLLOW_UP_GAP,
             )
