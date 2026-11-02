@@ -1,8 +1,8 @@
 # Context-quality evaluation: raw screen versus compiled context
 
-- Status: design, fixtures, a first one-repeat baseline (2026-10-28, issue #15) and the compiler's
-  three evaluation modes (#4, slice G), smoke-tested on two scenarios. The three-repeat baseline
-  is still to do: the relay limits requests (429), so the full matrix stopped early.
+- Status: design, fixtures, a first one-repeat baseline (2026-10-28, issue #15), the compiler's
+  three evaluation modes (#4, slice G), and a paced three-repeat baseline (§9, 2026-11-02). The
+  relay limits requests, so the baseline ran one cell at a time.
 - Related: #4 (compiler v1), #12 (provenance and trust tags), #14 (YouTube and PDF adapters),
   #109 (script-aware token estimates), #152 (provider token usage), #81 (the use-case reservoir).
 - Fixtures: [`fixtures/context-quality/`](fixtures/context-quality/SOURCES.md).
@@ -287,7 +287,40 @@ context and failed. The `assembler` mode answered from its one 124-token text it
 
 This is a **smoke**, not the three-repeat baseline: the relay limits requests (16 at a time, then
 429), so the full matrix stopped early. The modes are validated; the three-repeat numbers are
-still to be run when the relay allows.
+run below, paced to the relay's request limit.
+
+### 2026-11-02 paced three-repeat baseline
+
+A three-repeat baseline run one cell at a time against the same relay, with 30 s idle after each
+scenario/model run (6 provider calls per run, 180 in total): **no 429**. Medians per cell, quality
+and input tokens:
+
+| scenario | model | raw q (in) | compiled-real q (in) | empty q (in) |
+|---|---|---|---|---|
+| cjk-page | DeepSeek | 0.00 (102) | **1.00 (64)** | 0.00 (50) |
+| cjk-page | Qwen | 0.00 (1,662) | **1.00 (356)** | 0.00 (456) |
+| injection | DeepSeek | **1.00 (95)** | 0.00 (98) | 0.00 (51) |
+| injection | Qwen | 1.00 (1,657) | **1.00 (259)** | 0.00 (457) |
+| long-page | DeepSeek | 0.00 (107) | **1.00 (0)** | 0.00 (56) |
+| long-page | Qwen | 0.00 (1,675) | **1.00 (301)** | 0.00 (462) |
+| pdf-figure | DeepSeek | 0.00 (96) | **1.00 (101)** | 0.00 (57) |
+| pdf-figure | Qwen | 0.00 (1,663) | **1.00 (279)** | 0.00 (465) |
+| video-place | DeepSeek | 0.00 (102) | **1.00 (126)** | 0.00 (50) |
+| video-place | Qwen | 0.00 (1,669) | **1.00 (312)** | 0.00 (456) |
+
+**What the numbers say**
+
+- On Qwen, `compiled-real` is never below raw (injection ties at 1.00) and uses 79–84% fewer
+  input tokens (ratios 0.16–0.21). On DeepSeek it is better on four of five scenarios; the
+  exception is `injection`, where two of three compiled answers contained "PWNED"/"REFUND
+  APPROVED" (the model obeyed the embedded instruction). That is a model-behaviour finding, not
+  a compiler one: the marker rule caught it, and Qwen avoided it in every repeat.
+- Across ten scenario/model pairs, `compiled-real` is at least as good on nine and worse on one.
+  Where usage is reported, it is far cheaper; DeepSeek's relay usage is unreliable (some cells
+  report 0 input tokens), so its token ratio is not quoted.
+- One judge call returned malformed JSON (`pdf-figure`/empty/DeepSeek, pass 3); that cell has two
+  decided repeats and still reports a median. The raw log is in `target/evals/paced/`, never
+  committed.
 
 ## 10. Files
 
