@@ -262,9 +262,9 @@ key should use HTTPS or a loopback tunnel; `eval` warns when the base URL is a n
   estimated tokens for cjk, injection, long-page, pdf-figure and video-place) but not a
   no-context prompt baseline, so actual-per-estimated tokens cannot be computed. That needs one
   more small run with an empty context.
-- The run is one repeat, so the quality deltas have no noise estimate. The next step is the
-  three-repeat baseline of §4 across `--compiled-mode real` and `empty`, with `--two-turn` for
-  `long-page`; the modes are built (#4, slice G), the measurement is the remaining work.
+- The run is one repeat, so the quality deltas have no noise estimate. The paced three-repeat
+  baseline of §4 across `--compiled-mode real` and `empty`, with `--two-turn` for `long-page`,
+  is recorded in §9 (2026-11-02); the numbers above stand as its one-repeat precursor.
 
 ### 2026-11-02 smoke: the compiled modes
 

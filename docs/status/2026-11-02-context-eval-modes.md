@@ -4,5 +4,5 @@
   sends the Runtime's hunted bundle instead of a v0 packet. `long-page` has a follow-up turn that
   the diff turns into a smaller text item, and `usecases/compiled-context/` records the
   below-the-fold, follow-up and injection cases. A two-scenario smoke passed on the configured
-  relay; the full three-repeat baseline is deferred because the relay limits requests. Refs #4,
-  #12, #15, #170.
+  relay, and a paced three-repeat baseline ran one cell at a time with no rate-limit failures;
+  both are recorded in the research doc §9. Refs #4, #12, #15, #170.
