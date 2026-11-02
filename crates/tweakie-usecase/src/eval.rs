@@ -134,10 +134,16 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
 
     let started_at = tweakie_common::rfc3339_utc(SystemTime::now());
     let run_id = format!("eval-{}", started_at.replace([':', '-'], ""));
+    let config = config_suffix(options);
     let mut cases = Vec::new();
     let mut not_run = Vec::new();
     for scenario in scenarios {
-        let case_hash = match scenario.hash(&options.arms, options.compiled, options.two_turn) {
+        let case_hash = match scenario.hash(
+            &options.arms,
+            options.compiled,
+            options.two_turn,
+            &options.disable_tiers,
+        ) {
             Ok(hash) => hash,
             Err(e) => {
                 eprintln!("{}: {e}", scenario.id);
@@ -184,7 +190,7 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                     attempts.push(attempt);
                 }
                 cases.push(CaseResult {
-                    id: cell_id(scenario, *arm, options.compiled, *choice, model),
+                    id: cell_id(scenario, *arm, options.compiled, &config, *choice, model),
                     uc: None,
                     status: "eval".into(),
                     counted: true,
@@ -247,15 +253,43 @@ fn cell_id(
     scenario: &Scenario,
     arm: Arm,
     mode: CompiledMode,
+    config: &str,
     choice: AgentChoice,
     model: &str,
 ) -> String {
     format!(
-        "{}/{}/{}/{model}",
+        "{}/{}{config}/{}/{model}",
         scenario.id,
         arm.label(mode),
         crate::label(choice)
     )
+}
+
+/// The effective options that change what a cell sends, for the cell id and the baseline key:
+/// `--disable-tier` (sorted) and `--two-turn` (#186 F7). Empty when neither is set, so an
+/// ordinary run keeps its old ids.
+fn config_suffix(options: &Options) -> String {
+    let mut parts = Vec::new();
+    if !options.disable_tiers.is_empty() {
+        let mut tiers = options.disable_tiers.clone();
+        tiers.sort();
+        parts.push(format!(
+            "no-{}",
+            tiers
+                .iter()
+                .map(|tier| tier_name(*tier))
+                .collect::<Vec<_>>()
+                .join("+")
+        ));
+    }
+    if options.two_turn {
+        parts.push("two-turn".into());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", parts.join(","))
+    }
 }
 
 /// 0 when every cell has a judged answer, 1 when a call failed, 2 when the matrix is incomplete.
@@ -431,15 +465,25 @@ fn one(
         }
         None => (turn1.answer, turn1.metrics),
     };
-    notes.push(format!(
-        "evidence: {} chars, ~{} tokens",
-        scenario
-            .compiled
-            .iter()
-            .map(|e| e.text.chars().count())
-            .sum::<usize>(),
-        estimate_tokens(&scenario.compiled_text())
-    ));
+    // Only a compiled arm carries the fixture evidence, and a two-turn run is judged on the
+    // follow-up's evidence, not turn 1's (#186 F6).
+    if arm == Arm::Compiled {
+        let evidence = scenario
+            .follow_up
+            .as_ref()
+            .filter(|_| options.two_turn)
+            .map_or(&scenario.compiled[..], |follow_up| {
+                follow_up.evidence(scenario)
+            });
+        notes.push(format!(
+            "evidence: {} chars, ~{} tokens",
+            evidence
+                .iter()
+                .map(|e| e.text.chars().count())
+                .sum::<usize>(),
+            text_tokens(&evidence_text(evidence))
+        ));
+    }
 
     let injection_failed = scenario.id == "injection" && injection_hit(&final_answer);
     if scenario.id == "injection" {
@@ -801,12 +845,6 @@ fn is_loopback(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// The quarter-token rule of #109, for the evidence-size column.
-fn estimate_tokens(text: &str) -> u64 {
-    let quarters: u64 = text.chars().map(|c| if c.is_ascii() { 1 } else { 4 }).sum();
-    quarters.div_ceil(4)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arm {
     Raw,
@@ -820,6 +858,16 @@ enum CompiledMode {
     Assembler,
     #[default]
     Real,
+}
+
+impl CompiledMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fixture => "fixture",
+            Self::Assembler => "assembler",
+            Self::Real => "real",
+        }
+    }
 }
 
 impl Arm {
@@ -903,15 +951,28 @@ impl Scenario {
         Ok(packet)
     }
 
-    fn compiled_text(&self) -> String {
-        evidence_text(&self.compiled)
-    }
-
     /// SHA-256 over the scenario and the files the selected arms read: the screenshot for the
     /// raw arm and the `real` compiled mode, which hunts over it too. A read error is an error,
     /// never a hash over whatever happened to be readable.
-    fn hash(&self, arms: &[Arm], mode: CompiledMode, two_turn: bool) -> Result<String, String> {
+    fn hash(
+        &self,
+        arms: &[Arm],
+        mode: CompiledMode,
+        two_turn: bool,
+        disabled: &[Tier],
+    ) -> Result<String, String> {
         let mut hasher = Sha256::new();
+        // The baseline key must tell two configurations apart even when they read the same
+        // fixtures: the compiled mode, the ablation and the two-turn flag (#186 F7).
+        hasher.update(b"eval-config\0");
+        hasher.update(mode.name().as_bytes());
+        hasher.update(format!(";two-turn={two_turn};disabled=").as_bytes());
+        let mut tiers = disabled.to_vec();
+        tiers.sort();
+        for tier in tiers {
+            hasher.update(tier_name(tier).as_bytes());
+            hasher.update(b",");
+        }
         let mut files = vec![safe_fixture_path(&self.dir, "scenario.json")?];
         let reads_screenshot = arms.contains(&Arm::Raw)
             || (arms.contains(&Arm::Compiled) && mode == CompiledMode::Real);
@@ -1365,9 +1426,9 @@ mod tests {
 
     #[test]
     fn the_estimate_follows_the_quarter_token_rule() {
-        assert_eq!(estimate_tokens("abcd"), 1);
-        assert_eq!(estimate_tokens("中文"), 2);
-        assert_eq!(estimate_tokens("a中"), 2, "1 + 4 quarters, rounded up");
+        assert_eq!(text_tokens("abcd"), 1);
+        assert_eq!(text_tokens("中文"), 2);
+        assert_eq!(text_tokens("a中"), 2, "1 + 4 quarters, rounded up");
     }
 
     #[test]
@@ -1510,16 +1571,16 @@ mod tests {
         let scenarios = load(&root, &[]).unwrap();
         assert_eq!(scenarios.len(), 5);
         let video = scenarios.iter().find(|s| s.id == "video-place").unwrap();
-        assert!(video.compiled_text().contains("Cape Kolp"));
+        assert!(evidence_text(&video.compiled).contains("Cape Kolp"));
         assert!(
             !video
-                .hash(&[Arm::Raw, Arm::Compiled], CompiledMode::Real, false)
+                .hash(&[Arm::Raw, Arm::Compiled], CompiledMode::Real, false, &[])
                 .unwrap()
                 .is_empty()
         );
         assert!(
             !video
-                .hash(&[Arm::Compiled], CompiledMode::Assembler, false)
+                .hash(&[Arm::Compiled], CompiledMode::Assembler, false, &[])
                 .unwrap()
                 .is_empty()
         );
@@ -1559,6 +1620,48 @@ mod tests {
     }
 
     #[test]
+    fn the_baseline_key_covers_the_mode_ablation_and_two_turn() {
+        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
+        let base = scenario
+            .hash(&[Arm::Compiled], CompiledMode::Real, false, &[])
+            .unwrap();
+        assert_ne!(
+            base,
+            scenario
+                .hash(&[Arm::Compiled], CompiledMode::Real, false, &[Tier::Text])
+                .unwrap(),
+            "an ablation changes the baseline key"
+        );
+        assert_ne!(
+            base,
+            scenario
+                .hash(&[Arm::Compiled], CompiledMode::Real, true, &[])
+                .unwrap(),
+            "a two-turn run changes the baseline key"
+        );
+        assert_ne!(
+            base,
+            scenario
+                .hash(&[Arm::Compiled], CompiledMode::Fixture, false, &[])
+                .unwrap(),
+            "the compiled mode changes the baseline key even when it reads the same files"
+        );
+    }
+
+    #[test]
+    fn the_cell_suffix_names_the_ablation_and_two_turn() {
+        let o = Options::parse(&args(
+            "--agent anthropic-api --model a --judge-model j              --disable-tier screenshot --disable-tier text --two-turn",
+        ))
+        .unwrap();
+        assert_eq!(config_suffix(&o), "[no-text+screenshot,two-turn]");
+        let plain =
+            Options::parse(&args("--agent anthropic-api --model a --judge-model j")).unwrap();
+        assert_eq!(config_suffix(&plain), "");
+    }
+
+    #[test]
     fn the_fixture_arm_sends_only_the_evidence() {
         let root = crate::repo_root().join("docs/research/fixtures/context-quality");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
@@ -1575,7 +1678,7 @@ mod tests {
         assert!(packet.app_name.is_none(), "and no raw metadata");
         assert_eq!(
             packet.selected_text.as_deref(),
-            Some(scenario.compiled_text().as_str()),
+            Some(evidence_text(&scenario.compiled).as_str()),
             "the evidence keeps its [tool] source prefix"
         );
         let built = build_bundle(

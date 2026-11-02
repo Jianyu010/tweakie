@@ -183,6 +183,10 @@ cargo run -p tweakie-usecase -- eval ... --compiled-mode real --two-turn --scena
   because the key crosses the network unencrypted.
 - Repeated `--agent/--model` pairs, repeated arms, and a `--judge-model` equal to an answer model
   are rejected, so every cell is unique and the judge stays a third model.
+- A cell id carries the compiled mode in the arm (`compiled-real`) and appends
+  `[no-<tier>+…]`/`[two-turn]` when those options are set; `case_hash` includes the compiled
+  mode, the disabled tiers and the two-turn flag. Two configurations of the same
+  scenario/arm/model therefore never share an identity or a baseline key.
 
 ## 9. Baseline
 
