@@ -1,12 +1,12 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slices A–F); implemented in `tweakie-contracts::evidence`,
-  `tweakie_hunter::api::v0_bundle`, the Hunter's ladder plan, executor, assembler and `expand`,
-  `tweakie_store::evidence_cache`, the runtime's hunt and cross-turn diff, and
-  `tweakie-agent-bridge`'s renderer and prompt (#12, #4).
-- Date: 2026-10-30
+- Status: Proposed (issue #170, slices A–G); implemented in `tweakie-contracts::evidence`,
+  `tweakie_hunter::api::{v0_bundle, assemble}`, the Hunter's ladder plan, executor, assembler and
+  `expand`, `tweakie_store::evidence_cache`, the runtime's hunt and cross-turn diff,
+  `tweakie-agent-bridge`'s renderer and prompt, and the evaluation's three compiled modes (#12, #4).
+- Date: 2026-10-30 (evaluation §10 added 2026-11-02)
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
-- Implements: #12 and #4's compiler slices A–F. Evaluation's compiled modes are slice G.
+- Implements: #12 and #4's compiler slices A–G.
 
 ## 1. What an item is
 
@@ -280,7 +280,15 @@ the runtime's tests.
 4. Price an image you built (`estimate_tokens`) when you know its dimensions; leave it `None`
    for text, which the assembler prices itself.
 
-## 10. Not in this spec
+## 10. Evaluation
 
-- Evaluation's compiled modes and the measured two-turn saving (slice G, #4).
+The evaluation runs the same scenarios through three compiled modes (#4, slice G,
+`docs/research/2026-10-28-context-quality-evaluation.md`): `fixture` (the v0 renderer, the
+ceiling), `assembler` (fixture evidence through §2's rank/dedupe/fit) and `real` (a fixture
+`ContextPacket` through the Runtime's hunt, including §8's diff). An `empty` arm gives the
+no-context prompt baseline, and `--disable-tier` ablates one rung. A two-turn scenario records
+the text-token drop from §8; images are still resent every turn.
+
+## 11. Not in this spec
+
 - The tool-call loop that delivers `context.expand` to an API provider, and the MCP server (#6).

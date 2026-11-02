@@ -1,0 +1,17 @@
+id = "answers-below-the-fold"
+title = "A long page answers from a section below the fold"
+tier = "nightly"
+status = "documented"
+differs_by = "route"
+platforms = ["windows"]
+backends = ["any"]
+budget_minutes = 3
+notes = """
+The text tier has no producer in the runtime yet: the Quick lane's catalog offers only the
+screenshot rung, and the UI-tree tool is not wired into it (#170 §3, #6). The scenario's answer sits
+below the viewport, so the screenshot cannot carry it. Unblocks when an adapter (#14) or the UI tree
+joins the catalog; the evaluation's `real` arm already measures the pipeline over a fixture packet.
+"""
+
+[setup]
+recent_activity = false

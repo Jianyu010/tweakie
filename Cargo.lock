@@ -4420,6 +4420,7 @@ dependencies = [
  "tweakie-hunter",
  "tweakie-recorder",
  "tweakie-runtime",
+ "tweakie-store",
  "tweakie-tools",
  "windows",
 ]

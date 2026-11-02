@@ -14,6 +14,7 @@ tweakie-driver.workspace = true
 tweakie-hunter.workspace = true
 tweakie-recorder.workspace = true
 tweakie-runtime.workspace = true
+tweakie-store.workspace = true
 tweakie-tools.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

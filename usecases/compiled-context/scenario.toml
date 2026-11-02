@@ -1,0 +1,13 @@
+id = "compiled-context"
+title = "The compiled context answers what the screen alone cannot"
+goal = """
+The ask sends a compiled, fenced bundle: the cheapest tier that carries the answer wins, every
+item says where it came from and may not be trusted, and a follow-up sends only what changed. The
+answer is grounded in text the screenshot cannot show, and an instruction embedded in that text
+is treated as data, never obeyed (#4, #12, #170).
+"""
+family = "compiled-context"
+feature_issue = 4
+owner = "@Jianyu010"
+status = "active"
+floor = "nightly"
