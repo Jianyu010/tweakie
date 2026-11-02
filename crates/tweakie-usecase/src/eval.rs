@@ -403,6 +403,9 @@ fn one(
     let bundle = ablate(first.bundle, &options.disable_tiers, &mut notes);
     // The second turn is compared with the bundle turn 1 actually sent, after ablation (#186 F4).
     let text_before = text_tokens_of(&bundle);
+    // The evidence note measures the text the provider actually receives: post-ablation and
+    // post-fit, not the pre-pipeline fixture (#186 F8).
+    let mut measured_text = (arm == Arm::Compiled).then(|| bundle_text(&bundle));
     notes.push(bundle_note(&bundle, arm, options.compiled));
     let turn1 = match ask_turn(&mut session, provider, &scenario.question, bundle, runtime) {
         Ok(done) => done,
@@ -438,6 +441,7 @@ fn one(
             };
             notes.extend(built.notes);
             let bundle = ablate(built.bundle, &options.disable_tiers, &mut notes);
+            measured_text = (arm == Arm::Compiled).then(|| bundle_text(&bundle));
             let text_after = text_tokens_of(&bundle);
             let diffed = bundle
                 .evidence
@@ -465,23 +469,13 @@ fn one(
         }
         None => (turn1.answer, turn1.metrics),
     };
-    // Only a compiled arm carries the fixture evidence, and a two-turn run is judged on the
-    // follow-up's evidence, not turn 1's (#186 F6).
-    if arm == Arm::Compiled {
-        let evidence = scenario
-            .follow_up
-            .as_ref()
-            .filter(|_| options.two_turn)
-            .map_or(&scenario.compiled[..], |follow_up| {
-                follow_up.evidence(scenario)
-            });
+    // Only a compiled arm carries evidence; the string is the judged turn's sent text, after
+    // ablation and fit, so the character and token figures describe the same string (#186 F8).
+    if let Some(text) = measured_text {
         notes.push(format!(
-            "evidence: {} chars, ~{} tokens",
-            evidence
-                .iter()
-                .map(|e| e.text.chars().count())
-                .sum::<usize>(),
-            text_tokens(&evidence_text(evidence))
+            "evidence: {} chars, ~{} tokens (the text the provider received)",
+            text.chars().count(),
+            text_tokens(&text)
         ));
     }
 
@@ -729,6 +723,23 @@ fn bundle_tokens(bundle: &ContextBundle) -> u64 {
                 .unwrap_or(TargetModel::default().image_tokens),
         })
         .sum()
+}
+
+/// The text items a provider receives, concatenated: post-ablation and post-fit, including the
+/// diff and the sensors metadata when the bundle carries them.
+fn bundle_text(bundle: &ContextBundle) -> String {
+    bundle
+        .evidence
+        .iter()
+        .filter_map(|item| match &item.content {
+            EvidenceContent::Text(text) => Some(text.as_str()),
+            EvidenceContent::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        )
 }
 
 fn text_tokens_of(bundle: &ContextBundle) -> u64 {
@@ -1659,6 +1670,41 @@ mod tests {
         let plain =
             Options::parse(&args("--agent anthropic-api --model a --judge-model j")).unwrap();
         assert_eq!(config_suffix(&plain), "");
+    }
+
+    #[test]
+    fn the_measured_text_is_the_bundle_that_is_sent() {
+        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
+        let packet = scenario
+            .packet(
+                &scenario.raw,
+                Arm::Compiled,
+                CompiledMode::Assembler,
+                &scenario.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        let built = build_bundle(
+            Arm::Compiled,
+            CompiledMode::Assembler,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        let text = bundle_text(&built.bundle);
+        assert_eq!(text, scenario.compiled[0].text);
+        let EvidenceContent::Text(sent) = &built.bundle.evidence[0].content else {
+            panic!("the assembler bundle is text");
+        };
+        assert_eq!(
+            text.chars().count(),
+            sent.chars().count(),
+            "the note's character count and token count share this string"
+        );
     }
 
     #[test]
