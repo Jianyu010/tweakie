@@ -34,7 +34,9 @@ const USAGE: &str =
                        [--repeats N] [--out DIR] [--tree DIR]
        tweakie-usecase eval [--tree DIR] [--agent BACKEND --model M ...] [--judge BACKEND]
                        [--judge-model M] [--base-url URL] [--repeats N] [--scenario ID ...]
-                       [--arms raw,compiled] [--out DIR]
+                       [--arms raw,compiled,empty]
+                       [--compiled-mode fixture|assembler|real]
+                       [--disable-tier text|ui-tree|ocr|crop|screenshot] [--two-turn] [--out DIR]
        tweakie-usecase list [--tree DIR]";
 
 struct Options {

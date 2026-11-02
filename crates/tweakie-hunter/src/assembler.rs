@@ -41,7 +41,11 @@ const MIN_IMAGE_TOKENS: u64 = 1;
 
 /// Compile `evidence` into a bundle that fits `budget`, storing every item in `cache` in full
 /// under the session the ask began in, and carrying the handle the cache mints for it.
-pub(crate) fn assemble(
+///
+/// The compiler without a hunt: the evaluation's `assembler` arm feeds fixture evidence straight
+/// in, and [`v0_bundle`](crate::v0::bundle_from_packet) builds a complete bundle for callers that
+/// have no catalog (#4, slice G). Callers that do have a catalog use `Hunter::hunt`.
+pub fn assemble(
     evidence: Vec<Evidence>,
     budget: Budget,
     target: TargetModel,

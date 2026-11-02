@@ -8,10 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tweakie_agent_bridge::api::{AgentOutput, AgentProvider, AskRequest};
-use tweakie_contracts::ContextPacket;
+use tweakie_common::Cancel;
+use tweakie_contracts::{AttentionClip, ContextBundle, ContextPacket};
 use tweakie_driver::{OsDriver, PauseReason};
+use tweakie_hunter::api::EvidenceCachePort;
 use tweakie_recorder::api::Recorder;
-use tweakie_runtime::api::attach_attention;
+use tweakie_runtime::api::{HuntInput, Lane, attach_attention, hunt};
+use tweakie_store::api::EvidenceCache;
 
 use crate::expect;
 use crate::judge;
@@ -125,9 +128,15 @@ pub fn attempt(
         blocked.notes = notes;
         return blocked;
     }
-    let mut done = judge_and_check(case, repeat, result, agents, runtime, deadline);
-    done.notes = notes;
-    done
+    let done = judge_and_check(case, repeat, result, agents, runtime, deadline);
+    with_cleanup_notes(done, notes)
+}
+
+/// Appends the attempt's cleanup notes to the ones its run produced (the hunt's issues, for
+/// example), instead of replacing them (#186 F2).
+fn with_cleanup_notes(mut attempt: Attempt, notes: Vec<String>) -> Attempt {
+    attempt.notes.extend(notes);
+    attempt
 }
 
 fn judge_and_check(
@@ -165,14 +174,40 @@ fn judge_and_check(
 
     let question = case.question().unwrap_or_default().to_owned();
     let left = || deadline.saturating_duration_since(Instant::now());
-    let asked = runtime.block_on(ask(provider.as_ref(), &question, packet, left()));
+    // The same hunt the app runs on submit (#4, slice D/G): the packet captured above is the
+    // seed and the screen rung, the Quick lane sets the budget, and the assembler fits it. What
+    // the case's judge reads is therefore the production pipeline, not a v0 packet.
+    let cache = Arc::new(EvidenceCache::new());
+    let cache_session = cache.session();
+    let hunted = hunt(
+        HuntInput {
+            packet: &packet,
+            clip: Arc::new(AttentionClip::default()),
+            question: &question,
+            lane: Lane::Quick,
+            supports_images: provider.supports_images(),
+            recording: false,
+            cache_session,
+            previous: None,
+        },
+        cache,
+        Cancel::default(),
+    );
+    let hunt_notes: Vec<String> = hunted
+        .issues
+        .iter()
+        .map(|issue| format!("hunt: {}", issue.message))
+        .collect();
+    let asked = runtime.block_on(ask(provider.as_ref(), &question, hunted.bundle, left()));
     let (first, answer, total, usage) = match asked {
         Ok(done) => done,
         Err(e) => {
-            return Attempt {
+            let mut attempt = Attempt {
                 expect: checks,
                 ..failed(repeat, "FAIL", format!("agent: {e}"), metrics)
             };
+            attempt.notes = hunt_notes;
+            return attempt;
         }
     };
     metrics.first_token_seconds = first.map(|d| d.as_secs_f64());
@@ -191,22 +226,24 @@ fn judge_and_check(
             judge: None,
             answer: Some(answer),
             metrics,
-            notes: Vec::new(),
+            notes: hunt_notes,
         };
     };
     let Some(judge_agent) = &agents.judge else {
-        return Attempt {
+        let mut attempt = Attempt {
             expect: checks,
             answer: Some(answer),
             ..failed(repeat, "BLOCKED (judge)", None::<String>, metrics)
         };
+        attempt.notes = hunt_notes;
+        return attempt;
     };
     let prompt = judge::prompt(rubric, &question, &answer);
     let graded = runtime
         .block_on(ask(
             judge_agent.as_ref(),
             &prompt,
-            ContextPacket::default(),
+            ContextBundle::default(),
             left(),
         ))
         .and_then(|(_, reply, _, _)| judge::parse(&reply));
@@ -221,14 +258,18 @@ fn judge_and_check(
                 judge: Some(score),
                 answer: Some(answer),
                 metrics,
-                notes: Vec::new(),
+                notes: hunt_notes,
             }
         }
-        Err(e) => Attempt {
-            expect: checks,
-            answer: Some(answer),
-            ..failed(repeat, "FAIL", format!("judge: {e}"), metrics)
-        },
+        Err(e) => {
+            let mut attempt = Attempt {
+                expect: checks,
+                answer: Some(answer),
+                ..failed(repeat, "FAIL", format!("judge: {e}"), metrics)
+            };
+            attempt.notes = hunt_notes;
+            attempt
+        }
     }
 }
 
@@ -382,20 +423,34 @@ fn front_is(app: &str, focused: &tweakie_driver::FocusedApp) -> bool {
         || focused.id.as_deref().is_some_and(|id| key(id) == wanted)
 }
 
-/// Sends one question; returns time to first text, the whole answer, total time, and the token
-/// usage the backend reported, if it did.
+/// Sends one question with `bundle`; returns time to first text, the whole answer, total time,
+/// and the token usage the backend reported, if it did.
 pub(crate) async fn ask(
     provider: &dyn AgentProvider,
     question: &str,
-    context: ContextPacket,
+    bundle: ContextBundle,
+    limit: Duration,
+) -> Result<(Option<Duration>, String, Duration, Option<(u64, u64)>), String> {
+    ask_request(
+        provider,
+        AskRequest {
+            question: question.to_owned(),
+            bundle,
+            history: Vec::new(),
+        },
+        limit,
+    )
+    .await
+}
+
+/// Sends a fully built request (the evaluation's two-turn runs keep the earlier turns and the
+/// previous bundle's question on it). Same collection and limit as [`ask`].
+pub(crate) async fn ask_request(
+    provider: &dyn AgentProvider,
+    request: AskRequest,
     limit: Duration,
 ) -> Result<(Option<Duration>, String, Duration, Option<(u64, u64)>), String> {
     let started = Instant::now();
-    let request = AskRequest {
-        question: question.to_owned(),
-        bundle: tweakie_hunter::api::v0_bundle(&context),
-        history: Vec::new(),
-    };
     let collect = async {
         let mut stream = provider.ask(request);
         let mut first = None;
@@ -431,6 +486,17 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::sync::Mutex;
     use tweakie_driver::*;
+
+    #[test]
+    fn cleanup_notes_keep_the_hunts_notes() {
+        let mut attempt = failed(1, "FAIL", "nothing".to_string(), Metrics::default());
+        attempt.notes.push("hunt: dropped the screen".into());
+        let attempt = with_cleanup_notes(attempt, vec!["could not close the document".into()]);
+        assert_eq!(
+            attempt.notes,
+            ["hunt: dropped the screen", "could not close the document"]
+        );
+    }
 
     #[test]
     fn a_copy_gets_a_unique_name_and_keeps_its_extension() {

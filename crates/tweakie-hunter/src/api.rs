@@ -9,7 +9,7 @@ use crate::assembler;
 use crate::executor;
 use crate::plan;
 
-pub use crate::assembler::text_tokens;
+pub use crate::assembler::{assemble, text_tokens};
 pub use crate::attention::{MAX_FRAMES, Visit, visits};
 pub use crate::ports::{
     EvidenceCachePort, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,

@@ -1,0 +1,17 @@
+id = "follow-up-delta"
+title = "A follow-up sends only what changed since the last turn"
+tier = "weekly"
+status = "documented"
+differs_by = "route"
+platforms = ["windows"]
+backends = ["any"]
+budget_minutes = 3
+notes = """
+The runner models one `ask` step per case, so it cannot send a second turn in the same
+conversation; a delta case also needs a re-capture after the first answer. The cross-turn diff is
+covered by the runtime's tests and by the evaluation's `--two-turn` long-page scenario, which
+records the text-token drop. Unblocks when the runner can run a multi-turn case.
+"""
+
+[setup]
+recent_activity = false
