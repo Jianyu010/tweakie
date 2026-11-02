@@ -448,9 +448,9 @@ fn one(
                 .iter()
                 .any(|item| item.provenance.tool == "diff");
             notes.push(format!(
-                "two-turn: text ~{text_before} -> ~{text_after} tokens ({}; {} fewer)",
+                "two-turn: text ~{text_before} -> ~{text_after} tokens ({}; {})",
                 if diffed { "diff" } else { "full text" },
-                saved_percent(text_before, text_after)
+                text_delta(text_before, text_after)
             ));
             notes.push(bundle_note(&bundle, arm, options.compiled));
             let turn = match ask_turn(&mut session, provider, &follow_up.question, bundle, runtime)
@@ -759,6 +759,21 @@ fn saved_percent(before: u64, after: u64) -> String {
     }
     let saved = before.saturating_sub(after).saturating_mul(100) / before;
     format!("{saved}%")
+}
+
+/// The turn-2 text change, worded for its direction: an arm that resends the full evidence can
+/// grow it (the follow-up fixture adds a line), which is not a saving (#186 F10).
+fn text_delta(before: u64, after: u64) -> String {
+    if after == before {
+        return "unchanged".into();
+    }
+    if after < before {
+        return format!("{} fewer", saved_percent(before, after));
+    }
+    if before == 0 {
+        return format!("+{after} tokens more");
+    }
+    format!("{}% more", (after - before).saturating_mul(100) / before)
 }
 
 /// The provider's own accounting for the two turns. No percentage: turn 2 replays the history,
@@ -1894,5 +1909,13 @@ mod tests {
             text_tokens_of(&second.bundle),
             text_tokens_of(&first.bundle)
         );
+    }
+
+    #[test]
+    fn the_two_turn_delta_words_a_saving_and_a_growth() {
+        assert_eq!(text_delta(100, 40), "60% fewer");
+        assert_eq!(text_delta(100, 100), "unchanged");
+        assert_eq!(text_delta(100, 120), "20% more");
+        assert_eq!(text_delta(0, 12), "+12 tokens more");
     }
 }
