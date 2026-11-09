@@ -17,7 +17,7 @@ L4 runtime      ambient-rt
 L3 components   probe · model-call · tweaker
 L2 capabilities recorder · protocols · inference · engines
 L1 foundation   driver (+ -macos, -windows) · guard · media-manager
-L0 shared       contracts · common
+L0 shared       contracts · common · rules
 ```
 
 Rules, each enforced by `make check` (`scripts/ci_layers.py`) or review (AGENTS.md §6.2):

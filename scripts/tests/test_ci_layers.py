@@ -71,6 +71,7 @@ def test_sideways_and_upward_edges_fail(crate: str, on: str, word: str) -> None:
     ("crate", "on"),
     [
         ("contracts", "common"),
+        ("rules", "contracts"),
         ("driver-macos", "driver"),
         ("driver-windows", "driver"),
         ("protocols-youtube", "protocols"),

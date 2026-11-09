@@ -1,0 +1,16 @@
+[package]
+name = "rules"
+description = "L0 Rules (Data): declarative activation, debounce, budget, persona and privacy tables."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+contracts.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+
+[lints]
+workspace = true

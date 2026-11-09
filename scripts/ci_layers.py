@@ -30,6 +30,7 @@ LAYERS: dict[str, int] = {
     # L0 shared
     "contracts": 0,
     "common": 0,
+    "rules": 0,
     # L1 foundation
     "driver": 1,
     "driver-*": 1,
@@ -58,6 +59,7 @@ LAYERS: dict[str, int] = {
 # and boundary types over the utilities they use.
 SAME_LAYER: set[tuple[str, str]] = {
     ("contracts", "common"),
+    ("rules", "contracts"),
     ("driver-*", "driver"),
     ("protocols-*", "protocols"),
 }
