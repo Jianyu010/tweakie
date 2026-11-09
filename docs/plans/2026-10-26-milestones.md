@@ -16,11 +16,11 @@ The product names below are the ones we use in planning. The crates and the spec
 
 | Product module | Spec boxes | Crates |
 |---|---|---|
-| Observer · Attention capturer | Recorder, plus Hunter's Attention step | `tweakie-recorder`, `tweakie-hunter::attention`, `tweakie-inference` |
-| Observer · Context grabber | Hunt tools, plus Hunter's Strategist and Executor | `tweakie-tools` (+ `tweakie-tool-*`), `tweakie-hunter::{strategist, executor}` |
-| Observer · Context assembler | Hunter's Assembler | `tweakie-hunter::assembler` |
-| Commander · Dispatch | Agent Bridge backends and its tool exposure, the Runtime's Job lane, the MCP server | `tweakie-agent-bridge`, `tweakie-runtime`, `tweakie-mcp-server` |
-| Commander · Engines | Tweaker, Action engines, Guard | `tweakie-tweaker`, `tweakie-engines`, `tweakie-guard` |
+| Observer · Attention capturer | Recorder, plus Hunter's Attention step | `recorder`, `probe::attention`, `inference` |
+| Observer · Context grabber | Hunt tools, plus Hunter's Strategist and Executor | `protocols` (+ `protocols-*`), `probe::{strategist, executor}` |
+| Observer · Context assembler | Hunter's Assembler | `probe::assembler` |
+| Commander · Dispatch | Agent Bridge backends and its tool exposure, the Runtime's Job lane, the MCP server | `model-call`, `ambient-rt`, `tweakie-mcp-server` |
+| Commander · Engines | Tweaker, Action engines, Guard | `tweaker`, `engines`, `guard` |
 
 ## Milestones
 
@@ -44,7 +44,7 @@ the recording.
 - [ ] Attention: `AttentionClip` → `AttentionReport`. Local heuristics come first (dwell, the last
       meaningful interaction); #140 picks screens by dwell, but the `AttentionReport` resolver and
       the ambiguous-case vision call are not built.
-- [ ] `tweakie-inference`: the first real client behind `infer::<T>` (PR #145).
+- [ ] `inference`: the first real client behind `infer::<T>` (PR #145).
 - **Done when** an ask names what "this" refers to across a window switch, and replayed clips
   score it (spec §6 rule 13).
 
@@ -64,7 +64,7 @@ the recording.
 The core exists (#107): ranking, dedupe, budget.
 
 - [ ] Redaction, trust tags, untrusted text fenced as data.
-- [x] Drill-down handles stored in `tweakie-store::evidence_cache`, and `context.expand` (#179).
+- [x] Drill-down handles stored in `media-manager::evidence_cache`, and `context.expand` (#179).
 - [ ] Wire `Hunter::hunt` end to end, then switch the ask flow from `capture_context` to the Hunter
       in the Quick and Deep lanes.
 - **Done when** the Deep lane's bundle fits its budget, carries no duplicates, and beats the raw
@@ -72,7 +72,7 @@ The core exists (#107): ranking, dedupe, budget.
 
 ### M4 · Commander: Dispatch: week of 2026-11-16
 
-- [ ] A JiuwenSwarm backend in `tweakie-agent-bridge`, beside Claude Code and the APIs.
+- [ ] A JiuwenSwarm backend in `model-call`, beside Claude Code and the APIs.
 - [ ] DeepSeek Harness: Tweakie as its external tool (#20) and DSH as a model backend over ACP
       (#22).
 - [ ] The PPMA connector (#7).

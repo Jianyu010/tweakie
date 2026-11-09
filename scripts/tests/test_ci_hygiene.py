@@ -17,7 +17,7 @@ GOOD_BODY = "Closes #92\n\nWhat and why."
 
 
 def test_a_clean_pr_passes() -> None:
-    report = check(GOOD_TITLE, GOOD_BODY, ["crates/tweakie-store/src/history.rs"])
+    report = check(GOOD_TITLE, GOOD_BODY, ["src/media-manager/src/history.rs"])
     assert report.errors == []
     assert report.warnings == []
 

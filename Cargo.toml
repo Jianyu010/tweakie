@@ -1,7 +1,7 @@
 # Tweakie: the cross-platform core and the Tauri app (issue #11). The only codebase (ADR-0006).
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["src/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,22 +10,22 @@ rust-version = "1.88"
 publish = false
 
 [workspace.dependencies]
-tweakie-agent-bridge = { path = "crates/tweakie-agent-bridge" }
-tweakie-common = { path = "crates/tweakie-common" }
-tweakie-contracts = { path = "crates/tweakie-contracts" }
-tweakie-driver = { path = "crates/tweakie-driver" }
-tweakie-driver-macos = { path = "crates/tweakie-driver-macos" }
-tweakie-driver-windows = { path = "crates/tweakie-driver-windows" }
-tweakie-engines = { path = "crates/tweakie-engines" }
-tweakie-guard = { path = "crates/tweakie-guard" }
-tweakie-hunter = { path = "crates/tweakie-hunter" }
-tweakie-inference = { path = "crates/tweakie-inference" }
-tweakie-recorder = { path = "crates/tweakie-recorder" }
-tweakie-runtime = { path = "crates/tweakie-runtime" }
-tweakie-store = { path = "crates/tweakie-store" }
-tweakie-tools = { path = "crates/tweakie-tools" }
-tweakie-tweaker = { path = "crates/tweakie-tweaker" }
-tweakie-usecase = { path = "crates/tweakie-usecase" }
+model-call = { path = "src/model-call" }
+common = { path = "src/common" }
+contracts = { path = "src/contracts" }
+driver = { path = "src/driver" }
+driver-macos = { path = "src/driver-macos" }
+driver-windows = { path = "src/driver-windows" }
+engines = { path = "src/engines" }
+guard = { path = "src/guard" }
+probe = { path = "src/probe" }
+inference = { path = "src/inference" }
+recorder = { path = "src/recorder" }
+ambient-rt = { path = "src/ambient-rt" }
+media-manager = { path = "src/media-manager" }
+protocols = { path = "src/protocols" }
+tweaker = { path = "src/tweaker" }
+usecase = { path = "src/usecase" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

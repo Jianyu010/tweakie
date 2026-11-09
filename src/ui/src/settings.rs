@@ -1,0 +1,345 @@
+//! User settings: which agent, which model endpoint, which shortcut. Saved as JSON in the app
+//! config directory. API keys are never here; they live in the OS secret store.
+
+use std::path::{Path, PathBuf};
+
+use driver::{HotKey, Key, Modifiers};
+use model_call::api::{AgentChoice, ModelConfig};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    /// `None` until the user picks an agent (first launch opens Settings).
+    pub agent: Option<AgentChoice>,
+    /// Base URL, model id and image support for the API choices. Shared by both API providers.
+    pub model: ModelConfig,
+    pub hotkey: HotKeyPreset,
+    /// Keep the in-memory buffer of recent activity (ADR-0003). Off until the user turns it on.
+    pub record_activity: bool,
+    /// Set once recent activity has been turned on (or its note shown at launch). Until then the
+    /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
+    /// the switch.
+    pub record_notice_shown: bool,
+    /// Apps whose pixels and text may leave the device. Empty denies every app (#177).
+    #[serde(default, deserialize_with = "allowed_apps_from_json")]
+    pub allowed_apps: Vec<AllowedApp>,
+}
+
+/// One app the user explicitly allows. The stable id is the only matching key; the label is
+/// display-only and is never used to grant access.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowedApp {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl AllowedApp {
+    pub fn key(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Drops malformed grant entries without discarding the rest of the settings file (#177 F5).
+fn allowed_apps_from_json<'de, D>(deserializer: D) -> Result<Vec<AllowedApp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        App(AllowedApp),
+        Invalid(serde_json::Value),
+    }
+    Ok(Vec::<Entry>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::App(app) => Some(app),
+            Entry::Invalid(_) => None,
+        })
+        .collect())
+}
+
+/// Keep the list and its entries small: the Recorder checks them on every focus poll.
+pub(crate) const MAX_ALLOWED_APPS: usize = 100;
+pub(crate) const MAX_ALLOWED_APP_CHARS: usize = 1024;
+
+impl Settings {
+    pub fn load(path: &Path) -> Self {
+        let mut settings: Self = std::fs::read(path)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        settings.allowed_apps = clean_allowed_apps(settings.allowed_apps);
+        settings
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn path(config_dir: PathBuf) -> PathBuf {
+        config_dir.join("settings.json")
+    }
+}
+
+/// Invalid or excessive hand-edited grants are dropped: retaining them could broaden access.
+fn clean_allowed_apps(apps: Vec<AllowedApp>) -> Vec<AllowedApp> {
+    let mut out: Vec<AllowedApp> = Vec::new();
+    for app in apps {
+        let Some(app) = normalize_path_id(app, cfg!(target_os = "windows")) else {
+            continue;
+        };
+        let id = app.id.trim();
+        if id.is_empty() || id.chars().count() > MAX_ALLOWED_APP_CHARS {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|seen| seen.key().to_lowercase() == id.to_lowercase())
+        {
+            continue;
+        }
+        if out.len() == MAX_ALLOWED_APPS {
+            break;
+        }
+        let label = if app.label.trim().is_empty() {
+            id.to_owned()
+        } else {
+            app.label.trim().to_owned()
+        };
+        out.push(AllowedApp {
+            id: id.to_owned(),
+            label,
+        });
+    }
+    out
+}
+
+/// Whether an id is a file path (the Windows executable path) rather than a bundle id; such an
+/// id can be checked for existence.
+pub(crate) fn looks_like_path(id: &str) -> bool {
+    id.contains(['/', '\\'])
+}
+
+/// Windows folds executable paths to the driver's `\` form. A path is not a bundle id on macOS,
+/// so it cannot be used as an allowance there.
+pub(crate) fn normalize_path_id(mut app: AllowedApp, ids_are_paths: bool) -> Option<AllowedApp> {
+    if looks_like_path(app.id.trim()) {
+        if !ids_are_paths {
+            return None;
+        }
+        app.id = app.id.replace('/', "\\");
+    }
+    Some(app)
+}
+
+/// The shortcuts offered in Settings. Same choices as the Swift app's `HotKeyPreset`, with
+/// ⌥ mapped to Alt on Windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HotKeyPreset {
+    #[default]
+    CtrlOptT,
+    CtrlOptK,
+    OptBacktick,
+    CtrlOptSpace,
+}
+
+impl HotKeyPreset {
+    pub const ALL: [Self; 4] = [
+        Self::CtrlOptT,
+        Self::CtrlOptK,
+        Self::OptBacktick,
+        Self::CtrlOptSpace,
+    ];
+
+    pub fn hotkey(self) -> HotKey {
+        let ctrl_alt = Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let (key, modifiers) = match self {
+            Self::CtrlOptT => (Key::Letter('T'), ctrl_alt),
+            Self::CtrlOptK => (Key::Letter('K'), ctrl_alt),
+            Self::OptBacktick => (
+                Key::Grave,
+                Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            ),
+            Self::CtrlOptSpace => (Key::Space, ctrl_alt),
+        };
+        HotKey { key, modifiers }
+    }
+
+    /// "⌃⌥T" on macOS, "Ctrl+Alt+T" elsewhere.
+    pub fn title(self) -> String {
+        if cfg!(target_os = "macos") {
+            match self {
+                Self::CtrlOptT => "⌃⌥T",
+                Self::CtrlOptK => "⌃⌥K",
+                Self::OptBacktick => "⌥`",
+                Self::CtrlOptSpace => "⌃⌥Space",
+            }
+            .into()
+        } else {
+            self.hotkey().to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(id: &str, label: &str) -> AllowedApp {
+        AllowedApp {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn round_trips_and_defaults() {
+        let dir = std::env::temp_dir().join(format!("tweakie-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        assert_eq!(Settings::load(&path), Settings::default());
+        let s = Settings {
+            agent: Some(AgentChoice::AnthropicApi),
+            model: ModelConfig {
+                base_url: Some("https://api.example.com/v1".into()),
+                model: Some("deepseek-chat".into()),
+                supports_images: false,
+            },
+            hotkey: HotKeyPreset::OptBacktick,
+            record_activity: true,
+            record_notice_shown: true,
+            allowed_apps: vec![
+                named("com.bank.app", "Bank"),
+                named("com.apple.mail", "Mail"),
+            ],
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
+        assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
+        assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
+        assert!(raw.contains(r#""allowedApps""#), "{raw}");
+        assert!(!raw.contains("deniedApps"), "{raw}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_without_model_fields_still_load() {
+        let settings: Settings = serde_json::from_str(r#"{"agent":"anthropic-api"}"#).unwrap();
+        assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+        assert_eq!(settings.model, ModelConfig::default());
+        assert!(!settings.record_activity);
+        assert!(!settings.record_notice_shown);
+        assert!(settings.allowed_apps.is_empty());
+    }
+
+    #[test]
+    fn old_denied_apps_never_become_allowances() {
+        let strings: Settings =
+            serde_json::from_str(r#"{"deniedApps":["Mail","com.bank.app"]}"#).unwrap();
+        let entries: Settings =
+            serde_json::from_str(r#"{"deniedApps":[{"id":"com.bank.app","label":"Bank"}]}"#)
+                .unwrap();
+        assert!(strings.allowed_apps.is_empty());
+        assert!(entries.allowed_apps.is_empty());
+    }
+
+    #[test]
+    fn malformed_grants_do_not_reset_the_other_settings() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"agent":"anthropic-api","hotkey":"ctrlOptK","allowedApps":[{"label":"Mail"},{"id":42,"label":"Bank"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+        assert_eq!(settings.hotkey, HotKeyPreset::CtrlOptK);
+        assert!(clean_allowed_apps(settings.allowed_apps).is_empty());
+    }
+
+    #[test]
+    fn a_loaded_allow_list_drops_invalid_entries_and_duplicates() {
+        let cleaned = clean_allowed_apps(vec![
+            named(" ", "Blank"),
+            named(" Café ", " First "),
+            named("CAFÉ", "Duplicate"),
+            named("com.bank.app", " "),
+        ]);
+        assert_eq!(
+            cleaned,
+            [
+                named("Café", "First"),
+                named("com.bank.app", "com.bank.app")
+            ]
+        );
+    }
+
+    #[test]
+    fn loaded_excessive_grants_fail_closed() {
+        let long = "x".repeat(MAX_ALLOWED_APP_CHARS + 1);
+        assert!(clean_allowed_apps(vec![named(&long, "Too long")]).is_empty());
+        let apps = (0..=MAX_ALLOWED_APPS)
+            .map(|i| named(&format!("com.example.app-{i}"), "App"))
+            .collect();
+        assert_eq!(clean_allowed_apps(apps).len(), MAX_ALLOWED_APPS);
+    }
+
+    #[test]
+    fn a_path_id_is_normalized_for_the_platform() {
+        let mac = normalize_path_id(
+            named("/Applications/Mail.app/Contents/MacOS/Mail", "Mail"),
+            false,
+        );
+        assert!(mac.is_none(), "a path is not a macOS bundle id");
+        let folded = normalize_path_id(named("C:/Apps/bank.exe", "Bank"), true).unwrap();
+        assert_eq!(folded.id, "C:\\Apps\\bank.exe");
+        let backslash = normalize_path_id(named("C:\\Apps\\bank.exe", "Bank"), true).unwrap();
+        assert_eq!(backslash.id, "C:\\Apps\\bank.exe");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn slash_and_backslash_forms_of_one_path_collapse_on_windows() {
+        let cleaned = clean_allowed_apps(vec![
+            named("C:/Apps/bank.exe", "Bank"),
+            named("C:\\Apps\\bank.exe", "Bank"),
+        ]);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].id, "C:\\Apps\\bank.exe");
+    }
+
+    #[test]
+    fn an_entry_with_only_an_id_loads_with_the_id_as_its_label() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"allowedApps":[{"id":"com.bank.app"}]}"#).unwrap();
+        assert_eq!(
+            clean_allowed_apps(settings.allowed_apps),
+            [named("com.bank.app", "com.bank.app")]
+        );
+    }
+
+    #[test]
+    fn presets_map_to_driver_hotkeys() {
+        assert_eq!(
+            HotKeyPreset::CtrlOptSpace.hotkey().to_string(),
+            "Ctrl+Alt+Space"
+        );
+        assert_eq!(HotKeyPreset::OptBacktick.hotkey().to_string(), "Alt+`");
+    }
+}

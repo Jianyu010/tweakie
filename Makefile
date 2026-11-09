@@ -1,7 +1,7 @@
 # `make check` is the full gate and is exactly what CI runs (ADR-0001).
 # It runs the Linux-runnable checks (the Python helper-script tests and the Rust layer and facade
-# check). Rust is linted and tested on its own runner job (`rust.yml`), which skips tweakie-app;
-# `make check-mac` runs everything on a Mac, where tweakie-app builds.
+# check). Rust is linted and tested on its own runner job (`rust.yml`), which skips the ui crate;
+# `make check-mac` runs everything on a Mac, where the ui crate builds.
 
 .DEFAULT_GOAL := check
 .PHONY: check scripts-test layers usecases rust check-mac bundle hygiene
@@ -13,7 +13,7 @@ layers: ## Rust crates depend only downward, components are one `api` facade (no
 	python3 scripts/ci_layers.py
 usecases: ## The use-case tree is valid and its index current (`--write` regenerates it)
 	python3 scripts/ci_usecases.py
-rust: ## What rust.yml runs, plus tweakie-app: fmt, clippy -D warnings, tests
+rust: ## What rust.yml runs, plus the ui crate: fmt, clippy -D warnings, tests
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	cargo test --workspace --locked

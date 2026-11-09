@@ -1,0 +1,221 @@
+//! Windows implementation of [`driver::OsDriver`] (issue #5).
+//!
+//! Implemented today: the focused app and cursor, UI Automation selection, browser URL and the
+//! UI tree, Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`), Credential
+//! Manager secrets (`credential`), and the Recorder's `watch_input`/`capture_pause` (`input`,
+//! `pause`). `perform` and `request_permission` still return [`DriverError::Unsupported`]; the
+//! comments below name the Windows API to start from.
+//!
+//! Any thread may call any method. UI Automation runs on its own COM worker thread, WinRT is
+//! initialized per capture call, and the process switches to per-monitor DPI awareness v2 once.
+//! Capture never changes the user's state: no clipboard writes, no synthetic input, no focus
+//! changes.
+//!
+//! The crate is empty on other platforms, so the workspace builds everywhere. Check it from
+//! macOS or Linux with `cargo check -p driver-windows --target x86_64-pc-windows-msvc`.
+#![cfg(windows)]
+
+mod browser;
+mod credential;
+mod hotkey;
+mod input;
+mod pause;
+mod process;
+mod proxy;
+mod screen;
+mod screenshot;
+mod uia;
+
+use std::sync::Arc;
+
+use driver::{
+    CapturePolicy, CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
+    InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform,
+    Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, WatchId,
+};
+
+#[derive(Debug)]
+pub struct WindowsDriver {
+    hotkeys: hotkey::Manager,
+    uia: Arc<uia::Uia>,
+    /// A second UI Automation client only for click hit-tests: a slow app clicked during
+    /// recording cannot block the ask flow's worker or consume its abandoned-worker budget.
+    hit_test: Arc<uia::Uia>,
+    input: input::Manager,
+    policy: CapturePolicy,
+}
+
+impl Default for WindowsDriver {
+    fn default() -> Self {
+        screen::init_dpi();
+        Self {
+            hotkeys: hotkey::Manager::default(),
+            uia: Arc::new(uia::Uia::new()),
+            hit_test: Arc::new(uia::Uia::new()),
+            input: input::Manager::default(),
+            policy: CapturePolicy::default(),
+        }
+    }
+}
+
+impl WindowsDriver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn todo(operation: &'static str) -> DriverError {
+    DriverError::unsupported(operation, Platform::Windows)
+}
+
+impl OsDriver for WindowsDriver {
+    fn platform(&self) -> Platform {
+        Platform::Windows
+    }
+
+    // Windows has no Accessibility/Screen Recording toggles like macOS. Report Granted for
+    // what works without consent, and Denied only for a real block (e.g. Graphics Capture
+    // disabled by policy), so capture_context skips it and shows a note.
+    fn permissions(&self) -> Vec<PermissionStatus> {
+        Vec::new()
+    }
+
+    // Open the matching Settings page with `ms-settings:` URIs (ShellExecuteW) if one exists.
+    fn request_permission(&self, _permission: Permission) -> Result<()> {
+        Err(todo("request_permission"))
+    }
+
+    fn focused_app(&self) -> Result<FocusedApp> {
+        process::focused_app()
+    }
+
+    fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
+        // UI Automation only reads the element focused right now, so bind the read to the app
+        // that was checked: the worker drops the selection when the element belongs to another
+        // process. Without a pid there is nothing to bind to, so no selection.
+        match app {
+            Some(app) => match app.pid {
+                Some(pid) => self.uia.selected_text(Some(pid)),
+                None => Ok(None),
+            },
+            None => self.uia.selected_text(None),
+        }
+    }
+
+    fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>> {
+        let Some(pid) = app.pid else {
+            return Ok(None);
+        };
+        let exe = browser::exe_name(app).or_else(|| process::exe_name(pid));
+        let Some(exe) = exe else {
+            return Ok(None);
+        };
+        if !browser::is_browser(&exe) {
+            return Ok(None);
+        }
+        let Some(window) = process::window_for_process(pid) else {
+            return Ok(None);
+        };
+        self.uia.browser_url(window.0 as isize)
+    }
+
+    fn cursor(&self) -> Result<CursorPosition> {
+        screen::cursor()
+    }
+
+    fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
+        screenshot::screenshot(request, &self.policy)
+    }
+
+    fn set_allowed_apps(&self, apps: Vec<String>) {
+        self.policy.set(apps);
+    }
+
+    fn capture_policy(&self) -> CapturePolicy {
+        self.policy.clone()
+    }
+
+    fn running_apps(&self) -> Result<Vec<driver::RunningApp>> {
+        Ok(process::running_apps())
+    }
+
+    fn displays(&self) -> Result<Vec<driver::DisplayId>> {
+        screen::displays()
+    }
+
+    // UIA from the foreground window's element (ElementFromHandle), then the ControlView's direct
+    // children per node; UIA control types map to UiRole. Runs on the shared MTA worker, so every
+    // caller thread may use it.
+    fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
+        // Resolve and check the window once; reading that same window afterwards means a focus
+        // change cannot swap in an excluded app's tree.
+        let Some(window) = process::ui_tree_window(&self.policy)? else {
+            return Ok(UiNode::default());
+        };
+        self.uia.ui_tree(*request, window.0 as isize)
+    }
+
+    // SendInput for mouse and keyboard (KEYEVENTF_UNICODE for TypeText). Not needed for the
+    // v0 ask flow; can stay unsupported until the action ladder (issue #17).
+    fn perform(&self, _action: &InputAction) -> Result<()> {
+        Err(todo("perform"))
+    }
+
+    // RegisterHotKey on a hidden message-only window owned by a driver thread that pumps
+    // GetMessageW; WM_HOTKEY -> on_press(). ERROR_HOTKEY_ALREADY_REGISTERED ->
+    // DriverError::HotKeyTaken. Default chord is Ctrl+Alt+T (v0 uses ⌃⌥T).
+    fn register_hotkey(&self, hotkey: HotKey, on_press: HotKeyCallback) -> Result<HotKeyId> {
+        self.hotkeys.register(hotkey, on_press)
+    }
+
+    // UnregisterHotKey on the same thread that registered it (post a message to it).
+    fn unregister_hotkey(&self, id: HotKeyId) -> Result<()> {
+        self.hotkeys.unregister(id)
+    }
+
+    fn secret_get(&self, account: &str) -> Result<Option<String>> {
+        credential::get(account)
+    }
+
+    fn secret_set(&self, account: &str, value: &str) -> Result<()> {
+        credential::set(account, value)
+    }
+
+    fn secret_delete(&self, account: &str) -> Result<()> {
+        credential::delete(account)
+    }
+
+    // WH_MOUSE_LL on its own message-loop thread; raw points go to a worker that names the
+    // element under a click through UI Automation. Keys are never seen. Injected events are
+    // forwarded: they may be the user's on-screen keyboard, automation or remote desktop; when
+    // `perform` lands (#17) it must suppress Tweakie's own synthetic events.
+    fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
+        self.input.watch(on_event, self.hit_test.clone())
+    }
+
+    // Posts WM_QUIT to that thread, which unhooks and exits.
+    fn unwatch_input(&self, id: WatchId) -> Result<()> {
+        self.input.unwatch(id)
+    }
+
+    // The current session's lock state from WTS; Windows has no Secure Input equivalent.
+    fn capture_pause(&self) -> Result<Option<PauseReason>> {
+        pause::pause()
+    }
+
+    // WinHttpGetIEProxyConfigForCurrentUser: the manual proxy of Internet Options.
+    fn system_proxy(&self) -> Result<SystemProxy> {
+        proxy::system_proxy()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<WindowsDriver>();
+    }
+}

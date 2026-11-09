@@ -10,10 +10,10 @@ and current; put depth in `docs/`.
 into context for your agent. Press a global hotkey anywhere and ask a question; Tweakie captures
 what you were looking at (the frontmost app, window title, browser URL, selected text, cursor
 position and a screenshot) and streams an answer from the connected agent in a floating panel. Tweakie owns context; agent
-providers own the thinking (`tweakie-agent-bridge/src/api/provider.rs`).
+providers own the thinking (`model-call/src/api/provider.rs`).
 
-The product idea and roadmap are `docs/idea.md`. The code is one Rust workspace (`crates/`,
-macOS and Windows): the cross-platform core and a Tauri tray app (`tweakie-app`). It follows the
+The product idea and roadmap are `docs/idea.md`. The code is one Rust workspace (`src/`,
+macOS and Windows): the cross-platform core and a Tauri tray app (`ui`). It follows the
 layered architecture of `docs/specs/2026-10-22-layered-architecture.md` (§6.2 below): the ask
 flow works end to end, and the Hunter, Tweaker, Guard, inference and engines exist as facades
 that are not built yet. The Swift v0 was removed (ADR-0006); `git log -- Sources/` has it.
@@ -44,7 +44,7 @@ the ADRs and the specs say what is true now.
 | Task | Read |
 |---|---|
 | Anything | this file, `ARCHITECTURE.md` |
-| Rust code (`crates/`) | §6.2 below, `ARCHITECTURE.md` §1, `docs/specs/2026-10-22-layered-architecture.md` |
+| Rust code (`src/`) | §6.2 below, `ARCHITECTURE.md` §1, `docs/specs/2026-10-22-layered-architecture.md` |
 | A platform driver | `docs/windows-driver.md` |
 | Product intent ("why") | `docs/idea.md` |
 | A decision | `docs/adr/` (index in `adr/README.md`), `docs/adr/template.md` |
@@ -59,27 +59,27 @@ create it as specified here, or ask.
 If a task seems to require breaking one, **stop and ask**, or propose a superseding ADR. Each rule
 below is visible in the file named with it.
 
-1. **Only `tweakie-app` has UI, and the code below it is unit-tested.** Capture, providers and
-   storage run off-screen. (§6.2; `crates/tweakie-app`.)
+1. **Only `ui` has UI, and the code below it is unit-tested.** Capture, providers and
+   storage run off-screen. (§6.2; `src/ui`.)
 2. **Tweakie owns context; providers own the thinking.** A provider answers a question given a
-   `ContextPacket`; it never captures context itself (`tweakie-agent-bridge/src/api/provider.rs`).
+   `ContextPacket`; it never captures context itself (`model-call/src/api/provider.rs`).
 3. **API keys live in the OS secret store** (macOS Keychain, Windows Credential Manager), never in
-   a file or the repo. (`OsDriver::secret_get`, `tweakie-driver-macos/src/keychain.rs`.)
+   a file or the repo. (`OsDriver::secret_get`, `driver-macos/src/keychain.rs`.)
 4. **Screenshots are never saved in history.** Only the question, the answer and a text description
-   of the context are kept. (`tweakie-store/src/history.rs`, `README.md`.)
+   of the context are kept. (`media-manager/src/history.rs`, `README.md`.)
 5. **Capture stays on the device**, and a screenshot never includes Tweakie's own windows.
-   (`docs/idea.md` principle 4; `tweakie-driver-macos/src/screen.rs`.)
+   (`docs/idea.md` principle 4; `driver-macos/src/screen.rs`.)
 6. **Attention up to the hotkey is captured before any Tweakie UI appears**, so the frontmost app
    is still the one the user was looking at: from the in-memory rolling buffer when the user has it
    on (ADR-0003), else on demand. A short tail after the question is submitted may be added, never
    including Tweakie's windows. The buffer and its tails are never written to disk.
-   (`ask` in `tweakie-app/src/main.rs`; `tweakie-recorder/src/api.rs`.)
+   (`ask` in `ui/src/main.rs`; `recorder/src/api.rs`.)
 7. **The Claude Code provider is read-only**: only `WebSearch`/`WebFetch`, no file or command
    tools, no user settings, no session persistence.
-   (`tweakie-agent-bridge/src/backends/claude_code.rs`.)
+   (`model-call/src/backends/claude_code.rs`.)
 8. **A missing permission degrades, never fails.** Capture records the reason in
-   `ContextPacket.capture_issues` and continues. (`tweakie-tools/src/sensors.rs`.)
-9. **macOS 14+.** (`crates/tweakie-app/tauri.conf.json`.)
+   `ContextPacket.capture_issues` and continues. (`protocols/src/sensors.rs`.)
+9. **macOS 14+.** (`src/ui/tauri.conf.json`.)
 
 ## 5. Repo map
 
@@ -87,18 +87,18 @@ below is visible in the file named with it.
 AGENTS.md            this file (CLAUDE.md is a byte-identical copy)
 ARCHITECTURE.md      the components and the ask flow, as built today
 Makefile             make check = exactly what CI runs
-Cargo.toml           Rust workspace: members crates/*, shared versions and lints
+Cargo.toml           Rust workspace: members src/*, shared versions and lints
 LABELING.md          the binding issue/PR label standard
 .editorconfig        editor defaults (4 spaces; 2 for yml/json/md/toml)
 .gitignore           build output, Python caches
-crates/              Rust workspace, one crate per box of the layered design (§6.2):
-  L0 tweakie-contracts (boundary types), tweakie-common (utilities)
-  L1 tweakie-driver (+ -macos, -windows), tweakie-guard, tweakie-store
-  L2 tweakie-recorder, tweakie-tools, tweakie-inference, tweakie-engines
-  L3 tweakie-hunter, tweakie-agent-bridge, tweakie-tweaker
-  L4 tweakie-runtime
-  L5 tweakie-app (Tauri tray app, ui/), tweakie-probe (prints what the driver captures),
-     tweakie-usecase (runs the use cases under usecases/)
+src/              Rust workspace, one crate per box of the layered design (§6.2):
+  L0 contracts (boundary types), common (utilities)
+  L1 driver (+ -macos, -windows), guard, media-manager
+  L2 recorder, protocols, inference, engines
+  L3 probe, model-call, tweaker
+  L4 ambient-rt
+  L5 ui (Tauri tray app, ui/), probe-cli (prints what the driver captures),
+     usecase (runs the use cases under usecases/)
 docs/
   idea.md            product idea and roadmap
   adr/               decision records — index in adr/README.md
@@ -120,49 +120,49 @@ scripts/             bundle-app.sh; ci_*.py (labels, hygiene, gate, merger, laye
   `Tweakie.app` with the Tauri CLI and copies it to `/Applications` (`README.md`).
 - Create a self-signed code-signing certificate named `Tweakie Dev` to keep permission grants
   across rebuilds; `bundle-app.sh` uses it and falls back to ad-hoc signing (`README.md`).
-- Add a provider by implementing `AgentProvider` in `tweakie-agent-bridge`, then wire it into
-  `AgentChoice` and the Settings UI (`crates/tweakie-app/ui/settings.js`). Keep new tools
+- Add a provider by implementing `AgentProvider` in `model-call`, then wire it into
+  `AgentChoice` and the Settings UI (`src/ui/ui/settings.js`). Keep new tools
   read-only until acting is designed (`docs/idea.md` principle 5, ADR-0004).
 
-### 6.2 The Rust workspace (`crates/`)
+### 6.2 The Rust workspace (`src/`)
 
 The layout and its rules come from `docs/specs/2026-10-22-layered-architecture.md` (§2–§6, §9);
 `ARCHITECTURE.md` §1 says what each crate holds today. `make check` enforces the first two rules.
 
-- **Downward only.** Layers: L0 `contracts`, `common` · L1 `driver*`, `guard`, `store` · L2
-  `recorder`, `tools`, `inference`, `engines` · L3 `hunter`, `agent-bridge`, `tweaker` · L4
-  `runtime` · L5 `app`, `probe`, `mcp-server` (all prefixed `tweakie-`). A crate depends only on
+- **Downward only.** Layers: L0 `contracts`, `common` · L1 `driver*`, `guard`, `media-manager` ·
+  L2 `recorder`, `protocols`, `inference`, `engines` · L3 `probe`, `model-call`, `tweaker` · L4
+  `ambient-rt` · L5 `ui`, `probe-cli`, `usecase`, `mcp-server`. A crate depends only on
   crates in lower layers, never on one beside or above it, in every dependency table (dev and build
-  included). The only same-layer edges: `contracts` → `common`, `driver-*` → `driver`, `tool-*` →
-  `tools`. `hunter` never depends on `engines`: hunting is read-only by construction.
-  (`scripts/ci_layers.py`, `make layers`.)
+  included). The only same-layer edges: `contracts` → `common`, `driver-*` → `driver`,
+  `protocols-*` → `protocols`. `probe` never depends on `engines`: probing is read-only by
+  construction. (`scripts/ci_layers.py`, `make layers`.)
 - **One facade per component.** A crate in L1–L4 other than the driver crates has `pub mod api;`
   as the only public item of `src/lib.rs`; `api` re-exports what other crates may use, and
   everything else is private or `pub(crate)`. Callers import `tweakie_<crate>::api::…`.
   (`make layers`.)
-- **Put code where it belongs.** A type that crosses crates goes in `tweakie-contracts`: a plain
-  serde value, no logic. A domain-free utility goes in `tweakie-common`, and only once two crates
-  need it. OS calls go through `OsDriver` (`tweakie-driver`, one implementation per platform,
-  `docs/windows-driver.md`). Read-only context gathering is a hunt tool in `tweakie-tools`;
-  anything that changes the user's screen is an engine in `tweakie-engines`, behind Guard
-  (ADR-0004), never in `hunter` or `tools`. One-shot model calls go in `tweakie-inference`;
-  talking to the agent backend goes in `tweakie-agent-bridge`; orchestration and the wiring of
-  concrete types go in `tweakie-runtime`; UI goes only in `tweakie-app`.
+- **Put code where it belongs.** A type that crosses crates goes in `contracts`: a plain
+  serde value, no logic. A domain-free utility goes in `common`, and only once two crates
+  need it. OS calls go through `OsDriver` (`driver`, one implementation per platform,
+  `docs/windows-driver.md`). Read-only context gathering is a hunt tool in `protocols`;
+  anything that changes the user's screen is an engine in `engines`, behind Guard
+  (ADR-0004), never in `hunter` or `tools`. One-shot model calls go in `inference`;
+  talking to the agent backend goes in `model-call`; orchestration and the wiring of
+  concrete types go in `ambient-rt`; UI goes only in `ui`.
 - **Ports, not siblings.** An L3 component reaches L2 only through the traits in its `ports` module,
-  which the runtime injects; it never names a concrete L2 type. Only `tweakie-runtime` and the app
+  which the runtime injects; it never names a concrete L2 type. Only `ambient-rt` and the app
   binary know concrete types. A component never calls a sibling: it returns a value or emits an
   event, and the runtime routes it.
-- **Errors are notes.** Return what you have plus `tweakie_contracts::Issue`s; a hard failure is a
+- **Errors are notes.** Return what you have plus `contracts::Issue`s; a hard failure is a
   bug. A method that is not built returns `Issue::unsupported("<crate>.<method>")`, never made-up
   data. Facade calls take a `Budget`, and a `Cancel` when they can run long.
 - **Facades waiting to be built**: `guard`, `recorder`, `inference`, `engines`, `hunter`,
   `tweaker`. Build behind the facade. Changing a facade signature or a contract type changes a
   boundary: update the spec in the same PR.
-- **A new crate**: `crates/tweakie-<name>`, a row in `[workspace.dependencies]` (`Cargo.toml`),
+- **A new crate**: `src/<name>`, a row in `[workspace.dependencies]` (`Cargo.toml`),
   its layer in `LAYERS` (`scripts/ci_layers.py`), an `api` facade if it is a component, and a row
   in `ARCHITECTURE.md` §1.
-- Edition 2024, workspace lints, `-D warnings` in CI. Run the app with `cargo run -p tweakie-app`
-  and check a driver with `cargo run -p tweakie-probe`. CI does not build `tweakie-app` for
+- Edition 2024, workspace lints, `-D warnings` in CI. Run the app with `cargo run -p ui`
+  and check a driver with `cargo run -p probe-cli`. CI does not build `ui` for
   Linux or macOS (§9), so `make check-mac` (which runs `make rust`) on a Mac is the only full
   build.
 
@@ -170,11 +170,11 @@ The layout and its rules come from `docs/specs/2026-10-22-layered-architecture.m
 
 - `cargo test --workspace` for the Rust crates (in `make rust`); unit tests sit beside the code in
   `#[cfg(test)] mod tests`, and an L3 component is tested through fake ports. The live Claude Code
-  test: `TWEAKIE_LIVE=1 cargo test -p tweakie-agent-bridge live`.
+  test: `TWEAKIE_LIVE=1 cargo test -p model-call live`.
 - `python3 -m pytest -q scripts/tests` for the CI helper scripts (Linux).
 - **Use cases** (`usecases/`, spec `docs/specs/2026-10-23-use-cases.md`): end-to-end runs of the
   real flow, nightly to biweekly. `make check` validates the tree (`scripts/ci_usecases.py`); a
-  Mac runs them: `cargo run -p tweakie-usecase -- run --tier nightly`. A new feature adds or
+  Mac runs them: `cargo run -p usecase -- run --tier nightly`. A new feature adds or
   updates a case. #81 is the pinned pointer to the tree and never closes.
 - A bug fix starts with a failing test.
 
@@ -185,12 +185,12 @@ make check        # the full gate, exactly what CI runs (Linux; the scripts test
 make scripts-test # pytest for scripts/
 make layers       # Rust crates depend only downward; components are one `api` facade
 make rust         # cargo fmt --check, clippy -D warnings, cargo test --workspace
-make check-mac    # check + rust (Mac only, where tweakie-app builds; run before opening a PR)
+make check-mac    # check + rust (Mac only, where ui builds; run before opening a PR)
 make bundle       # ./scripts/bundle-app.sh -> target/release/bundle/macos/Tweakie.app
 make hygiene      # PR rules for the current branch's PR (needs gh)
 ```
 
-`make check` passes on the Linux runner; the full Rust build, with `tweakie-app`, is checked by
+`make check` passes on the Linux runner; the full Rust build, with `ui`, is checked by
 `make check-mac` on a Mac (ADR-0001).
 
 ## 9. CI — what runs and how to fix a failure
@@ -206,10 +206,10 @@ comes from the author (§10, ADR-0005).
 
 - `ci.yml` — on PRs (drafts skipped) and pushes to `main`, one `check` job running `make check`
   (the scripts tests and the layer and facade check).
-- `rust.yml` — on PRs (drafts skipped) and pushes that touch `Cargo.*` or `crates/**`:
-  `cargo fmt --check`, clippy with `-D warnings` and `cargo test` on Linux (without `tweakie-app`,
+- `rust.yml` — on PRs (drafts skipped) and pushes that touch `Cargo.*` or `src/**`:
+  `cargo fmt --check`, clippy with `-D warnings` and `cargo test` on Linux (without `ui`,
   which needs GTK there), and clippy for the Windows and macOS targets (type-check only;
-  `tweakie-app` only for Windows).
+  `ui` only for Windows).
 - `hygiene.yml` — PR rules (`scripts/ci_hygiene.py`): a linked issue, a Conventional Commit
   title, and no closing keyword on a protected issue (`.github/protected-issues.txt` on the base,
   e.g. #81; a PR's copy can only add to it, and a missing or broken list fails).
@@ -281,8 +281,8 @@ comes from the author (§10, ADR-0005).
   because a non-draft PR merges by itself once tier 1 and the AI review pass (ADR-0002, ADR-0005).
   Add the `pr/hold` label to stop the merger.
 - Platform evidence before ready (ADR-0005): `make check-mac` on a Mac when the PR touches
-  `crates/tweakie-driver-macos` or `crates/tweakie-app`; the `tweakie-probe` output
-  from Windows in the PR body when it touches `crates/tweakie-driver-windows`; neither otherwise.
+  `src/driver-macos` or `src/ui`; the `probe-cli` output
+  from Windows in the PR body when it touches `src/driver-windows`; neither otherwise.
   Without the platform, say "not run" in the PR and ask a maintainer, who runs it or adds `ready`.
 - `ready` is a maintainer's deliberate override of the AI review, never the default; agents never
   add it.
@@ -306,8 +306,8 @@ comes from the author (§10, ADR-0005).
 | layer | L0–L5 of the layered design; a crate depends only on lower layers |
 | facade | a component crate's `api` module, its only public surface |
 | port | a trait in an L3 component's `ports` module, through which the runtime injects L2 pieces |
-| contract type | a boundary value in `tweakie-contracts` (`Issue`, `Budget`, `Evidence`, `ActionRequest`, …) |
-| issue (Rust) | `tweakie_contracts::Issue`: why part of a result is missing |
+| contract type | a boundary value in `contracts` (`Issue`, `Budget`, `Evidence`, `ActionRequest`, …) |
+| issue (Rust) | `contracts::Issue`: why part of a result is missing |
 | Hunter / Tweaker | the L3 components that gather context (read-only) and act on screen (behind Guard) |
 
 ## 12. Open questions — ask, don't guess

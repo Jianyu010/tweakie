@@ -1,0 +1,10 @@
+[package]
+name = "driver"
+description = "The OS-driver interface: one trait, one implementation per platform."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

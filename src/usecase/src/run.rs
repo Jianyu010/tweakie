@@ -1,0 +1,736 @@
+//! Running one attempt of a case (spec §6.2): fixtures copied to a temp directory, apps opened and
+//! brought forward through a [`Host`], the Recorder running through the OS driver, and at `ask`
+//! exactly what the hotkey does (`snapshot` → `capture_context` → `attach_attention`), then the
+//! agent and the judge. No keystrokes, no tray UI.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ambient_rt::api::{HuntInput, Lane, attach_attention, hunt};
+use common::Cancel;
+use contracts::{AttentionClip, ContextBundle, ContextPacket};
+use driver::{OsDriver, PauseReason};
+use media_manager::api::EvidenceCache;
+use model_call::api::{AgentOutput, AgentProvider, AskRequest};
+use probe::api::EvidenceCachePort;
+use recorder::api::Recorder;
+
+use crate::expect;
+use crate::judge;
+use crate::report::{Attempt, Metrics};
+use crate::tree::{Case, Step};
+
+/// How far back an ask reads the recent-activity buffer: all of it, as the app does.
+const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
+/// How long a step waits for its app to come to the front.
+const FRONT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The apps and the event loop: macOS's `open` and AppleScript in the binary, a fake in tests.
+pub trait Host {
+    /// Opens `file` in `app` and brings it to the front.
+    fn open(&self, app: &str, file: &Path) -> Result<(), String>;
+    /// Brings a running app to the front.
+    fn front(&self, app: &str) -> Result<(), String>;
+    /// Closes the documents of `app` at `file`, nothing else of the app. An error is a note on
+    /// the attempt, never a hang: macOS asks once for Automation permission before an app can be
+    /// told to close a document, and an unanswered prompt must not stall the run.
+    fn close(&self, app: &str, file: &Path) -> Result<(), String>;
+    /// Waits `for_` while the main run loop turns, so workspace focus changes register.
+    fn pump(&self, for_: Duration);
+}
+
+/// The agent that answers and the one that judges; `None` means the run stops before them.
+pub struct Agents {
+    pub answer: Option<Arc<dyn AgentProvider>>,
+    pub judge: Option<Arc<dyn AgentProvider>>,
+}
+
+pub fn attempt(
+    case: &Case,
+    repeat: u32,
+    driver: &Arc<dyn OsDriver>,
+    host: &dyn Host,
+    agents: &Agents,
+    runtime: &tokio::runtime::Runtime,
+) -> Attempt {
+    // One wall limit for the whole attempt (spec §5): steps, answer and judge share it.
+    let deadline = Instant::now() + Duration::from_secs_f64(case.file.budget_minutes * 60.0);
+    // A locked screen or a password prompt is the machine's state, not the case's: nothing can
+    // come to the front, and the Recorder rightly records nothing (ADR-0003).
+    if let Some(why) = held(driver.as_ref()) {
+        return failed(
+            repeat,
+            &format!("BLOCKED ({why})"),
+            None::<String>,
+            Metrics::default(),
+        );
+    }
+    if case.file.setup.allow.is_empty()
+        || case.file.setup.allow.iter().any(|id| id.trim().is_empty())
+    {
+        return failed(
+            repeat,
+            "FAIL",
+            Some("setup.allow must list non-blank stable app ids this case may capture".into()),
+            Metrics::default(),
+        );
+    }
+    driver.set_allowed_apps(case.file.setup.allow.clone());
+    // A neutral name: the path shows up in the captured context (the document path, window
+    // titles), and naming the case there would hint at the answer.
+    static ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let workdir = std::env::temp_dir().join(format!("files-{}-{n}", std::process::id()));
+    let recorder = case.file.setup.recent_activity.then(|| {
+        let r = Recorder::new(driver.clone());
+        r.start();
+        r
+    });
+    let mut opened: Vec<(String, PathBuf)> = Vec::new();
+    let result = steps(
+        case,
+        driver,
+        host,
+        &workdir,
+        &mut opened,
+        recorder.as_ref(),
+        deadline,
+    );
+    if let Some(r) = &recorder {
+        r.stop();
+    }
+    let mut notes = Vec::new();
+    for (app, file) in &opened {
+        if let Err(e) = host.close(app, file) {
+            notes.push(format!("could not close the {app} document: {e}"));
+        }
+    }
+    if let Err(e) = std::fs::remove_dir_all(&workdir) {
+        notes.push(format!(
+            "left the fixture copies at {} ({e})",
+            workdir.display()
+        ));
+    }
+    // The screen locked mid-case: blocked, not failed.
+    let locked = if result.is_err() {
+        held(driver.as_ref())
+    } else {
+        None
+    };
+    if let Some(why) = locked {
+        let mut blocked = failed(
+            repeat,
+            &format!("BLOCKED ({why})"),
+            result.err(),
+            Metrics::default(),
+        );
+        blocked.notes = notes;
+        return blocked;
+    }
+    let done = judge_and_check(case, repeat, result, agents, runtime, deadline);
+    with_cleanup_notes(done, notes)
+}
+
+/// Appends the attempt's cleanup notes to the ones its run produced (the hunt's issues, for
+/// example), instead of replacing them (#186 F2).
+fn with_cleanup_notes(mut attempt: Attempt, notes: Vec<String>) -> Attempt {
+    attempt.notes.extend(notes);
+    attempt
+}
+
+fn judge_and_check(
+    case: &Case,
+    repeat: u32,
+    result: Result<(ContextPacket, Metrics), String>,
+    agents: &Agents,
+    runtime: &tokio::runtime::Runtime,
+    deadline: Instant,
+) -> Attempt {
+    let (packet, mut metrics) = match result {
+        Ok(done) => done,
+        Err(reason) => return failed(repeat, "FAIL", reason, Metrics::default()),
+    };
+
+    let checks = expect::evaluate(&case.file.expect, &packet);
+    if let Some(bad) = checks.iter().find(|c| !c.passed()) {
+        let reason = format!("expect.{} failed", bad.check);
+        return Attempt {
+            expect: checks,
+            ..failed(repeat, "FAIL", reason, metrics)
+        };
+    }
+    let Some(provider) = &agents.answer else {
+        let verdict = if case.file.judge.is_some() {
+            "BLOCKED (no agent)"
+        } else {
+            "PASS"
+        };
+        return Attempt {
+            expect: checks,
+            ..failed(repeat, verdict, None::<String>, metrics)
+        };
+    };
+
+    let question = case.question().unwrap_or_default().to_owned();
+    let left = || deadline.saturating_duration_since(Instant::now());
+    // The same hunt the app runs on submit (#4, slice D/G): the packet captured above is the
+    // seed and the screen rung, the Quick lane sets the budget, and the assembler fits it. What
+    // the case's judge reads is therefore the production pipeline, not a v0 packet.
+    let cache = Arc::new(EvidenceCache::new());
+    let cache_session = cache.session();
+    let hunted = hunt(
+        HuntInput {
+            packet: &packet,
+            clip: Arc::new(AttentionClip::default()),
+            question: &question,
+            lane: Lane::Quick,
+            supports_images: provider.supports_images(),
+            recording: false,
+            cache_session,
+            previous: None,
+        },
+        cache,
+        Cancel::default(),
+    );
+    let hunt_notes: Vec<String> = hunted
+        .issues
+        .iter()
+        .map(|issue| format!("hunt: {}", issue.message))
+        .collect();
+    let asked = runtime.block_on(ask(provider.as_ref(), &question, hunted.bundle, left()));
+    let (first, answer, total, usage) = match asked {
+        Ok(done) => done,
+        Err(e) => {
+            let mut attempt = Attempt {
+                expect: checks,
+                ..failed(repeat, "FAIL", format!("agent: {e}"), metrics)
+            };
+            attempt.notes = hunt_notes;
+            return attempt;
+        }
+    };
+    metrics.first_token_seconds = first.map(|d| d.as_secs_f64());
+    metrics.answer_seconds = Some(total.as_secs_f64());
+    if let Some((input, output)) = usage {
+        metrics.input_tokens = Some(input);
+        metrics.output_tokens = Some(output);
+    }
+
+    let Some(rubric) = &case.file.judge else {
+        return Attempt {
+            repeat,
+            verdict: "PASS".into(),
+            reason: None,
+            expect: checks,
+            judge: None,
+            answer: Some(answer),
+            metrics,
+            notes: hunt_notes,
+        };
+    };
+    let Some(judge_agent) = &agents.judge else {
+        let mut attempt = Attempt {
+            expect: checks,
+            answer: Some(answer),
+            ..failed(repeat, "BLOCKED (judge)", None::<String>, metrics)
+        };
+        attempt.notes = hunt_notes;
+        return attempt;
+    };
+    let prompt = judge::prompt(rubric, &question, &answer);
+    let graded = runtime
+        .block_on(ask(
+            judge_agent.as_ref(),
+            &prompt,
+            ContextBundle::default(),
+            left(),
+        ))
+        .and_then(|(_, reply, _, _)| judge::parse(&reply));
+    match graded {
+        Ok(score) => {
+            let failed_why = judge::failure(&score, rubric);
+            Attempt {
+                repeat,
+                verdict: if failed_why.is_none() { "PASS" } else { "FAIL" }.into(),
+                reason: failed_why,
+                expect: checks,
+                judge: Some(score),
+                answer: Some(answer),
+                metrics,
+                notes: hunt_notes,
+            }
+        }
+        Err(e) => {
+            let mut attempt = Attempt {
+                expect: checks,
+                answer: Some(answer),
+                ..failed(repeat, "FAIL", format!("judge: {e}"), metrics)
+            };
+            attempt.notes = hunt_notes;
+            attempt
+        }
+    }
+}
+
+/// Why this machine cannot run a case right now, if it can't.
+fn held(driver: &dyn OsDriver) -> Option<&'static str> {
+    match driver.capture_pause() {
+        Ok(Some(PauseReason::ScreenLocked)) => Some("screen locked"),
+        Ok(Some(PauseReason::SecureInput)) => Some("a password field is active"),
+        _ => None,
+    }
+}
+
+fn failed(
+    repeat: u32,
+    verdict: &str,
+    reason: impl Into<Option<String>>,
+    metrics: Metrics,
+) -> Attempt {
+    Attempt {
+        repeat,
+        verdict: verdict.into(),
+        reason: reason.into(),
+        expect: Vec::new(),
+        judge: None,
+        answer: None,
+        metrics,
+        notes: Vec::new(),
+    }
+}
+
+/// Runs the steps up to and including `ask`'s capture; returns the context the ask built.
+fn steps(
+    case: &Case,
+    driver: &Arc<dyn OsDriver>,
+    host: &dyn Host,
+    workdir: &Path,
+    opened: &mut Vec<(String, PathBuf)>,
+    recorder: Option<&Recorder>,
+    deadline: Instant,
+) -> Result<(ContextPacket, Metrics), String> {
+    std::fs::create_dir_all(workdir).map_err(|e| format!("temp dir: {e}"))?;
+    // The work directory's name already carries the process and attempt numbers; reuse it so a
+    // copy's name is unique without another argument.
+    let tag = workdir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let budget = case.file.budget_minutes;
+    for (i, step) in case.file.steps.iter().enumerate() {
+        // The steps share the attempt's wall limit with the answer and the judge.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("the {budget} min budget ran out at step {}", i + 1));
+        }
+        match step {
+            Step::Open { app, file } => {
+                let source = case.dir.join(file);
+                let name = source.file_name().ok_or("fixture has no file name")?;
+                // One directory per step, so two fixtures with the same name never collide; the
+                // copy's name is unique to this attempt, so a window title that names it can only
+                // be the copy, never the user's own file of the same name.
+                let dir = workdir.join(format!("{}", i + 1));
+                std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
+                let copy = dir.join(copy_name(name, &tag, i));
+                std::fs::copy(&source, &copy).map_err(|e| format!("copy {file}: {e}"))?;
+                host.open(app, &copy)?;
+                opened.push((app.clone(), copy));
+                wait_front(driver, host, app)?;
+            }
+            Step::Front(app) => {
+                host.front(app)?;
+                wait_front(driver, host, app)?;
+            }
+            Step::Wait(seconds) => host.pump(Duration::from_secs_f64(*seconds).min(left)),
+            Step::Ask(_) => {
+                let started = Instant::now();
+                let clip = recorder.map(|r| r.snapshot(ATTENTION_WINDOW));
+                let mut packet = protocols::api::capture_context(driver.as_ref());
+                if let Some(clip) = &clip {
+                    attach_attention(&mut packet, clip);
+                }
+                let metrics = Metrics {
+                    capture_seconds: Some(started.elapsed().as_secs_f64()),
+                    earlier_screens: Some(packet.earlier_frames.len()),
+                    clip_frames: clip.as_ref().map(|c| c.frames.len()),
+                    ..Default::default()
+                };
+                return Ok((packet, metrics));
+            }
+        }
+    }
+    Err("the case has no `ask` step".into())
+}
+
+/// The copy's name: the fixture's stem plus the run's tag and the step, same extension. Unique
+/// across a run, so a window title that names it can only be the copy, not the user's own file.
+fn copy_name(name: &std::ffi::OsStr, tag: &str, step: usize) -> std::ffi::OsString {
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    format!("{stem}-{tag}-{}{extension}", step + 1).into()
+}
+
+fn wait_front(driver: &Arc<dyn OsDriver>, host: &dyn Host, app: &str) -> Result<(), String> {
+    let started = Instant::now();
+    let mut last_ask: Option<Instant> = None;
+    // Why the last `front` ask failed, if it did. A match on the app name alone is not proof
+    // that the launched copy is front — the user's own window of the same app can be.
+    let mut last_error = None;
+    loop {
+        // Ask on the cadence even when the app already matches, so the window the host launched
+        // — not just any window of the app — is the one brought forward.
+        if last_ask.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            last_ask = Some(Instant::now());
+            last_error = host.front(app).err();
+        }
+        if last_error.is_none()
+            && driver
+                .focused_app()
+                .ok()
+                .is_some_and(|focused| front_is(app, &focused))
+        {
+            return Ok(());
+        }
+        if started.elapsed() > FRONT_TIMEOUT {
+            return Err(last_error.unwrap_or_else(|| format!("{app} did not come to the front")));
+        }
+        host.pump(Duration::from_millis(100));
+    }
+}
+
+/// Whether the frontmost app is `app`: its display name (macOS and Windows), its executable's
+/// stem, or its full path. Windows cases name the executable (`notepad.exe`) while the driver
+/// reports the version resource's name ("Notepad").
+fn front_is(app: &str, focused: &driver::FocusedApp) -> bool {
+    // Both separators, because the case tree is checked on Linux too, where `Path` treats only
+    // `/` as one and a Windows path's "file name" is the whole string.
+    fn key(s: &str) -> String {
+        let lower = s.trim().to_lowercase();
+        let file = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        file.strip_suffix(".exe").unwrap_or(file).to_owned()
+    }
+    let wanted = key(app);
+    if wanted.is_empty() {
+        return false;
+    }
+    focused.name.as_deref().is_some_and(|n| key(n) == wanted)
+        || focused.id.as_deref().is_some_and(|id| key(id) == wanted)
+}
+
+/// Sends one question with `bundle`; returns time to first text, the whole answer, total time,
+/// and the token usage the backend reported, if it did.
+pub(crate) async fn ask(
+    provider: &dyn AgentProvider,
+    question: &str,
+    bundle: ContextBundle,
+    limit: Duration,
+) -> Result<(Option<Duration>, String, Duration, Option<(u64, u64)>), String> {
+    ask_request(
+        provider,
+        AskRequest {
+            question: question.to_owned(),
+            bundle,
+            history: Vec::new(),
+        },
+        limit,
+    )
+    .await
+}
+
+/// Sends a fully built request (the evaluation's two-turn runs keep the earlier turns and the
+/// previous bundle's question on it). Same collection and limit as [`ask`].
+pub(crate) async fn ask_request(
+    provider: &dyn AgentProvider,
+    request: AskRequest,
+    limit: Duration,
+) -> Result<(Option<Duration>, String, Duration, Option<(u64, u64)>), String> {
+    let started = Instant::now();
+    let collect = async {
+        let mut stream = provider.ask(request);
+        let mut first = None;
+        let mut text = String::new();
+        let mut usage = None;
+        while let Some(item) = stream.next().await {
+            match item.map_err(|e| e.to_string())? {
+                AgentOutput::Text(chunk) => {
+                    first.get_or_insert_with(|| started.elapsed());
+                    text += &chunk;
+                }
+                AgentOutput::Status(_) => {}
+                AgentOutput::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => usage = Some((input_tokens, output_tokens)),
+            }
+        }
+        Ok::<_, String>((first, text, usage))
+    };
+    let (first, text, usage) = tokio::time::timeout(limit, collect)
+        .await
+        .map_err(|_| format!("no full answer within {} s", limit.as_secs()))??;
+    if text.trim().is_empty() {
+        return Err("the answer was empty".into());
+    }
+    Ok((first, text, started.elapsed(), usage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use driver::*;
+    use std::ffi::{OsStr, OsString};
+    use std::sync::Mutex;
+
+    #[test]
+    fn cleanup_notes_keep_the_hunts_notes() {
+        let mut attempt = failed(1, "FAIL", "nothing".to_string(), Metrics::default());
+        attempt.notes.push("hunt: dropped the screen".into());
+        let attempt = with_cleanup_notes(attempt, vec!["could not close the document".into()]);
+        assert_eq!(
+            attempt.notes,
+            ["hunt: dropped the screen", "could not close the document"]
+        );
+    }
+
+    #[test]
+    fn a_copy_gets_a_unique_name_and_keeps_its_extension() {
+        assert_eq!(
+            copy_name(OsStr::new("relation.txt"), "files-7-3", 0),
+            OsString::from("relation-files-7-3-1.txt")
+        );
+        assert_eq!(
+            copy_name(OsStr::new("README"), "files-0-0", 1),
+            OsString::from("README-files-0-0-2")
+        );
+    }
+
+    /// A screen where `open`/`front` change the frontmost app, as macOS would.
+    #[derive(Default)]
+    struct FakeMac {
+        front: Mutex<String>,
+        opened: Mutex<Vec<String>>,
+        closed: Mutex<Vec<String>>,
+    }
+
+    impl Host for FakeMac {
+        fn open(&self, app: &str, file: &Path) -> std::result::Result<(), String> {
+            assert!(file.is_file(), "opens the copy");
+            self.opened.lock().unwrap().push(app.into());
+            *self.front.lock().unwrap() = app.into();
+            Ok(())
+        }
+        fn front(&self, app: &str) -> std::result::Result<(), String> {
+            *self.front.lock().unwrap() = app.into();
+            Ok(())
+        }
+        fn close(&self, app: &str, _: &Path) -> std::result::Result<(), String> {
+            self.closed.lock().unwrap().push(app.into());
+            Ok(())
+        }
+        fn pump(&self, for_: Duration) {
+            std::thread::sleep(for_);
+        }
+    }
+
+    struct FakeDriver(Arc<FakeMac>, bool, CapturePolicy);
+
+    impl OsDriver for FakeDriver {
+        fn platform(&self) -> Platform {
+            Platform::MacOs
+        }
+        fn set_allowed_apps(&self, apps: Vec<String>) {
+            self.2.set(apps);
+        }
+        fn capture_policy(&self) -> CapturePolicy {
+            self.2.clone()
+        }
+        fn permissions(&self) -> Vec<PermissionStatus> {
+            vec![]
+        }
+        fn request_permission(&self, _: Permission) -> Result<()> {
+            Ok(())
+        }
+        fn focused_app(&self) -> Result<FocusedApp> {
+            let app = self.0.front.lock().unwrap().clone();
+            Ok(FocusedApp {
+                window_title: Some(format!("{app} window")),
+                name: Some(app.clone()),
+                id: Some(format!("com.apple.{app}")),
+                pid: Some(7),
+                ..Default::default()
+            })
+        }
+        fn selected_text(&self, _: Option<&FocusedApp>) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn browser_url(&self, _: &FocusedApp) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn cursor(&self) -> Result<CursorPosition> {
+            Ok(CursorPosition {
+                display: DisplayId(1),
+                x: 0.5,
+                y: 0.5,
+            })
+        }
+        fn screenshot(&self, _: &ScreenshotRequest) -> Result<Screenshot> {
+            let app = self.0.front.lock().unwrap().clone();
+            Ok(Screenshot {
+                jpeg: app.into_bytes(),
+                width: 1,
+                height: 1,
+                display: DisplayId(1),
+                cursor_crop: None,
+            })
+        }
+        fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
+            Err(DriverError::unsupported("ui_tree", Platform::MacOs))
+        }
+        fn perform(&self, _: &InputAction) -> Result<()> {
+            Ok(())
+        }
+        fn register_hotkey(&self, _: HotKey, _: HotKeyCallback) -> Result<HotKeyId> {
+            Ok(HotKeyId(1))
+        }
+        fn unregister_hotkey(&self, _: HotKeyId) -> Result<()> {
+            Ok(())
+        }
+        fn secret_get(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn secret_set(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn secret_delete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn capture_pause(&self) -> Result<Option<PauseReason>> {
+            Ok(self.1.then_some(PauseReason::ScreenLocked))
+        }
+        fn watch_input(&self, _: InputEventCallback) -> Result<WatchId> {
+            Ok(WatchId(1))
+        }
+    }
+
+    #[test]
+    fn before_switch_passes_its_deterministic_checks_without_an_agent() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+        let case = crate::tree::load(&root)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id() == "recent-activity/before-switch")
+            .unwrap();
+        let mac = Arc::new(FakeMac::default());
+        let policy = CapturePolicy::default();
+        policy.set(vec![
+            "com.apple.textedit".into(),
+            "com.apple.preview".into(),
+        ]);
+        let driver: Arc<dyn OsDriver> = Arc::new(FakeDriver(mac.clone(), false, policy));
+        let agents = Agents {
+            answer: None,
+            judge: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let a = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
+        assert!(
+            a.expect.iter().all(|c| c.passed()) && !a.expect.is_empty(),
+            "{:#?}",
+            a.expect
+        );
+        assert_eq!(
+            a.verdict, "BLOCKED (no agent)",
+            "it has a judge, which needs an agent"
+        );
+        // One or two: the switch to Preview has an earlier screen only when the recorder's tick
+        // caught a TextEdit frame first, which depends on timing. The case's own checks (at
+        // least one, and the newest shows Preview) passed above.
+        assert!(
+            matches!(a.metrics.earlier_screens, Some(1 | 2)),
+            "{:?}",
+            a.metrics.earlier_screens
+        );
+        assert_eq!(*mac.opened.lock().unwrap(), ["TextEdit", "Preview"]);
+        assert_eq!(
+            *mac.closed.lock().unwrap(),
+            ["TextEdit", "Preview"],
+            "only what it opened"
+        );
+    }
+
+    #[test]
+    fn an_app_matches_by_name_or_executable() {
+        let focused = |name: Option<&str>, id: Option<&str>| driver::FocusedApp {
+            name: name.map(str::to_owned),
+            id: id.map(str::to_owned),
+            ..Default::default()
+        };
+        let notepad = focused(Some("Notepad"), Some(r"C:\Windows\System32\notepad.exe"));
+        assert!(front_is("Notepad", &notepad));
+        assert!(front_is("notepad.exe", &notepad));
+        assert!(front_is(r"C:\Windows\System32\NOTEPAD.EXE", &notepad));
+        let edge = focused(Some("Microsoft Edge"), Some(r"C:\Edge\msedge.exe"));
+        assert!(front_is("Microsoft Edge", &edge));
+        assert!(front_is("msedge.exe", &edge));
+        assert!(front_is("C:/Edge/MSEDGE.EXE", &edge));
+        assert!(!front_is("chrome.exe", &edge));
+        assert!(!front_is("", &edge));
+    }
+
+    #[test]
+    fn a_case_without_a_usable_allowlist_fails_before_opening_anything() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+        for allow in [vec![], vec!["  ".into()]] {
+            let mut case = crate::tree::load(&root)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id() == "recent-activity/before-switch")
+                .unwrap();
+            case.file.setup.allow = allow;
+            let mac = Arc::new(FakeMac::default());
+            let driver: Arc<dyn OsDriver> =
+                Arc::new(FakeDriver(mac.clone(), false, CapturePolicy::default()));
+            let agents = Agents {
+                answer: None,
+                judge: None,
+            };
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let attempt = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
+            assert_eq!(attempt.verdict, "FAIL");
+            assert!(
+                attempt
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("setup.allow"))
+            );
+            assert!(mac.opened.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_locked_screen_blocks_the_case_instead_of_failing_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../usecases");
+        let case = crate::tree::load(&root)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id() == "read-screen/picture-subject")
+            .unwrap();
+        let mac = Arc::new(FakeMac::default());
+        let driver: Arc<dyn OsDriver> =
+            Arc::new(FakeDriver(mac.clone(), true, CapturePolicy::default()));
+        let agents = Agents {
+            answer: None,
+            judge: None,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let a = attempt(&case, 1, &driver, mac.as_ref(), &agents, &rt);
+        assert_eq!(a.verdict, "BLOCKED (screen locked)");
+        assert!(mac.opened.lock().unwrap().is_empty(), "nothing is opened");
+    }
+}

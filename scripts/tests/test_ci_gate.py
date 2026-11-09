@@ -108,7 +108,7 @@ class FakeGitHub(GitHub):
             "author_association": "OWNER",
             **(pull or {}),
         }
-        self.paths = ["crates/x/src/lib.rs"]
+        self.paths = ["src/x/src/lib.rs"]
         self.review_list: list[dict[str, Any]] = [dict(REVIEW)]
         self.review_run_list: list[dict[str, Any]] = [dict(REVIEW_RUN)]
         self.review_job_of: dict[int, list[dict[str, Any]]] = {11: [dict(REVIEW_JOB)]}

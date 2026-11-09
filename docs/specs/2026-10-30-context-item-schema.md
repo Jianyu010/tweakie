@@ -1,9 +1,9 @@
 # Context items: tier, provenance, trust and redaction
 
-- Status: Proposed (issue #170, slices A–G); implemented in `tweakie-contracts::evidence`,
-  `tweakie_hunter::api::{v0_bundle, assemble}`, the Hunter's ladder plan, executor, assembler and
-  `expand`, `tweakie_store::evidence_cache`, the runtime's hunt and cross-turn diff,
-  `tweakie-agent-bridge`'s renderer and prompt, and the evaluation's three compiled modes (#12, #4).
+- Status: Proposed (issue #170, slices A–G); implemented in `contracts::evidence`,
+  `probe::api::{v0_bundle, assemble}`, the Hunter's ladder plan, executor, assembler and
+  `expand`, `media_manager::evidence_cache`, the runtime's hunt and cross-turn diff,
+  `model-call`'s renderer and prompt, and the evaluation's three compiled modes (#12, #4).
 - Date: 2026-10-30 (evaluation §10 added 2026-11-02)
 - Decisions: #170 (M3 design), `2026-10-22-layered-architecture.md` §6 rule 10
 - Implements: #12 and #4's compiler slices A–G.
@@ -175,7 +175,7 @@ budget too small for every image drops the oldest screens before the one the ask
 return tail arrives
 after the hunt and is set on `ContextBundle::return_tail`, rendered above as its own block. Every
 item carries the time it was captured — an earlier screen the frame's own time, not the moment the
-bundle was built. `tweakie_hunter::api::v0_bundle` still builds a complete bundle without a
+bundle was built. `probe::api::v0_bundle` still builds a complete bundle without a
 Hunter (the use-case runner and tests).
 
 ## 6. Serialization

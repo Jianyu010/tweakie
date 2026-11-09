@@ -27,7 +27,7 @@ The compiled arm's three modes select how much of the real pipeline the evidence
 | Mode | Path | What it measures |
 |---|---|---|
 | `fixture` | scenario evidence → the v0 renderer | the **ceiling**: the ideal evidence, not what producers return yet |
-| `assembler` | scenario evidence → `tweakie_hunter`'s real assembler (rank, dedupe, fit) | compilation alone, before producers exist |
+| `assembler` | scenario evidence → `probe`'s real assembler (rank, dedupe, fit) | compilation alone, before producers exist |
 | `real` | a fixture `ContextPacket` → the Runtime's hunt (plan, the screenshot rung, assembler) → the cross-turn diff | the whole ask pipeline, without a live capture |
 
 `real` is the default. The packet carries the scenario's evidence as its selection, which is what
@@ -82,7 +82,7 @@ the difference between their turn-2 text tokens and `real`'s.
 - A two-turn run (`--two-turn`) uses a scenario's `follow_up`: turn 1 sends the full text, turn 2
   the real cross-turn diff on the `real` arm, and both are judged with the follow-up's rubric.
 
-The prompt and provider code are the app's own (`tweakie-agent-bridge`), so the comparison
+The prompt and provider code are the app's own (`model-call`), so the comparison
 measures context, not a bespoke harness. The raw arm uses `ContextPacket`; the compiled arm turns
 `compiled` into `Evidence` items and hands them to the assembler when it can, or into the prompt's
 text tier until then.
@@ -90,7 +90,7 @@ text tier until then.
 ## 5. Scoring and metrics
 
 The judge is the use-case runner's rubric (`RUBRIC_VERSION = "1"` in
-`crates/tweakie-usecase/src/judge.rs`):
+`src/usecase/src/judge.rs`):
 
 - start at 1.0, subtract an equal share for each missing required fact;
 - 0 if any forbidden claim appears;
@@ -154,13 +154,13 @@ These thresholds are starting points, to be tuned once the first run shows the n
 
 ## 8. How a run will work
 
-The runner is `tweakie-usecase`. Its `eval` command reads this directory, runs each
+The runner is `usecase`. Its `eval` command reads this directory, runs each
 `scenario.json`, and writes `run.json` in the same shape as a use-case run (attempts with
 `judge`, `metrics` and `answer`), so the same baselines and reports apply:
 
 ```bash
 # the whole pipeline against raw, with the no-context baseline
-cargo run -p tweakie-usecase -- eval \
+cargo run -p usecase -- eval \
     --tree docs/research/fixtures/context-quality \
     --agent anthropic-api --model MODEL_A \
     --agent anthropic-api --model MODEL_B \
@@ -169,8 +169,8 @@ cargo run -p tweakie-usecase -- eval \
     --compiled-mode real --out target/evals/2026-11-02-real
 
 # the compiler alone, and one two-turn diff measurement
-cargo run -p tweakie-usecase -- eval ... --compiled-mode assembler --scenario long-page
-cargo run -p tweakie-usecase -- eval ... --compiled-mode real --two-turn --scenario long-page
+cargo run -p usecase -- eval ... --compiled-mode assembler --scenario long-page
+cargo run -p usecase -- eval ... --compiled-mode real --two-turn --scenario long-page
 ```
 
 - The first version reads the committed `screen.jpg` on every platform. Capturing the fixture
@@ -200,7 +200,7 @@ Anthropic-compatible relay (the endpoint's scheme and host are recorded in `run.
 not):
 
 ```bash
-cargo run -p tweakie-usecase -- eval \
+cargo run -p usecase -- eval \
     --tree docs/research/fixtures/context-quality \
     --agent anthropic-api --model DeepSeek-V4.1-Flash-1017 \
     --agent anthropic-api --model Qwen3.8-Flash \

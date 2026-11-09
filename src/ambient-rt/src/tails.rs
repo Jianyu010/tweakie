@@ -1,0 +1,557 @@
+//! Tails (ADR-0003): the grace after submit and the window the user goes back to.
+//!
+//! The Recorder owns capture; this module owns the timing the Runtime promises. A **return
+//! tail** is recorded when focus leaves Tweakie inside the grace and sent with this ask. A
+//! **post tail** is the first departure after a submit that stayed inside the grace, held for the
+//! next turn. Every wait is cancellable and the tail itself stops when focus comes back.
+
+use std::process;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use common::Cancel;
+use contracts::{AttentionTail, TailKind};
+use driver::OsDriver;
+use recorder::api::Recorder;
+
+/// How long the user has to leave Tweakie for a return tail.
+pub const GRACE: Duration = Duration::from_millis(750);
+/// How long a tail records after focus left.
+pub const TAIL_LENGTH: Duration = Duration::from_millis(1_500);
+/// How long a post-tail watcher waits for the first departure.
+pub const WATCH_LIMIT: Duration = Duration::from_secs(600);
+/// How often the Runtime checks focus during the grace and the first second of a post watch.
+const POLL: Duration = Duration::from_millis(50);
+/// After that, the post watcher backs off, but not so far that it misses a brief departure.
+const SLOW_POLL: Duration = Duration::from_millis(150);
+/// How long the post watcher keeps the fast poll before backing off.
+const FAST_WINDOW: Duration = Duration::from_secs(2);
+
+/// The Recorder operations tails need. The real [`Recorder`] implements it; tests use a fake.
+pub trait TailSource: Send + Sync {
+    fn is_recording(&self) -> bool;
+    fn tail(
+        &self,
+        kind: TailKind,
+        left_at: SystemTime,
+        length: Duration,
+        cancel: Cancel,
+    ) -> AttentionTail;
+}
+
+impl TailSource for Recorder {
+    fn is_recording(&self) -> bool {
+        Recorder::is_recording(self)
+    }
+
+    fn tail(
+        &self,
+        kind: TailKind,
+        left_at: SystemTime,
+        length: Duration,
+        cancel: Cancel,
+    ) -> AttentionTail {
+        Recorder::tail(self, kind, left_at, length, cancel)
+    }
+}
+
+/// The Runtime side of the tails. Cloneable; the app keeps one in its state.
+#[derive(Clone)]
+pub struct Tails {
+    driver: Arc<dyn OsDriver>,
+    recorder: Arc<dyn TailSource>,
+}
+
+impl Tails {
+    pub fn new(driver: Arc<dyn OsDriver>, recorder: Arc<dyn TailSource>) -> Self {
+        Self { driver, recorder }
+    }
+
+    /// The return tail for the ask being submitted: waits up to the grace for focus to leave
+    /// Tweakie, then records the tail. `None` when recording is off, the user stayed, or nothing
+    /// was captured. Blocks; call it on a blocking task.
+    pub fn settle_return(&self, cancel: Cancel) -> Option<AttentionTail> {
+        self.settle_return_with(GRACE, TAIL_LENGTH, POLL, cancel)
+    }
+
+    /// Arms the post-tail watcher for the next turn. The returned handle owns its own cancel
+    /// token: dropping it (or calling [`PostTail::cancel`]) stops the watch, and
+    /// [`PostTail::take`] removes a tail that has been captured. `None` when the watcher thread
+    /// cannot start, so the caller can report the missing tail instead of assuming one is armed.
+    pub fn start_post(&self) -> Option<PostTail> {
+        self.start_post_with(WATCH_LIMIT, TAIL_LENGTH, POLL)
+    }
+
+    fn start_post_with(
+        &self,
+        limit: Duration,
+        length: Duration,
+        poll: Duration,
+    ) -> Option<PostTail> {
+        let cancel = Cancel::default();
+        let slot = Arc::new(Mutex::new(None));
+        let tails = self.clone();
+        let stopped = cancel.clone();
+        let thread_cancel = cancel.clone();
+        let thread_slot = slot.clone();
+        let spawned = thread::Builder::new()
+            .name("tweakie-post-tail".into())
+            .spawn(move || {
+                if let Some(tail) = tails.post_with(limit, length, poll, thread_cancel)
+                    && !stopped.is_cancelled()
+                    && let Ok(mut slot) = thread_slot.lock()
+                {
+                    *slot = Some(tail);
+                }
+            });
+        spawned.ok().map(|_| PostTail { cancel, slot })
+    }
+
+    fn settle_return_with(
+        &self,
+        grace: Duration,
+        length: Duration,
+        poll: Duration,
+        cancel: Cancel,
+    ) -> Option<AttentionTail> {
+        if !self.recorder.is_recording() {
+            return None;
+        }
+        let left_at = wait_for_leave_with(
+            || self.driver.focused_app().ok().and_then(|app| app.pid),
+            process::id(),
+            grace,
+            poll,
+            poll,
+            grace,
+            &cancel,
+        )?;
+        useful(
+            self.recorder
+                .tail(TailKind::Return, left_at, length, cancel),
+        )
+    }
+
+    fn post_with(
+        &self,
+        limit: Duration,
+        length: Duration,
+        poll: Duration,
+        cancel: Cancel,
+    ) -> Option<AttentionTail> {
+        if !self.recorder.is_recording() {
+            return None;
+        }
+        let left_at = wait_for_leave_with(
+            || self.driver.focused_app().ok().and_then(|app| app.pid),
+            process::id(),
+            limit,
+            poll,
+            SLOW_POLL,
+            FAST_WINDOW,
+            &cancel,
+        )?;
+        let stopped = cancel.clone();
+        let tail = useful(self.recorder.tail(TailKind::Post, left_at, length, cancel));
+        if stopped.is_cancelled() { None } else { tail }
+    }
+}
+
+/// A post-tail watcher in flight. Cancelled on drop.
+pub struct PostTail {
+    cancel: Cancel,
+    slot: Arc<Mutex<Option<AttentionTail>>>,
+}
+
+impl PostTail {
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// The tail, once focus has left and its 1.5 s have been recorded.
+    pub fn take(&self) -> Option<AttentionTail> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+}
+
+impl Drop for PostTail {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// A tail with no window, events or frames is not worth sending.
+fn useful(tail: AttentionTail) -> Option<AttentionTail> {
+    (tail.returned_to.is_some() || !tail.frames.is_empty() || !tail.events.is_empty())
+        .then_some(tail)
+}
+
+/// Waits until `focus` reports a pid other than `own`, then returns the moment it was seen.
+/// Polls every `fast` for `fast_for`, then every `slow`, so a long post watch costs little.
+/// `None` on cancel or after `limit`. A pid the driver cannot read (`None`) is not a departure:
+/// it would otherwise start a tail on a driver that is simply failing.
+fn wait_for_leave_with(
+    mut focus: impl FnMut() -> Option<u32>,
+    own: u32,
+    limit: Duration,
+    fast: Duration,
+    slow: Duration,
+    fast_for: Duration,
+    cancel: &Cancel,
+) -> Option<SystemTime> {
+    let started = Instant::now();
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if focus().is_some_and(|pid| pid != own) {
+            return Some(SystemTime::now());
+        }
+        if started.elapsed() >= limit {
+            return None;
+        }
+        let poll = if started.elapsed() < fast_for {
+            fast
+        } else {
+            slow
+        };
+        let left = limit.saturating_sub(started.elapsed());
+        thread::sleep(poll.min(left));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use contracts::{FocusTarget, Issue};
+    use driver::*;
+
+    use super::*;
+
+    #[test]
+    fn waits_for_a_departure_and_respects_cancel() {
+        let own = 7;
+        let mut pids = [Some(own), Some(own), Some(9)].into_iter();
+        let cancel = Cancel::default();
+        assert!(
+            wait_for_leave_with(
+                || pids.next().unwrap_or(Some(9)),
+                own,
+                Duration::from_secs(1),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+                &cancel
+            )
+            .is_some()
+        );
+
+        let cancel = Cancel::default();
+        cancel.cancel();
+        assert!(
+            wait_for_leave_with(
+                || Some(own),
+                own,
+                Duration::from_secs(1),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_secs(1),
+                &cancel
+            )
+            .is_none(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_focus_is_not_a_departure() {
+        let cancel = Cancel::default();
+        assert!(
+            wait_for_leave_with(
+                || None,
+                7,
+                Duration::from_millis(30),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(30),
+                &cancel
+            )
+            .is_none()
+        );
+    }
+
+    struct FakeFocus {
+        pid: AtomicU32,
+        app: String,
+    }
+
+    impl FakeFocus {
+        fn new(pid: u32) -> Self {
+            Self {
+                pid: AtomicU32::new(pid),
+                app: "Xcode".into(),
+            }
+        }
+    }
+
+    impl OsDriver for FakeFocus {
+        fn platform(&self) -> Platform {
+            Platform::Other
+        }
+        fn permissions(&self) -> Vec<PermissionStatus> {
+            Vec::new()
+        }
+        fn request_permission(&self, _: Permission) -> Result<()> {
+            Err(DriverError::unsupported(
+                "request_permission",
+                Platform::Other,
+            ))
+        }
+        fn focused_app(&self) -> Result<FocusedApp> {
+            Ok(FocusedApp {
+                name: Some(self.app.clone()),
+                pid: Some(self.pid.load(Ordering::Relaxed)),
+                ..Default::default()
+            })
+        }
+        fn selected_text(&self, _: Option<&FocusedApp>) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn browser_url(&self, _: &FocusedApp) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn cursor(&self) -> Result<CursorPosition> {
+            Err(DriverError::unsupported("cursor", Platform::Other))
+        }
+        fn screenshot(&self, _: &ScreenshotRequest) -> Result<Screenshot> {
+            Err(DriverError::unsupported("screenshot", Platform::Other))
+        }
+        fn ui_tree(&self, _: &UiTreeRequest) -> Result<UiNode> {
+            Err(DriverError::unsupported("ui_tree", Platform::Other))
+        }
+        fn perform(&self, _: &InputAction) -> Result<()> {
+            Err(DriverError::unsupported("perform", Platform::Other))
+        }
+        fn register_hotkey(&self, _: HotKey, _: HotKeyCallback) -> Result<HotKeyId> {
+            Err(DriverError::unsupported("register_hotkey", Platform::Other))
+        }
+        fn unregister_hotkey(&self, _: HotKeyId) -> Result<()> {
+            Ok(())
+        }
+        fn secret_get(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn secret_set(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn secret_delete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FakeTails {
+        recording: bool,
+        calls: Mutex<Vec<TailKind>>,
+    }
+
+    impl TailSource for FakeTails {
+        fn is_recording(&self) -> bool {
+            self.recording
+        }
+
+        fn tail(
+            &self,
+            kind: TailKind,
+            left_at: SystemTime,
+            _: Duration,
+            _: Cancel,
+        ) -> AttentionTail {
+            self.calls.lock().unwrap().push(kind);
+            AttentionTail {
+                kind,
+                left_at,
+                returned_to: Some(FocusTarget {
+                    app: Some("Xcode".into()),
+                    window_title: Some("main.rs".into()),
+                    element: None,
+                }),
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues: Vec::<Issue>::new(),
+            }
+        }
+    }
+
+    struct Fixture {
+        driver: Arc<FakeFocus>,
+        tails: Arc<FakeTails>,
+        tails_api: Tails,
+        own: u32,
+    }
+
+    fn fixture(recording: bool) -> Fixture {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let source = Arc::new(FakeTails {
+            recording,
+            calls: Mutex::new(Vec::new()),
+        });
+        let tails = Tails::new(driver.clone(), source.clone());
+        Fixture {
+            driver,
+            tails: source,
+            tails_api: tails,
+            own,
+        }
+    }
+
+    #[test]
+    fn no_return_tail_when_recording_is_off() {
+        let f = fixture(false);
+        assert!(f.tails_api.settle_return(Cancel::default()).is_none());
+        assert!(f.tails.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_departure_inside_the_grace_yields_a_return_tail() {
+        let f = fixture(true);
+        let driver = f.driver.clone();
+        let own = f.own;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            driver.pid.store(own + 1, Ordering::Relaxed);
+        });
+        let tail = f
+            .tails_api
+            .settle_return_with(
+                Duration::from_millis(500),
+                Duration::from_millis(10),
+                Duration::from_millis(5),
+                Cancel::default(),
+            )
+            .expect("a tail");
+        assert_eq!(tail.kind, TailKind::Return);
+        assert_eq!(f.tails.calls.lock().unwrap().as_slice(), [TailKind::Return]);
+    }
+
+    #[test]
+    fn staying_in_tweakie_yields_no_tail() {
+        let f = fixture(true);
+        assert!(
+            f.tails_api
+                .settle_return_with(
+                    Duration::from_millis(60),
+                    Duration::from_millis(10),
+                    Duration::from_millis(5),
+                    Cancel::default()
+                )
+                .is_none()
+        );
+        assert!(f.tails.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_post_tail_is_kept_for_the_next_turn() {
+        let f = fixture(true);
+        let driver = f.driver.clone();
+        let own = f.own;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            driver.pid.store(own + 1, Ordering::Relaxed);
+        });
+        let post = f
+            .tails_api
+            .start_post_with(
+                Duration::from_millis(500),
+                Duration::from_millis(10),
+                Duration::from_millis(5),
+            )
+            .expect("the post watcher starts");
+        let start = Instant::now();
+        let mut got = None;
+        while got.is_none() && start.elapsed() < Duration::from_secs(1) {
+            got = post.take();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got.expect("a post tail").kind, TailKind::Post);
+        // `take` consumed it; a second call has nothing.
+        assert!(post.take().is_none());
+    }
+
+    struct SlowTail;
+
+    impl TailSource for SlowTail {
+        fn is_recording(&self) -> bool {
+            true
+        }
+
+        fn tail(
+            &self,
+            kind: TailKind,
+            left_at: SystemTime,
+            _: Duration,
+            _: Cancel,
+        ) -> AttentionTail {
+            std::thread::sleep(Duration::from_millis(50));
+            AttentionTail {
+                kind,
+                left_at,
+                returned_to: Some(FocusTarget {
+                    app: Some("Xcode".into()),
+                    window_title: None,
+                    element: None,
+                }),
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues: Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_post_watcher_keeps_nothing() {
+        let driver = Arc::new(FakeFocus::new(process::id() + 1));
+        let tails = Tails::new(driver, Arc::new(SlowTail));
+        let cancel = Cancel::default();
+        let token = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            token.cancel();
+        });
+        assert!(
+            tails
+                .post_with(
+                    Duration::from_secs(1),
+                    Duration::from_millis(10),
+                    Duration::from_millis(5),
+                    cancel
+                )
+                .is_none(),
+            "a tail recorded after cancel is dropped"
+        );
+    }
+
+    #[test]
+    fn wait_does_not_run_past_the_limit() {
+        let cancel = Cancel::default();
+        let started = Instant::now();
+        assert!(
+            wait_for_leave_with(
+                || Some(7),
+                7,
+                Duration::from_millis(40),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(40),
+                &cancel
+            )
+            .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}

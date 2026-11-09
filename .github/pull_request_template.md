@@ -7,8 +7,8 @@ Closes #<!-- issue number: issue first, PR next (AGENTS.md §10) -->
 ## Checklist
 
 - [ ] Platform evidence (ADR-0005; CI is Linux only): `make check-mac` passes on a Mac if this
-  touches `crates/tweakie-driver-macos` or `crates/tweakie-app`; `tweakie-probe`
-  output from Windows is below if it touches `crates/tweakie-driver-windows`; otherwise n/a.
+  touches `src/driver-macos` or `src/ui`; `probe-cli`
+  output from Windows is below if it touches `src/driver-windows`; otherwise n/a.
   Not run? Say so and ask a maintainer.
 - [ ] Docs updated in this PR where behavior changed: `README.md`, `ARCHITECTURE.md`, a status
   entry file in `docs/status/` (`AGENTS.md` §2; never §2 itself)

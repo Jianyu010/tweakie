@@ -30,13 +30,13 @@ maintainer sets it up once on the Mac that will run it.
 TWEAKIE_REPO=~/tweakie-nightly ~/tweakie-nightly/scripts/usecases-nightly.sh
 ```
 
-Results land in `~/Library/Logs/tweakie-usecases/<UTC time>/`: `run.json` (spec §6.3) and
+Results land in `~/Library/Logs/usecases/<UTC time>/`: `run.json` (spec §6.3) and
 `log.txt`. Exit status: 0 when no case failed, 1 when a case failed, 2 on a setup error.
 
 To check the harness without spending model calls:
 
 ```bash
-cargo run -p tweakie-usecase -- run --tier nightly --no-agent
+cargo run -p usecase -- run --tier nightly --no-agent
 ```
 
 ## Install the job
@@ -62,8 +62,8 @@ in place of `/Users/YOU`:
   </dict>
   <key>StartCalendarInterval</key>
   <dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>0</integer></dict>
-  <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/tweakie-usecases/launchd.log</string>
-  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/tweakie-usecases/launchd.log</string>
+  <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/usecases/launchd.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/usecases/launchd.log</string>
 </dict>
 </plist>
 ```

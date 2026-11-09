@@ -1,0 +1,16 @@
+[package]
+name = "probe"
+description = "L3 Hunter: attention, strategy, hunt and assembly into a context bundle (facade only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+contracts.workspace = true
+media-manager.workspace = true
+serde_json = "1"
+
+[lints]
+workspace = true

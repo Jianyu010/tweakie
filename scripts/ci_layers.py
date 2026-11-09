@@ -1,7 +1,7 @@
 """Layer and facade check for the Rust workspace (issues #53, #69; the layout is #50's, spec in
 docs/specs/2026-10-22-layered-architecture.md §2 and §6). Standard library only.
 
-Reads every ``crates/*/Cargo.toml`` directly (no cargo, so the Linux runner needs no Rust
+Reads every ``src/*/Cargo.toml`` directly (no cargo, so the Linux runner needs no Rust
 toolchain) and fails when a crate depends on another workspace crate that is not below it in
 ``LAYERS``. Every dependency kind counts: normal, dev, build and per-target. Also fails on a
 crate that has no layer, so a new crate must be placed before it can merge.
@@ -28,47 +28,47 @@ ROOT = Path(__file__).resolve().parent.parent
 # a lower layer, never on one beside or above it.
 LAYERS: dict[str, int] = {
     # L0 shared
-    "tweakie-contracts": 0,
-    "tweakie-common": 0,
+    "contracts": 0,
+    "common": 0,
     # L1 foundation
-    "tweakie-driver": 1,
-    "tweakie-driver-*": 1,
-    "tweakie-guard": 1,
-    "tweakie-store": 1,
+    "driver": 1,
+    "driver-*": 1,
+    "guard": 1,
+    "media-manager": 1,
     # L2 capabilities
-    "tweakie-recorder": 2,
-    "tweakie-tools": 2,
-    "tweakie-tool-*": 2,
-    "tweakie-inference": 2,
-    "tweakie-engines": 2,
+    "recorder": 2,
+    "protocols": 2,
+    "protocols-*": 2,
+    "inference": 2,
+    "engines": 2,
     # L3 components
-    "tweakie-hunter": 3,
-    "tweakie-agent-bridge": 3,
-    "tweakie-tweaker": 3,
+    "probe": 3,
+    "model-call": 3,
+    "tweaker": 3,
     # L4 runtime
-    "tweakie-runtime": 4,
+    "ambient-rt": 4,
     # L5 edges
-    "tweakie-app": 5,
-    "tweakie-probe": 5,
-    "tweakie-usecase": 5,
-    "tweakie-mcp-server": 5,
+    "ui": 5,
+    "probe-cli": 5,
+    "usecase": 5,
+    "mcp-server": 5,
 }
 
 # Same-layer edges the design allows: an implementation over the interface crate it plugs into,
 # and boundary types over the utilities they use.
 SAME_LAYER: set[tuple[str, str]] = {
-    ("tweakie-contracts", "tweakie-common"),
-    ("tweakie-driver-*", "tweakie-driver"),
-    ("tweakie-tool-*", "tweakie-tools"),
+    ("contracts", "common"),
+    ("driver-*", "driver"),
+    ("protocols-*", "protocols"),
 }
 
 # Downward but still forbidden: hunting is read-only by construction (spec §6 rule 6).
 FORBIDDEN: set[tuple[str, str]] = {
-    ("tweakie-hunter", "tweakie-engines"),
+    ("probe", "engines"),
 }
 
 # In L1–L4 but not facades: the OS-driver interface and its platform implementations.
-FACADE_EXEMPT = ("tweakie-driver", "tweakie-driver-*")
+FACADE_EXEMPT = ("driver", "driver-*")
 FACADE_LAYERS = range(1, 5)
 FACADE_ITEM = "pub mod api;"
 
@@ -199,7 +199,7 @@ def check(manifests: dict[str, dict]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--crates", type=Path, default=ROOT / "crates")
+    parser.add_argument("--crates", type=Path, default=ROOT / "src")
     args = parser.parse_args(argv)
     manifests = load_manifests(args.crates)
     if not manifests:
