@@ -12,7 +12,7 @@
 
 | # | 结论 | 影响 |
 |---|---|---|
-| B1 | **观察与组装是真的，行动是零。** Recorder、Hunter 的 Quick lane、Assembler、evidence cache、inference 都是实装且带测试的；`engines` / `tweaker` / `guard` 三个 crate 合计 190 行，全部返回 `Unsupported` / `NotDone` | ambient 的"通知 → 选项 → **行动**"第三个动词**没有落点**。原 P0–P4 排期缺一个前置阶段 |
+| B1 | **观察与组装是真的，行动是零。** Recorder、Hunter 的 Quick lane、Assembler、evidence cache、inference 都是实装且带测试的；`engines` / `tweaker` / `guard` 三个 crate 合计 226 行，全部返回 `Unsupported` / `NotDone` | ambient 的"通知 → 选项 → **行动**"第三个动词**没有落点**。原 P0–P4 排期缺一个前置阶段 |
 | B2 | **元素不可寻址。** `UiNode` 没有稳定 id、没有 native id、没有可用动作列表；`InputAction` 只有坐标点击与键鼠 | 无法表达"对第 3 段的那个按钮做 Invoke"。这是"能不能行动"的第一块地基，且它属于 driver，不属于新 crate |
 | B3 | **治理为空但边界已声明。** `Guard::check` 恒拒（这是对的：fail closed），`grants`/`budgets`/`confirm`/`audit` 是 1 行空文件；`ADR-0004` 仍是 Proposed | 任何写入能力上线前必须先有 Guard 实装，否则违反 ADR-0004 与 invariant 7 |
 | B4 | **ambient 领域完全不存在。** 没有 episode / signal / opportunity / intervention / proposal / task contract 任何类型；`Tier`/`Evidence`/`Trust`/`Provenance`/`Redaction` 已足够承载 ambient 的证据模型 | 领域层是从零新建，但**证据模型零成本复用** |

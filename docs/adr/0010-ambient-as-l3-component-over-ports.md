@@ -33,7 +33,7 @@ ambient 需要同时碰到：场景观察、工件读取、上下文编译、模
 | `ContextPort` | 按需编译有预算的上下文包 | `tweakie-hunter::hunt`（实装） |
 | `ModelPort` | 结构化一次性推理 | `tweakie-inference`（实装） |
 | `RulePort` | 确定性检测 | `tweakie-rules`（新） |
-| `SurfacePort` | 呈现/撤回干预 | `tweakie-app`（新） |
+| `SurfacePort` | 呈现/撤回干预 | `tweakie-app`（部分：有面板，无通知卡） |
 | `ActionPort` | **只产出 `ActionPlan`，不执行** | `tweakie-tweaker` 的 planner（空） |
 | `MemoryPort` | episode/task/audit/偏好 | `tweakie-store`（部分） |
 | `GuardPort` | 读授权预筛、动作可行性预筛 | `tweakie-guard`（空） |
@@ -49,7 +49,7 @@ ambient 需要同时碰到：场景观察、工件读取、上下文编译、模
 
 - ambient 的全部单测用 fake ports 完成，不需要屏幕、模型或 COM。这是 `AGENTS.md` §6.2 对 L3 组件的既有要求。
 - `make layers` 会自动挡住"ambient 依赖了具体 crate"这类错误，不需要 review 时靠人记。
-- **一个正面的副作用**：12 个 port 里 9 个今天就有底座（见上表），所以只读 + 通知那一段可以不等行动面；真正空的只有 `ActionPort` 与 `GuardPort`。
+- **一个正面的副作用**：12 个 port 里 10 个今天就有底座或可移植原型（4 实装 + 6 部分，见上表），所以只读 + 通知那一段可以不等行动面；真正空的只有 `ActionPort` 与 `GuardPort`。
 - 代价：12 个 trait 的样板代码，以及每个 port 一个适配器实现（适配器在 runtime，很薄）。
 - 代价：ambient 不能在需要时"顺手"读一下别的组件——它必须从端口拿，或者由 runtime 在构造时给它。
 - 边界细节：port 的 trait 定义在 `tweakie-ambient::ports`，其值类型放 `tweakie-contracts`，这样 Edge / Artifacts / Engines 可以实现或消费这些 port 而不依赖 ambient 的内部类型。

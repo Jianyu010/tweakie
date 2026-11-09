@@ -86,7 +86,7 @@ fn perform(&self, action: &InputAction) -> Result<()>;                   // 物�
 
 ## Consequences
 
-- `tweakie-driver` 的 trait 变更（L1 边界变更），Windows 与 macOS 实现都要扩；按 `AGENTS.md` §6.2，spec 需在同一 PR 更新。
+- `tweakie-driver` 的 trait 变更（L1 边界变更）：新方法先带默认 `Unsupported` 实现。Windows 在 P-1 实现 UIA/MSAA；macOS 在 P-1 只补 `Unsupported` 占位，AX 实现留到后续阶段（本 ADR 记录这一例外）。按 `AGENTS.md` §6.2，spec 需在同一 PR 更新。
 - `UiRef` / `NativeId` / `UiAction` / `UiSnapshot` 进 `tweakie-contracts`；`IssueKind` 加三态。
 - `tweakie-probe` 需要能打印每个元素的 id、native_id、actions、window——这是 P-1 的可验证产物。
 - 现有 `ui_tree` 的实现（`driver-windows/src/uia.rs`，631 行）可以复用树遍历，缺的是"给元素加身份 + 调 pattern"，不是"从零写 UIA"。

@@ -12,11 +12,11 @@
 | # | 文件 | 回答的问题 | 读者 | 主要依据 | 元素数 | 校验 |
 |---|---|---|---|---|---|---|
 | 01 | [`01-as-is-today`](diagrams/01-as-is-today.drawio) | **今天到底建成了什么？哪一层是空的？** | 所有决策者、新加入者 | 基线文档 §2、§3、§5；各 crate `src/api.rs` | 27 | ✅ |
-| 02 | [`02-to-be-layers`](diagrams/02-to-be-layers.drawio) | **目标的分层与 crate 归属是什么？哪些是新增、哪些是扩展？** | 架构评审 | 架构 v2 §3；`scripts/ci_layers.py` 的层规则 | 28 | ✅ |
-| 02b | [`02b-two-loops`](diagrams/02b-two-loops.drawio) | **两条回路如何共用一个内核而互不调用？** | 架构评审 | 架构 v2 §2.2 | 8 框 + 9 边 | ✅ |
-| 03 | [`03-crate-deps`](diagrams/03-crate-deps.drawio) | **三个新 crate 的依赖面有多窄？12 个 port 今天谁实现了？** | 写代码的人 | 架构 v2 §3.1、§1.1 | 27 | ✅ |
-| 04 | [`04-action-plane`](diagrams/04-action-plane.drawio) | **一次动作要过哪六道闸？档链怎么排？为什么"能不能后台"是档级属性？** | 实现 driver/engines 的人 | 架构 v2 §5、ADR-0011、ADR-0012 | 24 | ✅ |
-| 05 | [`05-roadmap`](diagrams/05-roadmap.drawio) | **为什么 P-1 在 P0 前面？关键路径是哪条？** | 排期与评审 | 架构 v2 §6、§1 | 8 框 + 6 边 | ✅ |
+| 02 | [`02-to-be-layers`](diagrams/02-to-be-layers.drawio) | **目标的分层与 crate 归属是什么？哪些是新增、哪些是扩展？** | 架构评审 | 架构 v2 §3；`scripts/ci_layers.py` 的层规则 | 32 | ✅ |
+| 02b | [`02b-two-loops`](diagrams/02b-two-loops.drawio) | **两条回路如何共用一个内核而互不调用？** | 架构评审 | 架构 v2 §2.2 | 7 框 + 9 边 | ✅ |
+| 03 | [`03-crate-deps`](diagrams/03-crate-deps.drawio) | **三个新 crate 的依赖面有多窄？12 个 port 今天谁实现了？** | 写代码的人 | 架构 v2 §3.1、§1.1 | 36 | ✅ |
+| 04 | [`04-action-plane`](diagrams/04-action-plane.drawio) | **一次动作要过哪六道闸？档链怎么排？为什么"能不能后台"是档级属性？** | 实现 driver/engines 的人 | 架构 v2 §5、ADR-0011、ADR-0012 | 25 | ✅ |
+| 05 | [`05-roadmap`](diagrams/05-roadmap.drawio) | **为什么 P-1 在 P0 前面？关键路径是哪条？** | 排期与评审 | 架构 v2 §6、§1 | 8 框 + 5 边 | ✅ |
 | 06 | [`06-sequence-word-comment`](diagrams/06-sequence-word-comment.drawio) | **"Word 写批注"这一条端到端链路长什么样？** | 实现 P3 的人 | 架构 v2 §5.3；Word COM 原型已验证 | 6 角色 + 12 消息 | ✅ |
 
 > 合计 7 张：6 张结构/流程 + 1 张时序。全部远低于 40 元素上限。

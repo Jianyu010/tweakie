@@ -74,7 +74,7 @@
         <mxCell id="rules_no" value="禁止：任何 I/O · 平台 · 模型&#10;（可穷尽单测的前提）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b3b3b3;fontColor=#444444;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
           <mxGeometry x="1080" y="336" width="280" height="88" as="geometry" />
         </mxCell>
-        <mxCell id="band_impl" value="12 个 port 的实现者（今天的状态）&#10;9/12 已有底座 → P0 可不等行动面" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+        <mxCell id="band_impl" value="12 个 port 的实现者（今天的状态）&#10;10/12 有底座或可移植原型 → P0 可不等行动面" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
           <mxGeometry x="30" y="586" width="1380" height="300" as="geometry" />
         </mxCell>
         <mxCell id="i1" value="ScenePort ← Recorder&#10;实装" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">

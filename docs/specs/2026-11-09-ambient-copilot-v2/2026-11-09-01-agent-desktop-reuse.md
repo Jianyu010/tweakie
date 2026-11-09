@@ -102,7 +102,7 @@ default-members = ["crates/core", "crates/macos", "crates/windows", "crates/linu
 - 所以"能不能后台"是**档级属性**，不是动作级、也不是 API 家族级。
 - `SetFocus` 只有 headed 一档，理由写在源码注释里：UIA `SetFocus` 会移动桌面前台窗口 → `POLICY_DENIED`。
 
-**这一条直接推翻 Tweakie 现有的 `ActMode::Inline | Background`。** 二值枚举表达不了"同一个动作，第一档能后台、第二档不能"。
+**这一条说明 Tweakie 现有的 `ActMode::Inline | Background` 不足以表达档级差异。** 二值枚举表达不了"同一个动作，第一档能后台、第二档不能"；采用结论不是删掉它，而是保留 `ActMode` 作为"用户意图"，另加档级的 `Placement`（架构 D2、ADR-0011）。
 
 ### 2.3 交付事实：不是布尔，是五态
 

@@ -50,8 +50,28 @@ PALETTE = {
     "ctx":     ("#e1d5e7", "#9673a6", "#3d2a47", False),
 }
 
-FONT_REG = r"C:\Windows\Fonts\msyh.ttc"
-FONT_BOLD = r"C:\Windows\Fonts\msyhbd.ttc"
+# CJK font candidates, regular and bold, tried in order per OS. A missing font is a hard
+# error: Pillow's default font has no CJK glyphs, so falling back would silently render blank
+# labels and measure the wrong widths.
+FONT_CANDIDATES = {
+    "win32": [
+        (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyhbd.ttc"),
+        (r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\simhei.ttf"),
+    ],
+    "darwin": [
+        ("/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/PingFang.ttc"),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/STHeiti Medium.ttc"),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc"),
+    ],
+    "linux": [
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+         "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc"),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+         "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Bold.otf"),
+    ],
+}
 
 # Vertical room reserved for the diagram title (required by the draw.io validator,
 # which looks for a `text;` + `fontSize=18` vertex at the top of the page).
@@ -97,11 +117,19 @@ class Diagram:
 # ---------------------------------------------------------------- text helpers
 
 def _font(size: int, bold: bool = False):
-    path = FONT_BOLD if bold else FONT_REG
-    try:
-        return ImageFont.truetype(path, size)
-    except OSError:
-        return ImageFont.load_default()
+    candidates = FONT_CANDIDATES.get(sys.platform, FONT_CANDIDATES["linux"])
+    for reg, bold_path in candidates:
+        path = bold_path if bold else reg
+        if not Path(path).exists():
+            continue
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    raise SystemExit(
+        f"no CJK font found for {sys.platform}; tried: "
+        + ", ".join(bold_path if bold else reg for reg, bold_path in candidates)
+    )
 
 
 def _tokens(text: str) -> list[str]:
@@ -641,7 +669,7 @@ def spec_crate_deps() -> Diagram:
             "note", "", fs=10),
 
         Box("band_impl", 30, 540, 1380, 300, "12 个 port 的实现者（今天的状态）", "band",
-            "9/12 已有底座 → P0 可不等行动面"),
+            "10/12 有底座或可移植原型 → P0 可不等行动面"),
     ]
     impl = [
         ("i1", "ScenePort", "Recorder", "done", "实装"),

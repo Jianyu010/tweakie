@@ -17,7 +17,7 @@
 |---|---|
 | **J1** | **现状是"一只眼睛、没有手、没有刹车"。** 观察与组装是真的（Recorder、Hunter、evidence cache、inference），行动是零（`engines`/`tweaker`/`guard` 合计 226 行 facade）。原 P0–P4 排期假设了执行面已存在，因此缺一个前置阶段 |
 | **J2** | **最硬的缺口在 L1 的 driver，不在 L3 的 ambient。** 元素不可寻址（`UiNode` 无 id / 无可用动作 / 无窗口归属）+"动作只有坐标点击"（`perform` 在 Windows 是 `Unsupported`）——这两条不解决，ambient 的"通知 → 选项 → **行动**"第三个动词没有落点 |
-| **J3** | **ambient 的 12 个 port 里，5 个今天就有真实实现。** `ScenePort←Recorder`、`ContextPort←Hunter`、`ModelPort←inference`、`ArtifactPort←ambient-annotator 已验证的 Word 读写`、`RulePort←纯函数`。所以"只读 + 通知 + 影子模式"可以**不等**行动面；只有带副作用的选项必须等 |
+| **J3** | **ambient 的 12 个 port 里，4 个今天有实装，另外 6 个有部分底座或可直接移植的原型，只有 2 个是空的。** 实装：`ScenePort←Recorder`、`ContextPort←Hunter`、`ModelPort←inference`、`ClockPort←common`；部分/可移植：`ArtifactPort`、`RulePort`、`MemoryPort`、`SurfacePort`、`TelemetryPort`、`ConversationPort`；空：`ActionPort`、`GuardPort`。所以"只读 + 通知 + 影子模式"可以**不等**行动面；只有带副作用的选项必须等 |
 
 ### 0.2 七条架构决策
 
@@ -91,7 +91,7 @@
 | **`GuardPort`** | `tweakie-guard` | ❌ 空 |
 | `ConversationPort` | `tweakie-agent-bridge` | 🟡 有会话，无对 ambient 的只读视图 |
 
-**9 / 12 个 port 今天就有底座。** 所以：
+**10 / 12 个 port 今天就有底座或可移植原型（4 实装 + 6 部分）。** 所以：
 
 - **只读 + 通知 + 影子模式（P0/P1）可以不等行动面**——所有选项只允许"解释 / 忽略 / 给手动步骤"。`ActionPort` 返回 `Unsupported` 时，`ProposalBuilder` 把行动选项降级成"手动步骤卡片"。
 - **任何带副作用的选项（P2 起）必须等 G3。**
@@ -172,7 +172,7 @@
 | L0 | `tweakie-contracts` | **扩** | 边界值类型全集；新增 ambient/action 契约（§4） | `contracts/src/*` 只需加模块 |
 | L1 | `tweakie-driver` | **扩** | `UiRef`/`UiAction`/`ui_resolve`/`ui_invoke`/`ui_set_value`；`UiNode` 加身份 | 现有 `ui_tree` 是底座 |
 | L1 | `tweakie-driver-windows` | **扩** | UIA pattern 引擎 + MSAA 桥；`perform` 保持物理输入语义 | `ambient-annotator/src/com.rs` 的 STA 与回读模式 |
-| L1 | `tweakie-driver-macos` | **扩** | AX action + AXUIElement 定向调用 | 按代码推断，需 Mac 实测 |
+| L1 | `tweakie-driver-macos` | **占位（写阶段）** | P-1 只补 trait 新方法的 `Unsupported` 占位；AX action + AXUIElement 定向调用留到后续阶段（例外记录在 ADR-0012） | 按代码推断，需 Mac 实测 |
 | L1 | `tweakie-guard` | **实装** | grants / budgets / confirm / audit / **lease**；`Subject` 扩为四类 | `guard/src/api.rs` 的 fail-closed 语义保留 |
 | L1 | `tweakie-store` | **扩** | settings / episode / task / audit / retention；evidence cache 已有 | `store/src/{history,evidence_cache}.rs` |
 | L2 | `tweakie-recorder` | — | 双档帧 + 事件轨 + pause + deny list + tails | 已实装，**不动** |
