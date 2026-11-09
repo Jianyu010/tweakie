@@ -1,0 +1,122 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="diagrams.build.py" modified="2026-11-09T00:00:00.000Z" version="26.0.0" type="device">
+  <diagram id="03-crate-deps" name="新 crate 的依赖面：三个新成员都把依赖压到最窄">
+    <mxGraphModel dx="1422" dy="762" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1440" pageHeight="926" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="新 crate 的依赖面：三个新成员都把依赖压到最窄" style="text;html=1;align=left;verticalAlign=middle;fontSize=18;fontStyle=1;fontColor=#111111;" vertex="1" parent="1">
+          <mxGeometry x="20" y="8" width="1400" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="band_amb" value="tweakie-ambient（L3，新）&#10;只依赖 contracts + common；12 个 port 全部由 runtime 注入" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="30" y="86" width="660" height="470" as="geometry" />
+        </mxCell>
+        <mxCell id="amb" value="Ambient 领域组件&#10;episode · task · drift · opportunity&#10;intervention · proposal · feedback" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="230" y="134" width="260" height="92" as="geometry" />
+        </mxCell>
+        <mxCell id="p1" value="ScenePort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="236" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p2" value="ArtifactPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="210" y="236" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p3" value="ContextPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="360" y="236" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p4" value="ModelPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="510" y="236" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p5" value="RulePort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="306" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p6" value="ActionPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="210" y="306" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p7" value="GuardPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="360" y="306" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p8" value="SurfacePort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="510" y="306" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p9" value="MemoryPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="376" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p10" value="ClockPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="210" y="376" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p11" value="TelemetryPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="360" y="376" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="p12" value="ConversationPort" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#123a5c;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="510" y="376" width="140" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="ctr_a" value="tweakie-contracts (L0)" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="230" y="466" width="260" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="band_l2" value="L2 新成员&#10;依赖更窄：rules 连 driver 都不许依赖" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="730" y="86" width="680" height="470" as="geometry" />
+        </mxCell>
+        <mxCell id="art" value="tweakie-artifacts&#10;只读工件 A1–A4&#10;read · changes · anchor" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="770" y="146" width="280" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="art_dep" value="允许：contracts · common · driver" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b3b3b3;fontColor=#444444;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="770" y="256" width="280" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="art_no" value="禁止：ambient · hunter · tweaker&#10;engines · app&#10;（无写句柄）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b3b3b3;fontColor=#444444;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="770" y="336" width="280" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="rules" value="tweakie-rules&#10;确定性检测器&#10;纯函数，无 I/O" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="146" width="280" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="rules_dep" value="允许：contracts · common" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b3b3b3;fontColor=#444444;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="256" width="280" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="rules_no" value="禁止：任何 I/O · 平台 · 模型&#10;（可穷尽单测的前提）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b3b3b3;fontColor=#444444;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="336" width="280" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="band_impl" value="12 个 port 的实现者（今天的状态）&#10;9/12 已有底座 → P0 可不等行动面" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="30" y="586" width="1380" height="300" as="geometry" />
+        </mxCell>
+        <mxCell id="i1" value="ScenePort ← Recorder&#10;实装" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="646" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i2" value="ContextPort ← Hunter::hunt&#10;实装" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="285" y="646" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i3" value="ModelPort ← Inference::infer&#10;实装" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="510" y="646" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i4" value="ArtifactPort ← artifacts（新）&#10;Word 已由原型验证" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="735" y="646" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i5" value="RulePort ← rules（新）&#10;纯函数" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="960" y="646" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i6" value="MemoryPort ← store&#10;history+cache 有" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#5c4400;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="1185" y="646" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i7" value="SurfacePort ← app 通知卡&#10;面板有，卡无" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#5c4400;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="754" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i8" value="ClockPort ← common/driver&#10;实装" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="285" y="754" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i9" value="TelemetryPort ← TraceEvent&#10;类型有，sink 无" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#5c4400;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="510" y="754" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i10" value="ConversationPort ← agent-bridge&#10;会话有，视图无" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#5c4400;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="735" y="754" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i11" value="ActionPort ← tweaker planner&#10;空" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#6b1a17;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="960" y="754" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="i12" value="GuardPort ← guard&#10;空" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#6b1a17;fontSize=10;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="1185" y="754" width="205" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="l2_note" value="共同点：都不依赖 ambient / hunter / tweaker / engines&#10;读写分 crate：写入在 engines，永远不在 artifacts" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#b3b3b3;fontColor=#444444;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="770" y="442" width="590" height="60" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

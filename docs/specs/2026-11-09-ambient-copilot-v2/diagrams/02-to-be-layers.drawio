@@ -1,0 +1,110 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="diagrams.build.py" modified="2026-11-09T00:00:00.000Z" version="26.0.0" type="device">
+  <diagram id="02-to-be-layers" name="目标架构（to-be）：六层、两条回路、一个内核">
+    <mxGraphModel dx="1422" dy="762" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1500" pageHeight="1026" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="目标架构（to-be）：六层、两条回路、一个内核" style="text;html=1;align=left;verticalAlign=middle;fontSize=18;fontStyle=1;fontColor=#111111;" vertex="1" parent="1">
+          <mxGeometry x="20" y="8" width="1460" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="b5" value="L5 边缘 Edge&#10;唯一 UI 层 · 外部宿主" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="20" y="66" width="1140" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="b4" value="L4 runtime 编排内核&#10;两条回路共用" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="20" y="221" width="1140" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="b3" value="L3 组件 components&#10;四个领域组件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="20" y="376" width="1140" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="b2" value="L2 能力 capabilities&#10;六类可插拔能力" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="20" y="526" width="1140" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="b1" value="L1 基础 foundation&#10;OS / 治理 / 存储" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="20" y="686" width="1140" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="b0" value="L0 共享 shared&#10;边界值类型与工具" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#f7f7f7;strokeColor=#9a9a9a;fontColor=#333333;fontSize=12;fontStyle=1;align=left;verticalAlign=top;spacing=10;container=0;" vertex="1" parent="1">
+          <mxGeometry x="20" y="846" width="1140" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="app" value="tweakie-app&#10;热键提问 · 热键命令 · 通知卡 · 回看 · 隐私中心" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="106" width="420" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="probe2" value="tweakie-probe&#10;探针" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="480" y="106" width="200" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="use2" value="tweakie-usecase&#10;用例" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="700" y="106" width="200" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="mcp2" value="tweakie-mcp-server&#10;只读对外 · 行动过 Guard" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="920" y="106" width="220" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="sr" value="SessionRuntime&#10;反应式：热键→快照→猎取→回答" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="261" width="170" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="ar" value="AmbientRuntime&#10;主动式：观察→理解→决策" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="225" y="261" width="170" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="rtr" value="Router&#10;事件/工具调用/提案路由" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="410" y="261" width="170" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="sch" value="Scheduler&#10;定时·debounce·冷却·背压" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="595" y="261" width="170" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="pg" value="PolicyGate&#10;读授权，注入各组件" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="780" y="261" width="170" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="cr" value="CompositionRoot&#10;唯一知道具体类型的地方" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="965" y="261" width="170" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="h3" value="tweakie-hunter&#10;只读猎取（已实装）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=1;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="416" width="260" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="ab3" value="tweakie-agent-bridge&#10;会话 + 工具暴露（扩）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=1;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="320" y="416" width="260" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="tw3" value="tweakie-tweaker&#10;计划·路由·placement·验证（待实装）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#6b1a17;fontSize=12;fontStyle=1;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="600" y="416" width="260" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="am3" value="tweakie-ambient&#10;episode/任务/机会/干预/提案（新）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=12;fontStyle=1;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="880" y="416" width="260" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="rc2" value="tweakie-recorder&#10;双档帧+事件轨（不动）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="566" width="170" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="tf2" value="tweakie-tools&#10;传感器/UI树（扩）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#5c4400;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="225" y="566" width="170" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="ar2" value="tweakie-artifacts&#10;只读工件 A1–A4（新）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="410" y="566" width="170" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="rl2" value="tweakie-rules&#10;确定性检测，纯函数（新）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#7a4a00;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;dashed=1;dashPattern=8 4;" vertex="1" parent="1">
+          <mxGeometry x="595" y="566" width="170" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="in2" value="tweakie-inference&#10;infer::&lt;T&gt;（不动）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="780" y="566" width="170" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="en2" value="tweakie-engines&#10;UIA/MSAA/COM/DOM/输入 + 技能（待实装）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#6b1a17;fontSize=11;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="965" y="566" width="170" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="dr1" value="tweakie-driver(+win/mac)&#10;sense + act 原语（扩）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#5c4400;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="726" width="340" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="gd1" value="tweakie-guard&#10;grants/确认/预算/审计/租约（待实装）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#6b1a17;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="410" y="726" width="340" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="st1" value="tweakie-store&#10;settings/episode/task/audit（扩）" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#5c4400;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="780" y="726" width="340" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="ct0" value="tweakie-contracts&#10;证据模型 + 场景/工件/信号/提案/动作/交付" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="886" width="480" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="cm0" value="tweakie-common&#10;Cancel · 时钟" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1a3d1a;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="540" y="886" width="300" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="gov" value="横切治理面&#10;&#10;穿过每一层，&#10;作用于每次读写与动作&#10;&#10;Guard&#10;Privacy / Consent&#10;Audit&#10;Budget&#10;Telemetry&#10;&#10;法则：默认拒绝" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#3d2a47;fontSize=12;fontStyle=0;align=center;verticalAlign=middle;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="1180" y="66" width="300" height="896" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
