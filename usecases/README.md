@@ -21,7 +21,7 @@ whether Tweakie got worse as PRs merge. Unit tests and `make check` can't.
 One runner runs every tier:
 
 ```bash
-cargo run -p tweakie-usecase -- run --tier nightly
+cargo run -p usecase -- run --tier nightly
 ```
 
 Narrow it to one case with `--case <scenario>/<case>`; `--help` lists the agent, judge and output
@@ -48,7 +48,7 @@ A case's ID is `<scenario>/<case>`. The `UC-…` numbers from #81 stay as aliase
    `judge`. Commit any new fixtures next to the scenario, and list them in `SOURCES.md`.
 3. Run `python3 scripts/ci_usecases.py --write` to validate and regenerate the index below, then
    `make check`.
-4. Run it live once: `cargo run -p tweakie-usecase -- run --tier weekly --case <scenario>/<case>`.
+4. Run it live once: `cargo run -p usecase -- run --tier weekly --case <scenario>/<case>`.
 5. Open the PR. A new case starts as `probation` and counts once it has passed a weekly run.
 
 A case that can't be automated yet is `status = "documented"`, with `notes` saying what blocks it.

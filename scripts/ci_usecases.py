@@ -49,10 +49,10 @@ EXPECT = {
 }
 # Twice the summed nightly minutes (one attempt plus its retry) must fit in this many minutes.
 NIGHTLY_MINUTE_BUDGET = 45
-# The most one attempt may take (MAX_BUDGET_MINUTES in crates/tweakie-usecase/src/tree.rs).
+# The most one attempt may take (MAX_BUDGET_MINUTES in src/usecase/src/tree.rs).
 MAX_BUDGET_MINUTES = 60
 
-# Nested values, typed as the runner's structs (crates/tweakie-usecase/src/tree.rs) read them:
+# Nested values, typed as the runner's structs (src/usecase/src/tree.rs) read them:
 # "str", "bool", "count" (a non-negative integer) or "strs" (a list of strings).
 NESTED: dict[str, dict[str, str]] = {
     "expect": {

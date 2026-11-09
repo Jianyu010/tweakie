@@ -1,0 +1,26 @@
+[package]
+name = "inference"
+description = "L2 Inference: structured one-shot model calls (facade only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+contracts.workspace = true
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "json", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# TLS: the platform stack where there is one (Schannel, Security.framework; no C toolchain
+# needed for cross-target checks), rustls on Linux so CI needs no OpenSSL headers.
+[target.'cfg(target_os = "linux")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+
+[lints]
+workspace = true

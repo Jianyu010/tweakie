@@ -1,0 +1,352 @@
+//! macOS implementation of [`driver::OsDriver`], ported from the Swift v0
+//! (`Sources/TweakieCore/Context/ContextCapture.swift`, `Support/Permissions.swift`,
+//! `Support/Keychain.swift`, `Sources/Tweakie/HotKey.swift`).
+//!
+//! Every method may be called from any thread. Capture uses AX, CoreGraphics, ScreenCaptureKit
+//! and NSWorkspace, which need no particular thread; only hotkey registration hops to the main
+//! thread (see [`hotkey`]). The crate is empty on other platforms, so the workspace builds
+//! everywhere.
+#![cfg(target_os = "macos")]
+
+mod ax;
+mod browser;
+mod hotkey;
+mod input;
+mod keychain;
+mod proxy;
+mod screen;
+
+use driver::{
+    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback,
+    HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
+    PermissionStatus, Platform, Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy,
+    UiNode, UiTreeRequest, WatchId,
+};
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
+use objc2_core_graphics::CGRequestScreenCaptureAccess;
+use objc2_foundation::{NSString, NSURL};
+
+#[derive(Debug, Default)]
+pub struct MacDriver {
+    policy: CapturePolicy,
+}
+
+impl MacDriver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn todo(operation: &'static str) -> DriverError {
+    DriverError::unsupported(operation, Platform::MacOs)
+}
+
+fn granted(on: bool) -> PermissionState {
+    if on {
+        PermissionState::Granted
+    } else {
+        PermissionState::Denied
+    }
+}
+
+impl OsDriver for MacDriver {
+    fn platform(&self) -> Platform {
+        Platform::MacOs
+    }
+
+    // Permissions.swift. Automation is granted per target app, so it cannot be read up front.
+    fn permissions(&self) -> Vec<PermissionStatus> {
+        vec![
+            PermissionStatus {
+                permission: Permission::Accessibility,
+                state: granted(ax::trusted()),
+            },
+            PermissionStatus {
+                permission: Permission::ScreenCapture,
+                state: granted(screen::screen_capture_granted()),
+            },
+            PermissionStatus {
+                permission: Permission::Automation,
+                state: PermissionState::Unknown,
+            },
+        ]
+    }
+
+    fn request_permission(&self, permission: Permission) -> Result<()> {
+        match permission {
+            Permission::Accessibility => {
+                // SAFETY: reading an immutable framework constant.
+                let key: &CFString = unsafe { kAXTrustedCheckOptionPrompt };
+                let options = CFDictionary::<CFString, CFBoolean>::from_slices(
+                    &[key],
+                    &[CFBoolean::new(true)],
+                );
+                // SAFETY: the documented options dictionary.
+                unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) };
+            }
+            Permission::ScreenCapture => {
+                CGRequestScreenCaptureAccess();
+            }
+            // There is no prompt API without a target app; open the settings page instead.
+            Permission::Automation => autoreleasepool(|_| {
+                let url = NSURL::URLWithString(&NSString::from_str(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+                ));
+                let opened = url.is_some_and(|u| NSWorkspace::sharedWorkspace().openURL(&u));
+                if !opened {
+                    return Err(DriverError::Os {
+                        operation: "request_permission",
+                        message: "could not open System Settings".into(),
+                    });
+                }
+                Ok(())
+            })?,
+        }
+        Ok(())
+    }
+
+    // NSWorkspace needs the host's main run loop to notice app switches; Tweakie's app runs
+    // one. Window details need Accessibility and are left empty without it.
+    fn focused_app(&self) -> Result<FocusedApp> {
+        autoreleasepool(|_| {
+            let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+                return Err(DriverError::Os {
+                    operation: "focused_app",
+                    message: "no frontmost app".into(),
+                });
+            };
+            let pid = app.processIdentifier();
+            let trusted = ax::trusted();
+            let mut focused = FocusedApp {
+                name: app.localizedName().map(|s| s.to_string()),
+                id: app.bundleIdentifier().map(|s| s.to_string()),
+                pid: u32::try_from(pid).ok(),
+                // Without Accessibility the window's display is unknown; the cursor is the best
+                // available approximation. With it, a failed geometry read leaves it None rather
+                // than recording the cursor's monitor as the window's.
+                display: if trusted {
+                    None
+                } else {
+                    screen::cursor().ok().map(|c| c.display)
+                },
+                ..Default::default()
+            };
+            if trusted {
+                // A window that does not answer leaves the details empty; the app is still known.
+                if let Ok(Some(window)) = ax::focused_window(&ax::application(pid)) {
+                    focused.window_title = ax::title(&window).ok().flatten();
+                    focused.document_path = ax::document_path(&window).ok().flatten();
+                    focused.display = ax::window_display(&window).map(DisplayId);
+                }
+            }
+            Ok(focused)
+        })
+    }
+
+    fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
+        if !ax::trusted() {
+            return Err(DriverError::PermissionDenied(Permission::Accessibility));
+        }
+        // The app's focused element, as in the Swift app. (The system-wide element's
+        // AXFocusedUIElement often answers kAXErrorCannotComplete.) Reading the app's own tree
+        // binds the selection to the app that was checked: a focus change while this runs cannot
+        // return another app's text. Without a pid there is nothing to bind to, so no selection.
+        let pid = match app {
+            Some(app) => app.pid.and_then(|pid| i32::try_from(pid).ok()),
+            None => autoreleasepool(|_| {
+                NSWorkspace::sharedWorkspace()
+                    .frontmostApplication()
+                    .map(|app| app.processIdentifier())
+            }),
+        };
+        match pid {
+            Some(pid) => ax::selected_text(&ax::application(pid)),
+            None => Ok(None),
+        }
+    }
+
+    fn browser_url(&self, app: &FocusedApp) -> Result<Option<String>> {
+        match &app.id {
+            Some(id) => browser::current(id),
+            None => Ok(None),
+        }
+    }
+
+    fn cursor(&self) -> Result<CursorPosition> {
+        screen::cursor()
+    }
+
+    fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {
+        screen::screenshot(request, &self.policy)
+    }
+
+    fn set_allowed_apps(&self, apps: Vec<String>) {
+        self.policy.set(apps);
+    }
+
+    fn capture_policy(&self) -> CapturePolicy {
+        self.policy.clone()
+    }
+
+    // NSWorkspace's list, filtered to ordinary and menu-bar apps and deduplicated by bundle id:
+    // one app can have several processes. Window counts are not read here, which would need
+    // Screen Recording or Accessibility; Settings shows the label and id instead.
+    fn running_apps(&self) -> Result<Vec<RunningApp>> {
+        autoreleasepool(|_| {
+            let apps = NSWorkspace::sharedWorkspace().runningApplications();
+            let own = i64::from(std::process::id());
+            let mut out: Vec<RunningApp> = Vec::new();
+            for index in 0..apps.count() {
+                // SAFETY: `index` is below `apps.count()`.
+                let app = unsafe { apps.objectAtIndex_unchecked(index) };
+                if i64::from(app.processIdentifier()) == own
+                    || !matches!(
+                        app.activationPolicy(),
+                        NSApplicationActivationPolicy::Regular
+                            | NSApplicationActivationPolicy::Accessory
+                    )
+                {
+                    continue;
+                }
+                // The stable id on macOS is the bundle id; an app without one is not offered
+                // for the picker, since a path id would never match `focused_app`, which
+                // reports bundle ids (#164).
+                let Some(id) = app.bundleIdentifier().map(|value| value.to_string()) else {
+                    continue;
+                };
+                if out.iter().any(|seen| seen.id == id) {
+                    continue;
+                }
+                let label = app
+                    .localizedName()
+                    .map(|value| value.to_string())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
+                out.push(RunningApp {
+                    id,
+                    label,
+                    windows: None,
+                });
+            }
+            out.sort_by(|a, b| {
+                a.label
+                    .to_lowercase()
+                    .cmp(&b.label.to_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(out)
+        })
+    }
+
+    fn displays(&self) -> Result<Vec<DisplayId>> {
+        screen::displays()
+    }
+
+    fn ui_tree(&self, _request: &UiTreeRequest) -> Result<UiNode> {
+        Err(todo("ui_tree"))
+    }
+
+    fn perform(&self, _action: &InputAction) -> Result<()> {
+        Err(todo("perform"))
+    }
+
+    fn register_hotkey(&self, hotkey: HotKey, on_press: HotKeyCallback) -> Result<HotKeyId> {
+        hotkey::register(hotkey, on_press)
+    }
+
+    fn unregister_hotkey(&self, id: HotKeyId) -> Result<()> {
+        hotkey::unregister(id)
+    }
+
+    fn secret_get(&self, account: &str) -> Result<Option<String>> {
+        keychain::get(account)
+    }
+
+    fn secret_set(&self, account: &str, value: &str) -> Result<()> {
+        keychain::set(account, value)
+    }
+
+    fn secret_delete(&self, account: &str) -> Result<()> {
+        keychain::delete(account)
+    }
+
+    fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
+        input::watch(on_event)
+    }
+
+    fn unwatch_input(&self, id: WatchId) -> Result<()> {
+        input::unwatch(id)
+    }
+
+    fn capture_pause(&self) -> Result<Option<PauseReason>> {
+        input::pause()
+    }
+
+    // CFNetworkCopySystemProxySettings, the dictionary `scutil --proxy` prints.
+    fn system_proxy(&self) -> Result<SystemProxy> {
+        proxy::system_proxy()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_scripts_match_the_swift_app() {
+        assert_eq!(
+            browser::script_for("com.apple.Safari").as_deref(),
+            Some(r#"tell application id "com.apple.Safari" to return URL of front document"#)
+        );
+        assert!(
+            browser::script_for("com.google.Chrome")
+                .unwrap()
+                .ends_with("URL of active tab of front window")
+        );
+        assert_eq!(browser::script_for("com.apple.TextEdit"), None);
+    }
+
+    #[test]
+    fn non_browsers_have_no_url() {
+        let app = FocusedApp {
+            id: Some("com.apple.TextEdit".into()),
+            ..Default::default()
+        };
+        assert_eq!(MacDriver::new().browser_url(&app), Ok(None));
+    }
+
+    #[test]
+    fn cursor_is_normalized() {
+        // CoreGraphics answers without any permission.
+        let c = MacDriver::new().cursor().expect("cursor");
+        assert!((0.0..=1.0).contains(&c.x) && (0.0..=1.0).contains(&c.y));
+    }
+
+    #[test]
+    fn permissions_cover_capture() {
+        let perms = MacDriver::new().permissions();
+        for p in [Permission::Accessibility, Permission::ScreenCapture] {
+            assert!(perms.iter().any(|s| s.permission == p));
+        }
+    }
+
+    /// Writes to the login Keychain, so it only runs when asked:
+    /// `cargo test -p driver-macos -- --ignored`.
+    #[test]
+    #[ignore]
+    fn keychain_round_trip() {
+        let d = MacDriver::new();
+        let account = "driver-macos-test";
+        d.secret_delete(account).unwrap();
+        assert_eq!(d.secret_get(account), Ok(None));
+        d.secret_set(account, "one").unwrap();
+        d.secret_set(account, "two").unwrap();
+        assert_eq!(d.secret_get(account).unwrap().as_deref(), Some("two"));
+        d.secret_delete(account).unwrap();
+        d.secret_delete(account).unwrap();
+        assert_eq!(d.secret_get(account), Ok(None));
+    }
+}

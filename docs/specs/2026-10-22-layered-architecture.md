@@ -84,7 +84,7 @@ L0 SHARED       ┌ contracts (boundary data types) ┐ ┌ common (errors, ids,
 
 Opens a session with the backend, streams its answer, and exposes Tweakie's tools to it:
 `context.expand(handle)`, `context.hunt(goal)` and `act(request)`. It grows out of the
-`AgentProvider` interface, now in `crates/tweakie-agent-bridge`. It **never runs those tools
+`AgentProvider` interface, now in `src/model-call`. It **never runs those tools
 itself**: a tool call is emitted upward as an `AgentEvent::ToolCall`, and the Runtime routes it.
 
 ### L3 Tweaker
@@ -125,7 +125,7 @@ It never decides *what* to do; the agent does.
 
 ### L1 foundation
 
-- **OsDriver**: today's `crates/tweakie-driver` trait, extended with the act primitives
+- **OsDriver**: today's `src/driver` trait, extended with the act primitives
   (`perform`, `ui_tree`), and the OS's manual HTTP(S) proxy (`system_proxy`), which the runtime
   hands to the agent backend (`api::system_proxy`).
 - **Guard**: per-app and per-capability grants, budgets, confirmation for irreversible actions,
@@ -226,9 +226,9 @@ ActionOutcome::NeedsConfirmation(ticket)
    `make check` (`scripts/ci_layers.py`) reads each crate's `Cargo.toml` directly, with no cargo
    on the CI runner, and compares every dependency (normal, dev, build, per-target) against the
    layer table of §9, so a sideways or upward import fails CI. Three same-layer edges are
-   allowed, each an implementation over what it builds on: `tweakie-contracts` → `tweakie-common`,
-   `tweakie-driver-*` → `tweakie-driver` and `tweakie-tool-*` → `tweakie-tools`. One downward
-   edge is forbidden: `tweakie-hunter` → `tweakie-engines` (rule 6). A crate missing from the
+   allowed, each an implementation over what it builds on: `contracts` → `common`,
+   `driver-*` → `driver` and `protocols-*` → `protocols`. One downward
+   edge is forbidden: `probe` → `engines` (rule 6). A crate missing from the
    table fails the check too.
 4. **`contracts` and `common` are separate.** `contracts` holds boundary data types; `common`
    holds utilities with no domain logic. Code moves down into either only when two or more
@@ -288,12 +288,12 @@ free loop: it keeps latency, cost and the audit trail predictable.
 
 | Layer | Crates | Moved from (#53) |
 |---|---|---|
-| L0 | `tweakie-contracts`, `tweakie-common` | `tweakie-core::packet` (`ContextPacket`, the minimal `ContextBundle` until the Hunter is built) and `tweakie-core::time`; the §4 types are new |
-| L1 | `tweakie-driver` (+ `-macos`, `-windows`), `tweakie-guard`, `tweakie-store` | the driver crates as they were; `tweakie-agent::conversation` → `tweakie-store::history`; Guard is a facade |
-| L2 | `tweakie-recorder`, `tweakie-tools` (+ `tweakie-tool-youtube`, …), `tweakie-inference`, `tweakie-engines` | `tweakie-core::capture` → `tweakie-tools::sensors` (the Quick lane's sensor set); the others are facades |
-| L3 | `tweakie-hunter`, `tweakie-agent-bridge`, `tweakie-tweaker` | `tweakie-agent` → `tweakie-agent-bridge`; Hunter and Tweaker are facades with their ports |
-| L4 | `tweakie-runtime` | `crates/tweakie-app/src/session.rs` |
-| L5 | `tweakie-app` (Tauri), `tweakie-mcp-server` (not created yet), `tweakie-probe` | as they were |
+| L0 | `contracts`, `common` | `tweakie-core::packet` (`ContextPacket`, the minimal `ContextBundle` until the Hunter is built) and `tweakie-core::time`; the §4 types are new |
+| L1 | `driver` (+ `-macos`, `-windows`), `guard`, `media-manager` | the driver crates as they were; `tweakie-agent::conversation` → `media-manager::history`; Guard is a facade |
+| L2 | `recorder`, `protocols` (+ `protocols-youtube`, …), `inference`, `engines` | `tweakie-core::capture` → `protocols::sensors` (the Quick lane's sensor set); the others are facades |
+| L3 | `probe`, `model-call`, `tweaker` | `tweakie-agent` → `model-call`; Hunter and Tweaker are facades with their ports |
+| L4 | `ambient-rt` | `src/ui/src/session.rs` |
+| L5 | `ui` (Tauri), `tweakie-mcp-server` (not created yet), `probe-cli` | as they were |
 
 `tweakie-core` and `tweakie-agent` no longer exist. `ARCHITECTURE.md` §1 lists what each crate
 holds today.

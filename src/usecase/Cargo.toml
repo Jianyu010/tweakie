@@ -1,0 +1,40 @@
+[package]
+name = "usecase"
+description = "L5 use-case runner: runs the usecases/ tree end to end on a Mac (docs/specs/2026-10-23-use-cases.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+model-call.workspace = true
+common.workspace = true
+contracts.workspace = true
+driver.workspace = true
+probe.workspace = true
+recorder.workspace = true
+ambient-rt.workspace = true
+media-manager.workspace = true
+protocols.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+toml = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+driver-macos.workspace = true
+objc2-core-foundation = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+driver-windows.workspace = true
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

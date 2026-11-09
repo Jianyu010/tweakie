@@ -1,0 +1,797 @@
+//! Tweakie tray app. Port of the Swift app's `AppDelegate`: a tray icon with a menu, a global
+//! hotkey, and a floating panel that answers questions about what was on screen.
+//!
+//! Everything OS-specific goes through the platform's [`OsDriver`]; this crate only uses Tauri's
+//! cross-platform APIs. Where a platform does not implement part of capture, the driver reports
+//! `Unsupported`: the panel shows those notes, and the tray's "Ask Tweakie" item still opens it.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod settings;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+use ambient_rt::api::{
+    Cancel, PanelState, PostTail, Session, Tails, attach_attention, system_proxy,
+};
+use contracts::AttentionTail;
+use driver::{DriverError, HotKeyId, OsDriver};
+use media_manager::api::{ConversationStore, EvidenceCache};
+use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
+use recorder::api::Recorder;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent, Wry,
+};
+
+use crate::settings::Settings;
+
+pub const PANEL: &str = "panel";
+pub const SETTINGS: &str = "settings";
+const PANEL_WIDTH: f64 = 460.0;
+const TRAY: &str = "tweakie";
+/// How far back an ask reads the recent-activity buffer: all of it (the event track's extent).
+const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
+#[cfg(target_os = "macos")]
+const PANEL_RADIUS: f64 = 12.0;
+
+fn current_driver() -> Arc<dyn OsDriver> {
+    #[cfg(target_os = "macos")]
+    return Arc::new(driver_macos::MacDriver::new());
+    #[cfg(windows)]
+    return Arc::new(driver_windows::WindowsDriver::new());
+    #[allow(unreachable_code)]
+    Arc::new(driver::UnsupportedDriver)
+}
+
+/// App-wide state, managed by Tauri.
+pub struct App {
+    pub driver: Arc<dyn OsDriver>,
+    settings_path: PathBuf,
+    pub settings: Mutex<Settings>,
+    pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
+    /// The OS proxy `provider` was built with.
+    proxy: Mutex<ProxySettings>,
+    pub store: Mutex<ConversationStore>,
+    pub session: Mutex<Session>,
+    /// The full items behind this conversation's drill-down handles (#4, slice E). Memory only,
+    /// and cleared whenever the panel starts a new conversation or resumes another.
+    pub evidence_cache: Arc<EvidenceCache>,
+    pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// The in-memory recent-activity buffer (ADR-0003); runs only while the setting is on.
+    pub recorder: Arc<Recorder>,
+    /// The grace, return tail and post-tail watcher (ADR-0003).
+    pub tails: Tails,
+    /// The post-tail watcher for this conversation; dropping it cancels the watch.
+    pub post_tail: Mutex<Option<PostTail>>,
+    /// The run and token that stop a return tail being recorded for the current submit.
+    pub return_tail_cancel: Mutex<Option<(u64, Cancel)>>,
+    /// Serializes policy changes with the final provider-send check, so a cloned request cannot
+    /// cross a revocation boundary.
+    policy_change: Mutex<()>,
+    /// The run and token that stop the hunt still running for it (#4).
+    pub hunt_cancel: Mutex<Option<(u64, Cancel)>>,
+    /// Why the last hunt could not gather what it wanted, keyed to its run so notes written
+    /// after a new conversation or resume cannot show under another ask.
+    pub hunt_notes: Mutex<Option<(u64, Vec<String>)>>,
+    /// What the last hunt's plan and executor decided (#170 rule 12), shown beside the notes.
+    pub hunt_trace: Mutex<Option<(u64, Vec<String>)>>,
+    /// Held while the recorder and tray are brought in line with the setting, so overlapping
+    /// toggles take turns and the last one decides.
+    recorder_control: Mutex<()>,
+    hotkey_id: Mutex<Option<HotKeyId>>,
+    /// Why the hotkey is not registered, shown in the panel and Settings.
+    pub hotkey_note: Mutex<Option<String>>,
+    ask_item: OnceLock<MenuItem<Wry>>,
+    record_item: OnceLock<CheckMenuItem<Wry>>,
+}
+
+/// Locks a mutex, ignoring poisoning: state stays usable after a panicked command.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl App {
+    /// The tail recorded after the previous turn, if it has settled; taking it stops the watcher.
+    pub fn take_post_tail(&self) -> Option<AttentionTail> {
+        let post = lock(&self.post_tail).take()?;
+        post.take()
+    }
+
+    /// Starts watching for the first departure after this turn. Recording off means no watcher.
+    pub fn start_post_tail(&self) {
+        if !self.recorder.is_recording() {
+            return;
+        }
+        let mut slot = lock(&self.post_tail);
+        if let Some(old) = slot.take() {
+            old.cancel();
+        }
+        match self.tails.start_post() {
+            Some(post) => *slot = Some(post),
+            None => eprintln!("tweakie: could not start the post-tail watcher"),
+        }
+    }
+
+    /// Stops a return tail that is still being recorded for the current submit.
+    pub fn cancel_return_tail(&self) {
+        if let Some((_, cancel)) = lock(&self.return_tail_cancel).take() {
+            cancel.cancel();
+        }
+    }
+
+    /// Stops the hunt in flight, if any. The hunt is read-only, so abandoning it loses nothing but
+    /// the work.
+    pub fn cancel_hunt(&self) {
+        if let Some((_, cancel)) = lock(&self.hunt_cancel).take() {
+            cancel.cancel();
+        }
+    }
+
+    /// Ends the return-tail wait for `run`, optionally arming the post watcher for the next turn
+    /// when the user stayed. Returns false when the run no longer owns the token: a cancel,
+    /// close, reset or a newer submit took it first, or recording was turned off. The token slot
+    /// is held while the post watcher is armed, so [`Self::cancel_tails`] cannot miss a watcher
+    /// armed just after it ran.
+    pub fn settle_return_tail(&self, run: u64, arm_post: bool) -> bool {
+        let mut slot = lock(&self.return_tail_cancel);
+        match slot.as_ref() {
+            Some((owner, cancel)) if *owner == run && !cancel.is_cancelled() => {}
+            _ => return false,
+        }
+        *slot = None;
+        if arm_post {
+            self.start_post_tail();
+        }
+        true
+    }
+
+    /// Drops every tail that is in flight or waiting for the next turn, and stops the hunt that
+    /// no longer has a turn to fill.
+    pub fn cancel_tails(&self) {
+        self.cancel_return_tail();
+        self.cancel_hunt();
+        drop(lock(&self.post_tail).take());
+    }
+
+    pub fn save_settings(&self) -> Result<(), String> {
+        lock(&self.settings)
+            .save(&self.settings_path)
+            .map_err(|e| format!("Could not save settings: {e}"))
+    }
+
+    /// A secret from the OS store, if the driver has it.
+    pub fn stored_secret(&self, account: &str) -> Result<Option<String>, String> {
+        self.driver.secret_get(account).map_err(|e| e.to_string())
+    }
+
+    /// Rebuilds the provider after the agent, model endpoint or API key changed.
+    pub fn reload_provider(&self) {
+        self.build_provider(self.read_proxy(), false);
+    }
+
+    /// Rebuilds the provider when the OS proxy changed since it was built, so a proxy turned on
+    /// or changed after launch (a VPN or proxy app started later) reaches the CLI at the next
+    /// ask without a Settings change.
+    pub fn refresh_proxy(&self) {
+        let proxy = self.read_proxy();
+        if *lock(&self.proxy) != proxy {
+            self.build_provider(proxy, true);
+        }
+    }
+
+    /// The OS proxy, or none when the driver cannot read it. GUI apps do not inherit shell proxy
+    /// variables, and where api.anthropic.com is blocked a direct connection fails with 403
+    /// "Request not allowed", so say why when it is missing.
+    fn read_proxy(&self) -> ProxySettings {
+        system_proxy(self.driver.as_ref()).unwrap_or_else(|e| {
+            if !matches!(e, DriverError::Unsupported { .. }) {
+                eprintln!("tweakie: no system proxy for the agent: {e}");
+            }
+            ProxySettings::default()
+        })
+    }
+
+    /// Builds the provider with `proxy`. On a proxy-only rebuild (`keep_on_key_error`) a failed
+    /// key read keeps the working provider, and the proxy it was built with, rather than
+    /// replacing it with one that has no key; the next ask tries again.
+    fn build_provider(&self, proxy: ProxySettings, keep_on_key_error: bool) {
+        let (choice, config) = {
+            let settings = lock(&self.settings);
+            (
+                settings.agent.unwrap_or_else(AgentChoice::detect),
+                settings.model.clone(),
+            )
+        };
+        // Only touch secret storage when the key is needed: reading it can raise an OS prompt.
+        let key = match choice
+            .secret_account()
+            .map(|account| self.stored_secret(account))
+        {
+            None => None,
+            Some(Ok(key)) => key,
+            Some(Err(e)) if keep_on_key_error => {
+                return eprintln!("tweakie: kept the provider, could not read its key: {e}");
+            }
+            Some(Err(_)) => None,
+        };
+        let provider = choice.make_provider(key, &config, proxy.clone());
+        *lock(&self.provider) = provider;
+        *lock(&self.proxy) = proxy;
+    }
+
+    /// The panel's notes and snapshot, taken together under one session lock: the run the notes
+    /// are matched to is the run the snapshot shows, so a new conversation, a resume or a newer
+    /// submit cannot slip between the match and the snapshot. The hunt's notes are shown only
+    /// while its run is the panel's: a task preempted across one of those moves can still write
+    /// them, and they belong to an ask that is no longer there.
+    pub fn panel_snapshot(&self) -> PanelState {
+        let session = lock(&self.session);
+        session.snapshot(self.panel_notes_for(session.run_id()))
+    }
+
+    /// Notes shown at the top of the panel for run `run`. Reads the hunt slots without locking
+    /// the session, so [`Self::panel_snapshot`] can call it while holding that lock.
+    fn panel_notes_for(&self, run: u64) -> Vec<String> {
+        let mut notes: Vec<String> = lock(&self.hotkey_note)
+            .iter()
+            .map(|note| format!("{note}. Open the panel from the tray menu instead."))
+            .collect();
+        for slot in [&self.hunt_notes, &self.hunt_trace] {
+            if let Some((_, lines)) = lock(slot).as_ref().filter(|(owner, _)| *owner == run) {
+                notes.extend(lines.iter().cloned());
+            }
+        }
+        notes
+    }
+
+    /// Turns the recent-activity buffer on or off, saves the choice and updates the tray: a
+    /// checked menu item and, on macOS, a dot next to the icon while it records.
+    pub fn set_recording(&self, app: &AppHandle, on: bool) -> Result<(), String> {
+        if on && !self.can_record() {
+            return Err("Recent activity is not available on this platform yet.".into());
+        }
+        let before = {
+            let mut settings = lock(&self.settings);
+            let before = (settings.record_activity, settings.record_notice_shown);
+            settings.record_activity = on;
+            settings.record_notice_shown |= on;
+            before
+        };
+        if let Err(e) = self.save_settings() {
+            // Not saved: keep what was on before, and put the tray item back if the click
+            // already toggled it.
+            {
+                let mut settings = lock(&self.settings);
+                (settings.record_activity, settings.record_notice_shown) = before;
+            }
+            self.apply_recording(app);
+            return Err(e);
+        }
+        self.apply_recording(app);
+        Ok(())
+    }
+
+    /// Brings the recorder and the tray in line with the setting. The work runs off the calling
+    /// (often main) thread, since stopping waits for a capture in flight. Each run holds
+    /// `recorder_control` and reads the setting under it, and every toggle starts a run after
+    /// changing the setting, so the last run sees the last value and quick toggles converge.
+    fn apply_recording(&self, app: &AppHandle) {
+        self.sync_tray(app, self.recording_wanted());
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<App>();
+            let _turn = lock(&state.recorder_control);
+            let on = state.recording_wanted();
+            if on {
+                state.recorder.start();
+            } else {
+                state.cancel_tails();
+                state.recorder.stop();
+            }
+            state.sync_tray(&handle, on);
+        });
+    }
+
+    /// Applies the saved allowlist to the shared driver and Recorder. A real policy change also
+    /// drops the open Session: its packet and replayed turns were captured under the old rules.
+    pub fn apply_allowed_apps(&self) {
+        let _change = lock(&self.policy_change);
+        self.apply_allowed_apps_locked();
+    }
+
+    /// [`Self::apply_allowed_apps`] with `policy_change` already held by the caller.
+    pub fn apply_allowed_apps_locked(&self) {
+        let keys: Vec<String> = lock(&self.settings)
+            .allowed_apps
+            .iter()
+            .map(|app| app.id.clone())
+            .collect();
+        let before = self.driver.capture_policy_revision();
+        self.recorder.set_allowed_apps(keys);
+        if self.driver.capture_policy_revision() != before {
+            self.cancel_tails();
+            self.evidence_cache.clear();
+            lock(&self.session).clear_for_policy_change();
+        }
+    }
+
+    /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
+    /// closed and records nothing, so recent activity is not offered at all.
+    pub fn can_record(&self) -> bool {
+        !matches!(
+            self.driver.capture_pause(),
+            Err(DriverError::Unsupported { .. })
+        )
+    }
+
+    /// The setting, unless this platform cannot record (a setting saved on another build).
+    fn recording_wanted(&self) -> bool {
+        lock(&self.settings).record_activity && self.can_record()
+    }
+
+    /// The tray's checked item and, on macOS, the dot next to the icon while it records. An open
+    /// Settings page is told too, so its switch follows a toggle made from the tray.
+    fn sync_tray(&self, app: &AppHandle, on: bool) {
+        let _ = app.emit("recording-changed", on);
+        if let Some(item) = self.record_item.get() {
+            let _ = item.set_checked(on);
+        }
+        if let Some(tray) = app.tray_by_id(TRAY) {
+            let tooltip = if on && cfg!(target_os = "macos") {
+                "Tweakie: recording recent activity (memory only). Click Allow when macOS asks about screen access."
+            } else if on {
+                "Tweakie: recording recent activity (memory only)"
+            } else {
+                "Tweakie"
+            };
+            let _ = tray.set_tooltip(Some(tooltip));
+            #[cfg(target_os = "macos")]
+            let _ = tray.set_title(on.then_some("●"));
+        }
+    }
+
+    /// (Re-)registers the chosen shortcut. Returns why it could not be registered.
+    pub fn register_hotkey(&self, app: &AppHandle) -> Option<String> {
+        if let Some(id) = lock(&self.hotkey_id).take() {
+            let _ = self.driver.unregister_hotkey(id);
+        }
+        let preset = lock(&self.settings).hotkey;
+        let handle = app.clone();
+        let result = self
+            .driver
+            .register_hotkey(preset.hotkey(), Arc::new(move || ask(handle.clone())));
+        let note = match result {
+            Ok(id) => {
+                *lock(&self.hotkey_id) = Some(id);
+                None
+            }
+            Err(e) => Some(format!("Shortcut {}: {e}", preset.title())),
+        };
+        *lock(&self.hotkey_note) = note.clone();
+        if let Some(item) = self.ask_item.get() {
+            let title = match note {
+                None => format!("Ask Tweakie  {}", preset.title()),
+                Some(_) => format!("Ask Tweakie  ({} unavailable)", preset.title()),
+            };
+            let _ = item.set_text(title);
+        }
+        note
+    }
+}
+
+/// Hotkey and tray entry point. The hotkey toggles: pressing it again dismisses the panel. A
+/// panel that is still answering, or that the user clicked away from, is brought back instead.
+pub fn ask(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<App>();
+        if let Some(panel) = app.get_webview_window(PANEL)
+            && panel.is_visible().unwrap_or(false)
+        {
+            let busy = lock(&state.session).is_busy();
+            if panel.is_focused().unwrap_or(false) && !busy {
+                hide_panel(&app);
+            } else {
+                let _ = panel.show();
+                let _ = panel.set_focus();
+            }
+            return;
+        }
+        // A new ask starts a new conversation: no tail from the previous one carries over.
+        let policy_revision = state.driver.capture_policy_revision();
+        state.cancel_tails();
+        lock(&state.hunt_notes).take();
+        lock(&state.hunt_trace).take();
+        // Capture before any Tweakie UI appears, so we see what the user saw. The recent-activity
+        // snapshot is a copy of memory, taken first.
+        let clip = state
+            .recorder
+            .is_recording()
+            .then(|| state.recorder.snapshot(ATTENTION_WINDOW));
+        let driver = state.driver.clone();
+        let mut context =
+            tauri::async_runtime::spawn_blocking(move || protocols::api::capture_context(&*driver))
+                .await
+                .unwrap_or_default();
+        if let Some(clip) = &clip {
+            attach_attention(&mut context, clip);
+        }
+        commands::abort_task(&state);
+        // A new ask starts a new conversation: the previous one's handles expire with its cache
+        // (#4, slice E), so a stale handle can never reach this ask's evidence.
+        state.evidence_cache.clear();
+        // Do not repopulate a Session cleared by Settings with a clip from the old policy.
+        let change = lock(&state.policy_change);
+        if state.driver.capture_policy_revision() != policy_revision {
+            lock(&state.session).clear_for_policy_change();
+            drop(change);
+            show_panel(&app);
+            return;
+        }
+        // The clip goes with the session: the hunt's Attention step reads it on submit, after the
+        // panel is up (#4).
+        lock(&state.session).reset_with_clip(context, clip.unwrap_or_default());
+        drop(change);
+        show_panel(&app);
+    });
+}
+
+fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(w) = app.get_webview_window(PANEL) {
+        return Ok(w);
+    }
+    let builder = WebviewWindowBuilder::new(app, PANEL, WebviewUrl::App("panel.html".into()))
+        .title("Tweakie")
+        .inner_size(PANEL_WIDTH, 120.0)
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .visible(false)
+        // Frosted, rounded panel like the Swift NSPanel. Other platforms keep an opaque page for
+        // now (Mica/Acrylic need a fallback where they are unavailable).
+        .transparent(cfg!(target_os = "macos"))
+        .shadow(true);
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.initialization_script("document.documentElement.classList.add('vibrant')");
+    let window = builder.build()?;
+    #[cfg(target_os = "macos")]
+    if let Err(e) = window_vibrancy::apply_vibrancy(
+        &window,
+        window_vibrancy::NSVisualEffectMaterial::Popover,
+        Some(window_vibrancy::NSVisualEffectState::Active),
+        Some(PANEL_RADIUS),
+    ) {
+        eprintln!("tweakie: no vibrancy: {e}");
+    }
+    let handle = app.clone();
+    let panel = window.clone();
+    window.on_window_event(move |event| {
+        // Clicking anywhere outside the panel dismisses it, like Spotlight, unless an answer is
+        // still coming: then it stays on screen until the user closes it. A click inside can
+        // still move focus off the webview (the native drag loop does), so only dismiss when
+        // the cursor actually left the panel.
+        if let WindowEvent::Focused(false) = event
+            && !cursor_over_window(&panel)
+            && !lock(&handle.state::<App>().session).is_busy()
+        {
+            hide_panel(&handle);
+        }
+    });
+    Ok(window)
+}
+
+/// Whether the cursor is inside the window's outer rect, in physical pixels.
+fn cursor_over_window(window: &WebviewWindow) -> bool {
+    match (
+        window.cursor_position(),
+        window.outer_position(),
+        window.outer_size(),
+    ) {
+        (Ok(cursor), Ok(position), Ok(size)) => inside_rect(
+            (cursor.x, cursor.y),
+            (position.x, position.y),
+            (size.width, size.height),
+        ),
+        _ => false,
+    }
+}
+
+fn inside_rect(cursor: (f64, f64), origin: (i32, i32), size: (u32, u32)) -> bool {
+    let (x, y) = cursor;
+    let (left, top) = (f64::from(origin.0), f64::from(origin.1));
+    x >= left && x < left + f64::from(size.0) && y >= top && y < top + f64::from(size.1)
+}
+
+fn show_panel(app: &AppHandle) {
+    let panel = match panel_window(app) {
+        Ok(p) => p,
+        Err(e) => return eprintln!("tweakie: could not create the panel: {e}"),
+    };
+    commands::emit_panel(app);
+    let _ = app.emit_to(PANEL, "panel-opened", ());
+    position_near_cursor(app, &panel);
+    let _ = panel.show();
+    let _ = panel.set_focus();
+}
+
+pub fn hide_panel(app: &AppHandle) {
+    let state = app.state::<App>();
+    state.cancel_tails();
+    commands::abort_task(&state);
+    lock(&state.session).cancel();
+    if let Some(panel) = app.get_webview_window(PANEL) {
+        let _ = panel.hide();
+    }
+}
+
+/// Puts the panel below and right of the cursor, kept inside the monitor's work area.
+fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
+    let Ok(cursor) = app.cursor_position() else {
+        let _ = panel.center();
+        return;
+    };
+    let Some(monitor) = app.monitor_from_point(cursor.x, cursor.y).ok().flatten() else {
+        let _ = panel.center();
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    let size = panel.outer_size().unwrap_or_default();
+    let (margin, offset) = (8.0 * scale, 16.0 * scale);
+    let (left, top) = (f64::from(area.position.x), f64::from(area.position.y));
+    let right = left + f64::from(area.size.width) - f64::from(size.width) - margin;
+    let bottom = top + f64::from(area.size.height) - f64::from(size.height) - margin;
+    let x = (cursor.x + offset).min(right).max(left + margin);
+    let y = (cursor.y + offset).min(bottom).max(top + margin);
+    let _ = panel.set_position(PhysicalPosition::new(x, y));
+}
+
+/// Shows Settings, building the window if needed. False when it could not be built.
+pub fn open_settings(app: &AppHandle) -> bool {
+    let state = app.state::<App>();
+    {
+        // Persist the default choice on first open, like the Swift app.
+        let mut settings = lock(&state.settings);
+        if settings.agent.is_none() {
+            settings.agent = Some(AgentChoice::detect());
+        }
+    }
+    let _ = state.save_settings();
+
+    if let Some(w) = app.get_webview_window(SETTINGS) {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return true;
+    }
+    let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
+        .title("Tweakie Settings")
+        .inner_size(540.0, 720.0)
+        .min_inner_size(480.0, 480.0)
+        .resizable(true)
+        .center()
+        .focused(true)
+        .build();
+    match built {
+        Ok(w) => {
+            let _ = w.set_focus();
+            true
+        }
+        Err(e) => {
+            eprintln!("tweakie: could not open Settings: {e}");
+            false
+        }
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<App>();
+    let ask_item = MenuItem::with_id(app, "ask", "Ask Tweakie", true, None::<&str>)?;
+    let record_item = CheckMenuItem::with_id(
+        app,
+        "record",
+        "Record Recent Activity",
+        true,
+        state.recording_wanted(),
+        None::<&str>,
+    )?;
+    let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Tweakie", true, None::<&str>)?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&ask_item];
+    // Only where the driver can pause recording: elsewhere it would record nothing.
+    if state.can_record() {
+        items.push(&record_item);
+    }
+    items.extend([
+        &settings_item as &dyn tauri::menu::IsMenuItem<Wry>,
+        &separator,
+        &quit_item,
+    ]);
+    let menu = Menu::with_items(app, &items)?;
+    let _ = state.ask_item.set(ask_item);
+    let _ = state.record_item.set(record_item);
+
+    TrayIconBuilder::with_id(TRAY)
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/tray.png"
+        ))?)
+        .icon_as_template(true)
+        .tooltip("Tweakie")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "ask" => ask(app.clone()),
+            "record" => {
+                let state = app.state::<App>();
+                let (on, first) = {
+                    let settings = lock(&state.settings);
+                    (!settings.record_activity, !settings.record_notice_shown)
+                };
+                // The first time, open Settings instead and leave the switch to the user there:
+                // they read the note on the macOS screen-access prompt before it appears.
+                if cfg!(target_os = "macos")
+                    && on
+                    && first
+                    && state.can_record()
+                    && open_settings(app)
+                {
+                    state.sync_tray(app, false);
+                    return;
+                }
+                if let Err(e) = state.set_recording(app, on) {
+                    eprintln!("tweakie: {e}");
+                }
+            }
+            "settings" => {
+                open_settings(app);
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let driver = current_driver();
+    let recorder = Arc::new(Recorder::new(driver.clone()));
+    let tails = Tails::new(driver.clone(), recorder.clone());
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            commands::panel_state,
+            commands::submit,
+            commands::cancel,
+            commands::close_panel,
+            commands::new_conversation,
+            commands::history,
+            commands::resume,
+            commands::clear_history,
+            commands::resize_panel,
+            commands::open_settings_window,
+            commands::settings_state,
+            commands::set_agent,
+            commands::save_model,
+            commands::test_connection,
+            commands::save_api_key,
+            commands::claude_code_status,
+            commands::set_hotkey,
+            commands::set_record_activity,
+            commands::set_allowed_apps,
+            commands::running_apps,
+            commands::request_permission,
+        ])
+        .setup(move |app| {
+            // A tray app: no Dock icon or app switcher entry on macOS.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let paths = app.path();
+            let settings_path = Settings::path(paths.app_config_dir()?);
+            let history_path = ConversationStore::default_path(&paths.data_dir()?);
+            let settings = Settings::load(&settings_path);
+            let first_launch = settings.agent.is_none();
+            app.manage(App {
+                driver,
+                settings_path,
+                settings: Mutex::new(settings),
+                provider: Mutex::new(None),
+                proxy: Mutex::new(ProxySettings::default()),
+                store: Mutex::new(ConversationStore::open(history_path)),
+                session: Mutex::new(Session::default()),
+                evidence_cache: Arc::new(EvidenceCache::new()),
+                task: Mutex::new(None),
+                recorder,
+                tails,
+                post_tail: Mutex::new(None),
+                return_tail_cancel: Mutex::new(None),
+                hunt_cancel: Mutex::new(None),
+                hunt_notes: Mutex::new(None),
+                hunt_trace: Mutex::new(None),
+                recorder_control: Mutex::new(()),
+                policy_change: Mutex::new(()),
+                hotkey_id: Mutex::new(None),
+                hotkey_note: Mutex::new(None),
+                ask_item: OnceLock::new(),
+                record_item: OnceLock::new(),
+            });
+
+            let handle = app.handle();
+            build_tray(handle)?;
+            let state = handle.state::<App>();
+            state.reload_provider();
+            state.apply_allowed_apps();
+            // Recording turned on before the note existed: show it once, since macOS repeats
+            // its screen-access prompt.
+            if cfg!(target_os = "macos")
+                && state.recording_wanted()
+                && !lock(&state.settings).record_notice_shown
+                && open_settings(handle)
+            {
+                lock(&state.settings).record_notice_shown = true;
+                let _ = state.save_settings();
+            }
+            state.apply_recording(handle);
+            if let Some(note) = state.register_hotkey(handle) {
+                eprintln!("tweakie: {note}");
+            }
+            // Create the panel up front so the first ask only has to show it.
+            panel_window(handle)?;
+
+            // Step 1 of the experience: connect an agent.
+            if first_launch || lock(&state.provider).is_none() {
+                open_settings(handle);
+            }
+
+            // Debug builds: open Settings even when a provider is ready, for UI checks.
+            #[cfg(debug_assertions)]
+            if std::env::var_os("TWEAKIE_OPEN_SETTINGS").is_some() {
+                open_settings(handle);
+            }
+
+            // Debug builds: `TWEAKIE_SMOKE_QUESTION=...` opens the panel and types the question
+            // into it, a scripted end-to-end check. The outcome is logged (commands::log_smoke).
+            #[cfg(debug_assertions)]
+            if let Ok(question) = std::env::var("TWEAKIE_SMOKE_QUESTION") {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    ask(handle.clone());
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let _ = handle.emit_to(PANEL, "smoke-question", question);
+                });
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Tweakie")
+        .run(|_app, event| {
+            // Closing Settings must not quit a tray app; only the Quit item does.
+            if let RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside_rect;
+
+    #[test]
+    fn window_rect_holds_the_cursor_only_inside() {
+        let origin = (-100, 50);
+        let size = (460, 120);
+        assert!(inside_rect((-100.0, 50.0), origin, size));
+        assert!(inside_rect((359.9, 169.9), origin, size));
+        assert!(!inside_rect((-100.1, 50.0), origin, size));
+        assert!(!inside_rect((-100.0, 170.0), origin, size));
+    }
+}

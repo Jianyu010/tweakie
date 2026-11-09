@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-(cd crates/tweakie-app && cargo tauri build --bundles app 2>&1 | tail -5)
+(cd src/ui && cargo tauri build --bundles app 2>&1 | tail -5)
 APP=target/release/bundle/macos/Tweakie.app
 
 # macOS ties privacy grants to the signature; a stable certificate keeps them across rebuilds

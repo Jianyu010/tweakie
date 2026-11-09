@@ -2,18 +2,18 @@
 
 Tweakie is a Rust workspace that builds on macOS and Windows
 (issue #11). Everything above the OS is shared. The Windows port therefore comes down to
-implementing one trait, `OsDriver`, in `crates/tweakie-driver-windows` (issue #5).
+implementing one trait, `OsDriver`, in `src/driver-windows` (issue #5).
 
 ## Workspace map
 
 | Crate | What it is | Who changes it |
 |---|---|---|
-| `crates/tweakie-driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
-| `crates/tweakie-contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
-| `crates/tweakie-tools` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
-| `crates/tweakie-driver-windows` | `WindowsDriver`: the full ask-flow capture (focused app, cursor, selection, browser URL, screenshot), Credential Manager secrets, the global hotkey and the Recorder's input watch/lock pause | Windows devs |
-| `crates/tweakie-driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
-| `crates/tweakie-probe` | CLI that captures through the current driver and prints the result | Shared |
+| `src/driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
+| `src/contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
+| `src/protocols` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
+| `src/driver-windows` | `WindowsDriver`: the full ask-flow capture (focused app, cursor, selection, browser URL, screenshot), Credential Manager secrets, the global hotkey and the Recorder's input watch/lock pause | Windows devs |
+| `src/driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
+| `src/probe-cli` | CLI that captures through the current driver and prints the result | Shared |
 
 The rest of the workspace (the Tauri app, the agent backends, the runtime and the layered
 components) is platform-independent: see AGENTS.md §6.2 and `ARCHITECTURE.md` §1. None of it
@@ -28,19 +28,19 @@ needs Windows-specific code beyond the driver.
 
 ```powershell
 cargo test --workspace
-cargo run -p tweakie-probe
+cargo run -p probe-cli
 ```
 
 The probe prints `driver: Windows` and one `note: … is not supported on Windows yet` per
 method you have not implemented. As you implement methods those notes disappear and the
-captured fields show up. `cargo run -p tweakie-probe -- --screenshot shot.jpg` also writes the
+captured fields show up. `cargo run -p probe-cli -- --screenshot shot.jpg` also writes the
 screenshot so you can look at it.
 
 ## What to implement, in order
 
 The v0 ask flow needs only the first group. The global hotkey (#62), the whole ask-flow capture,
 the read side of the UI tree (#102) and recent activity (#124) are done; `perform` and
-`request_permission` remain stubs. Each stub in `crates/tweakie-driver-windows/src/lib.rs` has a comment with the Windows API
+`request_permission` remain stubs. Each stub in `src/driver-windows/src/lib.rs` has a comment with the Windows API
 to start from.
 
 1. **Ask flow (parity with macOS v0)**
@@ -74,7 +74,7 @@ to start from.
      message-only-window thread; default Ctrl+Alt+T.
    - `secret_get` / `secret_set` / `secret_delete`: **done** — Credential Manager, target
      `app.tweakie/<account>`. The round-trip test writes one temporary credential:
-     `cargo test -p tweakie-driver-windows -- --ignored`.
+     `cargo test -p driver-windows -- --ignored`.
 2. **Tool API and actions** (not needed by the v0 ask flow)
    - `ui_tree`: **done** (#102) — the foreground window's UI Automation tree, for the Tool API
      (#6) and the UI-tree tier of the context compiler (#4); refused for an unallowed app (#177).
@@ -156,7 +156,7 @@ worker handle to be dropped; the next call starts a fresh one.
   replacement worker until it drains; further requests report `UI Automation is busy` instead of
   spawning threads without limit.
 - The live test needs a browser window. Pass `TWEAKIE_TEST_BROWSER_PID` to test one that is not
-  focused: `cargo test -p tweakie-driver-windows -- --ignored browser_url_live`.
+  focused: `cargo test -p driver-windows -- --ignored browser_url_live`.
 
 ### UI tree
 
@@ -183,16 +183,16 @@ normalized to 0..=1 fractions like the cursor. Names are capped at 512 character
 
 The root is whatever owns the foreground window, so call before showing Tweakie's own panel. An
 empty bounding rectangle (a provider that does not report geometry) is `None`, not a position at
-the monitor's corner. `tweakie-probe --ui-tree` prints the tree with indentation, roles, names,
+the monitor's corner. `probe-cli --ui-tree` prints the tree with indentation, roles, names,
 bounds and values; a live test needs an interactive desktop: `cargo test -p
-tweakie-driver-windows -- --ignored ui_tree_live`.
+driver-windows -- --ignored ui_tree_live`.
 
-The context compiler takes the tree through `tweakie_tools::api::ui_tree_evidence`: one compact
+The context compiler takes the tree through `protocols::api::ui_tree_evidence`: one compact
 line per element (indented children, role, name, bounds, a text field's value, focus and disabled
 state), wrapped as `Evidence` with `tool: "ui_tree"`, the window title as its source and the
 capture time as its cost. The text is `trusted: false` because names and values come from other
 apps, and the tools crate caps it at 20,000 characters (names 160, values 320) so one huge tree
-stays bounded. `tweakie-probe --ui-tree-evidence` prints exactly that block. The handle is minted
+stays bounded. `probe-cli --ui-tree-evidence` prints exactly that block. The handle is minted
 by the caller; resolving it belongs to the evidence cache (#6).
 
 ## Windows Graphics Capture
@@ -231,12 +231,12 @@ RGB, scales the long edge to `max_dimension` (never upscaling) and encodes JPEG 
   window's hosted app is resolved per window. This keeps the cursor crop free of excluded pixels.
 - `SetIsCursorCaptureEnabled` and `SetIsBorderRequired(false)` are best effort: older builds do not
   implement the border setter.
-- Live check: `cargo test -p tweakie-driver-windows -- --ignored screenshot_live` prints the JPEG
+- Live check: `cargo test -p driver-windows -- --ignored screenshot_live` prints the JPEG
   size and dimensions without saving the image.
 
 ## Rules every driver follows
 
-The full contract is in the `tweakie_driver` crate docs (`cargo doc -p tweakie-driver --open`).
+The full contract is in the `driver` crate docs (`cargo doc -p driver --open`).
 The rules that matter most on Windows:
 
 - **Errors are notes, not failures.** Return `DriverError::Unsupported` for anything not done,
@@ -255,7 +255,7 @@ The rules that matter most on Windows:
 ## Dependencies
 
 Add Windows-only crates under `[target.'cfg(windows)'.dependencies]` in
-`crates/tweakie-driver-windows/Cargo.toml`, for example the `windows` crate with only the
+`src/driver-windows/Cargo.toml`, for example the `windows` crate with only the
 features you use. The crate is `#![cfg(windows)]`, so macOS and Linux builds never see them.
 
 ## Before opening a PR
@@ -264,11 +264,11 @@ features you use. The crate is `#![cfg(windows)]`, so macOS and Linux builds nev
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p tweakie-probe
+cargo run -p probe-cli
 ```
 
 Paste the probe output into the PR (redact anything private on your screen). If you change the
-`OsDriver` trait, update the macOS stub and the `FakeDriver` in `tweakie-tools` (`src/sensors.rs`)
+`OsDriver` trait, update the macOS stub and the `FakeDriver` in `protocols` (`src/sensors.rs`)
 in the same PR.
 
 ### What CI proves, and what needs a Windows machine
@@ -278,16 +278,16 @@ CI runs on a Linux runner (`rust.yml`), so it never runs Windows code.
 | Proved by CI | How |
 |---|---|
 | The Windows code type-checks and is clippy-clean | `cargo clippy --target x86_64-pc-windows-msvc` |
-| Every crate, binary (`tweakie-probe.exe`, `tweakie.exe`) and test binary links against the MSVC CRT and Windows SDK import libraries | `cargo xwin build` and `cargo xwin test --no-run` (#65) |
+| Every crate, binary (`probe-cli.exe`, `tweakie.exe`) and test binary links against the MSVC CRT and Windows SDK import libraries | `cargo xwin build` and `cargo xwin test --no-run` (#65) |
 
 | Needs a real Windows machine | How | Why CI cannot |
 |---|---|---|
-| Driver methods return the right thing | `cargo run -p tweakie-probe`, output pasted into the PR | nothing Windows runs in CI: no Wine on the runner |
+| Driver methods return the right thing | `cargo run -p probe-cli`, output pasted into the PR | nothing Windows runs in CI: no Wine on the runner |
 | Windows unit tests pass | `cargo test --workspace` | the test binaries are linked, not run |
-| The app shows its icon and manifest | a native `cargo build -p tweakie-app` (it runs the resource compiler) | the runner has no resource compiler, so `tweakie.exe` links without them |
+| The app shows its icon and manifest | a native `cargo build -p ui` (it runs the resource compiler) | the runner has no resource compiler, so `tweakie.exe` links without them |
 | A dependency that compiles C or C++ builds | any native build | the runner has no `clang-cl`; such a dependency fails the link step until one is added |
 
-So a PR that touches `crates/tweakie-driver-windows` still runs the tests and pastes the probe
+So a PR that touches `src/driver-windows` still runs the tests and pastes the probe
 output (see "Before opening a PR"): the link step catches a missing import library or a broken
 test binary, not wrong behavior.
 
