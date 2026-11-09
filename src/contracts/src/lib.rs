@@ -9,7 +9,11 @@ mod budget;
 mod evidence;
 mod hunt;
 mod issue;
+mod media;
 mod packet;
+mod presentation;
+mod probe;
+mod router;
 mod tool;
 mod trace;
 
@@ -25,6 +29,20 @@ pub use evidence::{
 };
 pub use hunt::{ContextBundle, HuntOutcome, HuntPlan, HuntRequest, HuntStep, TargetModel};
 pub use issue::{Issue, IssueKind};
+pub use media::{
+    ArtifactDescriptor, EphemeralMediaDescriptor, LeaseId, MediaId, MediaKind, MediaLocation,
+    MediaRef, MetadataKind, MetadataRecord, TtlPolicy,
+};
 pub use packet::{ContextPacket, EarlierFrame, describe_tail};
+pub use presentation::{
+    AvatarAnimate, AvatarMove, DockEdge, OutputGrade, PresentationCommand, PresentationSurface,
+    RaiseChatbox, ScreenRect, ShowBubble, ShowHighlight,
+};
+pub use probe::{
+    CancelRequest, CancelTarget, Cancelled, Capabilities, CaptureKind, GetCapabilitiesRequest,
+    Heartbeat, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
+    PrivacyPolicy, ProbeMessage, ProbeSessionId, ProbeTrigger, RequestId, SubscribeRequest,
+};
+pub use router::{ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId};
 pub use tool::{SideEffect, ToolManifest};
 pub use trace::TraceEvent;

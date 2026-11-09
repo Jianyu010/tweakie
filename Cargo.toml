@@ -24,6 +24,7 @@ recorder = { path = "src/recorder" }
 ambient-rt = { path = "src/ambient-rt" }
 media-manager = { path = "src/media-manager" }
 protocols = { path = "src/protocols" }
+rules = { path = "src/rules" }
 tweaker = { path = "src/tweaker" }
 usecase = { path = "src/usecase" }
 

@@ -92,7 +92,7 @@ LABELING.md          the binding issue/PR label standard
 .editorconfig        editor defaults (4 spaces; 2 for yml/json/md/toml)
 .gitignore           build output, Python caches
 src/              Rust workspace, one crate per box of the layered design (§6.2):
-  L0 contracts (boundary types), common (utilities)
+  L0 contracts (boundary types), common (utilities), rules (declarative data tables)
   L1 driver (+ -macos, -windows), guard, media-manager
   L2 recorder, protocols, inference, engines
   L3 probe, model-call, tweaker
@@ -129,13 +129,13 @@ scripts/             bundle-app.sh; ci_*.py (labels, hygiene, gate, merger, laye
 The layout and its rules come from `docs/specs/2026-10-22-layered-architecture.md` (§2–§6, §9);
 `ARCHITECTURE.md` §1 says what each crate holds today. `make check` enforces the first two rules.
 
-- **Downward only.** Layers: L0 `contracts`, `common` · L1 `driver*`, `guard`, `media-manager` ·
+- **Downward only.** Layers: L0 `contracts`, `common`, `rules` · L1 `driver*`, `guard`, `media-manager` ·
   L2 `recorder`, `protocols`, `inference`, `engines` · L3 `probe`, `model-call`, `tweaker` · L4
   `ambient-rt` · L5 `ui`, `probe-cli`, `usecase`, `mcp-server`. A crate depends only on
   crates in lower layers, never on one beside or above it, in every dependency table (dev and build
-  included). The only same-layer edges: `contracts` → `common`, `driver-*` → `driver`,
-  `protocols-*` → `protocols`. `probe` never depends on `engines`: probing is read-only by
-  construction. (`scripts/ci_layers.py`, `make layers`.)
+  included). The only same-layer edges: `contracts` → `common`, `rules` → `contracts`,
+  `driver-*` → `driver`, `protocols-*` → `protocols`. `probe` never depends on `engines`: probing
+  is read-only by construction. (`scripts/ci_layers.py`, `make layers`.)
 - **One facade per component.** A crate in L1–L4 other than the driver crates has `pub mod api;`
   as the only public item of `src/lib.rs`; `api` re-exports what other crates may use, and
   everything else is private or `pub(crate)`. Callers import `tweakie_<crate>::api::…`.
