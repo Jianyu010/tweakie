@@ -1,0 +1,46 @@
+# Current status
+
+Updated 2026-11-10. This page is mutable current guidance, not a history log.
+
+## What is accepted and built on `main` today
+
+- **Rust-only workspace under `src/*`** ([ADR-0006](adr/0006-rust-only.md), #191) across 6 layers (L0–L5)
+  enforced by `make check` (`scripts/ci_layers.py`, [ADR-0001](adr/0001-ci-runs-make-check.md)).
+- **End-to-end ask flow**: `ui` → `ambient-rt` → `probe` Quick lane + `recorder` rolling buffer & tails
+  → `model-call` streaming (`ClaudeCodeProvider` / `AnthropicProvider` / `OpenAiProvider`) → `media-manager`
+  (`ConversationStore` & in-memory `EvidenceCache`).
+- **Boundary schemas and declarative rules**: strong-typed boundary schemas in `src/contracts` and
+  declarative policy/routing tables in `src/rules` (#192).
+- **Default-deny capture policy**: `CapturePolicy` by stable app ID across macOS and Windows drivers,
+  `Recorder`, `Session`, and `ConversationStore`, with prompt-injection sanitization in `model-call`
+  (#164, #177, #187).
+- **Automation and CI infrastructure**: self-hosted CI gate (`tweakie-gate`), AI review gate
+  (`opencode-review`, [ADR-0005](adr/0005-ai-review-gate.md)), automatic merger (`tweakie-merge`,
+  [ADR-0002](adr/0002-merge-gate-and-merger.md)), and 15-minute `gate-tick` sweep (`tweakie-tick`, #92).
+- **Owner-approved self-evolving documentation governance** (#211): concise static [AGENTS.md](../AGENTS.md)
+  / `CLAUDE.md`, [docs/README.md](README.md), `docs/protocols/`, `docs/procedures/`, `docs/lessons/`,
+  and unified history in [docs/UPDATES.md](UPDATES.md) + `docs/updates/`.
+
+## In-flight and proposed work (Synthesized Desktop Companion Architecture, RFC #198 & Streams #205–#210)
+
+Wave 2B/2C and feature streams (#193–#197, #205–#210):
+
+- **Stream 1 (#205)**: Multimodal `protocols` readers (`pdf_reader`, `webpage_reader`, `video_watcher`,
+  `audio_analyzer`/OCR).
+- **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
+  `PresentationArbiter` (ambient presence vs raised chatbox).
+- **Stream 3 (#207, #193)**: `media-manager` unified storage over memory ring (`LeaseId`/TTL),
+  SQLite WAL metadata, and content-addressed blob filesystem.
+- **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
+  confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
+- **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (protobuf + gRPC) and `Harness`
+  Context Engine.
+- **Stream 6 (#210, #196, #197)**: `ThemeRouter`, `WorkerRouter`, `TweakieCore`, `ModelRouter`, and DAG
+  `WorkflowEngine` with `tweaker` verification/rollback.
+
+## Open questions (ask, do not guess)
+
+- **Accepting ADR-0004**: changes read-only invariant 7 to Guard-gated action execution.
+- **Spec open questions**: see `docs/specs/2026-10-22-layered-architecture.md` §10.
+- **Label taxonomy**: `area/*` label manifest values (#27).
+- **Storage economics**: retention and compression thresholds for blob storage and attention ring buffers.

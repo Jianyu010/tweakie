@@ -2719,6 +2719,7 @@ dependencies = [
  "common",
  "contracts",
  "media-manager",
+ "rules",
  "serde_json",
 ]
 
@@ -2727,13 +2728,16 @@ name = "probe-cli"
 version = "0.1.0"
 dependencies = [
  "ambient-rt",
+ "common",
  "contracts",
  "driver",
  "driver-macos",
  "driver-windows",
  "objc2-core-foundation",
+ "probe",
  "protocols",
  "recorder",
+ "rules",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-Closes #<!-- issue number: issue first, PR next (AGENTS.md §10) -->
+Closes #<!-- issue number: issue first, PR next (docs/procedures/change-control.md) -->
 
 ## What and why
 
@@ -6,12 +6,13 @@ Closes #<!-- issue number: issue first, PR next (AGENTS.md §10) -->
 
 ## Checklist
 
-- [ ] Platform evidence (ADR-0005; CI is Linux only): `make check-mac` passes on a Mac if this
-  touches `src/driver-macos` or `src/ui`; `probe-cli`
+- [ ] Platform evidence (ADR-0005, see docs/procedures/verification.md; CI is Linux only):
+  `make check-mac` passes on a Mac if this touches `src/driver-macos` or `src/ui`; `probe-cli`
   output from Windows is below if it touches `src/driver-windows`; otherwise n/a.
   Not run? Say so and ask a maintainer.
-- [ ] Docs updated in this PR where behavior changed: `README.md`, `ARCHITECTURE.md`, a status
-  entry file in `docs/status/` (`AGENTS.md` §2; never §2 itself)
-- [ ] Changes an invariant, a boundary or the stack? ⇒ new ADR in `docs/adr/`
+- [ ] Docs updated in this PR where behavior changed: `README.md`, `ARCHITECTURE.md`, a status or
+  update entry file in `docs/updates/` or `docs/status/` (see docs/procedures/documentation-maintenance.md
+  and docs/UPDATES.md)
+- [ ] Changes an invariant, a boundary or the stack? ⇒ new ADR in `docs/adr/` (docs/procedures/change-control.md)
 - [ ] Open as a draft until ready; marking it ready lets it merge itself once tier 1 and the AI
   review pass and each review finding is answered (add `pr/hold` to stop that)

@@ -89,7 +89,8 @@ pub enum ProbeTrigger {
 }
 
 /// What an `Observe`/`Subscribe` may collect; the Probe enforces it per item.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PrivacyPolicy {
     /// Apps whose windows and text are never captured (the Recorder deny list).
     #[serde(default)]
@@ -103,6 +104,18 @@ pub struct PrivacyPolicy {
     pub include_selection: bool,
     #[serde(default = "default_true")]
     pub include_screenshots: bool,
+}
+
+impl Default for PrivacyPolicy {
+    fn default() -> Self {
+        Self {
+            denied_apps: Vec::new(),
+            respect_pause: true,
+            include_urls: true,
+            include_selection: true,
+            include_screenshots: true,
+        }
+    }
 }
 
 fn default_true() -> bool {

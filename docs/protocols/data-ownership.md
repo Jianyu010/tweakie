@@ -1,0 +1,54 @@
+# Authoritative data ownership
+
+[Documentation updates](../UPDATES.md) · [Pending entries](../updates/README.md)
+
+**Status: accepted ownership boundaries (`media-manager`, `guard`, `driver`, `recorder`, `ambient-rt`, `ui`); SQLite WAL schema evolution proposed under RFC #198.**
+
+Every data domain in Tweakie has exactly one authoritative owner. No cross-owner
+direct database writes, shared mutable caches, or back-door filesystem mutations are
+permitted. External readers access data strictly through the owning crate's public `api`.
+
+---
+
+## 1. Data ownership matrix
+
+| Owner | Authoritative state | Write boundary & persistence |
+|---|---|---|
+| `media-manager` (L1) | **Conversation history:** `ConversationStore` turns (question, answer, text-only context description, timestamp). Bound to the allowlist revision at creation.<br>**Evidence cache:** In-memory full context items behind drill-down handles (`h-<session>-<n>`), LRU 64 items / 32 MiB.<br>**Blob store:** Content-addressed disk artifacts (`Artifact`, `MediaRef`, `LeaseId`/TTL). | Writes through `media_manager::api::ConversationStore` (`history.json`, migrating to SQLite WAL under RFC #198). `EvidenceCache` is strictly in-memory (RAM only). |
+| `guard` (L1) | **Capture policy allowlist:** Set of allowed stable app IDs, with monotonic revision epoch.<br>**Capability grants & action budgets:** Active grants and remaining token/action limits.<br>**Confirmation tickets & audit log:** Outstanding `ConfirmTicket` records and append-only action audit journal. | Writes through `guard::api::Guard`. Policy and grants in OS app support data directory; audit log is append-only. |
+| `driver` (`-macos`, `-windows`, L1) | **OS secret credentials:** API keys (`anthropic-api-key`, `openai-api-key`, `claude-code-api-key`) and system proxy configurations. | Writes through `driver::api::OsDriver::secret_{set,delete}` into macOS Keychain or Windows Credential Manager. |
+| `recorder` (L2) | **Attention video buffer:** Dense tier (10 s, display under cursor at 2 fps, other displays at 0.5 fps), sparse tier (3 min focus/click/scroll milestones, max 60 frames / 15 MB), and 10-minute interaction event track. | Writes in `recorder::api::Recorder` memory ring buffers. **Never written to disk.** Cleared when recording pauses, on allowlist change, or on exit. |
+| `ambient-rt` (L4) | **Active session state:** `Session` model, uncommitted turn drafts, attention clip `Arc`, and cross-turn diff baselines.<br>**Routing & arbitration:** `ThemeRouter` session tracking, `WorkerRouter` concurrency limits, and `PresentationArbiter` grade levels. | Maintained in `ambient_rt::api::Session` memory state machine. Diff baselines and theme sessions are never written to disk. |
+| `ui` (L5) | **User settings & UI state:** `settings.json` (agent choice, endpoint base URLs, model IDs, image toggle, hotkey preset, allowlist display items), and Tauri window coordinates. | Writes to `settings.json` in user data directory via Tauri filesystem APIs. |
+
+---
+
+## 2. Invariants and lifecycle rules
+
+### Ephemeral pixel memory guarantees
+Under Invariant 4, screenshots and raw video frames are strictly ephemeral:
+- `ConversationStore` strips clips, previous frames, and tails before serializing turns
+  to disk (`describe_for_history()`). History retains only textual descriptions.
+- `EvidenceCache` items live in memory only. When the user switches sessions, resets the
+  conversation, or modifies app access permissions, the cache is completely purged and a
+  new session ID is minted.
+- Stale drill-down handles (`h-<old_session>-<n>`) immediately fail with `Issue::expired()`.
+
+### Allowlist binding and revocation propagation (#177)
+- Every conversation turn is permanently bound to the stable allowlist configuration under
+  which it was captured.
+- If the user modifies the allowlist in Settings, the revision epoch increments. In-flight
+  captures matching the old epoch are discarded.
+- The `Recorder` drops its current buffer, the `EvidenceCache` is cleared, and active
+  conversations under the old policy can be read in history read-only, but cannot be resumed
+  without re-verifying context under the new policy.
+
+### Data storage directories
+All persistent files must be stored within the operating system's designated user data
+directory:
+- **macOS:** `~/Library/Application Support/app.tweakie/`
+- **Windows:** `%APPDATA%\app.tweakie\`
+- **Linux / CI:** `$XDG_DATA_HOME/tweakie/` (or `~/.local/share/tweakie/`)
+
+No database file, history JSON, temporary capture blob, or log file may ever be created
+inside the repository source tree (`src/` or `docs/`).
