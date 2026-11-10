@@ -12,6 +12,7 @@ pub use crate::theme_router::{
 };
 pub use crate::wiring::system_proxy;
 pub use crate::worker_router::{
-    TaskExecutor, TaskId, TaskOutcome, TaskSpec, WorkerConfig, WorkerRouter,
+    TaskExecutor, TaskFailure, TaskId, TaskOutcome, TaskReport, TaskSpec, WorkerConfig,
+    WorkerRouter,
 };
 pub use common::Cancel;

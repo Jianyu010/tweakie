@@ -41,10 +41,28 @@ pub struct TaskOutcome<Output> {
     pub output: Output,
 }
 
-/// The pluggable unit of work. One instance is built per worker thread from the factory
-/// the [`WorkerRouter`] was given, so concurrent themes never share mutable executor
-/// state. The implementation polls `cancel` and returns early with `IssueKind::Cancelled`
-/// when superseded; anything else is a note, not a panic.
+/// A run that finished with an error that was not cancellation: the executor's note
+/// (`Issue`) is surfaced so a caller can tell failure from "still running".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFailure {
+    pub task_id: TaskId,
+    pub theme: ThemeSessionId,
+    pub fingerprint: String,
+    pub issue: Issue,
+}
+
+/// What the result channel carries: one report per finished run that was still wanted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskReport<Output> {
+    Completed(TaskOutcome<Output>),
+    Failed(TaskFailure),
+}
+
+/// The pluggable unit of work. One instance is built per theme from the factory the
+/// [`WorkerRouter`] was given, so a theme's executor is its actor state: it only ever
+/// runs that theme's tasks, serially, and never sees another theme. The implementation
+/// polls `cancel` and returns early with `IssueKind::Cancelled` when superseded; a panic
+/// is caught by the pool and reported as a `Failed` report, never as a wedged theme.
 pub trait TaskExecutor: Send + 'static {
     type Output: Send + 'static;
     fn run(&mut self, spec: &TaskSpec, cancel: Cancel) -> Result<Self::Output, Issue>;
@@ -68,7 +86,7 @@ struct QueuedTask {
     cancel: Cancel,
 }
 
-struct Shared {
+struct Shared<E: TaskExecutor> {
     /// Per-theme mailbox, keyed by the session id's string; one entry per live theme, FIFO.
     /// `ThemeSessionId` carries no `Hash` (it is a contract type), so the key is its value.
     queues: Mutex<HashMap<String, VecDeque<QueuedTask>>>,
@@ -79,28 +97,34 @@ struct Shared {
     running_themes: Mutex<HashSet<String>>,
     /// In-flight runs by `(theme, fingerprint)`, with the token a newer submit cancels.
     in_flight: Mutex<HashMap<(String, String), (TaskId, Cancel)>>,
+    /// One executor per theme — the actor state; created from `factory` on the theme's
+    /// first task. A theme's tasks are serial, so its executor never runs concurrently
+    /// with itself and never sees another theme.
+    executors: Mutex<HashMap<String, Arc<Mutex<E>>>>,
+    /// Builds a theme's executor on first use.
+    factory: Arc<dyn Fn() -> E + Send + Sync>,
     stop: AtomicBool,
 }
 
 /// The result channel's sender side, shared with the workers; `None` once shut down.
-type ResultTx<Output> = Arc<Mutex<Option<std::sync::mpsc::Sender<TaskOutcome<Output>>>>>;
+type ResultTx<Output> = Arc<Mutex<Option<std::sync::mpsc::Sender<TaskReport<Output>>>>>;
 
 /// Schedules per-theme analysis. `submit` is non-blocking; results are polled through
 /// [`WorkerRouter::next_result`] / [`WorkerRouter::wait_result`]. `shutdown` joins every
 /// worker, so no thread and no channel outlives the router.
 pub struct WorkerRouter<E: TaskExecutor> {
-    shared: Arc<Shared>,
+    shared: Arc<Shared<E>>,
     workers: Vec<JoinHandle<()>>,
     /// Held to complete on shutdown, so late completions cannot send into a dead channel
     /// and the receiver side sees a clean close.
     result_tx: ResultTx<E::Output>,
-    result_rx: std::sync::mpsc::Receiver<TaskOutcome<E::Output>>,
+    result_rx: std::sync::mpsc::Receiver<TaskReport<E::Output>>,
     next_task_id: u64,
 }
 
 impl<E: TaskExecutor> WorkerRouter<E> {
-    /// Spawns `config.max_concurrency` workers, each with its own executor built from
-    /// `factory`.
+    /// Spawns the worker pool (at least one worker even for a zero config) and prepares
+    /// per-theme executors built from `factory` on each theme's first task.
     pub fn new<F>(config: WorkerConfig, factory: F) -> Self
     where
         F: Fn() -> E + Send + Sync + 'static,
@@ -112,14 +136,16 @@ impl<E: TaskExecutor> WorkerRouter<E> {
             work_available: Condvar::new(),
             running_themes: Mutex::new(HashSet::new()),
             in_flight: Mutex::new(HashMap::new()),
+            executors: Mutex::new(HashMap::new()),
+            factory: Arc::new(factory),
             stop: AtomicBool::new(false),
         });
-        let workers = (0..config.max_concurrency)
+        let worker_count = config.max_concurrency.max(1);
+        let workers = (0..worker_count)
             .map(|_| {
                 let shared = Arc::clone(&shared);
                 let result_tx = Arc::clone(&result_tx);
-                let mut executor = factory();
-                std::thread::spawn(move || worker_loop(&shared, &result_tx, &mut executor))
+                std::thread::spawn(move || worker_loop(&shared, &result_tx))
             })
             .collect();
         Self {
@@ -188,13 +214,14 @@ impl<E: TaskExecutor> WorkerRouter<E> {
         Ok(task_id)
     }
 
-    /// A completed result when one is ready, without blocking.
-    pub fn next_result(&self) -> Option<TaskOutcome<E::Output>> {
+    /// A finished run's report when one is ready, without blocking: `Completed` or
+    /// `Failed`. Cancelled and superseded runs never produce a report.
+    pub fn next_result(&self) -> Option<TaskReport<E::Output>> {
         self.result_rx.try_recv().ok()
     }
 
-    /// Blocks until a result arrives or the pool is shut down and drained.
-    pub fn wait_result(&self) -> Option<TaskOutcome<E::Output>> {
+    /// Blocks until a report arrives or the pool is shut down and drained.
+    pub fn wait_result(&self) -> Option<TaskReport<E::Output>> {
         self.result_rx.recv().ok()
     }
 
@@ -213,8 +240,11 @@ impl<E: TaskExecutor> WorkerRouter<E> {
             self.shared.work_available.notify_all();
         }
         self.result_tx.lock().unwrap().take();
+        // The loop catches executor panics, so a join error means the worker itself
+        // panicked outside the run; the router is shutting down either way, and Drop
+        // must never panic.
         for worker in self.workers.drain(..) {
-            worker.join().expect("worker-router: worker panicked");
+            let _ = worker.join();
         }
     }
 }
@@ -225,11 +255,7 @@ impl<E: TaskExecutor> Drop for WorkerRouter<E> {
     }
 }
 
-fn worker_loop<E: TaskExecutor>(
-    shared: &Shared,
-    result_tx: &ResultTx<E::Output>,
-    executor: &mut E,
-) {
+fn worker_loop<E: TaskExecutor>(shared: &Shared<E>, result_tx: &ResultTx<E::Output>) {
     loop {
         let task = {
             let mut queues = shared.queues.lock().unwrap();
@@ -256,7 +282,30 @@ fn worker_loop<E: TaskExecutor>(
             }
         };
 
-        let output = executor.run(&task.spec, task.cancel.clone());
+        // The theme's own executor: created on its first task, so it is the theme's
+        // actor state. A panic inside `run` is caught and reported, never unwound into
+        // the scheduler.
+        let executor = {
+            let mut executors = shared.executors.lock().unwrap();
+            Arc::clone(
+                executors
+                    .entry(task.spec.theme.0.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new((shared.factory)()))),
+            )
+        };
+        let output = {
+            let mut executor = executor.lock().unwrap();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                executor.run(&task.spec, task.cancel.clone())
+            }))
+        };
+        let output = match output {
+            Ok(result) => result,
+            Err(_) => Err(Issue::new(
+                IssueKind::Failed,
+                "worker-router: the executor panicked",
+            )),
+        };
         let was_cancelled = task.cancel.is_cancelled()
             || shared.stop.load(Ordering::Relaxed)
             || matches!(&output, Err(issue) if issue.kind == IssueKind::Cancelled);
@@ -279,15 +328,23 @@ fn worker_loop<E: TaskExecutor>(
             .remove(&task.spec.theme.0);
         shared.work_available.notify_one();
 
-        if !was_cancelled && let Ok(output) = output {
-            let outcome = TaskOutcome {
-                task_id: task.spec.task_id,
-                theme: task.spec.theme.clone(),
-                fingerprint: task.spec.fingerprint.clone(),
-                output,
+        if !was_cancelled {
+            let report = match output {
+                Ok(output) => TaskReport::Completed(TaskOutcome {
+                    task_id: task.spec.task_id,
+                    theme: task.spec.theme.clone(),
+                    fingerprint: task.spec.fingerprint.clone(),
+                    output,
+                }),
+                Err(issue) => TaskReport::Failed(TaskFailure {
+                    task_id: task.spec.task_id,
+                    theme: task.spec.theme.clone(),
+                    fingerprint: task.spec.fingerprint.clone(),
+                    issue,
+                }),
             };
             if let Some(tx) = result_tx.lock().unwrap().as_ref()
-                && tx.send(outcome).is_err()
+                && tx.send(report).is_err()
             {
                 return; // the router is gone; nothing left to report to
             }
@@ -326,10 +383,19 @@ mod tests {
         /// When set, the first two runs rendezvous here — a reusable arrival count, so a
         /// later run sees the rendezvous already satisfied and passes through.
         rendezvous: Option<Arc<AtomicUsize>>,
+        /// Every run fails with this note (failures must surface, not vanish).
+        fail: bool,
+        /// A run whose payload equals this panics (a panic must not wedge the theme).
+        panic_payload: Option<String>,
+        /// (theme, executor instance id) of every run, to prove per-theme executors.
+        executor_ids: Arc<Mutex<Vec<(String, u64)>>>,
+        /// Issues the next executor's instance id.
+        next_instance: Arc<AtomicUsize>,
     }
 
     struct FakeExecutor {
         state: FakeState,
+        instance_id: u64,
     }
 
     impl TaskExecutor for FakeExecutor {
@@ -353,7 +419,15 @@ mod tests {
                     }
                 }
                 self.state.started.lock().unwrap().push((theme.clone(), id));
+                self.state
+                    .executor_ids
+                    .lock()
+                    .unwrap()
+                    .push((theme.clone(), self.instance_id));
                 self.state.started_count.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.state.panic_payload.as_deref() == Some(spec.payload.as_str()) {
+                panic!("injected executor panic for {theme}/{id}");
             }
             let result = (|| {
                 if let Some(arrived) = &self.state.rendezvous {
@@ -381,6 +455,9 @@ mod tests {
                     self.state.saw_cancel.store(true, Ordering::SeqCst);
                     return Err(Issue::new(IssueKind::Cancelled, "superseded"));
                 }
+                if self.state.fail {
+                    return Err(Issue::new(IssueKind::Failed, "analysis failed"));
+                }
                 Ok(format!("done-{theme}-{id}"))
             })();
             self.state.serial.fetch_sub(1, Ordering::SeqCst);
@@ -400,6 +477,10 @@ mod tests {
             started_count: Arc::new(AtomicUsize::new(0)),
             saw_cancel: Arc::new(AtomicBool::new(false)),
             rendezvous: None,
+            fail: false,
+            panic_payload: None,
+            executor_ids: Arc::new(Mutex::new(Vec::new())),
+            next_instance: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -422,7 +503,16 @@ mod tests {
         let state = state.clone();
         WorkerRouter::new(config, move || FakeExecutor {
             state: state.clone(),
+            instance_id: state.next_instance.fetch_add(1, Ordering::SeqCst) as u64 + 1,
         })
+    }
+
+    /// Unwrap a report that must be a completion.
+    fn expect_done(report: TaskReport<String>) -> TaskOutcome<String> {
+        match report {
+            TaskReport::Completed(outcome) => outcome,
+            TaskReport::Failed(failure) => panic!("expected a completion, got {failure:?}"),
+        }
     }
 
     #[test]
@@ -483,7 +573,9 @@ mod tests {
         // Every one of the six results arrives, tagged with its theme and task id.
         let mut results = Vec::new();
         for _ in 0..6 {
-            results.push(router.wait_result().expect("all six tasks complete"));
+            results.push(expect_done(
+                router.wait_result().expect("all six tasks complete"),
+            ));
         }
         spin_until(|| st.started_count.load(Ordering::SeqCst) == st.finished.lock().unwrap().len());
         assert!(router.next_result().is_none());
@@ -545,7 +637,7 @@ mod tests {
 
         // Only the second task's result surfaces, tagged with its theme and id.
         st.release.store(u64::MAX, Ordering::SeqCst);
-        let outcome = router.wait_result().expect("the surviving task completes");
+        let outcome = expect_done(router.wait_result().expect("the surviving task completes"));
         assert_eq!(outcome.theme, theme("v"));
         assert_eq!(outcome.task_id, second);
         assert_eq!(outcome.output, format!("done-v-{}", second.0));
@@ -576,7 +668,7 @@ mod tests {
         st.release.store(u64::MAX, Ordering::SeqCst);
         // Exactly one outcome is ever sent — the surviving task's. Wait for it, then
         // assert the pool went quiet with nothing else surfaced.
-        let outcome = router.wait_result().expect("the surviving task completes");
+        let outcome = expect_done(router.wait_result().expect("the surviving task completes"));
         assert!(
             outcome.output.ends_with("-4"),
             "only the latest task survives, got {outcome:?}"
@@ -626,5 +718,86 @@ mod tests {
         }
         // The drop-joined shutdown cancelled the in-flight run before joining.
         assert!(st.saw_cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_failed_run_is_surfaced_as_a_failure_report() {
+        let mut st = state();
+        st.fail = true;
+        let mut router = pool(WorkerConfig::default(), &st);
+
+        let id = router.submit(theme("f"), "f1", "payload").unwrap();
+        let report = router.wait_result().expect("a failed run still reports");
+        let TaskReport::Failed(failure) = report else {
+            panic!("expected a failure report, got {report:?}");
+        };
+        assert_eq!(failure.task_id, id);
+        assert_eq!(failure.theme, theme("f"));
+        assert_eq!(failure.fingerprint, "f1");
+        assert_eq!(failure.issue.kind, IssueKind::Failed);
+        router.shutdown();
+    }
+
+    #[test]
+    fn an_executor_panic_is_caught_and_the_theme_keeps_working() {
+        let mut st = state();
+        st.panic_payload = Some("boom".into());
+        let mut router = pool(WorkerConfig::default(), &st);
+
+        router.submit(theme("p"), "f1", "boom").unwrap();
+        let report = router.wait_result().expect("the panic still reports");
+        let TaskReport::Failed(failure) = report else {
+            panic!("a panic must surface as a failure report, got {report:?}");
+        };
+        assert!(failure.issue.message.contains("panicked"));
+
+        // The failure report is sent after the scheduler cleared the run's bookkeeping,
+        // so the theme is not wedged: its next task runs to completion.
+        router.submit(theme("p"), "f2", "fine").unwrap();
+        let outcome = expect_done(router.wait_result().expect("the theme recovers"));
+        assert_eq!(outcome.output, "done-p-2");
+        router.shutdown();
+    }
+
+    #[test]
+    fn executors_are_kept_per_theme() {
+        let st = state();
+        let mut router = pool(WorkerConfig { max_concurrency: 2 }, &st);
+
+        router.submit(theme("t1"), "f1", "one").unwrap();
+        router.submit(theme("t2"), "f1", "one").unwrap();
+        router.submit(theme("t1"), "f2", "two").unwrap();
+        for _ in 0..3 {
+            expect_done(router.wait_result().expect("all tasks complete"));
+        }
+        let runs = st.executor_ids.lock().unwrap();
+        let executor_of = |theme: &str| {
+            runs.iter()
+                .filter(|(t, _)| t == theme)
+                .map(|(_, id)| *id)
+                .collect::<Vec<_>>()
+        };
+        // Every run of one theme saw exactly one executor instance — the theme's own
+        // actor state — whatever worker thread carried it.
+        for name in ["t1", "t2"] {
+            let ids = executor_of(name);
+            assert!(
+                ids.windows(2).all(|pair| pair[0] == pair[1]),
+                "theme {name} must keep one executor, saw {ids:?}"
+            );
+        }
+        assert_eq!(runs.len(), 3);
+        router.shutdown();
+    }
+
+    #[test]
+    fn a_zero_concurrency_config_still_runs_work() {
+        let st = state();
+        let mut router = pool(WorkerConfig { max_concurrency: 0 }, &st);
+
+        router.submit(theme("z"), "f1", "payload").unwrap();
+        let outcome = expect_done(router.wait_result().expect("the task runs"));
+        assert_eq!(outcome.output, "done-z-1");
+        router.shutdown();
     }
 }

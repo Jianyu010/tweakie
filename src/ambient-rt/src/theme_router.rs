@@ -107,7 +107,7 @@ impl ThemeRouter {
             let mut candidates = vec![best.0.clone()];
             candidates.extend(ambiguous);
             if let Some(chosen) = self.resolver.resolve(evidence, &candidates)
-                && self.sessions.contains_key(&chosen.0)
+                && candidates.iter().any(|candidate| candidate == &chosen)
             {
                 return self.touch(chosen, evidence, now);
             }
@@ -266,7 +266,10 @@ fn score_session(
             format!("shares {}", shared_refs.join(", ")),
         );
     }
-    if evidence.explicit_click {
+    if evidence.explicit_click && identity_hit {
+        // The user pointed at this theme: the strongest signal, but only over a session
+        // the click could actually identify — a click on something no identity matcher
+        // recognised is a new topic, not a match for every session at once.
         award(
             "explicit-click",
             60,
@@ -276,14 +279,32 @@ fn score_session(
     (points, hits)
 }
 
-/// Scheme + host equality, so `https://x.test/a` and `https://x.test/b` are one site but
-/// different pages.
+/// Scheme + authority equality, so `https://x.test/a` and `https://x.test/b` are one site
+/// but different pages, `http://` never matches `https://`, and URLs without an authority
+/// (`file:///…`) never match by origin at all.
 fn same_origin(a: &str, b: &str) -> bool {
-    let origin = |url: &str| {
-        let rest = url.split_once("://").map(|(_, rest)| rest)?;
-        Some(rest.split('/').next().unwrap_or(rest).to_string())
-    };
-    origin(a).is_some_and(|oa| origin(b).is_some_and(|ob| oa == ob))
+    fn origin(url: &str) -> Option<(&str, &str)> {
+        let (scheme, rest) = url.split_once("://")?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        (!authority.is_empty()).then_some((scheme, authority))
+    }
+    match (origin(a), origin(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// The first URL token in a prose text item: whitespace-separated, with surrounding
+/// punctuation trimmed, so a sentence that merely *contains* a link contributes the link,
+/// not the whole sentence.
+fn first_url_in(text: &str) -> Option<String> {
+    const TRIM: &[char] = &[
+        '<', '>', '(', '.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'',
+    ];
+    text.split_whitespace()
+        .find(|token| token.contains("://"))
+        .map(|token| token.trim_matches(TRIM).to_string())
+        .filter(|token| !token.is_empty())
 }
 
 /// Best-effort evidence from an observation: the first URL-shaped text in the bundle is
@@ -295,7 +316,7 @@ pub fn evidence_from_event(event: &ObservationEvent) -> RoutingEvidence {
         .evidence
         .iter()
         .find_map(|item| match &item.content {
-            EvidenceContent::Text(text) if text.contains("://") => Some(text.clone()),
+            EvidenceContent::Text(text) => first_url_in(text),
             _ => None,
         });
     let focus_chain = event
@@ -490,6 +511,87 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_new_topic_starts_a_new_session() {
+        let mut router = ThemeRouter::new(RuleSet::default(), resolver(None));
+        let t0 = SystemTime::UNIX_EPOCH;
+        router.route(&evidence("https://v.test/1", &[], t0), t0);
+
+        // The click names no existing session (nothing identity-matches), so it must
+        // not drag the event into the live session nor force a Pending.
+        let t1 = t0 + Duration::from_secs(5);
+        let mut pointed = evidence("https://elsewhere.test/2", &[], t1);
+        pointed.explicit_click = true;
+        let decision = router.route(&pointed, t1);
+        assert_eq!(decision, RouteDecision::NewSession);
+        assert_eq!(router.sessions().len(), 2);
+    }
+
+    #[test]
+    fn same_origin_requires_scheme_and_authority() {
+        assert!(same_origin("https://x.test/a", "https://x.test/b"));
+        assert!(!same_origin("http://x.test/a", "https://x.test/b"));
+        assert!(!same_origin("https://x.test/a", "https://y.test/a"));
+        // No authority (file://): never the same origin, however similar the paths.
+        assert!(!same_origin("file:///work/a", "file:///work/b"));
+        assert!(!same_origin("file:///work/a", "https://work/a"));
+        // Malformed inputs never match.
+        assert!(!same_origin("not a url", "not a url"));
+    }
+
+    #[test]
+    fn a_resolver_choice_outside_the_candidates_stays_pending() {
+        struct OutsiderResolver;
+        impl AmbiguityResolver for OutsiderResolver {
+            fn resolve(
+                &self,
+                _evidence: &RoutingEvidence,
+                _candidates: &[ThemeSessionId],
+            ) -> Option<ThemeSessionId> {
+                Some(ThemeSessionId("theme-1".into()))
+            }
+        }
+        let mut router = ThemeRouter::new(RuleSet::default(), Arc::new(OutsiderResolver));
+        let t0 = SystemTime::UNIX_EPOCH;
+        router.route(&evidence("https://a.test/1", &["r1"], t0), t0);
+        let t1 = t0 + Duration::from_secs(5);
+        router.route(&evidence("https://b.test/2", &["r2"], t1), t1);
+        let t2 = t1 + Duration::from_secs(5);
+        // Ambiguous between theme-1 and theme-2; the resolver names theme-1, but if it
+        // had named a non-candidate (a third live session) the decision must stay pending.
+        let decision = router.route(&evidence("https://c.test/3", &["r1", "r2"], t2), t2);
+        assert_eq!(
+            decision,
+            RouteDecision::Existing(ThemeSessionId("theme-1".into()))
+        );
+
+        // Now make the resolver name a live session that is not a candidate: pending.
+        struct ThirdSessionOutsider;
+        impl AmbiguityResolver for ThirdSessionOutsider {
+            fn resolve(
+                &self,
+                _evidence: &RoutingEvidence,
+                _candidates: &[ThemeSessionId],
+            ) -> Option<ThemeSessionId> {
+                Some(ThemeSessionId("theme-3".into()))
+            }
+        }
+        let mut router = ThemeRouter::new(RuleSet::default(), Arc::new(ThirdSessionOutsider));
+        let t0 = SystemTime::UNIX_EPOCH;
+        router.route(&evidence("https://a.test/1", &["r1"], t0), t0);
+        let t1 = t0 + Duration::from_secs(5);
+        router.route(&evidence("https://b.test/2", &["r2"], t1), t1);
+        let t2 = t1 + Duration::from_secs(5);
+        router.route(&evidence("https://d.test/4", &["r4"], t2), t2); // theme-3
+        let t3 = t2 + Duration::from_secs(5);
+        let decision = router.route(&evidence("https://c.test/3", &["r1", "r2"], t3), t3);
+        let RouteDecision::Pending(candidates) = decision else {
+            panic!("a non-candidate choice must stay pending, got {decision:?}");
+        };
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(router.sessions().len(), 3);
+    }
+
+    #[test]
     fn evidence_from_event_reads_the_url_and_marks_explicit_triggers() {
         let event = ObservationEvent {
             cursor: 1,
@@ -523,11 +625,17 @@ mod tests {
             issues: vec![],
         };
         let evidence = evidence_from_event(&event);
-        assert_eq!(
-            evidence.url.as_deref(),
-            Some("see https://v.test/watch?id=9")
-        );
+        assert_eq!(evidence.url.as_deref(), Some("https://v.test/watch?id=9"));
         assert!(evidence.explicit_click);
         assert_eq!(evidence.focus_chain, vec!["Safari".to_string()]);
+    }
+
+    #[test]
+    fn first_url_in_trims_sentence_punctuation() {
+        assert_eq!(
+            first_url_in("read (https://x.test/a), then https://y.test/b."),
+            Some("https://x.test/a".into())
+        );
+        assert_eq!(first_url_in("no link here"), None);
     }
 }
