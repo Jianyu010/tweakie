@@ -1348,42 +1348,54 @@ mod tests {
     }
 
     #[test]
-    fn a_subscriber_that_stops_reading_is_unregistered_once_its_queue_fills() {
+    fn a_full_or_dead_subscription_queue_is_unregistered_on_publish() {
         let (service, _) = FakeService::counting(ProbeTrigger::Hotkey);
-        // A tiny queue so a handful of buffered events mark the subscriber as stuck; the
-        // pump blocks on the unread socket long before the queue can drain.
-        let mut daemon = ProbeDaemon::new(service, DebounceRules::default());
-        daemon.subscription_queue = 2;
-        let daemon = Arc::new(daemon);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let running = daemon.clone();
-        std::thread::spawn(move || running.run(listener));
-
-        let subscriber = Client::connect(addr);
-        subscriber.send(&ProbeMessage::Subscribe(SubscribeRequest {
-            request_id: "sub".into(),
+        let daemon = Arc::new(ProbeDaemon::new(service, DebounceRules::default()));
+        let event = ObservationEvent {
+            cursor: 0,
+            observation_id: "o".into(),
             session_id: "s".into(),
-            resume_cursor: None,
-            triggers: vec![],
-            privacy_policy: PrivacyPolicy::default(),
-        }));
-        // Never read from the subscriber: its socket buffer fills, the pump blocks mid-write,
-        // the queue fills, and publish unregisters the subscription.
-        let mut publisher = Client::connect(addr);
-        for n in 0..3_000 {
-            publisher.send(&ProbeMessage::Observe(observe_at(
-                "s",
-                &format!("o{n}"),
-                ProbeTrigger::Hotkey,
-                1_000 + n as u64,
-            )));
-            unwrap_observe(publisher.recv());
-            if daemon.subscriptions.lock().unwrap().is_empty() {
-                return;
-            }
+            trigger: ProbeTrigger::Hotkey,
+            occurred_at: UNIX_EPOCH,
+            deadline: None,
+            bundle: Default::default(),
+            media: vec![],
+            issues: vec![],
+        };
+        // A dead subscriber: its receiver is gone before anything is published.
+        let (dead_sender, dead_receiver) = mpsc::sync_channel(1);
+        drop(dead_receiver);
+        // A stuck subscriber: the receiver lives but is never read, so its one-slot queue
+        // stays full once the first event lands.
+        let (stuck_sender, _stuck_receiver) = mpsc::sync_channel(1);
+        for (id, sender) in [(1, dead_sender), (2, stuck_sender)] {
+            daemon.subscriptions.lock().unwrap().push(Subscription {
+                id,
+                owner: 0,
+                session: "s".into(),
+                triggers: vec![],
+                policy: PrivacyPolicy::default(),
+                sender,
+            });
         }
-        panic!("the stuck subscriber was never unregistered");
+
+        // First publish: the dead subscription is reaped; the stuck one absorbs the event.
+        daemon.clone().publish(event.clone());
+        assert!(
+            daemon
+                .subscriptions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|sub| sub.id == 2),
+            "the stuck subscriber survives while its queue has room"
+        );
+        // Second publish: the stuck subscriber's queue is full, so it is reaped too.
+        daemon.publish(event);
+        assert!(
+            daemon.subscriptions.lock().unwrap().is_empty(),
+            "dead and stuck subscribers are unregistered, never buffered forever"
+        );
     }
 
     #[test]
