@@ -43,6 +43,7 @@ dependencies = [
  "model-call",
  "probe",
  "recorder",
+ "rules",
  "serde",
  "serde_json",
 ]
