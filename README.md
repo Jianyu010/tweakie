@@ -97,6 +97,35 @@ docs/idea.md              # product idea and roadmap
 docs/windows-driver.md    # guide for implementing the Windows driver
 ```
 
+## Attention & Persistence in the Back
+
+User attention on a desktop is rarely confined to the single topmost OS window (`focused_window`).
+In real workflows, attention spans **parallel windows** (side-by-side reference docs and an editor),
+**multi-window split screens**, and **high-frequency switching sets** (rapidly cycling across a
+browser, terminal, and IDE, or hover-scrolling an unfocused window).
+
+To stay helpful without stealing either OS keyboard focus or visual attention, Tweakie's model-free
+Persistence runtime (`ambient-rt`) evaluates an **Attention Working Set (`AttentionWorkingSet`)**
+over local spatial and temporal signals before any model is called:
+
+$$\text{AttentionScore}(w, t) = w_{\text{focus}} + w_{\text{visible\_ratio}} + \sum_{e \in \{\text{Focus}, \text{Click}, \text{HoverScroll}, \text{CursorDwell}\}} \text{weight}(e) \cdot e^{-\lambda (t - t_e)}$$
+
+- **Spatial co-presence (parallel & split-screen windows):** Unminimized windows whose unoccluded
+  visible ratio exceeds a threshold—or that receive hover-scrolls / cursor dwell while unfocused—stay
+  in the active working set alongside the keyboard-focused window.
+- **Temporal working set (ping-pong & revisit decay):** Windows visited or interacted with in recent
+  seconds decay exponentially (`e^{-\lambda \Delta t}`) rather than dropping to zero on focus loss,
+  keeping frequently revisited windows protected.
+- **Multi-window avoidance & anti-thrashing hysteresis:** Every window in the working set contributes
+  protected viewports. The companion avatar docks to the **union outer perimeter** rather than
+  wedging into the seam between split-screen windows, and locks its dock position during rapid
+  ping-pong switches so movement never steals peripheral vision.
+- **Working-set-aware arbitration & non-activating surfaces:** Cross-window highlights remain
+  anchored as long as their target window stays visible in the working set, bubbles defer during
+  high-frequency switching or typing bursts, and ambient surfaces (`avatar`, `bubble`, `highlight`)
+  use OS non-activating window primitives (`NSPanel` + `NonactivatingPanel` on macOS,
+  `WS_EX_NOACTIVATE` on Windows) to preserve both keyboard focus and multi-window Z-order.
+
 ## Agents
 
 | Provider | Auth | How |
