@@ -26,7 +26,7 @@ use contracts::{
     ObservationEvent, PresentationCommand, RouteDecision, ThemeSessionId,
 };
 use media_manager::api::{CapturePolicy, Conversation, ConversationTurn};
-use rules::{ActivationResponse, RuleSet};
+use rules::ActivationResponse;
 
 use crate::core::{Core, CoreDecision};
 use crate::harness::context_engine::ContextEngine;
@@ -91,13 +91,15 @@ pub struct AmbientTask {
     pub budget: Budget,
 }
 
-/// What an ambient analysis hands back to the flow: the result to present, plus the tokens
-/// the one-shot call actually spent, so the session is charged real usage rather than the
-/// cap it was allowed (F14).
+/// What an ambient analysis hands back to the flow: the result to present, the tokens the
+/// one-shot call actually spent, and the lane's notes (a truncated or dropped item, a
+/// degraded budget), so the session is charged real usage and nothing is silently lost
+/// (F14, F17).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AmbientAnalysis {
     pub result: AnalysisResult,
     pub tokens_spent: u64,
+    pub issues: Vec<Issue>,
 }
 
 /// Orchestrates both flows over the ports. Owns the gate, the routers the flows sequence
@@ -109,7 +111,6 @@ pub struct WorkflowManagement {
     model_router: ModelRouter,
     arbiter: PresentationArbiter,
     engine: ContextEngine,
-    rules: RuleSet,
     scene: Arc<dyn ScenePort>,
     focus: Arc<dyn FocusPort>,
     one_shot: Arc<dyn OneShotModelPort>,
@@ -127,7 +128,6 @@ impl WorkflowManagement {
         model_router: ModelRouter,
         arbiter: PresentationArbiter,
         engine: ContextEngine,
-        rules: RuleSet,
         scene: Arc<dyn ScenePort>,
         focus: Arc<dyn FocusPort>,
         one_shot: Arc<dyn OneShotModelPort>,
@@ -141,7 +141,6 @@ impl WorkflowManagement {
             model_router,
             arbiter,
             engine,
-            rules,
             scene,
             focus,
             one_shot,
@@ -171,9 +170,12 @@ impl WorkflowManagement {
         // resolved before the gate; noise and typing still never touch the router, so they
         // cannot create a session. (Only when ambient capture is on can a strong trigger
         // reach the gate at all.)
-        let strong = self.rules.privacy.ambient_capture_enabled
+        // The rules have one owner — the Core; the workflow reads them there so the pre-gate
+        // check and the privacy gate can never diverge from the gate's table (F16).
+        let rules = self.core.rules();
+        let strong = rules.privacy.ambient_capture_enabled
             && matches!(
-                self.rules.activation.response_for(event.trigger),
+                rules.activation.response_for(event.trigger),
                 Some(ActivationResponse::StrongTrigger)
             );
         let mut theme = None;
@@ -271,10 +273,12 @@ impl WorkflowManagement {
         loop {
             match worker.wait_result() {
                 Some(TaskReport::Completed(done)) if done.task_id == task_id => {
-                    // The session is charged what the call actually spent, not the cap (F14).
+                    // The session is charged what the call actually spent, not the cap (F14),
+                    // and the lane's notes surface on the outcome (F17).
                     let tokens = done.output.tokens_spent;
                     self.core.record_spend(&theme, tokens);
                     outcome.tokens_spent = tokens;
+                    outcome.issues.extend(done.output.issues.clone());
                     let rendered = self.arbiter.submit(now_ms, done.output.result, None);
                     outcome.commands.extend(rendered.commands);
                     outcome.issues.extend(rendered.issues);
@@ -288,8 +292,12 @@ impl WorkflowManagement {
                     break;
                 }
                 Some(TaskReport::Completed(other)) => {
-                    // Another theme's analysis finished while we waited: present it and put
-                    // it on record rather than silently losing it.
+                    // Another theme's analysis finished while we waited: present it, charge
+                    // its session the actual spend (F15), and put it on record rather than
+                    // silently losing it.
+                    self.core
+                        .record_spend(&other.theme, other.output.tokens_spent);
+                    outcome.issues.extend(other.output.issues.clone());
                     let rendered = self.arbiter.submit(now_ms, other.output.result, None);
                     outcome.commands.extend(rendered.commands);
                     outcome.issues.extend(rendered.issues);
@@ -490,7 +498,7 @@ impl WorkflowManagement {
         };
         let policy = CapturePolicy {
             paused: false,
-            denied_apps: &self.rules.privacy.denied_apps,
+            denied_apps: &self.core.rules().privacy.denied_apps,
             frontmost_app: frontmost_app.as_deref(),
         };
         self.metadata.append(record, policy)
@@ -522,6 +530,7 @@ mod tests {
         Budget, Evidence, EvidenceContent, EvidenceHandle, OutputGrade, Provenance, Redaction,
         Tier, Trust,
     };
+    use rules::RuleSet;
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
@@ -682,7 +691,8 @@ mod tests {
                 result.text = Some("side verdict".into());
                 return Ok(AmbientAnalysis {
                     result,
-                    tokens_spent: 0,
+                    tokens_spent: 7,
+                    issues: Vec::new(),
                 });
             }
             self.log.push("execute");
@@ -704,9 +714,20 @@ mod tests {
                 &FakeAgentSession,
                 &Cancel::default(),
             );
-            let verdict = run
-                .value
-                .and_then(|v| v.get("verdict").and_then(|s| s.as_str()).map(str::to_owned))
+            let Some(value) = run.value else {
+                // The lane failed: surface its note as a failure instead of fabricating a
+                // benign quiet result (F17).
+                return Err(run.issues.into_iter().next().unwrap_or_else(|| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        "ambient-analysis: the one-shot lane failed",
+                    )
+                }));
+            };
+            let verdict = value
+                .get("verdict")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
                 .unwrap_or_else(|| "quiet".into());
             let grade = if verdict == "attention" {
                 OutputGrade::Bubble
@@ -718,6 +739,7 @@ mod tests {
             Ok(AmbientAnalysis {
                 result,
                 tokens_spent: run.tokens_spent,
+                issues: run.issues,
             })
         }
     }
@@ -805,8 +827,11 @@ mod tests {
     }
 
     fn harness(answer: serde_json::Value) -> Harness {
+        harness_with(rules(), answer)
+    }
+
+    fn harness_with(rules: RuleSet, answer: serde_json::Value) -> Harness {
         let log = CallLog::default();
-        let rules = rules();
         let history = Arc::new(StdMutex::new(Vec::new()));
         let engine = ContextEngine::new(contracts::TargetModel {
             supports_images: true,
@@ -818,7 +843,6 @@ mod tests {
             ModelRouter::new(rules.clone(), engine),
             PresentationArbiter::new(rules.persona.clone()),
             engine,
-            rules,
             Arc::new(FakeScene {
                 log: log.clone(),
                 scene: FrozenScene {
@@ -1190,8 +1214,14 @@ mod tests {
         // deny list and no frontmost app — the store fails closed and drops it when a deny
         // list exists. The explicit flow carries the scene's stable id, so the gate can
         // apply it.
-        let mut h = harness(serde_json::json!({"verdict": "quiet"}));
-        h.workflow.rules.privacy.denied_apps = vec!["SecretApp".into()];
+        let mut h = harness_with(
+            {
+                let mut rules = rules();
+                rules.privacy.denied_apps = vec!["SecretApp".into()];
+                rules
+            },
+            serde_json::json!({"verdict": "quiet"}),
+        );
         let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
 
         h.workflow.ambient_analysis(
@@ -1271,6 +1301,56 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].session_id, "a-other");
         assert_eq!(records[1].session_id, "theme-1");
+        // F15: the side theme's session is charged the spend its analysis reported.
+        assert_eq!(
+            h.workflow
+                .core
+                .session_spent(&ThemeSessionId("a-other".into())),
+            7
+        );
+        pool.shutdown();
+    }
+
+    #[test]
+    fn a_failed_one_shot_surfaces_as_a_note_not_a_quiet_result() {
+        // F17: a port failure must reach the flow as a Failed note (and be recorded), not as
+        // a fabricated quiet Animation with no note.
+        struct FailingOneShot;
+        impl OneShotModelPort for FailingOneShot {
+            fn infer(
+                &self,
+                _prompt: &str,
+                _images: &[Vec<u8>],
+                _budget: Budget,
+                _cancel: &Cancel,
+            ) -> Result<OneShotAnswer, Issue> {
+                Err(Issue::new(IssueKind::Failed, "the small model is down"))
+            }
+        }
+        let mut h = harness(serde_json::json!({"verdict": "quiet"}));
+        let one_shot: Arc<dyn OneShotModelPort> = Arc::new(FailingOneShot);
+        let mut pool = worker(h.log.clone(), one_shot);
+
+        let outcome = h.workflow.ambient_analysis(
+            &mut pool,
+            &observation(contracts::ProbeTrigger::ErrorDialog, "an error"),
+            SystemTime::UNIX_EPOCH,
+            0,
+        );
+
+        assert!(
+            outcome.commands.is_empty(),
+            "nothing is presented on a failure: {:?}",
+            outcome.commands
+        );
+        assert!(
+            outcome.issues.iter().any(|i| i.kind == IssueKind::Failed),
+            "the failure is a note on the outcome: {:?}",
+            outcome.issues
+        );
+        // The failed observation is still on record, charged nothing.
+        assert_eq!(h.log.metadata().len(), 1);
+        assert_eq!(h.log.metadata()[0].payload["tokens"], 0);
         pool.shutdown();
     }
 }
