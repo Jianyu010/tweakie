@@ -268,7 +268,29 @@ impl MediaManager {
             );
         }
         let path = self.artifact_root.join(file_name);
-        if path.exists() {
+        // create_new (O_EXCL) refuses any pre-existing entry — file or symlink, dangling or
+        // not — so the write cannot follow a planted symlink out of the root, and two managers
+        // on one base cannot both win the name. A failed write must not leave bytes that match
+        // no descriptor nor block the name, so the partial file is removed before reporting.
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            file.write_all(bytes)
+        })();
+        if let Err(error) = write_result {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                std::fs::remove_file(&path).ok();
+                return (
+                    None,
+                    vec![Issue::new(
+                        IssueKind::Failed,
+                        format!("cannot write {}: {error}", path.display()),
+                    )],
+                );
+            }
             // A second put under one name must not leave the first descriptor's hash pointing
             // at different bytes: refuse, and keep name → bytes → hash identity exact.
             return (
@@ -279,15 +301,6 @@ impl MediaManager {
                         "artifact {} already exists; refusing to overwrite it",
                         path.display()
                     ),
-                )],
-            );
-        }
-        if let Err(error) = std::fs::write(&path, bytes) {
-            return (
-                None,
-                vec![Issue::new(
-                    IssueKind::Failed,
-                    format!("cannot write {}: {error}", path.display()),
                 )],
             );
         }
@@ -391,13 +404,22 @@ impl MediaManager {
                 )],
             );
         }
+        let Some(expires_at) = now.checked_add(lease_ttl) else {
+            return (
+                None,
+                vec![Issue::new(
+                    IssueKind::Failed,
+                    format!("lease TTL of {lease_ttl:?} overflows the clock"),
+                )],
+            );
+        };
         self.next_lease += 1;
         let lease = LeaseId(format!("lease-{}", self.next_lease));
         self.leases.insert(
             lease.0.clone(),
             Lease {
                 media_id: media_id.clone(),
-                expires_at: now + lease_ttl,
+                expires_at,
             },
         );
         (Some(lease), Vec::new())
@@ -858,6 +880,48 @@ mod tests {
         );
         assert_eq!(manager.get_ephemeral(&missing), None);
         assert_eq!(manager.get_ref(&missing), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_overflowing_lease_ttl_is_an_issue_not_a_panic() {
+        let (mut manager, dir) = open();
+        let media = manager
+            .put_ephemeral(MediaKind::Frame, b"a", ttl(T0, 30), None)
+            .0
+            .unwrap();
+
+        let (lease, issues) = manager.acquire(&media.id, T0, Duration::MAX);
+
+        assert!(lease.is_none());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::Failed);
+        // The item is untouched and the failed acquire took no lease: gc still evicts it.
+        assert!(manager.get_ephemeral(&media.id).is_some());
+        let report = manager.gc(T0 + Duration::from_secs(60));
+        assert_eq!(report.evicted, vec![media.id]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_artifact_name_is_refused_not_followed() {
+        use std::os::unix::fs::symlink;
+        let (mut manager, dir) = open();
+        std::fs::create_dir_all(manager.artifact_root()).unwrap();
+        let outside = dir.join("outside-target");
+        symlink(&outside, manager.artifact_root().join("planted.png"))
+            .expect("a dangling symlink inside the root");
+
+        let (descriptor, issues) = manager.put_artifact("planted.png", b"bytes", "image/png", T0);
+
+        assert!(descriptor.is_none(), "the symlinked name was refused");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::Failed);
+        assert!(
+            !outside.exists(),
+            "the write did not follow the symlink out of the root"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 }
