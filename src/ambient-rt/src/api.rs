@@ -3,9 +3,21 @@
 
 pub use crate::attention::attach_attention;
 pub use crate::behavior_engine::{BehaviorEngine, GeometrySnapshot, GeometrySource, WindowFrame};
+pub use crate::core::{Core, CoreDecision, CoreOutcome};
 pub use crate::diff::DiffBaseline;
+pub use crate::harness::context_engine::{
+    AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
+};
+pub use crate::harness::workflow_management::{
+    AmbientAnalysis, AmbientTask, FlowOutcome, FocusPort, FrozenScene, HistoryPort, MetadataPort,
+    ScenePort, WorkflowManagement,
+};
 pub use crate::hunt::{HuntInput, expand, fallback, hunt};
 pub use crate::lanes::Lane;
+pub use crate::model_router::{
+    AgentReply, AgentSessionPort, LanePlan, ModelRouter, ModelRun, ModelTask, OneShotAnswer,
+    OneShotModelPort,
+};
 pub use crate::presentation::{
     AnalysisResult, ArbiterOutput, HighlightRequest, PresentationArbiter,
 };
