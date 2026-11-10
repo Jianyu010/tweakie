@@ -715,9 +715,10 @@ mod tests {
                 &Cancel::default(),
             );
             let Some(value) = run.value else {
-                // The lane failed: surface its note as a failure instead of fabricating a
-                // benign quiet result (F17).
-                return Err(run.issues.into_iter().next().unwrap_or_else(|| {
+                // The lane failed: surface the port's error — the last note, appended after
+                // the plan's degradation notes — instead of fabricating a benign quiet
+                // result (F17) or misreporting a plan note as the failure (F18).
+                return Err(run.issues.into_iter().next_back().unwrap_or_else(|| {
                     Issue::new(
                         IssueKind::Failed,
                         "ambient-analysis: the one-shot lane failed",
@@ -1311,22 +1312,25 @@ mod tests {
         pool.shutdown();
     }
 
+    /// A one-shot port that always fails: the lane's error path, whatever the plan carried.
+    struct FailingOneShot;
+
+    impl OneShotModelPort for FailingOneShot {
+        fn infer(
+            &self,
+            _prompt: &str,
+            _images: &[Vec<u8>],
+            _budget: Budget,
+            _cancel: &Cancel,
+        ) -> Result<OneShotAnswer, Issue> {
+            Err(Issue::new(IssueKind::Failed, "the small model is down"))
+        }
+    }
+
     #[test]
     fn a_failed_one_shot_surfaces_as_a_note_not_a_quiet_result() {
         // F17: a port failure must reach the flow as a Failed note (and be recorded), not as
         // a fabricated quiet Animation with no note.
-        struct FailingOneShot;
-        impl OneShotModelPort for FailingOneShot {
-            fn infer(
-                &self,
-                _prompt: &str,
-                _images: &[Vec<u8>],
-                _budget: Budget,
-                _cancel: &Cancel,
-            ) -> Result<OneShotAnswer, Issue> {
-                Err(Issue::new(IssueKind::Failed, "the small model is down"))
-            }
-        }
         let mut h = harness(serde_json::json!({"verdict": "quiet"}));
         let one_shot: Arc<dyn OneShotModelPort> = Arc::new(FailingOneShot);
         let mut pool = worker(h.log.clone(), one_shot);
@@ -1351,6 +1355,48 @@ mod tests {
         // The failed observation is still on record, charged nothing.
         assert_eq!(h.log.metadata().len(), 1);
         assert_eq!(h.log.metadata()[0].payload["tokens"], 0);
+        pool.shutdown();
+    }
+
+    #[test]
+    fn a_port_failure_is_reported_as_failed_even_with_plan_notes() {
+        // F18: when the plan itself carried notes (the screenshot dropped against a tight
+        // one-shot budget), the port's Failed issue must still be the one that surfaces —
+        // not the plan's first degradation note.
+        let mut tight = rules();
+        tight.budgets.oneshot_model_max_tokens = 20; // carries the text, not the screenshot
+        let mut h = harness_with(tight, serde_json::json!({"verdict": "quiet"}));
+        let one_shot: Arc<dyn OneShotModelPort> = Arc::new(FailingOneShot);
+        let mut pool = worker(h.log.clone(), one_shot);
+
+        let mut event = observation(contracts::ProbeTrigger::ErrorDialog, "an error");
+        event.bundle.evidence.push(Evidence {
+            handle: EvidenceHandle("h-img".into()),
+            tier: Tier::Screenshot,
+            content: EvidenceContent::Image(contracts::Image {
+                jpeg: vec![1, 2, 3],
+                width: 8,
+                height: 6,
+                display: None,
+                region: contracts::ImageRegion::FullDisplay,
+                cursor: None,
+            }),
+            ..text_item("h-img", "")
+        });
+        let outcome = h
+            .workflow
+            .ambient_analysis(&mut pool, &event, SystemTime::UNIX_EPOCH, 0);
+
+        let failed = outcome
+            .issues
+            .iter()
+            .find(|i| i.kind == IssueKind::Failed)
+            .expect("the port failure surfaces as Failed");
+        assert!(
+            failed.message.contains("the small model is down"),
+            "the port's error text survives, not a plan note: {:?}",
+            outcome.issues
+        );
         pool.shutdown();
     }
 }
