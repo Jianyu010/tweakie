@@ -51,6 +51,10 @@ struct EphemeralItem {
     seq: u64,
 }
 
+/// The most records the in-memory metadata index holds; `metadata.jsonl` under the base
+/// directory stays the full log, so the cap only bounds live memory.
+pub const MAX_METADATA_INDEX: usize = 1024;
+
 #[derive(Debug)]
 struct Lease {
     media_id: MediaId,
@@ -94,13 +98,46 @@ fn content_hash(data: &[u8]) -> String {
     format!("fnv1a64:{hash:016x}:len:{}", data.len())
 }
 
-/// True when `name` is a single safe path segment (no separators, no traversal).
+/// True when `name` is a single safe path segment. Validated by structure, not characters:
+/// any `:` (a Windows drive prefix would make `join` discard the root), any separator or
+/// traversal, a trailing dot or space (normalized away by Win32), or a reserved Windows device
+/// stem refuses the name, so the write can never escape the artifact root nor alias a device.
 fn is_safe_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\'])
-        && !name.contains('\0')
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    !matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
 }
 
 impl MediaManager {
@@ -231,6 +268,20 @@ impl MediaManager {
             );
         }
         let path = self.artifact_root.join(file_name);
+        if path.exists() {
+            // A second put under one name must not leave the first descriptor's hash pointing
+            // at different bytes: refuse, and keep name → bytes → hash identity exact.
+            return (
+                None,
+                vec![Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "artifact {} already exists; refusing to overwrite it",
+                        path.display()
+                    ),
+                )],
+            );
+        }
         if let Err(error) = std::fs::write(&path, bytes) {
             return (
                 None,
@@ -271,9 +322,11 @@ impl MediaManager {
         self.artifacts.get(id).cloned()
     }
 
-    /// Records one metadata record (never pixels, never full text dumps) in the in-memory
-    /// index, appending it to `metadata.jsonl` under the base directory. The privacy gate
-    /// drops sensitive records — while capture is paused, or when the frontmost app is denied —
+    /// Records one metadata record (never pixels, never full text dumps), keeping the most
+    /// recent [`MAX_METADATA_INDEX`] in memory and appending every accepted record to
+    /// `metadata.jsonl` under the base directory. The privacy gate drops sensitive records —
+    /// while capture is paused, or when the frontmost app is denied (an unidentified app is
+    /// denied whenever a deny list exists, failing closed like the driver policy, #177) —
     /// with an `Issue` noting why; a write failure keeps the in-memory record and reports it.
     pub fn append_metadata(
         &mut self,
@@ -290,11 +343,7 @@ impl MediaManager {
                 ),
             )];
         }
-        if is_sensitive(record.kind)
-            && policy
-                .frontmost_app
-                .is_some_and(|app| policy.denied_apps.iter().any(|denied| denied == app))
-        {
+        if is_sensitive(record.kind) && frontmost_is_denied(policy) {
             return vec![Issue::new(
                 IssueKind::PermissionDenied,
                 format!(
@@ -306,6 +355,9 @@ impl MediaManager {
             )];
         }
 
+        if self.metadata.len() >= MAX_METADATA_INDEX {
+            self.metadata.remove(0);
+        }
         self.metadata.push(record.clone());
         if let Err(error) = self.persist_metadata(&record) {
             return vec![Issue::new(
@@ -316,7 +368,8 @@ impl MediaManager {
         Vec::new()
     }
 
-    /// The records in the order they were accepted.
+    /// The most recent records, oldest of at most [`MAX_METADATA_INDEX`] entries; the full log
+    /// is `metadata.jsonl` under the base directory.
     pub fn metadata(&self) -> &[MetadataRecord] {
         &self.metadata
     }
@@ -409,6 +462,15 @@ impl MediaManager {
 /// Is any live lease holding `id`?
 fn is_leased(id: &MediaId, leases: &HashMap<String, Lease>) -> bool {
     leases.values().any(|lease| &lease.media_id == id)
+}
+
+/// Is the frontmost app denied? An unidentified app is denied whenever a deny list exists,
+/// default-deny as the driver policy (#177) — the gate fails closed, never open.
+fn frontmost_is_denied(policy: &CapturePolicy<'_>) -> bool {
+    match policy.frontmost_app {
+        Some(app) => policy.denied_apps.iter().any(|denied| denied == app),
+        None => !policy.denied_apps.is_empty(),
+    }
 }
 
 /// The kebab-case name a `MetadataKind` serializes as, for issue messages.
@@ -570,7 +632,19 @@ mod tests {
     fn an_unsafe_artifact_name_is_refused_with_an_issue() {
         let (mut manager, dir) = open();
 
-        for name in ["../escape.png", "a/b.png", "", ".."] {
+        for name in [
+            "../escape.png",
+            "a/b.png",
+            "",
+            "..",
+            "C:evil.png",
+            "c\\evil.png",
+            "con.png",
+            "NUL",
+            "trailing.",
+            "trailing ",
+            "a\0b.png",
+        ] {
             let (descriptor, issues) = manager.put_artifact(name, b"bytes", "image/png", T0);
             assert!(descriptor.is_none(), "{name:?} was refused");
             assert_eq!(issues.len(), 1, "{name:?}");
@@ -580,6 +654,28 @@ mod tests {
             !manager.artifact_root().exists(),
             "a refused put created nothing"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_reused_artifact_name_is_refused_and_the_first_descriptor_stays_exact() {
+        let (mut manager, dir) = open();
+
+        let (first, issues) = manager.put_artifact("shot.png", b"first", "image/png", T0);
+        assert!(issues.is_empty());
+        let first = first.unwrap();
+
+        let (second, issues) = manager.put_artifact("shot.png", b"second-bytes", "image/png", T0);
+        assert!(second.is_none(), "the name is taken");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::Failed);
+
+        assert_eq!(
+            std::fs::read(&first.path).unwrap(),
+            b"first",
+            "the on-disk bytes still match the first descriptor's hash"
+        );
+        assert_eq!(manager.get_artifact(&first.media.id), Some(first));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -610,6 +706,31 @@ mod tests {
             manager.append_metadata(record("md-3", MetadataKind::BubbleFeedback), &denied);
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].kind, IssueKind::PermissionDenied);
+
+        // An unidentified frontmost app fails closed when a deny list exists, as the driver
+        // policy default-denies unidentified apps (#177).
+        let unknown_frontmost = CapturePolicy {
+            denied_apps: &denied_apps,
+            frontmost_app: None,
+            ..CapturePolicy::default()
+        };
+        let dropped = manager.append_metadata(
+            record("md-5", MetadataKind::Observation),
+            &unknown_frontmost,
+        );
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].kind, IssueKind::PermissionDenied);
+        // With no deny list at all, an unknown frontmost app denies nothing.
+        let no_deny_list = CapturePolicy {
+            frontmost_app: None,
+            ..CapturePolicy::default()
+        };
+        assert!(
+            manager
+                .append_metadata(record("md-6", MetadataKind::Observation), &no_deny_list)
+                .is_empty()
+        );
+
         // A session transition is coarse state: even paused, it is recorded.
         assert!(
             manager
@@ -622,10 +743,42 @@ mod tests {
             .iter()
             .map(|record| record.id.as_str())
             .collect();
-        assert_eq!(ids, ["md-1", "md-4"], "the dropped records are absent");
+        assert_eq!(
+            ids,
+            ["md-1", "md-6", "md-4"],
+            "the dropped records are absent"
+        );
         let jsonl = std::fs::read_to_string(dir.join("metadata.jsonl")).unwrap();
         assert!(jsonl.contains("md-1"));
         assert!(!jsonl.contains("md-2"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_in_memory_metadata_index_is_capped_but_the_jsonl_log_is_full() {
+        let (mut manager, dir) = open();
+        let policy = CapturePolicy::default();
+
+        for n in 0..MAX_METADATA_INDEX + 2 {
+            manager.append_metadata(
+                record(&format!("md-{n}"), MetadataKind::SessionTransition),
+                &policy,
+            );
+        }
+
+        let ids: Vec<&str> = manager
+            .metadata()
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), MAX_METADATA_INDEX);
+        assert_eq!(
+            ids.first(),
+            Some(&"md-2"),
+            "the oldest index entry fell off"
+        );
+        let jsonl = std::fs::read_to_string(dir.join("metadata.jsonl")).unwrap();
+        assert_eq!(jsonl.lines().count(), MAX_METADATA_INDEX + 2);
         std::fs::remove_dir_all(dir).ok();
     }
 
