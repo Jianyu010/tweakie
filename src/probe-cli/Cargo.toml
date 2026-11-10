@@ -1,17 +1,20 @@
 [package]
 name = "probe-cli"
-description = "Prints what the current OS driver captures. The quickest check while writing a driver."
+description = "Prints what the current OS driver captures, and serves the Probe sub-system's loopback IPC as `probe-cli daemon` (#194)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+common.workspace = true
 contracts.workspace = true
 driver.workspace = true
+probe.workspace = true
 recorder.workspace = true
 ambient-rt.workspace = true
 protocols.workspace = true
+rules.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = "0.3"

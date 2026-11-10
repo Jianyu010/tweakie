@@ -1,5 +1,6 @@
 //! `cargo run -p probe-cli [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
 //! [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]`
+//! `cargo run -p probe-cli -- daemon [--port <port>]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
@@ -19,13 +20,22 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use common::Cancel;
 use contracts::{
-    AttentionEvent, AttentionEventKind, EvidenceContent, EvidenceHandle, Frame, FrameTier,
+    AttentionEvent, AttentionEventKind, Capabilities, CaptureKind, EvidenceContent, EvidenceHandle,
+    Frame, FrameTier, GetCapabilitiesRequest, Issue, IssueKind, MediaKind, MediaLocation, MediaRef,
+    ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION, TtlPolicy,
 };
 use driver::{OsDriver, UiNode, UiTreeRequest};
+use probe::api::{
+    HighCost, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort, ProbeDaemon,
+    ProbeService, extract_context,
+};
 use recorder::api::Recorder;
+use rules::DebounceRules;
 
 fn current_driver() -> Arc<dyn OsDriver> {
     #[cfg(target_os = "macos")]
@@ -37,7 +47,11 @@ fn current_driver() -> Arc<dyn OsDriver> {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "daemon") {
+        args.next();
+        return daemon(args.collect());
+    }
     let mut screenshot_path = None;
     let mut show_tree = false;
     let mut show_evidence = false;
@@ -224,10 +238,179 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The Probe sub-system's standalone process (#194): serves the `ProbeMessage` protocol over
+/// loopback TCP with the Recorder running, isolated from the app so a capture crash cannot take
+/// the tray down. Binds 127.0.0.1 with the requested port (0 = OS-chosen), prints the chosen
+/// port, and serves until SIGTERM/SIGINT (the default disposition ends the process). The
+/// `TWEAKIE_PROBE_PORT` env var picks the port when the flag is absent.
+fn daemon(args: Vec<String>) -> ExitCode {
+    let mut port: u16 = match std::env::var("TWEAKIE_PROBE_PORT") {
+        Ok(value) => match value.parse() {
+            Ok(port) => port,
+            Err(_) => {
+                eprintln!("TWEAKIE_PROBE_PORT={value:?} is not a port number");
+                return usage();
+            }
+        },
+        Err(_) => 0,
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--port" => match args.next().and_then(|value| value.parse().ok()) {
+                Some(parsed) => port = parsed,
+                None => return usage(),
+            },
+            _ => return usage(),
+        }
+    }
+
+    let driver = current_driver();
+    eprintln!("probe: starting the Recorder for the daemon");
+    let recorder = Recorder::new(driver);
+    recorder.start();
+    let service = DaemonService {
+        recorder,
+        media: MemoryMedia::default(),
+    };
+    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("probe: could not bind 127.0.0.1:{port}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bound = listener
+        .local_addr()
+        .expect("a bound listener has an address");
+    println!("probe daemon listening on {bound}");
+    eprintln!("probe: serving the Probe protocol until SIGTERM");
+    Arc::new(ProbeDaemon::new(service, DebounceRules::default())).run(listener);
+}
+
+/// The daemon's capture implementation: a Recorder snapshot packaged by the Probe's context
+/// extractor, with media stored through the port's stub store.
+struct DaemonService {
+    recorder: Recorder,
+    media: MemoryMedia,
+}
+
+impl ProbeService for DaemonService {
+    fn capabilities(&self, request: &GetCapabilitiesRequest) -> Capabilities {
+        Capabilities {
+            request_id: request.request_id.clone(),
+            protocol_version: PROTOCOL_VERSION,
+            captures: vec![
+                CaptureKind::Screenshot,
+                CaptureKind::Selection,
+                CaptureKind::BrowserUrl,
+            ],
+            max_video_duration_secs: MAX_VIDEO_DURATION_SECS,
+            max_screenshot_age_mins: MAX_SCREENSHOT_AGE_MINS,
+            issues: vec![],
+        }
+    }
+
+    fn capture(
+        &self,
+        request: &ObserveRequest,
+        observation_id: &ObservationId,
+        cancel: &Cancel,
+        high_cost: HighCost,
+    ) -> ObserveResponse {
+        if cancel.is_cancelled() {
+            return cancelled_response(request);
+        }
+        let clip = self.recorder.snapshot(Duration::from_secs(600));
+        if cancel.is_cancelled() {
+            return cancelled_response(request);
+        }
+        let extracted = extract_context(request, &clip, &self.media, high_cost, SystemTime::now());
+        let mut issues = clip.issues.clone();
+        issues.extend(extracted.issues);
+        ObserveResponse {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            observation: ObservationEvent {
+                cursor: 0,
+                observation_id: observation_id.clone(),
+                session_id: request.session_id.clone(),
+                trigger: request.trigger,
+                occurred_at: request.occurred_at,
+                deadline: request.deadline,
+                bundle: extracted.bundle,
+                media: extracted.media,
+                issues,
+            },
+            issues: vec![],
+        }
+    }
+}
+
+fn cancelled_response(request: &ObserveRequest) -> ObserveResponse {
+    ObserveResponse {
+        request_id: request.request_id.clone(),
+        session_id: request.session_id.clone(),
+        observation: ObservationEvent {
+            cursor: 0,
+            observation_id: String::new(),
+            session_id: request.session_id.clone(),
+            trigger: request.trigger,
+            occurred_at: request.occurred_at,
+            deadline: request.deadline,
+            bundle: Default::default(),
+            media: vec![],
+            issues: vec![Issue::new(IssueKind::Cancelled, "cancelled by the caller")],
+        },
+        issues: vec![],
+    }
+}
+
+/// The daemon's memory-resident media store until the runtime injects the media manager behind
+/// [`MediaPort`] (#193): bytes stay in RAM with a TTL tag, nothing is ever written to disk
+/// (Invariant 4), and the process dying takes the pixels with it.
+#[derive(Default)]
+struct MemoryMedia {
+    next_id: AtomicU64,
+    items: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+}
+
+impl MediaPort for MemoryMedia {
+    fn put_ephemeral(
+        &self,
+        kind: MediaKind,
+        bytes: &[u8],
+        ttl: Duration,
+    ) -> (MediaRef, Vec<Issue>) {
+        let id = format!("mem-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+        self.items
+            .lock()
+            .unwrap()
+            .insert(id.clone(), bytes.to_vec());
+        let now = SystemTime::now();
+        (
+            MediaRef {
+                id,
+                kind,
+                location: MediaLocation::Memory,
+                ttl: Some(TtlPolicy {
+                    created_at: now,
+                    duration: ttl,
+                }),
+                size_bytes: bytes.len() as u64,
+                created_at: now,
+                issues: vec![],
+            },
+            vec![],
+        )
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!(
         "usage: probe-cli [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
-         [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]"
+         [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]\n\
+         \x20      probe-cli daemon [--port <port>]"
     );
     ExitCode::from(2)
 }

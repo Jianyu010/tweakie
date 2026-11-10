@@ -9,9 +9,19 @@ use crate::plan;
 
 pub use crate::assembler::{assemble, text_tokens};
 pub use crate::attention::{MAX_FRAMES, Visit, visits};
-pub use crate::ports::{
-    EvidenceCachePort, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
+pub use crate::attention_extractor::{
+    Candidate, ExtractorEvent, VideoAction, extract as extract_candidates,
+    from_clip as extractor_events,
 };
+pub use crate::connector::{
+    Connector, Decision, HighCost, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS,
+    mint_observation_id,
+};
+pub use crate::context_extractor::{Extraction, extract as extract_context};
+pub use crate::ports::{
+    EvidenceCachePort, MediaPort, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
+};
+pub use crate::server::{ProbeDaemon, ProbeService, read_frame, write_frame};
 pub use crate::v0::bundle_from_packet as v0_bundle;
 pub use crate::v0::screen_from_packet as v0_screen;
 pub use crate::v0::seed_from_packet as v0_seed;
