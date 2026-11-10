@@ -23,6 +23,10 @@ use rules::RuleSet;
 /// deterministic layer cannot separate them and the [`AmbiguityResolver`] is asked.
 pub const AMBIGUITY_MARGIN: u32 = 10;
 
+/// At most this many content references are kept per session; older ones are dropped,
+/// bounding a long-lived session's memory and matching cost.
+pub const MAX_STORED_CONTENT_REFS: usize = 64;
+
 /// The embedding / small-model slot behind `RouteDecision::Pending`. The deterministic
 /// matchers could not separate the candidates; this resolver picks one (or declines,
 /// leaving the decision pending). `inference` implements it in a later wave — unit tests
@@ -170,6 +174,16 @@ impl ThemeRouter {
                 if !session.identity.content_refs.contains(reference) {
                     session.identity.content_refs.push(reference.clone());
                 }
+            }
+            // Keep only the most recent references, so a long-lived session's memory
+            // and the per-event matching cost stay bounded.
+            let excess = session
+                .identity
+                .content_refs
+                .len()
+                .saturating_sub(MAX_STORED_CONTENT_REFS);
+            if excess > 0 {
+                session.identity.content_refs.drain(..excess);
             }
         }
         RouteDecision::Existing(id)
@@ -637,5 +651,32 @@ mod tests {
             Some("https://x.test/a".into())
         );
         assert_eq!(first_url_in("no link here"), None);
+    }
+
+    #[test]
+    fn a_sessions_stored_content_refs_stay_capped() {
+        let mut router = ThemeRouter::new(RuleSet::default(), resolver(None));
+        let t0 = SystemTime::UNIX_EPOCH;
+        router.route(&evidence("https://t.test/1", &["r-0"], t0), t0);
+        // Touch the session with more distinct references than the cap.
+        for i in 1..=MAX_STORED_CONTENT_REFS as u32 + 20 {
+            let t = t0 + Duration::from_secs(i as u64);
+            let decision = router.route(&evidence("https://t.test/1", &[&format!("r-{i}")], t), t);
+            assert!(matches!(decision, RouteDecision::Existing(_)));
+        }
+
+        // The oldest reference was evicted: an event whose only shared evidence is it
+        // starts a new session...
+        let t = t0 + Duration::from_secs(200);
+        let decision = router.route(&evidence("https://other.test/x", &["r-0"], t), t);
+        assert_eq!(decision, RouteDecision::NewSession);
+        // ...while a recent reference still routes to the original session.
+        let t = t0 + Duration::from_secs(210);
+        let recent = format!("r-{}", MAX_STORED_CONTENT_REFS + 20);
+        let decision = router.route(&evidence("https://other2.test/x", &[&recent], t), t);
+        assert_eq!(
+            decision,
+            RouteDecision::Existing(ThemeSessionId("theme-1".into()))
+        );
     }
 }

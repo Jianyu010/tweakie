@@ -225,6 +225,33 @@ impl<E: TaskExecutor> WorkerRouter<E> {
         self.result_rx.recv().ok()
     }
 
+    /// Drops a theme's executor so a retired theme session releases its state; the
+    /// runtime calls this with the ids `ThemeRouter::reap` returned. A theme with a
+    /// running or queued task is left alone — its next task would otherwise rebuild
+    /// state mid-flight.
+    pub fn retire(&mut self, theme: ThemeSessionId) {
+        let active = self
+            .shared
+            .running_themes
+            .lock()
+            .unwrap()
+            .contains(&theme.0)
+            || self
+                .shared
+                .queues
+                .lock()
+                .unwrap()
+                .get(&theme.0)
+                .is_some_and(|queue| !queue.is_empty());
+        if !active {
+            self.shared
+                .executors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&theme.0);
+        }
+    }
+
     /// Stops the workers (queued work is abandoned, in-flight runs are cancelled), joins
     /// every thread and closes the result channel: no dangling senders, no live thread.
     pub fn shutdown(&mut self) {
@@ -255,6 +282,47 @@ impl<E: TaskExecutor> Drop for WorkerRouter<E> {
     }
 }
 
+/// Runs one task on its theme's executor. The executor is created from the factory on
+/// the theme's first task; a panicking factory or run becomes a `Failed` note, never an
+/// unwind into the scheduler, and the executor maps tolerate a poisoned lock so one bad
+/// theme cannot take down every worker.
+fn run_task<E: TaskExecutor>(shared: &Shared<E>, task: &QueuedTask) -> Result<E::Output, Issue> {
+    let executor = {
+        let mut executors = shared
+            .executors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match executors.get(&task.spec.theme.0) {
+            Some(executor) => Arc::clone(executor),
+            None => {
+                let created =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (shared.factory)()))
+                        .map_err(|_| {
+                        Issue::new(
+                            IssueKind::Failed,
+                            "worker-router: the executor factory panicked",
+                        )
+                    })?;
+                let executor = Arc::new(Mutex::new(created));
+                executors.insert(task.spec.theme.0.clone(), Arc::clone(&executor));
+                executor
+            }
+        }
+    };
+    let mut executor = executor
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.run(&task.spec, task.cancel.clone())
+    }))
+    .unwrap_or_else(|_| {
+        Err(Issue::new(
+            IssueKind::Failed,
+            "worker-router: the executor panicked",
+        ))
+    })
+}
+
 fn worker_loop<E: TaskExecutor>(shared: &Shared<E>, result_tx: &ResultTx<E::Output>) {
     loop {
         let task = {
@@ -282,51 +350,35 @@ fn worker_loop<E: TaskExecutor>(shared: &Shared<E>, result_tx: &ResultTx<E::Outp
             }
         };
 
-        // The theme's own executor: created on its first task, so it is the theme's
-        // actor state. A panic inside `run` is caught and reported, never unwound into
-        // the scheduler.
-        let executor = {
-            let mut executors = shared.executors.lock().unwrap();
-            Arc::clone(
-                executors
-                    .entry(task.spec.theme.0.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new((shared.factory)()))),
-            )
-        };
-        let output = {
-            let mut executor = executor.lock().unwrap();
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                executor.run(&task.spec, task.cancel.clone())
-            }))
-        };
-        let output = match output {
-            Ok(result) => result,
-            Err(_) => Err(Issue::new(
-                IssueKind::Failed,
-                "worker-router: the executor panicked",
-            )),
-        };
-        let was_cancelled = task.cancel.is_cancelled()
-            || shared.stop.load(Ordering::Relaxed)
-            || matches!(&output, Err(issue) if issue.kind == IssueKind::Cancelled);
+        let output = run_task(shared, &task);
 
-        // Latest-wins bookkeeping: only the task still registered under its key clears it.
-        {
+        // Latest-wins bookkeeping and the cancellation decision happen under one lock,
+        // after the run: a run surfaces a report only if it is still the registered task
+        // for its key when it finishes, and the token is re-read after that check so a
+        // cancel that landed with it cannot be missed. Once the entry is removed, no new
+        // cancel can target this run.
+        let registered = {
             let key = (task.spec.theme.0.clone(), task.spec.fingerprint.clone());
             let mut in_flight = shared.in_flight.lock().unwrap();
-            if in_flight
+            let registered = in_flight
                 .get(&key)
-                .is_some_and(|(id, _)| *id == task.spec.task_id)
-            {
+                .is_some_and(|(id, _)| *id == task.spec.task_id);
+            if registered {
                 in_flight.remove(&key);
             }
-        }
+            registered
+        };
         shared
             .running_themes
             .lock()
             .unwrap()
             .remove(&task.spec.theme.0);
         shared.work_available.notify_one();
+
+        let was_cancelled = !registered
+            || task.cancel.is_cancelled()
+            || shared.stop.load(Ordering::Relaxed)
+            || matches!(&output, Err(issue) if issue.kind == IssueKind::Cancelled);
 
         if !was_cancelled {
             let report = match output {
@@ -798,6 +850,57 @@ mod tests {
         router.submit(theme("z"), "f1", "payload").unwrap();
         let outcome = expect_done(router.wait_result().expect("the task runs"));
         assert_eq!(outcome.output, "done-z-1");
+        router.shutdown();
+    }
+
+    #[test]
+    fn a_panicking_factory_reports_and_the_pool_keeps_working() {
+        let st = state();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_in_factory = Arc::clone(&attempts);
+        let state_in_factory = st.clone();
+        let mut router = WorkerRouter::new(WorkerConfig::default(), move || {
+            if attempts_in_factory.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("factory boom");
+            }
+            FakeExecutor {
+                state: state_in_factory.clone(),
+                instance_id: 1,
+            }
+        });
+
+        router.submit(theme("ff"), "f1", "one").unwrap();
+        let report = router.wait_result().expect("the factory panic reports");
+        let TaskReport::Failed(failure) = report else {
+            panic!("a factory panic must surface as a failure report, got {report:?}");
+        };
+        assert!(failure.issue.message.contains("factory"));
+        // The pool is not wedged: the theme's next task builds a fresh executor.
+        router.submit(theme("ff"), "f2", "two").unwrap();
+        let outcome = expect_done(router.wait_result().expect("the pool recovers"));
+        assert_eq!(outcome.output, "done-ff-2");
+        router.shutdown();
+    }
+
+    #[test]
+    fn retire_drops_the_themes_executor_for_reuse() {
+        let st = state();
+        let mut router = pool(WorkerConfig::default(), &st);
+
+        router.submit(theme("r1"), "f1", "one").unwrap();
+        let first = expect_done(router.wait_result().expect("the first task runs"));
+        assert_eq!(first.output, "done-r1-1");
+        let instance_before = st.executor_ids.lock().unwrap()[0].1;
+
+        router.retire(theme("r1"));
+        router.submit(theme("r1"), "f2", "two").unwrap();
+        let second = expect_done(router.wait_result().expect("the theme runs after retire"));
+        assert_eq!(second.output, "done-r1-2");
+        let instance_after = st.executor_ids.lock().unwrap()[1].1;
+        assert_ne!(
+            instance_before, instance_after,
+            "retire must drop the executor so the theme rebuilds state"
+        );
         router.shutdown();
     }
 }
