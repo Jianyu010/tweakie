@@ -27,16 +27,38 @@ pub struct WindowFrame {
 }
 
 /// Everything the engine needs for one mechanical cycle, in screen coordinates.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GeometrySnapshot {
     /// The cursor position, `(x, y)`.
     pub cursor: (f64, f64),
+    /// The usable display bounds (the work area). The avatar is always clamped inside it, so
+    /// a display-filling (maximized) window or an obstacle flush with a screen edge can never
+    /// push it off-screen.
+    pub display: ScreenRect,
     /// The focused window, when one is known.
     pub focused_window: Option<WindowFrame>,
     /// Visible text body rects (editor panes, documents, …).
     pub text_bodies: Vec<ScreenRect>,
     /// Selection/caret rects.
     pub carets: Vec<ScreenRect>,
+}
+
+impl Default for GeometrySnapshot {
+    /// A conventional primary display, so tests and partial literals stay terse.
+    fn default() -> Self {
+        Self {
+            cursor: (0.0, 0.0),
+            display: ScreenRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            focused_window: None,
+            text_bodies: Vec::new(),
+            carets: Vec::new(),
+        }
+    }
 }
 
 /// Where a live source of geometry (the Probe pipeline, a test fake) hands snapshots to the
@@ -106,7 +128,7 @@ impl BehaviorEngine {
             }
             None => (self.avatar, None),
         };
-        target = avoid(target, &obstacles(geo));
+        target = clamp_to_display(avoid(target, &obstacles(geo)), &geo.display);
         if target == self.avatar && dock == self.docked {
             return Vec::new();
         }
@@ -164,22 +186,48 @@ fn obstacles(geo: &GeometrySnapshot) -> Vec<ScreenRect> {
 }
 
 /// The avatar's rect when docked to `edge`: just outside the window, riding the window's
-/// extent so it follows the window as it moves.
+/// extent so it follows the window as it moves. The riding coordinate clamps the avatar's
+/// edges (not its center) to the window, so it never overhangs a window smaller than the
+/// avatar's reach; the display clamp in `tick` then keeps it on-screen when the window is
+/// flush with the display.
 fn dock_target(window: &ScreenRect, edge: DockEdge, avatar: &ScreenRect) -> ScreenRect {
     let (w, h) = (avatar.width, avatar.height);
-    let cx = (avatar.x + w / 2.0).clamp(window.x, window.x + window.width);
-    let cy = (avatar.y + h / 2.0).clamp(window.y, window.y + window.height);
+    let cx = avatar.x + w / 2.0;
+    let cy = avatar.y + h / 2.0;
+    let ride_y = |cy: f64| {
+        let lo = window.y;
+        let hi = (window.y + window.height - h).max(lo);
+        (cy - h / 2.0).clamp(lo, hi)
+    };
+    let ride_x = |cx: f64| {
+        let lo = window.x;
+        let hi = (window.x + window.width - w).max(lo);
+        (cx - w / 2.0).clamp(lo, hi)
+    };
     let (x, y) = match edge {
-        DockEdge::Left => (window.x - w, cy - h / 2.0),
-        DockEdge::Right => (window.x + window.width, cy - h / 2.0),
-        DockEdge::Top => (cx - w / 2.0, window.y - h),
-        DockEdge::Bottom => (cx - w / 2.0, window.y + window.height),
+        DockEdge::Left => (window.x - w, ride_y(cy)),
+        DockEdge::Right => (window.x + window.width, ride_y(cy)),
+        DockEdge::Top => (ride_x(cx), window.y - h),
+        DockEdge::Bottom => (ride_x(cx), window.y + window.height),
     };
     ScreenRect {
         x,
         y,
         width: w,
         height: h,
+    }
+}
+
+/// Keeps the avatar fully inside the display: a dock target beside a display-filling window
+/// or an avoidance push past a screen edge would otherwise leave it off-screen, and the
+/// engine's state would diverge from anything a UI-side clamp could repair.
+fn clamp_to_display(rect: ScreenRect, display: &ScreenRect) -> ScreenRect {
+    let x_hi = (display.x + display.width - rect.width).max(display.x);
+    let y_hi = (display.y + display.height - rect.height).max(display.y);
+    ScreenRect {
+        x: rect.x.clamp(display.x, x_hi),
+        y: rect.y.clamp(display.y, y_hi),
+        ..rect
     }
 }
 
@@ -267,6 +315,46 @@ mod tests {
                 _ => None,
             })
             .expect("an AvatarMove")
+    }
+
+    fn within_display(rect: ScreenRect, display: &ScreenRect) -> bool {
+        rect.x >= display.x
+            && rect.y >= display.y
+            && rect.x + rect.width <= display.x + display.width
+            && rect.y + rect.height <= display.y + display.height
+    }
+
+    #[test]
+    fn never_leaves_the_display() {
+        // F1: a maximized window (its rect equals the display) must not dock the avatar
+        // off-screen, and an avoidance push past a screen edge must be clamped back.
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut engine = engine_at(480.0, 250.0);
+        let maximized = GeometrySnapshot {
+            display,
+            focused_window: Some(WindowFrame {
+                rect: display, // flush with the display on every side
+                app: "Editor".into(),
+            }),
+            ..GeometrySnapshot::default()
+        };
+        let commands = engine.tick(1_000, &maximized);
+        let m = match &commands[0] {
+            PresentationCommand::AvatarMove(m) => m,
+            other => panic!("expected AvatarMove, got {other:?}"),
+        };
+        assert!(m.dock.is_some());
+        assert!(within_display(m.to, &display));
+        // A text body running to the display edge can only push inward.
+        let mut engine = engine_at(100.0, 500.0);
+        let flush = GeometrySnapshot {
+            display,
+            cursor: (400.0, 540.0),
+            text_bodies: vec![rect(0.0, 0.0, 300.0, 1080.0)],
+            ..GeometrySnapshot::default()
+        };
+        let commands = engine.tick(2_000, &flush);
+        assert!(within_display(avatar_of(&commands), &display));
     }
 
     #[test]
@@ -374,7 +462,7 @@ mod tests {
             },
             GeometrySnapshot {
                 cursor: (60.0, 400.0),
-                text_bodies: vec![rect(0.0, 0.0, 300.0, 200.0)],
+                text_bodies: vec![rect(60.0, 0.0, 300.0, 200.0)],
                 ..GeometrySnapshot::default()
             },
             GeometrySnapshot {
@@ -393,6 +481,7 @@ mod tests {
             for command in engine.tick(clock, frame) {
                 match command {
                     PresentationCommand::AvatarMove(m) => {
+                        assert!(within_display(m.to, &frame.display));
                         assert!(!intersects(cursor_rect(frame), m.to));
                         for body in &frame.text_bodies {
                             assert!(!intersects(expand(body, MARGIN), m.to));

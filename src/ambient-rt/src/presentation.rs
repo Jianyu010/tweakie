@@ -94,9 +94,15 @@ impl PresentationArbiter {
     }
 
     /// The scene changed: adopt it and immediately clear the highlight — the overlay must
-    /// never linger over another scene. Returns `ClearHighlight` when one was showing.
+    /// never linger over another scene. Re-announcing the current scene is a no-op, so a
+    /// caller that reports the scene on every evaluation does not wipe the highlight's
+    /// follow/TTL lifecycle. Returns `ClearHighlight` when one was showing.
     pub fn scene_changed(&mut self, scene: impl Into<String>) -> ArbiterOutput {
-        self.scene = Some(scene.into());
+        let scene = scene.into();
+        if self.scene.as_deref() == Some(scene.as_str()) {
+            return ArbiterOutput::default();
+        }
+        self.scene = Some(scene);
         match self.highlight.take() {
             Some(_) => ArbiterOutput {
                 commands: vec![PresentationCommand::ClearHighlight],
@@ -221,6 +227,14 @@ impl PresentationArbiter {
     }
 
     fn show_bubble(&mut self, result: &AnalysisResult, out: &mut ArbiterOutput) {
+        let text = result.text.as_deref().unwrap_or_default().trim();
+        if text.is_empty() {
+            out.issues.push(Issue::new(
+                IssueKind::Failed,
+                "empty bubble text; not shown",
+            ));
+            return;
+        }
         let persona = result.persona.is_some();
         if persona && self.persona_bubbles_used >= self.persona_rules.bubble_comments_per_session {
             out.issues.push(Issue::new(
@@ -241,7 +255,7 @@ impl PresentationArbiter {
         }
         out.commands
             .push(PresentationCommand::ShowBubble(ShowBubble {
-                text: result.text.clone().unwrap_or_default(),
+                text: text.to_string(),
                 persona: result.persona.clone(),
                 grade: OutputGrade::Bubble,
                 ttl_ms: result.ttl_ms,
@@ -479,5 +493,48 @@ mod tests {
         };
         let out = arbiter.submit(0, result, None);
         assert!(out.commands.is_empty());
+    }
+
+    #[test]
+    fn reannouncing_the_current_scene_keeps_the_highlight() {
+        // F3: a caller that reports the scene on every evaluation must not wipe the overlay.
+        let mut arbiter = PresentationArbiter::new(PersonaRules::default());
+        arbiter.scene_changed("scene-a");
+        let result = AnalysisResult {
+            grade: OutputGrade::Animation,
+            highlight: Some(highlight_request()),
+            ..AnalysisResult::of("scene-a", OutputGrade::Animation)
+        };
+        arbiter.submit(0, result, None);
+        let out = arbiter.scene_changed("scene-a");
+        assert!(out.commands.is_empty());
+        // The follow/TTL lifecycle is intact: the overlay still tracks the target.
+        let moved = rect(50.0, 80.0, 100.0, 30.0);
+        let out = arbiter.tick(400, Some(moved));
+        assert!(
+            out.commands
+                .iter()
+                .any(|c| matches!(c, PresentationCommand::ShowHighlight(h) if h.target == moved))
+        );
+    }
+
+    #[test]
+    fn empty_bubble_text_is_dropped_without_burning_quota() {
+        // F4: a Bubble result with no text renders nothing and spends no persona quota.
+        let mut arbiter = PresentationArbiter::new(PersonaRules::default());
+        arbiter.scene_changed("scene-a");
+        let empty = AnalysisResult {
+            persona: Some("muse".into()),
+            animation: Some("nod".into()),
+            grade: OutputGrade::Bubble,
+            ..AnalysisResult::of("scene-a", OutputGrade::Bubble)
+        };
+        let out = arbiter.submit(0, empty, None);
+        assert!(!has_bubble(&out));
+        assert!(out.issues.iter().any(|i| i.kind == IssueKind::Failed));
+        // The once-per-session persona bubble is still available.
+        let out = arbiter.submit(1_000, bubble("scene-a", Some("muse"), "real comment"), None);
+        assert!(has_bubble(&out));
+        assert!(out.issues.is_empty());
     }
 }
