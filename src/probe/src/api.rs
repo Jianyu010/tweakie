@@ -14,8 +14,8 @@ pub use crate::attention_extractor::{
     from_clip as extractor_events,
 };
 pub use crate::connector::{
-    Connector, Decision, HighCost, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS,
-    mint_observation_id,
+    COMPLETED_CAP, Connector, Decision, HighCost, InFlight, MAX_SCREENSHOT_AGE_MINS,
+    MAX_VIDEO_DURATION_SECS, mint_observation_id,
 };
 pub use crate::context_extractor::{Extraction, extract as extract_context};
 pub use crate::ports::{

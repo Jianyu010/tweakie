@@ -4,7 +4,8 @@
 //! completed observations so a redelivery is answered from cache, never re-captured.
 //! Everything is checked against an injected `now`: no sleeps, no timers of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 use common::Cancel;
@@ -15,21 +16,55 @@ use contracts::{
 use rules::DebounceRules;
 
 /// Hard ceilings the Probe enforces on every request, whatever it asks for. Served in
-/// `Capabilities` and applied in [`Connector::admit`].
+/// [`crate::api::Capabilities`] and applied in [`Connector::admit`].
 pub const MAX_VIDEO_DURATION_SECS: u32 = 60;
 pub const MAX_SCREENSHOT_AGE_MINS: u32 = 10;
+
+/// At most this many completed observations are remembered for redelivery dedup; the oldest
+/// are evicted first so a long-running daemon's dedup cache stays bounded.
+pub const COMPLETED_CAP: usize = 1024;
+
+/// The shared result of an in-flight observation. A redelivery of the same observation id
+/// while the first capture still runs waits on this slot instead of starting a second
+/// capture; the first capture settles it with the final event.
+#[derive(Debug, Default)]
+pub struct InFlight {
+    result: Mutex<Option<ObservationEvent>>,
+    ready: Condvar,
+}
+
+impl InFlight {
+    /// Block until the capture settles the slot, then return the event it produced.
+    pub fn wait(&self) -> ObservationEvent {
+        let mut result = self.result.lock().unwrap();
+        while result.is_none() {
+            result = self.ready.wait(result).unwrap();
+        }
+        result.clone().unwrap()
+    }
+
+    fn settle(&self, event: ObservationEvent) {
+        let mut result = self.result.lock().unwrap();
+        *result = Some(event);
+        self.ready.notify_all();
+    }
+}
 
 /// The gate's verdict on one `Observe` at one instant. `PartialEq` compares the verdict, not
 /// the cancel token: two `Capture` decisions with different tokens are the same verdict.
 #[derive(Debug, Clone)]
 pub enum Decision {
-    /// Proceed with capture. Carries the minted observation id and the cancel token this
-    /// request's work must check; a cancelled capture reports `IssueKind::Cancelled`, never
-    /// a stale answer.
+    /// Proceed with capture. Carries the minted observation id, the cancel token this
+    /// request's work must check, and the slot to settle when the capture finishes; a
+    /// cancelled capture reports `IssueKind::Cancelled`, never a stale answer.
     Capture {
         observation_id: ObservationId,
         cancel: Cancel,
+        slot: Arc<InFlight>,
     },
+    /// The same observation is being captured right now; wait on the slot for its result
+    /// instead of re-capturing.
+    InFlight(Arc<InFlight>),
     /// The same observation was already completed; answer with the cached event.
     Cached(Box<ObservationEvent>),
     /// The trigger's quiet window has not elapsed; the burst is dropped without capture.
@@ -67,14 +102,19 @@ pub enum HighCost {
 }
 
 /// Admission, cancellation, dedup and lease bookkeeping for the Probe's capture work.
-/// One instance serves every connection; the server holds it behind a `Mutex`.
+/// One instance serves every connection; the server holds it behind a `Mutex`. Every cache
+/// is bounded or swept so a daemon serving until SIGTERM does not grow without limit.
 #[derive(Debug, Default)]
 pub struct Connector {
     debounce: DebounceRules,
     last_admitted: Vec<(ProbeTrigger, SystemTime)>,
     completed: HashMap<ObservationId, ObservationEvent>,
+    completed_order: VecDeque<ObservationId>,
+    in_flight_observations: HashMap<ObservationId, Arc<InFlight>>,
     leases: HashMap<ProbeSessionId, SystemTime>,
-    in_flight: HashMap<RequestId, (ProbeSessionId, Cancel)>,
+    /// Every live token for one request id: a retried request id must not orphan the retry's
+    /// token from a Cancel that names the id.
+    in_flight: HashMap<RequestId, (ProbeSessionId, Vec<Cancel>)>,
 }
 
 impl Connector {
@@ -104,6 +144,9 @@ impl Connector {
         if let Some(event) = self.completed.get(&observation_id) {
             return Decision::Cached(Box::new(event.clone()));
         }
+        if let Some(slot) = self.in_flight_observations.get(&observation_id) {
+            return Decision::InFlight(slot.clone());
+        }
         // An explicit ask is always captured; the quiet windows only shape ambient triggers.
         if !matches!(
             request.trigger,
@@ -128,13 +171,18 @@ impl Connector {
             None => self.last_admitted.push((request.trigger, now)),
         }
         let cancel = Cancel::default();
-        self.in_flight.insert(
-            request.request_id.clone(),
-            (request.session_id.clone(), cancel.clone()),
-        );
+        self.in_flight
+            .entry(request.request_id.clone())
+            .or_insert_with(|| (request.session_id.clone(), Vec::new()))
+            .1
+            .push(cancel.clone());
+        let slot = Arc::new(InFlight::default());
+        self.in_flight_observations
+            .insert(observation_id.clone(), slot.clone());
         Decision::Capture {
             observation_id,
             cancel,
+            slot,
         }
     }
 
@@ -144,38 +192,70 @@ impl Connector {
     }
 
     /// Apply a cancel request; returns the request ids whose capture tokens were tripped.
+    /// A session or global cancel also drops that session's completed observations, so a
+    /// cancelled conversation cannot be answered from a stale dedup cache.
     pub fn cancel(&mut self, target: &CancelTarget) -> Vec<RequestId> {
         let mut cancelled = Vec::new();
-        self.in_flight.retain(|id, (session, token)| {
+        self.in_flight.retain(|id, (session, tokens)| {
             let hit = match target {
                 CancelTarget::Request(want) => want == id,
                 CancelTarget::Session(want) => want == session,
                 CancelTarget::All => true,
             };
             if hit {
-                token.cancel();
+                for token in tokens {
+                    token.cancel();
+                }
                 cancelled.push(id.clone());
             }
             !hit
         });
+        match target {
+            CancelTarget::Session(session) => {
+                self.completed
+                    .retain(|_, event| event.session_id != *session);
+                self.completed_order
+                    .retain(|id| self.completed.contains_key(id));
+            }
+            CancelTarget::All => {
+                self.completed.clear();
+                self.completed_order.clear();
+            }
+            CancelTarget::Request(_) => {}
+        }
         cancelled
     }
 
-    /// Record a completed observation so a redelivery of the same id is answered from cache.
-    pub fn complete(&mut self, event: &ObservationEvent) {
-        self.completed
-            .insert(event.observation_id.clone(), event.clone());
+    /// Settle an in-flight observation with its final event: wake every redelivery waiter,
+    /// drop the in-flight entry, and remember the event so later redeliveries answer from
+    /// cache. The completed cache is FIFO-bounded.
+    pub fn finish_capture(&mut self, observation_id: &ObservationId, event: &ObservationEvent) {
+        if let Some(slot) = self.in_flight_observations.remove(observation_id) {
+            slot.settle(event.clone());
+        }
+        self.completed.insert(observation_id.clone(), event.clone());
+        self.completed_order.push_back(observation_id.clone());
+        while self.completed.len() > COMPLETED_CAP {
+            match self.completed_order.pop_front() {
+                Some(oldest) => {
+                    self.completed.remove(&oldest);
+                }
+                None => break,
+            }
+        }
     }
 
-    /// Renew a session's lease; high-cost capture resumes immediately.
+    /// Renew a session's lease; lapsed leases are swept so the table stays bounded.
     pub fn heartbeat(&mut self, beat: &Heartbeat) {
+        let now = beat.sent_at;
+        self.leases.retain(|_, expiry| *expiry > now);
         self.leases.insert(
             beat.session_id.clone(),
             beat.sent_at + Duration::from_secs(u64::from(beat.lease_secs)),
         );
     }
 
-    /// Whether high-cost capture may run for `session` at `now`.
+    /// Whether high-cost capture may run for `session` at `now`. Lapsed leases are swept.
     pub fn high_cost(&self, session: &ProbeSessionId, now: SystemTime) -> HighCost {
         match self.leases.get(session) {
             Some(expiry) if now < *expiry => HighCost::Allowed,
@@ -184,6 +264,11 @@ impl Connector {
                 format!("high-cost capture paused for session {session}: heartbeat lease expired"),
             )),
         }
+    }
+
+    /// Drop every lease expired at `now`; called by the daemon alongside its periodic work.
+    pub fn sweep_leases(&mut self, now: SystemTime) {
+        self.leases.retain(|_, expiry| *expiry > now);
     }
 
     /// The quiet window for an ambient trigger. `None` for explicit asks, which never wait.
@@ -213,6 +298,7 @@ pub fn mint_observation_id(request: &ObserveRequest) -> ObservationId {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
     use contracts::{Budget, ObservationEvent, PrivacyPolicy};
@@ -255,12 +341,14 @@ mod tests {
     #[test]
     fn explicit_asks_always_admit_and_bypass_quiet_windows() {
         let mut connector = Connector::new(DebounceRules::default());
-        let first = observe(ProbeTrigger::Explicit, "s", "r1");
+        let mut first = observe(ProbeTrigger::Explicit, "s", "r1");
+        first.occurred_at = t(1);
         assert!(matches!(
             connector.admit(&first, t(1)),
             Decision::Capture { .. }
         ));
-        let second = observe(ProbeTrigger::Explicit, "s", "r2");
+        let mut second = observe(ProbeTrigger::Explicit, "s", "r2");
+        second.occurred_at = t(2);
         assert!(
             matches!(connector.admit(&second, t(2)), Decision::Capture { .. }),
             "explicit asks are never debounced"
@@ -275,13 +363,15 @@ mod tests {
             connector.admit(&first, t(1)),
             Decision::Capture { .. }
         ));
-        let burst = observe(ProbeTrigger::VideoPauseOrSeek, "s", "r2");
+        let mut burst = observe(ProbeTrigger::VideoPauseOrSeek, "s", "r2");
+        burst.occurred_at = t(2);
         assert_eq!(
             connector.admit(&burst, t(1) + Duration::from_millis(300)),
             Decision::Debounced
         );
         // Past the 500 ms video quiet window a new pause is a new observation.
-        let later = observe(ProbeTrigger::VideoPauseOrSeek, "s", "r3");
+        let mut later = observe(ProbeTrigger::VideoPauseOrSeek, "s", "r3");
+        later.occurred_at = t(3);
         assert!(matches!(
             connector.admit(&later, t(1) + Duration::from_millis(600)),
             Decision::Capture { .. }
@@ -315,7 +405,7 @@ mod tests {
         };
         let mut event = event_for(&request);
         event.observation_id = observation_id.clone();
-        connector.complete(&event);
+        connector.finish_capture(&observation_id, &event);
 
         let redelivery = observe(ProbeTrigger::SelectionStable, "s", "r2");
         match connector.admit(&redelivery, t(5)) {
@@ -325,10 +415,103 @@ mod tests {
     }
 
     #[test]
+    fn a_redelivery_while_the_first_capture_runs_waits_instead_of_re_capturing() {
+        let mut connector = Connector::new(DebounceRules::default());
+        let request = observe(ProbeTrigger::Hotkey, "s", "r1");
+        let Decision::Capture {
+            observation_id,
+            slot,
+            ..
+        } = connector.admit(&request, t(1))
+        else {
+            panic!("first delivery admits");
+        };
+        let retry = observe(ProbeTrigger::Hotkey, "s", "r2");
+        let Decision::InFlight(waiting) = connector.admit(&retry, t(2)) else {
+            panic!("the retry must wait on the in-flight capture");
+        };
+        assert!(Arc::ptr_eq(&slot, &waiting));
+
+        let mut event = event_for(&request);
+        event.observation_id = observation_id.clone();
+        connector.finish_capture(&observation_id, &event);
+        assert_eq!(
+            waiting.wait(),
+            event,
+            "the waiter gets the capture's result"
+        );
+        // And a later redelivery answers from the completed cache.
+        let later = observe(ProbeTrigger::Hotkey, "s", "r3");
+        assert!(matches!(connector.admit(&later, t(3)), Decision::Cached(_)));
+    }
+
+    #[test]
+    fn the_completed_cache_is_bounded_and_the_oldest_are_evicted() {
+        let mut connector = Connector::new(DebounceRules::default());
+        let mut first_id = String::new();
+        for n in 0..(COMPLETED_CAP + 5) {
+            let mut request = observe(ProbeTrigger::Hotkey, "s", &format!("r{n}"));
+            request.occurred_at = t(1_000 + n as u64);
+            let id = mint_observation_id(&request);
+            if n == 0 {
+                first_id = id.clone();
+            }
+            connector.finish_capture(&id, &event_for(&request));
+        }
+        assert_eq!(connector.completed.len(), COMPLETED_CAP);
+        let mut old = observe(ProbeTrigger::Hotkey, "s", "r0");
+        old.occurred_at = t(1_000);
+        assert!(
+            matches!(connector.admit(&old, t(2_000)), Decision::Capture { .. }),
+            "the evicted observation is captured again, not answered from a stale cache"
+        );
+        assert!(!first_id.is_empty());
+    }
+
+    #[test]
+    fn a_session_cancel_drops_that_sessions_completed_observations() {
+        let mut connector = Connector::new(DebounceRules::default());
+        let request = observe(ProbeTrigger::Hotkey, "s1", "r1");
+        let Decision::Capture { observation_id, .. } = connector.admit(&request, t(1)) else {
+            panic!();
+        };
+        connector.finish_capture(&observation_id, &event_for(&request));
+        assert_eq!(connector.completed.len(), 1);
+
+        connector.cancel(&CancelTarget::Session("s1".into()));
+        assert!(connector.completed.is_empty());
+        assert!(
+            matches!(connector.admit(&request, t(2)), Decision::Capture { .. }),
+            "a cancelled session is not answered from a stale dedup cache"
+        );
+    }
+
+    #[test]
+    fn heartbeats_sweep_lapsed_leases_so_the_table_stays_bounded() {
+        let mut connector = Connector::new(DebounceRules::default());
+        connector.heartbeat(&Heartbeat {
+            request_id: "hb1".into(),
+            session_id: "s1".into(),
+            sent_at: t(1),
+            lease_secs: 5,
+        });
+        connector.heartbeat(&Heartbeat {
+            request_id: "hb2".into(),
+            session_id: "s2".into(),
+            sent_at: t(10),
+            lease_secs: 5,
+        });
+        assert_eq!(connector.leases.len(), 1, "the lapsed s1 lease is swept");
+        assert!(connector.leases.contains_key("s2"));
+    }
+
+    #[test]
     fn cancel_targets_trip_the_right_tokens() {
         let mut connector = Connector::new(DebounceRules::default());
-        let a = observe(ProbeTrigger::Hotkey, "s1", "ra");
-        let b = observe(ProbeTrigger::Hotkey, "s2", "rb");
+        let mut a = observe(ProbeTrigger::Hotkey, "s1", "ra");
+        a.occurred_at = t(1);
+        let mut b = observe(ProbeTrigger::Hotkey, "s2", "rb");
+        b.occurred_at = t(2);
         let Decision::Capture { cancel: ca, .. } = connector.admit(&a, t(1)) else {
             panic!();
         };
@@ -341,7 +524,10 @@ mod tests {
         assert!(ca.is_cancelled());
         assert!(!cb.is_cancelled(), "the other session keeps capturing");
 
-        let Decision::Capture { cancel: cb2, .. } = connector.admit(&b, t(2)) else {
+        // A new observation for the surviving session (a fresh occurred_at) admits again.
+        let mut b2 = b.clone();
+        b2.occurred_at = t(3);
+        let Decision::Capture { cancel: cb2, .. } = connector.admit(&b2, t(2)) else {
             panic!();
         };
         let cancelled = connector.cancel(&CancelTarget::All);

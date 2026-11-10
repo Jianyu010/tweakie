@@ -242,41 +242,85 @@ fn main() -> ExitCode {
 /// loopback TCP with the Recorder running, isolated from the app so a capture crash cannot take
 /// the tray down. Binds 127.0.0.1 with the requested port (0 = OS-chosen), prints the chosen
 /// port, and serves until SIGTERM/SIGINT (the default disposition ends the process). The
-/// `TWEAKIE_PROBE_PORT` env var picks the port when the flag is absent.
-fn daemon(args: Vec<String>) -> ExitCode {
-    let mut port: u16 = match std::env::var("TWEAKIE_PROBE_PORT") {
-        Ok(value) => match value.parse() {
-            Ok(port) => port,
-            Err(_) => {
-                eprintln!("TWEAKIE_PROBE_PORT={value:?} is not a port number");
-                return usage();
-            }
+/// The daemon's capture policy: the loopback port and the capture allowlist. The list is
+/// default-deny like the Recorder's: an empty list records no app's pixels, so the daemon can
+/// only be pointed at apps a user or operator explicitly allowed (#177).
+struct DaemonConfig {
+    port: u16,
+    allowed: Vec<String>,
+}
+
+/// Parse the `daemon` subcommand's flags and env overrides; testable without a process env.
+fn parse_daemon_config(
+    mut args: impl Iterator<Item = String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<DaemonConfig, String> {
+    let mut config = DaemonConfig {
+        port: match env("TWEAKIE_PROBE_PORT") {
+            Some(value) => value
+                .parse()
+                .map_err(|_| format!("TWEAKIE_PROBE_PORT={value:?} is not a port number"))?,
+            None => 0,
         },
-        Err(_) => 0,
+        allowed: Vec::new(),
     };
-    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--port" => match args.next().and_then(|value| value.parse().ok()) {
-                Some(parsed) => port = parsed,
-                None => return usage(),
-            },
-            _ => return usage(),
+            "--port" => {
+                let value = args.next().ok_or("--port needs a value")?;
+                config.port = value
+                    .parse()
+                    .map_err(|_| format!("--port {value:?} is not a port number"))?;
+            }
+            "--allow" => {
+                let app = args.next().ok_or("--allow needs a stable id")?;
+                if !config.allowed.contains(&app) {
+                    config.allowed.push(app);
+                }
+            }
+            other => return Err(format!("unknown daemon argument {other:?}")),
         }
     }
+    if let Some(list) = env("TWEAKIE_PROBE_ALLOW") {
+        for app in list.split(',').map(str::trim).filter(|app| !app.is_empty()) {
+            if !config.allowed.contains(&app.to_string()) {
+                config.allowed.push(app.to_string());
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// `TWEAKIE_PROBE_PORT` picks the port when the flag is absent; `TWEAKIE_PROBE_ALLOW`
+/// (comma-separated stable ids) and repeated `--allow <stable-id>` build the capture allowlist.
+fn daemon(args: Vec<String>) -> ExitCode {
+    let config = match parse_daemon_config(args.into_iter(), |key| std::env::var(key).ok()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("probe: {error}");
+            return usage();
+        }
+    };
 
     let driver = current_driver();
-    eprintln!("probe: starting the Recorder for the daemon");
+    // Default-deny, exactly as the packet path does (#164, #177): the allowlist is applied to
+    // the shared driver policy and the Recorder before anything starts capturing.
+    driver.set_allowed_apps(config.allowed.clone());
+    eprintln!(
+        "probe: starting the Recorder for the daemon ({} allowed app(s))",
+        config.allowed.len()
+    );
     let recorder = Recorder::new(driver);
+    recorder.set_allowed_apps(config.allowed.clone());
     recorder.start();
     let service = DaemonService {
         recorder,
         media: MemoryMedia::default(),
     };
-    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("probe: could not bind 127.0.0.1:{port}: {error}");
+            eprintln!("probe: could not bind 127.0.0.1:{}: {error}", config.port);
             return ExitCode::FAILURE;
         }
     };
@@ -319,11 +363,11 @@ impl ProbeService for DaemonService {
         high_cost: HighCost,
     ) -> ObserveResponse {
         if cancel.is_cancelled() {
-            return cancelled_response(request);
+            return cancelled_response(request, observation_id);
         }
         let clip = self.recorder.snapshot(Duration::from_secs(600));
         if cancel.is_cancelled() {
-            return cancelled_response(request);
+            return cancelled_response(request, observation_id);
         }
         let extracted = extract_context(request, &clip, &self.media, high_cost, SystemTime::now());
         let mut issues = clip.issues.clone();
@@ -347,13 +391,13 @@ impl ProbeService for DaemonService {
     }
 }
 
-fn cancelled_response(request: &ObserveRequest) -> ObserveResponse {
+fn cancelled_response(request: &ObserveRequest, observation_id: &ObservationId) -> ObserveResponse {
     ObserveResponse {
         request_id: request.request_id.clone(),
         session_id: request.session_id.clone(),
         observation: ObservationEvent {
             cursor: 0,
-            observation_id: String::new(),
+            observation_id: observation_id.clone(),
             session_id: request.session_id.clone(),
             trigger: request.trigger,
             occurred_at: request.occurred_at,
@@ -367,12 +411,59 @@ fn cancelled_response(request: &ObserveRequest) -> ObserveResponse {
 }
 
 /// The daemon's memory-resident media store until the runtime injects the media manager behind
-/// [`MediaPort`] (#193): bytes stay in RAM with a TTL tag, nothing is ever written to disk
-/// (Invariant 4), and the process dying takes the pixels with it.
-#[derive(Default)]
+/// [`MediaPort`] (#193): bytes stay in RAM with a TTL, expired and over-budget items are
+/// evicted on every put, nothing is ever written to disk (Invariant 4), and the process dying
+/// takes the pixels with it. A read/lease path arrives with the media manager; this store only
+/// honours the port's write contract.
+const MEDIA_CAP_BYTES: u64 = 256 * 1024 * 1024;
+
 struct MemoryMedia {
     next_id: AtomicU64,
-    items: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    items: std::sync::Mutex<std::collections::HashMap<String, StoredMedia>>,
+    cap_bytes: u64,
+}
+
+impl Default for MemoryMedia {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            items: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cap_bytes: MEDIA_CAP_BYTES,
+        }
+    }
+}
+
+struct StoredMedia {
+    bytes: Vec<u8>,
+    created_at: SystemTime,
+    expires_at: SystemTime,
+}
+
+impl MemoryMedia {
+    /// Drop expired items, then the oldest until `incoming` fits the byte cap. Returns the
+    /// ids evicted.
+    fn evict_to_fit(&self, incoming: u64) -> Vec<String> {
+        let mut items = self.items.lock().unwrap();
+        let now = SystemTime::now();
+        items.retain(|_, item| item.expires_at > now);
+        let mut total: u64 = items.values().map(|item| item.bytes.len() as u64).sum();
+        let mut evicted = Vec::new();
+        while total + incoming > self.cap_bytes {
+            let oldest = items
+                .iter()
+                .min_by_key(|(_, item)| item.created_at)
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => {
+                    let item = items.remove(&id).expect("the id came from the map");
+                    total -= item.bytes.len() as u64;
+                    evicted.push(id);
+                }
+                None => break,
+            }
+        }
+        evicted
+    }
 }
 
 impl MediaPort for MemoryMedia {
@@ -383,11 +474,25 @@ impl MediaPort for MemoryMedia {
         ttl: Duration,
     ) -> (MediaRef, Vec<Issue>) {
         let id = format!("mem-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
-        self.items
-            .lock()
-            .unwrap()
-            .insert(id.clone(), bytes.to_vec());
         let now = SystemTime::now();
+        let evicted = self.evict_to_fit(bytes.len() as u64);
+        self.items.lock().unwrap().insert(
+            id.clone(),
+            StoredMedia {
+                bytes: bytes.to_vec(),
+                created_at: now,
+                expires_at: now + ttl,
+            },
+        );
+        let issues = evicted
+            .iter()
+            .map(|id| {
+                Issue::new(
+                    IssueKind::OverBudget,
+                    format!("evicted media {id} to stay within the ephemeral byte cap"),
+                )
+            })
+            .collect();
         (
             MediaRef {
                 id,
@@ -401,7 +506,7 @@ impl MediaPort for MemoryMedia {
                 created_at: now,
                 issues: vec![],
             },
-            vec![],
+            issues,
         )
     }
 }
@@ -410,7 +515,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: probe-cli [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
          [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]\n\
-         \x20      probe-cli daemon [--port <port>]"
+         \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]..."
     );
     ExitCode::from(2)
 }
@@ -518,4 +623,107 @@ fn wait(for_: Duration) {
 #[cfg(not(target_os = "macos"))]
 fn wait(for_: Duration) {
     std::thread::sleep(for_);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str], env: &[(&str, &str)]) -> Result<DaemonConfig, String> {
+        parse_daemon_config(args.iter().map(|arg| arg.to_string()), |key| {
+            env.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn daemon_defaults_to_an_os_chosen_port_and_an_empty_allowlist() {
+        let config = parse(&[], &[]).unwrap();
+        assert_eq!(config.port, 0);
+        assert!(config.allowed.is_empty(), "default-deny: nothing captured");
+    }
+
+    #[test]
+    fn the_flag_and_env_configure_port_and_allowlist() {
+        let config = parse(
+            &[
+                "--port",
+                "4711",
+                "--allow",
+                "com.example.a",
+                "--allow",
+                "com.example.b",
+            ],
+            &[("TWEAKIE_PROBE_ALLOW", "com.example.b, com.example.c ")],
+        )
+        .unwrap();
+        assert_eq!(config.port, 4711);
+        assert_eq!(
+            config.allowed,
+            vec![
+                "com.example.a".to_string(),
+                "com.example.b".to_string(),
+                "com.example.c".to_string()
+            ],
+            "flag and env merge, duplicates dropped"
+        );
+    }
+
+    #[test]
+    fn the_port_flag_beats_the_env_and_bad_values_are_errors() {
+        let config = parse(&["--port", "9"], &[("TWEAKIE_PROBE_PORT", "4711")]).unwrap();
+        assert_eq!(config.port, 9);
+        assert!(parse(&[], &[("TWEAKIE_PROBE_PORT", "nope")]).is_err());
+        assert!(parse(&["--nonsense"], &[]).is_err());
+        assert!(parse(&["--allow"], &[]).is_err());
+    }
+
+    #[test]
+    fn expired_media_is_evicted_on_the_next_put() {
+        let media = MemoryMedia {
+            cap_bytes: 1_000,
+            ..MemoryMedia::default()
+        };
+        // A zero TTL expires immediately; the next put must sweep it.
+        media.put_ephemeral(MediaKind::Screenshot, &[1u8; 10], Duration::ZERO);
+        assert_eq!(media.items.lock().unwrap().len(), 1);
+        let (_, issues) =
+            media.put_ephemeral(MediaKind::Screenshot, &[2u8; 10], Duration::from_secs(60));
+        assert_eq!(
+            media.items.lock().unwrap().len(),
+            1,
+            "the expired item is swept"
+        );
+        assert!(
+            issues.is_empty(),
+            "TTL expiry is silent, not an over-budget note"
+        );
+    }
+
+    #[test]
+    fn the_oldest_media_is_evicted_past_the_byte_cap_with_a_note() {
+        let media = MemoryMedia {
+            cap_bytes: 20,
+            ..MemoryMedia::default()
+        };
+        let (first, _) =
+            media.put_ephemeral(MediaKind::Screenshot, &[1u8; 10], Duration::from_secs(60));
+        let (second, _) =
+            media.put_ephemeral(MediaKind::Screenshot, &[2u8; 10], Duration::from_secs(60));
+        assert_eq!(media.items.lock().unwrap().len(), 2);
+        let (third, issues) =
+            media.put_ephemeral(MediaKind::Screenshot, &[3u8; 10], Duration::from_secs(60));
+        let items = media.items.lock().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(!items.contains_key(&first.id), "the oldest is evicted");
+        assert!(items.contains_key(&second.id));
+        assert!(items.contains_key(&third.id));
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget),
+            "eviction is reported as a note: {issues:?}"
+        );
+    }
 }

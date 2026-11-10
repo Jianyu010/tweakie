@@ -7,13 +7,15 @@
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::SystemTime;
 
 use common::Cancel;
 use contracts::{
     Capabilities, GetCapabilitiesRequest, Issue, IssueKind, ObservationEvent, ObservationId,
-    ObserveRequest, ObserveResponse, ProbeMessage, ProbeSessionId, ProbeTrigger, SubscribeRequest,
+    ObserveRequest, ObserveResponse, PrivacyPolicy, ProbeMessage, ProbeSessionId, ProbeTrigger,
+    SubscribeRequest,
 };
 use rules::DebounceRules;
 
@@ -21,6 +23,10 @@ use crate::connector::{Connector, Decision, HighCost};
 
 /// Frames longer than this are a bug or an attack on the loopback link; the connection is dropped.
 const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
+
+/// At most this many observations stay replayable in the log; the oldest are evicted and a
+/// subscriber resuming behind the retained range is told its cursor was lost.
+const LOG_CAP: usize = 1024;
 
 /// What a Probe process provides; the daemon owns admission, ordering and liveness around it.
 /// The implementor runs one capture and must honour `cancel` and the request's deadline.
@@ -42,42 +48,74 @@ pub trait ProbeService: Send + Sync + 'static {
 }
 
 /// Completed observations in cursor order; a reconnecting subscriber replays from here.
+/// Bounded to the last [`LOG_CAP`] events; `dropped_before` is the first cursor still retained.
 #[derive(Default)]
 struct EventLog {
     events: Vec<ObservationEvent>,
     next_cursor: u64,
+    dropped_before: u64,
 }
 
 impl EventLog {
-    /// Assign the next stream cursor and remember the event.
+    /// Assign the next stream cursor and remember the event, evicting the oldest past the cap.
     fn publish(&mut self, mut event: ObservationEvent) -> ObservationEvent {
         event.cursor = self.next_cursor;
         self.next_cursor += 1;
         self.events.push(event.clone());
+        while self.events.len() > LOG_CAP {
+            let evicted = self.events.remove(0);
+            self.dropped_before = evicted.cursor + 1;
+        }
         event
     }
 
-    /// What a (re)subscriber with this cursor and filter has not seen yet.
+    /// What a (re)subscriber with this cursor and filter has not seen yet, and whether its
+    /// cursor fell behind the retained range (the first replayed event then carries the note).
+    /// `cursor + 1` saturates so a hostile `u64::MAX` replays nothing instead of panicking.
     fn replay(
         &self,
         resume_cursor: Option<u64>,
         session: &ProbeSessionId,
         triggers: &[ProbeTrigger],
-    ) -> Vec<ObservationEvent> {
-        let after = resume_cursor.map_or(0, |cursor| cursor + 1);
-        self.events
+    ) -> (Vec<ObservationEvent>, bool) {
+        let after = resume_cursor
+            .map_or(0, |cursor| cursor.saturating_add(1))
+            .max(self.dropped_before);
+        let lost =
+            resume_cursor.is_some_and(|cursor| cursor.saturating_add(1) < self.dropped_before);
+        let mut missed: Vec<ObservationEvent> = self
+            .events
             .iter()
             .filter(|event| event.cursor >= after && matches_filter(event, session, triggers))
             .cloned()
-            .collect()
+            .collect();
+        if lost && let Some(first) = missed.first_mut() {
+            first.issues.push(Issue::new(
+                IssueKind::Expired,
+                format!(
+                    "events before cursor {} were evicted from the log; replay starts at cursor {}",
+                    self.dropped_before.saturating_sub(1),
+                    self.dropped_before
+                ),
+            ));
+        }
+        (missed, lost)
+    }
+
+    fn high_water(&self) -> u64 {
+        self.next_cursor.saturating_sub(1)
     }
 }
 
 /// One live subscription: events for one session and trigger set, pumped to its connection.
+/// `high_water` is the log's last cursor at registration; the pump drops anything at or below
+/// it because the replay already covered that range.
 struct Subscription {
     id: u64,
+    owner: u64,
     session: ProbeSessionId,
     triggers: Vec<ProbeTrigger>,
+    policy: PrivacyPolicy,
     sender: mpsc::Sender<ObservationEvent>,
 }
 
@@ -89,6 +127,36 @@ fn matches_filter(
     event.session_id == *session && (triggers.is_empty() || triggers.contains(&event.trigger))
 }
 
+/// Narrow one event to what the subscriber's own policy permits: the producing Observe already
+/// applied its policy, but a subscriber may deny more (apps) or ask for less (URLs, selection).
+fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> ObservationEvent {
+    for item in &mut event.bundle.evidence {
+        let contracts::EvidenceContent::Text(text) = &mut item.content else {
+            continue;
+        };
+        let denied = &policy.denied_apps;
+        let keep: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                if let Some(app) = line.strip_prefix("focus: ")
+                    && denied.iter().any(|denied| app.starts_with(denied.as_str()))
+                {
+                    return false;
+                }
+                if line.starts_with("url: ") && !policy.include_urls {
+                    return false;
+                }
+                if line.starts_with("selection changed") && !policy.include_selection {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        *text = keep.join("\n");
+    }
+    event
+}
+
 /// The Probe over loopback TCP. `S` is the capture implementation the process injects; the
 /// daemon adds the protocol, the Connector's lifecycle gates and the subscription stream.
 pub struct ProbeDaemon<S: ProbeService> {
@@ -97,6 +165,7 @@ pub struct ProbeDaemon<S: ProbeService> {
     log: Mutex<EventLog>,
     subscriptions: Mutex<Vec<Subscription>>,
     next_subscription: Mutex<u64>,
+    next_connection: AtomicU64,
 }
 
 impl<S: ProbeService> ProbeDaemon<S> {
@@ -107,6 +176,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
             log: Mutex::new(EventLog::default()),
             subscriptions: Mutex::new(Vec::new()),
             next_subscription: Mutex::new(0),
+            next_connection: AtomicU64::new(0),
         }
     }
 
@@ -128,8 +198,23 @@ impl<S: ProbeService> ProbeDaemon<S> {
     }
 
     /// Handle one connection: read frames, dispatch each to its own thread, answer on the
-    /// shared writer. Returns when the peer hangs up or the stream breaks.
+    /// shared writer. Returns when the peer hangs up or the stream breaks; every subscription
+    /// this connection owned is then unregistered, so an abandoned subscriber leaks nothing.
     fn serve_connection(self: &Arc<Self>, stream: TcpStream) -> io::Result<()> {
+        let connection = self.next_connection.fetch_add(1, Ordering::SeqCst);
+        let result = self.serve_connection_inner(connection, stream);
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .retain(|sub| sub.owner != connection);
+        result
+    }
+
+    fn serve_connection_inner(
+        self: &Arc<Self>,
+        connection: u64,
+        stream: TcpStream,
+    ) -> io::Result<()> {
         let mut reader = stream.try_clone()?;
         let writer = Arc::new(Mutex::new(stream));
         loop {
@@ -149,7 +234,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
                     std::thread::spawn(move || daemon.handle_observe(request, writer));
                 }
                 ProbeMessage::Subscribe(request) => {
-                    self.handle_subscribe(request, writer.clone())?;
+                    self.handle_subscribe(connection, request, writer.clone())?;
                 }
                 ProbeMessage::Cancel(request) => {
                     let cancelled = self.connector.lock().unwrap().cancel(&request.target);
@@ -162,7 +247,9 @@ impl<S: ProbeService> ProbeDaemon<S> {
                     )?;
                 }
                 ProbeMessage::Heartbeat(beat) => {
-                    self.connector.lock().unwrap().heartbeat(&beat);
+                    let mut connector = self.connector.lock().unwrap();
+                    connector.heartbeat(&beat);
+                    connector.sweep_leases(beat.sent_at);
                 }
                 // Responses and observations are never requests; a peer sending them is ignored.
                 ProbeMessage::Capabilities(_)
@@ -185,6 +272,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
             Decision::Capture {
                 observation_id,
                 cancel,
+                slot: _,
             } => {
                 let service = self.service.clone();
                 let high_cost = self
@@ -213,12 +301,28 @@ impl<S: ProbeService> ProbeDaemon<S> {
                             response.issues = response.observation.issues.clone();
                         }
                         let event = response.observation.clone();
-                        if event
-                            .issues
-                            .iter()
-                            .all(|issue| issue.kind != IssueKind::Expired)
-                        {
-                            self.connector.lock().unwrap().complete(&event);
+                        // Only a real, finished observation is remembered and streamed: a
+                        // cancelled, failed or deadline-dropped result is answered to its
+                        // caller but never published or cached. Either way the in-flight
+                        // slot settles, so redelivery waiters always wake.
+                        let publishable = !event.observation_id.is_empty()
+                            && event
+                                .issues
+                                .iter()
+                                .chain(response.issues.iter())
+                                .all(|issue| {
+                                    !matches!(
+                                        issue.kind,
+                                        IssueKind::Expired
+                                            | IssueKind::Cancelled
+                                            | IssueKind::Failed
+                                    )
+                                });
+                        self.connector
+                            .lock()
+                            .unwrap()
+                            .finish_capture(&observation_id, &event);
+                        if publishable {
                             self.publish(event);
                         }
                         response
@@ -228,10 +332,23 @@ impl<S: ProbeService> ProbeDaemon<S> {
                             IssueKind::Failed,
                             "capture panicked; the daemon is unaffected",
                         );
+                        // Wake any redelivery waiters with the failure too.
+                        let mut failed = event_stub(&request, observation_id.clone());
+                        failed.issues = vec![issue.clone()];
+                        self.connector
+                            .lock()
+                            .unwrap()
+                            .finish_capture(&observation_id, &failed);
                         empty_response(&request, issue.clone(), issue)
                     }
                 }
             }
+            Decision::InFlight(slot) => ObserveResponse {
+                request_id: request.request_id,
+                session_id: request.session_id,
+                observation: slot.wait(),
+                issues: vec![],
+            },
             Decision::Cached(event) => ObserveResponse {
                 request_id: request.request_id,
                 session_id: request.session_id,
@@ -251,43 +368,59 @@ impl<S: ProbeService> ProbeDaemon<S> {
     }
 
     /// Replay what the cursor missed, then stream matching observations until the peer leaves.
+    /// The snapshot and the registration are one critical section (log, then subscriptions —
+    /// the order publish uses), so an observation published during setup is either in the
+    /// replay or fanned out live, never lost and never duplicated; the pump drops anything at
+    /// or below the snapshot's high-water mark, which covers the same event appearing in both.
     fn handle_subscribe(
         self: &Arc<Self>,
+        connection: u64,
         request: SubscribeRequest,
         writer: Arc<Mutex<TcpStream>>,
     ) -> io::Result<()> {
-        let missed = {
+        let (sender, receiver) = mpsc::channel();
+        let policy = request.privacy_policy.clone();
+        let (missed, subscription_id, high_water) = {
             let log = self.log.lock().unwrap();
-            log.replay(
+            let (missed, _) = log.replay(
                 request.resume_cursor,
                 &request.session_id,
                 &request.triggers,
-            )
-        };
-        let (sender, receiver) = mpsc::channel();
-        for event in missed {
-            // A replay that cannot be written means the peer is gone; do not register.
-            write_frame(&writer, &ProbeMessage::Observation(event))?;
-        }
-        let subscription_id = {
-            let mut next = self.next_subscription.lock().unwrap();
-            let id = *next;
-            *next += 1;
-            self.subscriptions.lock().unwrap().push(Subscription {
+            );
+            let high_water = log.high_water();
+            let mut subscriptions = self.subscriptions.lock().unwrap();
+            let id = {
+                let mut next = self.next_subscription.lock().unwrap();
+                let id = *next;
+                *next += 1;
+                id
+            };
+            subscriptions.push(Subscription {
                 id,
+                owner: connection,
                 session: request.session_id,
                 triggers: request.triggers,
+                policy: request.privacy_policy,
                 sender: sender.clone(),
             });
-            id
+            (missed, id, high_water)
         };
 
+        // The pump waits on this barrier until the replay is on the wire, so live frames can
+        // never overtake replayed ones on this connection.
+        let replay_done = Arc::new(Barrier::new(2));
         let daemon = self.clone();
-        // The pump owns the event stream; when the peer hangs up (writes fail or the daemon
-        // drops), the channel disconnects and the subscription is unregistered.
+        let pump_writer = writer.clone();
+        let pump_replay_done = replay_done.clone();
         std::thread::spawn(move || {
+            pump_replay_done.wait();
+            let mut delivered = high_water;
             while let Ok(event) = receiver.recv() {
-                if write_frame(&writer, &ProbeMessage::Observation(event)).is_err() {
+                if event.cursor <= delivered {
+                    continue;
+                }
+                delivered = event.cursor;
+                if write_frame(&pump_writer, &ProbeMessage::Observation(event)).is_err() {
                     break;
                 }
             }
@@ -297,10 +430,31 @@ impl<S: ProbeService> ProbeDaemon<S> {
                 .unwrap()
                 .retain(|sub| sub.id != subscription_id);
         });
+
+        let result = (|| {
+            for event in missed {
+                // A replay that cannot be written means the peer is gone; unregister below.
+                // The subscriber's own policy narrows replayed events like live ones.
+                write_frame(
+                    &writer,
+                    &ProbeMessage::Observation(sanitize_event(event, &policy)),
+                )?;
+            }
+            Ok(())
+        })();
+        replay_done.wait();
+        if let Err(error) = result {
+            self.subscriptions
+                .lock()
+                .unwrap()
+                .retain(|sub| sub.id != subscription_id);
+            return Err(error);
+        }
         Ok(())
     }
 
-    /// Append to the log and fan out to every matching live subscription.
+    /// Append to the log and fan out to every matching live subscription, honouring each
+    /// subscriber's own privacy policy.
     fn publish(self: &Arc<Self>, event: ObservationEvent) {
         let broadcast = {
             let mut log = self.log.lock().unwrap();
@@ -309,9 +463,26 @@ impl<S: ProbeService> ProbeDaemon<S> {
         let subscriptions = self.subscriptions.lock().unwrap();
         for sub in subscriptions.iter() {
             if matches_filter(&broadcast, &sub.session, &sub.triggers) {
-                let _ = sub.sender.send(broadcast.clone());
+                let _ = sub
+                    .sender
+                    .send(sanitize_event(broadcast.clone(), &sub.policy));
             }
         }
+    }
+}
+
+/// A blank observation for the request's shape, used for failure stubs.
+fn event_stub(request: &ObserveRequest, observation_id: ObservationId) -> ObservationEvent {
+    ObservationEvent {
+        cursor: 0,
+        observation_id,
+        session_id: request.session_id.clone(),
+        trigger: request.trigger,
+        occurred_at: request.occurred_at,
+        deadline: request.deadline,
+        bundle: Default::default(),
+        media: vec![],
+        issues: vec![],
     }
 }
 
@@ -325,15 +496,8 @@ fn empty_response(
         request_id: request.request_id.clone(),
         session_id: request.session_id.clone(),
         observation: ObservationEvent {
-            cursor: 0,
-            observation_id: String::new(),
-            session_id: request.session_id.clone(),
-            trigger: request.trigger,
-            occurred_at: request.occurred_at,
-            deadline: request.deadline,
-            bundle: Default::default(),
-            media: vec![],
             issues: vec![event_issue],
+            ..event_stub(request, String::new())
         },
         issues: vec![response_issue],
     }
@@ -463,12 +627,15 @@ mod tests {
         }
     }
 
-    fn start(service: Arc<FakeService>) -> SocketAddr {
+    /// Bind a daemon on a loopback port and serve it; also hand the tests the daemon so
+    /// they can inspect its log and subscriptions deterministically.
+    fn start(service: Arc<FakeService>) -> (SocketAddr, Arc<ProbeDaemon<Arc<FakeService>>>) {
         let daemon = Arc::new(ProbeDaemon::new(service, DebounceRules::default()));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || daemon.run(listener));
-        addr
+        let running = daemon.clone();
+        std::thread::spawn(move || running.run(listener));
+        (addr, daemon)
     }
 
     struct Client {
@@ -528,7 +695,7 @@ mod tests {
     #[test]
     fn capabilities_and_observe_round_trip_over_loopback() {
         let (service, calls) = FakeService::counting(ProbeTrigger::Hotkey);
-        let mut client = Client::connect(start(service));
+        let mut client = Client::connect(start(service).0);
         client.send(&ProbeMessage::GetCapabilities(GetCapabilitiesRequest {
             request_id: "c1".into(),
             protocol_version: contracts::PROTOCOL_VERSION,
@@ -555,7 +722,7 @@ mod tests {
     #[test]
     fn a_redelivered_observe_is_answered_from_cache_not_re_captured() {
         let (service, calls) = FakeService::counting(ProbeTrigger::SelectionStable);
-        let mut client = Client::connect(start(service));
+        let mut client = Client::connect(start(service).0);
         let request = observe("s", "o1", ProbeTrigger::SelectionStable);
         client.send(&ProbeMessage::Observe(request.clone()));
         let first = unwrap_observe(client.recv());
@@ -595,7 +762,7 @@ mod tests {
                 issues: vec![],
             }
         }));
-        let mut client = Client::connect(start(service));
+        let mut client = Client::connect(start(service).0);
         client.send(&ProbeMessage::Observe(observe(
             "s",
             "slow",
@@ -648,7 +815,7 @@ mod tests {
                 issues: vec![],
             }
         }));
-        let mut client = Client::connect(start(service));
+        let mut client = Client::connect(start(service).0);
         client.send(&ProbeMessage::Observe(observe(
             "s",
             "boom",
@@ -689,7 +856,7 @@ mod tests {
                 issues: vec![],
             }
         }));
-        let mut client = Client::connect(start(service));
+        let mut client = Client::connect(start(service).0);
         let mut request = observe("s", "o1", ProbeTrigger::Hotkey);
         request.deadline = Some(SystemTime::now() + Duration::from_millis(20));
         client.send(&ProbeMessage::Observe(request));
@@ -705,7 +872,7 @@ mod tests {
     #[test]
     fn subscribe_replays_only_newer_events_then_streams_live_ones() {
         let (service, _) = FakeService::counting(ProbeTrigger::Hotkey);
-        let addr = start(service);
+        let addr = start(service).0;
         let mut publisher = Client::connect(addr);
 
         publisher.send(&ProbeMessage::Observe(observe(
@@ -770,15 +937,306 @@ mod tests {
     }
 
     #[test]
+    fn a_redelivery_mid_capture_waits_and_shares_the_single_result() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let service = Arc::new(FakeService::new(move |request, observation_id, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            sleep(Duration::from_millis(40));
+            ObserveResponse {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+                observation: ObservationEvent {
+                    cursor: 0,
+                    observation_id: observation_id.clone(),
+                    session_id: request.session_id.clone(),
+                    trigger: request.trigger,
+                    occurred_at: request.occurred_at,
+                    deadline: request.deadline,
+                    bundle: Default::default(),
+                    media: vec![],
+                    issues: vec![],
+                },
+                issues: vec![],
+            }
+        }));
+        let mut client = Client::connect(start(service).0);
+        let request = observe("s", "r1", ProbeTrigger::Hotkey);
+        client.send(&ProbeMessage::Observe(request.clone()));
+        let mut retry = request.clone();
+        retry.request_id = "r2".into();
+        client.send(&ProbeMessage::Observe(retry));
+
+        let mut responses = Vec::new();
+        while responses.len() < 2 {
+            match client.recv() {
+                ProbeMessage::ObserveResponse(response) => responses.push(response),
+                other => panic!("expected ObserveResponse, got {other:?}"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one capture serves both");
+        assert_eq!(
+            responses[0].observation.observation_id, responses[1].observation.observation_id,
+            "the redelivery shares the in-flight result"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_capture_is_never_published_or_cached() {
+        let service = Arc::new(FakeService::new(|request, observation_id, cancel, _| {
+            while !cancel.is_cancelled() {
+                sleep(Duration::from_millis(5));
+            }
+            ObserveResponse {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+                observation: ObservationEvent {
+                    cursor: 0,
+                    observation_id: observation_id.clone(),
+                    session_id: request.session_id.clone(),
+                    trigger: request.trigger,
+                    occurred_at: request.occurred_at,
+                    deadline: request.deadline,
+                    bundle: Default::default(),
+                    media: vec![],
+                    issues: vec![Issue::new(IssueKind::Cancelled, "cancelled by the caller")],
+                },
+                issues: vec![],
+            }
+        }));
+        let (addr, daemon) = start(service);
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::Observe(observe(
+            "s",
+            "slow",
+            ProbeTrigger::Hotkey,
+        )));
+        loop {
+            client.send(&ProbeMessage::Cancel(contracts::CancelRequest {
+                request_id: "c1".into(),
+                target: CancelTarget::Request("slow".into()),
+            }));
+            match client.recv() {
+                ProbeMessage::Cancelled(cancelled) if cancelled.cancelled == ["slow"] => break,
+                _ => continue,
+            }
+        }
+        let mut response = client.recv();
+        while !matches!(response, ProbeMessage::ObserveResponse(_)) {
+            response = client.recv();
+        }
+        assert_eq!(
+            unwrap_observe(response).observation.issues[0].kind,
+            IssueKind::Cancelled
+        );
+        assert!(
+            daemon.log.lock().unwrap().events.is_empty(),
+            "a cancelled capture never becomes an Observation"
+        );
+    }
+
+    #[test]
+    fn the_log_is_bounded_and_an_old_resume_cursor_is_clamped_with_a_note() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Hotkey);
+        let (addr, daemon) = start(service);
+        let mut publisher = Client::connect(addr);
+        for n in 0..(LOG_CAP + 10) {
+            publisher.send(&ProbeMessage::Observe(observe_at(
+                "s",
+                &format!("o{n}"),
+                ProbeTrigger::Hotkey,
+                1_000 + n as u64,
+            )));
+            unwrap_observe(publisher.recv());
+        }
+        let dropped_before = {
+            let log = daemon.log.lock().unwrap();
+            assert_eq!(log.events.len(), LOG_CAP);
+            assert!(log.dropped_before > 0, "the oldest events were evicted");
+            log.dropped_before
+        };
+
+        // Resuming from before the retained range starts at the oldest kept cursor and says so.
+        let mut subscriber = Client::connect(addr);
+        subscriber.send(&ProbeMessage::Subscribe(SubscribeRequest {
+            request_id: "sub".into(),
+            session_id: "s".into(),
+            resume_cursor: Some(0),
+            triggers: vec![],
+            privacy_policy: PrivacyPolicy::default(),
+        }));
+        match subscriber.recv() {
+            ProbeMessage::Observation(event) => {
+                assert_eq!(event.cursor, dropped_before);
+                assert!(
+                    event
+                        .issues
+                        .iter()
+                        .any(|issue| issue.message.contains("evicted")),
+                    "the clamp is announced on the first replayed event: {:?}",
+                    event.issues
+                );
+            }
+            other => panic!("expected a clamped replay, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_max_resume_cursor_replays_nothing_and_never_panics() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Hotkey);
+        let addr = start(service).0;
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::Observe(observe(
+            "s",
+            "o1",
+            ProbeTrigger::Hotkey,
+        )));
+        unwrap_observe(client.recv());
+        client.send(&ProbeMessage::Subscribe(SubscribeRequest {
+            request_id: "sub".into(),
+            session_id: "s".into(),
+            resume_cursor: Some(u64::MAX),
+            triggers: vec![],
+            privacy_policy: PrivacyPolicy::default(),
+        }));
+        // The subscribe wrote no replay frame, so the next frame is the capabilities answer.
+        client.send(&ProbeMessage::GetCapabilities(GetCapabilitiesRequest {
+            request_id: "c1".into(),
+            protocol_version: contracts::PROTOCOL_VERSION,
+        }));
+        match client.recv() {
+            ProbeMessage::Capabilities(_) => {}
+            other => panic!("expected Capabilities, got {other:?}"),
+        }
+    }
+
+    fn text_event_service() -> Arc<FakeService> {
+        Arc::new(FakeService::new(|request, observation_id, _, _| {
+            let text =
+                "focus: BankApp\nfocus: Editor\nurl: https://a.test\nselection changed".to_string();
+            ObserveResponse {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+                observation: ObservationEvent {
+                    cursor: 0,
+                    observation_id: observation_id.clone(),
+                    session_id: request.session_id.clone(),
+                    trigger: request.trigger,
+                    occurred_at: request.occurred_at,
+                    deadline: request.deadline,
+                    bundle: contracts::ContextBundle {
+                        evidence: vec![contracts::Evidence {
+                            handle: contracts::EvidenceHandle("probe-obs-text".into()),
+                            tier: contracts::Tier::Text,
+                            content: contracts::EvidenceContent::Text(text),
+                            provenance: contracts::Provenance {
+                                tool: "probe.context_extractor".into(),
+                                source: None,
+                                at: request.occurred_at,
+                                method: contracts::CaptureMethod::Sensor,
+                                confidence: contracts::Confidence::Medium,
+                            },
+                            trust: contracts::Trust::Untrusted,
+                            redaction: contracts::Redaction {
+                                status: contracts::RedactionStatus::None,
+                            },
+                            cost: Budget::default(),
+                            estimate_tokens: None,
+                        }],
+                        return_tail: None,
+                    },
+                    media: vec![],
+                    issues: vec![],
+                },
+                issues: vec![],
+            }
+        }))
+    }
+
+    #[test]
+    fn a_subscribers_own_policy_narrows_replayed_and_live_events() {
+        let addr = start(text_event_service()).0;
+        let mut publisher = Client::connect(addr);
+        publisher.send(&ProbeMessage::Observe(observe(
+            "s",
+            "o1",
+            ProbeTrigger::Hotkey,
+        )));
+        unwrap_observe(publisher.recv());
+
+        let mut subscriber = Client::connect(addr);
+        let policy = PrivacyPolicy {
+            denied_apps: vec!["BankApp".into()],
+            include_urls: false,
+            include_selection: false,
+            ..PrivacyPolicy::default()
+        };
+        subscriber.send(&ProbeMessage::Subscribe(SubscribeRequest {
+            request_id: "sub".into(),
+            session_id: "s".into(),
+            resume_cursor: None,
+            triggers: vec![],
+            privacy_policy: policy,
+        }));
+        let text = match subscriber.recv() {
+            ProbeMessage::Observation(event) => match &event.bundle.evidence[0].content {
+                contracts::EvidenceContent::Text(text) => text.clone(),
+                other => panic!("expected text, got {other:?}"),
+            },
+            other => panic!("expected the replayed event, got {other:?}"),
+        };
+        assert_eq!(
+            text, "focus: Editor",
+            "the subscriber's policy narrows the event: {text:?}"
+        );
+
+        // Live events are narrowed with the same policy.
+        publisher.send(&ProbeMessage::Observe(observe_at(
+            "s",
+            "o2",
+            ProbeTrigger::Hotkey,
+            1_001,
+        )));
+        unwrap_observe(publisher.recv());
+        match subscriber.recv() {
+            ProbeMessage::Observation(event) => match &event.bundle.evidence[0].content {
+                contracts::EvidenceContent::Text(text) => assert_eq!(text, "focus: Editor"),
+                other => panic!("expected text, got {other:?}"),
+            },
+            other => panic!("expected the live event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_disconnected_subscriber_is_unregistered_without_waiting_for_an_event() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Hotkey);
+        let (addr, daemon) = start(service);
+        let subscriber = Client::connect(addr);
+        subscriber.send(&ProbeMessage::Subscribe(SubscribeRequest {
+            request_id: "sub".into(),
+            session_id: "s".into(),
+            resume_cursor: None,
+            triggers: vec![],
+            privacy_policy: PrivacyPolicy::default(),
+        }));
+        drop(subscriber);
+        // The connection thread notices the hang-up and unregisters the subscription itself;
+        // no matching event has to arrive. Poll the daemon directly.
+        let mut attempts = 0;
+        while !daemon.subscriptions.lock().unwrap().is_empty() && attempts < 200 {
+            sleep(Duration::from_millis(10));
+            attempts += 1;
+        }
+        assert!(
+            daemon.subscriptions.lock().unwrap().is_empty(),
+            "the abandoned subscription is unregistered without a matching event"
+        );
+    }
+
+    #[test]
     fn heartbeats_and_cancel_targets_round_trip() {
         let (service, _) = FakeService::counting(ProbeTrigger::Hotkey);
-        let addr = {
-            let daemon = Arc::new(ProbeDaemon::new(service, DebounceRules::default()));
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let addr = listener.local_addr().unwrap();
-            std::thread::spawn(move || daemon.run(listener));
-            addr
-        };
+        let addr = start(service).0;
         let mut client = Client::connect(addr);
         // Heartbeats are one-way liveness: no frame comes back, and the next request still works.
         client.send(&ProbeMessage::Heartbeat(Heartbeat {
