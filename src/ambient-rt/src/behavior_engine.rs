@@ -128,6 +128,12 @@ impl BehaviorEngine {
             }
             None => (self.avatar, None),
         };
+        // Order matters: clamp the (possibly off-screen) dock target into the display *first*,
+        // so avoidance evaluates pushes from an on-screen rect — its on-screen filter would
+        // otherwise reject the correct perpendicular escape for a window flush with the display.
+        // The final clamp is a no-op unless avoidance fell back to an off-screen push (an
+        // obstacle spanning the whole display edge).
+        target = clamp_to_display(target, &geo.display);
         target = clamp_to_display(avoid(target, &obstacles(geo), &geo.display), &geo.display);
         if target == self.avatar && dock == self.docked {
             return Vec::new();
@@ -407,6 +413,39 @@ mod tests {
         }
         assert!(within_display(engine.avatar(), &display));
         assert!(!intersects(expand(&text, MARGIN), engine.avatar()));
+    }
+
+    #[test]
+    fn perpendicular_escape_survives_an_edge_flush_window() {
+        // F6: a bottom-docked avatar beside a full-height pane must escape horizontally. With
+        // avoidance running on the unclamped dock target (y = 1080), every horizontal push is
+        // filtered as off-screen and the fallback vertical push lands back inside the pane.
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let pane = rect(400.0, 0.0, 400.0, 1080.0); // full height, flush with the display
+        let mut engine = engine_at(480.0, 1_000.0); // closer to the bottom edge
+        let geo = GeometrySnapshot {
+            display,
+            focused_window: Some(WindowFrame {
+                rect: display,
+                app: "Editor".into(),
+            }),
+            text_bodies: vec![pane],
+            ..GeometrySnapshot::default()
+        };
+        let commands = engine.tick(1_000, &geo);
+        let m = match &commands[0] {
+            PresentationCommand::AvatarMove(m) => m,
+            other => panic!("expected AvatarMove, got {other:?}"),
+        };
+        assert_eq!(m.dock, Some(DockEdge::Bottom));
+        assert!(within_display(m.to, &display));
+        assert!(!intersects(expand(&pane, MARGIN), m.to));
+        // The escape must be horizontal, hugging the bottom edge — not a teleport upwards.
+        assert!(m.to.y + m.to.height >= display.y + display.height - f64::EPSILON);
+        // Stable on the next tick: no settling back into the pane.
+        engine.tick(2_000, &geo);
+        assert!(within_display(engine.avatar(), &display));
+        assert!(!intersects(expand(&pane, MARGIN), engine.avatar()));
     }
 
     #[test]
