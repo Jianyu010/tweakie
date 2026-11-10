@@ -1,6 +1,6 @@
 [package]
 name = "media-manager"
-description = "L1 storage: conversation history (history.json) and the in-memory evidence cache for drill-down handles."
+description = "L1 data boundary (#193): ephemeral memory media with TTL/lease GC, filesystem artifacts, a metadata store, conversation history and the evidence cache."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
