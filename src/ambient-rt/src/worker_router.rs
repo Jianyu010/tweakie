@@ -230,26 +230,25 @@ impl<E: TaskExecutor> WorkerRouter<E> {
     /// running or queued task is left alone — its next task would otherwise rebuild
     /// state mid-flight.
     pub fn retire(&mut self, theme: ThemeSessionId) {
+        // Lock order matters: the scheduler holds `queues` while it takes `running_themes`,
+        // so this must too — never the reverse — or a reap beside a busy worker can
+        // deadlock the pool.
+        let queues = self.shared.queues.lock().unwrap();
         let active = self
             .shared
             .running_themes
             .lock()
             .unwrap()
             .contains(&theme.0)
-            || self
-                .shared
-                .queues
-                .lock()
-                .unwrap()
-                .get(&theme.0)
-                .is_some_and(|queue| !queue.is_empty());
-        if !active {
-            self.shared
-                .executors
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&theme.0);
+            || queues.get(&theme.0).is_some_and(|queue| !queue.is_empty());
+        if active {
+            return;
         }
+        self.shared
+            .executors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&theme.0);
     }
 
     /// Stops the workers (queued work is abandoned, in-flight runs are cancelled), joins
@@ -901,6 +900,29 @@ mod tests {
             instance_before, instance_after,
             "retire must drop the executor so the theme rebuilds state"
         );
+        router.shutdown();
+    }
+
+    #[test]
+    fn retire_runs_beside_a_busy_pool_without_wedging_it() {
+        let mut st = state();
+        st.gated = true;
+        st.release.store(0, Ordering::SeqCst);
+        let mut router = pool(WorkerConfig { max_concurrency: 2 }, &st);
+        // A running theme, a queued one, and a stream of reaps beside them. The reap
+        // takes queues before running_themes — the scheduler's own order — so this must
+        // finish; the old inverted order deadlocked here.
+        router.submit(theme("busy-1"), "f1", "blocked").unwrap();
+        router.submit(theme("busy-2"), "f1", "blocked").unwrap();
+        spin_until(|| st.started_count.load(Ordering::SeqCst) == 2);
+        for i in 0..50 {
+            router.retire(theme(&format!("retired-{i}")));
+            router.retire(theme("busy-1"));
+        }
+        st.release.store(u64::MAX, Ordering::SeqCst);
+        spin_until(|| st.finished.lock().unwrap().len() == 2);
+        expect_done(router.wait_result().expect("busy-1 completes"));
+        expect_done(router.wait_result().expect("busy-2 completes"));
         router.shutdown();
     }
 }

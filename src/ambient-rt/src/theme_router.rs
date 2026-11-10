@@ -171,9 +171,13 @@ impl ThemeRouter {
             session.last_active = now;
             session.identity.focus_chain = evidence.focus_chain.clone();
             for reference in &evidence.content_refs {
-                if !session.identity.content_refs.contains(reference) {
-                    session.identity.content_refs.push(reference.clone());
-                }
+                // Refresh recency on a hit: the list is ordered by last seen, not first
+                // seen, so a core reference observed on every event survives the cap.
+                session
+                    .identity
+                    .content_refs
+                    .retain(|stored| stored != reference);
+                session.identity.content_refs.push(reference.clone());
             }
             // Keep only the most recent references, so a long-lived session's memory
             // and the per-event matching cost stay bounded.
@@ -674,6 +678,30 @@ mod tests {
         let t = t0 + Duration::from_secs(210);
         let recent = format!("r-{}", MAX_STORED_CONTENT_REFS + 20);
         let decision = router.route(&evidence("https://other2.test/x", &[&recent], t), t);
+        assert_eq!(
+            decision,
+            RouteDecision::Existing(ThemeSessionId("theme-1".into()))
+        );
+    }
+
+    #[test]
+    fn a_core_reference_seen_on_every_event_survives_the_cap() {
+        let mut router = ThemeRouter::new(RuleSet::default(), resolver(None));
+        let t0 = SystemTime::UNIX_EPOCH;
+        router.route(&evidence("https://t.test/1", &["core"], t0), t0);
+        // More distinct one-off references than the cap, every event also carrying the
+        // core one: recency is refreshed on a hit, so the core must never be evicted.
+        for i in 1..=MAX_STORED_CONTENT_REFS as u32 + 20 {
+            let t = t0 + Duration::from_secs(i as u64);
+            let decision = router.route(
+                &evidence("https://t.test/1", &["core", &format!("r-{i}")], t),
+                t,
+            );
+            assert!(matches!(decision, RouteDecision::Existing(_)));
+        }
+        // An event whose only shared evidence is the core still finds the session.
+        let t = t0 + Duration::from_secs(200);
+        let decision = router.route(&evidence("https://other.test/x", &["core"], t), t);
         assert_eq!(
             decision,
             RouteDecision::Existing(ThemeSessionId("theme-1".into()))
