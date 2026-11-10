@@ -9,7 +9,8 @@ pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
 };
 pub use crate::harness::workflow_management::{
-    FlowOutcome, FocusPort, FrozenScene, HistoryPort, MetadataPort, ScenePort, WorkflowManagement,
+    AmbientTask, FlowOutcome, FocusPort, FrozenScene, HistoryPort, MetadataPort, ScenePort,
+    WorkflowManagement,
 };
 pub use crate::hunt::{HuntInput, expand, fallback, hunt};
 pub use crate::lanes::Lane;

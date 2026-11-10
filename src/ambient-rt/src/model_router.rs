@@ -20,6 +20,8 @@ use media_manager::api::ConversationTurn;
 use model_call::api::AskRequest;
 use rules::RuleSet;
 
+use crate::harness::context_engine::ContextEngine;
+
 /// The one-shot lane's seam: a structured small-model call (implemented by `inference` in a
 /// later wave). `images` are JPEGs; the budget caps time and tokens; a pre-set `cancel` must
 /// stop the call before it starts.
@@ -107,16 +109,17 @@ impl Default for ModelRun {
     }
 }
 
-/// Routes tasks by kind and complexity. Stateless beyond the rules; budgets are fitted
-/// against the session spend the caller reports.
+/// Routes tasks by kind and complexity. Stateless beyond the rules and the context engine;
+/// budgets are fitted against the session spend the caller reports.
 #[derive(Debug, Clone)]
 pub struct ModelRouter {
     rules: RuleSet,
+    engine: ContextEngine,
 }
 
 impl ModelRouter {
-    pub fn new(rules: RuleSet) -> Self {
-        Self { rules }
+    pub fn new(rules: RuleSet, engine: ContextEngine) -> Self {
+        Self { rules, engine }
     }
 
     /// Which lane a task takes and what it may spend. Ambient observations are one-shot
@@ -199,40 +202,44 @@ impl ModelRouter {
         theme: Option<&ThemeSessionId>,
         spent: u64,
     ) -> LanePlan {
-        let (tokens, issues) = self.fit_oneshot(theme, spent);
+        let (tokens, mut issues) = self.fit_oneshot(theme, spent);
+        let budget = Budget {
+            time: Some(Duration::from_secs(
+                self.rules.budgets.oneshot_model_time_secs,
+            )),
+            tokens: Some(tokens),
+            cost_micro_usd: None,
+            actions: Some(0),
+        };
         let mut prompt = format!(
             "Tweakie ambient observation ({:?}). Judge quietly whether this deserves the \
              user's attention; answer with a short JSON object.\n\n",
             event.trigger
         );
-        for item in &event.bundle.evidence {
-            if let EvidenceContent::Text(text) = &item.content {
-                prompt.push_str(text);
-                prompt.push('\n');
+        let mut images = Vec::new();
+        if tokens > 0 {
+            // Untrusted screen/page text goes through the Context Engine like every other
+            // lane: ranked, deduplicated, fenced as data and fitted to the one-shot budget,
+            // so a page can never inject instructions and the prompt cannot exceed the
+            // planned tokens.
+            let assembled = self.engine.assemble(event.bundle.evidence.clone(), budget);
+            issues.extend(assembled.issues);
+            for item in &assembled.bundle.evidence {
+                match &item.content {
+                    EvidenceContent::Text(text) => {
+                        prompt.push_str(text);
+                        prompt.push('\n');
+                    }
+                    EvidenceContent::Image(image) => images.push(image.jpeg.clone()),
+                }
             }
         }
-        let images = event
-            .bundle
-            .evidence
-            .iter()
-            .filter_map(|item| match &item.content {
-                EvidenceContent::Image(image) => Some(image.jpeg.clone()),
-                EvidenceContent::Text(_) => None,
-            })
-            .collect();
         LanePlan {
             kind: ModelRouteKind::OneShotModel,
             prompt,
             images,
             request: None,
-            budget: Budget {
-                time: Some(Duration::from_secs(
-                    self.rules.budgets.oneshot_model_time_secs,
-                )),
-                tokens: Some(tokens),
-                cost_micro_usd: None,
-                actions: Some(0),
-            },
+            budget,
             issues,
         }
     }
@@ -316,10 +323,13 @@ mod tests {
     use super::*;
     use contracts::{
         CaptureMethod, Confidence, ContextBundle, Evidence, EvidenceContent, EvidenceHandle, Image,
-        ImageRegion, ProbeTrigger, Provenance, Redaction, RedactionStatus, Tier, Trust,
+        ImageRegion, ProbeTrigger, Provenance, Redaction, RedactionStatus, TargetModel, Tier,
+        Trust,
     };
     use std::sync::Mutex as StdMutex;
     use std::time::SystemTime;
+
+    use crate::harness::context_engine::UNTRUSTED_OPEN;
 
     struct FakeOneShot {
         calls: StdMutex<Vec<(String, u64)>>,
@@ -419,9 +429,16 @@ mod tests {
         RuleSet::default()
     }
 
+    fn engine() -> ContextEngine {
+        ContextEngine::new(TargetModel {
+            supports_images: true,
+            image_tokens: 1_600,
+        })
+    }
+
     #[test]
     fn ambient_observations_take_the_one_shot_lane() {
-        let router = ModelRouter::new(rules());
+        let router = ModelRouter::new(rules(), engine());
         let theme = ThemeSessionId("theme-1".into());
         let plan = router.plan(
             &ModelTask::Ambient {
@@ -440,6 +457,14 @@ mod tests {
         );
         assert_eq!(plan.images, vec![vec![0xFF, 0xD8]]);
         assert!(plan.prompt.contains("VideoPauseOrSeek"));
+        // F2: the ambient prompt is built from the assembled bundle, so untrusted screen
+        // text arrives fenced as data, never as raw instructions.
+        assert!(
+            plan.prompt.contains(UNTRUSTED_OPEN),
+            "prompt: {}",
+            plan.prompt
+        );
+        assert!(plan.prompt.contains("paused at 3:12"));
 
         // The run dispatches to the one-shot port only.
         let one_shot = FakeOneShot {
@@ -457,8 +482,30 @@ mod tests {
     }
 
     #[test]
+    fn the_ambient_prompt_is_fitted_to_the_one_shot_budget() {
+        // F2: with a tiny one-shot ceiling the prompt carries a truncation note and the
+        // fitted (fenced) evidence, not the raw bundle.
+        let rules = RuleSet::from_toml("[budgets]\noneshot-model-max-tokens = 12\n").unwrap();
+        let router = ModelRouter::new(rules, engine());
+        let plan = router.plan(
+            &ModelTask::Ambient {
+                event: ambient_event(),
+            },
+            None,
+            0,
+        );
+        assert_eq!(plan.budget.tokens, Some(12));
+        assert!(plan.issues.iter().any(|i| i.kind == IssueKind::OverBudget));
+        // The evidence does not fit the 12-token budget, so the raw screen text never reaches
+        // the prompt: what would be sent is nothing but the fixed header, and the drop is
+        // noted.
+        assert!(!plan.prompt.contains("paused at 3:12"));
+        assert!(plan.images.is_empty());
+    }
+
+    #[test]
     fn explicit_questions_take_the_agent_lane_with_history() {
-        let router = ModelRouter::new(rules());
+        let router = ModelRouter::new(rules(), engine());
         let theme = ThemeSessionId("theme-1".into());
         let history = vec![media_manager::api::ConversationTurn::new(
             "earlier",
@@ -510,7 +557,7 @@ mod tests {
 
     #[test]
     fn the_one_shot_budget_is_narrowed_to_the_session_remaining_ceiling() {
-        let router = ModelRouter::new(rules());
+        let router = ModelRouter::new(rules(), engine());
         let theme = ThemeSessionId("theme-1".into());
         let spent = rules().budgets.session_token_budget - 100;
         let plan = router.plan(
@@ -521,7 +568,10 @@ mod tests {
             spent,
         );
         assert_eq!(plan.budget.tokens, Some(100));
-        assert!(plan.issues.is_empty(), "a cap is not a degradation");
+        // The narrowed budget cannot carry the screenshot anymore: the image drops with a
+        // note instead of silently passing the session ceiling.
+        assert!(plan.images.is_empty());
+        assert!(plan.issues.iter().any(|i| i.kind == IssueKind::OverBudget));
 
         // With nothing left the plan degrades to zero tokens with a note...
         let plan = router.plan(
@@ -550,7 +600,7 @@ mod tests {
 
     #[test]
     fn the_agent_budget_is_the_sessions_remaining_lifetime_ceiling() {
-        let router = ModelRouter::new(rules());
+        let router = ModelRouter::new(rules(), engine());
         let theme = ThemeSessionId("theme-1".into());
         let task = ModelTask::Explicit {
             question: "q".into(),
@@ -578,7 +628,7 @@ mod tests {
                 Err(Issue::new(IssueKind::Failed, "the small model is down"))
             }
         }
-        let router = ModelRouter::new(rules());
+        let router = ModelRouter::new(rules(), engine());
         let plan = router.plan(
             &ModelTask::Ambient {
                 event: ambient_event(),

@@ -75,6 +75,21 @@ impl Core {
         *self.session_spent.entry(theme.0.clone()).or_default() += tokens;
     }
 
+    /// Drop a session's spend bookkeeping once the session is retired (the runtime calls
+    /// this with the ids `ThemeRouter::reap` returned), so the map does not grow without
+    /// bound over a long-lived ambient session.
+    pub fn release_session(&mut self, theme: &ThemeSessionId) {
+        self.session_spent.remove(&theme.0);
+    }
+
+    /// Drop cooldown entries whose window has passed, so the fingerprint map stays bounded
+    /// however many distinct selections and errors a long session sees.
+    pub fn prune(&mut self, now: SystemTime) {
+        let cooldown = Duration::from_millis(self.rules.debounce.strong_trigger_cooldown_ms);
+        self.last_strong_fire
+            .retain(|_, last| now.duration_since(*last).is_ok_and(|age| age < cooldown));
+    }
+
     /// Evaluate one incoming observation. `theme` is the session the ThemeRouter assigned it
     /// to, when known; it scopes the budget check. `now` is the caller's clock.
     pub fn evaluate(
@@ -125,7 +140,7 @@ impl Core {
         theme: Option<&ThemeSessionId>,
         now: SystemTime,
     ) -> CoreOutcome {
-        let fingerprint = strong_fingerprint(event);
+        let fingerprint = strong_fingerprint(event, theme);
         let cooldown = Duration::from_millis(self.rules.debounce.strong_trigger_cooldown_ms);
         if let Some(last) = self.last_strong_fire.get(&fingerprint)
             && now.duration_since(*last).is_ok_and(|age| age < cooldown)
@@ -137,6 +152,7 @@ impl Core {
                 issues: Vec::new(),
             };
         }
+        self.prune(now);
         self.last_strong_fire.insert(fingerprint.clone(), now);
 
         let budget = Budget {
@@ -198,26 +214,35 @@ impl Core {
     }
 }
 
-/// The dedup key for one strong trigger: the trigger plus the content it fired on, so a
-/// stable selection fires once while a different selection is a different fingerprint.
-/// The content is hashed, not embedded, so a long selection cannot bloat the map.
-fn strong_fingerprint(event: &ObservationEvent) -> String {
-    let content = event
-        .bundle
-        .evidence
-        .first()
-        .map(|item| match &item.content {
-            contracts::EvidenceContent::Text(text) => text.clone(),
-            contracts::EvidenceContent::Image(image) => format!("img:{}", image.jpeg.len()),
-        });
+/// The dedup key for one strong trigger: the trigger, the session scope and a hash of the
+/// *whole* bundle — every item's text or image bytes, not just the first item (F8) — so a
+/// stable selection fires once while a different selection, a different image of the same
+/// size, or the same content in another session is a different fingerprint. The content is
+/// hashed, not embedded, so a long selection cannot bloat the map.
+fn strong_fingerprint(event: &ObservationEvent, theme: Option<&ThemeSessionId>) -> String {
     let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    match content {
-        Some(_) => format!("{:?}:{}", event.trigger, hasher.finish()),
-        // No content to distinguish occurrences of this trigger: fall back to the trigger
-        // alone, so all content-less occurrences share one cooldown window.
-        None => format!("{:?}:no-content", event.trigger),
+    for item in &event.bundle.evidence {
+        match &item.content {
+            contracts::EvidenceContent::Text(text) => {
+                0u8.hash(&mut hasher);
+                text.hash(&mut hasher);
+            }
+            contracts::EvidenceContent::Image(image) => {
+                1u8.hash(&mut hasher);
+                image.jpeg.hash(&mut hasher);
+            }
+        }
     }
+    let scope = theme
+        .map(|theme| theme.0.as_str())
+        .unwrap_or(event.session_id.as_str());
+    if event.bundle.evidence.is_empty() {
+        // No content to distinguish occurrences of this trigger: fall back to the trigger
+        // and session alone, so all content-less occurrences in one session share one
+        // cooldown window.
+        return format!("{:?}:{scope}:no-content", event.trigger);
+    }
+    format!("{:?}:{scope}:{}", event.trigger, hasher.finish())
 }
 
 #[cfg(test)]
@@ -438,6 +463,80 @@ mod tests {
         );
         let (_, budget) = analyze(&outcome);
         assert_eq!(budget.tokens, Some(2048));
+    }
+
+    #[test]
+    fn fingerprints_cover_the_whole_bundle_and_the_session() {
+        // F8: the dedup key hashes every evidence item and the session scope, so a changed
+        // second item, or the same content in another session, is a new fingerprint.
+        fn two_item_event(first: &str, second: &str) -> ObservationEvent {
+            let mut event = event(ProbeTrigger::SelectionStable, Some(first));
+            event.bundle.evidence.push(Evidence {
+                handle: EvidenceHandle("h-2".into()),
+                tier: Tier::Text,
+                content: EvidenceContent::Text(second.into()),
+                provenance: Provenance {
+                    tool: "screen".into(),
+                    source: None,
+                    at: SystemTime::UNIX_EPOCH,
+                    method: contracts::CaptureMethod::Sensor,
+                    confidence: contracts::Confidence::High,
+                },
+                trust: Trust::Untrusted,
+                redaction: Redaction {
+                    status: contracts::RedactionStatus::None,
+                },
+                cost: Budget::default(),
+                estimate_tokens: None,
+            });
+            event
+        }
+        let mut core = Core::new(ambient_rules());
+        let t0 = SystemTime::UNIX_EPOCH;
+        let theme_a = ThemeSessionId("theme-a".into());
+        let theme_b = ThemeSessionId("theme-b".into());
+
+        let first = core.evaluate(&two_item_event("same first", "one"), Some(&theme_a), t0);
+        assert!(matches!(first.decision, CoreDecision::Analyze { .. }));
+        let changed_second =
+            core.evaluate(&two_item_event("same first", "two"), Some(&theme_a), t0);
+        assert!(
+            matches!(changed_second.decision, CoreDecision::Analyze { .. }),
+            "a different second item is a different fingerprint"
+        );
+        let other_session = core.evaluate(&two_item_event("same first", "one"), Some(&theme_b), t0);
+        assert!(
+            matches!(other_session.decision, CoreDecision::Analyze { .. }),
+            "the same content in another session is a different fingerprint"
+        );
+    }
+
+    #[test]
+    fn prune_bounds_the_cooldown_map_and_release_drops_a_retired_sessions_spend() {
+        let mut core = Core::new(ambient_rules());
+        let t0 = SystemTime::UNIX_EPOCH;
+        let theme = ThemeSessionId("theme-1".into());
+        let _ = core.evaluate(
+            &event(ProbeTrigger::SelectionStable, Some("a selection")),
+            Some(&theme),
+            t0,
+        );
+        // The next strong fire past the cooldown prunes the expired fingerprint.
+        let cooldown = ambient_rules().debounce.strong_trigger_cooldown_ms;
+        let t1 = t0 + Duration::from_millis(cooldown + 1);
+        let _ = core.evaluate(
+            &event(ProbeTrigger::ErrorDialog, Some("an error")),
+            Some(&theme),
+            t1,
+        );
+        assert_eq!(core.last_strong_fire.len(), 1);
+
+        // Retiring a session (ThemeRouter::reap) drops its spend bookkeeping.
+        core.record_spend(&theme, 10);
+        assert_eq!(core.session_spent(&theme), 10);
+        core.release_session(&theme);
+        assert_eq!(core.session_spent(&theme), 0);
+        assert!(core.session_spent.is_empty());
     }
 
     /// A rule set with ambient capture on so the ambient triggers reach the gate.

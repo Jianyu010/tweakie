@@ -22,8 +22,8 @@ use std::time::SystemTime;
 
 use common::Cancel;
 use contracts::{
-    ContextBundle, Issue, IssueKind, MediaRef, MetadataKind, MetadataRecord, ObservationEvent,
-    PresentationCommand, RouteDecision, ThemeSessionId,
+    Budget, ContextBundle, Issue, IssueKind, MediaRef, MetadataKind, MetadataRecord,
+    ObservationEvent, PresentationCommand, RouteDecision, ThemeSessionId,
 };
 use media_manager::api::{CapturePolicy, Conversation, ConversationTurn};
 use rules::RuleSet;
@@ -76,6 +76,15 @@ pub struct FlowOutcome {
     pub answer: Option<String>,
     pub tokens_spent: u64,
     pub issues: Vec<Issue>,
+}
+
+/// One ambient analysis task as it rides the WorkerRouter's payload: the observation plus
+/// the budget the Core fitted for it, so the executor plans and spends against the session's
+/// remaining ceiling instead of re-planning with the full one-shot cap.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AmbientTask {
+    pub event: ObservationEvent,
+    pub budget: Budget,
 }
 
 /// Orchestrates both flows over the ports. Owns the gate, the routers the flows sequence
@@ -168,6 +177,7 @@ impl WorkflowManagement {
                     MetadataKind::SessionTransition,
                     theme.0.clone(),
                     now,
+                    frontmost_app(&event.bundle),
                     serde_json::json!({"transition": "touched", "trigger": format!("{:?}", event.trigger)}),
                 ));
             }
@@ -209,7 +219,13 @@ impl WorkflowManagement {
             return outcome;
         };
 
-        let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".into());
+        // The fitted budget rides the task (F3): the executor must plan and spend against
+        // the session's remaining ceiling, not the full one-shot cap.
+        let payload = serde_json::to_string(&AmbientTask {
+            event: event.clone(),
+            budget,
+        })
+        .unwrap_or_else(|_| "{}".into());
         let Ok(task_id) = worker.submit(theme.clone(), fingerprint.clone(), payload) else {
             outcome.issues.push(Issue::new(
                 IssueKind::Failed,
@@ -218,43 +234,68 @@ impl WorkflowManagement {
             return outcome;
         };
 
-        match worker.wait_result() {
-            Some(TaskReport::Completed(done)) if done.task_id == task_id => {
-                let tokens = budget.tokens.unwrap_or(0);
-                self.core.record_spend(&theme, tokens);
-                outcome.tokens_spent = tokens;
-                let rendered = self.arbiter.submit(now_ms, done.output, None);
-                outcome.commands.extend(rendered.commands);
-                outcome.issues.extend(rendered.issues);
-                outcome.issues.extend(self.record_observation(
-                    event,
-                    Some(&theme),
-                    &fingerprint,
-                    tokens,
-                    now,
-                ));
+        // The result channel is shared across themes, so the next report is not necessarily
+        // ours (F6): wait until our task's report arrives, and present and record any other
+        // theme's completion that surfaces on the way instead of mistaking it for a
+        // superseded run or dropping it.
+        loop {
+            match worker.wait_result() {
+                Some(TaskReport::Completed(done)) if done.task_id == task_id => {
+                    let tokens = budget.tokens.unwrap_or(0);
+                    self.core.record_spend(&theme, tokens);
+                    outcome.tokens_spent = tokens;
+                    let rendered = self.arbiter.submit(now_ms, done.output, None);
+                    outcome.commands.extend(rendered.commands);
+                    outcome.issues.extend(rendered.issues);
+                    outcome.issues.extend(self.record_observation(
+                        event,
+                        Some(&theme),
+                        &fingerprint,
+                        tokens,
+                        now,
+                    ));
+                    break;
+                }
+                Some(TaskReport::Completed(other)) => {
+                    // Another theme's analysis finished while we waited: present it and put
+                    // it on record rather than silently losing it.
+                    let rendered = self.arbiter.submit(now_ms, other.output, None);
+                    outcome.commands.extend(rendered.commands);
+                    outcome.issues.extend(rendered.issues);
+                    outcome.issues.extend(self.record_metadata(
+                        MetadataKind::Observation,
+                        other.theme.0.clone(),
+                        now,
+                        // The other task's event is not in hand here; the app is genuinely
+                        // unknown, so no deny list is submitted with it (F5).
+                        None,
+                        serde_json::json!({
+                            "kind": "ambient-analysis",
+                            "task_id": other.task_id.0,
+                            "fingerprint": other.fingerprint,
+                        }),
+                    ));
+                }
+                Some(TaskReport::Failed(failure)) if failure.task_id == task_id => {
+                    outcome.issues.push(failure.issue);
+                    outcome.issues.extend(self.record_observation(
+                        event,
+                        Some(&theme),
+                        &fingerprint,
+                        0,
+                        now,
+                    ));
+                    break;
+                }
+                Some(TaskReport::Failed(failure)) => outcome.issues.push(failure.issue),
+                None => {
+                    outcome.issues.push(Issue::new(
+                        IssueKind::Failed,
+                        "the worker router closed before the analysis finished",
+                    ));
+                    break;
+                }
             }
-            Some(TaskReport::Completed(_)) => {
-                // A superseded run surfaced nothing wanted; the newer task will report.
-                outcome.issues.push(Issue::new(
-                    IssueKind::Cancelled,
-                    "the analysis was superseded",
-                ));
-            }
-            Some(TaskReport::Failed(failure)) => {
-                outcome.issues.push(failure.issue);
-                outcome.issues.extend(self.record_observation(
-                    event,
-                    Some(&theme),
-                    &fingerprint,
-                    0,
-                    now,
-                ));
-            }
-            None => outcome.issues.push(Issue::new(
-                IssueKind::Failed,
-                "the worker router closed before the analysis finished",
-            )),
         }
         outcome
     }
@@ -281,6 +322,7 @@ impl WorkflowManagement {
                 FrozenScene::default()
             }
         };
+        let frontmost = frontmost_app(&scene.bundle);
         // Only now may the chatbox take focus.
         self.focus.take_focus();
 
@@ -318,6 +360,7 @@ impl WorkflowManagement {
             MetadataKind::Observation,
             theme.map_or("explicit".into(), |t| t.0.clone()),
             now,
+            frontmost,
             serde_json::json!({
                 "kind": "explicit-ask",
                 "question": question,
@@ -326,8 +369,11 @@ impl WorkflowManagement {
             }),
         ));
         if !run.text.is_empty() {
+            // F4: the saved conversation keeps the turns the agent saw — the earlier history
+            // plus this one — so resume and replay see the whole exchange.
             let mut conversation = Conversation {
                 allowed_apps: None,
+                turns: history,
                 ..Conversation::default()
             };
             conversation.turns.push(ConversationTurn {
@@ -378,6 +424,7 @@ impl WorkflowManagement {
             MetadataKind::Observation,
             theme.map_or_else(|| event.session_id.clone(), |t| t.0.clone()),
             now,
+            frontmost_app(&event.bundle),
             serde_json::json!({
                 "trigger": format!("{:?}", event.trigger),
                 "observation_id": event.observation_id,
@@ -389,12 +436,14 @@ impl WorkflowManagement {
     }
 
     /// Append one record through the metadata port under a fresh id, with the rules' privacy
-    /// policy — the data owner applies the gate.
+    /// policy — the data owner applies the gate. `frontmost_app` names the app the record is
+    /// about, when the bundle identifies one.
     fn record_metadata(
         &mut self,
         kind: MetadataKind,
         session_id: String,
         now: SystemTime,
+        frontmost_app: Option<String>,
         payload: serde_json::Value,
     ) -> Vec<Issue> {
         self.next_metadata_id += 1;
@@ -405,13 +454,30 @@ impl WorkflowManagement {
             recorded_at: now,
             payload,
         };
+        // F5: the store fails closed — an unidentified frontmost app is denied whenever a
+        // deny list exists. The harness must not submit "unknown app + deny list", which
+        // would silently drop every sensitive record; it omits the deny list when the app
+        // is genuinely unknown (and names the app, so the gate applies, when it is known).
+        let denied_apps: &[String] = match &frontmost_app {
+            Some(_) => &self.rules.privacy.denied_apps,
+            None => &[],
+        };
         let policy = CapturePolicy {
             paused: false,
-            denied_apps: &self.rules.privacy.denied_apps,
-            frontmost_app: None,
+            denied_apps,
+            frontmost_app: frontmost_app.as_deref(),
         };
         self.metadata.append(record, policy)
     }
+}
+
+/// The app the bundle identifies as the source of its first provenance-tagged item — the
+/// best stand-in for the frontmost app the record is about.
+fn frontmost_app(bundle: &ContextBundle) -> Option<String> {
+    bundle
+        .evidence
+        .iter()
+        .find_map(|item| item.provenance.source.clone())
 }
 
 /// The id of the most recently created session: the router mints `theme-N` in order, so the
@@ -442,12 +508,22 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
+    /// A snapshot of the capture policy the metadata port was called with (`CapturePolicy`
+    /// borrows, so the fake copies it): paused, denied apps, frontmost app.
+    #[derive(Debug, Clone, PartialEq)]
+    struct PolicySnapshot {
+        paused: bool,
+        denied_apps: Vec<String>,
+        frontmost_app: Option<String>,
+    }
+
     /// The shared log every fake writes its calls into, so a test reads the exact order the
     /// flow touched the world.
     #[derive(Debug, Clone, Default)]
     struct CallLog {
         calls: Arc<StdMutex<Vec<String>>>,
         metadata: Arc<StdMutex<Vec<MetadataRecord>>>,
+        policies: Arc<StdMutex<Vec<PolicySnapshot>>>,
     }
 
     impl CallLog {
@@ -459,6 +535,9 @@ mod tests {
         }
         fn metadata(&self) -> Vec<MetadataRecord> {
             self.metadata.lock().unwrap().clone()
+        }
+        fn policies(&self) -> Vec<PolicySnapshot> {
+            self.policies.lock().unwrap().clone()
         }
     }
 
@@ -489,9 +568,14 @@ mod tests {
     }
 
     impl MetadataPort for FakeMetadata {
-        fn append(&mut self, record: MetadataRecord, _policy: CapturePolicy) -> Vec<Issue> {
+        fn append(&mut self, record: MetadataRecord, policy: CapturePolicy) -> Vec<Issue> {
             self.log.push(format!("metadata:{}", record.id));
             self.log.metadata.lock().unwrap().push(record);
+            self.log.policies.lock().unwrap().push(PolicySnapshot {
+                paused: policy.paused,
+                denied_apps: policy.denied_apps.to_vec(),
+                frontmost_app: policy.frontmost_app.map(str::to_owned),
+            });
             Vec::new()
         }
     }
@@ -549,11 +633,14 @@ mod tests {
     }
 
     /// An executor that runs the real ModelRouter's one-shot lane over the fake port — the
-    /// same adapter the runtime wiring will build, minus the real model.
+    /// same adapter the runtime wiring will build, minus the real model. A theme named in
+    /// `side_theme` short-circuits to a fixed side result, so a test can interleave another
+    /// theme's completion with the one the flow is waiting for (F6).
     struct AnalyzingExecutor {
         router: ModelRouter,
         one_shot: Arc<dyn OneShotModelPort>,
         log: CallLog,
+        side_theme: Option<Arc<String>>,
     }
 
     impl TaskExecutor for AnalyzingExecutor {
@@ -564,23 +651,32 @@ mod tests {
             spec: &crate::worker_router::TaskSpec,
             _cancel: Cancel,
         ) -> Result<Self::Output, Issue> {
+            if self
+                .side_theme
+                .as_ref()
+                .is_some_and(|side| *side.as_str() == spec.theme.0)
+            {
+                self.log.push("side");
+                let mut result = AnalysisResult::of("ambient", OutputGrade::Bubble);
+                result.text = Some("side verdict".into());
+                return Ok(result);
+            }
             self.log.push("execute");
-            let event: ObservationEvent =
-                serde_json::from_str(&spec.payload).unwrap_or_else(|_| ObservationEvent {
-                    cursor: 0,
-                    observation_id: "bad".into(),
-                    session_id: "bad".into(),
-                    trigger: contracts::ProbeTrigger::ErrorDialog,
-                    occurred_at: SystemTime::UNIX_EPOCH,
-                    deadline: None,
-                    bundle: ContextBundle::default(),
-                    media: vec![],
-                    issues: vec![],
-                });
-            let plan = self
-                .router
-                .plan(&ModelTask::Ambient { event }, Some(&spec.theme), 0);
+            // The payload carries the observation plus the budget the Core fitted; the
+            // executor plans against the carried budget, not the full one-shot cap (F3).
+            let Ok(task) = serde_json::from_str::<AmbientTask>(&spec.payload) else {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    "ambient-analysis: the task payload did not parse",
+                ));
+            };
+            let mut plan = self.router.plan(
+                &ModelTask::Ambient { event: task.event },
+                Some(&spec.theme),
+                0,
+            );
             assert_eq!(plan.kind, contracts::ModelRouteKind::OneShotModel);
+            plan.budget = task.budget;
             let run = self.router.run(
                 &plan,
                 &*self.one_shot,
@@ -596,7 +692,7 @@ mod tests {
             } else {
                 OutputGrade::Animation
             };
-            let mut result = AnalysisResult::of(&spec.fingerprint, grade);
+            let mut result = AnalysisResult::of("ambient", grade);
             result.text = Some(verdict);
             Ok(result)
         }
@@ -671,6 +767,13 @@ mod tests {
         rules
     }
 
+    fn engine() -> ContextEngine {
+        ContextEngine::new(contracts::TargetModel {
+            supports_images: true,
+            image_tokens: 1_600,
+        })
+    }
+
     struct Harness {
         workflow: WorkflowManagement,
         log: CallLog,
@@ -681,15 +784,16 @@ mod tests {
         let log = CallLog::default();
         let rules = rules();
         let history = Arc::new(StdMutex::new(Vec::new()));
+        let engine = ContextEngine::new(contracts::TargetModel {
+            supports_images: true,
+            image_tokens: 1_600,
+        });
         let workflow = WorkflowManagement::new(
             Core::new(rules.clone()),
             ThemeRouter::new(rules.clone(), Arc::new(NoResolver)),
-            ModelRouter::new(rules.clone()),
+            ModelRouter::new(rules.clone(), engine),
             PresentationArbiter::new(rules.persona.clone()),
-            ContextEngine::new(contracts::TargetModel {
-                supports_images: true,
-                image_tokens: 1_600,
-            }),
+            engine,
             rules,
             Arc::new(FakeScene {
                 log: log.clone(),
@@ -726,9 +830,10 @@ mod tests {
     ) -> WorkerRouter<AnalyzingExecutor> {
         WorkerRouter::new(crate::worker_router::WorkerConfig::default(), move || {
             AnalyzingExecutor {
-                router: ModelRouter::new(rules()),
+                router: ModelRouter::new(rules(), engine()),
                 one_shot: Arc::clone(&one_shot),
                 log: log.clone(),
+                side_theme: None,
             }
         })
     }
@@ -987,6 +1092,160 @@ mod tests {
         );
         assert!(matches!(second.decision, CoreDecision::Analyze { .. }));
         assert_eq!(h.log.metadata()[1].session_id, "theme-2");
+        pool.shutdown();
+    }
+
+    #[test]
+    fn the_narrowed_budget_rides_the_task_to_the_executor() {
+        // F3: a session with only part of its lifetime ceiling left must hand the narrowed
+        // budget to the analysis, not the full one-shot cap.
+        let mut h = harness(serde_json::json!({"verdict": "quiet"}));
+        let event = observation(
+            contracts::ProbeTrigger::VideoPauseOrSeek,
+            "paused at https://v.test/watch?id=9",
+        );
+        h.workflow
+            .theme_router
+            .route(&evidence_from_event(&event), SystemTime::UNIX_EPOCH);
+        let theme = ThemeSessionId("theme-1".into());
+        let headroom = 100;
+        h.workflow
+            .core
+            .record_spend(&theme, rules().budgets.session_token_budget - headroom);
+        let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
+
+        let outcome = h
+            .workflow
+            .ambient_analysis(&mut pool, &event, SystemTime::UNIX_EPOCH, 0);
+
+        assert_eq!(outcome.tokens_spent, headroom);
+        assert_eq!(
+            h.log.calls(),
+            vec![
+                "execute".to_string(),
+                format!("one-shot:{headroom}"),
+                "metadata:md-1".to_string()
+            ]
+        );
+        assert_eq!(
+            h.workflow.core.session_spent(&theme),
+            rules().budgets.session_token_budget,
+            "the recorded spend matches what the session was allowed"
+        );
+        pool.shutdown();
+    }
+
+    #[test]
+    fn the_saved_conversation_keeps_the_history_the_agent_saw() {
+        // F4: a follow-up persists the earlier turns too, not only its own.
+        let mut h = harness(serde_json::json!({"verdict": "quiet"}));
+        let history = vec![media_manager::api::ConversationTurn::new(
+            "earlier question",
+            "earlier answer",
+            "earlier context",
+        )];
+        let outcome = h
+            .workflow
+            .explicit_ask("a follow-up", None, history, SystemTime::UNIX_EPOCH);
+        assert_eq!(outcome.answer.as_deref(), Some("the agent's answer"));
+        let saved = h.history.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].turns.len(), 2, "history plus the new turn");
+        assert_eq!(saved[0].turns[0].question, "earlier question");
+        assert_eq!(saved[0].turns[1].question, "a follow-up");
+    }
+
+    #[test]
+    fn the_metadata_policy_names_the_app_or_omits_the_deny_list() {
+        // F5: with a deny list configured, a record about a known app names it (so the store's
+        // gate applies); a record about an unknown app submits no deny list, so the store's
+        // fail-closed-on-unknown rule cannot silently drop everything.
+        let mut h = harness(serde_json::json!({"verdict": "quiet"}));
+        h.workflow.rules.privacy.denied_apps = vec!["SecretApp".into()];
+        let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
+
+        h.workflow.ambient_analysis(
+            &mut pool,
+            &observation(contracts::ProbeTrigger::ErrorDialog, "a plain error"),
+            SystemTime::UNIX_EPOCH,
+            0,
+        );
+        let known = h.log.policies()[0].clone();
+        assert_eq!(known.denied_apps, vec!["SecretApp".to_string()]);
+        assert_eq!(known.frontmost_app.as_deref(), Some("Safari"));
+
+        // The scene's bundle identifies no app: the policy carries no deny list.
+        let scene_without_source = FrozenScene {
+            bundle: ContextBundle {
+                evidence: vec![Evidence {
+                    provenance: Provenance {
+                        source: None,
+                        ..text_item("h-x", "scene").provenance
+                    },
+                    ..text_item("h-x", "scene")
+                }],
+                return_tail: None,
+            },
+            media: vec![],
+        };
+        h.workflow.scene = Arc::new(FakeScene {
+            log: h.log.clone(),
+            scene: scene_without_source,
+        });
+        h.workflow
+            .explicit_ask("anything", None, Vec::new(), SystemTime::UNIX_EPOCH);
+        let unknown = h.log.policies()[1].clone();
+        assert!(
+            unknown.denied_apps.is_empty(),
+            "no deny list without an app identity"
+        );
+        assert_eq!(unknown.frontmost_app, None);
+        pool.shutdown();
+    }
+
+    #[test]
+    fn another_themes_completion_is_presented_and_recorded_not_dropped() {
+        // F6: the result channel is shared, so a completion from another theme can surface
+        // while the flow waits for its own task; it must be presented and recorded, not
+        // mistaken for a superseded run. One worker runs the side task to completion before
+        // the flow's task, so the order is deterministic.
+        let mut h = harness(serde_json::json!({"verdict": "attention"}));
+        let log = h.log.clone();
+        let one_shot = h.workflow.one_shot.clone();
+        let side = Arc::new("a-other".to_string());
+        let mut pool =
+            WorkerRouter::new(crate::worker_router::WorkerConfig { max_concurrency: 1 }, {
+                let side = Arc::clone(&side);
+                move || AnalyzingExecutor {
+                    router: ModelRouter::new(rules(), engine()),
+                    one_shot: Arc::clone(&one_shot),
+                    log: log.clone(),
+                    side_theme: Some(Arc::clone(&side)),
+                }
+            });
+        pool.submit(ThemeSessionId("a-other".into()), "side-fp", "ignored")
+            .unwrap();
+
+        let outcome = h.workflow.ambient_analysis(
+            &mut pool,
+            &observation(contracts::ProbeTrigger::ErrorDialog, "the main error"),
+            SystemTime::UNIX_EPOCH,
+            0,
+        );
+
+        // Both results rendered: the side completion first, then the flow's own.
+        assert_eq!(
+            outcome.commands.len(),
+            2,
+            "commands: {:?}",
+            outcome.commands
+        );
+        assert_eq!(outcome.tokens_spent, 2048);
+        // Both observations are on record: the side one first, the flow's second.
+        let records = h.log.metadata();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].session_id, "a-other");
+        assert_eq!(records[1].session_id, "theme-1");
         pool.shutdown();
     }
 }

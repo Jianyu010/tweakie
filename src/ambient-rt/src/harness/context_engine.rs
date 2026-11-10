@@ -59,13 +59,15 @@ impl ContextEngine {
 
     /// Rank, deduplicate, fence and fit `evidence` into a bundle that costs at most
     /// `budget.tokens`. `None` means no token limit. Trusted items pass unfenced; untrusted
-    /// text is wrapped as data so a page or window can never inject instructions.
+    /// text is wrapped as data so a page or window can never inject instructions. The fence
+    /// is applied *after* the fit, so truncation can never cut the markers: the fit reserves
+    /// the wrapper's token cost up front and shrinks only the body inside it.
     pub fn assemble(&self, evidence: Vec<Evidence>, budget: Budget) -> AssembledContext {
         let evidence = drop_empty(evidence);
         let ranked = rank(evidence);
         let ranked = dedupe(ranked);
-        let ranked = fence_untrusted(ranked);
         let (kept, issues, tokens) = self.fit(ranked, budget.tokens);
+        let kept = fence_untrusted(kept);
         AssembledContext {
             bundle: ContextBundle {
                 evidence: kept,
@@ -133,30 +135,44 @@ fn content_digest(item: &Evidence) -> u64 {
     hasher.finish()
 }
 
-/// Wrap every untrusted text item in the untrusted-data fence, with its provenance source as
-/// a sanitised attribute. The interior keeps only newlines and tabs: with every angle bracket
-/// gone, the content cannot close its own fence or forge a tag, and control characters cannot
-/// smuggle a prompt past a renderer.
+/// The fence wrapper for one untrusted text item: its provenance source as a sanitised
+/// attribute. `None` for items the fence does not apply to (trusted or non-text).
+fn fence_wrapper(item: &Evidence) -> Option<String> {
+    if item.trust != Trust::Untrusted {
+        return None;
+    }
+    let EvidenceContent::Text(_) = &item.content else {
+        return None;
+    };
+    let source = item
+        .provenance
+        .source
+        .clone()
+        .unwrap_or_else(|| item.provenance.tool.clone());
+    Some(format!("{UNTRUSTED_OPEN}{}\">\n", fence_attribute(&source)))
+}
+
+/// What the wrapper around a body costs, on the same basis as every other text: the opening
+/// tag with its attribute, the two newlines around the body, and the closing tag.
+fn fence_wrapper_tokens(wrapper: &str) -> u64 {
+    probe::api::text_tokens(&format!("{wrapper}\n{UNTRUSTED_CLOSE}"))
+}
+
+/// Wrap every untrusted text item in the untrusted-data fence. The interior keeps only
+/// newlines and tabs: with every angle bracket gone, the content cannot close its own fence
+/// or forge a tag, and control characters cannot smuggle a prompt past a renderer. Called
+/// after the fit, so the markers are always intact.
 fn fence_untrusted(items: Vec<Evidence>) -> Vec<Evidence> {
     items
         .into_iter()
         .map(|mut item| {
-            if item.trust != Trust::Untrusted {
-                return item;
-            }
-            let EvidenceContent::Text(text) = &item.content else {
+            let Some(wrapper) = fence_wrapper(&item) else {
                 return item;
             };
-            let source = item
-                .provenance
-                .source
-                .clone()
-                .unwrap_or_else(|| item.provenance.tool.clone());
-            let fenced = format!(
-                "{UNTRUSTED_OPEN}{}\">\n{}\n{UNTRUSTED_CLOSE}",
-                fence_attribute(&source),
-                fence_safe(text)
-            );
+            let EvidenceContent::Text(body) = &item.content else {
+                return item;
+            };
+            let fenced = format!("{wrapper}{}\n{UNTRUSTED_CLOSE}", fence_safe(body));
             item.content = EvidenceContent::Text(fenced);
             item
         })
@@ -231,26 +247,37 @@ impl ContextEngine {
                 kept.push(item);
                 continue;
             }
-            if available > 0
-                && let Some((original, shortened, reduced)) = truncate_to(&mut item, available)
-            {
-                debug_assert!(reduced <= available);
-                left = Some(available - reduced);
-                used += reduced;
-                settle(&mut item, reduced);
-                issues.push(
-                    Issue::new(
-                        IssueKind::OverBudget,
-                        format!(
-                            "truncated {} from {original} to {shortened} characters to fit the \
-                             token budget",
-                            item.handle.0
-                        ),
-                    )
-                    .with_handle(item.handle.clone()),
-                );
-                kept.push(item);
-                continue;
+            // Does not fit whole: shrink a text item into what is left. For an untrusted
+            // item the fence wrapper is reserved first and only the body is cut, so the
+            // markers the fit emits are always intact. An item with nothing left to show —
+            // no body room and no wrapper — is dropped below.
+            let is_text = matches!(&item.content, EvidenceContent::Text(_));
+            if is_text {
+                let wrapper_tokens = fence_wrapper(&item).map_or(0, |w| fence_wrapper_tokens(&w));
+                if available >= wrapper_tokens
+                    && (available > wrapper_tokens || wrapper_tokens > 0)
+                    && let Some((original, shortened, body_tokens)) =
+                        truncate_body(&mut item, available - wrapper_tokens)
+                {
+                    let reduced = body_tokens + wrapper_tokens;
+                    debug_assert!(reduced <= available);
+                    left = Some(available - reduced);
+                    used += reduced;
+                    settle(&mut item, reduced);
+                    issues.push(
+                        Issue::new(
+                            IssueKind::OverBudget,
+                            format!(
+                                "truncated {} from {original} to {shortened} characters to fit \
+                                 the token budget",
+                                item.handle.0
+                            ),
+                        )
+                        .with_handle(item.handle.clone()),
+                    );
+                    kept.push(item);
+                    continue;
+                }
             }
             issues.push(
                 Issue::new(
@@ -266,11 +293,18 @@ impl ContextEngine {
         (kept, issues, used)
     }
 
-    /// What an item costs, on the probe assembler's basis: text by `probe::api::text_tokens`,
-    /// an image by its producer's estimate when set, else the target's conservative cost.
+    /// What an item costs, on the probe assembler's basis: text by `probe::api::text_tokens`
+    /// (plus the fence wrapper for an untrusted item, whose cost the fit reserves), an image
+    /// by its producer's estimate when set, else the target's conservative cost.
     fn estimate(&self, item: &Evidence) -> u64 {
         match &item.content {
-            EvidenceContent::Text(text) => probe::api::text_tokens(text),
+            EvidenceContent::Text(text) => {
+                let body = probe::api::text_tokens(text);
+                match fence_wrapper(item) {
+                    Some(wrapper) => body + fence_wrapper_tokens(&wrapper),
+                    None => body,
+                }
+            }
             EvidenceContent::Image(_) => item
                 .estimate_tokens
                 .unwrap_or(self.target.image_tokens)
@@ -279,13 +313,20 @@ impl ContextEngine {
     }
 }
 
-/// Cut the item's text to `available` tokens, ending in the truncation marker.
-fn truncate_to(item: &mut Evidence, available: u64) -> Option<(usize, usize, u64)> {
+/// Cut the item's *body* to `body_budget` tokens (the fence wrapper, when there is one, is
+/// reserved by the caller and applied after the fit, so the markers cannot be cut). A zero
+/// budget yields an empty body — the fence around nothing is still a well-formed fence.
+/// Returns the original character count, the new one and the body's token cost.
+fn truncate_body(item: &mut Evidence, body_budget: u64) -> Option<(usize, usize, u64)> {
     let EvidenceContent::Text(text) = &mut item.content else {
         return None;
     };
     let original = text.chars().count();
-    *text = truncate(text, available);
+    if body_budget == 0 {
+        text.clear();
+    } else {
+        *text = truncate(text, body_budget);
+    }
     Some((
         original,
         text.chars().count(),
@@ -523,9 +564,10 @@ mod tests {
     }
 
     #[test]
-    fn the_fences_token_cost_is_part_of_the_fit() {
-        // Two unfenced words plus the fence markers already cost tokens; a tiny budget must
-        // account for the markers rather than overflow silently.
+    fn the_fences_token_cost_is_reserved_before_the_body_is_fitted() {
+        // The wrapper is reserved before the body is fitted, so a budget only slightly above
+        // the body's own cost truncates the body to near-nothing while the bundle still
+        // costs no more than it was given.
         let body = "alpha beta";
         let no_fence_cost = probe::api::text_tokens(body);
         let assembled = engine().assemble(
@@ -536,6 +578,37 @@ mod tests {
             },
         );
         assert!(assembled.tokens <= no_fence_cost + 2);
+        assert_eq!(assembled.issues.len(), 1);
+    }
+
+    #[test]
+    fn truncation_never_cuts_the_untrusted_fence() {
+        // F1: a fenced item that does not fit is emitted with both markers intact — the fit
+        // reserves the wrapper and shrinks only the body inside it.
+        let body = "word ".repeat(40);
+        let assembled = engine().assemble(
+            vec![text(Tier::Text, "h-1", Trust::Untrusted, &body)],
+            Budget {
+                tokens: Some(20),
+                ..Budget::default()
+            },
+        );
+        assert_eq!(assembled.bundle.evidence.len(), 1);
+        let kept = match &assembled.bundle.evidence[0].content {
+            EvidenceContent::Text(t) => t.clone(),
+            _ => panic!("text expected"),
+        };
+        assert!(
+            kept.starts_with(UNTRUSTED_OPEN),
+            "opening marker cut: {kept}"
+        );
+        assert!(
+            kept.ends_with(UNTRUSTED_CLOSE),
+            "closing marker cut: {kept}"
+        );
+        // Between the markers no angle bracket survives.
+        assert_eq!(kept[UNTRUSTED_OPEN.len()..].matches('<').count(), 1);
+        assert!(assembled.tokens <= 20);
     }
 
     #[test]
