@@ -1,0 +1,137 @@
+# Verification, CI and PR workflow
+
+This document details Tweakie's local verification commands, testing tiers, CI runner architecture,
+automated merge gate, and PR hygiene standards.
+
+## 1. Local development commands (`Makefile`)
+
+All verification starts locally before opening or updating a pull request. The repository `Makefile`
+provides standard targets matching CI execution:
+
+```bash
+make check        # Full Linux gate: scripts-test, layers, usecases (exactly what CI runs)
+make scripts-test # Pytest for helper scripts under scripts/tests/
+make layers       # Enforce downward crate dependencies and component api facades
+make usecases     # Validate use-case directory tree and index integrity
+make rust         # Format check, clippy (-D warnings), and cargo test across workspace
+make check-mac    # Full gate + full Rust build with ui crate (macOS only; run before opening PR)
+make bundle       # Build Tweakie.app via ./scripts/bundle-app.sh (requires Tauri CLI)
+make hygiene      # Verify PR rules for the current branch's PR against GitHub
+```
+
+### Building and bundling
+- **Application bundle**: Privacy permissions (Screen Recording, Accessibility) are tied by macOS
+  to an application bundle and its code signature. Always run the bundled app rather than a bare
+  binary when testing capture: `./scripts/bundle-app.sh --install` builds `Tweakie.app` with the
+  Tauri CLI and installs it to `/Applications`.
+- **Code signing**: Create a self-signed code-signing certificate named `Tweakie Dev` to maintain
+  OS permission grants across rebuilds; `bundle-app.sh` detects it and falls back to ad-hoc signing
+  if absent.
+
+## 2. Testing tiers
+
+1. **Unit tests**: Located beside code in `#[cfg(test)] mod tests`. Fast, hermetic, and executed via
+   `cargo test --workspace` (or `make rust`).
+2. **Fake ports in L3**: Layer 3 components (`probe`, `model-call`, `tweaker`) interact with lower
+   layers strictly through abstract traits in their `ports` modules. Unit tests inject fake ports to
+   simulate OS context or model responses without live calls or platform drivers.
+3. **Live provider tests**: Provider integration tests that query live agent endpoints are skipped
+   by default and require explicit authorization:
+   ```bash
+   TWEAKIE_LIVE=1 cargo test -p model-call live
+   ```
+4. **End-to-end use cases**: End-to-end scenarios under `usecases/` validate the real ask flow.
+   Tree validity is checked by `make usecases` (`scripts/ci_usecases.py`). Scenarios run on macOS:
+   ```bash
+   cargo run -p usecase -- run --tier nightly
+   ```
+   Issue #81 is the pinned pointer to the use-case tree and never closes.
+5. **Bug reproduction**: Every bug fix must start with a failing test demonstrating the defect.
+
+## 3. CI architecture and runner separation
+
+Tweakie runs CI workflows on dedicated self-hosted runners hosted on `hp-laptop` (GitHub-hosted
+runners are billing-blocked). Untrusted PR code and trusted write operations are strictly partitioned:
+
+- **`tweakie-gate` (`hp-laptop-tweakie-gate-1`..`-4`)**: Untrusted execution pool. Runs PR code in
+  `ci.yml`, `rust.yml`, and `hygiene.yml`. Holds no privileged secrets or write tokens.
+- **`tweakie-merge`**: Trusted runner pool with write tokens. Never executes untrusted PR code.
+  Runs the gate judge and auto-merger (`gate.yml`, `gate-queue.yml`), label automation
+  (`auto-label.yml`, `label-lint.yml`), and issue protection (`protect-issues.yml`).
+- **`tweakie-tick`**: Trusted runner pool dedicated exclusively to `gate-tick.yml`, executing the
+  15-minute queue sweep chain.
+- **`opencode-review`**: Runs PPMA's tool-less OpenCode reviewer on PR diffs (`opencode-review.yml`,
+  [ADR-0005](../adr/0005-ai-review-gate.md)).
+
+No CI runner is macOS or Windows; platform evidence must be provided by the author before merge.
+
+## 4. CI workflows and merge-gate lifecycle
+
+- **`ci.yml`**: Triggered on PRs (drafts skipped) and pushes to `main`. Executes `make check` (helper
+  script tests, layer dependency rules, use-case tree validation).
+- **`rust.yml`**: Triggered on PRs (drafts skipped) and pushes touching `Cargo.*` or `src/**`. Runs
+  `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` on Linux (skipping `ui`, which
+  requires GTK), plus clippy type-checks for macOS and Windows targets.
+- **`hygiene.yml`**: Validates PR metadata (`scripts/ci_hygiene.py`): ensures a linked issue
+  (`Closes #n`), a Conventional Commit title, and no closing keywords targeting protected issues
+  (`.github/protected-issues.txt`, such as #81).
+- **`label-lint.yml`**: Validates issue labels against [`LABELING.md`](../../LABELING.md).
+- **`auto-label.yml`**: Automatically classifies new issues using the model gateway (disabled if
+  `AUTOLABEL_MODE=off`).
+- **`protect-issues.yml`**: Automatically reopens protected issues that are closed accidentally.
+- **`gate.yml`**: Runs on `pull_request_target` via `scripts/ci_gate.py`. Sets the `merge-gate` commit
+  status to pending on new PRs, new commits, or base changes. Re-evaluates readiness on draft
+  conversion or `pr/hold` changes. A maintainer `ready` label turns the gate green without AI review
+  once tier-1 checks pass (any subsequent push or edit clears `ready`).
+- **`opencode-review.yml`**: Dispatched by the gate once tier-1 checks pass on a member's PR (never on
+  drafts, failed PRs, or docs-only PRs outside `docs/adr/`). Posts a review with findings.
+- **`gate-queue.yml`**:
+  - `revoke`: Fails `merge-gate` if any tier-1 check fails.
+  - `auto`: Marks `merge-gate` successful once all tier-1 checks (`check`, `hygiene`) pass on the head,
+    the OpenCode review is clean and each finding is addressed, the PR is not draft, has no `pr/hold`,
+    has no merge conflicts, and no other open PR shares its head.
+  - `merge`: Merges eligible green PRs, oldest first, pinned to head (`scripts/ci_merge.py`).
+- **`gate-tick.yml`**: Dispatches the queue sweep every 15 minutes from the `tweakie-tick` runner to
+  compensate for GitHub Actions cron scheduling jitter.
+
+## 5. Troubleshooting CI failures
+
+| Step | Fails when | Fix |
+|---|---|---|
+| `make check` | `scripts/tests` fails | fix the script or the test |
+| `make layers` | a crate depends on one beside or above it, or has no layer | depend downward; place a new crate in `LAYERS` |
+| `make layers` (facade) | a component crate's `lib.rs` has a public item other than `pub mod api;` | make it private or `pub(crate)`; re-export from `api` |
+| rust: fmt | code is not `rustfmt`-formatted | `cargo fmt --all` |
+| rust: clippy | a warning on any target | fix it; `make rust` locally, `--target x86_64-pc-windows-msvc` for Windows |
+| rust: test | a Rust test fails | fix it; `cargo test --workspace` |
+| hygiene: issue link | the PR body has no `Closes #n` | edit the PR body |
+| hygiene: title | the title is not a Conventional Commit | edit the title |
+| hygiene: protected issue | the title or body says `Closes`/`Fixes`/`Resolves` (any form) on a protected issue such as #81, or links only protected issues, or drops one from the list | write `Refs #81` instead, and add `Closes #n` for the PR's own issue; to drop one on purpose, write `Unprotect #n` in the body |
+| label lint | a required label axis is missing | add the label |
+| merge-gate pending | a required check has not passed, the PR is a draft, has `pr/hold`, conflicts, or shares its head | fix or wait; a `pr/hold` label stops the merger |
+| merge-gate pending: AI review | no review of the head yet, blocking findings, or unanswered findings | wait for the review; push a fix; answer each finding (`F2: <fix or reason>` or resolve its thread); a stuck reviewer → a maintainer adds `ready` |
+| merge-gate failure | a tier-1 run on the head ended without success | push a fix, or fix the PR body for `hygiene`; the workflow's next run on the head replaces the failed one |
+| merger: 403, no `workflows` permission | the PR changes `.github/workflows/` and the merger's token (`TWEAKIE_MERGE_TOKEN` if set, else the workflow token) lacks the `workflows` permission | a person merges it while `merge-gate` is green, or set `TWEAKIE_MERGE_TOKEN` to a token with the `workflows` permission |
+
+## 6. Git, PR workflow, platform evidence and labeling
+
+### Branching and commits
+- Branch naming: `<type>/<short-desc>` off `main`.
+- **Issue first**: Every PR must address an existing issue and state `Closes #n` in its description.
+  Never close a protected issue (use `Refs #81` instead).
+- **Conventional Commits**: Format commit titles and PR titles as `type(scope): summary`. Allowed
+  types: `feat`, `fix`, `docs`, `refactor`, `test`, `ci`, `chore`.
+- Open PRs as **draft** while work is in progress. Mark ready for review only when eligible for merge,
+  as the auto-merger will merge green PRs automatically. Apply `pr/hold` to block automatic merging.
+
+### Platform evidence before ready (ADR-0005)
+Because CI runners are headless Linux machines, authors must supply platform verification evidence
+in the PR description before marking it ready:
+- Touch `src/driver-macos` or `src/ui`: run `make check-mac` on a Mac and include output.
+- Touch `src/driver-windows`: run `probe-cli` on Windows and paste output into the PR description.
+- Changes touching neither: state "Platform verification: not run" in the PR and ask a maintainer.
+
+### Labeling standard ([`LABELING.md`](../../LABELING.md))
+Every issue must have at least one `type/*`, at least one `source/*`, and exactly one `priority/*`.
+Agents claiming an issue must assign it to themselves and add `status/claimed`. Agents must never
+apply `ready`, `pr/hold`, `blocker`, `agent/ok`, or `agent/human-only` without explicit maintainer instruction.

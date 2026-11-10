@@ -1,5 +1,7 @@
 # Architecture Decision Records
 
+[Documentation updates](../UPDATES.md)
+
 Short records of decisions that shape Tweakie. **Do not relitigate an accepted ADR in code or
 PRs.** To change a decision, add a new ADR that supersedes it and mark the old one
 `Superseded by ADR-NNNN`.
