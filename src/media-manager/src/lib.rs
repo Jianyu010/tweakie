@@ -1,10 +1,14 @@
-//! L1 storage (spec §3, issue #50): conversation history and the in-memory evidence cache behind
-//! drill-down handles (#4). The history keeps no pixels (invariant 4); the evidence cache holds
-//! the full items — images included — for one session, never on disk. Settings live in the app
-//! today. [`api`] is the only public surface.
+//! L1 storage (spec §3, issues #4, #50, #193): the unified data boundary over ephemeral
+//! memory, the metadata store and the filesystem artifact root (RFC #198). The history keeps no
+//! pixels (invariant 4); the evidence cache holds the full items for one session, never on
+//! disk; ephemeral media stays in memory under a TTL/lease GC; only user-approved artifacts are
+//! written. [`api`] is the only public surface.
 
 pub mod api;
 
 mod evidence_cache;
 mod history;
+mod media;
 mod settings;
+#[cfg(test)]
+mod testutil;
