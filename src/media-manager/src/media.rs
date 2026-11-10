@@ -260,7 +260,11 @@ impl MediaManager {
                 )],
             );
         }
-        if let Err(error) = ensure_real_dir(&self.artifact_root) {
+        // The base first: a base created lazily was never canonicalized, so a symlink planted
+        // at it before the first write must be refused here, not resolved.
+        if let Err(error) =
+            ensure_real_dir(&self.base).and_then(|()| ensure_real_dir(&self.artifact_root))
+        {
             return (
                 None,
                 vec![Issue::new(
@@ -984,6 +988,31 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let outside = unique_temp_dir("media-manager-outside");
         symlink(&outside, dir.join("media")).expect("a planted symlink for the root");
+
+        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+
+        assert!(descriptor.is_none());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::Failed);
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "no artifact bytes landed in the linked directory"
+        );
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_base_is_refused_not_followed_on_the_artifact_path() {
+        use std::os::unix::fs::symlink;
+        let dir = unique_temp_dir("media-manager").join("base");
+        let outside = unique_temp_dir("media-manager-outside");
+        // The base does not exist at construction, so new() cannot canonicalize it; a symlink
+        // planted before the first artifact write must still be refused.
+        let mut manager = MediaManager::new(&dir);
+        symlink(&outside, &dir).expect("a planted symlink for the base");
 
         let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
 
