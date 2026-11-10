@@ -2,9 +2,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::Cancel;
-use contracts::{AttentionClip, Budget, Evidence, Issue, ToolManifest};
+use contracts::{AttentionClip, Budget, Evidence, Issue, MediaKind, MediaRef, ToolManifest};
 
 pub use media_manager::api::EvidenceCachePort;
+
+/// Where the Probe writes the pixels and clips behind an observation's `media` refs. The runtime
+/// injects the media manager (#193); the Probe only ever sees this trait, so the media store can
+/// land, change or crash independently of the capture path. Strictly ephemeral: nothing here is
+/// persisted (Invariants 4 & 6).
+pub trait MediaPort: Send + Sync {
+    /// Stores `bytes` as memory-resident media expiring after `ttl`; returns the handle the
+    /// observation carries plus any issues (over budget, denied, …). A failed put returns a ref
+    /// with empty `id`, never made-up data.
+    fn put_ephemeral(&self, kind: MediaKind, bytes: &[u8], ttl: Duration)
+    -> (MediaRef, Vec<Issue>);
+}
 
 /// Structured one-shot model calls (`inference`), for the model leaves.
 pub trait ModelPort: Send + Sync {

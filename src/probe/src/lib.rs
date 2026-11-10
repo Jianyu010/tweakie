@@ -12,8 +12,12 @@ pub mod api;
 
 mod assembler;
 mod attention;
+mod attention_extractor;
+mod connector;
+mod context_extractor;
 mod executor;
 mod plan;
 mod ports;
+mod server;
 mod strategist;
 mod v0;
