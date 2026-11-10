@@ -55,12 +55,14 @@ impl InFlight {
 #[derive(Debug, Clone)]
 pub enum Decision {
     /// Proceed with capture. Carries the minted observation id, the cancel token this
-    /// request's work must check, and the slot to settle when the capture finishes; a
-    /// cancelled capture reports `IssueKind::Cancelled`, never a stale answer.
+    /// request's work must check, the slot to settle when the capture finishes and the token
+    /// identity to pass to [`Connector::finish`]; a cancelled capture reports
+    /// `IssueKind::Cancelled`, never a stale answer.
     Capture {
         observation_id: ObservationId,
         cancel: Cancel,
         slot: Arc<InFlight>,
+        token_id: u64,
     },
     /// The same observation is being captured right now; wait on the slot for its result
     /// instead of re-capturing.
@@ -112,9 +114,11 @@ pub struct Connector {
     completed_order: VecDeque<ObservationId>,
     in_flight_observations: HashMap<ObservationId, Arc<InFlight>>,
     leases: HashMap<ProbeSessionId, SystemTime>,
-    /// Every live token for one request id: a retried request id must not orphan the retry's
-    /// token from a Cancel that names the id.
-    in_flight: HashMap<RequestId, (ProbeSessionId, Vec<Cancel>)>,
+    /// Every live token for one request id, each with its own identity: one Cancel names
+    /// them all, but `finish` removes only the token of the capture that actually finished,
+    /// so a concurrent capture sharing the request id is not orphaned from its Cancel.
+    in_flight: HashMap<RequestId, (ProbeSessionId, Vec<(u64, Cancel)>)>,
+    next_token: u64,
 }
 
 impl Connector {
@@ -171,11 +175,13 @@ impl Connector {
             None => self.last_admitted.push((request.trigger, now)),
         }
         let cancel = Cancel::default();
+        let token_id = self.next_token;
+        self.next_token += 1;
         self.in_flight
             .entry(request.request_id.clone())
             .or_insert_with(|| (request.session_id.clone(), Vec::new()))
             .1
-            .push(cancel.clone());
+            .push((token_id, cancel.clone()));
         let slot = Arc::new(InFlight::default());
         self.in_flight_observations
             .insert(observation_id.clone(), slot.clone());
@@ -183,12 +189,20 @@ impl Connector {
             observation_id,
             cancel,
             slot,
+            token_id,
         }
     }
 
-    /// Remove a finished request from the in-flight set without cancelling it.
-    pub fn finish(&mut self, request_id: &RequestId) {
-        self.in_flight.remove(request_id);
+    /// Remove the finished capture's token from the in-flight set without cancelling it.
+    /// Sibling captures under the same request id keep their tokens, so a later Cancel that
+    /// names the id still reaches them.
+    pub fn finish(&mut self, request_id: &RequestId, token_id: u64) {
+        if let Some((_, tokens)) = self.in_flight.get_mut(request_id) {
+            tokens.retain(|(id, _)| *id != token_id);
+            if tokens.is_empty() {
+                self.in_flight.remove(request_id);
+            }
+        }
     }
 
     /// Apply a cancel request; returns the request ids whose capture tokens were tripped.
@@ -203,7 +217,7 @@ impl Connector {
                 CancelTarget::All => true,
             };
             if hit {
-                for token in tokens {
+                for (_, token) in tokens {
                     token.cancel();
                 }
                 cancelled.push(id.clone());
@@ -539,12 +553,44 @@ mod tests {
     fn a_finished_request_leaves_the_in_flight_set() {
         let mut connector = Connector::new(DebounceRules::default());
         let request = observe(ProbeTrigger::Hotkey, "s", "r1");
-        assert!(matches!(
-            connector.admit(&request, t(1)),
-            Decision::Capture { .. }
-        ));
-        connector.finish(&request.request_id);
+        let Decision::Capture { token_id, .. } = connector.admit(&request, t(1)) else {
+            panic!();
+        };
+        connector.finish(&request.request_id, token_id);
         assert!(connector.cancel(&CancelTarget::All).is_empty());
+    }
+
+    #[test]
+    fn finishing_one_capture_keeps_a_sibling_sharing_the_request_id_cancellable() {
+        let mut connector = Connector::new(DebounceRules::default());
+        let mut first = observe(ProbeTrigger::Hotkey, "s", "shared");
+        first.occurred_at = t(1);
+        let Decision::Capture {
+            cancel: first_cancel,
+            token_id: first_token,
+            ..
+        } = connector.admit(&first, t(1))
+        else {
+            panic!();
+        };
+        // A retry under the same request id, but a new observation: a second capture.
+        let mut retry = first.clone();
+        retry.occurred_at = t(2);
+        let Decision::Capture {
+            cancel: retry_cancel,
+            ..
+        } = connector.admit(&retry, t(1))
+        else {
+            panic!();
+        };
+        connector.finish(&"shared".to_string(), first_token);
+        let cancelled = connector.cancel(&CancelTarget::Request("shared".into()));
+        assert_eq!(cancelled.len(), 1);
+        assert!(!first_cancel.is_cancelled(), "the finished capture is gone");
+        assert!(
+            retry_cancel.is_cancelled(),
+            "the sibling capture's token survived the other's finish"
+        );
     }
 
     #[test]

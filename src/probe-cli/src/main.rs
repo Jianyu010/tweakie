@@ -440,29 +440,53 @@ struct StoredMedia {
 }
 
 impl MemoryMedia {
-    /// Drop expired items, then the oldest until `incoming` fits the byte cap. Returns the
-    /// ids evicted.
-    fn evict_to_fit(&self, incoming: u64) -> Vec<String> {
+    /// One lock scope for the whole put: sweep expired items, evict the oldest until the
+    /// newcomer fits the cap, then insert. An item bigger than the cap alone is refused
+    /// (`stored == false`), never stored.
+    fn put(&self, id: String, bytes: &[u8], ttl: Duration, now: SystemTime) -> (Vec<Issue>, bool) {
         let mut items = self.items.lock().unwrap();
-        let now = SystemTime::now();
         items.retain(|_, item| item.expires_at > now);
+        if bytes.len() as u64 > self.cap_bytes {
+            return (
+                vec![Issue::new(
+                    IssueKind::OverBudget,
+                    format!(
+                        "refusing {} bytes: larger than the ephemeral cap of {} bytes",
+                        bytes.len(),
+                        self.cap_bytes
+                    ),
+                )],
+                false,
+            );
+        }
+        let mut issues = Vec::new();
         let mut total: u64 = items.values().map(|item| item.bytes.len() as u64).sum();
-        let mut evicted = Vec::new();
-        while total + incoming > self.cap_bytes {
+        while total + bytes.len() as u64 > self.cap_bytes {
             let oldest = items
                 .iter()
                 .min_by_key(|(_, item)| item.created_at)
                 .map(|(id, _)| id.clone());
             match oldest {
-                Some(id) => {
-                    let item = items.remove(&id).expect("the id came from the map");
+                Some(evicted) => {
+                    let item = items.remove(&evicted).expect("the id came from the map");
                     total -= item.bytes.len() as u64;
-                    evicted.push(id);
+                    issues.push(Issue::new(
+                        IssueKind::OverBudget,
+                        format!("evicted media {evicted} to stay within the ephemeral byte cap"),
+                    ));
                 }
                 None => break,
             }
         }
-        evicted
+        items.insert(
+            id,
+            StoredMedia {
+                bytes: bytes.to_vec(),
+                created_at: now,
+                expires_at: now + ttl,
+            },
+        );
+        (issues, true)
     }
 }
 
@@ -475,25 +499,8 @@ impl MediaPort for MemoryMedia {
     ) -> (MediaRef, Vec<Issue>) {
         let id = format!("mem-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let now = SystemTime::now();
-        let evicted = self.evict_to_fit(bytes.len() as u64);
-        self.items.lock().unwrap().insert(
-            id.clone(),
-            StoredMedia {
-                bytes: bytes.to_vec(),
-                created_at: now,
-                expires_at: now + ttl,
-            },
-        );
-        let issues = evicted
-            .iter()
-            .map(|id| {
-                Issue::new(
-                    IssueKind::OverBudget,
-                    format!("evicted media {id} to stay within the ephemeral byte cap"),
-                )
-            })
-            .collect();
-        (
+        let (issues, stored) = self.put(id.clone(), bytes, ttl, now);
+        let media_ref = if stored {
             MediaRef {
                 id,
                 kind,
@@ -505,9 +512,20 @@ impl MediaPort for MemoryMedia {
                 size_bytes: bytes.len() as u64,
                 created_at: now,
                 issues: vec![],
-            },
-            issues,
-        )
+            }
+        } else {
+            // A refused put returns a ref with an empty id, per the MediaPort contract.
+            MediaRef {
+                id: String::new(),
+                kind,
+                location: MediaLocation::Memory,
+                ttl: None,
+                size_bytes: 0,
+                created_at: now,
+                issues: vec![],
+            }
+        };
+        (media_ref, issues)
     }
 }
 
@@ -699,6 +717,24 @@ mod tests {
             issues.is_empty(),
             "TTL expiry is silent, not an over-budget note"
         );
+    }
+
+    #[test]
+    fn an_item_larger_than_the_cap_is_refused_not_stored() {
+        let media = MemoryMedia {
+            cap_bytes: 10,
+            ..MemoryMedia::default()
+        };
+        let (media_ref, issues) =
+            media.put_ephemeral(MediaKind::Screenshot, &[1u8; 11], Duration::from_secs(60));
+        assert!(media_ref.id.is_empty(), "a refused put returns an empty id");
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget),
+            "the refusal is a note: {issues:?}"
+        );
+        assert!(media.items.lock().unwrap().is_empty());
     }
 
     #[test]

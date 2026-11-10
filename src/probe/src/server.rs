@@ -102,21 +102,26 @@ impl EventLog {
         (missed, lost)
     }
 
-    fn high_water(&self) -> u64 {
-        self.next_cursor.saturating_sub(1)
+    /// The last cursor the log has assigned, or `None` while the log is empty. `None` is
+    /// distinct from cursor 0: with an empty log nothing has been delivered or replayed yet,
+    /// so the first published event (cursor 0) must not be dropped as a duplicate.
+    fn high_water(&self) -> Option<u64> {
+        self.next_cursor.checked_sub(1)
     }
 }
 
 /// One live subscription: events for one session and trigger set, pumped to its connection.
-/// `high_water` is the log's last cursor at registration; the pump drops anything at or below
-/// it because the replay already covered that range.
+/// The channel is bounded: a subscriber that stops reading is unregistered (its client can
+/// resubscribe from its last cursor) instead of growing the daemon's memory without limit.
+const SUBSCRIPTION_QUEUE: usize = 1024;
+
 struct Subscription {
     id: u64,
     owner: u64,
     session: ProbeSessionId,
     triggers: Vec<ProbeTrigger>,
     policy: PrivacyPolicy,
-    sender: mpsc::Sender<ObservationEvent>,
+    sender: mpsc::SyncSender<ObservationEvent>,
 }
 
 fn matches_filter(
@@ -166,6 +171,9 @@ pub struct ProbeDaemon<S: ProbeService> {
     subscriptions: Mutex<Vec<Subscription>>,
     next_subscription: Mutex<u64>,
     next_connection: AtomicU64,
+    /// Events buffered per live subscription before the subscriber is treated as stuck and
+    /// unregistered; small in tests.
+    subscription_queue: usize,
 }
 
 impl<S: ProbeService> ProbeDaemon<S> {
@@ -177,6 +185,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
             subscriptions: Mutex::new(Vec::new()),
             next_subscription: Mutex::new(0),
             next_connection: AtomicU64::new(0),
+            subscription_queue: SUBSCRIPTION_QUEUE,
         }
     }
 
@@ -273,6 +282,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
                 observation_id,
                 cancel,
                 slot: _,
+                token_id,
             } => {
                 let service = self.service.clone();
                 let high_cost = self
@@ -283,7 +293,10 @@ impl<S: ProbeService> ProbeDaemon<S> {
                 let captured = catch_unwind(AssertUnwindSafe(|| {
                     service.capture(&request, &observation_id, &cancel, high_cost)
                 }));
-                self.connector.lock().unwrap().finish(&request.request_id);
+                self.connector
+                    .lock()
+                    .unwrap()
+                    .finish(&request.request_id, token_id);
                 match captured {
                     Ok(mut response) => {
                         let finished_at = SystemTime::now();
@@ -378,7 +391,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
         request: SubscribeRequest,
         writer: Arc<Mutex<TcpStream>>,
     ) -> io::Result<()> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(self.subscription_queue);
         let policy = request.privacy_policy.clone();
         let (missed, subscription_id, high_water) = {
             let log = self.log.lock().unwrap();
@@ -414,15 +427,16 @@ impl<S: ProbeService> ProbeDaemon<S> {
         let pump_replay_done = replay_done.clone();
         std::thread::spawn(move || {
             pump_replay_done.wait();
-            let mut delivered = high_water;
+            let mut delivered: Option<u64> = high_water;
             while let Ok(event) = receiver.recv() {
-                if event.cursor <= delivered {
+                if delivered.is_some_and(|last| event.cursor <= last) {
                     continue;
                 }
-                delivered = event.cursor;
+                let cursor = event.cursor;
                 if write_frame(&pump_writer, &ProbeMessage::Observation(event)).is_err() {
                     break;
                 }
+                delivered = Some(cursor);
             }
             daemon
                 .subscriptions
@@ -453,20 +467,36 @@ impl<S: ProbeService> ProbeDaemon<S> {
         Ok(())
     }
 
-    /// Append to the log and fan out to every matching live subscription, honouring each
-    /// subscriber's own privacy policy.
+    /// Append to the log and fan out to every matching live subscription in one critical
+    /// section (log, then subscriptions — the order `handle_subscribe` uses), so the cursor
+    /// a subscriber sees never runs ahead of an earlier cursor it has not been sent yet.
+    /// A subscriber whose bounded queue is full or dead is unregistered: its client resubmits
+    /// with its last cursor instead of the daemon buffering without limit.
     fn publish(self: &Arc<Self>, event: ObservationEvent) {
-        let broadcast = {
+        let stale = {
             let mut log = self.log.lock().unwrap();
-            log.publish(event)
-        };
-        let subscriptions = self.subscriptions.lock().unwrap();
-        for sub in subscriptions.iter() {
-            if matches_filter(&broadcast, &sub.session, &sub.triggers) {
-                let _ = sub
-                    .sender
-                    .send(sanitize_event(broadcast.clone(), &sub.policy));
+            let broadcast = log.publish(event);
+            let subscriptions = self.subscriptions.lock().unwrap();
+            let mut stale = Vec::new();
+            for sub in subscriptions.iter() {
+                if matches_filter(&broadcast, &sub.session, &sub.triggers) {
+                    match sub
+                        .sender
+                        .try_send(sanitize_event(broadcast.clone(), &sub.policy))
+                    {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_))
+                        | Err(mpsc::TrySendError::Disconnected(_)) => stale.push(sub.id),
+                    }
+                }
             }
+            stale
+        };
+        if !stale.is_empty() {
+            self.subscriptions
+                .lock()
+                .unwrap()
+                .retain(|sub| !stale.contains(&sub.id));
         }
     }
 }
@@ -1231,6 +1261,129 @@ mod tests {
             daemon.subscriptions.lock().unwrap().is_empty(),
             "the abandoned subscription is unregistered without a matching event"
         );
+    }
+
+    #[test]
+    fn the_first_ever_observation_reaches_a_subscriber_that_joined_an_empty_log() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Hotkey);
+        let addr = start(service).0;
+        let mut subscriber = Client::connect(addr);
+        subscriber.send(&ProbeMessage::Subscribe(SubscribeRequest {
+            request_id: "sub".into(),
+            session_id: "s".into(),
+            resume_cursor: None,
+            triggers: vec![],
+            privacy_policy: PrivacyPolicy::default(),
+        }));
+
+        let mut publisher = Client::connect(addr);
+        publisher.send(&ProbeMessage::Observe(observe(
+            "s",
+            "o1",
+            ProbeTrigger::Hotkey,
+        )));
+        unwrap_observe(publisher.recv());
+        match subscriber.recv() {
+            ProbeMessage::Observation(event) => assert_eq!(event.cursor, 0),
+            other => panic!("expected the first observation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn concurrent_captures_stream_to_a_subscriber_in_cursor_order() {
+        let service = Arc::new(FakeService::new(|request, observation_id, _, _| {
+            sleep(Duration::from_millis(30));
+            ObserveResponse {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+                observation: ObservationEvent {
+                    cursor: 0,
+                    observation_id: observation_id.clone(),
+                    session_id: request.session_id.clone(),
+                    trigger: request.trigger,
+                    occurred_at: request.occurred_at,
+                    deadline: request.deadline,
+                    bundle: Default::default(),
+                    media: vec![],
+                    issues: vec![],
+                },
+                issues: vec![],
+            }
+        }));
+        let addr = start(service).0;
+        let mut subscriber = Client::connect(addr);
+        subscriber.send(&ProbeMessage::Subscribe(SubscribeRequest {
+            request_id: "sub".into(),
+            session_id: "s".into(),
+            resume_cursor: None,
+            triggers: vec![],
+            privacy_policy: PrivacyPolicy::default(),
+        }));
+
+        // Two observes race through capture on separate threads.
+        let mut first = Client::connect(addr);
+        let mut second = Client::connect(addr);
+        first.send(&ProbeMessage::Observe(observe(
+            "s",
+            "a",
+            ProbeTrigger::Hotkey,
+        )));
+        second.send(&ProbeMessage::Observe(observe_at(
+            "s",
+            "b",
+            ProbeTrigger::Hotkey,
+            1_001,
+        )));
+        unwrap_observe(first.recv());
+        unwrap_observe(second.recv());
+
+        let mut cursors = Vec::new();
+        for _ in 0..2 {
+            match subscriber.recv() {
+                ProbeMessage::Observation(event) => cursors.push(event.cursor),
+                other => panic!("expected an observation, got {other:?}"),
+            }
+        }
+        assert_eq!(cursors, vec![0, 1], "cursors arrive in assignment order");
+    }
+
+    #[test]
+    fn a_subscriber_that_stops_reading_is_unregistered_once_its_queue_fills() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Hotkey);
+        // A tiny queue so a handful of buffered events mark the subscriber as stuck; the
+        // pump blocks on the unread socket long before the queue can drain.
+        let mut daemon = ProbeDaemon::new(service, DebounceRules::default());
+        daemon.subscription_queue = 2;
+        let daemon = Arc::new(daemon);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let running = daemon.clone();
+        std::thread::spawn(move || running.run(listener));
+
+        let subscriber = Client::connect(addr);
+        subscriber.send(&ProbeMessage::Subscribe(SubscribeRequest {
+            request_id: "sub".into(),
+            session_id: "s".into(),
+            resume_cursor: None,
+            triggers: vec![],
+            privacy_policy: PrivacyPolicy::default(),
+        }));
+        // Never read from the subscriber: its socket buffer fills, the pump blocks mid-write,
+        // the queue fills, and publish unregisters the subscription.
+        let mut publisher = Client::connect(addr);
+        for n in 0..3_000 {
+            publisher.send(&ProbeMessage::Observe(observe_at(
+                "s",
+                &format!("o{n}"),
+                ProbeTrigger::Hotkey,
+                1_000 + n as u64,
+            )));
+            unwrap_observe(publisher.recv());
+            if daemon.subscriptions.lock().unwrap().is_empty() {
+                return;
+            }
+        }
+        panic!("the stuck subscriber was never unregistered");
     }
 
     #[test]
