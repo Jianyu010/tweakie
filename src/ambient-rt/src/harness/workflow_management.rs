@@ -26,7 +26,7 @@ use contracts::{
     ObservationEvent, PresentationCommand, RouteDecision, ThemeSessionId,
 };
 use media_manager::api::{CapturePolicy, Conversation, ConversationTurn};
-use rules::RuleSet;
+use rules::{ActivationResponse, RuleSet};
 
 use crate::core::{Core, CoreDecision};
 use crate::harness::context_engine::ContextEngine;
@@ -42,6 +42,10 @@ use crate::worker_router::{TaskExecutor, TaskReport, WorkerRouter};
 pub struct FrozenScene {
     pub bundle: ContextBundle,
     pub media: Vec<MediaRef>,
+    /// The stable app id the scene belongs to, when the capture identifies it. This is the
+    /// only value that may feed the metadata privacy gate's `frontmost_app`: a provenance
+    /// source is a display label, not a stable id (F10).
+    pub frontmost_app: Option<String>,
 }
 
 /// Captures the original scene. Implemented by the runtime wiring against the probe's
@@ -85,6 +89,15 @@ pub struct FlowOutcome {
 pub struct AmbientTask {
     pub event: ObservationEvent,
     pub budget: Budget,
+}
+
+/// What an ambient analysis hands back to the flow: the result to present, plus the tokens
+/// the one-shot call actually spent, so the session is charged real usage rather than the
+/// cap it was allowed (F14).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AmbientAnalysis {
+    pub result: AnalysisResult,
+    pub tokens_spent: u64,
 }
 
 /// Orchestrates both flows over the ports. Owns the gate, the routers the flows sequence
@@ -145,7 +158,7 @@ impl WorkflowManagement {
     ///
     /// The pool's executor type is the caller's: the runtime builds it over the real
     /// one-shot port, tests build it over fakes — this function only sequences and collects.
-    pub fn ambient_analysis<E: TaskExecutor<Output = AnalysisResult>>(
+    pub fn ambient_analysis<E: TaskExecutor<Output = AmbientAnalysis>>(
         &mut self,
         worker: &mut WorkerRouter<E>,
         event: &ObservationEvent,
@@ -154,10 +167,23 @@ impl WorkflowManagement {
     ) -> FlowOutcome {
         let mut outcome = FlowOutcome::default();
 
-        // Gate first, without a theme: noise never touches the router, so a mouse move or a
-        // typing burst cannot create a session. The budget is capped against the resolved
-        // theme once the trigger proves worth a look.
-        let core = self.core.evaluate(event, None, now);
+        // For a strong trigger the theme scopes the Core's fingerprint (F13), so it is
+        // resolved before the gate; noise and typing still never touch the router, so they
+        // cannot create a session. (Only when ambient capture is on can a strong trigger
+        // reach the gate at all.)
+        let strong = self.rules.privacy.ambient_capture_enabled
+            && matches!(
+                self.rules.activation.response_for(event.trigger),
+                Some(ActivationResponse::StrongTrigger)
+            );
+        let mut theme = None;
+        if strong {
+            let (resolved, route_issues) = self.resolve_theme(event, now);
+            theme = resolved;
+            outcome.issues.extend(route_issues);
+        }
+
+        let core = self.core.evaluate(event, theme.as_ref(), now);
         outcome.decision = core.decision.clone();
         outcome.issues.extend(core.issues);
         if matches!(
@@ -167,17 +193,20 @@ impl WorkflowManagement {
             return outcome;
         }
 
-        let (theme, route_issues) = self.resolve_theme(event, now);
-        outcome.issues.extend(route_issues);
-
         if core.decision == CoreDecision::SessionOnly {
             // Typing-level interest: touch the session, record the transition, stop.
+            if theme.is_none() {
+                let (resolved, route_issues) = self.resolve_theme(event, now);
+                theme = resolved;
+                outcome.issues.extend(route_issues);
+            }
             if let Some(theme) = &theme {
                 outcome.issues.extend(self.record_metadata(
                     MetadataKind::SessionTransition,
                     theme.0.clone(),
                     now,
-                    frontmost_app(&event.bundle),
+                    // The bundle carries display labels, not a stable app id (F10).
+                    None,
                     serde_json::json!({"transition": "touched", "trigger": format!("{:?}", event.trigger)}),
                 ));
             }
@@ -193,14 +222,15 @@ impl WorkflowManagement {
         };
         let (budget, budget_issues) = self.core.cap_analysis_budget(theme.as_ref(), budget);
         outcome.issues.extend(budget_issues);
+        // The reported decision carries the capped budget, not the gate's uncapped one (F12).
+        outcome.decision = CoreDecision::Analyze {
+            fingerprint: fingerprint.clone(),
+            budget,
+        };
 
         // A session over budget degrades here: the observation is recorded, the lanes see
         // nothing.
         if budget.tokens == Some(0) {
-            outcome.decision = CoreDecision::Analyze {
-                fingerprint: fingerprint.clone(),
-                budget,
-            };
             outcome.issues.extend(self.record_observation(
                 event,
                 theme.as_ref(),
@@ -241,10 +271,11 @@ impl WorkflowManagement {
         loop {
             match worker.wait_result() {
                 Some(TaskReport::Completed(done)) if done.task_id == task_id => {
-                    let tokens = budget.tokens.unwrap_or(0);
+                    // The session is charged what the call actually spent, not the cap (F14).
+                    let tokens = done.output.tokens_spent;
                     self.core.record_spend(&theme, tokens);
                     outcome.tokens_spent = tokens;
-                    let rendered = self.arbiter.submit(now_ms, done.output, None);
+                    let rendered = self.arbiter.submit(now_ms, done.output.result, None);
                     outcome.commands.extend(rendered.commands);
                     outcome.issues.extend(rendered.issues);
                     outcome.issues.extend(self.record_observation(
@@ -259,15 +290,15 @@ impl WorkflowManagement {
                 Some(TaskReport::Completed(other)) => {
                     // Another theme's analysis finished while we waited: present it and put
                     // it on record rather than silently losing it.
-                    let rendered = self.arbiter.submit(now_ms, other.output, None);
+                    let rendered = self.arbiter.submit(now_ms, other.output.result, None);
                     outcome.commands.extend(rendered.commands);
                     outcome.issues.extend(rendered.issues);
                     outcome.issues.extend(self.record_metadata(
                         MetadataKind::Observation,
                         other.theme.0.clone(),
                         now,
-                        // The other task's event is not in hand here; the app is genuinely
-                        // unknown, so no deny list is submitted with it (F5).
+                        // The other task's stable app id is not in hand; the store's
+                        // fail-closed gate decides (F10).
                         None,
                         serde_json::json!({
                             "kind": "ambient-analysis",
@@ -322,7 +353,7 @@ impl WorkflowManagement {
                 FrozenScene::default()
             }
         };
-        let frontmost = frontmost_app(&scene.bundle);
+        let frontmost = scene.frontmost_app.clone();
         // Only now may the chatbox take focus.
         self.focus.take_focus();
 
@@ -424,7 +455,8 @@ impl WorkflowManagement {
             MetadataKind::Observation,
             theme.map_or_else(|| event.session_id.clone(), |t| t.0.clone()),
             now,
-            frontmost_app(&event.bundle),
+            // An observation bundle carries display labels, not a stable app id (F10).
+            None,
             serde_json::json!({
                 "trigger": format!("{:?}", event.trigger),
                 "observation_id": event.observation_id,
@@ -436,8 +468,10 @@ impl WorkflowManagement {
     }
 
     /// Append one record through the metadata port under a fresh id, with the rules' privacy
-    /// policy — the data owner applies the gate. `frontmost_app` names the app the record is
-    /// about, when the bundle identifies one.
+    /// policy — the data owner applies the gate. `frontmost_app` must be a *stable app id*
+    /// (never a provenance source, which is a display label): when it is unknown, the deny
+    /// list stays and the store fails closed, so a denied app's records are never persisted
+    /// (F10).
     fn record_metadata(
         &mut self,
         kind: MetadataKind,
@@ -454,30 +488,13 @@ impl WorkflowManagement {
             recorded_at: now,
             payload,
         };
-        // F5: the store fails closed — an unidentified frontmost app is denied whenever a
-        // deny list exists. The harness must not submit "unknown app + deny list", which
-        // would silently drop every sensitive record; it omits the deny list when the app
-        // is genuinely unknown (and names the app, so the gate applies, when it is known).
-        let denied_apps: &[String] = match &frontmost_app {
-            Some(_) => &self.rules.privacy.denied_apps,
-            None => &[],
-        };
         let policy = CapturePolicy {
             paused: false,
-            denied_apps,
+            denied_apps: &self.rules.privacy.denied_apps,
             frontmost_app: frontmost_app.as_deref(),
         };
         self.metadata.append(record, policy)
     }
-}
-
-/// The app the bundle identifies as the source of its first provenance-tagged item — the
-/// best stand-in for the frontmost app the record is about.
-fn frontmost_app(bundle: &ContextBundle) -> Option<String> {
-    bundle
-        .evidence
-        .iter()
-        .find_map(|item| item.provenance.source.clone())
 }
 
 /// The id of the most recently created session: the router mints `theme-N` in order, so the
@@ -499,7 +516,7 @@ fn newest_session(router: &ThemeRouter) -> Option<ThemeSessionId> {
 mod tests {
     use super::*;
     use crate::core::Core;
-    use crate::model_router::AgentReply;
+    use crate::model_router::{AgentReply, OneShotAnswer};
     use crate::theme_router::AmbiguityResolver;
     use contracts::{
         Budget, Evidence, EvidenceContent, EvidenceHandle, OutputGrade, Provenance, Redaction,
@@ -605,10 +622,14 @@ mod tests {
             _images: &[Vec<u8>],
             budget: Budget,
             _cancel: &Cancel,
-        ) -> Result<serde_json::Value, Issue> {
+        ) -> Result<OneShotAnswer, Issue> {
             self.log
                 .push(format!("one-shot:{}", budget.tokens.unwrap_or(0)));
-            Ok(self.answer.clone())
+            Ok(OneShotAnswer {
+                value: self.answer.clone(),
+                input_tokens: 8,
+                output_tokens: 4,
+            })
         }
     }
 
@@ -644,7 +665,7 @@ mod tests {
     }
 
     impl TaskExecutor for AnalyzingExecutor {
-        type Output = AnalysisResult;
+        type Output = AmbientAnalysis;
 
         fn run(
             &mut self,
@@ -659,7 +680,10 @@ mod tests {
                 self.log.push("side");
                 let mut result = AnalysisResult::of("ambient", OutputGrade::Bubble);
                 result.text = Some("side verdict".into());
-                return Ok(result);
+                return Ok(AmbientAnalysis {
+                    result,
+                    tokens_spent: 0,
+                });
             }
             self.log.push("execute");
             // The payload carries the observation plus the budget the Core fitted; the
@@ -670,13 +694,10 @@ mod tests {
                     "ambient-analysis: the task payload did not parse",
                 ));
             };
-            let mut plan = self.router.plan(
-                &ModelTask::Ambient { event: task.event },
-                Some(&spec.theme),
-                0,
-            );
+            let plan = self
+                .router
+                .plan_ambient_with_budget(&task.event, task.budget);
             assert_eq!(plan.kind, contracts::ModelRouteKind::OneShotModel);
-            plan.budget = task.budget;
             let run = self.router.run(
                 &plan,
                 &*self.one_shot,
@@ -694,7 +715,10 @@ mod tests {
             };
             let mut result = AnalysisResult::of("ambient", grade);
             result.text = Some(verdict);
-            Ok(result)
+            Ok(AmbientAnalysis {
+                result,
+                tokens_spent: run.tokens_spent,
+            })
         }
     }
 
@@ -803,6 +827,7 @@ mod tests {
                         return_tail: None,
                     },
                     media: vec![],
+                    frontmost_app: None,
                 },
             }),
             Arc::new(FakeFocus { log: log.clone() }),
@@ -900,8 +925,9 @@ mod tests {
             vec!["execute", "one-shot:2048", "metadata:md-1"]
         );
         // The pool's executor ran the real ModelRouter against the fake one-shot port: the
-        // lane was the one-shot model, the budget the rules' ceiling.
-        assert_eq!(outcome.tokens_spent, 2048);
+        // lane was the one-shot model with the rules' ceiling as its budget cap, and the
+        // session is charged the usage the port reported (F14), not the cap.
+        assert_eq!(outcome.tokens_spent, 12);
         // The arbiter rendered the AnalysisResult the executor built from the model answer.
         assert_eq!(outcome.commands.len(), 1);
         assert!(outcome.issues.is_empty());
@@ -911,7 +937,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].kind, MetadataKind::Observation);
         assert_eq!(records[0].payload["trigger"], "SelectionStable");
-        assert_eq!(records[0].payload["tokens"], 2048);
+        assert_eq!(records[0].payload["tokens"], 12);
         assert!(matches!(records[0].session_id.as_str(), s if s.starts_with("theme-")));
         pool.shutdown();
     }
@@ -1118,7 +1144,9 @@ mod tests {
             .workflow
             .ambient_analysis(&mut pool, &event, SystemTime::UNIX_EPOCH, 0);
 
-        assert_eq!(outcome.tokens_spent, headroom);
+        // The narrowed cap is what reaches the port (F3); the session is charged the usage
+        // the port reported, not the cap (F14).
+        assert_eq!(outcome.tokens_spent, 12);
         assert_eq!(
             h.log.calls(),
             vec![
@@ -1129,8 +1157,8 @@ mod tests {
         );
         assert_eq!(
             h.workflow.core.session_spent(&theme),
-            rules().budgets.session_token_budget,
-            "the recorded spend matches what the session was allowed"
+            rules().budgets.session_token_budget - headroom + 12,
+            "the recorded spend is the actual usage under the narrowed cap"
         );
         pool.shutdown();
     }
@@ -1156,10 +1184,12 @@ mod tests {
     }
 
     #[test]
-    fn the_metadata_policy_names_the_app_or_omits_the_deny_list() {
-        // F5: with a deny list configured, a record about a known app names it (so the store's
-        // gate applies); a record about an unknown app submits no deny list, so the store's
-        // fail-closed-on-unknown rule cannot silently drop everything.
+    fn the_metadata_policy_fails_closed_without_a_stable_app_id() {
+        // F10: the privacy gate matches stable app ids, never provenance display labels. An
+        // ambient observation has no stable id at hand, so its record is submitted with the
+        // deny list and no frontmost app — the store fails closed and drops it when a deny
+        // list exists. The explicit flow carries the scene's stable id, so the gate can
+        // apply it.
         let mut h = harness(serde_json::json!({"verdict": "quiet"}));
         h.workflow.rules.privacy.denied_apps = vec!["SecretApp".into()];
         let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
@@ -1170,36 +1200,31 @@ mod tests {
             SystemTime::UNIX_EPOCH,
             0,
         );
-        let known = h.log.policies()[0].clone();
-        assert_eq!(known.denied_apps, vec!["SecretApp".to_string()]);
-        assert_eq!(known.frontmost_app.as_deref(), Some("Safari"));
+        let ambient = h.log.policies()[0].clone();
+        assert_eq!(ambient.denied_apps, vec!["SecretApp".to_string()]);
+        assert_eq!(
+            ambient.frontmost_app, None,
+            "no stable id on the observation"
+        );
 
-        // The scene's bundle identifies no app: the policy carries no deny list.
-        let scene_without_source = FrozenScene {
-            bundle: ContextBundle {
-                evidence: vec![Evidence {
-                    provenance: Provenance {
-                        source: None,
-                        ..text_item("h-x", "scene").provenance
-                    },
-                    ..text_item("h-x", "scene")
-                }],
-                return_tail: None,
-            },
-            media: vec![],
-        };
+        // The frozen scene knows the stable app id: the policy names it and keeps the deny
+        // list, so the store admits the record for an allowed app.
         h.workflow.scene = Arc::new(FakeScene {
             log: h.log.clone(),
-            scene: scene_without_source,
+            scene: FrozenScene {
+                bundle: ContextBundle {
+                    evidence: vec![text_item("h-x", "scene")],
+                    return_tail: None,
+                },
+                media: vec![],
+                frontmost_app: Some("com.apple.Safari".into()),
+            },
         });
         h.workflow
             .explicit_ask("anything", None, Vec::new(), SystemTime::UNIX_EPOCH);
-        let unknown = h.log.policies()[1].clone();
-        assert!(
-            unknown.denied_apps.is_empty(),
-            "no deny list without an app identity"
-        );
-        assert_eq!(unknown.frontmost_app, None);
+        let explicit = h.log.policies()[1].clone();
+        assert_eq!(explicit.denied_apps, vec!["SecretApp".to_string()]);
+        assert_eq!(explicit.frontmost_app.as_deref(), Some("com.apple.Safari"));
         pool.shutdown();
     }
 
@@ -1240,7 +1265,7 @@ mod tests {
             "commands: {:?}",
             outcome.commands
         );
-        assert_eq!(outcome.tokens_spent, 2048);
+        assert_eq!(outcome.tokens_spent, 12);
         // Both observations are on record: the side one first, the flow's second.
         let records = h.log.metadata();
         assert_eq!(records.len(), 2);

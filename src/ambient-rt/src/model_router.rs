@@ -22,6 +22,16 @@ use rules::RuleSet;
 
 use crate::harness::context_engine::ContextEngine;
 
+/// The one-shot lane's answer: the structured value plus the usage the call actually
+/// reported, so the caller accounts real spend against the session ceiling instead of the
+/// cap it allowed (F14).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OneShotAnswer {
+    pub value: serde_json::Value,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 /// The one-shot lane's seam: a structured small-model call (implemented by `inference` in a
 /// later wave). `images` are JPEGs; the budget caps time and tokens; a pre-set `cancel` must
 /// stop the call before it starts.
@@ -32,7 +42,7 @@ pub trait OneShotModelPort: Send + Sync {
         images: &[Vec<u8>],
         budget: Budget,
         cancel: &Cancel,
-    ) -> Result<serde_json::Value, Issue>;
+    ) -> Result<OneShotAnswer, Issue>;
 }
 
 /// What an agent session answered: the collected text plus its reported usage.
@@ -161,10 +171,10 @@ impl ModelRouter {
         match plan.kind {
             ModelRouteKind::OneShotModel => {
                 match one_shot.infer(&plan.prompt, &plan.images, plan.budget, cancel) {
-                    Ok(value) => ModelRun {
+                    Ok(answer) => ModelRun {
                         kind: plan.kind,
-                        tokens_spent: plan.budget.tokens.unwrap_or(0),
-                        value: Some(value),
+                        tokens_spent: answer.input_tokens + answer.output_tokens,
+                        value: Some(answer.value),
                         issues: plan.issues.clone(),
                         ..ModelRun::default()
                     },
@@ -202,7 +212,7 @@ impl ModelRouter {
         theme: Option<&ThemeSessionId>,
         spent: u64,
     ) -> LanePlan {
-        let (tokens, mut issues) = self.fit_oneshot(theme, spent);
+        let (tokens, issues) = self.fit_oneshot(theme, spent);
         let budget = Budget {
             time: Some(Duration::from_secs(
                 self.rules.budgets.oneshot_model_time_secs,
@@ -211,13 +221,23 @@ impl ModelRouter {
             cost_micro_usd: None,
             actions: Some(0),
         };
+        let mut plan = self.plan_ambient_with_budget(event, budget);
+        plan.issues = [issues, plan.issues].concat();
+        plan
+    }
+
+    /// Plan an ambient one-shot against a budget the caller already fitted — the Core's
+    /// narrowed analysis budget riding a worker task. The prompt and images are assembled to
+    /// *this* budget, so the fit and the spend ceiling cannot diverge (F11).
+    pub fn plan_ambient_with_budget(&self, event: &ObservationEvent, budget: Budget) -> LanePlan {
+        let mut issues = Vec::new();
         let mut prompt = format!(
             "Tweakie ambient observation ({:?}). Judge quietly whether this deserves the \
              user's attention; answer with a short JSON object.\n\n",
             event.trigger
         );
         let mut images = Vec::new();
-        if tokens > 0 {
+        if budget.tokens != Some(0) {
             // Untrusted screen/page text goes through the Context Engine like every other
             // lane: ranked, deduplicated, fenced as data and fitted to the one-shot budget,
             // so a page can never inject instructions and the prompt cannot exceed the
@@ -342,12 +362,16 @@ mod tests {
             _images: &[Vec<u8>],
             budget: Budget,
             _cancel: &Cancel,
-        ) -> Result<serde_json::Value, Issue> {
+        ) -> Result<OneShotAnswer, Issue> {
             self.calls
                 .lock()
                 .unwrap()
                 .push((prompt.to_owned(), budget.tokens.unwrap_or(0)));
-            Ok(serde_json::json!({"verdict": "quiet"}))
+            Ok(OneShotAnswer {
+                value: serde_json::json!({"verdict": "quiet"}),
+                input_tokens: 8,
+                output_tokens: 4,
+            })
         }
     }
 
@@ -476,7 +500,10 @@ mod tests {
         let run = router.run(&plan, &one_shot, &agent, &Cancel::default());
         assert_eq!(run.kind, ModelRouteKind::OneShotModel);
         assert_eq!(run.value, Some(serde_json::json!({"verdict": "quiet"})));
-        assert_eq!(run.tokens_spent, 2048);
+        assert_eq!(
+            run.tokens_spent, 12,
+            "the run reports the port's actual usage"
+        );
         assert_eq!(one_shot.calls.lock().unwrap().len(), 1);
         assert!(agent.calls.lock().unwrap().is_empty());
     }
@@ -624,7 +651,7 @@ mod tests {
                 _images: &[Vec<u8>],
                 _budget: Budget,
                 _cancel: &Cancel,
-            ) -> Result<serde_json::Value, Issue> {
+            ) -> Result<OneShotAnswer, Issue> {
                 Err(Issue::new(IssueKind::Failed, "the small model is down"))
             }
         }
