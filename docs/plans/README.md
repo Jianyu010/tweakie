@@ -4,3 +4,8 @@
 
 One file per plan: `YYYY-MM-DD-<slug>.md`. A plan turns a spec in `docs/specs/` into ordered,
 checkable steps. Mark steps done as they land; link the PRs.
+
+| Plan | Spec | Summary |
+|---|---|---|
+| [2026-10-26-milestones.md](2026-10-26-milestones.md) | [2026-10-22-layered-architecture.md](../specs/2026-10-22-layered-architecture.md) | Weekly milestones M1–M5: Observer (Attention, Grabber, Assembler) and Commander (Dispatch, Engines). |
+| [2026-11-11-desktop-companion-ui-shell.md](2026-11-11-desktop-companion-ui-shell.md) | [2026-11-11-desktop-companion-ui-shell.md](../specs/2026-11-11-desktop-companion-ui-shell.md) | Three-slice implementation plan for Stream 2 (#206): multi-window `AttentionWorkingSet` runtime and non-activating UI shell. |

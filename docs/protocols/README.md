@@ -27,6 +27,7 @@ stated so readers know what applies today and what is targeted.
 | [Code placement](code-placement.md) | Deciding where a new responsibility, sensor, engine, router or type belongs |
 | [Code quality](code-quality.md) | Rust 2024 edition, contract discipline, unbuilt facades and replacement guarantees |
 | [Layered architecture spec](../specs/2026-10-22-layered-architecture.md) | Target component design, workflows and Hunter/Tweaker/Runtime interactions |
+| [Desktop Companion UI Shell spec](../specs/2026-11-11-desktop-companion-ui-shell.md) | Non-activating companion surfaces (`avatar`, `bubble`, `highlight`, `panel`) and model-free multi-window `AttentionWorkingSet` |
 
 [Procedures](../procedures/README.md) describe how to work, propose changes and maintain hygiene.
 [ADRs](../adr/README.md) retain decision rationale; accepted decisions must also

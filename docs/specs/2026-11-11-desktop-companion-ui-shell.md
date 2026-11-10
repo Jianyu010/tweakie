@@ -1,0 +1,230 @@
+# Desktop Companion UI Shell & Model-Free Multi-Window Attention Runtime
+
+- Status: Proposed (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198))
+- Date: 2026-11-11
+- Plan: [2026-11-11-desktop-companion-ui-shell.md](../plans/2026-11-11-desktop-companion-ui-shell.md)
+- Related: [2026-10-22-layered-architecture.md](2026-10-22-layered-architecture.md), [invariants-and-privacy.md](../protocols/invariants-and-privacy.md)
+
+This specification defines the architecture, mathematical model, and boundary contracts for
+**Stream 2: Desktop Companion UI Shell** (`Avatar`, `Bubble`, `Read-Only Highlight Overlay`, and
+`Raised Chatbox`) together with the **model-free multi-window attention runtime** in `ambient-rt`
+that guarantees zero focus stealing across both OS input focus and human visual attention.
+
+---
+
+## 1. Problem Statement: Dual Focus Preservation
+
+"Never stealing focus" on a desktop companion has two distinct dimensions:
+
+1. **OS Input Focus & Z-Order Preservation (Mechanical):**
+   Showing, moving, or interacting with ambient surfaces (`avatar`, `bubble`, `highlight`) must
+   never steal keyboard focus (`keyWindow` / `foregroundWindow`), interrupt an active IME
+   composition window, or alter the Z-order stacking of the user's open windows.
+2. **Visual & Cognitive Attention Preservation (Multi-Window Working Set):**
+   User attention is rarely confined to the single topmost OS window (`focused_window`). In daily
+   workflows, attention spans:
+   - **Parallel / Split-Screen Windows (Spatial Co-presence):** Side-by-side windows (e.g., a
+     reference PDF or video on the left and an active IDE on the right) or hover-scrolling an
+     unfocused window while typing in another.
+   - **High-Frequency Switching Sets (Temporal Ping-Pong):** Rapidly cycling across 2–4 windows
+     (`IDE` ↔ `Terminal` ↔ `Browser`) to compare outputs.
+
+If `BehaviorEngine` and `PresentationArbiter` only inspect the single topmost `focused_window`:
+- Docking to the left edge of a right-half IDE wedges the avatar and bubble directly over the center
+  of the left-half reference window;
+- Rapid `Cmd+Tab` / `Alt+Tab` switching causes the avatar to leap back and forth across the screen
+  (peripheral motion is the strongest visual attention hijacker);
+- Switching keyboard focus from a reference window to an editor immediately wipes an active
+  `ShowHighlight` on the reference window (`scene_changed`).
+
+---
+
+## 2. Architecture & Data Flow Diagrams
+
+### 2.1 End-to-End Architecture & Data Flow
+
+```mermaid
+flowchart TD
+    subgraph L1["L1 Foundation: driver (macOS / Windows)"]
+        Cursor["OsDriver::cursor()"]
+        VisWin["OsDriver::visible_windows() (Z-order, ScreenRect, App ID, policy-filtered)"]
+        InputTap["OsDriver::watch_input() (Click, Scroll / HoverScroll)"]
+    end
+
+    subgraph L2["L2 Capabilities: recorder"]
+        EventTrack["Rolling Event Track (FocusChanged, Click, Scroll, SelectionChanged)"]
+    end
+
+    subgraph L4["L4 Runtime: ambient-rt (Model-Free Persistence Runtime)"]
+        AWS["AttentionWorkingSet: AttentionScore(w, t) Spatial + Temporal Decay"]
+        BE["BehaviorEngine: Union Outer-Perimeter Docking + Viewport Avoidance + Ping-Pong Hysteresis"]
+        PA["PresentationArbiter: Working-Set Highlight Retention + Flow-State Bubble Deferral"]
+    end
+
+    subgraph L5["L5 UI Shell: src/ui (Three Non-Activating Surfaces + Raised Chatbox)"]
+        Disp["Companion Coordinator & DPI Mapper (companion.rs)"]
+        W_Avatar["WebviewWindow: avatar (48x48, Non-Activating, Inline SVG State Machine)"]
+        W_Bubble["WebviewWindow: bubble (280x120 On-Demand, TTL Bar, Dismiss / Snooze 5m / Expand)"]
+        W_Highlight["WebviewWindow: highlight (On-Demand Bounded Rect, 100% Click-Through)"]
+        W_Panel["WebviewWindow: panel (Raised Chatbox, Pre-UI Freeze Capture)"]
+    end
+
+    Cursor --> AWS
+    VisWin --> AWS
+    InputTap --> EventTrack
+    EventTrack --> AWS
+
+    AWS -->|"WorkingSet (Protected Viewports, Primary/Union Target, Ping-Pong Lock)"| BE
+    AWS -->|"Active Working-Set Scenes + Cognitive Flow State"| PA
+
+    BE -->|"PresentationCommand::AvatarMove"| Disp
+    PA -->|"PresentationCommand::AvatarAnimate"| Disp
+    PA -->|"PresentationCommand::ShowBubble"| Disp
+    PA -->|"PresentationCommand::{ShowHighlight, ClearHighlight}"| Disp
+    PA -->|"PresentationCommand::{RaiseChatbox, DismissChatbox}"| Disp
+
+    Disp -->|"set_position + avatar-state"| W_Avatar
+    Disp -->|"position near avatar + bubble-state"| W_Bubble
+    Disp -->|"bounded rect + set_ignore_cursor_events(true)"| W_Highlight
+    Disp -->|"pre-UI snapshot + panel-opened (with bubble context)"| W_Panel
+
+    W_Bubble -->|"companion_bubble_action (dismiss | snooze | expand)"| Disp
+    W_Avatar -->|"companion_avatar_click"| Disp
+```
+
+### 2.2 Multi-Window Split-Screen Avoidance & Ping-Pong Hysteresis
+
+```mermaid
+flowchart LR
+    subgraph Bad["Naive Single-Window Docking (Broken in Split-Screen)"]
+        direction LR
+        L1_Win["Left Window: Reference PDF (Unfocused, Watched)"]
+        Seam["❌ Avatar/Bubble docks to Right Window's Left Edge (Covers PDF!)"]
+        R1_Win["Right Window: IDE (Focused)"]
+        L1_Win --- Seam --- R1_Win
+    end
+
+    subgraph Good["Working-Set Union Outer-Perimeter Docking (Plan A)"]
+        direction LR
+        L2_Win["Left Window: PDF (In WorkingSet → Protected Viewport)"]
+        R2_Win["Right Window: IDE (In WorkingSet → Protected Viewport)"]
+        Outer["✅ Avatar docks to Union Outer Perimeter / Safe Corner (Zero Occlusion)"]
+        L2_Win --- R2_Win --- Outer
+    end
+```
+
+### 2.3 Bubble / Avatar → Raised Chatbox Pre-UI Capture Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Bubble as WebviewWindow (bubble / avatar)
+    participant UI as src/ui Coordinator
+    participant Rec as L2 Recorder & L2 Protocols
+    participant Arb as L4 PresentationArbiter
+    participant Panel as WebviewWindow (panel / RaisedChatbox)
+
+    User->>Bubble: Click "Expand" on Bubble (or click Avatar)
+    Bubble->>UI: invoke("companion_bubble_action", { action: "expand" })
+    Note over UI,Bubble: Invariant 5 & 6: Hide transient bubble/highlight before capture
+    UI->>Bubble: bubble.hide() & highlight.hide()
+    UI->>Rec: recorder.snapshot(ATTENTION_WINDOW) + capture_context(driver)
+    Rec-->>UI: Frozen AttentionClip + ContextPacket (User's original scene)
+    UI->>UI: Session::reset_with_clip(context, clip) + attach Bubble conclusion/prefill
+    UI->>Arb: submit(now_ms, result, Some(OutputGrade::RaisedChatbox))
+    Arb-->>UI: PresentationCommand::RaiseChatbox { question }
+    UI->>Panel: show_panel() + emit("panel-opened", prefill) + set_focus()
+```
+
+### 2.4 Avatar Animation State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: Companion enabled
+    Idle --> Moving: AvatarMove command
+    Moving --> Idle: Move settled (transition end)
+    Idle --> Typing: TypingStart / typing accompaniment
+    Typing --> Idle: Typing quiet window elapsed
+    Idle --> Curious: AvatarAnimate("curious" | "glance")
+    Curious --> Idle: duration_ms elapsed
+    Idle --> Alert: AvatarAnimate("alert")
+    Alert --> Idle: duration_ms elapsed
+    Idle --> Nod: AvatarAnimate("nod")
+    Nod --> Idle: duration_ms elapsed
+```
+
+---
+
+## 3. Model-Free Multi-Window Attention Working Set (`AttentionWorkingSet`)
+
+### 3.1 Mathematical Formulation
+
+For every visible or recently visited window $w$ at timestamp $t$, the model-free runtime computes:
+
+$$\text{AttentionScore}(w, t) = w_{\text{focus}} + w_{\text{visible\_ratio}} + \sum_{e \in \{\text{Focus}, \text{Click}, \text{HoverScroll}, \text{CursorDwell}\}} \text{weight}(e) \cdot e^{-\lambda (t - t_e)}$$
+
+Where:
+- $w_{\text{focus}}$: Base weight when $w$ is the current OS focused window (e.g., $1.0$).
+- $w_{\text{visible\_ratio}}$: Spatial co-presence score proportional to $w$'s **unoccluded visible
+  area ratio** on its display ($\frac{\text{visible\_area}(w)}{\text{total\_area}(w)}$ after
+  subtracting windows above $w$ in Z-order). Unfocused split-screen windows with high unoccluded
+  visibility automatically cross the working-set threshold $\theta$.
+- $\sum \text{weight}(e) \cdot e^{-\lambda (t - t_e)}$: Temporal interaction heat over recent events
+  attributed to $w$:
+  - `Focus`: Window visit / focus switch, boosted by dwell duration;
+  - `Click`: Mouse click inside $w$;
+  - `HoverScroll`: Scroll wheel / trackpad scroll over $w$ (including unfocused hover-scrolling);
+  - `CursorDwell`: Pointer resting inside $w$'s unoccluded bounds.
+
+All windows with $\text{AttentionScore}(w, t) \ge \theta$ form the active **`AttentionWorkingSet`**.
+
+### 3.2 Behavioral Guarantees Derived from `AttentionWorkingSet`
+
+1. **Protected Viewports (Split-Screen & Parallel Windows):**
+   Every window $w \in \text{AttentionWorkingSet}$ (beyond the primary anchor) contributes its
+   exposed rect to `BehaviorEngine`'s obstacle set. When two windows sit side-by-side, the shared
+   inner seam is rejected because docking outside one window's inner edge overlaps the neighbor in
+   the working set; the avatar docks to the **union outer perimeter** or a safe display corner.
+2. **Ping-Pong Anti-Thrashing Hysteresis:**
+   When focus alternates between windows $w_1, w_2 \in \text{AttentionWorkingSet}$ within a short
+   switching window ($\Delta t_{\text{switch}}$), `BehaviorEngine` enters **Ping-Pong Hold**: if the
+   current avatar rect does not intersect any working-set obstacle, cursor, text body, or caret, the
+   avatar keeps its current position instead of jumping across windows on every `Cmd+Tab`.
+3. **Working-Set Highlight Retention:**
+   `PresentationArbiter` tracks the scene/window identity of an active `ShowHighlight`. When the
+   user switches keyboard focus from window $A$ to window $B$, if $A$ remains in the active
+   `AttentionWorkingSet` and visible on screen, `scene_changed` does **not** clear $A$'s highlight.
+4. **Cognitive Flow Bubble Deferral:**
+   During rapid ping-pong window switching or active typing bursts, `PresentationArbiter` defers
+   non-urgent `ShowBubble` commands (or downgrades them) until the quiet window settles.
+
+---
+
+## 4. UI Shell Surface Topology (`src/ui`)
+
+### 4.1 Three Non-Activating Ambient Windows + Raised Chatbox
+
+| Window Label | Dimensions (Logical) | Lifecycle | Mouse Events (`ignore_cursor_events`) | Focus Behavior |
+|---|---|---|---|---|
+| `avatar` | `48 × 48` | Persistent while `companion_enabled == true` | `false` on avatar body (`true` when hidden) | Non-activating (`focused(false)`) |
+| `bubble` | `280 × 120` | On-demand (`visible(false)` when idle; 0 GPU cost) | `false` while visible; `true` when hidden | Non-activating (`focused(false)`) |
+| `highlight` | Bounded to `target: ScreenRect` + margin | On-demand (`visible(false)` when idle; 0 GPU cost) | Always `true` (100% OS click-through) | Non-activating (`focused(false)`) |
+| `panel` | `460 × 120..640` | Raised on hotkey, tray, avatar click, or bubble expand | Normal interactive window | Takes focus on explicit raise |
+
+### 4.2 Bubble Actions & Snooze Semantics
+
+- **Dismiss (`dismiss`):** Immediately hides `bubble` and clears any associated highlight.
+- **Snooze (`snooze`):** Immediately hides `bubble` and sets a **5-minute (`300_000 ms`)** snooze
+  deadline in the companion coordinator, during which incoming `ShowBubble` commands downgrade to
+  silent/animation.
+- **Expand (`expand`):** Hides `bubble` and `highlight`, performs pre-UI context & attention freeze
+  capture (`recorder.snapshot` + `protocols::api::capture_context`), attaches the bubble's
+  conclusion as the initial context/prefill of the conversation, and raises `panel`.
+
+### 4.3 Settings & Tray Integration
+
+- `Settings` persists `companion_enabled: bool` (default `true`, backward-compatible via serde
+  default).
+- Both the system tray menu (`Show Desktop Companion`) and `settings.html` expose a synchronized
+  toggle that immediately shows/hides the companion surfaces and starts/stops the mechanical tick.
