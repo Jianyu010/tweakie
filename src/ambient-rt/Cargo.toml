@@ -15,6 +15,7 @@ driver.workspace = true
 probe.workspace = true
 recorder.workspace = true
 media-manager.workspace = true
+rules.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

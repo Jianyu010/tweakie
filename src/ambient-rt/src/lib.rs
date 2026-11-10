@@ -15,4 +15,6 @@ mod presentation;
 mod router;
 mod session;
 mod tails;
+mod theme_router;
 mod wiring;
+mod worker_router;

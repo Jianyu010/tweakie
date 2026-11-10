@@ -11,5 +11,13 @@ pub use crate::presentation::{
 };
 pub use crate::session::{PanelState, Session, TurnView};
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
+pub use crate::theme_router::{
+    AMBIGUITY_MARGIN, AmbiguityResolver, MAX_STORED_CONTENT_REFS, MatchExplanation, ThemeRouter,
+    evidence_from_event,
+};
 pub use crate::wiring::system_proxy;
+pub use crate::worker_router::{
+    TaskExecutor, TaskFailure, TaskId, TaskOutcome, TaskReport, TaskSpec, WorkerConfig,
+    WorkerRouter,
+};
 pub use common::Cancel;
