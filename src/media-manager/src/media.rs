@@ -142,9 +142,11 @@ fn is_safe_file_name(name: &str) -> bool {
 
 impl MediaManager {
     /// Opens a manager whose artifact root is `base/media`; directories are created lazily on
-    /// the first write, so a memory-only manager never touches the disk.
+    /// the first write, so a memory-only manager never touches the disk. A symlinked base is
+    /// resolved to its real directory, so a later swap of the link cannot redirect writes.
     pub fn new(base: impl Into<PathBuf>) -> Self {
         let base = base.into();
+        let base = base.canonicalize().unwrap_or(base);
         Self {
             artifact_root: base.join("media"),
             base,
@@ -258,7 +260,7 @@ impl MediaManager {
                 )],
             );
         }
-        if let Err(error) = std::fs::create_dir_all(&self.artifact_root) {
+        if let Err(error) = ensure_real_dir(&self.artifact_root) {
             return (
                 None,
                 vec![Issue::new(
@@ -468,7 +470,9 @@ impl MediaManager {
 
     /// Appends one record as JSONL; the base directory is created on the first write.
     fn persist_metadata(&self, record: &MetadataRecord) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.base)?;
+        ensure_real_dir(&self.base)?;
+        let path = self.base.join("metadata.jsonl");
+        refuse_symlink(&path)?;
         let mut line = serde_json::to_string(record)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         line.push('\n');
@@ -476,9 +480,32 @@ impl MediaManager {
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.base.join("metadata.jsonl"))?
+            .open(path)?
             .write_all(line.as_bytes())
     }
+}
+
+/// Refuse when `path` is a symlink: the store never writes through a link it did not create
+/// (a planted link at `metadata.jsonl` or `base/media` would send the write elsewhere).
+fn refuse_symlink(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a symlink; refusing to write through it",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Create `path` and its parents, refusing to resolve through a symlink at `path` itself.
+fn ensure_real_dir(path: &Path) -> std::io::Result<()> {
+    refuse_symlink(path)?;
+    std::fs::create_dir_all(path)
 }
 
 /// Is any live lease holding `id`?
@@ -486,12 +513,13 @@ fn is_leased(id: &MediaId, leases: &HashMap<String, Lease>) -> bool {
     leases.values().any(|lease| &lease.media_id == id)
 }
 
-/// Is the frontmost app denied? An unidentified app is denied whenever a deny list exists,
-/// default-deny as the driver policy (#177) — the gate fails closed, never open.
+/// Is the frontmost app denied? An unidentified app — `None`, or the empty stable id the
+/// driver yields when it cannot identify the frontmost app — is denied whenever a deny list
+/// exists, default-deny as the driver policy (#177): the gate fails closed, never open.
 fn frontmost_is_denied(policy: &CapturePolicy<'_>) -> bool {
     match policy.frontmost_app {
-        Some(app) => policy.denied_apps.iter().any(|denied| denied == app),
-        None => !policy.denied_apps.is_empty(),
+        Some(app) if !app.is_empty() => policy.denied_apps.iter().any(|denied| denied == app),
+        _ => !policy.denied_apps.is_empty(),
     }
 }
 
@@ -921,6 +949,72 @@ mod tests {
         assert!(
             !outside.exists(),
             "the write did not follow the symlink out of the root"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_metadata_log_is_refused_not_followed() {
+        use std::os::unix::fs::symlink;
+        let (mut manager, dir) = open();
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside-log");
+        symlink(&outside, dir.join("metadata.jsonl")).expect("a planted symlink for the log");
+
+        let issues = manager.append_metadata(
+            record("md-1", MetadataKind::Observation),
+            &CapturePolicy::default(),
+        );
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::Failed);
+        assert!(
+            !outside.exists(),
+            "the record was not appended through the symlink"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_artifact_root_is_refused_not_followed() {
+        use std::os::unix::fs::symlink;
+        let (mut manager, dir) = open();
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = unique_temp_dir("media-manager-outside");
+        symlink(&outside, dir.join("media")).expect("a planted symlink for the root");
+
+        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+
+        assert!(descriptor.is_none());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::Failed);
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "no artifact bytes landed in the linked directory"
+        );
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(outside).ok();
+    }
+
+    #[test]
+    fn an_empty_frontmost_app_id_fails_closed_like_an_unknown_one() {
+        let (mut manager, dir) = open();
+        let denied_apps = vec!["com.bad.app".to_owned()];
+        let empty_id = CapturePolicy {
+            denied_apps: &denied_apps,
+            frontmost_app: Some(""),
+            ..CapturePolicy::default()
+        };
+
+        let dropped = manager.append_metadata(record("md-1", MetadataKind::Observation), &empty_id);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].kind, IssueKind::PermissionDenied);
+        assert!(
+            manager.metadata().is_empty(),
+            "the empty id is treated as unidentified, not as an allowed app"
         );
         std::fs::remove_dir_all(dir).ok();
     }
