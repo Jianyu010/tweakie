@@ -7,5 +7,11 @@ pub use crate::hunt::{HuntInput, expand, fallback, hunt};
 pub use crate::lanes::Lane;
 pub use crate::session::{PanelState, Session, TurnView};
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
+pub use crate::theme_router::{
+    AMBIGUITY_MARGIN, AmbiguityResolver, MatchExplanation, ThemeRouter, evidence_from_event,
+};
 pub use crate::wiring::system_proxy;
+pub use crate::worker_router::{
+    TaskExecutor, TaskId, TaskOutcome, TaskSpec, WorkerConfig, WorkerRouter,
+};
 pub use common::Cancel;
