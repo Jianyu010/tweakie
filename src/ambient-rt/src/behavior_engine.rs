@@ -128,7 +128,7 @@ impl BehaviorEngine {
             }
             None => (self.avatar, None),
         };
-        target = clamp_to_display(avoid(target, &obstacles(geo)), &geo.display);
+        target = clamp_to_display(avoid(target, &obstacles(geo), &geo.display), &geo.display);
         if target == self.avatar && dock == self.docked {
             return Vec::new();
         }
@@ -232,8 +232,12 @@ fn clamp_to_display(rect: ScreenRect, display: &ScreenRect) -> ScreenRect {
 }
 
 /// Pushes `rect` out of every obstacle with the smallest displacement that resolves the first
-/// overlap found, repeating until nothing overlaps or the pass budget is spent.
-fn avoid(mut rect: ScreenRect, obstacles: &[ScreenRect]) -> ScreenRect {
+/// overlap found, repeating until nothing overlaps or the pass budget is spent. Pushes whose
+/// result would leave the display are skipped while any on-screen resolution exists, so the
+/// display clamp can never shove the avatar back into the obstacle it just escaped; only when
+/// no push stays on-screen (an obstacle spanning the whole display edge) does the cheapest
+/// push win and the clamp keep the avatar visible.
+fn avoid(mut rect: ScreenRect, obstacles: &[ScreenRect], display: &ScreenRect) -> ScreenRect {
     for _ in 0..AVOID_PASSES {
         let Some(obs) = obstacles
             .iter()
@@ -248,13 +252,26 @@ fn avoid(mut rect: ScreenRect, obstacles: &[ScreenRect]) -> ScreenRect {
             (0.0, obs.y - MARGIN - (rect.y + rect.height)),
             (0.0, obs.y + obs.height + MARGIN - rect.y),
         ];
-        let (dx, dy) = pushes
+        let landed = |push: &(f64, f64)| {
+            let mut landed = rect;
+            landed.x += push.0;
+            landed.y += push.1;
+            landed
+        };
+        let cheapest_on_screen = pushes
+            .iter()
+            .map(landed)
+            .filter(|r| within_display(*r, display))
+            .min_by(|a, b| {
+                ((a.x - rect.x).hypot(a.y - rect.y)).total_cmp(&(b.x - rect.x).hypot(b.y - rect.y))
+            });
+        let cheapest = pushes
             .iter()
             .min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)))
             .copied()
             .expect("four pushes");
-        rect.x += dx;
-        rect.y += dy;
+        let chosen = cheapest_on_screen.unwrap_or_else(|| landed(&cheapest));
+        rect = chosen;
     }
     rect
 }
@@ -270,6 +287,13 @@ fn expand(rect: &ScreenRect, margin: f64) -> ScreenRect {
 
 fn intersects(a: ScreenRect, b: ScreenRect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+fn within_display(rect: ScreenRect, display: &ScreenRect) -> bool {
+    rect.x >= display.x
+        && rect.y >= display.y
+        && rect.x + rect.width <= display.x + display.width
+        && rect.y + rect.height <= display.y + display.height
 }
 
 #[cfg(test)]
@@ -317,13 +341,6 @@ mod tests {
             .expect("an AvatarMove")
     }
 
-    fn within_display(rect: ScreenRect, display: &ScreenRect) -> bool {
-        rect.x >= display.x
-            && rect.y >= display.y
-            && rect.x + rect.width <= display.x + display.width
-            && rect.y + rect.height <= display.y + display.height
-    }
-
     #[test]
     fn never_leaves_the_display() {
         // F1: a maximized window (its rect equals the display) must not dock the avatar
@@ -347,14 +364,49 @@ mod tests {
         assert!(within_display(m.to, &display));
         // A text body running to the display edge can only push inward.
         let mut engine = engine_at(100.0, 500.0);
+        let text = rect(0.0, 0.0, 300.0, 1080.0);
         let flush = GeometrySnapshot {
             display,
             cursor: (400.0, 540.0),
-            text_bodies: vec![rect(0.0, 0.0, 300.0, 1080.0)],
+            text_bodies: vec![text],
             ..GeometrySnapshot::default()
         };
         let commands = engine.tick(2_000, &flush);
-        assert!(within_display(avatar_of(&commands), &display));
+        let avatar = avatar_of(&commands);
+        assert!(within_display(avatar, &display));
+        assert!(!intersects(expand(&text, MARGIN), avatar));
+    }
+
+    #[test]
+    fn edge_flush_obstacle_never_traps_the_avatar() {
+        // F5: with a maximized window and a text body flush to the same display edge, the
+        // cheapest push is off-screen and the display clamp would undo it, freezing the
+        // avatar inside the obstacle. Avoidance must pick an on-screen resolution instead.
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let text = rect(100.0, 0.0, 800.0, 600.0);
+        let mut engine = engine_at(480.0, 250.0);
+        let geo = GeometrySnapshot {
+            display,
+            focused_window: Some(WindowFrame {
+                rect: display,
+                app: "Editor".into(),
+            }),
+            text_bodies: vec![text],
+            ..GeometrySnapshot::default()
+        };
+        let commands = engine.tick(1_000, &geo);
+        let avatar = avatar_of(&commands);
+        assert!(within_display(avatar, &display));
+        assert!(!intersects(expand(&text, MARGIN), avatar));
+        // The next tick must not "settle" back into the obstacle.
+        let commands = engine.tick(2_000, &geo);
+        if !commands.is_empty() {
+            let avatar = avatar_of(&commands);
+            assert!(within_display(avatar, &display));
+            assert!(!intersects(expand(&text, MARGIN), avatar));
+        }
+        assert!(within_display(engine.avatar(), &display));
+        assert!(!intersects(expand(&text, MARGIN), engine.avatar()));
     }
 
     #[test]
