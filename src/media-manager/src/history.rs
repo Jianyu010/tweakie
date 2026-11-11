@@ -132,11 +132,14 @@ impl ConversationStore {
         let mut store = Self {
             db,
             path: db_path,
-            legacy_path: legacy_path.filter(|legacy| legacy.exists()),
+            // A rejected rename left by an earlier erasure is still erased text, so it is
+            // tracked across restarts even though it is never imported.
+            legacy_path: legacy_path
+                .filter(|legacy| legacy.exists() || rejected_legacy(legacy).exists()),
             conversations: Vec::new(),
             issues: Vec::new(),
         };
-        if let Some(legacy) = store.legacy_path.clone() {
+        if let Some(legacy) = store.legacy_path.clone().filter(|legacy| legacy.exists()) {
             issues.extend(store.import_legacy(&legacy));
         }
         issues.extend(store.reload());
@@ -325,7 +328,9 @@ impl ConversationStore {
         }
         match std::fs::remove_file(legacy) {
             Ok(()) => {
-                self.legacy_path = None;
+                if !rejected_legacy(legacy).exists() {
+                    self.legacy_path = None;
+                }
                 Vec::new()
             }
             Err(error) => vec![Issue::new(
@@ -346,7 +351,7 @@ impl ConversationStore {
         let Some(legacy) = self.legacy_path.clone() else {
             return Vec::new();
         };
-        let rejected = legacy.with_extension("json.rejected");
+        let rejected = rejected_legacy(&legacy);
         let mut issues = Vec::new();
         if rejected.exists()
             && let Err(error) = std::fs::remove_file(&rejected)
@@ -385,6 +390,11 @@ impl ConversationStore {
         }
         issues
     }
+}
+
+/// The non-importable name an undeletable legacy file is renamed to; still erased text.
+fn rejected_legacy(legacy: &Path) -> PathBuf {
+    legacy.with_extension("json.rejected")
 }
 
 /// Whether `path` names the SQLite store or a legacy JSON file; returns the store path and the
@@ -684,6 +694,28 @@ mod tests {
         assert!(
             !legacy.with_extension("json.rejected").exists(),
             "an earlier rename is still erased text and is removed too"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_restart_still_erases_a_rejected_legacy_file() {
+        let dir = unique_temp_dir("history-erase-rejected-restart");
+        let legacy = dir.join("history.json");
+        let rejected = legacy.with_extension("json.rejected");
+        std::fs::write(&rejected, b"raw text from an earlier failed delete").unwrap();
+
+        let mut store = ConversationStore::open(&legacy);
+        store
+            .save(&conversation("current", T0 + Duration::from_secs(1)))
+            .unwrap();
+
+        let (_, issues) = store.erase(&HistoryErase::All);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(
+            !rejected.exists(),
+            "a rejected file is tracked across restarts and erased"
         );
         std::fs::remove_dir_all(dir).ok();
     }

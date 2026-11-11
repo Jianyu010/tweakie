@@ -6,7 +6,7 @@
   FTS5 at open, with WAL and `secure_delete`; each store reads its per-domain
   `user_version` before writing anything, inspects the file with `quick_check`, backs up and
   rebuilds only confirmed physical damage (`.corrupt-<time>-<n>`, with `-wal`/`-shm`/`-journal`
-  moved alongside it; a sidecar that cannot move aborts the rebuild), and leaves an
+  moved alongside it; a sidecar or replacement failure rolls the original back), and leaves an
   unsupported, unversioned or transiently unavailable file byte-for-byte untouched instead of
   rebuilding it. A newer `user_version` opens read-only instead of being overwritten. Times
   are stored in milliseconds. Search is
@@ -20,8 +20,9 @@
   verified by the newest ids, and deleted only after that check; a retained one is removed by
   any successful erasure, and erase-all removes legacy text even when the store cannot erase.
   `metadata.jsonl` is removed after a successful import, unparseable lines are reported and
-  discarded, and a failed deletion renames it to a non-importable name; `.rejected` renames
-  are erased text and are removed on later erasures. Erased records cannot be re-imported.
+  discarded, and a failed deletion (at import or erase time) renames it to a non-importable
+  name; `.rejected` renames are erased text, tracked across restarts and removed on later
+  erasures. Erased records cannot be re-imported.
   Ephemeral media and `EvidenceCache` remain memory-only (invariant 4). Design:
   [ADR-0007](../adr/0007-media-manager-sqlite-store.md), still `Proposed` pending owner
   acceptance. Refs #207, closes #219; artifact dedup/orphan GC (#220) and ephemeral

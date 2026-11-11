@@ -61,9 +61,10 @@ Adopt **`rusqlite` (0.36, no `bundled` feature) linked against the platform SQLi
    `PRAGMA quick_check`. Only confirmed physical damage (`SQLITE_CORRUPT`/`SQLITE_NOTADB`
    or a failed check) renames the file to a timestamped `.corrupt-*` backup and creates a
    new empty database, with an `Issue` recording the recovery (Invariant 8). The `-wal`,
-   `-shm` and `-journal` sidecars move with it; a sidecar that cannot be moved aborts the
-   rebuild and restores the store, because a replay of stale sidecar pages into the new
-   file would be worse than an unavailable store. A transient failure (busy lock,
+   `-shm` and `-journal` sidecars move with it; a sidecar that cannot be moved, or a
+   failure while creating the replacement, aborts the rebuild and renames the original and
+   its sidecars back, because a replay of stale pages into the new file—or leaving the
+   original only in a backup—would be worse than an unavailable store. A transient failure (busy lock,
    permissions, full disk) or an unsupported schema leaves the file byte-for-byte
    untouched and marks the store unavailable for this run, so no healthy database is ever
    discarded.
@@ -74,9 +75,10 @@ Adopt **`rusqlite` (0.36, no `bundled` feature) linked against the platform SQLi
    discarded, and a failed deletion renames the file to a non-importable name. An
    incomplete import keeps the legacy file and returns an `Issue`. Any successful history
    erasure also removes a retained `history.json`, and every successful metadata erasure
-   removes legacy metadata text; erase-all does so even when the store could not erase. The
-   non-importable `.rejected` renames count as erased text and are retried and removed too.
-   The old format is never the write path again.
+   removes legacy metadata text; erase-all does so even when the store could not erase. If
+   an erase-time deletion fails, the importable file is renamed out of the importer's path.
+   The non-importable `.rejected` renames count as erased text, are tracked across restarts
+   and are retried on later erasures. The old format is never the write path again.
 6. **Privacy erasure.** Alongside the existing `CapturePolicy` entry gate, the API exposes
    erase-by-time-range, erase-by-session, erase-by-app, and erase-all. Erasure deletes rows
    and their FTS entries in a transaction, then checkpoints and `VACUUM`s so deleted text

@@ -395,21 +395,66 @@ fn rebuild(path: &Path, schema: Schema) -> Result<(Connection, bool, Vec<Issue>)
         if let Err(error) = std::fs::rename(&sidecar, &moved_to) {
             // Put the main file and any sidecars already moved back, so the store is
             // exactly as it was and can be retried or read by a newer build.
-            for (from, to) in moved.into_iter().rev() {
-                std::fs::rename(from, to).ok();
-            }
-            if main_moved {
-                std::fs::rename(&backup, path).ok();
-            }
-            return Err(format!(
-                "cannot move {} aside: {error}; the store was left unchanged",
-                sidecar.display()
+            let problems = restore_store(path, &backup, main_moved, moved);
+            return Err(with_restore(
+                format!("cannot move {} aside: {error}", sidecar.display()),
+                problems,
             ));
         }
         moved.push((moved_to, sidecar));
     }
-    let conn = open_writable(path).map_err(|error| error.to_string())?;
-    prepare(conn, schema, path).map_err(Problem::message)
+    let replacement = open_writable(path)
+        .map_err(|error| error.to_string())
+        .and_then(|conn| prepare(conn, schema, path).map_err(Problem::message));
+    match replacement {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            // Creating or initializing the replacement failed; the original must not be left
+            // only in a backup the user never sees.
+            let problems = restore_store(path, &backup, main_moved, moved);
+            Err(with_restore(error, problems))
+        }
+    }
+}
+
+/// Undoes a rebuild's renames: removes a partial replacement, moves the sidecars back, then
+/// the main file. Returns what could not be restored.
+fn restore_store(
+    path: &Path,
+    backup: &Path,
+    main_moved: bool,
+    moved: Vec<(PathBuf, PathBuf)>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if main_moved
+        && path.exists()
+        && let Err(error) = std::fs::remove_file(path)
+    {
+        problems.push(format!(
+            "cannot remove the partial replacement {}: {error}",
+            path.display()
+        ));
+    }
+    for (from, to) in moved.into_iter().rev() {
+        if let Err(error) = std::fs::rename(&from, &to) {
+            problems.push(format!("cannot restore {}: {error}", to.display()));
+        }
+    }
+    if main_moved && let Err(error) = std::fs::rename(backup, path) {
+        problems.push(format!("cannot restore {}: {error}", path.display()));
+    }
+    problems
+}
+
+fn with_restore(error: String, problems: Vec<String>) -> String {
+    if problems.is_empty() {
+        format!("{error}; the previous store was restored")
+    } else {
+        format!(
+            "{error}; restoring the previous store failed: {}",
+            problems.join("; ")
+        )
+    }
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -489,6 +534,28 @@ mod tests {
         assert!(super::from_unix_millis(i64::MAX).is_none());
         assert!(super::from_unix_millis(i64::MIN).is_none());
         assert!(super::from_unix_millis(0).is_some());
+    }
+
+    /// A failed replacement must not leave the original only in a backup.
+    #[test]
+    fn a_failed_rebuild_restores_the_original_and_its_sidecars() {
+        let dir = crate::testutil::unique_temp_dir("rebuild-restore");
+        let path = dir.join("store.sqlite3");
+        let backup = dir.join("store.sqlite3.corrupt-1-0");
+        std::fs::write(&path, b"partial replacement").unwrap();
+        std::fs::write(&backup, b"original").unwrap();
+        let sidecar = super::sidecar_path(&path, "-wal");
+        let moved_sidecar = super::sidecar_path(&backup, "-wal");
+        std::fs::write(&moved_sidecar, b"wal").unwrap();
+
+        let problems =
+            super::restore_store(&path, &backup, true, vec![(moved_sidecar, sidecar.clone())]);
+
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"wal");
+        assert!(!backup.exists());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// A sidecar left at the store path could be replayed into the fresh database, so the

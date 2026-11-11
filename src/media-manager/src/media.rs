@@ -551,21 +551,23 @@ impl MediaManager {
         issues
     }
 
-    /// Removes legacy logs left by an earlier version after an erase-all, including the
-    /// non-importable rename target used when deletion previously failed.
+    /// Removes legacy logs left by an earlier version, including the non-importable rename
+    /// target used when deletion previously failed. If the importable log cannot be deleted,
+    /// it is renamed out of the importer's path so it cannot resurrect erased records.
     fn remove_legacy_files(&self) -> Vec<Issue> {
         let mut issues = Vec::new();
-        for name in ["metadata.jsonl", "metadata.jsonl.rejected"] {
-            let path = self.base.join(name);
-            if !path.exists() {
-                continue;
-            }
-            if let Err(error) = std::fs::remove_file(&path) {
-                issues.push(Issue::new(
-                    IssueKind::Failed,
-                    format!("could not remove {}: {error}", path.display()),
-                ));
-            }
+        let rejected = self.base.join("metadata.jsonl.rejected");
+        if rejected.exists()
+            && let Err(error) = std::fs::remove_file(&rejected)
+        {
+            issues.push(Issue::new(
+                IssueKind::Failed,
+                format!("could not remove {}: {error}", rejected.display()),
+            ));
+        }
+        let legacy = self.base.join("metadata.jsonl");
+        if legacy.exists() {
+            issues.extend(remove_imported_legacy(&legacy));
         }
         issues
     }
