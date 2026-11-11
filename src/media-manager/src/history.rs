@@ -243,7 +243,8 @@ impl ConversationStore {
         self.conversations.clear();
         let legacy_issues = self.discard_legacy();
         self.issues.extend(legacy_issues);
-        let _ = self.db.vacuum();
+        let vacuum_issues = self.db.vacuum();
+        self.issues.extend(vacuum_issues);
         Ok(())
     }
 
@@ -719,6 +720,33 @@ mod tests {
                 .iter()
                 .any(|issue| issue.message.contains("checkpoint is busy")),
             "a blocked checkpoint is reported, not hidden: {issues:?}"
+        );
+        reader.execute_batch("COMMIT;").unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn clear_reports_a_checkpoint_blocked_by_a_reader() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        store
+            .save(&conversation("to clear", T0 + Duration::from_secs(1)))
+            .unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM conversations;")
+            .unwrap();
+
+        store.clear().unwrap();
+
+        assert!(store.conversations().is_empty());
+        assert!(
+            store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("checkpoint is busy")),
+            "clear keeps the blocked-checkpoint issue: {:?}",
+            store.issues()
         );
         reader.execute_batch("COMMIT;").unwrap();
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
