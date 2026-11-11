@@ -28,6 +28,8 @@ pub enum ManifestPlatform {
     Windows,
     Macos,
     Linux,
+    /// A platform the driver does not name; only platform-neutral claims apply.
+    Other,
     /// The claim is platform-neutral (file parsing, public HTTP, a user-provided path).
     Any,
 }
@@ -38,6 +40,7 @@ impl ManifestPlatform {
             Self::Windows => "windows",
             Self::Macos => "macos",
             Self::Linux => "linux",
+            Self::Other => "other",
             Self::Any => "any",
         }
     }
@@ -51,6 +54,7 @@ impl ManifestPlatform {
                 (Self::Windows, Self::Windows)
                     | (Self::Macos, Self::Macos)
                     | (Self::Linux, Self::Linux)
+                    | (Self::Other, Self::Other)
             )
     }
 }

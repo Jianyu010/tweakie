@@ -582,7 +582,12 @@ mod tests {
 
     use contracts::{
         Budget, CancelTarget, Capabilities, CaptureKind, GetCapabilitiesRequest, Heartbeat,
-        ObserveRequest, PrivacyPolicy, ProbeTrigger, SubscribeRequest,
+        ObserveRequest, PrivacyPolicy, ProbeTrigger, SideEffect, SubscribeRequest, Tier,
+        ToolManifest,
+    };
+    use protocols::api::{
+        Reader, ReaderContext, ReaderFailure, ReaderKind, ReaderLocator, ReaderRegistry,
+        ReaderReport,
     };
 
     use super::*;
@@ -720,6 +725,92 @@ mod tests {
             ProbeMessage::ObserveResponse(response) => response,
             other => panic!("expected ObserveResponse, got {other:?}"),
         }
+    }
+
+    /// A reader that claims every context, so an admitted capture proves the reader ran even
+    /// though the unsupported test driver has no focused app to read.
+    struct CountingReader {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Reader for CountingReader {
+        fn manifest(&self) -> ToolManifest {
+            ToolManifest {
+                name: "pdf_reader".into(),
+                description: "counting reader".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Text,
+                side_effect: SideEffect::ReadsUserState,
+            }
+        }
+
+        fn kind(&self) -> ReaderKind {
+            ReaderKind::Pdf
+        }
+
+        fn applies(&self, _: &ReaderContext) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _: &ReaderContext,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<ReaderReport, ReaderFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("C:\\docs\\paper.pdf"))
+                    .content_window("page 1", 1024),
+            )
+        }
+    }
+
+    /// A daemon service that runs the production reader seam, so a test can tell whether a
+    /// dropped request ever reached a reader.
+    fn reader_service() -> (Arc<FakeService>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = ReaderRegistry::new(vec![Arc::new(CountingReader {
+            calls: calls.clone(),
+        })]);
+        let service = Arc::new(FakeService::new(
+            move |request, observation_id, cancel, _| {
+                let extracted = crate::readers::capture_readers(
+                    &registry,
+                    &driver::UnsupportedDriver,
+                    request,
+                    cancel,
+                );
+                ObserveResponse {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    observation: ObservationEvent {
+                        cursor: 0,
+                        observation_id: observation_id.clone(),
+                        session_id: request.session_id.clone(),
+                        trigger: request.trigger,
+                        occurred_at: request.occurred_at,
+                        deadline: request.deadline,
+                        bundle: contracts::ContextBundle {
+                            evidence: extracted.evidence,
+                            ..Default::default()
+                        },
+                        media: vec![],
+                        issues: extracted.issues,
+                    },
+                    issues: vec![],
+                }
+            },
+        ));
+        (service, calls)
+    }
+
+    fn dropped(response: &ObserveResponse) -> bool {
+        response
+            .observation
+            .issues
+            .iter()
+            .any(|issue| issue.kind == IssueKind::Expired || issue.message.contains("debounced"))
     }
 
     #[test]
@@ -1427,5 +1518,58 @@ mod tests {
             ProbeMessage::Cancelled(cancelled) => assert!(cancelled.cancelled.is_empty()),
             other => panic!("expected Cancelled, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_admitted_capture_runs_each_reader_once() {
+        let (service, reads) = reader_service();
+        let mut client = Client::connect(start(service).0);
+        client.send(&ProbeMessage::Observe(observe(
+            "s",
+            "o1",
+            ProbeTrigger::Hotkey,
+        )));
+        let response = unwrap_observe(client.recv());
+        assert_eq!(response.observation.bundle.evidence.len(), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_debounced_request_never_reaches_a_reader() {
+        let (service, reads) = reader_service();
+        let mut client = Client::connect(start(service).0);
+        client.send(&ProbeMessage::Observe(observe_at(
+            "s",
+            "o1",
+            ProbeTrigger::SelectionStable,
+            1_000,
+        )));
+        let first = unwrap_observe(client.recv());
+        assert!(!dropped(&first), "{:?}", first.observation.issues);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // A different occurred_at mints a different observation id, so this is a quiet-window
+        // drop rather than the cache answering a redelivery.
+        client.send(&ProbeMessage::Observe(observe_at(
+            "s",
+            "o2",
+            ProbeTrigger::SelectionStable,
+            1_001,
+        )));
+        let second = unwrap_observe(client.recv());
+        assert!(dropped(&second), "{:?}", second.observation.issues);
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "no second reader run");
+    }
+
+    #[test]
+    fn an_expired_request_never_reaches_a_reader() {
+        let (service, reads) = reader_service();
+        let mut client = Client::connect(start(service).0);
+        let mut request = observe("s", "o1", ProbeTrigger::Hotkey);
+        request.deadline = Some(UNIX_EPOCH);
+        client.send(&ProbeMessage::Observe(request));
+        let response = unwrap_observe(client.recv());
+        assert!(dropped(&response), "{:?}", response.observation.issues);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
 }

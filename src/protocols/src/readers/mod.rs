@@ -4,13 +4,22 @@
 //! `contracts::Evidence` text item without adding a parallel boundary type. [`capabilities`]
 //! states which content kinds, openers, access channels and fields have evidence, so the
 //! connector can explain what it can support before a reader exists for that combination.
+//! [`context`] is the read-only focused-app snapshot a reader may see, and [`registry`] composes
+//! the independent readers without introducing a second protocol tree.
 
 mod capabilities;
+mod context;
+mod registry;
 mod report;
 
 pub use capabilities::{
     AccessMode, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest, ContentCapability,
     ManifestPlatform, OpenerCapability, PlatformSupport, SupportStatus, capability_manifest,
+};
+pub use context::{ReaderApp, ReaderContext, read_context as read_reader_context};
+pub use registry::{
+    CapabilityView, Reader, ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderFailure,
+    ReaderRegistry,
 };
 pub use report::{
     ContentOrigin, Freshness, LocatorKind, MAX_INLINE_CONTENT_CHARS, PositionAlignment,

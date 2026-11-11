@@ -26,10 +26,11 @@ Updated 2026-11-11. This page is mutable current guidance, not a history log.
 Wave 2B/2C and feature streams (#193–#197, #205–#210):
 
 - **Stream 1 (#205)**: Multimodal `protocols` readers (`pdf_reader`, `webpage_reader`, `video_watcher`,
-  `audio_analyzer`, document family). The shared evidence-text boundary and the 42-entry opener
-  capability manifest are implemented (#224); readers and live adapters are in flight
-  (#225–#236). Windows is the only platform with live reader evidence; macOS is expected through
-  AX and Linux is compile/test only.
+  `audio_analyzer`, document family). The shared evidence-text boundary and opener capability
+  manifest are implemented (#224), together with the read-only `ReaderContext`, `ReaderRegistry`
+  and the Probe capture seam (#225). Concrete readers and live adapters are in flight
+  (#226–#236). Windows is the only platform with live reader evidence; macOS shares the same
+  seam and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).
 - **Stream 3 (#207, #193)**: `media-manager` unified storage — SQLite WAL history and metadata

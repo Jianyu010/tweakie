@@ -1,0 +1,463 @@
+//! The read-only snapshot a reader is allowed to see (issue #225).
+//!
+//! It is deliberately narrower than `ContextPacket`: no screenshot, cursor or clip, because a
+//! reader must not take a second capture. Only the focused app's identity, window title, browser
+//! URL, document path and selection are copied, and only after the existing default-deny policy
+//! and the Probe request's privacy policy allow them.
+
+use contracts::{Issue, IssueKind, PrivacyPolicy};
+use driver::{
+    DriverError, FocusedApp, OsDriver, PauseReason, Permission, PermissionState, Platform,
+};
+
+use crate::readers::capabilities::ManifestPlatform;
+
+/// The focused app, as much as a reader may know about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReaderApp {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub pid: Option<u32>,
+    pub window_title: Option<String>,
+}
+
+/// What one read may use. There is no screenshot here by construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderContext {
+    pub app: Option<ReaderApp>,
+    pub url: Option<String>,
+    pub document_path: Option<String>,
+    pub selection: Option<String>,
+    pub platform: Platform,
+}
+
+impl Default for ReaderContext {
+    fn default() -> Self {
+        Self {
+            app: None,
+            url: None,
+            document_path: None,
+            selection: None,
+            platform: Platform::current(),
+        }
+    }
+}
+
+impl ReaderContext {
+    /// Whether there is enough context for a reader to have a source to inspect.
+    pub fn has_source(&self) -> bool {
+        self.app.is_some() || self.url.is_some() || self.document_path.is_some()
+    }
+
+    /// The app name a capability lookup should use, falling back to its stable id.
+    pub fn app_name(&self) -> Option<&str> {
+        self.app.as_ref().and_then(|app| {
+            app.name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| app.id.as_deref().filter(|id| !id.trim().is_empty()))
+        })
+    }
+
+    pub fn app_id(&self) -> Option<&str> {
+        self.app
+            .as_ref()
+            .and_then(|app| app.id.as_deref())
+            .filter(|id| !id.trim().is_empty())
+    }
+
+    /// The manifest's platform vocabulary.
+    pub fn manifest_platform(&self) -> ManifestPlatform {
+        match self.platform {
+            Platform::Windows => ManifestPlatform::Windows,
+            Platform::MacOs => ManifestPlatform::Macos,
+            Platform::Linux => ManifestPlatform::Linux,
+            Platform::Other => ManifestPlatform::Other,
+        }
+    }
+}
+
+/// Read the focused app's reader-visible context without taking a screenshot.
+///
+/// `policy` is the Probe request's privacy policy; the driver's own allowlist is applied first.
+/// A denied, excluded or unidentifiable app returns an empty context plus the note that explains
+/// it. The function never fails: every read error becomes an [`Issue`].
+pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderContext, Vec<Issue>) {
+    let mut context = ReaderContext {
+        platform: driver.platform(),
+        ..ReaderContext::default()
+    };
+    let mut issues = Vec::new();
+
+    if policy.respect_pause
+        && let Ok(Some(reason)) = driver.capture_pause()
+    {
+        let why = match reason {
+            PauseReason::SecureInput => "a password field is active",
+            PauseReason::ScreenLocked => "the screen is locked",
+        };
+        issues.push(Issue::new(
+            IssueKind::PermissionDenied,
+            format!("reader context skipped: {why}"),
+        ));
+        return (context, issues);
+    }
+
+    let revision = driver.capture_policy_revision();
+    let app = match driver.focused_app() {
+        Ok(app) => app,
+        Err(error) => {
+            issues.push(issue_from(error));
+            return (context, issues);
+        }
+    };
+    if !has_identity(&app) {
+        issues.push(Issue::new(
+            IssueKind::PermissionDenied,
+            "reader context skipped: the focused app could not be identified",
+        ));
+        return (context, issues);
+    }
+    if driver.is_excluded(&app) || denied_by_policy(&app, policy) {
+        issues.push(Issue::new(
+            IssueKind::PermissionDenied,
+            "reader context skipped: the focused app is excluded",
+        ));
+        return (context, issues);
+    }
+
+    let accessibility_off = permission_is_off(driver, Permission::Accessibility);
+    if accessibility_off {
+        issues.push(Issue::new(
+            IssueKind::PermissionDenied,
+            format!(
+                "{} off: window title, document path and selection are not read",
+                Permission::Accessibility.label()
+            ),
+        ));
+    }
+
+    context.app = Some(ReaderApp {
+        id: app.id.clone(),
+        name: app.name.clone(),
+        pid: app.pid,
+        window_title: (!accessibility_off)
+            .then(|| app.window_title.clone())
+            .flatten(),
+    });
+    if !accessibility_off {
+        context.document_path = app
+            .document_path
+            .clone()
+            .filter(|path| !path.trim().is_empty());
+    }
+
+    if policy.include_urls {
+        match driver.browser_url(&app) {
+            Ok(url) => {
+                context.url = url.filter(|url| !url.trim().is_empty());
+            }
+            Err(error) => issues.push(issue_from(error)),
+        }
+    }
+    if policy.include_selection && !accessibility_off {
+        match driver.selected_text(Some(&app)) {
+            Ok(selection) => {
+                context.selection = selection.filter(|text| !text.is_empty());
+            }
+            Err(error) => issues.push(issue_from(error)),
+        }
+    }
+
+    if driver.capture_policy_revision() != revision {
+        context = ReaderContext {
+            platform: driver.platform(),
+            ..ReaderContext::default()
+        };
+        issues.push(Issue::new(
+            IssueKind::PermissionDenied,
+            "app access changed during the reader context capture; ask again",
+        ));
+    }
+    (context, issues)
+}
+
+fn has_identity(app: &FocusedApp) -> bool {
+    app.id.as_deref().is_some_and(|id| !id.trim().is_empty())
+}
+
+fn denied_by_policy(app: &FocusedApp, policy: &PrivacyPolicy) -> bool {
+    policy.denied_apps.iter().any(|denied| {
+        let denied = denied.trim();
+        !denied.is_empty()
+            && (app
+                .id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(denied))
+                || app
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(denied)))
+    })
+}
+
+fn permission_is_off(driver: &dyn OsDriver, permission: Permission) -> bool {
+    driver
+        .permissions()
+        .iter()
+        .any(|status| status.permission == permission && status.state == PermissionState::Denied)
+}
+
+fn issue_from(error: DriverError) -> Issue {
+    let kind = match &error {
+        DriverError::Unsupported { .. } => IssueKind::Unsupported,
+        DriverError::PermissionDenied(_) => IssueKind::PermissionDenied,
+        DriverError::HotKeyTaken(_) | DriverError::Os { .. } => IssueKind::Failed,
+    };
+    Issue::new(kind, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use driver::{
+        DisplayId, HotKey, HotKeyCallback, HotKeyId, InputAction, Screenshot, ScreenshotRequest,
+        UiNode, UiTreeRequest,
+    };
+
+    use super::*;
+
+    struct FakeDriver {
+        app: driver::Result<FocusedApp>,
+        permissions: Vec<driver::PermissionStatus>,
+        selection: driver::Result<Option<String>>,
+        url: driver::Result<Option<String>>,
+        excluded: bool,
+        pause: Option<PauseReason>,
+        policy_revision: AtomicU64,
+        bump_revision_after_url: bool,
+        selection_requests: Mutex<usize>,
+    }
+
+    impl Default for FakeDriver {
+        fn default() -> Self {
+            Self {
+                app: Ok(FocusedApp {
+                    name: Some("Chrome".into()),
+                    id: Some("chrome.exe".into()),
+                    pid: Some(42),
+                    window_title: Some("paper.pdf".into()),
+                    document_path: Some("C:\\docs\\paper.pdf".into()),
+                    display: Some(DisplayId(1)),
+                }),
+                permissions: vec![],
+                selection: Ok(Some("highlighted".into())),
+                url: Ok(Some("https://example.test/paper.pdf".into())),
+                excluded: false,
+                pause: None,
+                policy_revision: AtomicU64::new(1),
+                bump_revision_after_url: false,
+                selection_requests: Mutex::new(0),
+            }
+        }
+    }
+
+    impl OsDriver for FakeDriver {
+        fn platform(&self) -> Platform {
+            Platform::Windows
+        }
+        fn permissions(&self) -> Vec<driver::PermissionStatus> {
+            self.permissions.clone()
+        }
+        fn request_permission(&self, _: Permission) -> driver::Result<()> {
+            Ok(())
+        }
+        fn focused_app(&self) -> driver::Result<FocusedApp> {
+            self.app.clone()
+        }
+        fn selected_text(&self, _: Option<&FocusedApp>) -> driver::Result<Option<String>> {
+            *self.selection_requests.lock().unwrap() += 1;
+            self.selection.clone()
+        }
+        fn browser_url(&self, _: &FocusedApp) -> driver::Result<Option<String>> {
+            if self.bump_revision_after_url {
+                // The policy changed while the read ran; the caller must drop every text field.
+                self.policy_revision.fetch_add(1, Ordering::SeqCst);
+            }
+            self.url.clone()
+        }
+        fn cursor(&self) -> driver::Result<driver::CursorPosition> {
+            Ok(driver::CursorPosition {
+                display: DisplayId(1),
+                x: 0.0,
+                y: 0.0,
+            })
+        }
+        fn screenshot(&self, _: &ScreenshotRequest) -> driver::Result<Screenshot> {
+            Err(DriverError::unsupported("screenshot", Platform::Windows))
+        }
+        fn ui_tree(&self, _: &UiTreeRequest) -> driver::Result<UiNode> {
+            Err(DriverError::unsupported("ui_tree", Platform::Windows))
+        }
+        fn perform(&self, _: &InputAction) -> driver::Result<()> {
+            Ok(())
+        }
+        fn register_hotkey(&self, _: HotKey, _: HotKeyCallback) -> driver::Result<HotKeyId> {
+            Ok(HotKeyId(1))
+        }
+        fn unregister_hotkey(&self, _: HotKeyId) -> driver::Result<()> {
+            Ok(())
+        }
+        fn secret_get(&self, _: &str) -> driver::Result<Option<String>> {
+            Ok(None)
+        }
+        fn secret_set(&self, _: &str, _: &str) -> driver::Result<()> {
+            Ok(())
+        }
+        fn secret_delete(&self, _: &str) -> driver::Result<()> {
+            Ok(())
+        }
+        fn is_excluded(&self, _: &FocusedApp) -> bool {
+            self.excluded
+        }
+        fn capture_policy_revision(&self) -> u64 {
+            self.policy_revision.load(Ordering::SeqCst)
+        }
+        fn capture_pause(&self) -> driver::Result<Option<PauseReason>> {
+            Ok(self.pause)
+        }
+    }
+
+    fn policy() -> PrivacyPolicy {
+        PrivacyPolicy::default()
+    }
+
+    #[test]
+    fn the_context_has_the_focused_app_and_url_but_no_screenshot() {
+        let driver = FakeDriver::default();
+        let (context, issues) = read_context(&driver, &policy());
+        assert!(issues.is_empty(), "{issues:?}");
+        let app = context.app.as_ref().expect("app");
+        assert_eq!(app.id.as_deref(), Some("chrome.exe"));
+        assert_eq!(app.name.as_deref(), Some("Chrome"));
+        assert_eq!(app.pid, Some(42));
+        assert_eq!(app.window_title.as_deref(), Some("paper.pdf"));
+        assert_eq!(
+            context.document_path.as_deref(),
+            Some("C:\\docs\\paper.pdf")
+        );
+        assert_eq!(
+            context.url.as_deref(),
+            Some("https://example.test/paper.pdf")
+        );
+        assert_eq!(context.selection.as_deref(), Some("highlighted"));
+        assert_eq!(context.manifest_platform(), ManifestPlatform::Windows);
+    }
+
+    #[test]
+    fn the_privacy_policy_drops_url_and_selection() {
+        let driver = FakeDriver::default();
+        let policy = PrivacyPolicy {
+            include_urls: false,
+            include_selection: false,
+            ..PrivacyPolicy::default()
+        };
+        let (context, issues) = read_context(&driver, &policy);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(context.url, None);
+        assert_eq!(context.selection, None);
+        assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_denied_app_contributes_nothing() {
+        let driver = FakeDriver {
+            excluded: true,
+            ..FakeDriver::default()
+        };
+        let (context, issues) = read_context(&driver, &policy());
+        assert!(!context.has_source());
+        assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+        assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_request_denial_list_contributes_nothing() {
+        let driver = FakeDriver::default();
+        let policy = PrivacyPolicy {
+            denied_apps: vec!["chrome.exe".into()],
+            ..PrivacyPolicy::default()
+        };
+        let (context, issues) = read_context(&driver, &policy);
+        assert!(!context.has_source());
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("excluded"))
+        );
+    }
+
+    #[test]
+    fn an_unidentified_app_contributes_nothing() {
+        let driver = FakeDriver {
+            app: Ok(FocusedApp {
+                name: Some("Mystery".into()),
+                ..FocusedApp::default()
+            }),
+            ..FakeDriver::default()
+        };
+        let (context, issues) = read_context(&driver, &policy());
+        assert!(!context.has_source());
+        assert!(issues[0].message.contains("identified"));
+    }
+
+    #[test]
+    fn accessibility_off_keeps_identity_but_not_title_path_or_selection() {
+        let driver = FakeDriver {
+            permissions: vec![driver::PermissionStatus {
+                permission: Permission::Accessibility,
+                state: PermissionState::Denied,
+            }],
+            ..FakeDriver::default()
+        };
+        let (context, issues) = read_context(&driver, &policy());
+        let app = context.app.expect("identity still allowed");
+        assert_eq!(app.id.as_deref(), Some("chrome.exe"));
+        assert_eq!(app.window_title, None);
+        assert_eq!(context.document_path, None);
+        assert_eq!(context.selection, None);
+        assert_eq!(
+            context.url.as_deref(),
+            Some("https://example.test/paper.pdf")
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("Accessibility"))
+        );
+    }
+
+    #[test]
+    fn a_policy_change_during_the_read_drops_everything() {
+        let driver = FakeDriver {
+            bump_revision_after_url: true,
+            ..FakeDriver::default()
+        };
+        let (context, issues) = read_context(&driver, &policy());
+        assert!(!context.has_source());
+        assert!(issues.iter().any(|issue| issue.message.contains("changed")));
+    }
+
+    #[test]
+    fn a_pause_skips_the_context_without_reading_the_app() {
+        let driver = FakeDriver {
+            pause: Some(PauseReason::SecureInput),
+            ..FakeDriver::default()
+        };
+        let (context, issues) = read_context(&driver, &policy());
+        assert!(!context.has_source());
+        assert!(issues[0].message.contains("password field"));
+    }
+}

@@ -132,6 +132,17 @@ A failed adapter is an issue, not a fatal error: the reader keeps what it has, a
 scrolls, focuses, clicks, types or writes the clipboard. COM adapters only attach to an
 already-running app and never start, save, close or read document text.
 
+## 5a. Probe seam
+
+`protocols::ReaderContext` is the only input a reader sees besides its own budget: the focused
+app's id/name/pid/title, browser URL, document path, selection and platform. It is read under the
+driver's default-deny allowlist and the request's privacy policy, and it never takes a screenshot.
+`ReaderRegistry::capture` runs each applicable read-only reader once and returns evidence plus
+notes; `probe::capture_readers_from` reads that context after the Recorder snapshot and applies
+the request's deadline and remaining time budget. `probe-cli`'s daemon appends the result to the
+observation. The Connector still owns admission, debounce, dedup and leases; dropped requests
+never reach a reader, and an empty registry never touches the driver.
+
 ## 6. Out of scope for the boundary
 
 Actual PDF/web/video/audio/document readers (#229–#233), CDP/COM/UIA/AX/media-session adapters

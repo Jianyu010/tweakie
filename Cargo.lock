@@ -2765,7 +2765,9 @@ version = "0.1.0"
 dependencies = [
  "common",
  "contracts",
+ "driver",
  "media-manager",
+ "protocols",
  "rules",
  "serde_json",
 ]

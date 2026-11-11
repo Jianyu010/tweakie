@@ -89,6 +89,19 @@ impl ReaderKind {
             Self::Document => "document_reader",
         }
     }
+
+    /// The kind whose reader uses `tool`, for joining a registry catalog to the manifest.
+    pub fn from_tool_name(tool: &str) -> Option<Self> {
+        [
+            Self::Pdf,
+            Self::WebPage,
+            Self::Video,
+            Self::Audio,
+            Self::Document,
+        ]
+        .into_iter()
+        .find(|kind| kind.tool() == tool)
+    }
 }
 
 /// How the locator names the content for the agent. `Unsaved` is a display name, never a path.
