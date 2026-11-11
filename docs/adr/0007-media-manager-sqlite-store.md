@@ -24,18 +24,23 @@ The alternatives considered were:
    amplification, rewrite cost, and crash window remain; search would re-read the log.
 2. **A pure-Rust embedded database (for example `redb`).** No C toolchain in the build, but
    no SQL, no FTS5, and a bespoke query language and migration mechanism.
-3. **Embedded SQLite via `rusqlite` with the bundled C amalgamation.** SQL, FTS5, WAL,
-   `PRAGMA user_version`, `secure_delete`, and a mature recovery path, at the cost of a
-   vendored C compile and a new third-party dependency.
+3. **Embedded SQLite via `rusqlite`, linked against the SQLite the platform ships.**
+   SQL, FTS5, WAL, `PRAGMA user_version`, `secure_delete`, and a mature recovery path, with
+   no C compilation in this repository.
+4. **Embedded SQLite via `rusqlite` with the bundled C amalgamation.** The same engine at a
+   pinned version, but it requires a C compiler for every target. The self-hosted CI runner
+   cross-compiles both Windows (MSVC) and macOS (arm64) from Linux and has neither `clang-cl`
+   nor an Apple SDK, so this option cannot pass the required checks without rebuilding the
+   CI infrastructure.
 
 The project already documents SQLite WAL as the target in `docs/protocols/data-ownership.md`
 and `docs/protocols/packages-and-processes.md`, and RFC #207 requires FTS5 explicitly, so
-option 3 is the only one that satisfies the requested query surface without inventing it.
+option 3 is the only one that satisfies the requested query surface and the existing CI.
 
 ## Decision
 
-Adopt **`rusqlite` with the `bundled` feature** (SQLite compiled from the vendored
-amalgamation, including FTS5; verify with a schema test) for `media-manager`'s persistence.
+Adopt **`rusqlite` (0.36, no `bundled` feature) linked against the platform SQLite** for
+`media-manager`'s persistence:
 
 1. **Two database files, one private engine.** History lives in `history.sqlite3`
    (`ConversationStore`); observation metadata lives in `media.sqlite3` (`MediaManager`).
@@ -66,6 +71,15 @@ amalgamation, including FTS5; verify with a schema test) for `media-manager`'s p
    is not left in free pages.
 7. **Pixels stay ephemeral.** FTS5 indexes text fields only. `put_ephemeral` continues to
    hold bytes strictly in RAM and is tested to create no database or file.
+8. **The platform library, probed at open.** Windows links `winsqlite3.dll` (Windows 10
+   2004 and later) and macOS/Linux link their system `libsqlite3`. `media-manager/build.rs`
+   turns `sqlite3.def` into a `sqlite3.lib` import library for Windows, and points the
+   linker at a versioned runtime library on a Linux host without the `-dev` package. Since
+   the engine version follows the OS, `Database::open` probes FTS5 on an in-memory
+   connection: a library without FTS5 is reported as an `Issue` and the store stays
+   unavailable, never mistaken for corruption. `rusqlite` is held at 0.36 because 0.41
+   calls `sqlite3_set_clientdata` (added in SQLite 3.44), which the 3.43 library on
+   Windows does not export.
 
 This ADR does not authorize persisting the live `ThemeRouter` registry, which
 `docs/protocols/data-ownership.md` keeps in memory. It only indexes structured metadata
@@ -75,8 +89,11 @@ that callers already choose to record.
 
 - **Easier:** time/app/URL/document/keyword queries, concurrent readers under WAL,
   schema upgrades with a known version, consistent privacy erasure, and corruption
-  recovery with an audit trail.
-- **Harder:** the build now compiles a vendored SQLite (a C compiler on the build host);
+  recovery with an audit trail. The build gains no C toolchain requirement.
+- **Harder:** the SQLite version and compile options now follow the operating system
+  instead of a pinned amalgamation. Windows 10 2004+ (winsqlite3 3.43.2, verified with
+  FTS5 and `secure_delete`) and current macOS releases are the supported floor; the FTS5
+  probe at open turns an older or stripped library into a reported degradation.
   `media-manager` carries a native dependency and must keep its schema migrations tested;
   FTS shadow tables enlarge the database, so retention remains the separate open question
   in `docs/current-status.md`.
@@ -86,7 +103,8 @@ that callers already choose to record.
 - **Rollback:** the legacy import is one-way only after verification. A pre-merge copy of
   the database file plus the corrupt-backup path are the recovery routes; deleting
   `history.sqlite3` starts empty and the legacy file (when still present) is re-imported.
-- **Verification:** migration, FTS, filter, erasure, corruption, newer-schema, and
-  zero-disk-ephemeral tests in `cargo test -p media-manager`; `cargo clippy -D warnings`;
-  the layer/facade check. The artifact store (SHA-256, orphan GC) and the cross-process
-  ephemeral transport remain separate RFC #207 child issues.
+- **Verification:** migration, FTS, filter, erasure, corruption, newer-schema, FTS5
+  capability, and zero-disk-ephemeral tests in `cargo test -p media-manager`;
+  `cargo clippy -D warnings`; the layer/facade check. The Windows test binary is checked
+  to import `winsqlite3.dll`. The artifact store (SHA-256, orphan GC) and the
+  cross-process ephemeral transport remain separate RFC #207 child issues.

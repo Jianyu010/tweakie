@@ -27,7 +27,7 @@ protocols = { path = "src/protocols" }
 rules = { path = "src/rules" }
 tweaker = { path = "src/tweaker" }
 usecase = { path = "src/usecase" }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = "0.36"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

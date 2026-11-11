@@ -33,6 +33,16 @@ impl Database {
     /// or an unsupported newer schema.
     pub(crate) fn open(path: PathBuf, schema: Schema) -> (Self, Vec<Issue>) {
         let mut issues = Vec::new();
+        if let Err(error) = fts5_available() {
+            issues.push(Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "this platform's SQLite build cannot do FTS5 ({error}); {} was not opened",
+                    path.display()
+                ),
+            ));
+            return (Self::unavailable(path), issues);
+        }
         if is_symlink(&path) {
             issues.push(Issue::new(
                 IssueKind::Failed,
@@ -181,6 +191,14 @@ impl Database {
 
 fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// The schemas need FTS5; the platform library is not guaranteed to include it, so checking
+/// once up front turns a missing module into a clear `Issue` instead of a corruption rebuild.
+fn fts5_available() -> Result<(), String> {
+    let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
+    conn.execute_batch("CREATE VIRTUAL TABLE fts5_probe USING fts5(text);")
+        .map_err(|error| error.to_string())
 }
 
 fn open_writable(path: &Path) -> rusqlite::Result<Connection> {
@@ -337,4 +355,14 @@ pub(crate) fn fts_query(text: &str) -> Option<String> {
         .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" AND "))
+}
+
+#[cfg(test)]
+mod tests {
+    /// The platform library should provide FTS5; a failure here explains why every store is
+    /// unavailable rather than looking like a storage bug.
+    #[test]
+    fn the_platform_sqlite_has_fts5() {
+        super::fts5_available().unwrap();
+    }
 }
