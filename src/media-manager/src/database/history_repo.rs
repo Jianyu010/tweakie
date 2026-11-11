@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use crate::database::{from_unix_seconds, fts_query, unix_seconds};
+use crate::database::{from_unix_millis, fts_query, unix_millis};
 use crate::history::{Conversation, ConversationQuery, ConversationTurn, HistoryErase};
 
 /// The largest page a query may ask for, so one search cannot load the whole history.
@@ -42,8 +42,8 @@ pub(crate) fn search(
         0 => default_limit,
         requested => requested.min(MAX_QUERY_LIMIT),
     };
-    let since = query.since.map(unix_seconds);
-    let until = query.until.map(unix_seconds);
+    let since = query.since.map(unix_millis);
+    let until = query.until.map(unix_millis);
 
     let ids: Vec<String> = match query.text.as_deref().and_then(fts_query) {
         Some(fts) => {
@@ -118,11 +118,11 @@ pub(crate) fn save_one(conn: &Connection, conversation: &Conversation) -> rusqli
     let created_at = conversation
         .turns
         .first()
-        .map_or(0, |turn| unix_seconds(turn.asked_at));
+        .map_or(0, |turn| unix_millis(turn.asked_at));
     let updated_at = conversation
         .turns
         .last()
-        .map_or(created_at, |turn| unix_seconds(turn.asked_at));
+        .map_or(created_at, |turn| unix_millis(turn.asked_at));
     let allowed_apps = match &conversation.allowed_apps {
         Some(apps) => Some(
             serde_json::to_string(apps)
@@ -153,7 +153,7 @@ pub(crate) fn save_one(conn: &Connection, conversation: &Conversation) -> rusqli
             turn.question,
             turn.answer,
             turn.context_description,
-            unix_seconds(turn.asked_at),
+            unix_millis(turn.asked_at),
         ])?;
     }
     Ok(())
@@ -197,7 +197,7 @@ pub(crate) fn erase(conn: &Connection, target: &HistoryErase) -> rusqlite::Resul
         HistoryErase::TimeRange { since, until } => {
             let turns = transaction.execute(
                 "DELETE FROM turns WHERE asked_at >= ?1 AND asked_at <= ?2",
-                params![unix_seconds(*since), unix_seconds(*until)],
+                params![unix_millis(*since), unix_millis(*until)],
             )?;
             let conversations = transaction.execute(
                 "DELETE FROM conversations
@@ -269,7 +269,11 @@ fn load_one(conn: &Connection, id: &str) -> rusqlite::Result<Option<Conversation
     let allowed_apps = allowed_apps
         .as_deref()
         .and_then(|json| serde_json::from_str(json).ok());
-    let turns = load_turns(conn, &id)?;
+    let Some(turns) = load_turns(conn, &id)? else {
+        // One unreadable turn makes the whole conversation unreadable; the caller counts it
+        // as skipped instead of failing the page.
+        return Ok(None);
+    };
     Ok(Some(Conversation {
         id: uuid,
         turns,
@@ -277,19 +281,31 @@ fn load_one(conn: &Connection, id: &str) -> rusqlite::Result<Option<Conversation
     }))
 }
 
-fn load_turns(conn: &Connection, id: &str) -> rusqlite::Result<Vec<ConversationTurn>> {
+fn load_turns(conn: &Connection, id: &str) -> rusqlite::Result<Option<Vec<ConversationTurn>>> {
     let mut statement = conn.prepare(
         "SELECT question, answer, context_description, asked_at
          FROM turns WHERE conversation_id = ?1 ORDER BY position ASC",
     )?;
-    statement
-        .query_map([id], |row| {
-            Ok(ConversationTurn {
-                question: row.get(0)?,
-                answer: row.get(1)?,
-                context_description: row.get(2)?,
-                asked_at: from_unix_seconds(row.get(3)?),
-            })
-        })?
-        .collect()
+    let rows = statement.query_map([id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut turns = Vec::new();
+    for row in rows {
+        let (question, answer, context_description, asked_at) = row?;
+        let Some(asked_at) = from_unix_millis(asked_at) else {
+            return Ok(None);
+        };
+        turns.push(ConversationTurn {
+            question,
+            answer,
+            context_description,
+            asked_at,
+        });
+    }
+    Ok(Some(turns))
 }

@@ -15,8 +15,17 @@ pub(crate) enum Schema {
     Media,
 }
 
-/// The schema version this crate writes. A database with a higher version is opened read-only.
-pub(crate) const SCHEMA_VERSION: i64 = 1;
+impl Schema {
+    /// The schema version this crate writes for this domain. A database with a higher version
+    /// is opened read-only; the two domains version independently, so a change to one never
+    /// reinterprets the other.
+    pub(crate) fn version(self) -> i64 {
+        match self {
+            Self::History => 1,
+            Self::Media => 1,
+        }
+    }
+}
 
 /// Creates the tables, indexes, FTS5 indexes and triggers for `schema`.
 pub(crate) fn apply(conn: &Connection, schema: Schema) -> rusqlite::Result<()> {

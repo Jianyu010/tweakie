@@ -103,8 +103,11 @@ pub struct HistoryEraseReport {
 pub struct ConversationStore {
     db: Database,
     path: PathBuf,
+    /// A sibling legacy `history.json` that could not be fully imported and is still on disk.
+    /// An erasure removes it, so a restart cannot re-import rows the user asked to erase.
+    legacy_path: Option<PathBuf>,
     conversations: Vec<Conversation>,
-    /// What opening, importing, or reloading reported; kept for callers that want to surface it.
+    /// What opening, importing, reloading, or clearing reported; kept so callers can surface it.
     issues: Vec<Issue>,
 }
 
@@ -129,10 +132,11 @@ impl ConversationStore {
         let mut store = Self {
             db,
             path: db_path,
+            legacy_path: legacy_path.filter(|legacy| legacy.exists()),
             conversations: Vec::new(),
             issues: Vec::new(),
         };
-        if let Some(legacy) = legacy_path.filter(|legacy| legacy.exists()) {
+        if let Some(legacy) = store.legacy_path.clone() {
             issues.extend(store.import_legacy(&legacy));
         }
         issues.extend(store.reload());
@@ -197,16 +201,21 @@ impl ConversationStore {
     }
 
     /// Removes what `target` names, then checkpoints and vacuums so erased text does not linger.
+    /// A retained legacy `history.json` is removed too, because importing it on a later start
+    /// would bring back the erased rows.
     pub fn erase(&mut self, target: &HistoryErase) -> (HistoryEraseReport, Vec<Issue>) {
         let mut issues = Vec::new();
         let report = match self
             .db
             .with_writable_connection(|conn| history_repo::erase(conn, target))
         {
-            Ok((conversations, turns)) => HistoryEraseReport {
-                conversations,
-                turns,
-            },
+            Ok((conversations, turns)) => {
+                issues.extend(self.discard_legacy());
+                HistoryEraseReport {
+                    conversations,
+                    turns,
+                }
+            }
             Err(issue) => {
                 issues.push(issue);
                 HistoryEraseReport::default()
@@ -223,6 +232,8 @@ impl ConversationStore {
             .with_writable_connection(|conn| history_repo::clear(conn).map(|_| ()))
             .map_err(io_error)?;
         self.conversations.clear();
+        let legacy_issues = self.discard_legacy();
+        self.issues.extend(legacy_issues);
         let _ = self.db.vacuum();
         Ok(())
     }
@@ -252,7 +263,7 @@ impl ConversationStore {
 
     /// Reads a legacy `history.json`, imports conversations missing from the store, verifies
     /// that the newest ones are readable, and only then removes the legacy file.
-    fn import_legacy(&self, legacy: &Path) -> Vec<Issue> {
+    fn import_legacy(&mut self, legacy: &Path) -> Vec<Issue> {
         let data = match std::fs::read(legacy) {
             Ok(data) => data,
             Err(error) => {
@@ -307,7 +318,10 @@ impl ConversationStore {
             )];
         }
         match std::fs::remove_file(legacy) {
-            Ok(()) => Vec::new(),
+            Ok(()) => {
+                self.legacy_path = None;
+                Vec::new()
+            }
             Err(error) => vec![Issue::new(
                 IssueKind::Failed,
                 format!(
@@ -315,6 +329,49 @@ impl ConversationStore {
                     legacy.display()
                 ),
             )],
+        }
+    }
+
+    /// Removes a retained legacy file after a successful erasure. If deletion fails, a rename
+    /// to a name the importer never reads keeps it from resurrecting erased rows.
+    fn discard_legacy(&mut self) -> Vec<Issue> {
+        let Some(legacy) = self.legacy_path.clone() else {
+            return Vec::new();
+        };
+        if !legacy.exists() {
+            self.legacy_path = None;
+            return Vec::new();
+        }
+        match std::fs::remove_file(&legacy) {
+            Ok(()) => {
+                self.legacy_path = None;
+                Vec::new()
+            }
+            Err(error) => {
+                let rejected = legacy.with_extension("json.rejected");
+                match std::fs::rename(&legacy, &rejected) {
+                    Ok(()) => {
+                        self.legacy_path = None;
+                        vec![Issue::new(
+                            IssueKind::Failed,
+                            format!(
+                                "could not remove {} ({error}); renamed it to {} so it is not \
+                                 re-imported",
+                                legacy.display(),
+                                rejected.display()
+                            ),
+                        )]
+                    }
+                    Err(rename_error) => vec![Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "could not remove {} ({error}) nor rename it ({rename_error}); a \
+                             later start may re-import erased history",
+                            legacy.display()
+                        ),
+                    )],
+                }
+            }
         }
     }
 }
@@ -376,6 +433,14 @@ mod tests {
 
     fn temp_store_path(extension: &str) -> PathBuf {
         unique_temp_dir("history").join(format!("history.{extension}"))
+    }
+
+    fn corrupt_backups(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
+            .count()
     }
 
     #[test]
@@ -472,6 +537,31 @@ mod tests {
     }
 
     #[test]
+    fn erasing_removes_a_retained_legacy_file_so_it_cannot_resurrect_rows() {
+        let dir = unique_temp_dir("history-erase-legacy");
+        let legacy = dir.join("history.json");
+        std::fs::write(&legacy, b"not json").unwrap();
+        let mut store = ConversationStore::open(&legacy);
+        store
+            .save(&conversation("current", T0 + Duration::from_secs(1)))
+            .unwrap();
+
+        let (report, issues) = store.erase(&HistoryErase::All);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(report.conversations, 1);
+        assert!(
+            !legacy.exists(),
+            "an erasure removes the legacy file a restart would re-import"
+        );
+        assert!(
+            ConversationStore::open(&legacy).conversations().is_empty(),
+            "a restart does not bring erased rows back"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn searches_turns_and_filters_by_time() {
         let path = temp_store_path("sqlite3");
         let mut store = ConversationStore::open(&path);
@@ -545,6 +635,103 @@ mod tests {
     }
 
     #[test]
+    fn ordering_and_erasure_keep_millisecond_resolution() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        let early = conversation("early", T0 + Duration::from_millis(1_000));
+        let late = conversation("late", T0 + Duration::from_millis(1_800));
+        store.save(&early).unwrap();
+        store.save(&late).unwrap();
+
+        let reloaded = ConversationStore::open(&path);
+        assert_eq!(
+            reloaded.conversations()[0].id,
+            late.id,
+            "a turn 800 ms later still sorts first"
+        );
+
+        let (report, issues) = store.erase(&HistoryErase::TimeRange {
+            since: T0,
+            until: T0 + Duration::from_millis(1_500),
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            report.turns, 1,
+            "only the turn inside the millisecond window"
+        );
+        assert_eq!(
+            store
+                .conversations()
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            [late.id]
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn an_unversioned_file_with_tables_is_left_untouched_not_rebuilt() {
+        let path = temp_store_path("sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE foreign_table(x INTEGER);")
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+
+        let (mut store, issues) = ConversationStore::open_with_issues(&path);
+
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("left untouched")),
+            "{issues:?}"
+        );
+        assert!(
+            store.save(&conversation("denied", T0)).is_err(),
+            "a file this build does not understand is never written"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the unsupported file was not rewritten"
+        );
+        assert_eq!(
+            corrupt_backups(path.parent().unwrap()),
+            0,
+            "it was not moved aside as corrupt"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_row_with_an_unrepresentable_timestamp_is_skipped_not_fatal() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        store
+            .save(&conversation("ok", T0 + Duration::from_secs(1)))
+            .unwrap();
+        drop(store);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("UPDATE turns SET asked_at = ?1", [i64::MAX])
+                .unwrap();
+        }
+
+        let (store, issues) = ConversationStore::open_with_issues(&path);
+
+        assert!(store.conversations().is_empty());
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("could not be read")),
+            "{issues:?}"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn a_corrupt_store_is_backed_up_and_rebuilt() {
         let path = temp_store_path("sqlite3");
         std::fs::write(&path, b"not a sqlite database").unwrap();
@@ -584,6 +771,16 @@ mod tests {
             store.save(&conversation("denied", T0)).is_err(),
             "a newer schema is never overwritten"
         );
+        assert_eq!(
+            corrupt_backups(path.parent().unwrap()),
+            0,
+            "a newer schema is not treated as damage"
+        );
+        let version: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 99, "the file is left as the newer build wrote it");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

@@ -2,9 +2,11 @@
 //! [`crate::media::MediaManager`] (RFC #207, ADR-0007).
 //!
 //! One connection per store behind a mutex; WAL so other processes may read while this one
-//! writes. Opening is defensive: an integrity check runs first, a damaged file is moved aside
-//! and rebuilt, and a schema newer than this build opens read-only. Every failure is an
-//! `Issue`, never a panic (Invariant 8).
+//! writes. Opening is defensive but conservative: a file is only moved aside and rebuilt when
+//! the engine confirms physical damage. A schema this build cannot read, or a transient
+//! failure such as a busy lock or a full disk, leaves the file untouched and reports an
+//! `Issue`; a schema newer than this build opens read-only. Every failure is an `Issue`,
+//! never a panic (Invariant 8).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -17,15 +19,41 @@ pub(crate) mod history_repo;
 pub(crate) mod metadata_repo;
 mod schema;
 
-pub(crate) use schema::{SCHEMA_VERSION, Schema};
+pub(crate) use schema::Schema;
 
-/// The connection state of one store. `None` means opening and the one rebuild attempt both
-/// failed; the store then answers every operation with an `Issue`.
+/// The connection state of one store. `None` means opening failed; the store then answers
+/// every operation with an `Issue`.
 #[derive(Debug)]
 pub(crate) struct Database {
     path: PathBuf,
     connection: Mutex<Option<Connection>>,
     writable: bool,
+}
+
+/// Why [`prepare`] did not yield a usable writable connection.
+#[derive(Debug)]
+enum Problem {
+    /// The engine confirmed physical damage; a backup and rebuild is the recovery.
+    Damaged(String),
+    /// The file is intact but this build cannot use it, or the failure was transient. It must
+    /// be left exactly as it is, so a later run or a newer build can still read it.
+    Unusable(String),
+}
+
+impl Problem {
+    fn classify(context: &str, error: rusqlite::Error) -> Self {
+        if is_damage(&error) {
+            Self::Damaged(format!("{context}: {error}"))
+        } else {
+            Self::Unusable(format!("{context}: {error}"))
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Damaged(message) | Self::Unusable(message) => message,
+        }
+    }
 }
 
 impl Database {
@@ -73,10 +101,10 @@ impl Database {
             }
         }
 
-        match open_writable(&path)
-            .map_err(|error| error.to_string())
-            .and_then(|conn| prepare(conn, schema, &path))
-        {
+        let opened = open_writable(&path)
+            .map_err(|error| Problem::classify("cannot open", error))
+            .and_then(|conn| prepare(conn, schema, &path));
+        match opened {
             Ok((conn, writable, mut prepared)) => {
                 issues.append(&mut prepared);
                 (
@@ -88,7 +116,7 @@ impl Database {
                     issues,
                 )
             }
-            Err(error) => match rebuild(&path, schema) {
+            Err(Problem::Damaged(error)) => match rebuild(&path, schema) {
                 Ok((conn, writable, mut recovered)) => {
                     issues.push(Issue::new(
                         IssueKind::Failed,
@@ -120,6 +148,16 @@ impl Database {
                     (Self::unavailable(path), issues)
                 }
             },
+            Err(Problem::Unusable(error)) => {
+                issues.push(Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "database {} is unavailable ({error}); the file was left untouched",
+                        path.display()
+                    ),
+                ));
+                (Self::unavailable(path), issues)
+            }
         }
     }
 
@@ -210,30 +248,34 @@ fn open_writable(path: &Path) -> rusqlite::Result<Connection> {
     )
 }
 
+/// Reads the version without writing, returns a newer-schema file read-only, and otherwise
+/// checks integrity before applying or accepting the schema.
 fn prepare(
     conn: Connection,
     schema: Schema,
     path: &Path,
-) -> Result<(Connection, bool, Vec<Issue>), String> {
-    configure(&conn).map_err(|error| error.to_string())?;
+) -> Result<(Connection, bool, Vec<Issue>), Problem> {
+    let expected = schema.version();
 
-    let quick: String = conn
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
-        .map_err(|error| error.to_string())?;
-    if quick != "ok" {
-        return Err(format!("integrity check failed: {quick}"));
-    }
-
+    // Read the version before configuring anything: `journal_mode=WAL` writes the header, so a
+    // database from a newer build must not be touched on the way to the read-only reopen.
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|error| error.to_string())?;
-    if version > SCHEMA_VERSION {
+        .map_err(|error| Problem::classify("cannot read the schema version", error))?;
+    if version > expected {
         drop(conn);
         let read_only = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            Problem::Unusable(format!("cannot open {} read-only: {error}", path.display()))
+        })?;
+        configure_read_only(&read_only).map_err(|error| {
+            Problem::Unusable(format!(
+                "cannot configure the read-only connection: {error}"
+            ))
+        })?;
         return Ok((
             read_only,
             false,
@@ -241,13 +283,15 @@ fn prepare(
                 IssueKind::Failed,
                 format!(
                     "database {} uses schema version {version}, newer than this build's \
-                     {SCHEMA_VERSION}; opened read-only",
+                     {expected}; opened read-only",
                     path.display()
                 ),
             )],
         ));
     }
 
+    // Decide whether this file is one we may write before configuring it: the pragmas below
+    // change the file header, and an unsupported or foreign file must stay exactly as it is.
     let tables: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master \
@@ -255,31 +299,73 @@ fn prepare(
             [],
             |row| row.get(0),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| Problem::classify("cannot inspect the schema", error))?;
+    if version == 0 && tables > 0 {
+        return Err(Problem::Unusable(
+            "schema version 0 but the file already contains tables".to_owned(),
+        ));
+    }
+    if version > 0 && version < expected {
+        return Err(Problem::Unusable(format!(
+            "schema version {version} has no migration path to {expected}"
+        )));
+    }
+
+    configure(&conn)
+        .map_err(|error| Problem::classify("cannot configure the connection", error))?;
+
+    let quick: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|error| Problem::classify("integrity check failed", error))?;
+    if quick != "ok" {
+        return Err(Problem::Damaged(format!("integrity check failed: {quick}")));
+    }
 
     if version == 0 {
-        if tables > 0 {
-            return Err("schema version 0 but the file already contains tables".into());
-        }
         let transaction = conn
             .unchecked_transaction()
-            .map_err(|error| error.to_string())?;
-        schema::apply(&transaction, schema).map_err(|error| error.to_string())?;
+            .map_err(|error| Problem::Unusable(format!("cannot start a transaction: {error}")))?;
+        schema::apply(&transaction, schema)
+            .map_err(|error| Problem::Unusable(format!("cannot create the schema: {error}")))?;
         transaction
-            .pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(|error| error.to_string())?;
-        transaction.commit().map_err(|error| error.to_string())?;
-    } else if version < SCHEMA_VERSION {
-        return Err(format!("schema version {version} has no migration path"));
+            .pragma_update(None, "user_version", expected)
+            .map_err(|error| {
+                Problem::Unusable(format!("cannot record the schema version: {error}"))
+            })?;
+        transaction
+            .commit()
+            .map_err(|error| Problem::Unusable(format!("cannot commit the schema: {error}")))?;
     }
 
     Ok((conn, true, Vec::new()))
+}
+
+/// True only for errors the engine reports as a damaged or non-SQLite file. Anything else
+/// (a lock, a permission, a full disk) must not cost the user their database.
+fn is_damage(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
 }
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(())
+}
+
+/// The read-only counterpart of [`configure`]: only connection-local settings that never
+/// write to the file.
+fn configure_read_only(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(())
@@ -303,11 +389,11 @@ fn rebuild(path: &Path, schema: Schema) -> Result<(Connection, bool, Vec<Issue>)
         }
     }
     let conn = open_writable(path).map_err(|error| error.to_string())?;
-    prepare(conn, schema, path)
+    prepare(conn, schema, path).map_err(Problem::message)
 }
 
 fn backup_path(path: &Path) -> PathBuf {
-    let stamp = unix_seconds(SystemTime::now());
+    let stamp = unix_millis(SystemTime::now());
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -329,20 +415,31 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{name}{suffix}"))
 }
 
-/// Seconds since the Unix epoch, for SQLite's INTEGER time columns. Pre-epoch times are
-/// negative rather than clamped, so ordering stays exact.
-pub(crate) fn unix_seconds(time: SystemTime) -> i64 {
+/// Milliseconds since the Unix epoch, for SQLite's INTEGER time columns. Pre-epoch times are
+/// negative rather than clamped, and values beyond the `i64` range saturate; the store is
+/// accurate to the millisecond, which is the resolution erasure and ordering are defined on.
+pub(crate) fn unix_millis(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs().min(i64::MAX as u64) as i64,
-        Err(error) => -(error.duration().as_secs().min(i64::MAX as u64) as i64),
+        Ok(duration) => duration.as_millis().min(i64::MAX as u128) as i64,
+        Err(error) => -(error.duration().as_millis().min(i64::MAX as u128) as i64),
     }
 }
 
-pub(crate) fn from_unix_seconds(seconds: i64) -> SystemTime {
-    if seconds >= 0 {
-        UNIX_EPOCH + Duration::from_secs(seconds as u64)
+/// The inverse of [`unix_millis`], or `None` for a stored value outside years 1–9999. A row
+/// with such a value is unreadable rather than a panic: a corrupted or future-written row must
+/// not take the whole store down.
+pub(crate) fn from_unix_millis(millis: i64) -> Option<SystemTime> {
+    // 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999Z.
+    const MIN_MILLIS: i64 = -62_135_596_800_000;
+    const MAX_MILLIS: i64 = 253_402_300_799_999;
+    if !(MIN_MILLIS..=MAX_MILLIS).contains(&millis) {
+        return None;
+    }
+    let duration = Duration::from_millis(millis.unsigned_abs());
+    if millis >= 0 {
+        UNIX_EPOCH.checked_add(duration)
     } else {
-        UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
+        UNIX_EPOCH.checked_sub(duration)
     }
 }
 
@@ -364,5 +461,13 @@ mod tests {
     #[test]
     fn the_platform_sqlite_has_fts5() {
         super::fts5_available().unwrap();
+    }
+
+    /// Extreme stored values are rejected, never a panic from `SystemTime` arithmetic.
+    #[test]
+    fn extreme_stored_timestamps_are_unreadable_not_fatal() {
+        assert!(super::from_unix_millis(i64::MAX).is_none());
+        assert!(super::from_unix_millis(i64::MIN).is_none());
+        assert!(super::from_unix_millis(0).is_some());
     }
 }

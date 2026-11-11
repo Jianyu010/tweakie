@@ -13,7 +13,7 @@ use contracts::{
     MetadataKind, MetadataRecord, TtlPolicy,
 };
 
-use crate::database::{Database, Schema, metadata_repo};
+use crate::database::{Database, Schema, metadata_repo, unix_millis};
 
 /// The default hold a reader gets on an item: long enough to read a frame, short enough that a
 /// crashed reader cannot pin memory for long.
@@ -394,7 +394,8 @@ impl MediaManager {
     /// Records one metadata record (never pixels, never full text dumps), keeping the most
     /// recent [`MAX_METADATA_INDEX`] in memory and inserting every accepted record into
     /// `media.sqlite3` under the base directory. A sibling legacy `metadata.jsonl` is imported
-    /// once and deleted only after every line parsed; otherwise it is kept and reported. The
+    /// once and then removed, malformed lines included and reported, so a later start cannot
+    /// re-import records an erasure removed. The
     /// privacy gate drops sensitive records —
     /// while capture is paused, or when the frontmost app is denied (an unidentified app is
     /// denied whenever a deny list exists, failing closed like the driver policy, #177) —
@@ -485,6 +486,8 @@ impl MediaManager {
     }
 
     /// Removes what `target` names, then checkpoints and vacuums so erased text does not linger.
+    /// The in-memory index is pruned only after the store confirms the erasure, on the same
+    /// millisecond grid the database compares, so both views stay consistent.
     pub fn erase_metadata(&mut self, target: &MediaErase) -> (MediaEraseReport, Vec<Issue>) {
         let mut issues = self.ensure_database();
         let report = match self
@@ -496,6 +499,10 @@ impl MediaManager {
                 if let Some(db) = self.db.as_ref() {
                     issues.extend(db.vacuum());
                 }
+                prune_metadata(&mut self.metadata, target);
+                if matches!(target, MediaErase::All) {
+                    issues.extend(self.remove_legacy_files());
+                }
                 MediaEraseReport { records }
             }
             Some(Err(issue)) => {
@@ -504,18 +511,6 @@ impl MediaManager {
             }
             None => MediaEraseReport::default(),
         };
-        match target {
-            MediaErase::All => self.metadata.clear(),
-            MediaErase::TimeRange { since, until } => self
-                .metadata
-                .retain(|record| record.recorded_at < *since || record.recorded_at > *until),
-            MediaErase::Session { session_id } => self
-                .metadata
-                .retain(|record| &record.session_id != session_id),
-            MediaErase::App { app_id } => self.metadata.retain(|record| {
-                metadata_repo::app_of(&record.payload).as_deref() != Some(app_id.as_str())
-            }),
-        }
         (report, issues)
     }
 
@@ -530,27 +525,44 @@ impl MediaManager {
             match db.with_writable_connection(|conn| metadata_repo::import_jsonl(conn, &legacy)) {
                 Ok(report) => {
                     if report.skipped > 0 {
-                        // Keep the file so the skipped lines are not lost; valid lines are
-                        // upserted by id, so a later attempt is harmless.
+                        // Unparseable lines cannot be attributed to a record, so they are
+                        // discarded with the file rather than left to be re-imported later.
                         issues.push(Issue::new(
                             IssueKind::Failed,
                             format!(
                                 "imported {} metadata.jsonl records; {} malformed lines were \
-                                 skipped and the legacy file was kept",
+                                 discarded",
                                 report.imported, report.skipped
                             ),
                         ));
-                    } else if let Err(error) = std::fs::remove_file(&legacy) {
-                        issues.push(Issue::new(
-                            IssueKind::Failed,
-                            format!("imported metadata.jsonl but could not remove it: {error}"),
-                        ));
                     }
+                    issues.extend(remove_imported_legacy(&legacy));
                 }
+                // The import transaction rolled back, so the file still holds data this
+                // store does not have; keep it for a later, writable attempt.
                 Err(issue) => issues.push(issue),
             }
         }
         self.db = Some(db);
+        issues
+    }
+
+    /// Removes legacy logs left by an earlier version after an erase-all, including the
+    /// non-importable rename target used when deletion previously failed.
+    fn remove_legacy_files(&self) -> Vec<Issue> {
+        let mut issues = Vec::new();
+        for name in ["metadata.jsonl", "metadata.jsonl.rejected"] {
+            let path = self.base.join(name);
+            if !path.exists() {
+                continue;
+            }
+            if let Err(error) = std::fs::remove_file(&path) {
+                issues.push(Issue::new(
+                    IssueKind::Failed,
+                    format!("could not remove {}: {error}", path.display()),
+                ));
+            }
+        }
         issues
     }
 
@@ -631,6 +643,58 @@ impl MediaManager {
         }
         self.order.retain(|id| self.ephemeral.contains_key(id));
         report
+    }
+}
+
+/// Mirrors a successful store erasure in the in-memory index, using the same millisecond
+/// resolution the database stored and compared.
+fn prune_metadata(records: &mut Vec<MetadataRecord>, target: &MediaErase) {
+    match target {
+        MediaErase::All => records.clear(),
+        MediaErase::TimeRange { since, until } => {
+            let since = unix_millis(*since);
+            let until = unix_millis(*until);
+            records.retain(|record| {
+                let recorded_at = unix_millis(record.recorded_at);
+                recorded_at < since || recorded_at > until
+            });
+        }
+        MediaErase::Session { session_id } => {
+            records.retain(|record| &record.session_id != session_id);
+        }
+        MediaErase::App { app_id } => records.retain(|record| {
+            metadata_repo::app_of(&record.payload).as_deref() != Some(app_id.as_str())
+        }),
+    }
+}
+
+/// Removes a legacy log whose contents are now in SQLite. If deletion fails, renaming it to a
+/// name the importer never reads keeps a later start from re-importing erased records.
+fn remove_imported_legacy(legacy: &Path) -> Vec<Issue> {
+    match std::fs::remove_file(legacy) {
+        Ok(()) => Vec::new(),
+        Err(error) => {
+            let rejected = legacy.with_extension("jsonl.rejected");
+            match std::fs::rename(legacy, &rejected) {
+                Ok(()) => vec![Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "imported {} but could not remove it ({error}); renamed it to {} so it \
+                         is not re-imported",
+                        legacy.display(),
+                        rejected.display()
+                    ),
+                )],
+                Err(rename_error) => vec![Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "imported {} but could not remove it ({error}) nor rename it \
+                         ({rename_error}); a later start may re-import it",
+                        legacy.display()
+                    ),
+                )],
+            }
+        }
     }
 }
 
@@ -1041,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_legacy_jsonl_keeps_the_file_and_imports_valid_lines() {
+    fn a_malformed_legacy_jsonl_is_imported_then_removed() {
         let dir = unique_temp_dir("media-manager-bad-legacy");
         let valid = serde_json::to_string(&record("md-1", MetadataKind::Observation)).unwrap();
         std::fs::write(
@@ -1063,8 +1127,8 @@ mod tests {
             "{issues:?}"
         );
         assert!(
-            dir.join("metadata.jsonl").exists(),
-            "an incompletely imported legacy log is kept"
+            !dir.join("metadata.jsonl").exists(),
+            "the log is removed, so a later start cannot re-import erased records"
         );
         let (stored, _) = manager.query_metadata(&MetadataQuery {
             limit: 100,
@@ -1075,6 +1139,26 @@ mod tests {
             "valid line imported"
         );
         assert!(stored.iter().any(|record| record.id == "md-2"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn erasing_all_removes_legacy_and_rejected_files() {
+        let dir = unique_temp_dir("media-manager-erase-legacy");
+        std::fs::write(dir.join("metadata.jsonl.rejected"), b"raw legacy line").unwrap();
+        let mut manager = MediaManager::new(&dir);
+        manager.append_metadata(
+            record("md-1", MetadataKind::SessionTransition),
+            &CapturePolicy::default(),
+        );
+
+        let (_, issues) = manager.erase_metadata(&MediaErase::All);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(
+            !dir.join("metadata.jsonl.rejected").exists(),
+            "erase-all leaves no legacy text on disk"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1219,6 +1303,87 @@ mod tests {
         let (stored, _) = manager.query_metadata(&MetadataQuery::default());
         assert!(stored.is_empty());
         assert!(manager.metadata().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_failed_store_erasure_keeps_the_in_memory_index() {
+        let dir = unique_temp_dir("media-manager-readonly-erase");
+        {
+            let conn = rusqlite::Connection::open(dir.join("media.sqlite3")).unwrap();
+            conn.pragma_update(None, "user_version", 99i64).unwrap();
+        }
+        let mut manager = MediaManager::new(&dir);
+        let issues = manager.append_metadata(
+            record("md-1", MetadataKind::SessionTransition),
+            &CapturePolicy::default(),
+        );
+        assert!(
+            !issues.is_empty(),
+            "a read-only store reports the failed write"
+        );
+        assert_eq!(manager.metadata().len(), 1, "the record stays in memory");
+
+        let (report, issues) = manager.erase_metadata(&MediaErase::All);
+
+        assert_eq!(report.records, 0);
+        assert!(!issues.is_empty(), "the store refused the erasure");
+        assert_eq!(
+            manager.metadata().len(),
+            1,
+            "the in-memory index mirrors the store, so it is not pruned on failure"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn metadata_erasure_matches_the_store_at_millisecond_resolution() {
+        let dir = unique_temp_dir("media-manager-erase-millis");
+        let policy = CapturePolicy::default();
+        let mut manager = MediaManager::new(&dir);
+        manager.append_metadata(
+            record_with_payload(
+                "md-a",
+                MetadataKind::Observation,
+                T0 + Duration::from_millis(1_000),
+                serde_json::json!({}),
+            ),
+            &policy,
+        );
+        manager.append_metadata(
+            record_with_payload(
+                "md-b",
+                MetadataKind::Observation,
+                T0 + Duration::from_millis(1_800),
+                serde_json::json!({}),
+            ),
+            &policy,
+        );
+
+        let (report, issues) = manager.erase_metadata(&MediaErase::TimeRange {
+            since: T0,
+            until: T0 + Duration::from_millis(1_500),
+        });
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(report.records, 1, "only the record inside the window");
+        assert_eq!(
+            manager
+                .metadata()
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            ["md-b"],
+            "the in-memory index uses the same millisecond grid"
+        );
+        let (stored, _) = manager.query_metadata(&MetadataQuery::default());
+        assert_eq!(
+            stored
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            ["md-b"]
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

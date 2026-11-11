@@ -7,7 +7,7 @@ use contracts::{MetadataKind, MetadataRecord};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-use crate::database::{from_unix_seconds, fts_query, unix_seconds};
+use crate::database::{from_unix_millis, fts_query, unix_millis};
 use crate::media::{MediaErase, MetadataQuery};
 
 /// The most text one record contributes to the FTS index; a structured payload is small by
@@ -46,7 +46,7 @@ pub(crate) fn insert(conn: &Connection, record: &MetadataRecord) -> rusqlite::Re
             record.id,
             record.session_id,
             kind_name(record.kind),
-            unix_seconds(record.recorded_at),
+            unix_millis(record.recorded_at),
             payload,
             search_text(&record.payload),
             app_of(&record.payload),
@@ -91,8 +91,8 @@ pub(crate) fn query(
             query.app,
             query.url,
             query.document,
-            query.since.map(unix_seconds),
-            query.until.map(unix_seconds),
+            query.since.map(unix_millis),
+            query.until.map(unix_millis),
             text,
             limit as i64,
         ],
@@ -111,9 +111,10 @@ pub(crate) fn query(
     let mut skipped = 0;
     for row in rows {
         let (id, session_id, kind, recorded_at, payload) = row?;
-        let (Some(kind), Ok(payload)) = (
+        let (Some(kind), Ok(payload), Some(recorded_at)) = (
             kind_from_name(&kind),
             serde_json::from_str::<Value>(&payload),
+            from_unix_millis(recorded_at),
         ) else {
             skipped += 1;
             continue;
@@ -122,7 +123,7 @@ pub(crate) fn query(
             id,
             session_id,
             kind,
-            recorded_at: from_unix_seconds(recorded_at),
+            recorded_at,
             payload,
         });
     }
@@ -139,7 +140,7 @@ pub(crate) fn erase(conn: &Connection, target: &MediaErase) -> rusqlite::Result<
         MediaErase::All => transaction.execute("DELETE FROM metadata", [])?,
         MediaErase::TimeRange { since, until } => transaction.execute(
             "DELETE FROM metadata WHERE recorded_at >= ?1 AND recorded_at <= ?2",
-            params![unix_seconds(*since), unix_seconds(*until)],
+            params![unix_millis(*since), unix_millis(*until)],
         )?,
         MediaErase::Session { session_id } => {
             transaction.execute("DELETE FROM metadata WHERE session_id = ?1", [session_id])?
