@@ -9,10 +9,16 @@
   no longer hashes correctly is dropped without deleting the last legacy copy; legacy
   `base/media/<name>` files are then imported once with their names preserved; incomplete temp
   files and unreferenced objects are removed only after a grace period, so another writer's
-  in-flight file is not mistaken for a crash leftover. A symlinked root/object/temp path or
-  legacy file is never followed (including a symlinked `media/objects`, which is neither walked
-  nor served), and an unavailable index skips the sweep rather than deleting files its rows
-  cannot vouch for. A read-only index still loads persisted descriptors; a read failure is
-  reported and retried rather than silently ignored.
+  in-flight file is not mistaken for a crash leftover. Objects an import just reused or created
+  are referenced explicitly, so the same sweep's orphan pass cannot delete them. A symlinked
+  base, root, object or temp path, or legacy file is never followed (including a symlinked
+  `media/objects`, which is neither walked nor served); both loading and sweeping refuse the
+  whole `base/media` chain, and an unavailable index skips the sweep rather than deleting files
+  its rows cannot vouch for. An object that cannot be inspected or read is reported and keeps
+  its row and bytes, unlike a missing or hash-mismatched object; verified objects are cached per
+  process by mtime and length so repeated `gc` does not re-hash the store. A read-only index
+  still loads persisted descriptors; a read failure is reported and retried rather than
+  silently ignored. Persisted artifacts take their own `a-<n>` id namespace, so an id minted for
+  an in-memory item before the index loads cannot alias them.
   `GcReport` reports the temp/orphan/missing/legacy counts and sweep issues. Ephemeral media
   remains memory-only and creates no file. Refs #207, closes #220.
