@@ -1,6 +1,6 @@
 # Current status
 
-Updated 2026-11-10. This page is mutable current guidance, not a history log.
+Updated 2026-11-11. This page is mutable current guidance, not a history log.
 
 ## What is accepted and built on `main` today
 
@@ -29,8 +29,11 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   `audio_analyzer`/OCR).
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).
-- **Stream 3 (#207, #193)**: `media-manager` unified storage over memory ring (`LeaseId`/TTL),
-  SQLite WAL metadata, and content-addressed blob filesystem.
+- **Stream 3 (#207, #193)**: `media-manager` unified storage — SQLite WAL history and metadata
+  landed ([ADR-0007](adr/0007-media-manager-sqlite-store.md), `Proposed`) with FTS5 search,
+  verified legacy import, and erasure; memory ring (`LeaseId`/TTL) and blob files landed in #193.
+  Artifact SHA-256/dedup/orphan GC (#220) and ephemeral eviction/cross-process transport (#221)
+  remain child issues.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
   confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
 - **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (protobuf + gRPC) and `Harness`

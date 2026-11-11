@@ -6,6 +6,7 @@
 
 pub mod api;
 
+mod database;
 mod evidence_cache;
 mod history;
 mod media;

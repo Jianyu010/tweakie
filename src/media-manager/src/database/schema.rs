@@ -1,0 +1,128 @@
+//! The private SQLite schemas, one per state domain (RFC #207, ADR-0007).
+//!
+//! History and media metadata live in separate files with their own `user_version`, so a
+//! future change to one domain cannot rewrite or corrupt the other. Every statement here is
+//! idempotent; [`apply`] is only called for a database whose `user_version` is 0.
+
+use rusqlite::Connection;
+
+/// Which domain a database file belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Schema {
+    /// `history.sqlite3`: conversations and their turns.
+    History,
+    /// `media.sqlite3`: structured metadata records.
+    Media,
+}
+
+/// The schema version this crate writes. A database with a higher version is opened read-only.
+pub(crate) const SCHEMA_VERSION: i64 = 1;
+
+/// Creates the tables, indexes, FTS5 indexes and triggers for `schema`.
+pub(crate) fn apply(conn: &Connection, schema: Schema) -> rusqlite::Result<()> {
+    match schema {
+        Schema::History => apply_history(conn),
+        Schema::Media => apply_media(conn),
+    }
+}
+
+fn apply_history(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS conversations (
+            id           TEXT PRIMARY KEY NOT NULL,
+            allowed_apps TEXT,
+            created_at   INTEGER NOT NULL,
+            updated_at   INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS turns (
+            turn_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id     TEXT NOT NULL
+                                REFERENCES conversations(id) ON DELETE CASCADE,
+            position            INTEGER NOT NULL,
+            question            TEXT NOT NULL,
+            answer              TEXT NOT NULL,
+            context_description TEXT NOT NULL,
+            asked_at            INTEGER NOT NULL,
+            UNIQUE(conversation_id, position)
+        );
+
+        CREATE INDEX IF NOT EXISTS turns_by_time ON turns(asked_at);
+        CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id, position);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+            question,
+            answer,
+            context_description,
+            content='turns',
+            content_rowid='turn_id',
+            tokenize='unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS turns_ai AFTER INSERT ON turns BEGIN
+            INSERT INTO turns_fts(rowid, question, answer, context_description)
+            VALUES (new.turn_id, new.question, new.answer, new.context_description);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS turns_ad AFTER DELETE ON turns BEGIN
+            INSERT INTO turns_fts(turns_fts, rowid, question, answer, context_description)
+            VALUES ('delete', old.turn_id, old.question, old.answer, old.context_description);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS turns_au AFTER UPDATE ON turns BEGIN
+            INSERT INTO turns_fts(turns_fts, rowid, question, answer, context_description)
+            VALUES ('delete', old.turn_id, old.question, old.answer, old.context_description);
+            INSERT INTO turns_fts(rowid, question, answer, context_description)
+            VALUES (new.turn_id, new.question, new.answer, new.context_description);
+        END;
+        ",
+    )
+}
+
+fn apply_media(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS metadata (
+            row_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            id          TEXT NOT NULL UNIQUE,
+            session_id  TEXT NOT NULL,
+            kind        TEXT NOT NULL,
+            recorded_at INTEGER NOT NULL,
+            payload     TEXT NOT NULL,
+            search_text TEXT NOT NULL DEFAULT '',
+            app         TEXT,
+            url         TEXT,
+            document    TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS metadata_by_time ON metadata(recorded_at);
+        CREATE INDEX IF NOT EXISTS metadata_by_session ON metadata(session_id, recorded_at);
+        CREATE INDEX IF NOT EXISTS metadata_by_app ON metadata(app, recorded_at);
+        CREATE INDEX IF NOT EXISTS metadata_by_url ON metadata(url, recorded_at);
+        CREATE INDEX IF NOT EXISTS metadata_by_document ON metadata(document, recorded_at);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS metadata_fts USING fts5(
+            search_text,
+            content='metadata',
+            content_rowid='row_id',
+            tokenize='unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS metadata_ai AFTER INSERT ON metadata BEGIN
+            INSERT INTO metadata_fts(rowid, search_text) VALUES (new.row_id, new.search_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS metadata_ad AFTER DELETE ON metadata BEGIN
+            INSERT INTO metadata_fts(metadata_fts, rowid, search_text)
+            VALUES ('delete', old.row_id, old.search_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS metadata_au AFTER UPDATE ON metadata BEGIN
+            INSERT INTO metadata_fts(metadata_fts, rowid, search_text)
+            VALUES ('delete', old.row_id, old.search_text);
+            INSERT INTO metadata_fts(rowid, search_text) VALUES (new.row_id, new.search_text);
+        END;
+        ",
+    )
+}

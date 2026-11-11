@@ -32,8 +32,8 @@ decisions before writing code.
 ### 4. Ephemeral pixels and memory-only caches
 **Screenshots and pixel frames are never saved in history; `EvidenceCache` and `Recorder` frame rings are memory-only and cleared on session switch or policy change.**
 
-- **Locations:** `src/media-manager/src/history.rs`, `src/media-manager/src/evidence_cache.rs`, `src/recorder/src/api.rs`, AGENTS.md §4.4, ADR-0003.
-- **Enforcement:** `ConversationStore` (`history.json` or SQLite WAL) stores only the user question, the provider answer, and a text description of the context (`describe_for_history()`, omitting clips, earlier frames, and tails). The rolling `Recorder` buffer (10 s dense, 3 min sparse) and `EvidenceCache` (`h-<session>-<n>` handles, capped at 64 items or 32 MiB) reside strictly in RAM and are purged immediately when the session ends, when the user resumes an older thread, or when app access permissions change.
+- **Locations:** `src/media-manager/src/history.rs`, `src/media-manager/src/media.rs`, `src/media-manager/src/evidence_cache.rs`, `src/media-manager/src/database/`, `src/recorder/src/api.rs`, AGENTS.md §4.4, ADR-0003, ADR-0007.
+- **Enforcement:** `ConversationStore` (`history.sqlite3`, SQLite WAL with `secure_delete`, checkpoint + `VACUUM` after erasure) stores only the user question, the provider answer, and a text description of the context (`describe_for_history()`, omitting clips, earlier frames, and tails). `MediaManager` writes metadata to `media.sqlite3` and opens that store lazily, so ephemeral-only use creates no file; ephemeral bytes stay in memory and `EvidenceCache` never touches disk. The rolling `Recorder` buffer (10 s dense, 3 min sparse) and `EvidenceCache` (`h-<session>-<n>` handles, capped at 64 items or 32 MiB) reside strictly in RAM and are purged immediately when the session ends, when the user resumes an older thread, or when app access permissions change.
 
 ### 5. On-device capture and self-exclusion
 **Capture stays on device (`CapturePolicy` default-deny by stable app ID, #177) and screenshots never include Tweakie's own windows.**
