@@ -2853,8 +2853,11 @@ dependencies = [
 name = "protocols"
 version = "0.1.0"
 dependencies = [
+ "common",
  "contracts",
  "driver",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

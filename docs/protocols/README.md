@@ -26,6 +26,7 @@ stated so readers know what applies today and what is targeted.
 | [Events and authority](events-and-authority.md) | Pre-UI capture, tails, default-deny policy, action gates and error semantics |
 | [Code placement](code-placement.md) | Deciding where a new responsibility, sensor, engine, router or type belongs |
 | [Code quality](code-quality.md) | Rust 2024 edition, contract discipline, unbuilt facades and replacement guarantees |
+| [Multimedia readers](multimedia-readers.md) | Stream 1 evidence block, freshness vocabulary and the 43-entry opener capability manifest |
 | [Layered architecture spec](../specs/2026-10-22-layered-architecture.md) | Target component design, workflows and Hunter/Tweaker/Runtime interactions |
 | [Desktop Companion UI Shell spec](../specs/2026-11-11-desktop-companion-ui-shell.md) | Non-activating companion surfaces (`avatar`, `bubble`, `highlight`, `panel`) and model-free multi-window `AttentionWorkingSet` |
 

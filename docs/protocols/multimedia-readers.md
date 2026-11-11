@@ -1,0 +1,148 @@
+# Multimedia readers: evidence block and capability manifest
+
+[Documentation updates](../UPDATES.md) · [Pending entries](../updates/README.md)
+
+**Status: implemented boundary (issue #224, part of #205). Readers and live adapters are
+in-flight child issues; the capability statuses below say what is actually verified.**
+
+Stream 1 reads the long content a user is looking at: PDF, web page, video, audio, and the
+document family (TXT/MD/DOCX/XLSX/PPTX). The reader boundary is deliberately locator-first: a
+URL or file path is already a useful result, and content text is a bounded window that can be
+expanded through the evidence handle.
+
+## 1. One `Evidence` item, no parallel contract
+
+A reader returns `contracts::Evidence` with:
+
+| Field | Reader value |
+|---|---|
+| `tier` | `Tier::Text` |
+| `content` | `EvidenceContent::Text(block)` |
+| `trust` | `Trust::Untrusted` |
+| `provenance.tool` | `pdf_reader`, `webpage_reader`, `video_watcher`, `audio_analyzer`, `document_reader` |
+| `provenance.source` | the locator (URL, file path or unsaved display name), sanitized and bounded like the block, when there is one |
+| `provenance.method` | `CaptureMethod::Adapter` |
+| `provenance.confidence` | how sure the reader is, not the app's trust |
+| `handle` | the caller's `context.expand` handle |
+| `cost.time` | what the read spent |
+| `redaction` | what the producer removed, with the rule name |
+| `estimate_tokens` | `None`; the assembler prices text itself (#109) |
+
+`protocols::ReaderReport` builds this item. The metadata block is the cross-component surface;
+there is no new `contracts` type and no new IPC field.
+
+## 2. Block format
+
+```text
+schema: tweakie.multimedia-reader/0.1
+kind: pdf
+locator.type: file
+locator.value: file:///tmp/paper.pdf
+locator.confidence: high
+position.page: 3
+position.pages: 12
+attention.selection: the highlighted sentence
+content.freshness: saved
+content.origin: file
+content.position_alignment: same-source
+content.chars: 182341
+content.included_chars: 16384
+content.truncated: true
+---
+<page three text, bounded>
+```
+
+Rules:
+
+- One line per metadata field. Fixed fields are always present; `position:` and `attention:`
+  read `unknown` when the reader has no such value.
+- Every metadata value goes through `common::one_line` (control characters, U+2028/U+2029 and
+  `<`/`>` become spaces), so captured text cannot forge a second field line or close a model
+  fence. Dynamic field names are reduced to `[a-z0-9_.-]`.
+- `locator.type` is `url`, `file`, `unsaved` or `none`. `unsaved` carries a display name only;
+  it is not a path the agent can open.
+- The `---` delimiter ends the metadata and starts untrusted, possibly multiline content. The
+  content window keeps a per-kind cap (PDF page 16 KiB, web body 64 KiB, transcript 8 KiB) and
+  the helper enforces a hard 64 Ki-character ceiling. `content.chars` is the full window length;
+  `content.included_chars` is what was emitted. Truncation is explicit.
+- Issue lines are `issue.<index>.<kind>: <message>`, so repeated kinds stay distinct and a
+  line-oriented parser does not overwrite one with another.
+- Content is truncated when the reader calls `content_window`, not at render time: the report
+  keeps only the bounded window, while `content.chars` still counts the full input.
+- Line order and field names are stable within schema `0.1`. A consumer may reject another
+  schema rather than guessing.
+
+`ReaderReport::render()` exposes the block for tests; `ReaderReport::into_evidence(handle,
+elapsed)` is the production path.
+
+## 3. Freshness: a path is not the current screen
+
+`content.freshness` is `live`, `saved`, `stale` or `unknown`; **the default is `unknown`**.
+
+- A file path names the last saved bytes. If the opener reports unsaved changes, a file read is
+  `stale` (and carries an issue); if dirty state cannot be read, it stays `unknown`.
+- An app-created unsaved document has `locator.type=unsaved` and no path. Its content and
+  position can only come from a live channel.
+- `content.origin` is `app-live`, `file` or `file-locator`; `content.position_alignment` is
+  `same-source`, `cross-source` or `unknown`. A page number from a live app plus text from the
+  saved file is `cross-source`, not proof that they describe the same bytes.
+- Live handles and dirty-state validation land in the freshness child issue (#226). This
+  boundary only fixes the vocabulary.
+
+## 4. Capability manifest
+
+`protocols::capability_manifest()` parses the embedded `capabilities.json` once and returns the
+manifest or an `Issue`. It is the connector's answer to “what can be expected here?”.
+
+Axes:
+
+```
+content kind × opener × access mode × field level (L1–L4) × platform × status
+```
+
+- **Kinds:** `pdf`, `webpage`, `video`, `audio`, `document`.
+- **Openers:** process or family name (`chrome.exe`, `Acrobat.exe|AcroRd32.exe`, `any`), or the
+  human-readable name in `name` for callers that have only a window/display name.
+- **Access modes:** `cdp`, `extension`, `uia`, `ax`, `file`, `http`, `http-locator`, `smtc`,
+  `loopback`, `ocr`, `com`, `title`, `apple-script`, `project-connector`.
+- **Levels:** L1 locator; L2 position/attention; L3 bounded content window; L4 expandable full
+  content. `ContentCapability::fields` is the kind's general table; each opener's `provides`
+  narrows it to what that combination actually returns.
+- **Platforms:** `windows`, `macos`, `linux`, `other`, `any`; `any` applies to every platform.
+  `lookup`/`find` drop an entry when none of its channels exist on the current platform, and an
+  explicit `find` access mode must be supported there.
+- **Statuses:** `tested` (end-to-end), `partial` (tested with a degraded channel), `expected`
+  (shared mechanism, not validated), `untested` (no evidence), `unsupported` (refused).
+
+The seed is the exploration's opener combinations (43 entries after splitting the mixed
+Firefox/Safari audio row by platform). Windows is the only platform with live exploration
+evidence. macOS is expected through the existing Accessibility driver but has not been exercised;
+Linux is compile/test only. `CapabilityManifest::lookup` returns every matching entry, and `find`
+returns the first match across kind, app, platform and access; specific entries precede `any`
+entries so a dedicated adapter wins over the generic fallback.
+
+A status is never upgraded by sharing a mechanism. Edge/Chromium, Firefox, Safari, Acrobat,
+VLC and similar entries remain `expected` or `untested` until a run produces evidence.
+
+## 5. Adapter order and degradation
+
+From most specific to last resort:
+
+1. specific app adapter (WPS/Office COM, Notepad UIA, platform video)
+2. CDP on a controlled browser, or a browser extension
+3. UIA/AX
+4. SMTC media session
+5. file parser for a known path
+6. OCR/screenshot
+
+A failed adapter is an issue, not a fatal error: the reader keeps what it has, adds
+`Issue::downgraded` for the channel it had to skip, and reports lower confidence. It never
+scrolls, focuses, clicks, types or writes the clipboard. COM adapters only attach to an
+already-running app and never start, save, close or read document text.
+
+## 6. Out of scope for the boundary
+
+Actual PDF/web/video/audio/document readers (#229–#233), CDP/COM/UIA/AX/media-session adapters
+(#227/#228/#234–#236), OCR fallback, browser extensions, and platform-specific Feishu-class
+integrations are separate child issues. The boundary and manifest must not claim their
+capabilities as implemented.

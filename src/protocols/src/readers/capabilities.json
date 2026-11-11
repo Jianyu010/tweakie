@@ -1,0 +1,779 @@
+{
+  "schema": "tweakie.multimedia-reader.capabilities/1",
+  "generated_at": "2026-11-11",
+  "platforms": {
+    "windows": {
+      "tested": true,
+      "notes": "All exploration scenarios ran on Windows 11 with a controlled Chrome profile. Live app adapters are Windows-only in this stream."
+    },
+    "macos": {
+      "tested": false,
+      "notes": "Expected through the project's Accessibility driver; no reader adapter has been exercised on macOS yet. CI compiles and tests the pure boundary."
+    },
+    "linux": {
+      "tested": false,
+      "notes": "Compile and unit-test support only; no live reader adapters."
+    }
+  },
+  "capability_levels": {
+    "L1": "locator: URL, file path or media identity; enough for the agent to fetch the content itself",
+    "L2": "position and attention: page, timestamp, sheet/slide, selection, scroll",
+    "L3": "bounded content window: page text, clean body, caption/transcript window, keyframe",
+    "L4": "expandable full content behind the evidence handle"
+  },
+  "recommended_adapter_order": [
+    "specific app adapter",
+    "cdp (controlled browser) or extension",
+    "uia/ax",
+    "smtc",
+    "file parser",
+    "ocr/screenshot"
+  ],
+  "limitations": [
+    "A locator names saved bytes, not necessarily what the user sees. Unsaved edits require a live channel; otherwise freshness is stale or unknown.",
+    "An app-created unsaved document has no path; only an unsaved display name and a session live handle exist.",
+    "Live positions are partial for editors without a COM, UIA or AX adapter.",
+    "Platform video: anonymous Bilibili CC subtitles and a clean keyframe are not proven; cold navigation can hit anti-bot responses.",
+    "OCR fallback is not implemented; scanned PDFs and DRM media are unsupported.",
+    "WASAPI loopback may produce silence without an active output device; speaker separation is not implemented.",
+    "Feishu, DingTalk, Slack and Notion have no dedicated adapter: no stable authorized read-only channel was identified.",
+    "Firefox, Safari, Acrobat, Sumatra, Foxit, VLC, mpv and PotPlayer combinations are listed but not validated.",
+    "DRM-protected video and audio are unsupported."
+  ],
+  "content": [
+    {
+      "kind": "pdf",
+      "formats": ["application/pdf", "PDF 1.x", "PDF/A"],
+      "fields": {
+        "locator": "L1",
+        "page_count": "L1",
+        "saved_state": "L1",
+        "current_page": "L2",
+        "pdf_page": "L2",
+        "selection": "L2",
+        "visible_text": "L2",
+        "page_text": "L3",
+        "outline": "L3",
+        "metadata": "L3",
+        "full_text": "L4"
+      },
+      "openers": [
+        {
+          "app": "chrome.exe",
+          "name": "Google Chrome (built-in PDF viewer)",
+          "platform": "windows",
+          "access": ["cdp"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "page_count": "L1",
+            "current_page": "L2",
+            "page_text": "L3",
+            "outline": "L3",
+            "metadata": "L3"
+          },
+          "notes": "Page number from the viewer page selector over CDP; full text and outline from a file parser once the path is known."
+        },
+        {
+          "app": "chrome.exe",
+          "name": "Google Chrome (UIA only, no debug port)",
+          "platform": "windows",
+          "access": ["uia"],
+          "status": "partial",
+          "provides": {
+            "locator": "L1"
+          },
+          "notes": "The exploration UIA client saw only window/pane nodes; expect title or path locator only until the project driver is re-tested."
+        },
+        {
+          "app": "msedge.exe",
+          "name": "Microsoft Edge (built-in PDF viewer)",
+          "platform": "windows",
+          "access": ["cdp"],
+          "status": "expected",
+          "provides": {
+            "locator": "L1",
+            "page_count": "L1",
+            "current_page": "L2",
+            "page_text": "L3",
+            "outline": "L3",
+            "metadata": "L3"
+          },
+          "notes": "Same Chromium/PDFium viewer as Chrome; an isolated Edge profile was not validated."
+        },
+        {
+          "app": "brave.exe|vivaldi.exe|arc.exe",
+          "name": "Other Chromium browsers",
+          "platform": "windows",
+          "access": ["cdp", "extension"],
+          "status": "expected",
+          "provides": {
+            "locator": "L1",
+            "page_count": "L1",
+            "current_page": "L2",
+            "page_text": "L3",
+            "outline": "L3",
+            "metadata": "L3"
+          },
+          "notes": "Expected to share the Chromium PDF viewer; per-app validation is required."
+        },
+        {
+          "app": "firefox.exe",
+          "name": "Mozilla Firefox (PDF.js)",
+          "platform": "windows",
+          "access": ["uia", "http"],
+          "status": "untested",
+          "provides": {
+            "locator": "L1"
+          },
+          "notes": "URL or title via UIA; the page number needs a PDF.js-specific adapter. No CDP."
+        },
+        {
+          "app": "Acrobat.exe|AcroRd32.exe",
+          "name": "Adobe Acrobat / Reader",
+          "platform": "windows",
+          "access": ["uia", "file"],
+          "status": "untested",
+          "provides": {
+            "locator": "L1",
+            "page_count": "L1",
+            "current_page": "L2",
+            "page_text": "L3",
+            "outline": "L3",
+            "metadata": "L3",
+            "full_text": "L4"
+          },
+          "notes": "Expect a path and page field through UIA; full text from the file once the path is known."
+        },
+        {
+          "app": "wps.exe",
+          "name": "WPS Office (PDF and office documents)",
+          "platform": "windows",
+          "access": ["uia", "title", "file", "com"],
+          "status": "partial",
+          "provides": {
+            "locator": "L1",
+            "saved_state": "L1",
+            "pdf_page": "L2"
+          },
+          "notes": "Read-only adapter: PDF path from the process command line and current page from the PDF window UIA label. Writer/Spreadsheet/Presentation metadata through COM is listed under the document kind. It never starts, saves, closes or reads document text. Unsaved documents use locator.type=unsaved."
+        },
+        {
+          "app": "SumatraPDF.exe|FoxitReader.exe|NitroPDF.exe|PDF24.exe",
+          "name": "Other native PDF readers",
+          "platform": "windows",
+          "access": ["uia", "file"],
+          "status": "untested",
+          "provides": {
+            "locator": "L1",
+            "page_count": "L1",
+            "current_page": "L2",
+            "page_text": "L3",
+            "outline": "L3",
+            "metadata": "L3",
+            "full_text": "L4"
+          },
+          "notes": "Per-app UIA adapters; title/path fallback."
+        },
+        {
+          "app": "Preview",
+          "name": "macOS Preview",
+          "platform": "macos",
+          "access": ["ax", "file"],
+          "status": "untested",
+          "provides": {
+            "locator": "L1",
+            "page_count": "L1",
+            "current_page": "L2",
+            "page_text": "L3",
+            "metadata": "L3",
+            "full_text": "L4"
+          },
+          "notes": "The project driver already reads AXDocument; page and selection adapters need validation."
+        },
+        {
+          "app": "Safari",
+          "name": "Safari (PDF)",
+          "platform": "macos",
+          "access": ["ax", "apple-script", "file"],
+          "status": "untested",
+          "provides": {
+            "locator": "L1",
+            "page_count": "L1",
+            "page_text": "L3",
+            "metadata": "L3",
+            "full_text": "L4"
+          },
+          "notes": "URL or path via AX or AppleScript; page number depends on the viewer."
+        },
+        {
+          "app": "any",
+          "name": "User-provided file path",
+          "platform": "any",
+          "access": ["file"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "page_count": "L1",
+            "page_text": "L3",
+            "outline": "L3",
+            "metadata": "L3",
+            "full_text": "L4"
+          },
+          "notes": "File snapshot only: freshness stays unknown without a live opener."
+        },
+        {
+          "app": "any",
+          "name": "Remote PDF URL",
+          "platform": "any",
+          "access": ["http-locator"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1"
+          },
+          "notes": "The reader returns the URL; the agent fetches the document itself. No implicit download."
+        }
+      ]
+    },
+    {
+      "kind": "webpage",
+      "formats": ["text/html", "application/xhtml+xml", "file:// HTML"],
+      "fields": {
+        "url": "L1",
+        "title": "L1",
+        "selection": "L2",
+        "scroll_pct": "L2",
+        "viewport_text": "L2",
+        "clean_text": "L3",
+        "links": "L3",
+        "full_text": "L4"
+      },
+      "openers": [
+        {
+          "app": "chrome.exe",
+          "name": "Google Chrome",
+          "platform": "windows",
+          "access": ["cdp"],
+          "status": "tested",
+          "provides": {
+            "url": "L1",
+            "title": "L1",
+            "selection": "L2",
+            "scroll_pct": "L2",
+            "viewport_text": "L2",
+            "clean_text": "L3",
+            "links": "L3",
+            "full_text": "L4"
+          },
+          "notes": "Controlled browser with CDP; logged-in pages work because the profile is the controlled one."
+        },
+        {
+          "app": "msedge.exe",
+          "name": "Microsoft Edge",
+          "platform": "windows",
+          "access": ["cdp"],
+          "status": "expected",
+          "provides": {
+            "url": "L1",
+            "title": "L1",
+            "selection": "L2",
+            "scroll_pct": "L2",
+            "viewport_text": "L2",
+            "clean_text": "L3",
+            "links": "L3",
+            "full_text": "L4"
+          },
+          "notes": "Same Chromium mechanism; not validated in the exploration."
+        },
+        {
+          "app": "brave.exe|vivaldi.exe|arc.exe",
+          "name": "Other Chromium browsers",
+          "platform": "windows",
+          "access": ["cdp", "extension"],
+          "status": "expected",
+          "provides": {
+            "url": "L1",
+            "title": "L1",
+            "selection": "L2",
+            "scroll_pct": "L2",
+            "viewport_text": "L2",
+            "clean_text": "L3",
+            "links": "L3",
+            "full_text": "L4"
+          },
+          "notes": "Expected to share the Chromium mechanism; per-app validation is required."
+        },
+        {
+          "app": "firefox.exe",
+          "name": "Mozilla Firefox",
+          "platform": "windows",
+          "access": ["uia", "http"],
+          "status": "untested",
+          "provides": {
+            "url": "L1",
+            "title": "L1",
+            "selection": "L2",
+            "scroll_pct": "L2",
+            "viewport_text": "L2",
+            "clean_text": "L3",
+            "links": "L3",
+            "full_text": "L4"
+          },
+          "notes": "URL via UIA at best; no CDP. Public pages via HTTP and readability; logged-in pages need an extension."
+        },
+        {
+          "app": "Safari",
+          "name": "Safari",
+          "platform": "macos",
+          "access": ["ax", "apple-script", "http"],
+          "status": "untested",
+          "provides": {
+            "url": "L1",
+            "title": "L1",
+            "selection": "L2",
+            "scroll_pct": "L2",
+            "viewport_text": "L2",
+            "clean_text": "L3",
+            "links": "L3",
+            "full_text": "L4"
+          },
+          "notes": "URL via AX or AppleScript; content via HTTP only for public pages."
+        },
+        {
+          "app": "Electron/WebView2 apps",
+          "name": "Electron / WebView2 shell",
+          "platform": "any",
+          "access": ["uia", "ax", "http"],
+          "status": "untested",
+          "provides": {
+            "url": "L1",
+            "title": "L1"
+          },
+          "notes": "Per-app accessibility; may expose only URL and title. No dedicated Feishu-class adapter."
+        },
+        {
+          "app": "any",
+          "name": "Public URL fallback",
+          "platform": "any",
+          "access": ["http"],
+          "status": "tested",
+          "provides": {
+            "url": "L1",
+            "title": "L1",
+            "clean_text": "L3",
+            "links": "L3"
+          },
+          "notes": "No login or cookies; bounded fetch and inline body. A login wall is an issue, not content."
+        }
+      ]
+    },
+    {
+      "kind": "video",
+      "formats": [
+        "video/mp4 (H.264/AAC)",
+        "video/webm",
+        "video/ogg",
+        "MKV/MOV/AVI/TS via ffmpeg keyframe"
+      ],
+      "fields": {
+        "locator": "L1",
+        "title": "L1",
+        "state": "L2",
+        "position_s": "L2",
+        "duration_s": "L2",
+        "video_id": "L1",
+        "uploader": "L1",
+        "pages": "L2",
+        "caption_window": "L3",
+        "keyframe": "L3",
+        "transcript": "L3",
+        "full_captions": "L4"
+      },
+      "openers": [
+        {
+          "app": "chrome.exe",
+          "name": "Google Chrome HTML5 video",
+          "platform": "windows",
+          "access": ["cdp"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "duration_s": "L2",
+            "caption_window": "L3",
+            "keyframe": "L3",
+            "full_captions": "L4"
+          },
+          "notes": "Sidecar captions; seeking needs a Range-capable source. Keyframe via CDP screenshot."
+        },
+        {
+          "app": "bilibili.com",
+          "name": "Bilibili web player (Chrome over CDP, logged out)",
+          "platform": "windows",
+          "access": ["cdp"],
+          "status": "partial",
+          "provides": {
+            "locator": "L1",
+            "video_id": "L1",
+            "title": "L1",
+            "uploader": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "duration_s": "L2",
+            "pages": "L2",
+            "keyframe": "L3"
+          },
+          "notes": "Anonymous CC subtitles were not exposed and the keyframe can be covered by a login/trial banner. Warm up before navigation; no stream download and no login."
+        },
+        {
+          "app": "chrome.exe",
+          "name": "Chrome without a debug port",
+          "platform": "windows",
+          "access": ["smtc", "uia"],
+          "status": "partial",
+          "provides": {
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2"
+          },
+          "notes": "SMTC title, state and position; the position can be stale. No exact currentTime without CDP or an extension."
+        },
+        {
+          "app": "msedge.exe",
+          "name": "Microsoft Edge HTML5 video",
+          "platform": "windows",
+          "access": ["cdp"],
+          "status": "expected",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "duration_s": "L2",
+            "caption_window": "L3",
+            "keyframe": "L3"
+          },
+          "notes": "Same Chromium mechanism; not validated."
+        },
+        {
+          "app": "firefox.exe",
+          "name": "Firefox HTML5 video",
+          "platform": "windows",
+          "access": ["smtc", "uia"],
+          "status": "untested",
+          "provides": {
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2"
+          },
+          "notes": "SMTC for state and position; no CDP."
+        },
+        {
+          "app": "vlc.exe",
+          "name": "VLC",
+          "platform": "windows",
+          "access": ["smtc", "file"],
+          "status": "untested",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "keyframe": "L3"
+          },
+          "notes": "SMTC may expose state and position; captions and keyframes from sidecar files."
+        },
+        {
+          "app": "mpv.exe|PotPlayer|MPC",
+          "name": "Native video players",
+          "platform": "windows",
+          "access": ["smtc", "file"],
+          "status": "untested",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2"
+          },
+          "notes": "SMTC metadata is the only expected live channel."
+        },
+        {
+          "app": "youtube/streaming",
+          "name": "YouTube / streaming sites",
+          "platform": "any",
+          "access": ["cdp", "smtc", "extension"],
+          "status": "partial",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "duration_s": "L2"
+          },
+          "notes": "URL, time and state via CDP or SMTC; platform transcripts need a dedicated adapter. DRM content is unsupported."
+        },
+        {
+          "app": "any",
+          "name": "User-provided local video file",
+          "platform": "any",
+          "access": ["file"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "caption_window": "L3",
+            "keyframe": "L3"
+          },
+          "notes": "Position is unknown unless a player or SMTC provides it. Captions must be sidecar files."
+        }
+      ]
+    },
+    {
+      "kind": "audio",
+      "formats": [
+        "audio/wav (tested)",
+        "MP3/M4A/AAC/FLAC/OGG/OPUS/WMA via ffmpeg"
+      ],
+      "fields": {
+        "locator": "L1",
+        "title": "L1",
+        "state": "L2",
+        "position_s": "L2",
+        "duration_s": "L2",
+        "transcript_window": "L3",
+        "full_transcript": "L4"
+      },
+      "openers": [
+        {
+          "app": "chrome.exe",
+          "name": "Google Chrome <audio> or extracted track",
+          "platform": "windows",
+          "access": ["cdp", "file"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "duration_s": "L2",
+            "transcript_window": "L3",
+            "full_transcript": "L4"
+          },
+          "notes": "Local transcription with a small Whisper model; the exploration used an audio track extracted from a synthetic video."
+        },
+        {
+          "app": "chrome.exe",
+          "name": "Chrome streaming tab",
+          "platform": "windows",
+          "access": ["smtc", "loopback"],
+          "status": "partial",
+          "provides": {
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2"
+          },
+          "notes": "SMTC gives metadata and state; content would require WASAPI loopback, which produced silence on the test machine."
+        },
+        {
+          "app": "msedge.exe",
+          "name": "Microsoft Edge <audio>",
+          "platform": "windows",
+          "access": ["cdp", "file"],
+          "status": "expected",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "duration_s": "L2",
+            "transcript_window": "L3",
+            "full_transcript": "L4"
+          },
+          "notes": "Same Chromium mechanism; not validated."
+        },
+        {
+          "app": "firefox.exe",
+          "name": "Mozilla Firefox audio",
+          "platform": "windows",
+          "access": ["smtc", "uia", "loopback"],
+          "status": "untested",
+          "provides": {
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "transcript_window": "L3",
+            "full_transcript": "L4"
+          },
+          "notes": "SMTC/UIA for state; WASAPI loopback is the only content channel and is not implemented."
+        },
+        {
+          "app": "Safari",
+          "name": "Safari audio",
+          "platform": "macos",
+          "access": ["ax"],
+          "status": "untested",
+          "provides": {
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2"
+          },
+          "notes": "AX for state; no content capture channel in this stream."
+        },
+        {
+          "app": "Spotify",
+          "name": "Spotify / music clients",
+          "platform": "any",
+          "access": ["smtc", "loopback"],
+          "status": "partial",
+          "provides": {
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2"
+          },
+          "notes": "Metadata via SMTC; content only through explicit opt-in loopback. No transcript claim."
+        },
+        {
+          "app": "vlc.exe|mpv.exe",
+          "name": "Native audio players",
+          "platform": "windows",
+          "access": ["smtc", "file"],
+          "status": "untested",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2",
+            "transcript_window": "L3",
+            "full_transcript": "L4"
+          },
+          "notes": "SMTC or a user-provided file."
+        },
+        {
+          "app": "Zoom|Teams|meetings",
+          "name": "Meeting apps",
+          "platform": "any",
+          "access": ["smtc", "loopback", "project-connector"],
+          "status": "untested",
+          "provides": {
+            "title": "L1",
+            "state": "L2"
+          },
+          "notes": "Out of scope for the generic reader; a dedicated project connector may be evaluated later."
+        },
+        {
+          "app": "any",
+          "name": "User-provided audio file",
+          "platform": "any",
+          "access": ["file"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "transcript_window": "L3",
+            "full_transcript": "L4"
+          },
+          "notes": "Local transcription only; no speaker diarization."
+        }
+      ]
+    },
+    {
+      "kind": "document",
+      "formats": ["txt", "markdown", "docx", "xlsx", "pptx"],
+      "fields": {
+        "locator": "L1",
+        "title": "L1",
+        "saved_state": "L1",
+        "outline": "L3",
+        "text": "L3",
+        "line_text": "L2",
+        "position": "L2",
+        "line": "L2",
+        "column": "L2",
+        "writer_page": "L2",
+        "sheet_selection": "L2",
+        "slide_position": "L2"
+      },
+      "openers": [
+        {
+          "app": "wps.exe",
+          "name": "WPS COM position",
+          "platform": "windows",
+          "access": ["com"],
+          "status": "partial",
+          "provides": {
+            "position": "L2",
+            "saved_state": "L1",
+            "writer_page": "L2",
+            "sheet_selection": "L2",
+            "slide_position": "L2"
+          },
+          "notes": "Writer/Spreadsheet/Presentation metadata and current position only; never reads document text. A live unsaved presentation merged as stale/cross-source."
+        },
+        {
+          "app": "winword.exe",
+          "name": "Microsoft Word COM",
+          "platform": "windows",
+          "access": ["com"],
+          "status": "tested",
+          "provides": {
+            "position": "L2",
+            "saved_state": "L1"
+          },
+          "notes": "Page/pages and Saved on a synthetic DOCX; an unsaved edit is reported stale. Read-only."
+        },
+        {
+          "app": "excel.exe",
+          "name": "Microsoft Excel COM",
+          "platform": "windows",
+          "access": ["com"],
+          "status": "tested",
+          "provides": {
+            "position": "L2",
+            "saved_state": "L1"
+          },
+          "notes": "Sheet/sheets, selection and Saved on a synthetic XLSX. Read-only."
+        },
+        {
+          "app": "powerpnt.exe",
+          "name": "Microsoft PowerPoint COM",
+          "platform": "windows",
+          "access": ["com"],
+          "status": "tested",
+          "provides": {
+            "position": "L2",
+            "saved_state": "L1"
+          },
+          "notes": "Current slide/slide count and Saved on a synthetic PPTX. Read-only."
+        },
+        {
+          "app": "notepad.exe",
+          "name": "Windows Notepad",
+          "platform": "windows",
+          "access": ["uia"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "line": "L2",
+            "column": "L2",
+            "line_text": "L2"
+          },
+          "notes": "UIA TextPattern caret line/column and current line text. Requires the accessibility tree; other editors are untested."
+        },
+        {
+          "app": "any",
+          "name": "TXT/MD/DOCX/XLSX/PPTX parser",
+          "platform": "any",
+          "access": ["file"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "outline": "L3",
+            "text": "L3"
+          },
+          "notes": "Content and structure only. Current line, page, sheet or slide requires a live app adapter."
+        }
+      ]
+    }
+  ]
+}
