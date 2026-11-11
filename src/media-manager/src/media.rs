@@ -216,6 +216,13 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
     Ok(hex_digest(hasher.finalize()))
 }
 
+/// Whether `time` survives the index's millisecond round trip. A row whose time does not
+/// cannot be reloaded, so such a write is refused rather than leaving a row that load skips
+/// while a sweep would keep it.
+fn is_storable_time(time: SystemTime) -> bool {
+    from_unix_millis(unix_millis(time)).is_some()
+}
+
 /// The object path relative to the artifact root, always `objects/<2 hex>/<sha256>`.
 fn object_rel_path(hex: &str) -> String {
     format!("{OBJECTS_DIR}/{}/{hex}", &hex[..2])
@@ -421,6 +428,17 @@ impl MediaManager {
                 )],
             );
         }
+        // Refuse before any object is written: a descriptor the index cannot reload would
+        // otherwise occupy its name and id while `load_artifacts` skips it.
+        if !is_storable_time(now) {
+            return (
+                None,
+                vec![Issue::new(
+                    IssueKind::Failed,
+                    format!("artifact timestamp {now:?} is outside the range the index can store"),
+                )],
+            );
+        }
         let mut issues = self.ensure_database();
         if !self.artifacts_swept {
             let sweep = self.sweep_artifacts();
@@ -479,10 +497,56 @@ impl MediaManager {
     /// content-addressed object path. Identical bytes already stored are reused. On failure the
     /// temporary file is removed, so no half-written bytes match a descriptor.
     fn store_object(&self, bytes: &[u8]) -> Result<String, Issue> {
+        use std::io::Write as _;
         let hex = sha256_hex(bytes);
+        self.store_content(&hex, |file| file.write_all(bytes))?;
+        Ok(hex)
+    }
+
+    /// Copies `source` into the object store under its already-computed `hex`, so importing a
+    /// legacy file streams it instead of buffering it in memory. The copied object is re-hashed:
+    /// the source must still hold the content its name claims.
+    fn store_object_from_file(&self, source: &Path, hex: &str) -> Result<(), Issue> {
+        let mut input = std::fs::File::open(source).map_err(|error| {
+            Issue::new(
+                IssueKind::Failed,
+                format!("cannot read {}: {error}", source.display()),
+            )
+        })?;
+        self.store_content(hex, |file| std::io::copy(&mut input, file).map(|_| ()))?;
+        let target = self.artifact_root.join(object_rel_path(hex));
+        match file_sha256(&target) {
+            Ok(actual) if actual == hex => Ok(()),
+            Ok(actual) => {
+                std::fs::remove_file(&target).ok();
+                Err(Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "{} changed while it was imported (sha256:{actual}); not stored",
+                        source.display()
+                    ),
+                ))
+            }
+            Err(error) => Err(Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "cannot verify imported object {}: {error}",
+                    target.display()
+                ),
+            )),
+        }
+    }
+
+    /// The shared write path: reuse an existing object after verifying its hash, otherwise
+    /// write through `write` into a fresh temporary file and rename it into place.
+    fn store_content(
+        &self,
+        hex: &str,
+        write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> Result<(), Issue> {
         let objects_root = self.artifact_root.join(OBJECTS_DIR);
         let prefix_dir = objects_root.join(&hex[..2]);
-        let target = prefix_dir.join(&hex);
+        let target = prefix_dir.join(hex);
 
         // A planted link anywhere in the chain would redirect the write out of the root.
         ensure_real_dir(&self.base)
@@ -505,7 +569,7 @@ impl MediaManager {
             }
             Ok(metadata) if metadata.is_file() => {
                 return match file_sha256(&target) {
-                    Ok(actual) if actual == hex => Ok(hex),
+                    Ok(actual) if actual == hex => Ok(()),
                     Ok(actual) => Err(Issue::new(
                         IssueKind::Failed,
                         format!(
@@ -548,12 +612,11 @@ impl MediaManager {
             uuid::Uuid::new_v4().simple()
         ));
         let write_result = (|| -> std::io::Result<()> {
-            use std::io::Write as _;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp)?;
-            file.write_all(bytes)?;
+            write(&mut file)?;
             file.sync_all()
         })();
         if let Err(error) = write_result {
@@ -566,9 +629,9 @@ impl MediaManager {
         if let Err(error) = std::fs::rename(&temp, &target) {
             std::fs::remove_file(&temp).ok();
             // Another writer may have installed the same content first; that is dedup, not a
-            // failure, as long as what is there is a complete object of the right size.
+            // failure, as long as what is there hashes to the expected content.
             if matches!(file_sha256(&target), Ok(actual) if actual == hex) {
-                return Ok(hex);
+                return Ok(());
             }
             return Err(Issue::new(
                 IssueKind::Failed,
@@ -580,7 +643,7 @@ impl MediaManager {
             ));
         }
         sync_dir(&prefix_dir);
-        Ok(hex)
+        Ok(())
     }
 
     /// Records a new logical name for the object `hex`, inserting the row before returning so
@@ -593,6 +656,15 @@ impl MediaManager {
         size_bytes: usize,
         created_at: SystemTime,
     ) -> Result<ArtifactDescriptor, Issue> {
+        if !is_storable_time(created_at) {
+            return Err(Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "artifact {file_name:?} was not recorded: its timestamp is outside the \
+                         range the index can store"
+                ),
+            ));
+        }
         let object = object_rel_path(hex);
         let path = self.artifact_root.join(&object);
         let hash = format!("sha256:{hex}");
@@ -865,7 +937,11 @@ impl MediaManager {
             let safe_name = is_safe_file_name(&row.name);
             let parts = object_parts(&row.object);
             let expected = parts.map(|(_, name)| name);
-            let consistent = expected.is_some_and(|name| row.sha256 == format!("sha256:{name}"));
+            let timestamp = from_unix_millis(row.created_at);
+            // The sweep and the loader must agree on which rows are usable; a row the loader
+            // would skip must not stay behind occupying its name and id.
+            let consistent = expected.is_some_and(|name| row.sha256 == format!("sha256:{name}"))
+                && timestamp.is_some();
             if safe_name
                 && consistent
                 && let Some((prefix, name)) = parts
@@ -911,10 +987,18 @@ impl MediaManager {
                         "artifact name {:?} is not a safe path segment; its row was dropped",
                         row.name
                     )
-                } else if parts.is_none() {
+                } else if parts.is_none() || expected.is_some_and(|name| {
+                    row.sha256 != format!("sha256:{name}")
+                }) {
                     format!(
-                        "artifact {:?} has an unsafe object path {:?}; its row was dropped",
+                        "artifact {:?} has an unsafe or inconsistent object path {:?}; its row \
+                         was dropped",
                         row.name, row.object
+                    )
+                } else if timestamp.is_none() {
+                    format!(
+                        "artifact {:?} has an unrepresentable timestamp; its row was dropped",
+                        row.name
                     )
                 } else {
                     format!(
@@ -1055,8 +1139,32 @@ impl MediaManager {
                 ));
                 continue;
             }
-            let bytes = match std::fs::read(entry.path()) {
-                Ok(bytes) => bytes,
+            let metadata = match entry.metadata() {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => {
+                    issues.push(Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "legacy artifact {} is not a regular file; left in place",
+                            entry.path().display()
+                        ),
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    issues.push(Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "cannot inspect legacy artifact {}: {error}",
+                            entry.path().display()
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            // Hash the file in a stream; an import must not buffer a large legacy blob.
+            let hex = match file_sha256(&entry.path()) {
+                Ok(hex) => hex,
                 Err(error) => {
                     issues.push(Issue::new(
                         IssueKind::Failed,
@@ -1068,7 +1176,6 @@ impl MediaManager {
                     continue;
                 }
             };
-            let hex = sha256_hex(&bytes);
             if let Some(existing) = self
                 .artifact_names
                 .get(&name)
@@ -1109,24 +1216,17 @@ impl MediaManager {
                 }
                 continue;
             }
-            let hex = match self.store_object(&bytes) {
-                Ok(hex) => hex,
-                Err(issue) => {
-                    issues.push(issue);
-                    continue;
-                }
-            };
-            let created_at = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .unwrap_or_else(|_| SystemTime::now());
-            match self.record_artifact(
-                &name,
-                &hex,
-                "application/octet-stream",
-                bytes.len(),
-                created_at,
-            ) {
+            if let Err(issue) = self.store_object_from_file(&entry.path(), &hex) {
+                issues.push(issue);
+                continue;
+            }
+            let created_at = metadata
+                .modified()
+                .ok()
+                .filter(|time| is_storable_time(*time))
+                .unwrap_or_else(SystemTime::now);
+            let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+            match self.record_artifact(&name, &hex, "application/octet-stream", size, created_at) {
                 Ok(_) => {
                     match std::fs::remove_file(entry.path()) {
                         Ok(()) => {}
@@ -1150,7 +1250,9 @@ impl MediaManager {
     /// Loads persisted descriptor rows once, so names stay unique across restarts and
     /// `get_artifact` sees them after the first database-backed call. A read-only store is
     /// still readable; only an unavailable connection is skipped, and its open failure was
-    /// already reported. A read failure is returned and retried on the next call.
+    /// already reported. A read failure is returned and retried on the next call. A row whose
+    /// path or hash is inconsistent or whose object is not a regular file is not served; it is
+    /// reported, and the sweep drops it.
     fn load_artifacts(&mut self) -> Vec<Issue> {
         if self.artifacts_loaded {
             return Vec::new();
@@ -1188,6 +1290,7 @@ impl MediaManager {
             None => return Vec::new(),
         };
         self.artifacts_loaded = true;
+        let mut issues = Vec::new();
         for row in rows {
             let Some((prefix, name)) = object_parts(&row.object) else {
                 continue;
@@ -1206,6 +1309,21 @@ impl MediaManager {
                 self.next_media = self.next_media.max(seq);
             }
             let path = self.artifact_root.join(OBJECTS_DIR).join(prefix).join(name);
+            // Never serve a descriptor whose hash does not name its object, or whose object is
+            // not a regular file. Content is re-hashed by the sweep; loading checks identity.
+            let consistent = row.sha256 == format!("sha256:{name}");
+            let regular = std::fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_file());
+            if !consistent || !regular {
+                issues.push(Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "artifact {:?} was not loaded: its object is missing or inconsistent",
+                        row.name
+                    ),
+                ));
+                continue;
+            }
             let descriptor = ArtifactDescriptor {
                 media: MediaRef {
                     id: id.clone(),
@@ -1226,7 +1344,7 @@ impl MediaManager {
             self.artifact_names.insert(row.name, id.clone());
             self.artifacts.insert(id, descriptor);
         }
-        Vec::new()
+        issues
     }
 
     /// Records one metadata record (never pixels, never full text dumps), keeping the most
@@ -2253,6 +2371,134 @@ mod tests {
             manager.get_artifact(&descriptor.media.id),
             Some(descriptor),
             "the persisted descriptor is loaded on the retry"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_unrepresentable_artifact_time_is_refused_before_anything_is_written() {
+        let (mut manager, dir) = open();
+        let far_future = T0 + Duration::from_millis(253_402_300_800_000);
+
+        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", far_future);
+
+        assert!(descriptor.is_none());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::Failed);
+        assert!(
+            issues[0].message.contains("timestamp"),
+            "the reason names the timestamp: {issues:?}"
+        );
+        assert!(
+            !manager.artifact_root().exists(),
+            "the refused put created no object"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_row_the_loader_skips_is_dropped_by_the_next_sweep() {
+        let dir = unique_temp_dir("media-manager-artifact-unloadable-row");
+        let descriptor = {
+            let mut manager = MediaManager::new(&dir);
+            let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+            assert!(issues.is_empty(), "{issues:?}");
+            descriptor.unwrap()
+        };
+        let object = descriptor.content_hash.trim_start_matches("sha256:");
+        {
+            let conn = rusqlite::Connection::open(dir.join("media.sqlite3")).unwrap();
+            conn.execute(
+                "INSERT INTO artifacts \
+                 (media_id, name, object, sha256, media_type, size_bytes, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "a-99",
+                    "bad.png",
+                    format!("{OBJECTS_DIR}/{}/{}", &object[..2], object),
+                    descriptor.content_hash,
+                    "image/png",
+                    5i64,
+                    i64::MAX,
+                ],
+            )
+            .unwrap();
+        }
+        let mut manager = MediaManager::new(&dir);
+
+        let report = manager.gc(T0);
+
+        assert_eq!(report.missing_rows_removed, 1, "{:?}", report.issues);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("timestamp")),
+            "{:?}",
+            report.issues
+        );
+        assert!(manager.get_artifact(&descriptor.media.id).is_some());
+        let (placed, issues) = manager.put_artifact("bad.png", b"new bytes", "image/png", T0);
+        assert!(
+            placed.is_some(),
+            "the dropped row freed its name: {issues:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_row_whose_hash_does_not_name_its_object_is_not_served() {
+        let dir = unique_temp_dir("media-manager-artifact-inconsistent-row");
+        let descriptor = {
+            let mut manager = MediaManager::new(&dir);
+            let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+            assert!(issues.is_empty(), "{issues:?}");
+            descriptor.unwrap()
+        };
+        let object = descriptor.content_hash.trim_start_matches("sha256:");
+        {
+            let conn = rusqlite::Connection::open(dir.join("media.sqlite3")).unwrap();
+            conn.execute(
+                "INSERT INTO artifacts \
+                 (media_id, name, object, sha256, media_type, size_bytes, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "a-99",
+                    "liar.png",
+                    format!("{OBJECTS_DIR}/{}/{}", &object[..2], object),
+                    format!("sha256:{}", "0".repeat(64)),
+                    "image/png",
+                    5i64,
+                    0i64,
+                ],
+            )
+            .unwrap();
+        }
+        let mut manager = MediaManager::new(&dir);
+
+        let issues = manager.append_metadata(
+            record("md-1", MetadataKind::SessionTransition),
+            &CapturePolicy::default(),
+        );
+
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("not loaded")),
+            "the mismatched row is reported: {issues:?}"
+        );
+        assert!(manager.get_artifact(&"a-99".to_owned()).is_none());
+        assert_eq!(
+            manager.get_artifact(&descriptor.media.id),
+            Some(descriptor),
+            "the consistent row still loads"
+        );
+        let report = manager.gc(T0);
+        assert_eq!(report.missing_rows_removed, 1, "{:?}", report.issues);
+        let (placed, issues) = manager.put_artifact("liar.png", b"new bytes", "image/png", T0);
+        assert!(
+            placed.is_some(),
+            "the dropped row freed its name: {issues:?}"
         );
         std::fs::remove_dir_all(dir).ok();
     }

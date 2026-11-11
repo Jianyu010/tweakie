@@ -7,7 +7,8 @@
   length-prefixed FNV-1a checksum. `gc` and the first artifact operation reconcile the store:
   rows are checked before any legacy import, so a row whose object is missing or whose content
   no longer hashes correctly is dropped without deleting the last legacy copy; legacy
-  `base/media/<name>` files are then imported once with their names preserved; incomplete temp
+  `base/media/<name>` files are then imported once with their names preserved, by streaming
+  (hash, copy, re-verify) rather than buffering the file whole; incomplete temp
   files and unreferenced objects are removed only after a grace period, so another writer's
   in-flight file is not mistaken for a crash leftover. Objects an import just reused or created
   are referenced explicitly, so the same sweep's orphan pass cannot delete them. A symlinked
@@ -19,6 +20,10 @@
   process by mtime and length so repeated `gc` does not re-hash the store. A read-only index
   still loads persisted descriptors; a read failure is reported and retried rather than
   silently ignored. Persisted artifacts take their own `a-<n>` id namespace, so an id minted for
-  an in-memory item before the index loads cannot alias them.
+  an in-memory item before the index loads cannot alias them. The loader and the sweep agree on
+  validity: a row with an unsafe or hash-inconsistent object path, an unrepresentable
+  `created_at`, or no regular object is skipped with an Issue and dropped by the next sweep
+  rather than jamming its name or id, and a put whose timestamp the index cannot store is
+  refused before any object is written.
   `GcReport` reports the temp/orphan/missing/legacy counts and sweep issues. Ephemeral media
   remains memory-only and creates no file. Refs #207, closes #220.
