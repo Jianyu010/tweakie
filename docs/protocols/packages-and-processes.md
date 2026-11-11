@@ -25,7 +25,7 @@ layer hierarchy and prevent circular references.
 | L1 | `driver-macos` | macOS implementation: `ScreenCaptureKit`, Accessibility APIs, `CGEventTap`, Keychain, proxy detection. |
 | L1 | `driver-windows` | Windows implementation: `Windows.Graphics.Capture`, UI Automation, `WH_MOUSE_LL`, Credential Manager. |
 | L1 | `guard` | Policy gates, per-app capability grants, confirmation tickets, action budgets, and append-only audit logging. |
-| L1 | `media-manager` | Persistent conversation history (`history.json`/SQLite WAL), memory-only `EvidenceCache`, and blob storage. |
+| L1 | `media-manager` | Persistent conversation history and metadata log in separate SQLite WAL stores, memory-only `EvidenceCache`, and blob storage. |
 | L2 | `recorder` | In-memory rolling frame buffer (dense 10 s, sparse 3 min) and 10-minute user interaction event track. |
 | L2 | `protocols` | Read-only sensing tools (sensors snapshot, traced capture, UI tree inspection, media decoders). |
 | L2 | `inference` | One-shot structured model calls (Anthropic Messages API, OpenAI-compatible chat endpoints) with forced tool schemas. |

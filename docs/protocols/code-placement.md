@@ -21,7 +21,7 @@ violates privacy invariants, or causes CI failures under `make check`.
 | macOS-specific APIs (`ScreenCaptureKit`, Accessibility, `CGEventTap`, Keychain) | `src/driver-macos/src/` |
 | Windows-specific APIs (`Windows.Graphics.Capture`, UI Automation, `WH_MOUSE_LL`, Credential Manager) | `src/driver-windows/src/` |
 | Security allowlists, capability grants, action budgets, confirmation, audit logging | `src/guard/src/` |
-| Conversation persistence (`history.json`/SQLite WAL), `EvidenceCache`, blob storage | `src/media-manager/src/` |
+| Conversation and metadata persistence (SQLite WAL), `EvidenceCache`, blob storage | `src/media-manager/src/` |
 | Rolling attention buffer (dense 10 s, sparse 3 min) and user interaction event track | `src/recorder/src/` |
 | Context sensing tools (sensor snapshots, traced capture, UI tree inspection, media decoders) | `src/protocols/src/` |
 | Structured one-shot LLM/VLM calls with schema extraction | `src/inference/src/` |

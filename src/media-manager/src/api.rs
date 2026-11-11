@@ -1,8 +1,11 @@
 //! The facade: everything other crates may use from `media-manager`.
 
 pub use crate::evidence_cache::{EvidenceCache, EvidenceCachePort};
-pub use crate::history::{Conversation, ConversationStore, ConversationTurn};
+pub use crate::history::{
+    Conversation, ConversationQuery, ConversationStore, ConversationTurn, HistoryErase,
+    HistoryEraseReport,
+};
 pub use crate::media::{
     CapturePolicy, DEFAULT_EPHEMERAL_BUDGET_BYTES, DEFAULT_LEASE_TTL, GcReport, MAX_METADATA_INDEX,
-    MediaManager,
+    MediaErase, MediaEraseReport, MediaManager, MetadataQuery,
 };

@@ -591,16 +591,23 @@ mod tests {
         // The same for the file the app writes: attention and tails are memory only.
         let unique = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "tweakie-history-{}-{unique}.json",
+            "tweakie-history-{}-{unique}.sqlite3",
             std::process::id()
         ));
         let mut store = ConversationStore::open(&path);
         store.save(&saved).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        // Remove before asserting, so a failure never leaves the synthetic history behind. The
-        // store holds no open handle, but dropping it first keeps the delete valid on Windows.
+        // Drop first so the connection (and its WAL) closes and checkpoints; the database is a
+        // binary file, so inspect it as lossy text.
         drop(store);
+        let raw = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
         std::fs::remove_file(&path).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = path.with_file_name(format!(
+                "{}{suffix}",
+                path.file_name().unwrap().to_string_lossy()
+            ));
+            let _ = std::fs::remove_file(sidecar);
+        }
         for secret in ["SecretBank", "Statement", "Account number", "jpeg"] {
             assert!(!raw.contains(secret), "{secret} leaked to disk: {raw}");
         }

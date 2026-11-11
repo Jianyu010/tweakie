@@ -4,8 +4,9 @@
 //! turn's stored context description, which the conversation history replays, so the model has
 //! the unchanged lines there.
 //!
-//! The baseline lives in the session's memory only: `history.json` keeps the text description of
-//! finished turns (invariant 4), never this structure, a fingerprint or a diff.
+//! The baseline lives in the session's memory only: the conversation store (`history.sqlite3`)
+//! keeps the text description of finished turns (invariant 4), never this structure, a fingerprint
+//! or a diff.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
@@ -36,7 +37,7 @@ pub struct DiffBaseline {
     pub(crate) window: Option<String>,
     pub(crate) url: Option<String>,
     pub(crate) at: SystemTime,
-    /// `ContextPacket::describe_for_history()` of that turn, exactly as `history.json` stores it.
+    /// `ContextPacket::describe_for_history()` of that turn, exactly as the history store keeps it.
     pub(crate) text: String,
     /// The turn's selection was clipped, so `text` is not the whole context.
     pub(crate) truncated: bool,

@@ -16,3 +16,4 @@ Format: copy `template.md`, next number, kebab-case title.
 | [0004](0004-agents-act-only-through-tweakie.md) | Agents act only through Tweakie's `act` tool, behind Guard | Proposed |
 | [0005](0005-ai-review-gate.md) | The AI review gates the automatic merge | Accepted; amended by 0006 |
 | [0006](0006-rust-only.md) | Rust is the only codebase; the Swift app is removed | Accepted |
+| [0007](0007-media-manager-sqlite-store.md) | An embedded SQLite store for MediaManager history and metadata | Proposed |
