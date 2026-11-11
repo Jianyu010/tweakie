@@ -70,11 +70,18 @@ pub(crate) fn search(
                 .collect()
         }
         None => {
+            // The window applies to turns, as it does in the FTS branch and as
+            // `ConversationQuery` documents: a conversation matches when one of its turns is
+            // inside the window, even if its newest turn is not.
             let mut statement = conn.prepare(
-                "SELECT id FROM conversations
-                 WHERE (?1 IS NULL OR updated_at >= ?1)
-                   AND (?2 IS NULL OR updated_at <= ?2)
-                 ORDER BY updated_at DESC, id ASC
+                "SELECT c.id FROM conversations c
+                 WHERE EXISTS (
+                     SELECT 1 FROM turns t
+                     WHERE t.conversation_id = c.id
+                       AND (?1 IS NULL OR t.asked_at >= ?1)
+                       AND (?2 IS NULL OR t.asked_at <= ?2)
+                 )
+                 ORDER BY c.updated_at DESC, c.id ASC
                  LIMIT ?3",
             )?;
             statement
@@ -202,6 +209,20 @@ pub(crate) fn erase(conn: &Connection, target: &HistoryErase) -> rusqlite::Resul
             let conversations = transaction.execute(
                 "DELETE FROM conversations
                  WHERE id NOT IN (SELECT DISTINCT conversation_id FROM turns)",
+                [],
+            )?;
+            // Survivors must not keep a timestamp from an erased turn: ordering, the time
+            // filter and the 100-conversation cap all read `conversations.updated_at`.
+            transaction.execute(
+                "UPDATE conversations
+                 SET created_at = (
+                         SELECT MIN(asked_at) FROM turns
+                         WHERE conversation_id = conversations.id
+                     ),
+                     updated_at = (
+                         SELECT MAX(asked_at) FROM turns
+                         WHERE conversation_id = conversations.id
+                     )",
                 [],
             )?;
             (conversations, turns)

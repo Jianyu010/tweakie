@@ -5,20 +5,23 @@
   (Windows `winsqlite3`, macOS/Linux system `libsqlite3`; no vendored C build), probed for
   FTS5 at open, with WAL and `secure_delete`; each store reads its per-domain
   `user_version` before writing anything, inspects the file with `quick_check`, backs up and
-  rebuilds only confirmed physical damage (`.corrupt-<time>-<n>`), and leaves an unsupported,
-  unversioned or transiently unavailable file byte-for-byte untouched instead of rebuilding
-  it. A newer `user_version` opens read-only instead of being overwritten. Times are stored
-  in milliseconds. Search is
+  rebuilds only confirmed physical damage (`.corrupt-<time>-<n>`, with `-wal`/`-shm`/`-journal`
+  moved alongside it; a sidecar that cannot move aborts the rebuild), and leaves an
+  unsupported, unversioned or transiently unavailable file byte-for-byte untouched instead of
+  rebuilding it. A newer `user_version` opens read-only instead of being overwritten. Times
+  are stored in milliseconds. Search is
   FTS5 (`unicode61`, external-content tables with sync triggers) over history turns and flattened
   metadata payloads, with app/URL/document indexes; user text is quoted and AND-ed, never run as
   FTS syntax. Privacy erasure removes history by all/time range/conversation and metadata by
   all/time range/session/app, then checkpoints and `VACUUM`s so erased text does not linger in
-  free pages; the in-memory metadata index is pruned only after the store confirms the erasure.
-  A sibling legacy `history.json` is imported in one transaction, verified by the newest ids,
-  and deleted only after that check; a retained one is removed by any successful erasure.
+  free pages; time windows apply to turns, a partial history erase recomputes the surviving
+  conversations' timestamps, and the in-memory metadata index is pruned only after the store
+  confirms the erasure. A sibling legacy `history.json` is imported in one transaction,
+  verified by the newest ids, and deleted only after that check; a retained one is removed by
+  any successful erasure, and erase-all removes legacy text even when the store cannot erase.
   `metadata.jsonl` is removed after a successful import, unparseable lines are reported and
-  discarded, and a failed deletion renames it to a non-importable name, so erased records
-  cannot be re-imported.
+  discarded, and a failed deletion renames it to a non-importable name; `.rejected` renames
+  are erased text and are removed on later erasures. Erased records cannot be re-imported.
   Ephemeral media and `EvidenceCache` remain memory-only (invariant 4). Design:
   [ADR-0007](../adr/0007-media-manager-sqlite-store.md), still `Proposed` pending owner
   acceptance. Refs #207, closes #219; artifact dedup/orphan GC (#220) and ephemeral

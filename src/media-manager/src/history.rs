@@ -202,14 +202,17 @@ impl ConversationStore {
 
     /// Removes what `target` names, then checkpoints and vacuums so erased text does not linger.
     /// A retained legacy `history.json` is removed too, because importing it on a later start
-    /// would bring back the erased rows.
+    /// would bring back the erased rows; erase-all removes it even when the store itself could
+    /// not erase, since the user's intent is to leave no history text on disk.
     pub fn erase(&mut self, target: &HistoryErase) -> (HistoryEraseReport, Vec<Issue>) {
         let mut issues = Vec::new();
+        let mut erased = false;
         let report = match self
             .db
             .with_writable_connection(|conn| history_repo::erase(conn, target))
         {
             Ok((conversations, turns)) => {
+                erased = true;
                 issues.extend(self.discard_legacy());
                 HistoryEraseReport {
                     conversations,
@@ -221,6 +224,9 @@ impl ConversationStore {
                 HistoryEraseReport::default()
             }
         };
+        if !erased && matches!(target, HistoryErase::All) {
+            issues.extend(self.discard_legacy());
+        }
         issues.extend(self.db.vacuum());
         issues.extend(self.reload());
         (report, issues)
@@ -332,47 +338,52 @@ impl ConversationStore {
         }
     }
 
-    /// Removes a retained legacy file after a successful erasure. If deletion fails, a rename
-    /// to a name the importer never reads keeps it from resurrecting erased rows.
+    /// Removes a retained legacy file and any earlier `history.json.rejected` rename after
+    /// an erasure. A rejected file is still erased text, so it is retried on every erasure; if
+    /// deletion fails, renaming the original out of the importer's path keeps it from
+    /// resurrecting rows.
     fn discard_legacy(&mut self) -> Vec<Issue> {
         let Some(legacy) = self.legacy_path.clone() else {
             return Vec::new();
         };
-        if !legacy.exists() {
-            self.legacy_path = None;
-            return Vec::new();
+        let rejected = legacy.with_extension("json.rejected");
+        let mut issues = Vec::new();
+        if rejected.exists()
+            && let Err(error) = std::fs::remove_file(&rejected)
+        {
+            issues.push(Issue::new(
+                IssueKind::Failed,
+                format!("could not remove {}: {error}", rejected.display()),
+            ));
         }
-        match std::fs::remove_file(&legacy) {
-            Ok(()) => {
-                self.legacy_path = None;
-                Vec::new()
-            }
-            Err(error) => {
-                let rejected = legacy.with_extension("json.rejected");
-                match std::fs::rename(&legacy, &rejected) {
-                    Ok(()) => {
-                        self.legacy_path = None;
-                        vec![Issue::new(
-                            IssueKind::Failed,
-                            format!(
-                                "could not remove {} ({error}); renamed it to {} so it is not \
-                                 re-imported",
-                                legacy.display(),
-                                rejected.display()
-                            ),
-                        )]
-                    }
-                    Err(rename_error) => vec![Issue::new(
+        if legacy.exists() {
+            match std::fs::remove_file(&legacy) {
+                Ok(()) => {}
+                Err(error) => match std::fs::rename(&legacy, &rejected) {
+                    Ok(()) => issues.push(Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "could not remove {} ({error}); renamed it to {} so it is not \
+                             re-imported",
+                            legacy.display(),
+                            rejected.display()
+                        ),
+                    )),
+                    Err(rename_error) => issues.push(Issue::new(
                         IssueKind::Failed,
                         format!(
                             "could not remove {} ({error}) nor rename it ({rename_error}); a \
                              later start may re-import erased history",
                             legacy.display()
                         ),
-                    )],
-                }
+                    )),
+                },
             }
         }
+        if !legacy.exists() && !rejected.exists() {
+            self.legacy_path = None;
+        }
+        issues
     }
 }
 
@@ -631,6 +642,135 @@ mod tests {
         let (report, _) = store.erase(&HistoryErase::Conversation { id: late.id });
         assert_eq!(report.conversations, 1);
         assert!(store.conversations().is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn erase_all_removes_legacy_history_when_the_store_is_unavailable() {
+        let dir = unique_temp_dir("history-erase-unavailable");
+        let legacy = dir.join("history.json");
+        std::fs::write(&legacy, b"not json").unwrap();
+        // A directory at the store path is an unusable store, not physical damage.
+        std::fs::create_dir_all(dir.join("history.sqlite3")).unwrap();
+
+        let (mut store, issues) = ConversationStore::open_with_issues(&legacy);
+        assert!(issues.iter().any(|issue| issue.kind == IssueKind::Failed));
+
+        let (_, issues) = store.erase(&HistoryErase::All);
+
+        assert!(issues.iter().any(|issue| issue.kind == IssueKind::Failed));
+        assert!(
+            !legacy.exists(),
+            "erase-all removes legacy text even when the store cannot erase"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn erasing_removes_rejected_legacy_text() {
+        let dir = unique_temp_dir("history-erase-rejected");
+        let legacy = dir.join("history.json");
+        std::fs::write(&legacy, b"not json").unwrap();
+        std::fs::write(legacy.with_extension("json.rejected"), b"older raw text").unwrap();
+        let mut store = ConversationStore::open(&legacy);
+        store
+            .save(&conversation("current", T0 + Duration::from_secs(1)))
+            .unwrap();
+
+        let (_, issues) = store.erase(&HistoryErase::All);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(!legacy.exists());
+        assert!(
+            !legacy.with_extension("json.rejected").exists(),
+            "an earlier rename is still erased text and is removed too"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_time_window_matches_turns_not_only_the_newest_one() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        let mut threaded = conversation("first", T0 + Duration::from_secs(9));
+        threaded
+            .turns
+            .push(turn("second", "answer", T0 + Duration::from_secs(11)));
+        store.save(&threaded).unwrap();
+
+        let (found, issues) = store.search(&ConversationQuery {
+            since: Some(T0 + Duration::from_secs(8)),
+            until: Some(T0 + Duration::from_secs(10)),
+            ..ConversationQuery::default()
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            found.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [threaded.id],
+            "the window matches the earlier turn without a keyword"
+        );
+
+        let (found, _) = store.search(&ConversationQuery {
+            text: Some("first".into()),
+            since: Some(T0 + Duration::from_secs(8)),
+            until: Some(T0 + Duration::from_secs(10)),
+            ..ConversationQuery::default()
+        });
+        assert_eq!(
+            found.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [threaded.id],
+            "the keyword branch uses the same window semantics"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_time_erase_recomputes_surviving_conversation_timestamps() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        let mut threaded = conversation("early", T0 + Duration::from_secs(9));
+        threaded
+            .turns
+            .push(turn("late", "answer", T0 + Duration::from_secs(11)));
+        store.save(&threaded).unwrap();
+        let other = conversation("other", T0 + Duration::from_secs(10));
+        store.save(&other).unwrap();
+
+        let (report, issues) = store.erase(&HistoryErase::TimeRange {
+            since: T0 + Duration::from_secs(11),
+            until: T0 + Duration::from_secs(12),
+        });
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(report.turns, 1);
+        assert_eq!(report.conversations, 0, "the conversation still has a turn");
+
+        let reloaded = ConversationStore::open(&path);
+        let stored = reloaded
+            .conversations()
+            .iter()
+            .find(|conversation| conversation.id == threaded.id)
+            .unwrap();
+        assert_eq!(stored.turns.len(), 1);
+        assert_eq!(
+            stored.updated_at(),
+            Some(T0 + Duration::from_secs(9)),
+            "the erased turn no longer sets updated_at"
+        );
+        let (found, _) = store.search(&ConversationQuery {
+            since: Some(T0 + Duration::from_secs(8)),
+            until: Some(T0 + Duration::from_secs(9)),
+            ..ConversationQuery::default()
+        });
+        assert_eq!(
+            found.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [threaded.id]
+        );
+        assert_eq!(
+            store.conversations()[0].id,
+            other.id,
+            "the survivor now sorts by its remaining turn"
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

@@ -371,22 +371,42 @@ fn configure_read_only(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Moves a damaged file aside (with its WAL sidecars) and creates a fresh store.
+/// Moves a damaged file aside (with its WAL and rollback-journal sidecars) and creates a
+/// fresh store. A sidecar left at the store path could be replayed into the new file, so a
+/// sidecar that cannot be moved aborts the rebuild instead of being ignored.
 fn rebuild(path: &Path, schema: Schema) -> Result<(Connection, bool, Vec<Issue>), String> {
-    if path.exists() {
-        let backup = backup_path(path);
+    let backup = backup_path(path);
+    let main_moved = path.exists();
+    if main_moved {
         std::fs::rename(path, &backup).map_err(|error| {
             format!(
                 "cannot move the damaged database to {}: {error}",
                 backup.display()
             )
         })?;
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = sidecar_path(path, suffix);
-            if sidecar.exists() {
-                std::fs::rename(&sidecar, sidecar_path(&backup, suffix)).ok();
-            }
+    }
+    let mut moved = Vec::new();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sidecar_path(path, suffix);
+        if !sidecar.exists() {
+            continue;
         }
+        let moved_to = sidecar_path(&backup, suffix);
+        if let Err(error) = std::fs::rename(&sidecar, &moved_to) {
+            // Put the main file and any sidecars already moved back, so the store is
+            // exactly as it was and can be retried or read by a newer build.
+            for (from, to) in moved.into_iter().rev() {
+                std::fs::rename(from, to).ok();
+            }
+            if main_moved {
+                std::fs::rename(&backup, path).ok();
+            }
+            return Err(format!(
+                "cannot move {} aside: {error}; the store was left unchanged",
+                sidecar.display()
+            ));
+        }
+        moved.push((moved_to, sidecar));
     }
     let conn = open_writable(path).map_err(|error| error.to_string())?;
     prepare(conn, schema, path).map_err(Problem::message)
@@ -469,5 +489,45 @@ mod tests {
         assert!(super::from_unix_millis(i64::MAX).is_none());
         assert!(super::from_unix_millis(i64::MIN).is_none());
         assert!(super::from_unix_millis(0).is_some());
+    }
+
+    /// A sidecar left at the store path could be replayed into the fresh database, so the
+    /// rebuild moves every sidecar next to the backup before creating the replacement.
+    #[test]
+    fn rebuild_moves_every_sidecar_before_creating_the_replacement() {
+        let dir = crate::testutil::unique_temp_dir("rebuild-sidecars");
+        let path = dir.join("store.sqlite3");
+        std::fs::write(&path, b"not a database").unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            std::fs::write(format!("{}{suffix}", path.display()), b"stale sidecar").unwrap();
+        }
+
+        let (connection, writable, issues) = super::rebuild(&path, super::Schema::History).unwrap();
+        drop(connection);
+
+        assert!(writable);
+        assert!(issues.is_empty(), "{issues:?}");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            if sidecar.exists() {
+                assert_ne!(
+                    std::fs::read(&sidecar).unwrap(),
+                    b"stale sidecar",
+                    "the stale {suffix} was moved aside, not replayed"
+                );
+            }
+        }
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .filter(|name| name.contains(".corrupt-"))
+            .collect();
+        assert_eq!(
+            backups.len(),
+            4,
+            "the store and its three sidecars were kept together: {backups:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }

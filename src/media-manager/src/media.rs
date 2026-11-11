@@ -487,22 +487,23 @@ impl MediaManager {
 
     /// Removes what `target` names, then checkpoints and vacuums so erased text does not linger.
     /// The in-memory index is pruned only after the store confirms the erasure, on the same
-    /// millisecond grid the database compares, so both views stay consistent.
+    /// millisecond grid the database compares, so both views stay consistent. Legacy text
+    /// files are removed after any successful erasure, and erase-all removes them even when
+    /// the store could not erase, since the user's intent is to leave no record text on disk.
     pub fn erase_metadata(&mut self, target: &MediaErase) -> (MediaEraseReport, Vec<Issue>) {
         let mut issues = self.ensure_database();
+        let mut erased = false;
         let report = match self
             .db
             .as_ref()
             .map(|db| db.with_writable_connection(|conn| metadata_repo::erase(conn, target)))
         {
             Some(Ok(records)) => {
+                erased = true;
                 if let Some(db) = self.db.as_ref() {
                     issues.extend(db.vacuum());
                 }
                 prune_metadata(&mut self.metadata, target);
-                if matches!(target, MediaErase::All) {
-                    issues.extend(self.remove_legacy_files());
-                }
                 MediaEraseReport { records }
             }
             Some(Err(issue)) => {
@@ -511,6 +512,9 @@ impl MediaManager {
             }
             None => MediaEraseReport::default(),
         };
+        if erased || matches!(target, MediaErase::All) {
+            issues.extend(self.remove_legacy_files());
+        }
         (report, issues)
     }
 
@@ -1303,6 +1307,48 @@ mod tests {
         let (stored, _) = manager.query_metadata(&MetadataQuery::default());
         assert!(stored.is_empty());
         assert!(manager.metadata().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn erase_all_removes_legacy_metadata_when_the_store_is_unavailable() {
+        let dir = unique_temp_dir("media-manager-erase-unavailable");
+        std::fs::write(dir.join("metadata.jsonl"), b"raw legacy text").unwrap();
+        // A directory at the store path is an unusable store, not physical damage.
+        std::fs::create_dir_all(dir.join("media.sqlite3")).unwrap();
+        let mut manager = MediaManager::new(&dir);
+
+        let (report, issues) = manager.erase_metadata(&MediaErase::All);
+
+        assert_eq!(report.records, 0);
+        assert!(!issues.is_empty(), "the unusable store is reported");
+        assert!(
+            !dir.join("metadata.jsonl").exists(),
+            "erase-all removes legacy text even when the store cannot erase"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_successful_selective_erasure_removes_rejected_legacy_text() {
+        let dir = unique_temp_dir("media-manager-erase-rejected");
+        std::fs::write(dir.join("metadata.jsonl.rejected"), b"raw legacy line").unwrap();
+        let mut manager = MediaManager::new(&dir);
+        manager.append_metadata(
+            record("md-1", MetadataKind::SessionTransition),
+            &CapturePolicy::default(),
+        );
+
+        let (report, issues) = manager.erase_metadata(&MediaErase::Session {
+            session_id: "sess-1".into(),
+        });
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(report.records, 1);
+        assert!(
+            !dir.join("metadata.jsonl.rejected").exists(),
+            "a rejected file is erased text and a selective erasure removes it"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

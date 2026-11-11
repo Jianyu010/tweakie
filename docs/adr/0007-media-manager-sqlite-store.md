@@ -60,25 +60,32 @@ Adopt **`rusqlite` (0.36, no `bundled` feature) linked against the platform SQLi
 4. **Corruption degrades, never crashes.** On open, the file is checked with
    `PRAGMA quick_check`. Only confirmed physical damage (`SQLITE_CORRUPT`/`SQLITE_NOTADB`
    or a failed check) renames the file to a timestamped `.corrupt-*` backup and creates a
-   new empty database, with an `Issue` recording the recovery (Invariant 8). A transient
-   failure (busy lock, permissions, full disk) or an unsupported schema leaves the file
-   byte-for-byte untouched and marks the store unavailable for this run, so no healthy
-   database is ever discarded.
+   new empty database, with an `Issue` recording the recovery (Invariant 8). The `-wal`,
+   `-shm` and `-journal` sidecars move with it; a sidecar that cannot be moved aborts the
+   rebuild and restores the store, because a replay of stale sidecar pages into the new
+   file would be worse than an unavailable store. A transient failure (busy lock,
+   permissions, full disk) or an unsupported schema leaves the file byte-for-byte
+   untouched and marks the store unavailable for this run, so no healthy database is ever
+   discarded.
 5. **Legacy migration.** `ConversationStore::open` reads a sibling `history.json`,
    imports it in one transaction, verifies that the newest conversations are readable by
    id, and deletes the legacy file only after that check. `MediaManager` imports
    `metadata.jsonl` on first use and then removes it; unparseable lines are reported and
    discarded, and a failed deletion renames the file to a non-importable name. An
    incomplete import keeps the legacy file and returns an `Issue`. Any successful history
-   erasure also removes a retained `history.json`, so a later start cannot re-import rows
-   the user erased; erase-all likewise removes legacy metadata files. The old format is
-   never the write path again.
+   erasure also removes a retained `history.json`, and every successful metadata erasure
+   removes legacy metadata text; erase-all does so even when the store could not erase. The
+   non-importable `.rejected` renames count as erased text and are retried and removed too.
+   The old format is never the write path again.
 6. **Privacy erasure.** Alongside the existing `CapturePolicy` entry gate, the API exposes
    erase-by-time-range, erase-by-session, erase-by-app, and erase-all. Erasure deletes rows
    and their FTS entries in a transaction, then checkpoints and `VACUUM`s so deleted text
-   is not left in free pages. Stored times are milliseconds since the epoch; the in-memory
-   metadata index is pruned only after the store confirms the erasure and on the same
-   millisecond grid, so the two views cannot diverge.
+   is not left in free pages. Stored times are milliseconds since the epoch; time filters
+   and time-range erasure apply to turns, so a conversation matches when one of its turns
+   is inside the window. The in-memory metadata index is pruned only after the store
+   confirms the erasure and on the same millisecond grid, and a partial history erase
+   recomputes the surviving conversations' `created_at`/`updated_at` from their remaining
+   turns, so the two views and the ordering cannot diverge.
 7. **Pixels stay ephemeral.** FTS5 indexes text fields only. `put_ephemeral` continues to
    hold bytes strictly in RAM and is tested to create no database or file.
 8. **The platform library, probed at open.** Windows links `winsqlite3.dll` (Windows 10
