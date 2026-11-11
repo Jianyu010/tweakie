@@ -22,8 +22,28 @@ impl Schema {
     pub(crate) fn version(self) -> i64 {
         match self {
             Self::History => 1,
-            Self::Media => 1,
+            Self::Media => 2,
         }
+    }
+
+    /// Whether this build knows how to upgrade `from` to [`Self::version`]. An unknown
+    /// intermediate version is left untouched rather than guessed at (ADR-0007).
+    pub(crate) fn can_migrate(self, from: i64) -> bool {
+        matches!((self, from), (Self::Media, 1))
+    }
+}
+
+/// Upgrades a store from `from` to the schema's current version. The caller runs this in a
+/// transaction and records the new `user_version` there, so a failed migration leaves the file
+/// exactly as it was.
+pub(crate) fn migrate(conn: &Connection, schema: Schema, from: i64) -> rusqlite::Result<()> {
+    match (schema, from) {
+        // v2 adds the content-addressed artifact index (#220); the metadata tables and their
+        // FTS triggers are unchanged.
+        (Schema::Media, 1) => conn.execute_batch(ARTIFACTS),
+        (schema, from) => Err(rusqlite::Error::InvalidParameterName(format!(
+            "no migration for {schema:?} schema version {from}"
+        ))),
     }
 }
 
@@ -90,8 +110,28 @@ fn apply_history(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn apply_media(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "
+    conn.execute_batch(METADATA)?;
+    conn.execute_batch(ARTIFACTS)
+}
+
+/// The artifact index: one row per logical name, pointing at a content-addressed object under
+/// `base/media/objects/`. Several names may share one object (dedup), while `name` stays unique
+/// so name → bytes → hash identity is exact.
+const ARTIFACTS: &str = "
+        CREATE TABLE IF NOT EXISTS artifacts (
+            media_id   TEXT PRIMARY KEY NOT NULL,
+            name       TEXT NOT NULL UNIQUE,
+            object     TEXT NOT NULL,
+            sha256     TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS artifacts_by_object ON artifacts(object);
+";
+
+const METADATA: &str = "
         CREATE TABLE IF NOT EXISTS metadata (
             row_id      INTEGER PRIMARY KEY AUTOINCREMENT,
             id          TEXT NOT NULL UNIQUE,
@@ -132,6 +172,4 @@ fn apply_media(conn: &Connection) -> rusqlite::Result<()> {
             VALUES ('delete', old.row_id, old.search_text);
             INSERT INTO metadata_fts(rowid, search_text) VALUES (new.row_id, new.search_text);
         END;
-        ",
-    )
-}
+";

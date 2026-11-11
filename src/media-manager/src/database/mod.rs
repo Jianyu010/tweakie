@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use contracts::{Issue, IssueKind};
 use rusqlite::{Connection, OpenFlags};
 
+pub(crate) mod artifacts_repo;
 pub(crate) mod history_repo;
 pub(crate) mod metadata_repo;
 mod schema;
@@ -189,6 +190,12 @@ impl Database {
         })
     }
 
+    /// Whether this run may write to the store. A read-only or unavailable store stays
+    /// readable where possible but its files must not be swept as if their rows were current.
+    pub(crate) fn writable(&self) -> bool {
+        self.writable
+    }
+
     /// As [`Self::with_connection`], but refuses when the store opened read-only.
     pub(crate) fn with_writable_connection<T, E: std::fmt::Display>(
         &self,
@@ -317,7 +324,7 @@ fn prepare(
             "schema version 0 but the file already contains tables".to_owned(),
         ));
     }
-    if version > 0 && version < expected {
+    if version > 0 && version < expected && !schema.can_migrate(version) {
         return Err(Problem::Unusable(format!(
             "schema version {version} has no migration path to {expected}"
         )));
@@ -347,6 +354,20 @@ fn prepare(
         transaction
             .commit()
             .map_err(|error| Problem::Unusable(format!("cannot commit the schema: {error}")))?;
+    } else if version < expected {
+        let transaction = conn
+            .unchecked_transaction()
+            .map_err(|error| Problem::Unusable(format!("cannot start a transaction: {error}")))?;
+        schema::migrate(&transaction, schema, version)
+            .map_err(|error| Problem::Unusable(format!("cannot migrate the schema: {error}")))?;
+        transaction
+            .pragma_update(None, "user_version", expected)
+            .map_err(|error| {
+                Problem::Unusable(format!("cannot record the schema version: {error}"))
+            })?;
+        transaction
+            .commit()
+            .map_err(|error| Problem::Unusable(format!("cannot commit the migration: {error}")))?;
     }
 
     Ok((conn, true, Vec::new()))
