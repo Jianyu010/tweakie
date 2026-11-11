@@ -481,13 +481,12 @@ mod tests {
         let driver = FakeDriver::default();
         let mut request = request();
         request.budget.time = Some(Duration::from_millis(5));
-        let out = capture_readers(
-            &registry(reader.clone()),
-            &driver,
-            &request,
-            &Cancel::default(),
-        );
+        let out = capture_readers(&registry(reader), &driver, &request, &Cancel::default());
         assert!(out.evidence.is_empty());
+        // The same 5 ms bounds the context read and the reader, so the note is `OverBudget`
+        // whether the budget ran out before the reader or while it slept; the call count would be
+        // timing-dependent and is covered deterministically by the registry's own late-reader
+        // test.
         assert!(
             out.issues
                 .iter()
@@ -495,7 +494,6 @@ mod tests {
             "{:?}",
             out.issues
         );
-        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -192,7 +192,18 @@ impl ReaderRegistry {
         }
 
         let started = Instant::now();
-        let result = reader.read(context, budget, cancel);
+        // A reader is third-party code; a panic in it is one failed note, not a failed capture.
+        // The daemon's outer catch stays as the last resort for its own code.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reader.read(context, budget, cancel)
+        })) {
+            Ok(result) => result,
+            Err(_) => Err(Issue::new(
+                IssueKind::Failed,
+                format!("{tool} panicked; its result was dropped"),
+            )
+            .into()),
+        };
         let elapsed = started.elapsed();
         if cancel.is_cancelled() {
             return Err(ReaderFailure::spent(
@@ -376,6 +387,7 @@ mod tests {
     enum Behaviour {
         Ok,
         Fail,
+        Panic,
         CancelInternally,
         OverBudget,
         Sleep(Duration),
@@ -436,6 +448,7 @@ mod tests {
                 )
                 .content_window("body", 1024)),
                 Behaviour::Fail => Err(Issue::new(IssueKind::Failed, "fake failure").into()),
+                Behaviour::Panic => panic!("the fake reader panicked"),
                 Behaviour::CancelInternally => Err(Issue::new(
                     IssueKind::Cancelled,
                     "the reader cancelled its internal sub-operation",
@@ -533,6 +546,22 @@ mod tests {
         assert_eq!(captured.evidence.len(), 1);
         assert_eq!(captured.issues.len(), 1);
         assert_eq!(captured.issues[0].kind, IssueKind::Failed);
+    }
+
+    #[test]
+    fn a_panicking_reader_is_one_note_and_later_readers_still_run() {
+        let panicking = Arc::new(FakeReader {
+            behaviour: Behaviour::Panic,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
+        let later_calls = later.calls.clone();
+        let registry = ReaderRegistry::new(vec![panicking, later]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.issues.len(), 1);
+        assert_eq!(captured.issues[0].kind, IssueKind::Failed);
+        assert_eq!(captured.evidence.len(), 1, "the capture itself survives");
+        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
