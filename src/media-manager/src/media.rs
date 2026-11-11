@@ -158,6 +158,9 @@ pub struct MediaManager {
     /// The rows and the legacy files were loaded/swept once this run.
     artifacts_loaded: bool,
     artifacts_swept: bool,
+    /// How old a temp file or unreferenced object must be before the sweep removes it, so a
+    /// second writer's in-flight file is not mistaken for a crash leftover.
+    sweep_grace: Duration,
     metadata: Vec<MetadataRecord>,
     /// `base/media.sqlite3`, opened lazily so a memory-only manager never touches the disk.
     db: Option<Database>,
@@ -171,13 +174,34 @@ fn is_sensitive(kind: contracts::MetadataKind) -> bool {
 
 /// The lowercase hex SHA-256 of `data`, the object store's content identity (#220).
 fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
+    hex_digest(Sha256::digest(data))
+}
+
+/// The lowercase hex form of a digest.
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
     let mut hex = String::with_capacity(64);
-    for byte in digest {
+    for byte in digest.as_ref() {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// Streams a file through SHA-256, so an existing object is verified by content rather than
+/// trusted by its name or length.
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex_digest(hasher.finalize()))
 }
 
 /// The object path relative to the artifact root, always `objects/<2 hex>/<sha256>`.
@@ -279,6 +303,7 @@ impl MediaManager {
             artifact_names: HashMap::new(),
             artifacts_loaded: false,
             artifacts_swept: false,
+            sweep_grace: Duration::from_secs(10 * 60),
             metadata: Vec::new(),
             db: None,
         }
@@ -466,18 +491,20 @@ impl MediaManager {
                 ));
             }
             Ok(metadata) if metadata.is_file() => {
-                return if metadata.len() == bytes.len() as u64 {
-                    Ok(hex)
-                } else {
-                    Err(Issue::new(
+                return match file_sha256(&target) {
+                    Ok(actual) if actual == hex => Ok(hex),
+                    Ok(actual) => Err(Issue::new(
                         IssueKind::Failed,
                         format!(
-                            "object {} has {} bytes but its content names {}; refusing to reuse it",
-                            target.display(),
-                            metadata.len(),
-                            bytes.len()
+                            "object {} hashes to sha256:{actual}, not sha256:{hex}; refusing to \
+                             reuse it",
+                            target.display()
                         ),
-                    ))
+                    )),
+                    Err(error) => Err(Issue::new(
+                        IssueKind::Failed,
+                        format!("cannot verify object {}: {error}", target.display()),
+                    )),
                 };
             }
             Ok(_) => {
@@ -527,10 +554,7 @@ impl MediaManager {
             std::fs::remove_file(&temp).ok();
             // Another writer may have installed the same content first; that is dedup, not a
             // failure, as long as what is there is a complete object of the right size.
-            if matches!(
-                regular_file_len(&target),
-                Ok(Some(length)) if length == bytes.len() as u64
-            ) {
+            if matches!(file_sha256(&target), Ok(actual) if actual == hex) {
                 return Ok(hex);
             }
             return Err(Issue::new(
@@ -615,6 +639,22 @@ impl MediaManager {
         Ok(descriptor)
     }
 
+    /// Whether `path` is old enough that no live writer should still own it. A future mtime is
+    /// treated as not old: deleting it could race another writer with a skewed clock.
+    fn is_sweepable(&self, path: &Path) -> Result<bool, String> {
+        let modified = std::fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .map_err(|error| {
+                format!(
+                    "cannot read the modification time of {}: {error}",
+                    path.display()
+                )
+            })?;
+        Ok(SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= self.sweep_grace))
+    }
+
     /// Reconciles the object store with the index: incomplete temporary files, legacy
     /// `media/<name>` files, rows whose object is missing, and objects no row references. The
     /// sweep is skipped entirely when the index is unavailable, because it cannot tell a
@@ -640,6 +680,41 @@ impl MediaManager {
                 sweep.issues.push(Issue::new(
                     IssueKind::Failed,
                     format!("cannot inspect {}: {error}", root.display()),
+                ));
+                return sweep;
+            }
+        }
+
+        // The object store itself must be a real directory: walking a symlink here would
+        // enumerate (and the orphan pass would delete) files outside the artifact root.
+        let objects_root = root.join(OBJECTS_DIR);
+        match std::fs::symlink_metadata(&objects_root) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                sweep.issues.push(Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "{} is a symlink; artifact sweep skipped",
+                        objects_root.display()
+                    ),
+                ));
+                return sweep;
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                sweep.issues.push(Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "{} is not a directory; artifact sweep skipped",
+                        objects_root.display()
+                    ),
+                ));
+                return sweep;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                sweep.issues.push(Issue::new(
+                    IssueKind::Failed,
+                    format!("cannot inspect {}: {error}", objects_root.display()),
                 ));
                 return sweep;
             }
@@ -671,6 +746,14 @@ impl MediaManager {
                             ));
                             continue;
                         }
+                        match self.is_sweepable(&path) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                sweep.issues.push(Issue::new(IssueKind::Failed, error));
+                                continue;
+                            }
+                        }
                         match std::fs::remove_file(&path) {
                             Ok(()) => sweep.temp_files_removed += 1,
                             Err(error) => sweep.issues.push(Issue::new(
@@ -693,12 +776,8 @@ impl MediaManager {
             )),
         }
 
-        // 2. Legacy name-addressed files, imported once into the object store.
-        let (imported, legacy_issues) = self.import_legacy_artifacts();
-        sweep.imported_legacy = imported;
-        sweep.issues.extend(legacy_issues);
-
-        // 3. Rows whose object is gone (or whose path is not a valid object path).
+        // 2. Rows whose object is gone or damaged. Reconcile before importing legacy files:
+        // an import must never delete the last copy of bytes whose row is about to be dropped.
         let rows = self
             .db
             .as_ref()
@@ -715,11 +794,14 @@ impl MediaManager {
         for row in rows {
             let safe_name = is_safe_file_name(&row.name);
             let parts = object_parts(&row.object);
+            let expected = parts.map(|(_, name)| name);
+            let consistent = expected.is_some_and(|name| row.sha256 == format!("sha256:{name}"));
             let exists = safe_name
+                && consistent
                 && parts.is_some_and(|(prefix, name)| {
                     matches!(
-                        regular_file_len(&root.join(OBJECTS_DIR).join(prefix).join(name)),
-                        Ok(Some(length)) if length == row.size_bytes
+                        file_sha256(&root.join(OBJECTS_DIR).join(prefix).join(name)),
+                        Ok(actual) if actual == name
                     )
                 });
             if exists {
@@ -763,8 +845,13 @@ impl MediaManager {
             ));
         }
 
+        // 3. Legacy name-addressed files, imported once into the object store. A dropped row
+        // has already freed its name, so its legacy file is imported rather than deleted.
+        let (imported, legacy_issues) = self.import_legacy_artifacts();
+        sweep.imported_legacy = imported;
+        sweep.issues.extend(legacy_issues);
+
         // 4. Objects no row references. The directory is walked without following symlinks.
-        let objects_root = root.join(OBJECTS_DIR);
         if objects_root.exists() {
             let mut files = Vec::new();
             walk_files(&objects_root, &mut files, &mut sweep.issues);
@@ -775,6 +862,14 @@ impl MediaManager {
                     .is_some_and(|object| referenced.contains(object))
                 {
                     continue;
+                }
+                match self.is_sweepable(&path) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        sweep.issues.push(Issue::new(IssueKind::Failed, error));
+                        continue;
+                    }
                 }
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
@@ -892,7 +987,11 @@ impl MediaManager {
                 .get(&name)
                 .and_then(|id| self.artifacts.get(id))
             {
-                if existing.content_hash == format!("sha256:{hex}") {
+                let object_present = matches!(
+                    file_sha256(&self.artifact_root.join(object_rel_path(&hex))),
+                    Ok(actual) if actual == hex
+                );
+                if existing.content_hash == format!("sha256:{hex}") && object_present {
                     match std::fs::remove_file(entry.path()) {
                         Ok(()) => {}
                         Err(error) => issues.push(Issue::new(
@@ -904,6 +1003,14 @@ impl MediaManager {
                             ),
                         )),
                     }
+                } else if existing.content_hash == format!("sha256:{hex}") {
+                    issues.push(Issue::new(
+                        IssueKind::Failed,
+                        format!(
+                            "the recorded object for legacy artifact {name:?} is missing; the \
+                             legacy file was kept"
+                        ),
+                    ));
                 } else {
                     issues.push(Issue::new(
                         IssueKind::Failed,
@@ -953,22 +1060,38 @@ impl MediaManager {
     }
 
     /// Loads persisted descriptor rows once, so names stay unique across restarts and
-    /// `get_artifact` sees them after the first database-backed call.
-    fn load_artifacts(&mut self) {
+    /// `get_artifact` sees them after the first database-backed call. A read-only store is
+    /// still readable; only an unavailable connection is skipped, and its open failure was
+    /// already reported. A read failure is returned and retried on the next call.
+    fn load_artifacts(&mut self) -> Vec<Issue> {
         if self.artifacts_loaded {
-            return;
+            return Vec::new();
         }
-        self.artifacts_loaded = true;
-        if !self.db.as_ref().is_some_and(Database::writable) {
-            return;
+        if !self.db.as_ref().is_some_and(Database::readable) {
+            return Vec::new();
         }
-        let rows = self
+        let objects_root = self.artifact_root.join(OBJECTS_DIR);
+        if std::fs::symlink_metadata(&objects_root)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return vec![Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "{} is a symlink; stored artifacts were not loaded",
+                    objects_root.display()
+                ),
+            )];
+        }
+        let rows = match self
             .db
             .as_ref()
-            .map(|db| db.with_connection(artifacts_repo::all));
-        let Some(Ok(rows)) = rows else {
-            return;
+            .map(|db| db.with_connection(artifacts_repo::all))
+        {
+            Some(Ok(rows)) => rows,
+            Some(Err(issue)) => return vec![issue],
+            None => return Vec::new(),
         };
+        self.artifacts_loaded = true;
         for row in rows {
             let Some((prefix, name)) = object_parts(&row.object) else {
                 continue;
@@ -1007,6 +1130,7 @@ impl MediaManager {
             self.artifact_names.insert(row.name, id.clone());
             self.artifacts.insert(id, descriptor);
         }
+        Vec::new()
     }
 
     /// Records one metadata record (never pixels, never full text dumps), keeping the most
@@ -1166,7 +1290,7 @@ impl MediaManager {
             }
         }
         self.db = Some(db);
-        self.load_artifacts();
+        issues.extend(self.load_artifacts());
         issues
     }
 
@@ -1360,17 +1484,6 @@ fn ensure_real_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
-/// The length of a regular file, `None` for anything else (including a symlink), and
-/// `NotFound` mapped to `None` so a missing object reads as absent rather than an error.
-fn regular_file_len(path: &Path) -> std::io::Result<Option<u64>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// Best-effort directory fsync after a rename, so a crash right after a successful put is less
 /// likely to lose the name. Windows has no directory fsync; the file itself was synced.
 fn sync_dir(path: &Path) {
@@ -1483,7 +1596,10 @@ mod tests {
 
     fn open() -> (MediaManager, PathBuf) {
         let dir = unique_temp_dir("media-manager");
-        (MediaManager::new(&dir), dir)
+        let mut manager = MediaManager::new(&dir);
+        // Tests plant crash leftovers and expect the sweep to remove them at once.
+        manager.sweep_grace = Duration::ZERO;
+        (manager, dir)
     }
 
     /// Every file under the object store, walked without following symlinks.
@@ -1774,6 +1890,7 @@ mod tests {
     fn gc_removes_temporary_and_orphan_objects_and_rows_with_missing_objects() {
         let dir = unique_temp_dir("media-manager-artifact-gc");
         let mut manager = MediaManager::new(&dir);
+        manager.sweep_grace = Duration::ZERO;
         let (descriptor, issues) = manager.put_artifact("kept.png", b"kept", "image/png", T0);
         assert!(issues.is_empty(), "{issues:?}");
         let descriptor = descriptor.unwrap();
@@ -1819,6 +1936,27 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_temporary_file_is_left_for_a_live_writer() {
+        let dir = unique_temp_dir("media-manager-artifact-grace");
+        let mut manager = MediaManager::new(&dir);
+        let (_, issues) = manager.put_artifact("kept.png", b"kept", "image/png", T0);
+        assert!(issues.is_empty(), "{issues:?}");
+        let tmp = manager.artifact_root().join(TMP_DIR);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fresh = tmp.join("another-writer.tmp");
+        std::fs::write(&fresh, b"in flight").unwrap();
+
+        let report = manager.gc(T0);
+
+        assert_eq!(report.temp_files_removed, 0);
+        assert!(
+            fresh.exists(),
+            "a fresh temp file may belong to another live writer"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn legacy_named_artifacts_are_imported_once() {
         let dir = unique_temp_dir("media-manager-artifact-legacy");
         let root = dir.join("media");
@@ -1846,6 +1984,131 @@ mod tests {
 
         let report = manager.gc(T0);
         assert_eq!(report.imported_legacy, 0, "the import happens once");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_legacy_file_survives_a_row_whose_object_is_missing() {
+        let dir = unique_temp_dir("media-manager-artifact-legacy-rescue");
+        let mut manager = MediaManager::new(&dir);
+        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        assert!(issues.is_empty(), "{issues:?}");
+        let descriptor = descriptor.unwrap();
+        // Simulate a crash after the row insert but before the object rename: the row and the
+        // legacy file survive, the object does not.
+        std::fs::remove_file(&descriptor.path).unwrap();
+        std::fs::write(manager.artifact_root().join("a.png"), b"bytes").unwrap();
+
+        let report = manager.gc(T0);
+
+        assert_eq!(report.missing_rows_removed, 1, "{:?}", report.issues);
+        assert_eq!(report.imported_legacy, 1, "{:?}", report.issues);
+        let rows = artifact_rows(&dir);
+        assert_eq!(
+            rows.len(),
+            1,
+            "the legacy bytes became the new artifact row"
+        );
+        assert_eq!(rows[0].1, "a.png");
+        assert_eq!(rows[0].3, format!("sha256:{}", sha256_hex(b"bytes")));
+        assert_eq!(
+            std::fs::read(manager.artifact_root().join(&rows[0].2)).unwrap(),
+            b"bytes",
+            "the only surviving copy was not deleted"
+        );
+        assert!(!manager.artifact_root().join("a.png").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_same_length_tampered_object_is_not_reused_or_served() {
+        let dir = unique_temp_dir("media-manager-artifact-tamper");
+        let mut manager = MediaManager::new(&dir);
+        manager.sweep_grace = Duration::ZERO;
+        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        assert!(issues.is_empty(), "{issues:?}");
+        let descriptor = descriptor.unwrap();
+        std::fs::write(&descriptor.path, b"BYTES").unwrap();
+
+        let (reused, issues) = manager.put_artifact("b.png", b"bytes", "image/png", T0);
+        assert!(reused.is_none(), "the tampered object was not reused");
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("hashes to")),
+            "{issues:?}"
+        );
+
+        let report = manager.gc(T0);
+        assert_eq!(report.missing_rows_removed, 1, "{:?}", report.issues);
+        assert_eq!(report.orphan_objects_removed, 1, "{:?}", report.issues);
+        assert!(artifact_rows(&dir).is_empty());
+        assert_eq!(manager.get_artifact(&descriptor.media.id), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_artifact_read_failure_is_reported_and_retried() {
+        let dir = unique_temp_dir("media-manager-artifact-read-failure");
+        {
+            let (db, issues) = Database::open(dir.join("media.sqlite3"), Schema::Media);
+            assert!(issues.is_empty(), "{issues:?}");
+            drop(db);
+        }
+        {
+            let conn = rusqlite::Connection::open(dir.join("media.sqlite3")).unwrap();
+            conn.execute("DROP TABLE artifacts", []).unwrap();
+        }
+        let mut manager = MediaManager::new(&dir);
+
+        let issues = manager.append_metadata(
+            record("md-1", MetadataKind::SessionTransition),
+            &CapturePolicy::default(),
+        );
+
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("artifacts")),
+            "the index read failure is reported, not swallowed: {issues:?}"
+        );
+        assert_eq!(
+            manager.metadata().len(),
+            1,
+            "the metadata write itself still succeeds"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_read_only_index_still_serves_persisted_artifacts() {
+        let dir = unique_temp_dir("media-manager-artifact-read-only");
+        let mut manager = MediaManager::new(&dir);
+        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        assert!(issues.is_empty(), "{issues:?}");
+        let descriptor = descriptor.unwrap();
+        drop(manager);
+        {
+            let conn = rusqlite::Connection::open(dir.join("media.sqlite3")).unwrap();
+            conn.pragma_update(None, "user_version", 3i64).unwrap();
+        }
+
+        let mut manager = MediaManager::new(&dir);
+        let report = manager.gc(T0);
+
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("read-only")),
+            "the newer schema is reported: {:?}",
+            report.issues
+        );
+        assert_eq!(
+            manager.get_artifact(&descriptor.media.id),
+            Some(descriptor),
+            "a read-only store is still readable"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2508,6 +2771,7 @@ mod tests {
         let (mut manager, dir) = open();
         std::fs::create_dir_all(manager.artifact_root()).unwrap();
         let outside = unique_temp_dir("media-manager-outside-objects");
+        std::fs::write(outside.join("keep.txt"), b"outside bytes").unwrap();
         symlink(&outside, manager.artifact_root().join(OBJECTS_DIR))
             .expect("a planted symlink for the object store");
 
@@ -2519,9 +2783,9 @@ mod tests {
         );
         assert_eq!(issues[0].kind, IssueKind::Failed);
         assert_eq!(
-            std::fs::read_dir(&outside).unwrap().count(),
-            0,
-            "no object landed in the linked directory"
+            std::fs::read(outside.join("keep.txt")).unwrap(),
+            b"outside bytes",
+            "the sweep did not walk or delete through the symlinked object store"
         );
         std::fs::remove_dir_all(dir).ok();
         std::fs::remove_dir_all(outside).ok();

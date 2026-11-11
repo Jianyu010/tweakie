@@ -196,6 +196,12 @@ impl Database {
         self.writable
     }
 
+    /// Whether a connection exists at all. A read-only store is readable; an unavailable one
+    /// is not, and its open failure has already been reported as an `Issue`.
+    pub(crate) fn readable(&self) -> bool {
+        self.lock().is_some()
+    }
+
     /// As [`Self::with_connection`], but refuses when the store opened read-only.
     pub(crate) fn with_writable_connection<T, E: std::fmt::Display>(
         &self,
