@@ -379,13 +379,20 @@ impl ProbeService for DaemonService {
         if cancel.is_cancelled() {
             return cancelled_response(request, observation_id);
         }
-        let extracted = extract_context(request, &clip, &self.media, high_cost, SystemTime::now());
+        let extracted = extract_context(
+            request,
+            &clip,
+            &self.media,
+            high_cost.clone(),
+            SystemTime::now(),
+        );
         let readers = capture_readers_from(
             &self.readers,
             self.driver.as_ref(),
             request,
             cancel,
             started,
+            high_cost,
         );
         if cancel.is_cancelled() {
             return cancelled_response(request, observation_id);

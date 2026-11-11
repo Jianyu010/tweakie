@@ -89,18 +89,32 @@ pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderCon
     };
     let mut issues = Vec::new();
 
-    if policy.respect_pause
-        && let Ok(Some(reason)) = driver.capture_pause()
-    {
-        let why = match reason {
-            PauseReason::SecureInput => "a password field is active",
-            PauseReason::ScreenLocked => "the screen is locked",
-        };
-        issues.push(Issue::new(
-            IssueKind::PermissionDenied,
-            format!("reader context skipped: {why}"),
-        ));
-        return (context, issues);
+    if policy.respect_pause {
+        match driver.capture_pause() {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                let why = match reason {
+                    PauseReason::SecureInput => "a password field is active",
+                    PauseReason::ScreenLocked => "the screen is locked",
+                };
+                issues.push(Issue::new(
+                    IssueKind::PermissionDenied,
+                    format!("reader context skipped: {why}"),
+                ));
+                return (context, issues);
+            }
+            // The Recorder fails closed here too: if the pause state cannot be read, no
+            // reader may see text that might be behind a lock or a password field.
+            Err(error) => {
+                issues.push(Issue::new(
+                    IssueKind::PermissionDenied,
+                    format!(
+                        "reader context skipped: the capture pause state could not be read ({error})"
+                    ),
+                ));
+                return (context, issues);
+            }
+        }
     }
 
     let revision = driver.capture_policy_revision();
@@ -235,7 +249,7 @@ mod tests {
         selection: driver::Result<Option<String>>,
         url: driver::Result<Option<String>>,
         excluded: bool,
-        pause: Option<PauseReason>,
+        pause: driver::Result<Option<PauseReason>>,
         policy_revision: AtomicU64,
         bump_revision_after_url: bool,
         selection_requests: Mutex<usize>,
@@ -256,7 +270,7 @@ mod tests {
                 selection: Ok(Some("highlighted".into())),
                 url: Ok(Some("https://example.test/paper.pdf".into())),
                 excluded: false,
-                pause: None,
+                pause: Ok(None),
                 policy_revision: AtomicU64::new(1),
                 bump_revision_after_url: false,
                 selection_requests: Mutex::new(0),
@@ -326,7 +340,7 @@ mod tests {
             self.policy_revision.load(Ordering::SeqCst)
         }
         fn capture_pause(&self) -> driver::Result<Option<PauseReason>> {
-            Ok(self.pause)
+            self.pause.clone()
         }
     }
 
@@ -453,11 +467,27 @@ mod tests {
     #[test]
     fn a_pause_skips_the_context_without_reading_the_app() {
         let driver = FakeDriver {
-            pause: Some(PauseReason::SecureInput),
+            pause: Ok(Some(PauseReason::SecureInput)),
             ..FakeDriver::default()
         };
         let (context, issues) = read_context(&driver, &policy());
         assert!(!context.has_source());
         assert!(issues[0].message.contains("password field"));
+    }
+
+    #[test]
+    fn an_unreadable_pause_state_fails_closed() {
+        let driver = FakeDriver {
+            pause: Err(DriverError::Os {
+                operation: "capture_pause",
+                message: "no answer".into(),
+            }),
+            ..FakeDriver::default()
+        };
+        let (context, issues) = read_context(&driver, &policy());
+        assert!(!context.has_source());
+        assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+        assert!(issues[0].message.contains("could not be read"));
+        assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
     }
 }

@@ -149,6 +149,19 @@ impl ReaderRegistry {
         let Some(reader) = self.reader(tool) else {
             return Err(ReaderFailure::new(Issue::unsupported(tool)));
         };
+        self.invoke_reader(reader, tool, context, budget, cancel)
+    }
+
+    /// Invoke this exact registered reader. `capture` uses it so two readers that share a
+    /// manifest name each run once instead of the first one running twice.
+    fn invoke_reader(
+        &self,
+        reader: &Arc<dyn Reader>,
+        tool: &str,
+        context: &ReaderContext,
+        budget: Budget,
+        cancel: &Cancel,
+    ) -> Result<Evidence, ReaderFailure> {
         let manifest = reader.manifest();
         if manifest.name != tool {
             return Err(ReaderFailure::new(Issue::unsupported(tool)));
@@ -230,6 +243,7 @@ impl ReaderRegistry {
         context: &ReaderContext,
         budget: Budget,
         cancel: &Cancel,
+        allow_high_cost: bool,
     ) -> ReaderCapture {
         let mut out = ReaderCapture::default();
         let started = Instant::now();
@@ -245,6 +259,16 @@ impl ReaderRegistry {
                 continue;
             }
             if !reader.applies(context) {
+                continue;
+            }
+            if !allow_high_cost && matches!(reader.kind(), ReaderKind::Video | ReaderKind::Audio) {
+                out.issues.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "{} skipped: high-cost capture is paused until the next heartbeat",
+                        manifest.name
+                    ),
+                ));
                 continue;
             }
             if cancel.is_cancelled() {
@@ -265,7 +289,7 @@ impl ReaderRegistry {
                 time: deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
                 ..budget
             };
-            match self.invoke(&manifest.name, context, narrowed, cancel) {
+            match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
                 Ok(evidence) => out.evidence.push(evidence),
                 Err(failure) => {
                     let stop = matches!(
@@ -293,7 +317,7 @@ impl ReaderRegistry {
                 let statuses = manifest
                     .openers(kind)
                     .iter()
-                    .filter(|opener| opener.platform.applies_to(platform))
+                    .filter(|opener| opener.available_on(platform))
                     .map(|opener| opener.status)
                     .collect();
                 ReaderAvailability {
@@ -472,7 +496,7 @@ mod tests {
         });
         let calls = first.calls.clone();
         let registry = ReaderRegistry::new(vec![first, second]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default());
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
         assert_eq!(captured.evidence.len(), 1);
         assert!(captured.issues.is_empty(), "{:?}", captured.issues);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -486,7 +510,7 @@ mod tests {
         });
         let success = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
         let registry = ReaderRegistry::new(vec![failure, success]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default());
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
         assert_eq!(captured.evidence.len(), 1);
         assert_eq!(captured.issues.len(), 1);
         assert_eq!(captured.issues[0].kind, IssueKind::Failed);
@@ -499,7 +523,7 @@ mod tests {
         let registry = ReaderRegistry::new(vec![reader]);
         let cancel = Cancel::default();
         cancel.cancel();
-        let captured = registry.capture(&context(), Budget::default(), &cancel);
+        let captured = registry.capture(&context(), Budget::default(), &cancel, true);
         assert!(captured.evidence.is_empty());
         assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -518,7 +542,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             trip.cancel();
         });
-        let captured = registry.capture(&context(), Budget::default(), &cancel);
+        let captured = registry.capture(&context(), Budget::default(), &cancel, true);
         assert!(captured.evidence.is_empty());
         assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
     }
@@ -537,6 +561,7 @@ mod tests {
                 ..Budget::default()
             },
             &Cancel::default(),
+            true,
         );
         assert!(captured.evidence.is_empty());
         assert_eq!(captured.issues[0].kind, IssueKind::OverBudget);
@@ -550,10 +575,66 @@ mod tests {
         });
         let calls = reader.calls.clone();
         let registry = ReaderRegistry::new(vec![reader]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default());
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
         assert!(captured.evidence.is_empty());
         assert_eq!(captured.issues[0].kind, IssueKind::Unsupported);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_paused_lease_skips_only_the_high_cost_readers() {
+        let video = Arc::new(FakeReader::new("video_watcher", ReaderKind::Video));
+        let audio = Arc::new(FakeReader::new("audio_analyzer", ReaderKind::Audio));
+        let pdf = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf));
+        let video_calls = video.calls.clone();
+        let audio_calls = audio.calls.clone();
+        let pdf_calls = pdf.calls.clone();
+        let registry = ReaderRegistry::new(vec![video, audio, pdf]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), false);
+        assert_eq!(captured.evidence.len(), 1);
+        assert_eq!(video_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(audio_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pdf_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(captured.issues.len(), 2);
+        assert!(
+            captured
+                .issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn two_readers_sharing_a_manifest_name_each_run_once() {
+        let first = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf));
+        let second = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Document));
+        let first_calls = first.calls.clone();
+        let second_calls = second.calls.clone();
+        let registry = ReaderRegistry::new(vec![first, second]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.evidence.len(), 2);
+        assert!(captured.issues.is_empty(), "{:?}", captured.issues);
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn capabilities_do_not_list_a_channel_the_platform_cannot_run() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader::new(
+            "audio_analyzer",
+            ReaderKind::Audio,
+        ))]);
+        let linux = registry.capabilities(ManifestPlatform::Linux).unwrap();
+        assert_eq!(
+            linux.readers[0].statuses,
+            vec![
+                crate::readers::capabilities::SupportStatus::Untested,
+                crate::readers::capabilities::SupportStatus::Tested,
+            ],
+            "only the project connector and the platform-neutral file parser remain on Linux"
+        );
+        let windows = registry.capabilities(ManifestPlatform::Windows).unwrap();
+        assert!(windows.readers[0].statuses.len() > linux.readers[0].statuses.len());
     }
 
     #[test]

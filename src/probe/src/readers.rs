@@ -17,6 +17,7 @@ use contracts::{Budget, Evidence, Issue, IssueKind, ObserveRequest, ToolManifest
 use driver::OsDriver;
 use protocols::api::{ReaderContext, ReaderRegistry, read_reader_context};
 
+use crate::connector::HighCost;
 use crate::ports::{ToolFailure, ToolRegistryPort};
 
 /// What one capture's readers produced: Evidence to merge into the bundle and notes to merge
@@ -48,17 +49,26 @@ pub fn capture_readers(
     request: &ObserveRequest,
     cancel: &Cancel,
 ) -> ReaderExtraction {
-    capture_readers_from(registry, driver, request, cancel, Instant::now())
+    capture_readers_from(
+        registry,
+        driver,
+        request,
+        cancel,
+        Instant::now(),
+        HighCost::Allowed,
+    )
 }
 
-/// The same seam with the capture's start time, so a reader budget is narrowed by everything the
-/// capture already spent (the Recorder snapshot and context extraction), not just by the readers.
+/// The same seam with the capture's start time and the admission lease verdict. A paused lease
+/// skips the high-cost video/audio readers; the budget is narrowed by everything the capture
+/// already spent (the Recorder snapshot and context extraction), not just by the readers.
 pub fn capture_readers_from(
     registry: &ReaderRegistry,
     driver: &dyn OsDriver,
     request: &ObserveRequest,
     cancel: &Cancel,
     started: Instant,
+    high_cost: HighCost,
 ) -> ReaderExtraction {
     if registry.is_empty() {
         return ReaderExtraction::default();
@@ -74,7 +84,8 @@ pub fn capture_readers_from(
         return ReaderExtraction::issue(issue);
     }
 
-    let (context, mut issues) = read_reader_context(driver, &request.privacy_policy);
+    let (context, context_issues) = read_reader_context(driver, &request.privacy_policy);
+    let mut issues: Vec<Issue> = context_issues.into_iter().map(optional_note).collect();
     if cancel.is_cancelled() {
         issues.push(Issue::new(
             IssueKind::Cancelled,
@@ -96,11 +107,23 @@ pub fn capture_readers_from(
         }
     };
 
-    let captured = registry.capture(&context, budget, cancel);
-    issues.extend(captured.issues);
+    let allow_high_cost = matches!(high_cost, HighCost::Allowed);
+    let captured = registry.capture(&context, budget, cancel, allow_high_cost);
+    issues.extend(captured.issues.into_iter().map(optional_note));
     ReaderExtraction {
         evidence: captured.evidence,
         issues,
+    }
+}
+
+/// A reader or context-read failure is optional work: it must not trip the daemon's "failed
+/// capture" publish gate. The note keeps its explanation but is downgraded, like a skipped
+/// adapter channel.
+fn optional_note(issue: Issue) -> Issue {
+    if issue.kind == IssueKind::Failed {
+        Issue::new(IssueKind::Downgraded, issue.message)
+    } else {
+        issue
     }
 }
 
@@ -111,31 +134,39 @@ fn budget_for(
     started: Instant,
     now: SystemTime,
 ) -> Result<Budget, Issue> {
-    let mut budget = request.budget;
-    if let Some(deadline) = request.deadline {
-        let left = deadline.duration_since(now).map_err(|_| {
-            Issue::new(
-                IssueKind::OverBudget,
-                "the observation deadline passed before the readers ran",
-            )
-        })?;
-        budget.time = Some(budget.time.map_or(left, |time| time.min(left)));
-    }
-    if let Some(limit) = budget.time {
-        let left = limit.checked_sub(started.elapsed()).ok_or_else(|| {
+    // Each ceiling is measured from the clock it belongs to. The elapsed capture time narrows
+    // the request budget only; `deadline - now` is already what is left, so subtracting the
+    // elapsed time from it too would shortchange the readers whenever the snapshot ran long.
+    let budget_left = match request.budget.time {
+        Some(limit) => Some(limit.checked_sub(started.elapsed()).ok_or_else(|| {
             Issue::new(
                 IssueKind::OverBudget,
                 "the capture used its time budget before the readers ran",
             )
-        })?;
-        if left.is_zero() {
-            return Err(Issue::new(
+        })?),
+        None => None,
+    };
+    let deadline_left = match request.deadline {
+        Some(deadline) => Some(deadline.duration_since(now).map_err(|_| {
+            Issue::new(
                 IssueKind::OverBudget,
-                "no time left for the readers",
-            ));
-        }
-        budget.time = Some(left);
+                "the observation deadline passed before the readers ran",
+            )
+        })?),
+        None => None,
+    };
+    let left = match (budget_left, deadline_left) {
+        (Some(budget), Some(deadline)) => Some(budget.min(deadline)),
+        (budget, deadline) => budget.or(deadline),
+    };
+    if left.is_some_and(|left| left.is_zero()) {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            "no time left for the readers",
+        ));
     }
+    let mut budget = request.budget;
+    budget.time = left;
     Ok(budget)
 }
 
@@ -330,6 +361,9 @@ mod tests {
         fn is_excluded(&self, _: &FocusedApp) -> bool {
             false
         }
+        fn capture_pause(&self) -> driver::Result<Option<driver::PauseReason>> {
+            Ok(None)
+        }
     }
 
     fn request() -> ObserveRequest {
@@ -447,7 +481,24 @@ mod tests {
         let out = capture_readers(&registry(reader), &driver, &request(), &Cancel::default());
         assert!(out.evidence.is_empty());
         assert_eq!(out.issues.len(), 1);
-        assert_eq!(out.issues[0].kind, IssueKind::Failed);
+        assert_eq!(
+            out.issues[0].kind,
+            IssueKind::Downgraded,
+            "an optional reader failure must not suppress publishing"
+        );
+    }
+
+    #[test]
+    fn a_future_deadline_is_not_shortened_by_the_elapsed_capture_time() {
+        // The snapshot already spent 100 ms; the deadline is still 200 ms away. Measuring the
+        // remaining time from the deadline and then subtracting the elapsed time again would
+        // leave only 100 ms.
+        let started = Instant::now() - Duration::from_millis(100);
+        let now = SystemTime::now();
+        let mut request = request();
+        request.deadline = Some(now + Duration::from_millis(200));
+        let budget = budget_for(&request, started, now).expect("the deadline is still ahead");
+        assert_eq!(budget.time, Some(Duration::from_millis(200)));
     }
 
     #[test]

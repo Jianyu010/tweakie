@@ -139,6 +139,17 @@ fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> Observ
         let contracts::EvidenceContent::Text(text) = &mut item.content else {
             continue;
         };
+        if let Some((metadata, body)) = reader_block(text) {
+            // A reader block is metadata plus an opaque content window. Filtering it line by
+            // line would corrupt the body (page text can contain "url: " or "---"), so only the
+            // block's own fields are narrowed and the body is copied untouched.
+            let (metadata, withheld_locator) = sanitize_reader_metadata(metadata, policy);
+            *text = format!("{metadata}---\n{body}");
+            if withheld_locator {
+                item.provenance.source = None;
+            }
+            continue;
+        }
         let denied = &policy.denied_apps;
         let keep: Vec<&str> = text
             .lines()
@@ -160,6 +171,38 @@ fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> Observ
         *text = keep.join("\n");
     }
     event
+}
+
+/// Split a reader evidence text into its metadata block (including the trailing newline before
+/// the `---` delimiter) and the content body. Returns `None` for legacy context text.
+fn reader_block(text: &str) -> Option<(&str, &str)> {
+    let boundary = text.find("---\n")?;
+    let metadata = &text[..boundary];
+    let schema = metadata.lines().next()?;
+    if schema.strip_prefix("schema: ") != Some(protocols::api::READER_BLOCK_SCHEMA) {
+        return None;
+    }
+    Some((metadata, &text[boundary + "---\n".len()..]))
+}
+
+/// Drop the locator value of a URL reader and the selection field when the subscriber's policy
+/// asks for neither. Returns the narrowed block and whether a URL locator was withheld, so
+/// `provenance.source` (which repeats the locator) is cleared too.
+fn sanitize_reader_metadata(metadata: &str, policy: &PrivacyPolicy) -> (String, bool) {
+    let withholds_url =
+        !policy.include_urls && metadata.lines().any(|line| line == "locator.type: url");
+    let mut kept = String::with_capacity(metadata.len());
+    for line in metadata.lines() {
+        if withholds_url && line.starts_with("locator.value:") {
+            continue;
+        }
+        if !policy.include_selection && line.starts_with("attention.selection:") {
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    (kept, withholds_url)
 }
 
 /// The Probe over loopback TCP. `S` is the capture implementation the process injects; the
@@ -1272,6 +1315,76 @@ mod tests {
                 issues: vec![],
             }
         }))
+    }
+
+    #[test]
+    fn a_subscriber_policy_narrows_reader_metadata_but_not_the_content_window() {
+        // The body repeats the locator and the legacy markers on purpose: a reader's content is
+        // opaque and must survive verbatim, even though the metadata fields around it do not.
+        let text = format!(
+            "schema: {}\nkind: webpage\nlocator.type: url\nlocator.value: https://secret.test/doc\n\
+             locator.confidence: high\nattention.selection: private words\ncontent.freshness: live\n\
+             content.origin: app-live\ncontent.position_alignment: same-source\ncontent.chars: 57\n\
+             content.included_chars: 57\ncontent.truncated: false\n---\n\
+             url: https://secret.test/doc\nselection changed\n---\nbody text\n",
+            protocols::api::READER_BLOCK_SCHEMA
+        );
+        let event = ObservationEvent {
+            cursor: 0,
+            observation_id: "o1".into(),
+            session_id: "s".into(),
+            trigger: ProbeTrigger::Hotkey,
+            occurred_at: UNIX_EPOCH,
+            deadline: None,
+            bundle: contracts::ContextBundle {
+                evidence: vec![contracts::Evidence {
+                    handle: contracts::EvidenceHandle("reader-0-webpage_reader".into()),
+                    tier: contracts::Tier::Text,
+                    content: contracts::EvidenceContent::Text(text),
+                    provenance: contracts::Provenance {
+                        tool: "webpage_reader".into(),
+                        source: Some("https://secret.test/doc".into()),
+                        at: UNIX_EPOCH,
+                        method: contracts::CaptureMethod::Adapter,
+                        confidence: contracts::Confidence::High,
+                    },
+                    trust: contracts::Trust::Untrusted,
+                    redaction: contracts::Redaction {
+                        status: contracts::RedactionStatus::None,
+                    },
+                    cost: Budget::default(),
+                    estimate_tokens: None,
+                }],
+                return_tail: None,
+            },
+            media: vec![],
+            issues: vec![],
+        };
+        let policy = PrivacyPolicy {
+            include_urls: false,
+            include_selection: false,
+            ..PrivacyPolicy::default()
+        };
+        let sanitized = sanitize_event(event, &policy);
+        let evidence = &sanitized.bundle.evidence[0];
+        let contracts::EvidenceContent::Text(text) = &evidence.content else {
+            panic!("expected text")
+        };
+        assert!(text.starts_with(&format!(
+            "schema: {}\nkind: webpage\n",
+            protocols::api::READER_BLOCK_SCHEMA
+        )));
+        let (metadata, body) = text.split_once("---\n").unwrap();
+        assert!(!metadata.contains("locator.value"), "{metadata}");
+        assert!(!metadata.contains("secret.test"), "{metadata}");
+        assert!(!metadata.contains("attention.selection"), "{metadata}");
+        assert!(!metadata.contains("private words"), "{metadata}");
+        // The body keeps its own locator, legacy markers and a literal delimiter line.
+        assert_eq!(
+            body,
+            "url: https://secret.test/doc\nselection changed\n---\nbody text\n"
+        );
+        assert_eq!(evidence.provenance.source, None);
     }
 
     #[test]
