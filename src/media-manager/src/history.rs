@@ -699,6 +699,32 @@ mod tests {
     }
 
     #[test]
+    fn an_erasure_reports_a_checkpoint_blocked_by_a_reader() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        store
+            .save(&conversation("to erase", T0 + Duration::from_secs(1)))
+            .unwrap();
+        // A second connection with an open read transaction keeps the WAL from truncating.
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM conversations;")
+            .unwrap();
+
+        let (report, issues) = store.erase(&HistoryErase::All);
+
+        assert_eq!(report.turns, 1, "the rows are deleted");
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("checkpoint is busy")),
+            "a blocked checkpoint is reported, not hidden: {issues:?}"
+        );
+        reader.execute_batch("COMMIT;").unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn a_restart_still_erases_a_rejected_legacy_file() {
         let dir = unique_temp_dir("history-erase-rejected-restart");
         let legacy = dir.join("history.json");

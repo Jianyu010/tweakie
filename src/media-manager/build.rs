@@ -144,7 +144,10 @@ fn linux_redirect() {
     let out = out_dir();
     if let Some(library) = linux_shared_library() {
         let link = out.join("libsqlite3.so");
-        if std::os::unix::fs::symlink(&library, &link).is_ok() {
+        // A cached OUT_DIR may already hold the link; replace it instead of silently failing
+        // and skipping the search path on an incremental build.
+        let _ = std::fs::remove_file(&link);
+        if std::os::unix::fs::symlink(&library, &link).is_ok() || link.exists() {
             println!("cargo:rustc-link-search=native={}", out.display());
         }
     }

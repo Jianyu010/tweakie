@@ -15,8 +15,9 @@
   FTS syntax. Privacy erasure removes history by all/time range/conversation and metadata by
   all/time range/session/app, then checkpoints and `VACUUM`s so erased text does not linger in
   free pages; time windows apply to turns, a partial history erase recomputes the surviving
-  conversations' timestamps, and the in-memory metadata index is pruned only after the store
-  confirms the erasure. A sibling legacy `history.json` is imported in one transaction,
+  conversations' timestamps, the in-memory metadata index is pruned only after the store
+  confirms the erasure, and a WAL checkpoint still held busy by a reader is reported instead
+  of being treated as a completed erasure. A sibling legacy `history.json` is imported in one transaction,
   verified by the newest ids, and deleted only after that check; a retained one is removed by
   any successful erasure, and erase-all removes legacy text even when the store cannot erase.
   `metadata.jsonl` is removed after a successful import, unparseable lines are reported and

@@ -87,7 +87,9 @@ Adopt **`rusqlite` (0.36, no `bundled` feature) linked against the platform SQLi
    is inside the window. The in-memory metadata index is pruned only after the store
    confirms the erasure and on the same millisecond grid, and a partial history erase
    recomputes the surviving conversations' `created_at`/`updated_at` from their remaining
-   turns, so the two views and the ordering cannot diverge.
+   turns, so the two views and the ordering cannot diverge. If a concurrent reader blocks
+   the WAL truncation, the checkpoint's busy result is reported as an `Issue` rather than
+   claiming the erased text is already physically gone.
 7. **Pixels stay ephemeral.** FTS5 indexes text fields only. `put_ephemeral` continues to
    hold bytes strictly in RAM and is tested to create no database or file.
 8. **The platform library, probed at open.** Windows links `winsqlite3.dll` (Windows 10

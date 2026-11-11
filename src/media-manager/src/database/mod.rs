@@ -207,14 +207,26 @@ impl Database {
     }
 
     /// Checkpoints the WAL and rewrites the file so erased text does not linger in free pages.
+    /// A checkpoint that stays busy because a concurrent reader holds a snapshot cannot
+    /// truncate the log, so it is reported instead of silently claiming the text is gone.
     pub(crate) fn vacuum(&self) -> Vec<Issue> {
         if !self.writable {
             return Vec::new();
         }
-        match self.with_connection(|conn| {
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let result = self.with_connection(|conn| -> Result<(), String> {
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            if busy != 0 {
+                return Err(format!(
+                    "the WAL checkpoint is busy ({busy}); erased pages may remain in the \
+                     write-ahead log until the next successful checkpoint"
+                ));
+            }
             conn.execute_batch("VACUUM;")
-        }) {
+                .map_err(|error| error.to_string())
+        });
+        match result {
             Ok(()) => Vec::new(),
             Err(issue) => vec![issue],
         }
