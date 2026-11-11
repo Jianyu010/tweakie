@@ -9,5 +9,6 @@ mod adapters;
 mod fetchers;
 mod manifest;
 mod media;
+mod readers;
 mod sensors;
 mod ui_tree;
