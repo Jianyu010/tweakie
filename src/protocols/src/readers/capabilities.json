@@ -695,20 +695,6 @@
       },
       "openers": [
         {
-          "app": "any",
-          "name": "TXT/MD/DOCX/XLSX/PPTX parser",
-          "platform": "any",
-          "access": ["file"],
-          "status": "tested",
-          "provides": {
-            "locator": "L1",
-            "title": "L1",
-            "outline": "L3",
-            "text": "L3"
-          },
-          "notes": "Content and structure only. Current line, page, sheet or slide requires a live app adapter."
-        },
-        {
           "app": "wps.exe",
           "name": "WPS COM position",
           "platform": "windows",
@@ -772,6 +758,20 @@
             "line_text": "L2"
           },
           "notes": "UIA TextPattern caret line/column and current line text. Requires the accessibility tree; other editors are untested."
+        },
+        {
+          "app": "any",
+          "name": "TXT/MD/DOCX/XLSX/PPTX parser",
+          "platform": "any",
+          "access": ["file"],
+          "status": "tested",
+          "provides": {
+            "locator": "L1",
+            "title": "L1",
+            "outline": "L3",
+            "text": "L3"
+          },
+          "notes": "Content and structure only. Current line, page, sheet or slide requires a live app adapter."
         }
       ]
     }

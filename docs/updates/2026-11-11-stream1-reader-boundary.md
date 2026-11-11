@@ -10,4 +10,4 @@
   bounded like the block, content is truncated eagerly, issue keys are indexed, document file
   parsing is reachable by real app names, and lookups drop channels the platform cannot run.
   Documented in
-  [protocols/multimedia-readers.md](protocols/multimedia-readers.md). Refs #205, refs #224.
+  [protocols/multimedia-readers.md](../protocols/multimedia-readers.md). Refs #205, refs #224.
