@@ -226,6 +226,12 @@ impl ReaderRegistry {
         }
         match result {
             Ok(report) => {
+                // The block carries the app id so a subscriber can apply its own denied_apps
+                // policy to reader evidence, whose content is otherwise opaque.
+                let report = match context.app_id() {
+                    Some(id) => report.app_id(id),
+                    None => report,
+                };
                 let handle = EvidenceHandle(format!(
                     "reader-{}-{tool}",
                     self.next_handle.fetch_add(1, Ordering::Relaxed)
@@ -292,10 +298,10 @@ impl ReaderRegistry {
             match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
                 Ok(evidence) => out.evidence.push(evidence),
                 Err(failure) => {
-                    let stop = matches!(
-                        failure.issue.kind,
-                        IssueKind::Cancelled | IssueKind::OverBudget
-                    );
+                    // Only the capture's own cancellation stops the remaining readers: a reader
+                    // that cancelled its internal sub-operation contributes its note, like any
+                    // other optional failure, and the next reader still runs.
+                    let stop = cancel.is_cancelled() || failure.issue.kind == IssueKind::OverBudget;
                     out.issues.push(failure.issue);
                     if stop {
                         break;
@@ -367,6 +373,7 @@ mod tests {
     enum Behaviour {
         Ok,
         Fail,
+        CancelInternally,
         Sleep(Duration),
     }
 
@@ -425,6 +432,11 @@ mod tests {
                 )
                 .content_window("body", 1024)),
                 Behaviour::Fail => Err(Issue::new(IssueKind::Failed, "fake failure").into()),
+                Behaviour::CancelInternally => Err(Issue::new(
+                    IssueKind::Cancelled,
+                    "the reader cancelled its internal sub-operation",
+                )
+                .into()),
                 Behaviour::Sleep(duration) => {
                     std::thread::sleep(duration);
                     Ok(ReaderReport::new(
@@ -602,6 +614,46 @@ mod tests {
                 .iter()
                 .all(|issue| issue.kind == IssueKind::Downgraded)
         );
+    }
+
+    #[test]
+    fn a_reader_cancelling_its_own_sub_operation_does_not_stop_later_readers() {
+        let cancelling = Arc::new(FakeReader {
+            behaviour: Behaviour::CancelInternally,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
+        let later_calls = later.calls.clone();
+        let registry = ReaderRegistry::new(vec![cancelling, later]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.issues.len(), 1);
+        assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
+        assert_eq!(
+            captured.evidence.len(),
+            1,
+            "the reader after the one that cancelled itself still runs"
+        );
+        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_block_records_the_app_for_subscriber_deny_filters() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader::new(
+            "pdf_reader",
+            ReaderKind::Pdf,
+        ))]);
+        let evidence = registry
+            .invoke(
+                "pdf_reader",
+                &context(),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        let EvidenceContent::Text(text) = &evidence.content else {
+            panic!("expected text")
+        };
+        assert!(text.contains("\napp.id: test.exe\n"), "{text}");
     }
 
     #[test]

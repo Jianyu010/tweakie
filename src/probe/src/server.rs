@@ -135,6 +135,12 @@ fn matches_filter(
 /// Narrow one event to what the subscriber's own policy permits: the producing Observe already
 /// applied its policy, but a subscriber may deny more (apps) or ask for less (URLs, selection).
 fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> ObservationEvent {
+    // A subscriber may deny more apps than the producer did. Reader content is opaque, so the
+    // block's `app.id` line is the only identity to match; without it the item is left alone.
+    event
+        .bundle
+        .evidence
+        .retain(|item| !reader_evidence_is_denied(item, policy));
     for item in &mut event.bundle.evidence {
         let contracts::EvidenceContent::Text(text) = &mut item.content else {
             continue;
@@ -187,6 +193,28 @@ fn reader_block(text: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((metadata, &text[boundary + "\n---\n".len()..]))
+}
+
+/// Whether the subscriber's own `denied_apps` list names the app whose content a reader block
+/// carries. The whole evidence item is then dropped, content window included.
+fn reader_evidence_is_denied(item: &contracts::Evidence, policy: &PrivacyPolicy) -> bool {
+    let contracts::EvidenceContent::Text(text) = &item.content else {
+        return false;
+    };
+    let Some((metadata, _)) = reader_block(text) else {
+        return false;
+    };
+    let app = metadata
+        .lines()
+        .find_map(|line| line.strip_prefix("app.id: "))
+        .map(str::trim)
+        .filter(|app| !app.is_empty());
+    app.is_some_and(|app| {
+        policy.denied_apps.iter().any(|denied| {
+            let denied = denied.trim();
+            !denied.is_empty() && app.eq_ignore_ascii_case(denied)
+        })
+    })
 }
 
 /// Drop the locator value of a URL reader and the selection field when the subscriber's policy
@@ -1391,21 +1419,9 @@ mod tests {
         assert_eq!(evidence.provenance.source, None);
     }
 
-    #[test]
-    fn a_metadata_value_ending_in_dashes_cannot_move_the_block_boundary() {
-        // An app-controlled value ending in `---` must not split the block early: everything
-        // after the false boundary would be copied as the opaque body and skip the subscriber's
-        // URL/selection filtering.
-        let text = format!(
-            "schema: {}\nkind: webpage\nlocator.type: url\n\
-             locator.value: https://secret.test/path---\nlocator.confidence: high\n\
-             position.region: article\nattention.selection: private words\n\
-             content.freshness: live\ncontent.origin: app-live\n\
-             content.position_alignment: same-source\ncontent.chars: 17\n\
-             content.included_chars: 17\ncontent.truncated: false\n---\nbody text\n",
-            protocols::api::READER_BLOCK_SCHEMA
-        );
-        let event = ObservationEvent {
+    /// One event with a single reader evidence item, for the subscriber sanitizer tests.
+    fn reader_event(text: String, source: Option<&str>) -> ObservationEvent {
+        ObservationEvent {
             cursor: 0,
             observation_id: "o1".into(),
             session_id: "s".into(),
@@ -1414,12 +1430,12 @@ mod tests {
             deadline: None,
             bundle: contracts::ContextBundle {
                 evidence: vec![contracts::Evidence {
-                    handle: contracts::EvidenceHandle("reader-0-webpage_reader".into()),
+                    handle: contracts::EvidenceHandle("reader-0-reader".into()),
                     tier: contracts::Tier::Text,
                     content: contracts::EvidenceContent::Text(text),
                     provenance: contracts::Provenance {
-                        tool: "webpage_reader".into(),
-                        source: Some("https://secret.test/path---".into()),
+                        tool: "pdf_reader".into(),
+                        source: source.map(str::to_owned),
                         at: UNIX_EPOCH,
                         method: contracts::CaptureMethod::Adapter,
                         confidence: contracts::Confidence::High,
@@ -1435,7 +1451,24 @@ mod tests {
             },
             media: vec![],
             issues: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn a_metadata_value_ending_in_dashes_cannot_move_the_block_boundary() {
+        // An app-controlled value ending in `---` must not split the block early: everything
+        // after the false boundary would be copied as the opaque body and skip the subscriber's
+        // URL/selection filtering.
+        let text = format!(
+            "schema: {}\nkind: webpage\napp.id: chrome.exe\nlocator.type: url\n\
+             locator.value: https://secret.test/path---\nlocator.confidence: high\n\
+             position.region: article\nattention.selection: private words\n\
+             content.freshness: live\ncontent.origin: app-live\n\
+             content.position_alignment: same-source\ncontent.chars: 17\n\
+             content.included_chars: 17\ncontent.truncated: false\n---\nbody text\n",
+            protocols::api::READER_BLOCK_SCHEMA
+        );
+        let event = reader_event(text, Some("https://secret.test/path---"));
         let policy = PrivacyPolicy {
             include_urls: false,
             include_selection: false,
@@ -1455,6 +1488,31 @@ mod tests {
         assert!(!metadata.contains("attention.selection"), "{metadata}");
         assert_eq!(body, "body text\n", "the content window is untouched");
         assert_eq!(evidence.provenance.source, None);
+    }
+
+    #[test]
+    fn a_subscriber_denied_app_drops_the_whole_reader_evidence_item() {
+        let text = format!(
+            "schema: {}\nkind: pdf\napp.id: BankApp.exe\nlocator.type: file\n\
+             locator.value: C:\\docs\\statement.pdf\nlocator.confidence: high\n\
+             content.freshness: saved\ncontent.origin: file\n\
+             content.position_alignment: same-source\ncontent.chars: 17\n\
+             content.included_chars: 17\ncontent.truncated: false\n---\nstatement text\n",
+            protocols::api::READER_BLOCK_SCHEMA
+        );
+        let event = reader_event(text, Some("C:\\docs\\statement.pdf"));
+        let policy = PrivacyPolicy {
+            denied_apps: vec!["bankapp.exe".into()],
+            ..PrivacyPolicy::default()
+        };
+        let sanitized = sanitize_event(event.clone(), &policy);
+        assert!(
+            sanitized.bundle.evidence.is_empty(),
+            "content from an app the subscriber denied must not be delivered"
+        );
+        // A policy that does not name the app leaves the item intact.
+        let kept = sanitize_event(event, &PrivacyPolicy::default());
+        assert_eq!(kept.bundle.evidence.len(), 1);
     }
 
     #[test]
