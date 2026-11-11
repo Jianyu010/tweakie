@@ -298,10 +298,13 @@ impl ReaderRegistry {
             match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
                 Ok(evidence) => out.evidence.push(evidence),
                 Err(failure) => {
-                    // Only the capture's own cancellation stops the remaining readers: a reader
-                    // that cancelled its internal sub-operation contributes its note, like any
-                    // other optional failure, and the next reader still runs.
-                    let stop = cancel.is_cancelled() || failure.issue.kind == IssueKind::OverBudget;
+                    // Only the capture's own limits stop the remaining readers: a reader that
+                    // cancelled its internal sub-operation or reported its own `OverBudget`
+                    // contributes its note, like any other optional failure, and the next reader
+                    // still runs while the capture has time left.
+                    let out_of_time = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                    let stop = cancel.is_cancelled()
+                        || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
                     out.issues.push(failure.issue);
                     if stop {
                         break;
@@ -374,6 +377,7 @@ mod tests {
         Ok,
         Fail,
         CancelInternally,
+        OverBudget,
         Sleep(Duration),
     }
 
@@ -437,6 +441,9 @@ mod tests {
                     "the reader cancelled its internal sub-operation",
                 )
                 .into()),
+                Behaviour::OverBudget => {
+                    Err(Issue::new(IssueKind::OverBudget, "the reader timed itself out").into())
+                }
                 Behaviour::Sleep(duration) => {
                     std::thread::sleep(duration);
                     Ok(ReaderReport::new(
@@ -632,6 +639,26 @@ mod tests {
             captured.evidence.len(),
             1,
             "the reader after the one that cancelled itself still runs"
+        );
+        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_reader_reporting_its_own_over_budget_does_not_stop_later_readers() {
+        let limited = Arc::new(FakeReader {
+            behaviour: Behaviour::OverBudget,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
+        let later_calls = later.calls.clone();
+        let registry = ReaderRegistry::new(vec![limited, later]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.issues.len(), 1);
+        assert_eq!(captured.issues[0].kind, IssueKind::OverBudget);
+        assert_eq!(
+            captured.evidence.len(),
+            1,
+            "the capture still had time, so the next reader runs"
         );
         assert_eq!(later_calls.load(Ordering::SeqCst), 1);
     }
