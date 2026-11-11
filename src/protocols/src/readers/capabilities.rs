@@ -28,6 +28,8 @@ pub enum ManifestPlatform {
     Windows,
     Macos,
     Linux,
+    /// A platform the driver does not name; only platform-neutral claims apply.
+    Other,
     /// The claim is platform-neutral (file parsing, public HTTP, a user-provided path).
     Any,
 }
@@ -38,6 +40,7 @@ impl ManifestPlatform {
             Self::Windows => "windows",
             Self::Macos => "macos",
             Self::Linux => "linux",
+            Self::Other => "other",
             Self::Any => "any",
         }
     }
@@ -51,6 +54,7 @@ impl ManifestPlatform {
                 (Self::Windows, Self::Windows)
                     | (Self::Macos, Self::Macos)
                     | (Self::Linux, Self::Linux)
+                    | (Self::Other, Self::Other)
             )
     }
 }
@@ -99,8 +103,7 @@ impl AccessMode {
             ManifestPlatform::Macos => {
                 !matches!(self, Self::Uia | Self::Smtc | Self::Loopback | Self::Com)
             }
-            // Linux, and the unknown-platform variant the reader context adds in #225.
-            _ => matches!(
+            ManifestPlatform::Linux | ManifestPlatform::Other => matches!(
                 self,
                 Self::Cdp
                     | Self::Extension
@@ -495,6 +498,25 @@ mod tests {
         assert_eq!(openers.len(), 1);
         assert_eq!(openers[0].name, "Microsoft Word COM");
         assert_eq!(openers[0].status, SupportStatus::Tested);
+    }
+
+    #[test]
+    fn specific_openers_precede_the_generic_file_parser() {
+        let openers = manifest().lookup(
+            ReaderKind::Document,
+            "winword.exe",
+            ManifestPlatform::Windows,
+        );
+        assert_eq!(openers[0].app, "winword.exe");
+        assert_eq!(openers.last().unwrap().app, "any");
+    }
+
+    #[test]
+    fn an_unknown_platform_is_its_own_vocabulary() {
+        assert_eq!(ManifestPlatform::Other.as_str(), "other");
+        assert!(ManifestPlatform::Other.applies_to(ManifestPlatform::Other));
+        assert!(!ManifestPlatform::Other.applies_to(ManifestPlatform::Windows));
+        assert!(!ManifestPlatform::Windows.applies_to(ManifestPlatform::Other));
     }
 
     #[test]
