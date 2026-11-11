@@ -261,7 +261,9 @@ pub struct ReaderReport {
     origin: ContentOrigin,
     alignment: PositionAlignment,
     content: String,
-    content_cap: usize,
+    content_total_chars: usize,
+    content_included_chars: usize,
+    content_truncated: bool,
     confidence: Confidence,
     issues: Vec<Issue>,
     redaction: RedactionStatus,
@@ -278,7 +280,9 @@ impl ReaderReport {
             origin: ContentOrigin::None,
             alignment: PositionAlignment::Unknown,
             content: String::new(),
-            content_cap: MAX_INLINE_CONTENT_CHARS,
+            content_total_chars: 0,
+            content_included_chars: 0,
+            content_truncated: false,
             confidence: Confidence::High,
             issues: Vec::new(),
             redaction: RedactionStatus::None,
@@ -311,10 +315,15 @@ impl ReaderReport {
     }
 
     /// Set the inline window and the reader's cap for this kind. The helper applies the smaller
-    /// of `max_chars` and [`MAX_INLINE_CONTENT_CHARS`], and marks the window truncated.
+    /// of `max_chars` and [`MAX_INLINE_CONTENT_CHARS`] and truncates eagerly, so the report never
+    /// retains the full document even briefly; `content.chars` still reports the full length.
     pub fn content_window(mut self, text: impl Into<String>, max_chars: usize) -> Self {
-        self.content = text.into();
-        self.content_cap = max_chars.min(MAX_INLINE_CONTENT_CHARS);
+        let text = text.into();
+        let window = bound_content(&text, max_chars);
+        self.content = window.text;
+        self.content_total_chars = window.total_chars;
+        self.content_included_chars = window.included_chars;
+        self.content_truncated = window.truncated;
         self
     }
 
@@ -335,7 +344,6 @@ impl ReaderReport {
 
     /// Render the stable metadata block and bounded content window.
     pub fn render(&self) -> String {
-        let window = bound_content(&self.content, self.content_cap);
         let mut out = String::new();
         let _ = writeln!(out, "schema: {READER_BLOCK_SCHEMA}");
         let _ = writeln!(out, "kind: {}", self.kind.as_str());
@@ -359,19 +367,23 @@ impl ReaderReport {
             "content.position_alignment: {}",
             self.alignment.as_str()
         );
-        let _ = writeln!(out, "content.chars: {}", window.total_chars);
-        let _ = writeln!(out, "content.included_chars: {}", window.included_chars);
-        let _ = writeln!(out, "content.truncated: {}", window.truncated);
-        for issue in &self.issues {
+        let _ = writeln!(out, "content.chars: {}", self.content_total_chars);
+        let _ = writeln!(
+            out,
+            "content.included_chars: {}",
+            self.content_included_chars
+        );
+        let _ = writeln!(out, "content.truncated: {}", self.content_truncated);
+        for (index, issue) in self.issues.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "issue.{}: {}",
+                "issue.{index}.{}: {}",
                 issue_kind_name(issue.kind),
                 metadata(&issue.message, MAX_METADATA_CHARS)
             );
         }
         out.push_str("---\n");
-        out.push_str(&window.text);
+        out.push_str(&self.content);
         out
     }
 
@@ -379,14 +391,17 @@ impl ReaderReport {
     /// `context.expand` drill-down handle; `elapsed` is what the read spent.
     pub fn into_evidence(self, handle: EvidenceHandle, elapsed: Duration) -> Evidence {
         let text = self.render();
-        let source = self.locator.value.trim();
+        // The same sanitized, bounded locator the block shows: provenance is read by consumers
+        // that may never parse the block, so it must not carry a raw newline or a data URL of
+        // unbounded length.
+        let source = metadata(self.locator.value.trim(), MAX_LOCATOR_CHARS);
         Evidence {
             handle,
             tier: Tier::Text,
             content: EvidenceContent::Text(text),
             provenance: Provenance {
                 tool: self.kind.tool().into(),
-                source: (!source.is_empty()).then(|| source.to_owned()),
+                source: (!source.is_empty()).then_some(source),
                 at: SystemTime::now(),
                 method: CaptureMethod::Adapter,
                 confidence: self.confidence,
@@ -621,8 +636,52 @@ mod tests {
         let text = report()
             .issue(Issue::new(IssueKind::Failed, "timeout\nkind: audio"))
             .render();
-        assert!(text.contains("issue.failed: timeout kind: audio"), "{text}");
+        assert!(
+            text.contains("issue.0.failed: timeout kind: audio"),
+            "{text}"
+        );
         assert_eq!(text.matches("\nkind:").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn repeated_issue_kinds_have_unique_keys() {
+        let text = report()
+            .issue(Issue::new(IssueKind::Downgraded, "no CDP"))
+            .issue(Issue::new(IssueKind::Downgraded, "no UIA"))
+            .render();
+        assert!(text.contains("issue.0.downgraded: no CDP"), "{text}");
+        assert!(text.contains("issue.1.downgraded: no UIA"), "{text}");
+    }
+
+    #[test]
+    fn content_is_bounded_before_the_report_holds_it() {
+        let report = ReaderReport::new(ReaderKind::Document, ReaderLocator::file("/tmp/a.txt"))
+            .content_window("a".repeat(1_000), 10);
+        assert_eq!(report.content.chars().count(), 10);
+        assert_eq!(report.content_total_chars, 1_000);
+        assert_eq!(report.content_included_chars, 10);
+        assert!(report.content_truncated);
+    }
+
+    #[test]
+    fn provenance_source_is_sanitized_and_bounded_like_the_block() {
+        let evidence = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::unsaved(format!(
+                "draft\ncontent.freshness: live{}",
+                "x".repeat(4_000)
+            )),
+        )
+        .into_evidence(EvidenceHandle("h".into()), Duration::ZERO);
+        let source = evidence.provenance.source.expect("source");
+        assert!(!source.contains('\n'), "{source}");
+        assert!(source.starts_with("draft content.freshness: live"));
+        // `one_line` keeps at most the cap plus the ellipsis it appends when it cuts.
+        assert!(
+            source.chars().count() <= MAX_LOCATOR_CHARS + 1,
+            "{}",
+            source.chars().count()
+        );
     }
 
     #[test]

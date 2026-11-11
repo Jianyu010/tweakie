@@ -20,7 +20,7 @@ A reader returns `contracts::Evidence` with:
 | `content` | `EvidenceContent::Text(block)` |
 | `trust` | `Trust::Untrusted` |
 | `provenance.tool` | `pdf_reader`, `webpage_reader`, `video_watcher`, `audio_analyzer`, `document_reader` |
-| `provenance.source` | the locator (URL, file path or unsaved display name), when there is one |
+| `provenance.source` | the locator (URL, file path or unsaved display name), sanitized and bounded like the block, when there is one |
 | `provenance.method` | `CaptureMethod::Adapter` |
 | `provenance.confidence` | how sure the reader is, not the app's trust |
 | `handle` | the caller's `context.expand` handle |
@@ -65,6 +65,10 @@ Rules:
   content window keeps a per-kind cap (PDF page 16 KiB, web body 64 KiB, transcript 8 KiB) and
   the helper enforces a hard 64 Ki-character ceiling. `content.chars` is the full window length;
   `content.included_chars` is what was emitted. Truncation is explicit.
+- Issue lines are `issue.<index>.<kind>: <message>`, so repeated kinds stay distinct and a
+  line-oriented parser does not overwrite one with another.
+- Content is truncated when the reader calls `content_window`, not at render time: the report
+  keeps only the bounded window, while `content.chars` still counts the full input.
 - Line order and field names are stable within schema `0.1`. A consumer may reject another
   schema rather than guessing.
 
@@ -97,21 +101,25 @@ content kind × opener × access mode × field level (L1–L4) × platform × st
 ```
 
 - **Kinds:** `pdf`, `webpage`, `video`, `audio`, `document`.
-- **Openers:** process or family name (`chrome.exe`, `Acrobat.exe|AcroRd32.exe`, `any`).
+- **Openers:** process or family name (`chrome.exe`, `Acrobat.exe|AcroRd32.exe`, `any`), or the
+  human-readable name in `name` for callers that have only a window/display name.
 - **Access modes:** `cdp`, `extension`, `uia`, `ax`, `file`, `http`, `http-locator`, `smtc`,
   `loopback`, `ocr`, `com`, `title`, `apple-script`, `project-connector`.
 - **Levels:** L1 locator; L2 position/attention; L3 bounded content window; L4 expandable full
   content. `ContentCapability::fields` is the kind's general table; each opener's `provides`
   narrows it to what that combination actually returns.
-- **Platforms:** `windows`, `macos`, `linux`, `any`; `any` applies to every platform.
+- **Platforms:** `windows`, `macos`, `linux`, `other`, `any`; `any` applies to every platform.
+  `lookup`/`find` drop an entry when none of its channels exist on the current platform, and an
+  explicit `find` access mode must be supported there.
 - **Statuses:** `tested` (end-to-end), `partial` (tested with a degraded channel), `expected`
   (shared mechanism, not validated), `untested` (no evidence), `unsupported` (refused).
 
-The seed is the exploration's 42 opener combinations. Windows is the only platform with live
-exploration evidence. macOS is expected through the existing Accessibility driver but has not
-been exercised; Linux is compile/test only. `CapabilityManifest::lookup` returns every matching
-entry, and `find` returns the first match across kind, app, platform and access; specific entries
-precede `any` entries so a dedicated adapter wins over the generic fallback.
+The seed is the exploration's opener combinations (43 entries after splitting the mixed
+Firefox/Safari audio row by platform). Windows is the only platform with live exploration
+evidence. macOS is expected through the existing Accessibility driver but has not been exercised;
+Linux is compile/test only. `CapabilityManifest::lookup` returns every matching entry, and `find`
+returns the first match across kind, app, platform and access; specific entries precede `any`
+entries so a dedicated adapter wins over the generic fallback.
 
 A status is never upgraded by sharing a mechanism. Edge/Chromium, Firefox, Safari, Acrobat,
 VLC and similar entries remain `expected` or `untested` until a run produces evidence.

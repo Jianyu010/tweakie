@@ -1,5 +1,5 @@
-//! The machine-readable reader capability manifest (issue #205), seeded from the 42 opener
-//! combinations in the exploration's `capabilities.json`.
+//! The machine-readable reader capability manifest (issue #205), seeded from the exploration's
+//! opener combinations in `capabilities.json`.
 //!
 //! The manifest answers "what can the connector expect from this content kind, opened by this
 //! app, through this channel, on this platform?" It never upgrades a status: `Tested` is
@@ -94,6 +94,30 @@ pub enum AccessMode {
 }
 
 impl AccessMode {
+    /// Whether this channel exists on `platform`. A platform-neutral opener may list channels
+    /// from several platforms; callers must not plan or report one the current OS cannot run.
+    pub const fn supported_on(self, platform: ManifestPlatform) -> bool {
+        match platform {
+            ManifestPlatform::Any => true,
+            ManifestPlatform::Windows => !matches!(self, Self::Ax | Self::AppleScript),
+            ManifestPlatform::Macos => {
+                !matches!(self, Self::Uia | Self::Smtc | Self::Loopback | Self::Com)
+            }
+            // Linux, and the unknown-platform variant the reader context adds in #225.
+            _ => matches!(
+                self,
+                Self::Cdp
+                    | Self::Extension
+                    | Self::File
+                    | Self::Http
+                    | Self::Ocr
+                    | Self::Title
+                    | Self::HttpLocator
+                    | Self::ProjectConnector
+            ),
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cdp => "cdp",
@@ -220,6 +244,7 @@ impl OpenerCapability {
     pub fn matches_app(&self, app: &str) -> bool {
         let app = app.trim();
         self.app.eq_ignore_ascii_case("any")
+            || self.name.eq_ignore_ascii_case(app)
             || self.app.eq_ignore_ascii_case(app)
             || self
                 .app
@@ -229,6 +254,16 @@ impl OpenerCapability {
 
     pub fn uses(&self, access: AccessMode) -> bool {
         self.access.contains(&access)
+    }
+
+    /// Whether at least one of this entry's channels can run on `platform`. A platform-neutral
+    /// entry that lists only Windows channels is not an answer on macOS or Linux.
+    pub fn available_on(&self, platform: ManifestPlatform) -> bool {
+        self.platform.applies_to(platform)
+            && self
+                .access
+                .iter()
+                .any(|access| access.supported_on(platform))
     }
 }
 
@@ -273,7 +308,7 @@ impl CapabilityManifest {
     ) -> Vec<&OpenerCapability> {
         self.openers(kind)
             .iter()
-            .filter(|opener| opener.matches_app(app) && opener.platform.applies_to(platform))
+            .filter(|opener| opener.matches_app(app) && opener.available_on(platform))
             .collect()
     }
 
@@ -286,8 +321,11 @@ impl CapabilityManifest {
         platform: ManifestPlatform,
         access: AccessMode,
     ) -> Option<&OpenerCapability> {
+        if !access.supported_on(platform) {
+            return None;
+        }
         self.openers(kind).iter().find(|opener| {
-            opener.matches_app(app) && opener.platform.applies_to(platform) && opener.uses(access)
+            opener.matches_app(app) && opener.available_on(platform) && opener.uses(access)
         })
     }
 }
@@ -336,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seed_has_all_five_kinds_and_forty_two_openers() {
+    fn the_seed_has_all_five_kinds_and_forty_three_openers() {
         let manifest = manifest();
         assert_eq!(manifest.content.len(), 5);
         for kind in [
@@ -352,7 +390,23 @@ mod tests {
             assert!(!content.openers.is_empty(), "{kind:?} openers");
         }
         let total: usize = manifest.content.iter().map(|c| c.openers.len()).sum();
-        assert_eq!(total, 42);
+        assert_eq!(total, 43);
+    }
+
+    #[test]
+    fn every_provided_field_is_declared_by_its_content_kind() {
+        for content in &manifest().content {
+            for opener in &content.openers {
+                for field in opener.provides.keys() {
+                    assert!(
+                        content.fields.contains_key(field),
+                        "{:?} / {} provides undeclared field {field}",
+                        content.kind,
+                        opener.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -433,14 +487,74 @@ mod tests {
 
     #[test]
     fn lookup_returns_every_matching_entry_in_order() {
-        let openers = manifest().lookup(
-            ReaderKind::Document,
-            "winword.exe",
-            ManifestPlatform::Windows,
-        );
+        let openers: Vec<_> = manifest()
+            .lookup(
+                ReaderKind::Document,
+                "winword.exe",
+                ManifestPlatform::Windows,
+            )
+            .into_iter()
+            .filter(|opener| opener.uses(AccessMode::Com))
+            .collect();
         assert_eq!(openers.len(), 1);
         assert_eq!(openers[0].name, "Microsoft Word COM");
         assert_eq!(openers[0].status, SupportStatus::Tested);
+    }
+
+    #[test]
+    fn a_document_file_parser_is_reachable_by_a_real_app_name() {
+        let opener = manifest()
+            .find(
+                ReaderKind::Document,
+                "notepad.exe",
+                ManifestPlatform::Windows,
+                AccessMode::File,
+            )
+            .expect("the platform-neutral file parser serves any opener");
+        assert_eq!(opener.name, "TXT/MD/DOCX/XLSX/PPTX parser");
+        assert_eq!(opener.status, SupportStatus::Tested);
+    }
+
+    #[test]
+    fn a_platform_neutral_entry_does_not_answer_for_an_impossible_channel() {
+        assert!(
+            manifest()
+                .find(
+                    ReaderKind::Audio,
+                    "Spotify",
+                    ManifestPlatform::Linux,
+                    AccessMode::Smtc,
+                )
+                .is_none()
+        );
+        let safari = manifest().lookup(ReaderKind::Audio, "Safari", ManifestPlatform::Windows);
+        assert!(
+            safari.iter().all(|opener| opener.app != "Safari"),
+            "Safari audio is a macOS entry, not a Windows one"
+        );
+    }
+
+    #[test]
+    fn an_opener_can_be_found_by_its_display_name() {
+        let opener = manifest()
+            .find(
+                ReaderKind::Pdf,
+                "Google Chrome (built-in PDF viewer)",
+                ManifestPlatform::Windows,
+                AccessMode::Cdp,
+            )
+            .expect("the display name names the opener");
+        assert_eq!(opener.app, "chrome.exe");
+    }
+
+    #[test]
+    fn access_modes_state_where_they_can_run() {
+        assert!(AccessMode::Uia.supported_on(ManifestPlatform::Windows));
+        assert!(!AccessMode::Uia.supported_on(ManifestPlatform::Macos));
+        assert!(AccessMode::Ax.supported_on(ManifestPlatform::Macos));
+        assert!(!AccessMode::Ax.supported_on(ManifestPlatform::Windows));
+        assert!(AccessMode::Cdp.supported_on(ManifestPlatform::Linux));
+        assert!(!AccessMode::Smtc.supported_on(ManifestPlatform::Linux));
     }
 
     #[test]

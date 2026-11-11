@@ -47,7 +47,9 @@
       "fields": {
         "locator": "L1",
         "page_count": "L1",
+        "saved_state": "L1",
         "current_page": "L2",
+        "pdf_page": "L2",
         "selection": "L2",
         "visible_text": "L2",
         "page_text": "L3",
@@ -152,12 +154,9 @@
           "provides": {
             "locator": "L1",
             "saved_state": "L1",
-            "pdf_page": "L2",
-            "writer_page": "L2",
-            "sheet_selection": "L2",
-            "slide_position": "L2"
+            "pdf_page": "L2"
           },
-          "notes": "Read-only adapter: PDF path from the process command line and current page from the PDF window UIA label; Writer/Spreadsheet/Presentation metadata through COM. It never starts, saves, closes or reads document text. Unsaved documents use locator.type=unsaved."
+          "notes": "Read-only adapter: PDF path from the process command line and current page from the PDF window UIA label. Writer/Spreadsheet/Presentation metadata through COM is listed under the document kind. It never starts, saves, closes or reads document text. Unsaved documents use locator.type=unsaved."
         },
         {
           "app": "SumatraPDF.exe|FoxitReader.exe|NitroPDF.exe|PDF24.exe",
@@ -382,6 +381,9 @@
         "state": "L2",
         "position_s": "L2",
         "duration_s": "L2",
+        "video_id": "L1",
+        "uploader": "L1",
+        "pages": "L2",
         "caption_window": "L3",
         "keyframe": "L3",
         "transcript": "L3",
@@ -591,10 +593,10 @@
           "notes": "Same Chromium mechanism; not validated."
         },
         {
-          "app": "firefox.exe|Safari",
-          "name": "Firefox / Safari audio",
-          "platform": "any",
-          "access": ["smtc", "uia", "ax", "loopback"],
+          "app": "firefox.exe",
+          "name": "Mozilla Firefox audio",
+          "platform": "windows",
+          "access": ["smtc", "uia", "loopback"],
           "status": "untested",
           "provides": {
             "title": "L1",
@@ -603,7 +605,20 @@
             "transcript_window": "L3",
             "full_transcript": "L4"
           },
-          "notes": "SMTC/AX for state; transcription only after a file or loopback window is obtained."
+          "notes": "SMTC/UIA for state; WASAPI loopback is the only content channel and is not implemented."
+        },
+        {
+          "app": "Safari",
+          "name": "Safari audio",
+          "platform": "macos",
+          "access": ["ax"],
+          "status": "untested",
+          "provides": {
+            "title": "L1",
+            "state": "L2",
+            "position_s": "L2"
+          },
+          "notes": "AX for state; no content capture channel in this stream."
         },
         {
           "app": "Spotify",
@@ -667,15 +682,20 @@
       "fields": {
         "locator": "L1",
         "title": "L1",
+        "saved_state": "L1",
         "outline": "L3",
         "text": "L3",
+        "line_text": "L2",
         "position": "L2",
         "line": "L2",
-        "column": "L2"
+        "column": "L2",
+        "writer_page": "L2",
+        "sheet_selection": "L2",
+        "slide_position": "L2"
       },
       "openers": [
         {
-          "app": "file-parser",
+          "app": "any",
           "name": "TXT/MD/DOCX/XLSX/PPTX parser",
           "platform": "any",
           "access": ["file"],
@@ -696,7 +716,10 @@
           "status": "partial",
           "provides": {
             "position": "L2",
-            "saved_state": "L1"
+            "saved_state": "L1",
+            "writer_page": "L2",
+            "sheet_selection": "L2",
+            "slide_position": "L2"
           },
           "notes": "Writer/Spreadsheet/Presentation metadata and current position only; never reads document text. A live unsaved presentation merged as stale/cross-source."
         },
