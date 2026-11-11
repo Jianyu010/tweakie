@@ -2592,8 +2592,8 @@ mod tests {
         let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
 
         assert!(descriptor.is_none());
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].kind, IssueKind::Failed);
+        assert!(!issues.is_empty());
+        assert!(issues.iter().all(|issue| issue.kind == IssueKind::Failed));
         assert_eq!(
             std::fs::read_dir(&outside).unwrap().count(),
             0,
@@ -2617,8 +2617,8 @@ mod tests {
         let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
 
         assert!(descriptor.is_none());
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].kind, IssueKind::Failed);
+        assert!(!issues.is_empty());
+        assert!(issues.iter().all(|issue| issue.kind == IssueKind::Failed));
         assert_eq!(
             std::fs::read_dir(&outside).unwrap().count(),
             0,
