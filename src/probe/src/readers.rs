@@ -80,13 +80,21 @@ pub fn capture_readers_from(
         ));
     }
     // Check the ceilings before the context read so an already-late capture touches no OS API.
-    if let Err(issue) = budget_for(request, started, SystemTime::now()) {
-        return ReaderExtraction::issue(issue);
-    }
+    let budget = match budget_for(request, started, SystemTime::now()) {
+        Ok(budget) => budget,
+        Err(issue) => return ReaderExtraction::issue(issue),
+    };
 
-    let (context, context_issues) = read_reader_context(driver, &request.privacy_policy);
-    let mut issues: Vec<Issue> = context_issues.into_iter().map(optional_note).collect();
-    if cancel.is_cancelled() {
+    // The context read receives the same remaining budget and cancel token, so it stops before
+    // its next driver call once the capture is late or cancelled.
+    let (context, context_issues) =
+        read_reader_context(driver, &request.privacy_policy, budget, cancel);
+    let capture_cancelled = cancel.is_cancelled();
+    let mut issues: Vec<Issue> = context_issues
+        .into_iter()
+        .map(|issue| optional_note(issue, capture_cancelled))
+        .collect();
+    if capture_cancelled {
         issues.push(Issue::new(
             IssueKind::Cancelled,
             "cancelled after the reader context was read",
@@ -109,7 +117,13 @@ pub fn capture_readers_from(
 
     let allow_high_cost = matches!(high_cost, HighCost::Allowed);
     let captured = registry.capture(&context, budget, cancel, allow_high_cost);
-    issues.extend(captured.issues.into_iter().map(optional_note));
+    let capture_cancelled = cancel.is_cancelled();
+    issues.extend(
+        captured
+            .issues
+            .into_iter()
+            .map(|issue| optional_note(issue, capture_cancelled)),
+    );
     ReaderExtraction {
         evidence: captured.evidence,
         issues,
@@ -118,9 +132,15 @@ pub fn capture_readers_from(
 
 /// A reader or context-read failure is optional work: it must not trip the daemon's "failed
 /// capture" publish gate. The note keeps its explanation but is downgraded, like a skipped
-/// adapter channel.
-fn optional_note(issue: Issue) -> Issue {
-    if issue.kind == IssueKind::Failed {
+/// adapter channel. An `Expired` locator or a reader's own `Cancelled` sub-operation is optional
+/// too; only a cancellation of the capture itself keeps its kind, so the capture is not published.
+fn optional_note(issue: Issue, capture_cancelled: bool) -> Issue {
+    let optional = match issue.kind {
+        IssueKind::Failed | IssueKind::Expired => true,
+        IssueKind::Cancelled => !capture_cancelled,
+        _ => false,
+    };
+    if optional {
         Issue::new(IssueKind::Downgraded, issue.message)
     } else {
         issue
@@ -228,6 +248,7 @@ mod tests {
     enum Behavior {
         Ok,
         Fail,
+        Expire,
         Sleep(Duration),
     }
 
@@ -274,6 +295,9 @@ mod tests {
                 )
                 .content_window("page 1", 1024)),
                 Behavior::Fail => Err(Issue::new(IssueKind::Failed, "fake reader failed").into()),
+                Behavior::Expire => {
+                    Err(Issue::new(IssueKind::Expired, "fake locator is stale").into())
+                }
                 Behavior::Sleep(duration) => {
                     std::thread::sleep(duration);
                     Ok(ReaderReport::new(
@@ -485,6 +509,33 @@ mod tests {
             out.issues[0].kind,
             IssueKind::Downgraded,
             "an optional reader failure must not suppress publishing"
+        );
+    }
+
+    #[test]
+    fn an_expired_reader_note_still_lets_the_capture_publish() {
+        // A stale locator is optional work: it must not trip the daemon's publish gate.
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Expire));
+        let driver = FakeDriver::default();
+        let out = capture_readers(&registry(reader), &driver, &request(), &Cancel::default());
+        assert!(out.evidence.is_empty());
+        assert_eq!(out.issues.len(), 1);
+        assert_eq!(out.issues[0].kind, IssueKind::Downgraded);
+    }
+
+    #[test]
+    fn optional_notes_keep_only_the_captures_own_cancellation() {
+        for kind in [IssueKind::Failed, IssueKind::Expired, IssueKind::Cancelled] {
+            assert_eq!(
+                optional_note(Issue::new(kind, "optional work"), false).kind,
+                IssueKind::Downgraded,
+                "{kind:?} from an optional read must not stop publishing"
+            );
+        }
+        assert_eq!(
+            optional_note(Issue::new(IssueKind::Cancelled, "capture cancelled"), true).kind,
+            IssueKind::Cancelled,
+            "a cancelled capture must stay unpublishable"
         );
     }
 

@@ -173,16 +173,20 @@ fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> Observ
     event
 }
 
-/// Split a reader evidence text into its metadata block (including the trailing newline before
-/// the `---` delimiter) and the content body. Returns `None` for legacy context text.
+/// Split a reader evidence text into its metadata block (without the newline before the `---`
+/// delimiter) and the content body. Returns `None` for legacy context text.
 fn reader_block(text: &str) -> Option<(&str, &str)> {
-    let boundary = text.find("---\n")?;
+    // The delimiter is a whole line of its own. Metadata values pass through `one_line`, which
+    // keeps dashes, so an app-controlled URL or title ending in `---` must not split the block
+    // early: the rest of the metadata would then be treated as the opaque body and skip the
+    // subscriber's URL/selection filtering.
+    let boundary = text.find("\n---\n")?;
     let metadata = &text[..boundary];
     let schema = metadata.lines().next()?;
     if schema.strip_prefix("schema: ") != Some(protocols::api::READER_BLOCK_SCHEMA) {
         return None;
     }
-    Some((metadata, &text[boundary + "---\n".len()..]))
+    Some((metadata, &text[boundary + "\n---\n".len()..]))
 }
 
 /// Drop the locator value of a URL reader and the selection field when the subscriber's policy
@@ -1384,6 +1388,72 @@ mod tests {
             body,
             "url: https://secret.test/doc\nselection changed\n---\nbody text\n"
         );
+        assert_eq!(evidence.provenance.source, None);
+    }
+
+    #[test]
+    fn a_metadata_value_ending_in_dashes_cannot_move_the_block_boundary() {
+        // An app-controlled value ending in `---` must not split the block early: everything
+        // after the false boundary would be copied as the opaque body and skip the subscriber's
+        // URL/selection filtering.
+        let text = format!(
+            "schema: {}\nkind: webpage\nlocator.type: url\n\
+             locator.value: https://secret.test/path---\nlocator.confidence: high\n\
+             position.region: article\nattention.selection: private words\n\
+             content.freshness: live\ncontent.origin: app-live\n\
+             content.position_alignment: same-source\ncontent.chars: 17\n\
+             content.included_chars: 17\ncontent.truncated: false\n---\nbody text\n",
+            protocols::api::READER_BLOCK_SCHEMA
+        );
+        let event = ObservationEvent {
+            cursor: 0,
+            observation_id: "o1".into(),
+            session_id: "s".into(),
+            trigger: ProbeTrigger::Hotkey,
+            occurred_at: UNIX_EPOCH,
+            deadline: None,
+            bundle: contracts::ContextBundle {
+                evidence: vec![contracts::Evidence {
+                    handle: contracts::EvidenceHandle("reader-0-webpage_reader".into()),
+                    tier: contracts::Tier::Text,
+                    content: contracts::EvidenceContent::Text(text),
+                    provenance: contracts::Provenance {
+                        tool: "webpage_reader".into(),
+                        source: Some("https://secret.test/path---".into()),
+                        at: UNIX_EPOCH,
+                        method: contracts::CaptureMethod::Adapter,
+                        confidence: contracts::Confidence::High,
+                    },
+                    trust: contracts::Trust::Untrusted,
+                    redaction: contracts::Redaction {
+                        status: contracts::RedactionStatus::None,
+                    },
+                    cost: Budget::default(),
+                    estimate_tokens: None,
+                }],
+                return_tail: None,
+            },
+            media: vec![],
+            issues: vec![],
+        };
+        let policy = PrivacyPolicy {
+            include_urls: false,
+            include_selection: false,
+            ..PrivacyPolicy::default()
+        };
+        let sanitized = sanitize_event(event, &policy);
+        let evidence = &sanitized.bundle.evidence[0];
+        let contracts::EvidenceContent::Text(text) = &evidence.content else {
+            panic!("expected text")
+        };
+        let (metadata, body) = text
+            .split_once("\n---\n")
+            .expect("the real delimiter survives");
+        assert!(!metadata.contains("secret.test"), "{metadata}");
+        assert!(!metadata.contains("locator.value"), "{metadata}");
+        assert!(!metadata.contains("private words"), "{metadata}");
+        assert!(!metadata.contains("attention.selection"), "{metadata}");
+        assert_eq!(body, "body text\n", "the content window is untouched");
         assert_eq!(evidence.provenance.source, None);
     }
 

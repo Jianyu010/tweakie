@@ -5,9 +5,13 @@
 //! URL, document path and selection are copied, and only after the existing default-deny policy
 //! and the Probe request's privacy policy allow them.
 
-use contracts::{Issue, IssueKind, PrivacyPolicy};
+use std::time::Instant;
+
+use common::Cancel;
+use contracts::{Budget, Issue, IssueKind, PrivacyPolicy};
 use driver::{
-    DriverError, FocusedApp, OsDriver, PauseReason, Permission, PermissionState, Platform,
+    DriverError, FocusedApp, OsDriver, PauseReason, Permission, PermissionState, PermissionStatus,
+    Platform,
 };
 
 use crate::readers::capabilities::ManifestPlatform;
@@ -81,18 +85,26 @@ impl ReaderContext {
 ///
 /// `policy` is the Probe request's privacy policy; the driver's own allowlist is applied first.
 /// A denied, excluded or unidentifiable app returns an empty context plus the note that explains
-/// it. The function never fails: every read error becomes an [`Issue`].
-pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderContext, Vec<Issue>) {
+/// it. `budget` and `cancel` bound the read between driver calls: once the remaining time is
+/// spent or the capture is cancelled, no further driver call runs and the context is emptied.
+/// The function never fails: every read error becomes an [`Issue`].
+pub fn read_context(
+    driver: &dyn OsDriver,
+    policy: &PrivacyPolicy,
+    budget: Budget,
+    cancel: &Cancel,
+) -> (ReaderContext, Vec<Issue>) {
     let mut context = ReaderContext {
         platform: driver.platform(),
         ..ReaderContext::default()
     };
     let mut issues = Vec::new();
+    let bound = Bound::new(budget, cancel);
 
     if policy.respect_pause {
-        match driver.capture_pause() {
-            Ok(None) => {}
-            Ok(Some(reason)) => {
+        match bound.call(|| driver.capture_pause()) {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(reason))) => {
                 let why = match reason {
                     PauseReason::SecureInput => "a password field is active",
                     PauseReason::ScreenLocked => "the screen is locked",
@@ -105,7 +117,7 @@ pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderCon
             }
             // The Recorder fails closed here too: if the pause state cannot be read, no
             // reader may see text that might be behind a lock or a password field.
-            Err(error) => {
+            Ok(Err(error)) => {
                 issues.push(Issue::new(
                     IssueKind::PermissionDenied,
                     format!(
@@ -114,16 +126,18 @@ pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderCon
                 ));
                 return (context, issues);
             }
+            Err(issue) => return stopped(context, issues, issue),
         }
     }
 
     let revision = driver.capture_policy_revision();
-    let app = match driver.focused_app() {
-        Ok(app) => app,
-        Err(error) => {
+    let app = match bound.call(|| driver.focused_app()) {
+        Ok(Ok(app)) => app,
+        Ok(Err(error)) => {
             issues.push(issue_from(error));
             return (context, issues);
         }
+        Err(issue) => return stopped(context, issues, issue),
     };
     if !has_identity(&app) {
         issues.push(Issue::new(
@@ -132,7 +146,11 @@ pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderCon
         ));
         return (context, issues);
     }
-    if driver.is_excluded(&app) || denied_by_policy(&app, policy) {
+    let excluded = match bound.call(|| driver.is_excluded(&app)) {
+        Ok(excluded) => excluded,
+        Err(issue) => return stopped(context, issues, issue),
+    };
+    if excluded || denied_by_policy(&app, policy) {
         issues.push(Issue::new(
             IssueKind::PermissionDenied,
             "reader context skipped: the focused app is excluded",
@@ -140,7 +158,11 @@ pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderCon
         return (context, issues);
     }
 
-    let accessibility_off = permission_is_off(driver, Permission::Accessibility);
+    let permissions = match bound.call(|| driver.permissions()) {
+        Ok(permissions) => permissions,
+        Err(issue) => return stopped(context, issues, issue),
+    };
+    let accessibility_off = permission_is_off(&permissions, Permission::Accessibility);
     if accessibility_off {
         issues.push(Issue::new(
             IssueKind::PermissionDenied,
@@ -167,19 +189,21 @@ pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderCon
     }
 
     if policy.include_urls {
-        match driver.browser_url(&app) {
-            Ok(url) => {
+        match bound.call(|| driver.browser_url(&app)) {
+            Ok(Ok(url)) => {
                 context.url = url.filter(|url| !url.trim().is_empty());
             }
-            Err(error) => issues.push(issue_from(error)),
+            Ok(Err(error)) => issues.push(issue_from(error)),
+            Err(issue) => return stopped(context, issues, issue),
         }
     }
     if policy.include_selection && !accessibility_off {
-        match driver.selected_text(Some(&app)) {
-            Ok(selection) => {
+        match bound.call(|| driver.selected_text(Some(&app))) {
+            Ok(Ok(selection)) => {
                 context.selection = selection.filter(|text| !text.is_empty());
             }
-            Err(error) => issues.push(issue_from(error)),
+            Ok(Err(error)) => issues.push(issue_from(error)),
+            Err(issue) => return stopped(context, issues, issue),
         }
     }
 
@@ -193,6 +217,69 @@ pub fn read_context(driver: &dyn OsDriver, policy: &PrivacyPolicy) -> (ReaderCon
             "app access changed during the reader context capture; ask again",
         ));
     }
+    (context, issues)
+}
+
+/// The request budget and cancel token applied to one context read. It gates every driver call,
+/// so a read that has used its time or whose capture was cancelled stops before the next call
+/// instead of gathering more text. A single wedged driver call still has to return; like a
+/// reader, the Probe's own deadline drops a result that completes too late.
+struct Bound<'a> {
+    cancel: &'a Cancel,
+    deadline: Option<Instant>,
+}
+
+impl<'a> Bound<'a> {
+    fn new(budget: Budget, cancel: &'a Cancel) -> Self {
+        let started = Instant::now();
+        Self {
+            cancel,
+            deadline: budget
+                .time
+                .and_then(|remaining| started.checked_add(remaining)),
+        }
+    }
+
+    fn check(&self) -> Result<(), Issue> {
+        if self.cancel.is_cancelled() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the reader context read was cancelled",
+            ));
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                "the reader context read used its time budget",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run one driver call between two checks.
+    fn call<T>(&self, call: impl FnOnce() -> T) -> Result<T, Issue> {
+        self.check()?;
+        let value = call();
+        self.check()?;
+        Ok(value)
+    }
+}
+
+/// End a context read that hit its budget or cancel: the partial context is dropped so no
+/// already-read text can be used, and the reason is the only note returned.
+fn stopped(
+    context: ReaderContext,
+    mut issues: Vec<Issue>,
+    issue: Issue,
+) -> (ReaderContext, Vec<Issue>) {
+    let context = ReaderContext {
+        platform: context.platform,
+        ..ReaderContext::default()
+    };
+    issues.push(issue);
     (context, issues)
 }
 
@@ -215,9 +302,8 @@ fn denied_by_policy(app: &FocusedApp, policy: &PrivacyPolicy) -> bool {
     })
 }
 
-fn permission_is_off(driver: &dyn OsDriver, permission: Permission) -> bool {
-    driver
-        .permissions()
+fn permission_is_off(permissions: &[PermissionStatus], permission: Permission) -> bool {
+    permissions
         .iter()
         .any(|status| status.permission == permission && status.state == PermissionState::Denied)
 }
@@ -252,6 +338,8 @@ mod tests {
         pause: driver::Result<Option<PauseReason>>,
         policy_revision: AtomicU64,
         bump_revision_after_url: bool,
+        cancel_after_url: Option<Cancel>,
+        focused_requests: Mutex<usize>,
         selection_requests: Mutex<usize>,
     }
 
@@ -273,6 +361,8 @@ mod tests {
                 pause: Ok(None),
                 policy_revision: AtomicU64::new(1),
                 bump_revision_after_url: false,
+                cancel_after_url: None,
+                focused_requests: Mutex::new(0),
                 selection_requests: Mutex::new(0),
             }
         }
@@ -289,6 +379,7 @@ mod tests {
             Ok(())
         }
         fn focused_app(&self) -> driver::Result<FocusedApp> {
+            *self.focused_requests.lock().unwrap() += 1;
             self.app.clone()
         }
         fn selected_text(&self, _: Option<&FocusedApp>) -> driver::Result<Option<String>> {
@@ -299,6 +390,10 @@ mod tests {
             if self.bump_revision_after_url {
                 // The policy changed while the read ran; the caller must drop every text field.
                 self.policy_revision.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(cancel) = &self.cancel_after_url {
+                // The capture was cancelled while this call ran.
+                cancel.cancel();
             }
             self.url.clone()
         }
@@ -348,10 +443,15 @@ mod tests {
         PrivacyPolicy::default()
     }
 
+    /// The common test call: no time limit and no cancellation.
+    fn read(driver: &FakeDriver, policy: &PrivacyPolicy) -> (ReaderContext, Vec<Issue>) {
+        read_context(driver, policy, Budget::default(), &Cancel::default())
+    }
+
     #[test]
     fn the_context_has_the_focused_app_and_url_but_no_screenshot() {
         let driver = FakeDriver::default();
-        let (context, issues) = read_context(&driver, &policy());
+        let (context, issues) = read(&driver, &policy());
         assert!(issues.is_empty(), "{issues:?}");
         let app = context.app.as_ref().expect("app");
         assert_eq!(app.id.as_deref(), Some("chrome.exe"));
@@ -378,7 +478,7 @@ mod tests {
             include_selection: false,
             ..PrivacyPolicy::default()
         };
-        let (context, issues) = read_context(&driver, &policy);
+        let (context, issues) = read(&driver, &policy);
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(context.url, None);
         assert_eq!(context.selection, None);
@@ -391,7 +491,7 @@ mod tests {
             excluded: true,
             ..FakeDriver::default()
         };
-        let (context, issues) = read_context(&driver, &policy());
+        let (context, issues) = read(&driver, &policy());
         assert!(!context.has_source());
         assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
         assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
@@ -404,7 +504,7 @@ mod tests {
             denied_apps: vec!["chrome.exe".into()],
             ..PrivacyPolicy::default()
         };
-        let (context, issues) = read_context(&driver, &policy);
+        let (context, issues) = read(&driver, &policy);
         assert!(!context.has_source());
         assert!(
             issues
@@ -422,7 +522,7 @@ mod tests {
             }),
             ..FakeDriver::default()
         };
-        let (context, issues) = read_context(&driver, &policy());
+        let (context, issues) = read(&driver, &policy());
         assert!(!context.has_source());
         assert!(issues[0].message.contains("identified"));
     }
@@ -436,7 +536,7 @@ mod tests {
             }],
             ..FakeDriver::default()
         };
-        let (context, issues) = read_context(&driver, &policy());
+        let (context, issues) = read(&driver, &policy());
         let app = context.app.expect("identity still allowed");
         assert_eq!(app.id.as_deref(), Some("chrome.exe"));
         assert_eq!(app.window_title, None);
@@ -459,7 +559,7 @@ mod tests {
             bump_revision_after_url: true,
             ..FakeDriver::default()
         };
-        let (context, issues) = read_context(&driver, &policy());
+        let (context, issues) = read(&driver, &policy());
         assert!(!context.has_source());
         assert!(issues.iter().any(|issue| issue.message.contains("changed")));
     }
@@ -470,7 +570,7 @@ mod tests {
             pause: Ok(Some(PauseReason::SecureInput)),
             ..FakeDriver::default()
         };
-        let (context, issues) = read_context(&driver, &policy());
+        let (context, issues) = read(&driver, &policy());
         assert!(!context.has_source());
         assert!(issues[0].message.contains("password field"));
     }
@@ -484,10 +584,37 @@ mod tests {
             }),
             ..FakeDriver::default()
         };
-        let (context, issues) = read_context(&driver, &policy());
+        let (context, issues) = read(&driver, &policy());
         assert!(!context.has_source());
         assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
         assert!(issues[0].message.contains("could not be read"));
+        assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_spent_context_budget_runs_no_driver_call_and_returns_no_text() {
+        let driver = FakeDriver::default();
+        let budget = Budget {
+            time: Some(std::time::Duration::ZERO),
+            ..Budget::default()
+        };
+        let (context, issues) = read_context(&driver, &policy(), budget, &Cancel::default());
+        assert!(!context.has_source());
+        assert_eq!(issues[0].kind, IssueKind::OverBudget);
+        assert_eq!(*driver.focused_requests.lock().unwrap(), 0);
+        assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_cancel_during_the_context_read_drops_what_was_read() {
+        let cancel = Cancel::default();
+        let driver = FakeDriver {
+            cancel_after_url: Some(cancel.clone()),
+            ..FakeDriver::default()
+        };
+        let (context, issues) = read_context(&driver, &policy(), Budget::default(), &cancel);
+        assert!(!context.has_source(), "the partial context must be dropped");
+        assert_eq!(issues[0].kind, IssueKind::Cancelled);
         assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
     }
 }
