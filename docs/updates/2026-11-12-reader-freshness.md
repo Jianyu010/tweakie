@@ -6,8 +6,9 @@
   recognizes the common unsaved markers (`*`, `●`, `•`, `[Modified]`, `[Unsaved]`, `已修改`,
   `未保存`) and records
   `title-marker`; a clean title stays `unknown` because an absent marker proves nothing. The
-  heuristic covers PDF, web and document readers only, so audio/video titles are never taken as
-  dirty state. Live
+  heuristic requires a saved copy or an unsaved document (a file-backed PDF/web/document report
+  or an `unsaved` locator), so media titles and URL/live browser titles are never taken as dirty
+  state. Live
   results emit `handle.live.*` (pid, window, creation stamp) and `LiveHandle::validate` detects
   process exit, PID reuse and window loss at an expand boundary, reporting `unverified` where the
   platform cannot answer. `ReaderContext` samples the handle read-only, and the driver gains

@@ -362,8 +362,10 @@ impl ReaderReport {
     /// Apply the window-title heuristic when the opener has no better dirty state: a common
     /// unsaved marker makes a file-backed result `Stale` and adds [`STALE_NOTE`]. A clean title
     /// changes nothing, because an absent marker is not proof that the file matches. The heuristic
-    /// is ignored for audio/video readers, whose titles routinely contain `•`; a marker on an
-    /// unsaved document is kept even though its live content stays `Live`.
+    /// applies only when the report has a document a marker could be about (a file or an unsaved
+    /// document): audio/video titles routinely contain `•`, and a browser title for a URL or live
+    /// page has no saved copy to be stale. A marker on an unsaved document is kept even though
+    /// its live content stays `Live`.
     pub fn source_title(mut self, title: Option<&str>) -> Self {
         if self.saved.is_none() && title.and_then(dirty_marker).is_some() {
             self.saved = Some(false);
@@ -513,14 +515,15 @@ impl ReaderReport {
             )
     }
 
-    /// Whether a window-title marker can mean "unsaved changes" for this reader. Media titles
-    /// routinely contain `•`, so audio/video readers are excluded; PDF, web and document titles
-    /// are editor titles, including an unsaved document's (`draft * - Writer`).
+    /// Whether a window-title marker can mean "unsaved changes" for this reader. The marker needs
+    /// a document it could be about: media titles routinely contain `•`, and a browser title for
+    /// a URL or live page is not a saved copy. Only a file-backed PDF/document/web report or an
+    /// explicit unsaved document (`draft * - Writer`) takes the heuristic.
     fn title_marker_applies(&self) -> bool {
         matches!(
             self.kind,
             ReaderKind::Pdf | ReaderKind::WebPage | ReaderKind::Document
-        )
+        ) && (self.is_file_backed() || self.locator.kind == LocatorKind::Unsaved)
     }
 
     /// The saved flag the block reports. A title marker is only meaningful for document-like
@@ -1071,6 +1074,26 @@ mod tests {
         assert!(text.contains("source.saved: false"), "{text}");
         assert!(text.contains("source.dirty_source: title-marker"), "{text}");
         assert!(text.contains("content.freshness: live"), "{text}");
+    }
+
+    #[test]
+    fn a_browser_title_separator_does_not_make_a_web_page_dirty() {
+        // `•` separates many browser titles; a URL page has no saved copy to be stale.
+        for origin in [ContentOrigin::AppLive, ContentOrigin::None] {
+            let text = ReaderReport::new(
+                ReaderKind::WebPage,
+                ReaderLocator::url("https://music.test/song"),
+            )
+            .origin(origin)
+            .source_title(Some("Song • Artist - Chrome"))
+            .render();
+            assert!(text.contains("source.saved: unknown"), "{origin:?}: {text}");
+            assert!(
+                text.contains("source.dirty_source: none"),
+                "{origin:?}: {text}"
+            );
+            assert!(!text.contains(STALE_NOTE), "{origin:?}: {text}");
+        }
     }
 
     #[test]
