@@ -9,7 +9,8 @@ pub use media_manager::api::EvidenceCachePort;
 /// Where the Probe writes the pixels and clips behind an observation's `media` refs. The runtime
 /// injects the media manager (#193); the Probe only ever sees this trait, so the media store can
 /// land, change or crash independently of the capture path. Strictly ephemeral: nothing here is
-/// persisted (Invariants 4 & 6).
+/// persisted (Invariants 4 & 6). Any budget eviction policy (display identity, priority,
+/// leases) belongs to the injected manager, not this port.
 pub trait MediaPort: Send + Sync {
     /// Stores `bytes` as memory-resident media expiring after `ttl`; returns the handle the
     /// observation carries plus any issues (over budget, denied, …). A failed put returns a ref

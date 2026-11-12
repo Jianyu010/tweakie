@@ -58,6 +58,52 @@ pub struct GcReport {
     pub issues: Vec<Issue>,
 }
 
+/// What a put may do when the newcomer does not fit the ephemeral budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EphemeralEviction {
+    /// Refuse with `OverBudget` and evict nothing; the historical behavior.
+    #[default]
+    Refuse,
+    /// Reclaim eligible items first; if the newcomer still cannot fit, refuse without
+    /// evicting anything.
+    Evict,
+}
+
+/// An item's value to later put-time evictions. TTL `gc` still reclaims every item once it is
+/// expired and unleased, so a pinned item cannot pin memory forever.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EphemeralPriority {
+    /// A frame of a display the user is not looking at: reclaimed before normal frames.
+    InactiveDisplay,
+    /// An ordinary item (an active display, or no display identity).
+    #[default]
+    Normal,
+    /// Never reclaimed by a put.
+    Pinned,
+}
+
+/// Per-put ephemeral storage policy. `Default` is the refuse-only behavior of
+/// [`MediaManager::put_ephemeral`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EphemeralPutOptions {
+    /// Per-put budget override; `None` uses the manager's budget.
+    pub budget_bytes: Option<u64>,
+    pub eviction: EphemeralEviction,
+    /// The display the item shows. Each display's newest unexpired item is protected from
+    /// evictions made for another display.
+    pub display: Option<u64>,
+    pub priority: EphemeralPriority,
+}
+
+/// What one put did: the stored handle, the items it reclaimed in eviction order, and why it
+/// was refused. A refused put never evicts anything.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EphemeralPutReport {
+    pub media: Option<MediaRef>,
+    pub evicted: Vec<MediaId>,
+    pub issues: Vec<Issue>,
+}
+
 /// What a metadata search may narrow by. `limit` 0 means the store's default page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetadataQuery {
@@ -130,6 +176,17 @@ struct EphemeralItem {
     bytes: Vec<u8>,
     /// Insertion sequence, for a deterministic oldest-first eviction order.
     seq: u64,
+    /// The display this item shows, when the caller named one.
+    display: Option<u64>,
+    priority: EphemeralPriority,
+}
+
+/// One item a put may reclaim, with its eviction-rank key (`expired`, not inactive, not a
+/// frame, sequence; ascending) and its size in bytes.
+struct Reclaimable {
+    rank: (u8, u8, u8, u64),
+    id: MediaId,
+    size: u64,
 }
 
 /// The most records the in-memory metadata index holds; `media.sqlite3` under the base
@@ -342,7 +399,7 @@ impl MediaManager {
 
     /// Stores bytes strictly in memory with a TTL; they are never written to disk. A put that
     /// would pass the ephemeral budget is refused with `OverBudget` — a leased item is never
-    /// evicted to make room.
+    /// evicted to make room. [`Self::put_ephemeral_with`] opts into budget eviction explicitly.
     pub fn put_ephemeral(
         &mut self,
         kind: MediaKind,
@@ -350,22 +407,157 @@ impl MediaManager {
         ttl: TtlPolicy,
         budget_bytes: Option<u64>,
     ) -> (Option<MediaRef>, Vec<Issue>) {
-        let budget = budget_bytes.unwrap_or(self.ephemeral_budget_bytes);
-        if self.ephemeral_bytes + bytes.len() as u64 > budget {
-            return (
-                None,
-                vec![Issue::new(
+        let report = self.put_ephemeral_with(
+            kind,
+            bytes,
+            ttl,
+            ttl.created_at,
+            EphemeralPutOptions {
+                budget_bytes,
+                ..EphemeralPutOptions::default()
+            },
+        );
+        (report.media, report.issues)
+    }
+
+    /// Stores bytes in memory under an explicit policy. An evicting put reclaims, in order,
+    /// expired items, then frames of inactive displays, then other unleased frames, then the
+    /// oldest item — never a live-leased item, a pinned one, or a display's newest unexpired
+    /// item (unless the newcomer belongs to that display). If the newcomer still cannot fit,
+    /// the put is refused and **nothing** is evicted. `now` is the clock used for TTL expiry
+    /// and lease liveness; pass the same clock to `gc`. Ephemeral bytes never reach disk.
+    pub fn put_ephemeral_with(
+        &mut self,
+        kind: MediaKind,
+        bytes: &[u8],
+        ttl: TtlPolicy,
+        now: SystemTime,
+        options: EphemeralPutOptions,
+    ) -> EphemeralPutReport {
+        let budget = options.budget_bytes.unwrap_or(self.ephemeral_budget_bytes);
+        let newcomer = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let mut report = EphemeralPutReport::default();
+        if newcomer > budget {
+            report.issues.push(if options.eviction == EphemeralEviction::Refuse {
+                // Refuse keeps its historical message for every over-budget put.
+                ephemeral_over_budget(bytes.len(), budget)
+            } else {
+                Issue::new(
                     IssueKind::OverBudget,
                     format!(
-                        "ephemeral media of {} bytes would pass the {} byte budget; \
-                         not stored (a leased item is never evicted to make room)",
+                        "ephemeral media of {} bytes is larger than the {} byte budget; not stored",
                         bytes.len(),
                         budget
                     ),
-                )],
-            );
+                )
+            });
+            return report;
         }
+        if self.ephemeral_bytes.saturating_add(newcomer) > budget {
+            if options.eviction == EphemeralEviction::Refuse {
+                report
+                    .issues
+                    .push(ephemeral_over_budget(bytes.len(), budget));
+                return report;
+            }
+            let candidates = self.reclaimable(now, options.display);
+            let reclaimable = candidates
+                .iter()
+                .fold(0u64, |sum, candidate| sum.saturating_add(candidate.size));
+            if self
+                .ephemeral_bytes
+                .saturating_sub(reclaimable)
+                .saturating_add(newcomer)
+                > budget
+            {
+                report.issues.push(Issue::new(
+                    IssueKind::OverBudget,
+                    format!(
+                        "ephemeral media of {} bytes would pass the {} byte budget; not stored \
+                         ({} of {} bytes are reclaimable; live leases, pinned items and each \
+                         display's newest frame were kept)",
+                        bytes.len(),
+                        budget,
+                        reclaimable,
+                        self.ephemeral_bytes
+                    ),
+                ));
+                return report;
+            }
+            for candidate in candidates {
+                if self.ephemeral_bytes.saturating_add(newcomer) <= budget {
+                    break;
+                }
+                if self.ephemeral.remove(&candidate.id).is_some() {
+                    self.ephemeral_bytes = self.ephemeral_bytes.saturating_sub(candidate.size);
+                    report.evicted.push(candidate.id);
+                }
+            }
+            // `gc` indexes `ephemeral` while walking `order`; a stale id would panic.
+            self.order.retain(|id| self.ephemeral.contains_key(id));
+        }
+        report.media =
+            Some(self.insert_ephemeral(kind, bytes, ttl, options.display, options.priority));
+        report
+    }
 
+    /// Items a put may reclaim, in eviction order, with their sizes: expired first, then
+    /// inactive-display items, then frames, then the rest, oldest first. Live-leased items,
+    /// pinned items and each display's newest unexpired item are excluded.
+    fn reclaimable(&self, now: SystemTime, incoming_display: Option<u64>) -> Vec<Reclaimable> {
+        let mut newest: HashMap<u64, (u64, &MediaId)> = HashMap::new();
+        for (id, item) in &self.ephemeral {
+            let Some(display) = item.display else {
+                continue;
+            };
+            if is_expired(item, now) {
+                continue;
+            }
+            let newer = newest.get(&display).is_none_or(|(seq, _)| item.seq > *seq);
+            if newer {
+                newest.insert(display, (item.seq, id));
+            }
+        }
+        let mut candidates: Vec<Reclaimable> = self
+            .ephemeral
+            .iter()
+            .filter(|(id, item)| {
+                if item.priority == EphemeralPriority::Pinned
+                    || is_live_leased(id, &self.leases, now)
+                {
+                    return false;
+                }
+                match (item.display, incoming_display) {
+                    (Some(display), incoming) if incoming != Some(display) => newest
+                        .get(&display)
+                        .is_none_or(|(_, newest_id)| *newest_id != *id),
+                    _ => true,
+                }
+            })
+            .map(|(id, item)| Reclaimable {
+                rank: (
+                    u8::from(!is_expired(item, now)),
+                    u8::from(item.priority != EphemeralPriority::InactiveDisplay),
+                    u8::from(!is_frame_kind(item.media.kind)),
+                    item.seq,
+                ),
+                id: id.clone(),
+                size: u64::try_from(item.bytes.len()).unwrap_or(u64::MAX),
+            })
+            .collect();
+        candidates.sort_by_key(|candidate| candidate.rank);
+        candidates
+    }
+
+    /// Inserts one item and returns its handle; callers have already made room.
+    fn insert_ephemeral(
+        &mut self,
+        kind: MediaKind,
+        bytes: &[u8],
+        ttl: TtlPolicy,
+        display: Option<u64>,
+        priority: EphemeralPriority,
+    ) -> MediaRef {
         self.next_media += 1;
         let id = format!("m-{}", self.next_media);
         self.next_seq += 1;
@@ -374,11 +566,13 @@ impl MediaManager {
             kind,
             location: MediaLocation::Memory,
             ttl: Some(ttl),
-            size_bytes: bytes.len() as u64,
+            size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             created_at: ttl.created_at,
             issues: Vec::new(),
         };
-        self.ephemeral_bytes += bytes.len() as u64;
+        self.ephemeral_bytes = self
+            .ephemeral_bytes
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         self.order.push(id.clone());
         self.ephemeral.insert(
             id,
@@ -386,9 +580,11 @@ impl MediaManager {
                 media: media.clone(),
                 bytes: bytes.to_vec(),
                 seq: self.next_seq,
+                display,
+                priority,
             },
         );
-        (Some(media), Vec::new())
+        media
     }
 
     /// The bytes behind an ephemeral item, when it is still held.
@@ -1758,6 +1954,35 @@ fn is_leased(id: &MediaId, leases: &HashMap<String, Lease>) -> bool {
     leases.values().any(|lease| &lease.media_id == id)
 }
 
+/// Is a lease on `id` still live at `now`? An expired lease entry does not pin an item, even
+/// before `gc` drops it.
+fn is_live_leased(id: &MediaId, leases: &HashMap<String, Lease>, now: SystemTime) -> bool {
+    leases
+        .values()
+        .any(|lease| &lease.media_id == id && now < lease.expires_at)
+}
+
+/// Whether an ephemeral item's TTL has passed at `now`.
+fn is_expired(item: &EphemeralItem, now: SystemTime) -> bool {
+    item.media.ttl.is_some_and(|ttl| ttl.is_expired(now))
+}
+
+/// Kinds that carry a display's picture, for the "unleased frames" eviction class.
+fn is_frame_kind(kind: MediaKind) -> bool {
+    matches!(kind, MediaKind::Frame | MediaKind::Screenshot)
+}
+
+/// The historical refuse message, shared by the refuse-only and evicting put paths.
+fn ephemeral_over_budget(bytes: usize, budget: u64) -> Issue {
+    Issue::new(
+        IssueKind::OverBudget,
+        format!(
+            "ephemeral media of {bytes} bytes would pass the {budget} byte budget; \
+             not stored (a leased item is never evicted to make room)"
+        ),
+    )
+}
+
 /// Is the frontmost app denied? An unidentified app — `None`, or the empty stable id the
 /// driver yields when it cannot identify the frontmost app — is denied whenever a deny list
 /// exists, default-deny as the driver policy (#177): the gate fails closed, never open.
@@ -1816,6 +2041,15 @@ mod tests {
         // Tests plant crash leftovers and expect the sweep to remove them at once.
         manager.sweep_grace = Duration::ZERO;
         (manager, dir)
+    }
+
+    /// Options for an evicting put against an explicit per-put budget.
+    fn evicting(budget: u64) -> EphemeralPutOptions {
+        EphemeralPutOptions {
+            budget_bytes: Some(budget),
+            eviction: EphemeralEviction::Evict,
+            ..EphemeralPutOptions::default()
+        }
     }
 
     /// Every file under the object store, walked without following symlinks.
@@ -1940,6 +2174,546 @@ mod tests {
         assert!(manager.release(&lease).is_empty());
         let report = manager.gc(T0 + Duration::from_secs(120));
         assert_eq!(report.evicted, vec![first.id]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_evicting_put_reclaims_expired_items_before_inactive_ones() {
+        let (mut manager, dir) = open();
+        let expired = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaa", ttl(T0, 1), T0, evicting(10))
+            .media
+            .unwrap();
+        let inactive = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbbb",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    priority: EphemeralPriority::InactiveDisplay,
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"cccc",
+            ttl(T0, 30),
+            T0 + Duration::from_secs(5),
+            EphemeralPutOptions {
+                display: Some(1),
+                ..evicting(10)
+            },
+        );
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![expired.id]);
+        assert!(report.media.is_some());
+        assert!(
+            manager.get_ephemeral(&inactive.id).is_some(),
+            "an unexpired inactive item is only reclaimed after every expired one"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_evicting_put_prefers_frames_on_inactive_displays() {
+        let (mut manager, dir) = open();
+        let inactive = || EphemeralPutOptions {
+            display: Some(2),
+            priority: EphemeralPriority::InactiveDisplay,
+            ..evicting(12)
+        };
+        let older_inactive = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaa", ttl(T0, 30), T0, inactive())
+            .media
+            .unwrap();
+        let newest_inactive = manager
+            .put_ephemeral_with(MediaKind::Frame, b"bbbb", ttl(T0, 30), T0, inactive())
+            .media
+            .unwrap();
+        let active = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"cccc",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(12)
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"dddd",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                display: Some(1),
+                ..evicting(12)
+            },
+        );
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![older_inactive.id]);
+        assert!(
+            manager.get_ephemeral(&newest_inactive.id).is_some(),
+            "each display keeps its newest frame"
+        );
+        assert!(
+            manager.get_ephemeral(&active.id).is_some(),
+            "an active-display frame is kept while an evictable inactive one remains"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_evicting_put_evicts_oldest_first_and_reports_the_order() {
+        let (mut manager, dir) = open();
+        let first = manager
+            .put_ephemeral_with(MediaKind::Frame, b"1111", ttl(T0, 30), T0, evicting(16))
+            .media
+            .unwrap();
+        let second = manager
+            .put_ephemeral_with(MediaKind::Frame, b"2222", ttl(T0, 30), T0, evicting(16))
+            .media
+            .unwrap();
+        let third = manager
+            .put_ephemeral_with(MediaKind::Frame, b"3333", ttl(T0, 30), T0, evicting(16))
+            .media
+            .unwrap();
+
+        let report =
+            manager.put_ephemeral_with(MediaKind::Frame, &[0u8; 16], ttl(T0, 30), T0, evicting(16));
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![first.id, second.id, third.id]);
+        assert_eq!(report.media.unwrap().size_bytes, 16);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_live_lease_is_never_evicted_by_a_put() {
+        let (mut manager, dir) = open();
+        let leased = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaaaa", ttl(T0, 30), T0, evicting(12))
+            .media
+            .unwrap();
+        let unleased = manager
+            .put_ephemeral_with(MediaKind::Frame, b"bbbbb", ttl(T0, 30), T0, evicting(12))
+            .media
+            .unwrap();
+        let (lease, issues) = manager.acquire(&leased.id, T0, Duration::from_secs(60));
+        assert!(issues.is_empty());
+        let lease = lease.unwrap();
+
+        let report =
+            manager.put_ephemeral_with(MediaKind::Frame, b"cccccc", ttl(T0, 30), T0, evicting(12));
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![unleased.id]);
+        assert!(manager.get_ephemeral(&leased.id).is_some());
+        assert!(manager.release(&lease).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+
+        // With only the leased item left, the put is refused instead of evicting it.
+        let (mut manager, dir) = open();
+        let leased = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaaaa", ttl(T0, 30), T0, evicting(10))
+            .media
+            .unwrap();
+        let (lease, issues) = manager.acquire(&leased.id, T0, Duration::from_secs(60));
+        assert!(issues.is_empty());
+        let lease = lease.unwrap();
+
+        let report =
+            manager.put_ephemeral_with(MediaKind::Frame, b"bbbbbb", ttl(T0, 30), T0, evicting(10));
+
+        assert!(report.media.is_none());
+        assert!(report.evicted.is_empty());
+        assert_eq!(report.issues[0].kind, IssueKind::OverBudget);
+        assert!(manager.get_ephemeral(&leased.id).is_some());
+        assert!(manager.release(&lease).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_expired_lease_no_longer_pins_an_item_from_put_eviction() {
+        let (mut manager, dir) = open();
+        let media = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaaaa", ttl(T0, 30), T0, evicting(10))
+            .media
+            .unwrap();
+        let (lease, issues) = manager.acquire(&media.id, T0, Duration::from_secs(5));
+        assert!(issues.is_empty());
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"bbbbbb",
+            ttl(T0, 30),
+            T0 + Duration::from_secs(10),
+            evicting(10),
+        );
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![media.id]);
+        assert!(manager.release(&lease.unwrap()).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_pinned_item_survives_put_eviction_but_gc_still_reclaims_it() {
+        let (mut manager, dir) = open();
+        let pinned = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaa",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    priority: EphemeralPriority::Pinned,
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+        let normal = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbbb",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"cccccc",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                display: Some(1),
+                ..evicting(10)
+            },
+        );
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![normal.id]);
+        assert!(manager.get_ephemeral(&pinned.id).is_some());
+        let newcomer = report.media.unwrap();
+
+        let report = manager.gc(T0 + Duration::from_secs(40));
+
+        assert_eq!(report.evicted, vec![pinned.id, newcomer.id]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn another_displays_newest_frame_is_protected_from_eviction() {
+        let (mut manager, dir) = open();
+        let older = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaa",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+        let newest = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbb",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"cccccc",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                display: Some(2),
+                ..evicting(10)
+            },
+        );
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![older.id]);
+        assert!(
+            manager.get_ephemeral(&newest.id).is_some(),
+            "another display's put evicts an older frame of display 1, not its newest"
+        );
+        std::fs::remove_dir_all(dir).ok();
+
+        // When only the protected newest frame remains, the put is refused.
+        let (mut manager, dir) = open();
+        let kept = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbbbb",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"cccccc",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                display: Some(2),
+                ..evicting(10)
+            },
+        );
+
+        assert!(report.media.is_none());
+        assert!(report.evicted.is_empty());
+        assert_eq!(report.issues[0].kind, IssueKind::OverBudget);
+        assert!(manager.get_ephemeral(&kept.id).is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_new_frame_of_the_same_display_may_replace_its_newest() {
+        let (mut manager, dir) = open();
+        let previous = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaaaa",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"bbbbbb",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                display: Some(1),
+                ..evicting(10)
+            },
+        );
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![previous.id]);
+        assert!(report.media.is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_oversized_item_is_refused_without_evicting_anything() {
+        let (mut manager, dir) = open();
+        let kept = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaaa", ttl(T0, 30), T0, evicting(10))
+            .media
+            .unwrap();
+
+        let report =
+            manager.put_ephemeral_with(MediaKind::Frame, &[0u8; 11], ttl(T0, 30), T0, evicting(10));
+
+        assert!(report.media.is_none());
+        assert!(report.evicted.is_empty());
+        assert_eq!(report.issues[0].kind, IssueKind::OverBudget);
+        assert!(manager.get_ephemeral(&kept.id).is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_put_that_cannot_fit_after_reclaiming_evicts_nothing() {
+        let (mut manager, dir) = open();
+        let left = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaa",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+        let right = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbbb",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(2),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"cccccc",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                display: Some(3),
+                ..evicting(10)
+            },
+        );
+
+        assert!(report.media.is_none());
+        assert!(report.evicted.is_empty());
+        assert_eq!(report.issues[0].kind, IssueKind::OverBudget);
+        assert!(manager.get_ephemeral(&left.id).is_some());
+        assert!(manager.get_ephemeral(&right.id).is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_refuse_policy_evicts_nothing_and_keeps_the_historical_issue() {
+        let (mut manager, dir) = open();
+        let kept = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaaa", ttl(T0, 30), T0, evicting(10))
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"bbbbbb",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                budget_bytes: Some(10),
+                ..EphemeralPutOptions::default()
+            },
+        );
+
+        assert!(report.media.is_none());
+        assert!(report.evicted.is_empty());
+        assert_eq!(report.issues, vec![ephemeral_over_budget(6, 10)]);
+        assert!(manager.get_ephemeral(&kept.id).is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_put_eviction_leaves_gc_consistent() {
+        let (mut manager, dir) = open();
+        let first = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaaa", ttl(T0, 30), T0, evicting(10))
+            .media
+            .unwrap();
+        let second = manager
+            .put_ephemeral_with(MediaKind::Frame, b"bbbb", ttl(T0, 30), T0, evicting(10))
+            .media
+            .unwrap();
+
+        let report =
+            manager.put_ephemeral_with(MediaKind::Frame, b"ccccc", ttl(T0, 30), T0, evicting(10));
+        assert_eq!(report.evicted, vec![first.id.clone()]);
+        assert!(manager.get_ephemeral(&first.id).is_none());
+        let third = report.media.unwrap();
+
+        // `gc` indexes `ephemeral` while walking `order`: a stale evicted id would panic.
+        let report = manager.gc(T0 + Duration::from_secs(40));
+
+        assert_eq!(report.evicted, vec![second.id, third.id]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn evicting_puts_and_gc_never_create_a_file() {
+        let (mut manager, dir) = open();
+        let evicted = manager
+            .put_ephemeral_with(MediaKind::Frame, b"aaaa", ttl(T0, 30), T0, evicting(8))
+            .media
+            .unwrap();
+        manager
+            .put_ephemeral_with(MediaKind::Frame, b"bbbb", ttl(T0, 30), T0, evicting(8))
+            .media
+            .unwrap();
+
+        let report =
+            manager.put_ephemeral_with(MediaKind::Frame, b"cccc", ttl(T0, 30), T0, evicting(8));
+        assert_eq!(report.evicted, vec![evicted.id]);
+        let report = manager.gc(T0 + Duration::from_secs(60));
+
+        assert_eq!(report.evicted.len(), 2);
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "eviction and gc never create a database, object or log"
+        );
+        assert!(!manager.artifact_root().exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_manager_budget_applies_when_the_put_has_none() {
+        let (manager, dir) = open();
+        let mut manager = manager.with_ephemeral_budget(10);
+        let first = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaaa",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    eviction: EphemeralEviction::Evict,
+                    ..EphemeralPutOptions::default()
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"bbbbbb",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                eviction: EphemeralEviction::Evict,
+                ..EphemeralPutOptions::default()
+            },
+        );
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![first.id]);
+        assert!(report.media.is_some());
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -66,7 +66,7 @@ Tweakie coordinates execution across three distinct process boundaries:
 │   media-manager (Conversation Store, Evidence Cache)        │
 │   guard (Capability Grants, Audit Log)                      │
 └──────────────────────────────┬──────────────────────────────┘
-                               │ Loopback TCP (protobuf + gRPC)
+                               │ Loopback TCP (length-prefixed JSON)
                                │ contracts::probe::ProbeMessage
 ┌──────────────────────────────▼──────────────────────────────┐
 │ 2. Isolated Probe Subsystem Process                         │
@@ -91,9 +91,12 @@ Tweakie coordinates execution across three distinct process boundaries:
 2. **Isolated Probe Sensing Subsystem (`probe` + `protocols` + `recorder` + `driver`):**
    To isolate native OS framework hangs, driver panics, accessibility stalls, and video
    memory allocation spikes, sensing runs out-of-process. Communication occurs over local
-   loopback TCP (`127.0.0.1:<port>`) using strict protobuf/gRPC schemas defined in
-   `contracts::probe`. A crash or restart in the Probe subsystem does not kill the UI or
-   lose conversation history.
+   loopback TCP (`127.0.0.1:<port>`) as 4-byte big-endian length-prefixed UTF-8 JSON frames
+   of the `contracts::ProbeMessage` enum (serde_json), with a 32 MiB frame cap. Observations
+   carry only `contracts::MediaRef` handles; reading the pixels behind them from another
+   process is designed in [ADR-0008](../adr/0008-loopback-media-fetch.md) (`Proposed`) and
+   not implemented. A crash or restart in the Probe subsystem does not kill the UI or lose
+   conversation history.
 
 3. **External Subprocesses & Standalone Binaries:**
    - `ClaudeCodeProvider` launches the local `claude` CLI as an isolated headless child
