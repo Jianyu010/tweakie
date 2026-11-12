@@ -121,20 +121,22 @@ impl ReaderRegistry {
         self.readers.len()
     }
 
-    /// The manifests a `ToolRegistryPort`/Hunter catalog needs, in registration order.
+    /// The manifests a `ToolRegistryPort`/Hunter catalog needs, in registration order. A reader
+    /// whose manifest panics is left out instead of unwinding the catalog.
     pub fn catalog(&self) -> Vec<ToolManifest> {
         self.readers
             .iter()
-            .map(|reader| reader.manifest())
+            .filter_map(|reader| guarded("a reader", || reader.manifest()).ok())
             .collect()
     }
 
     pub fn catalog_entries(&self) -> Vec<ReaderCatalogEntry> {
         self.readers
             .iter()
-            .map(|reader| ReaderCatalogEntry {
-                manifest: reader.manifest(),
-                kind: reader.kind(),
+            .filter_map(|reader| {
+                let manifest = guarded("a reader", || reader.manifest()).ok()?;
+                let kind = guarded(&manifest.name, || reader.kind()).ok()?;
+                Some(ReaderCatalogEntry { manifest, kind })
             })
             .collect()
     }
@@ -142,10 +144,11 @@ impl ReaderRegistry {
     /// The capability rows for a registered reader's kind. This is the only availability table:
     /// the registry does not invent a second one.
     pub fn capability_for(&self, tool: &str) -> Result<Option<&'static ContentCapability>, Issue> {
-        let Some(reader) = self.reader(tool) else {
+        let Some(reader) = self.reader(tool)? else {
             return Ok(None);
         };
-        Ok(capability_manifest()?.content(reader.kind()))
+        let kind = guarded(tool, || reader.kind())?;
+        Ok(capability_manifest()?.content(kind))
     }
 
     /// Invoke one reader by manifest name. The result is one `Evidence` text item; every failure
@@ -158,8 +161,10 @@ impl ReaderRegistry {
         budget: Budget,
         cancel: &Cancel,
     ) -> Result<Evidence, ReaderFailure> {
-        let Some(reader) = self.reader(tool) else {
-            return Err(ReaderFailure::new(Issue::unsupported(tool)));
+        let reader = match self.reader(tool) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => return Err(ReaderFailure::new(Issue::unsupported(tool))),
+            Err(issue) => return Err(ReaderFailure::new(issue)),
         };
         self.invoke_reader(reader, tool, context, budget, cancel)
     }
@@ -357,34 +362,48 @@ impl ReaderRegistry {
         out
     }
 
-    /// The registry's capability view for a platform, used by the connector's status surface.
+    /// The registry's capability view for a platform, used by the connector's status surface. A
+    /// reader whose manifest or kind panics is left out rather than unwinding the caller.
     pub fn capabilities(&self, platform: ManifestPlatform) -> Result<CapabilityView, Issue> {
         let manifest = capability_manifest()?;
         let readers = self
             .readers
             .iter()
-            .map(|reader| {
-                let kind = reader.kind();
+            .filter_map(|reader| {
+                let tool = guarded("a reader", || reader.manifest()).ok()?.name;
+                let kind = guarded(&tool, || reader.kind()).ok()?;
                 let statuses = manifest
                     .openers(kind)
                     .iter()
                     .filter(|opener| opener.available_on(platform))
                     .map(|opener| opener.status)
                     .collect();
-                ReaderAvailability {
-                    tool: reader.manifest().name,
+                Some(ReaderAvailability {
+                    tool,
                     kind,
                     statuses,
-                }
+                })
             })
             .collect();
         Ok(CapabilityView { platform, readers })
     }
 
-    fn reader(&self, tool: &str) -> Option<&Arc<dyn Reader>> {
-        self.readers
-            .iter()
-            .find(|reader| reader.manifest().name == tool)
+    /// Find a reader by manifest name. The name comes from reader code, so the lookup is guarded:
+    /// an unrelated panicking manifest is skipped, and the failure is returned only when no
+    /// reader matched, so a healthy lookup is never broken by a neighbour.
+    fn reader(&self, tool: &str) -> Result<Option<&Arc<dyn Reader>>, Issue> {
+        let mut panic = None;
+        for reader in &self.readers {
+            match guarded("a reader", || reader.manifest()) {
+                Ok(manifest) if manifest.name == tool => return Ok(Some(reader)),
+                Ok(_) => {}
+                Err(issue) => panic = panic.or(Some(issue)),
+            }
+        }
+        match panic {
+            Some(issue) => Err(issue),
+            None => Ok(None),
+        }
     }
 }
 
@@ -624,6 +643,48 @@ mod tests {
             "{:?}",
             captured.issues
         );
+    }
+
+    #[test]
+    fn catalog_and_capabilities_skip_a_reader_whose_manifest_panics() {
+        let registry = ReaderRegistry::new(vec![
+            Arc::new(FakeReader {
+                panic_at: Some(PanicAt::Manifest),
+                ..FakeReader::new("broken_reader", ReaderKind::Pdf)
+            }),
+            Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf)),
+        ]);
+        let catalog = registry.catalog();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].name, "pdf_reader");
+        assert_eq!(registry.catalog_entries().len(), 1);
+        let view = registry.capabilities(ManifestPlatform::Windows).unwrap();
+        assert_eq!(view.readers.len(), 1);
+        assert_eq!(view.readers[0].tool, "pdf_reader");
+        // The healthy reader stays reachable even though an earlier manifest panicked.
+        assert!(
+            registry
+                .invoke(
+                    "pdf_reader",
+                    &context(),
+                    Budget::default(),
+                    &Cancel::default()
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_matches_nothing_surfaces_a_panicking_manifest_as_a_failure() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader {
+            panic_at: Some(PanicAt::Manifest),
+            ..FakeReader::new("broken_reader", ReaderKind::Pdf)
+        })]);
+        let failure = registry
+            .invoke("missing", &context(), Budget::default(), &Cancel::default())
+            .unwrap_err();
+        assert_eq!(failure.issue.kind, IssueKind::Failed);
+        assert!(registry.capability_for("missing").is_err());
     }
 
     #[test]
