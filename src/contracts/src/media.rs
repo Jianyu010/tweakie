@@ -27,7 +27,8 @@ pub enum MediaKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "where", rename_all = "kebab-case")]
 pub enum MediaLocation {
-    /// In-memory only; reclaimed by TTL or GC, gone when the process exits.
+    /// In-memory only and producer-relative: the bytes live in the process that stored them,
+    /// reclaimed by TTL, GC or budget eviction, gone when that process exits.
     Memory,
     /// A user-approved persistent artifact on the filesystem.
     Filesystem { path: PathBuf, content_hash: String },
@@ -74,8 +75,9 @@ pub struct MediaRef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EphemeralMediaDescriptor {
     pub media: MediaRef,
-    /// The MediaManager keeps this many bytes budgeted for ephemeral items; over-budget puts
-    /// return an issue, never an eviction of a leased item.
+    /// The MediaManager keeps this many bytes budgeted for ephemeral items. The default put
+    /// returns an issue over budget and never evicts a leased item; the manager may offer an
+    /// explicit eviction policy that reclaims expired or inactive items first.
     pub budget_bytes: Option<u64>,
 }
 

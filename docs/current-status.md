@@ -37,13 +37,18 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   landed ([ADR-0007](adr/0007-media-manager-sqlite-store.md), `Proposed`) with FTS5 search,
   verified legacy import, and erasure; memory ring (`LeaseId`/TTL) and blob files landed in #193.
   The content-addressed artifact store landed: SHA-256 objects with atomic writes and dedup,
-  a `media.sqlite3` v2 artifact index, and `gc` reconciliation/legacy import (#220). Ephemeral
-  budget eviction and cross-process frame transport (#221) remain a child issue; the transport
-  choice needs an owner-approved ADR.
+  a `media.sqlite3` v2 artifact index, and `gc` reconciliation/legacy import (#220). An opt-in
+  ephemeral budget eviction landed (`put_ephemeral_with`: expired, inactive-display frames,
+  other unleased frames, then oldest; live leases and each display's newest frame protected;
+  the default `put_ephemeral` still refuses without evicting), and the cross-process frame
+  transport direction — additive chunked fetch over the existing loopback IPC — is recorded in
+  [ADR-0008](adr/0008-loopback-media-fetch.md) (`Proposed`) with no platform code yet (#221).
+  The per-put policy is not yet wired through `probe::MediaPort`, which still calls the
+  refuse-only `put_ephemeral`; that port change is follow-up work.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
   confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
-- **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (protobuf + gRPC) and `Harness`
-  Context Engine.
+- **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (length-prefixed JSON)
+  and `Harness` Context Engine.
 - **Stream 6 (#210, #196, #197)**: `ThemeRouter`, `WorkerRouter`, `TweakieCore`, `ModelRouter`, and DAG
   `WorkflowEngine` with `tweaker` verification/rollback.
 

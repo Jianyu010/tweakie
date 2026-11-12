@@ -6,6 +6,7 @@ pub use crate::history::{
     HistoryEraseReport,
 };
 pub use crate::media::{
-    CapturePolicy, DEFAULT_EPHEMERAL_BUDGET_BYTES, DEFAULT_LEASE_TTL, GcReport, MAX_METADATA_INDEX,
+    CapturePolicy, DEFAULT_EPHEMERAL_BUDGET_BYTES, DEFAULT_LEASE_TTL, EphemeralEviction,
+    EphemeralPriority, EphemeralPutOptions, EphemeralPutReport, GcReport, MAX_METADATA_INDEX,
     MediaErase, MediaEraseReport, MediaManager, MetadataQuery,
 };
