@@ -47,13 +47,21 @@ pub fn extract(
         );
         let ttl = age.max(Duration::from_secs(60));
         // The recorder attaches a cursor crop only to the display under the cursor, and only
-        // where the platform can provide one. Without any crop we cannot tell which display is
-        // active, so no frame is marked inactive: guessing would tell the store to evict the
-        // display the user is looking at first.
+        // where the platform can provide one. The newest fresh crop is the latest observation of
+        // where the cursor is: a clip can retain crops from a display the user has since left.
+        // Without any crop we cannot tell which display is active, so no frame is marked
+        // inactive: guessing would tell the store to evict the display the user is looking at
+        // first.
         let active_display = clip
             .frames
             .iter()
-            .find_map(|frame| frame.cursor_crop.as_ref().map(|_| frame.display));
+            .filter(|frame| frame.cursor_crop.is_some())
+            .filter(|frame| {
+                now.duration_since(frame.at)
+                    .is_ok_and(|seen_for| seen_for <= age)
+            })
+            .max_by_key(|frame| frame.at)
+            .map(|frame| frame.display);
         for frame in &clip.frames {
             let fresh = now
                 .duration_since(frame.at)
@@ -331,6 +339,42 @@ mod tests {
                 display: Some(3),
                 priority: MediaPriority::InactiveDisplay
             }
+        );
+    }
+
+    #[test]
+    fn the_newest_cursor_crop_names_the_active_display() {
+        let media = FakeMedia::default();
+        let mut left = frame(t(1), 1);
+        left.display = 2;
+        left.cursor_crop = Some(contracts::CursorCrop {
+            jpeg: vec![1],
+            region: (0.5, 0.5, 0.1, 0.1),
+        });
+        let mut now_here = frame(t(2), 2);
+        now_here.display = 3;
+        now_here.cursor_crop = Some(contracts::CursorCrop {
+            jpeg: vec![2],
+            region: (0.5, 0.5, 0.1, 0.1),
+        });
+        let clip = AttentionClip {
+            frames: vec![left, now_here],
+            ..Default::default()
+        };
+
+        extract(&request(), &clip, &media, HighCost::Allowed, t(3));
+
+        let puts = media.puts.lock().unwrap();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(
+            puts[0].policy.priority,
+            MediaPriority::InactiveDisplay,
+            "the display the user left is reclaimable"
+        );
+        assert_eq!(
+            puts[1].policy.priority,
+            MediaPriority::Normal,
+            "the newest crop names the display the user is looking at"
         );
     }
 
