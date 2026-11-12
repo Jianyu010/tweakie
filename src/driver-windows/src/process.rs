@@ -17,7 +17,9 @@ use std::ptr;
 use driver::{
     CapturePolicy, DriverError, FocusedApp, ProcessIdentity, Result, RunningApp, WindowId,
 };
-use windows::Win32::Foundation::{CloseHandle, FALSE, FILETIME, HANDLE, HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, FALSE, FILETIME, HANDLE, HWND, LPARAM, RECT, TRUE,
+};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -30,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
     WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
 const FRAME_HOST: &str = "ApplicationFrameHost.exe";
 
@@ -317,24 +319,43 @@ pub(crate) fn exe_path(pid: u32) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-/// The process's creation stamp, for a live reader handle (#226). `None` when the pid names no
-/// process the caller may query; `started_at` stays `None` when the OS reports no creation time.
-pub(crate) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+/// The process's creation stamp, for a live reader handle (#226). `Ok(None)` means no process has
+/// this pid; an access or query failure is an `Os` error so validation reports `unverified`
+/// instead of telling the reader the (still running) app is gone. `started_at` stays `None` when
+/// the OS reports no creation time.
+pub(crate) fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
     // SAFETY: asks for query access to a pid; the returned handle is owned by `Handle`.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let handle = Handle(handle);
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => Handle(handle),
+        // The only "this pid has no process" answer OpenProcess gives.
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(os(
+                "process_identity",
+                format!("cannot open pid {pid}: {error}"),
+            ));
+        }
+    };
 
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     // SAFETY: the four out-pointers are valid for the duration of the call.
-    unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) }
+        .map_err(|error| {
+            os(
+                "process_identity",
+                format!("cannot read the times of pid {pid}: {error}"),
+            )
+        })?;
     let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
-    Some(ProcessIdentity {
+    Ok(Some(ProcessIdentity {
         pid,
         started_at: (ticks != 0).then_some(ticks),
-    })
+    }))
 }
 
 /// Whether the window still exists. Never touches the window beyond the existence check.
@@ -568,18 +589,18 @@ mod tests {
     #[test]
     fn process_identity_reads_the_current_process_creation_stamp() {
         let pid = std::process::id();
-        let identity = process_identity(pid).expect("the test's own process");
+        let identity = process_identity(pid)
+            .expect("the test's own process")
+            .expect("a live pid");
         assert_eq!(identity.pid, pid);
         assert!(identity.started_at.is_some(), "creation stamp");
         // A second read returns the same stamp, so reuse would be detected by inequality.
-        assert_eq!(process_identity(pid).unwrap(), identity);
+        assert_eq!(process_identity(pid).unwrap(), Some(identity));
     }
 
     #[test]
     fn an_absent_pid_and_a_zero_window_are_reported_as_gone() {
-        // 0 is never a valid pid; if the OS unexpectedly names it, the test would be flaky, not
-        // wrong, so it stays out of the acceptance path.
-        assert_eq!(process_identity(0), None);
+        assert_eq!(process_identity(0).unwrap(), None);
         assert!(!window_alive(WindowId(0)));
     }
 }

@@ -106,15 +106,17 @@ elapsed)` is the production path.
   `same-source`, `cross-source` or `unknown`. A page number from a live app plus text from the
   saved file is `cross-source`, not proof that they describe the same bytes.
 - Live content is `live` even when the buffer is dirty: what the reader took from the app is
-  current. Saved bytes cannot claim `live` without an `app-live` origin; the block downgrades
-  such a claim to `unknown`. The registry applies the title heuristic and attaches the context's
-  handle to an app-live report even when a reader forgets, so these rules do not depend on each
-  adapter remembering them.
+  current. A reader's raw `Live` or `Saved` claim without the evidence those words require (an
+  `app-live` origin for live, a recorded `source.saved: true` for saved) is downgraded to
+  `unknown`; only `stale` and `unknown` pass through without an opener flag. The registry applies
+  the title heuristic and attaches the context's handle to an app-live report even when a reader
+  forgets, so these rules do not depend on each adapter remembering them.
 - A live result emits `handle.live.*`. Before a later expand treats the cached content as
   current, it rechecks the handle: process exit, PID reuse (a different creation stamp for the
-  same pid) and window loss each make the handle invalid. A platform or driver that cannot
-  answer reports `unverified`; that is never treated as live. Dead handles carry an `Expired`
-  note, unverifiable ones a `Downgraded` note.
+  same pid) and window loss each make the handle invalid. Both creation stamps are required to
+  claim `live`; a missing stamp leaves PID reuse possible and is `unverified`. A platform or
+  driver that cannot answer is `unverified` too, and that is never treated as live. Dead handles
+  carry an `Expired` note, unverifiable ones a `Downgraded` note.
 - The check is available at the protocol layer; the live adapters (#234–#236) attach the handle
   when they produce live content. `context.expand` currently serves the session's evidence cache,
   so a live re-read is what calls `validate`; until then a stored live item is not refreshed.

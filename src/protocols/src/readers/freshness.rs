@@ -69,8 +69,8 @@ impl LiveHandle {
     /// Capture a handle for `app`. `None` without a pid: a display name is not a live target.
     ///
     /// The creation stamp is best effort. When the OS cannot report it, the handle still names
-    /// the pid and window; validation then catches exit and window loss but cannot prove a reused
-    /// pid, and reports `unverified` rather than claiming the handle is live.
+    /// the pid and window, but validation reports `unverified`: without both stamps a reused pid
+    /// cannot be ruled out, so the handle is never called live on pid existence alone.
     pub fn capture(driver: &dyn OsDriver, app: &FocusedApp) -> Option<Self> {
         let pid = app.pid?;
         let started_at = driver
@@ -101,6 +101,11 @@ impl LiveHandle {
         };
         if self.pid_reused(&identity) {
             return LiveState::PidReused;
+        }
+        // Without both creation stamps a reused pid cannot be ruled out. The pid existing is
+        // not enough to call the handle live, even when there is no window to check.
+        if self.process_started_at.is_none() || identity.started_at.is_none() {
+            return LiveState::Unverified;
         }
         let Some(window) = self.window else {
             return LiveState::Live;
@@ -160,7 +165,7 @@ impl LiveState {
             ),
             Self::Unverified => (
                 IssueKind::Downgraded,
-                "the live handle could not be verified on this platform",
+                "the live handle could not be verified; read the source again",
             ),
         };
         Some(Issue::new(kind, message))
@@ -286,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_without_a_creation_stamp_still_detects_exit_and_window_loss() {
+    fn a_handle_without_a_creation_stamp_is_unverified_but_a_missing_process_is_gone() {
         let driver = FakeDriver::default();
         let handle = LiveHandle {
             app_id: None,
@@ -298,10 +303,20 @@ mod tests {
             pid: 7,
             started_at: Some(999),
         }));
-        // A different stamp is not proof of reuse when the handle never had one.
-        assert_eq!(handle.validate(&driver), LiveState::Live);
+        // Without both stamps PID reuse cannot be ruled out, so the handle is not called live.
+        assert_eq!(handle.validate(&driver), LiveState::Unverified);
         *driver.identity.lock().unwrap() = Ok(None);
         assert_eq!(handle.validate(&driver), LiveState::ProcessGone);
+    }
+
+    #[test]
+    fn a_current_identity_without_a_stamp_is_unverified() {
+        let driver = FakeDriver::default();
+        *driver.identity.lock().unwrap() = Ok(Some(ProcessIdentity {
+            pid: 7,
+            started_at: None,
+        }));
+        assert_eq!(handle().validate(&driver), LiveState::Unverified);
     }
 
     #[test]

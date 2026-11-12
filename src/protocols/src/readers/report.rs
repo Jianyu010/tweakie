@@ -505,8 +505,9 @@ impl ReaderReport {
 
     /// The freshness the block reports. App-live content is always live (unsaved changes in a
     /// live buffer are current). Otherwise a recorded opener flag decides: saved bytes with
-    /// unsaved changes are `Stale`, and a file result that merely claims `Live` without an
-    /// app-live origin is downgraded to `Unknown` instead of being presented as current.
+    /// unsaved changes are `Stale`, and a result that merely claims `Live` or `Saved` without
+    /// the evidence those words require is downgraded to `Unknown` instead of being presented as
+    /// current. Only `Stale` and `Unknown` may pass through without an opener flag.
     fn resolved_freshness(&self) -> Freshness {
         let live = self.origin == ContentOrigin::AppLive;
         let from_file = matches!(
@@ -516,10 +517,10 @@ impl ReaderReport {
         match self.saved {
             Some(saved) => freshness_for(Some(saved), live, from_file),
             None if live => Freshness::Live,
-            // No opener evidence: a reader's raw "live" claim is not proof, but a cautious
-            // reader's explicit `Saved`, `Stale` or `Unknown` stands.
+            // No opener evidence: a raw `Live` or `Saved` claim has no basis, but a cautious
+            // reader's explicit `Stale` or `Unknown` stands.
             None => match self.freshness {
-                Freshness::Live => Freshness::Unknown,
+                Freshness::Live | Freshness::Saved => Freshness::Unknown,
                 other => other,
             },
         }
@@ -678,6 +679,7 @@ mod tests {
         .attention("selection", "the highlighted sentence")
         .freshness(Freshness::Saved)
         .origin(ContentOrigin::File)
+        .source_state(Some(true), "test-opener.Saved")
         .position_alignment(PositionAlignment::SameSource)
         .content_window("page three text", 16 * 1024)
     }
@@ -852,13 +854,38 @@ mod tests {
     }
 
     #[test]
-    fn dirty_state_lines_are_always_present_and_unknown_by_default() {
-        let text = report().render();
+    fn source_lines_are_always_present() {
+        let text = ReaderReport::new(ReaderKind::Audio, ReaderLocator::none()).render();
         assert!(text.contains("source.saved: unknown"), "{text}");
         assert!(text.contains("source.dirty_source: none"), "{text}");
-        // The explicit `freshness(Saved)` with no opener flag still says saved; it is a reader
-        // that knows the file was read, not a claim about a dirty editor.
+
+        let text = report().render();
+        assert!(
+            text.contains("source.saved: true"),
+            "a recorded opener flag is reported"
+        );
+        assert!(
+            text.contains("source.dirty_source: test-opener.Saved"),
+            "{text}"
+        );
         assert!(text.contains("content.freshness: saved"), "{text}");
+    }
+
+    #[test]
+    fn a_bare_saved_or_live_claim_without_evidence_is_unknown() {
+        // `Saved` means "the opener says the file matches"; without the opener flag that claim
+        // has no basis, exactly like `Live` without an app-live origin.
+        for freshness in [Freshness::Saved, Freshness::Live] {
+            let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+                .origin(ContentOrigin::File)
+                .freshness(freshness)
+                .render();
+            assert!(
+                text.contains("content.freshness: unknown"),
+                "{freshness:?}: {text}"
+            );
+            assert!(text.contains("source.saved: unknown"), "{text}");
+        }
     }
 
     #[test]

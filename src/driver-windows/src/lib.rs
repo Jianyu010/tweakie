@@ -93,7 +93,7 @@ impl OsDriver for WindowsDriver {
     // A reader's live handle is validated at expand time: the pid must still name the same
     // process (the creation stamp catches reuse) and the window must still exist (#226).
     fn process_identity(&self, pid: u32) -> Result<Option<ProcessIdentity>> {
-        Ok(process::process_identity(pid))
+        process::process_identity(pid)
     }
 
     fn window_exists(&self, window: WindowId) -> Result<bool> {
