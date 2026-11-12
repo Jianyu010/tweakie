@@ -560,6 +560,9 @@ pub struct UiNode {
     pub bounds: Option<Rect>,
     pub focused: bool,
     pub enabled: bool,
+    /// The walk stopped at a depth, node or time bound before this element's subtree was
+    /// complete. An untruncated tree has this `false` on every node.
+    pub truncated: bool,
     pub children: Vec<UiNode>,
 }
 

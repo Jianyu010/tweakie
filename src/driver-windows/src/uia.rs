@@ -679,6 +679,7 @@ impl Walk<'_> {
     fn node(&self, element: &IUIAutomationElement, depth: u32, remaining: &mut u32) -> UiNode {
         let mut node = node_from(element, self.display);
         if depth >= self.max_depth || *remaining == 0 || Instant::now() >= self.deadline {
+            node.truncated = true;
             return node;
         }
         // SAFETY: reads the element's direct children; no state is changed.
@@ -686,8 +687,13 @@ impl Walk<'_> {
             return node;
         };
         let count = unsafe { children.Length() }.unwrap_or(0);
-        for index in 0..children_to_scan(count, *remaining) {
+        let scan = children_to_scan(count, *remaining);
+        if count > scan {
+            node.truncated = true;
+        }
+        for index in 0..scan {
             if *remaining == 0 || Instant::now() >= self.deadline {
+                node.truncated = true;
                 break;
             }
             let Ok(child) = (unsafe { children.GetElement(index) }) else {
@@ -745,6 +751,7 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
         focused: unsafe { element.CurrentHasKeyboardFocus() }
             .is_ok_and(|focused| focused.as_bool()),
         enabled: unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool()),
+        truncated: false,
         children: Vec::new(),
     }
 }

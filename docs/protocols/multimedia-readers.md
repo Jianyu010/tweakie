@@ -182,7 +182,10 @@ the context title), `content.origin=app-live`, `content.freshness=live` and
 `content.position_alignment=same-source`; truncation lowers confidence. Windows reads through
 UIA and macOS through the Accessibility tree; a platform without either returns an unsupported
 issue. The read is bound to the context app's process id: a foreground change between context
-  capture and the tree read is refused rather than returning another app's text. The read is
+  capture and the tree read is refused rather than returning another app's text. A secure text
+  field's value is never read (macOS checks `AXSubrole` and fails closed when it cannot), an
+  empty tree is a `Downgraded` note rather than an empty live block, and a walk stopped by the
+  depth, node or time bound sets `content.truncated` and lowers confidence. The read is
   read-only and never focuses, scrolls or activates an element.
 
 A failed adapter is an issue, not a fatal error: the reader keeps what it has, adds

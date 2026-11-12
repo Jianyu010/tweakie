@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use common::Cancel;
 use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
-use driver::{OsDriver, UiTreeRequest};
+use driver::{OsDriver, UiNode, UiTreeRequest};
 
 use crate::readers::context::ReaderContext;
 use crate::readers::registry::{Reader, ReaderFailure};
@@ -111,7 +111,22 @@ impl Reader for AccessibleTextReader {
             ));
         }
 
-        let (text, truncated) = render_text(&tree);
+        let (text, rendered_truncated) = render_text(&tree);
+        // An empty tree is not a live window with nothing to say: the driver may have found no
+        // focused window at all. Publishing it would let a failed read look like a successful
+        // one, so it becomes a note instead (#240 review).
+        if text.trim().is_empty() {
+            return Err(ReaderFailure::spent(
+                Issue::new(
+                    IssueKind::Downgraded,
+                    format!("{SCREEN_TEXT_TOOL} found no accessible text"),
+                ),
+                spent(started),
+            ));
+        }
+        // The renderer reports its own character cap; the driver marks a walk stopped by the
+        // depth, node or time bound. Either one means this block is partial.
+        let truncated = rendered_truncated || tree_truncated(&tree);
         // The window name is the only locator this read has; the content itself is app-live.
         let window = tree
             .name
@@ -132,6 +147,7 @@ impl Reader for AccessibleTextReader {
             .origin(ContentOrigin::AppLive)
             .position_alignment(PositionAlignment::SameSource)
             .content_window(text, MAX_TEXT_CHARS)
+            .content_already_truncated(truncated)
             // A capped tree is partial: say so instead of presenting it as a complete read.
             .confidence(if truncated {
                 Confidence::Low
@@ -140,6 +156,11 @@ impl Reader for AccessibleTextReader {
             });
         Ok(report)
     }
+}
+
+/// Whether any node in the tree was cut by the driver's walk bounds.
+fn tree_truncated(node: &UiNode) -> bool {
+    node.truncated || node.children.iter().any(tree_truncated)
 }
 
 fn spent(started: Instant) -> Budget {
@@ -212,6 +233,32 @@ mod tests {
             .expect("a report");
         let text = report.render();
         assert!(text.contains("position.window: Untitled"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_tree_is_a_downgraded_note() {
+        let failure = reader(Ok(UiNode::default()))
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect_err("an empty read is not evidence");
+        assert_eq!(failure.issue.kind, IssueKind::Downgraded);
+        assert!(failure.issue.message.contains("no accessible text"));
+        assert!(failure.spent.time.is_some());
+    }
+
+    #[test]
+    fn a_truncated_walk_marks_the_block_and_lowers_confidence() {
+        let mut cut = tree();
+        cut.children[0].truncated = true;
+        let report = reader(Ok(cut))
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert!(report.render().contains("content.truncated: true"));
+        let evidence = report.into_evidence(EvidenceHandle("h".into()), Duration::ZERO);
+        assert_eq!(evidence.provenance.confidence, Confidence::Low);
+        let EvidenceContent::Text(text) = &evidence.content else {
+            panic!("expected text evidence");
+        };
+        assert!(text.contains("content.truncated: true"), "{text}");
     }
 
     #[test]

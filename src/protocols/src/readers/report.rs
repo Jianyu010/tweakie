@@ -409,6 +409,14 @@ impl ReaderReport {
         self
     }
 
+    /// Mark the window as partial even when `content_window` itself did not truncate it, for a
+    /// producer whose own renderer already stopped early (the accessibility tree's character,
+    /// node or time cap). It can only turn truncation on, never off (#240 review).
+    pub fn content_already_truncated(mut self, truncated: bool) -> Self {
+        self.content_truncated |= truncated;
+        self
+    }
+
     pub fn issue(mut self, issue: Issue) -> Self {
         self.issues.push(issue);
         self
@@ -821,6 +829,22 @@ mod tests {
         assert!(metadata.contains("content.included_chars: 4"));
         assert!(metadata.contains("content.truncated: true"));
         assert_eq!(content, "abc…");
+    }
+
+    #[test]
+    fn a_producer_can_report_its_own_early_stop() {
+        let text = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .content_window("rendered tree", 1024)
+            .content_already_truncated(true)
+            .render();
+        assert!(text.contains("content.truncated: true"), "{text}");
+
+        // It can only add truncation, never claim a cut window is complete.
+        let cut = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .content_window("abcdef", 4)
+            .content_already_truncated(false)
+            .render();
+        assert!(cut.contains("content.truncated: true"), "{cut}");
     }
 
     #[test]
