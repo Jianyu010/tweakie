@@ -95,8 +95,9 @@ elapsed)` is the production path.
   the window title (`*`, `●`, `•`, `[Modified]`, `[Unsaved]`, `已修改`, `未保存`). A marker
   upgrades a file-backed result to `stale` and records `source.dirty_source=title-marker`. An
   absent marker is not proof of a match, so a clean title stays `unknown`; the title is only a
-  hint, never a live read. A marker on a report that reads no file is ignored (media titles
-  routinely contain `•`).
+  hint, never a live read. The heuristic applies to PDF, web and document readers; audio/video
+  titles routinely contain `•` and are always ignored, and an unsaved document keeps its marker
+  in `source.saved` even though app-live content stays `live`.
 - An app-created unsaved document has `locator.type=unsaved` and no path. Its content and
   position can only come from a live channel; a reader must not invent a file path for it.
 - `content.origin` is `app-live`, `file` or `file-locator`; `content.position_alignment` is

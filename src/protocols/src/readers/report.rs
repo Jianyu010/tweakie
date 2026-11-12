@@ -361,8 +361,9 @@ impl ReaderReport {
 
     /// Apply the window-title heuristic when the opener has no better dirty state: a common
     /// unsaved marker makes a file-backed result `Stale` and adds [`STALE_NOTE`]. A clean title
-    /// changes nothing, because an absent marker is not proof that the file matches. A marker on
-    /// a report that reads no file is ignored at render time (media titles often contain `•`).
+    /// changes nothing, because an absent marker is not proof that the file matches. The heuristic
+    /// is ignored for audio/video readers, whose titles routinely contain `•`; a marker on an
+    /// unsaved document is kept even though its live content stays `Live`.
     pub fn source_title(mut self, title: Option<&str>) -> Self {
         if self.saved.is_none() && title.and_then(dirty_marker).is_some() {
             self.saved = Some(false);
@@ -501,8 +502,9 @@ impl ReaderReport {
         out
     }
 
-    /// Whether this report reads a file (or names one) and so can have an opener dirty state.
-    /// Audio/video transport titles routinely contain `•`; the marker is not evidence of a file.
+    /// Whether this report reads a file (or names one), so an opener's dirty flag makes saved
+    /// bytes stale. Both the saved line and the freshness line use this, so they cannot disagree
+    /// about whether a dirty flag applies (#226 review).
     fn is_file_backed(&self) -> bool {
         self.locator.kind == LocatorKind::File
             || matches!(
@@ -511,10 +513,20 @@ impl ReaderReport {
             )
     }
 
-    /// The saved flag the block reports. A title marker is only meaningful for file-backed
-    /// content; anything else keeps the opener flag as recorded (or `None`).
+    /// Whether a window-title marker can mean "unsaved changes" for this reader. Media titles
+    /// routinely contain `•`, so audio/video readers are excluded; PDF, web and document titles
+    /// are editor titles, including an unsaved document's (`draft * - Writer`).
+    fn title_marker_applies(&self) -> bool {
+        matches!(
+            self.kind,
+            ReaderKind::Pdf | ReaderKind::WebPage | ReaderKind::Document
+        )
+    }
+
+    /// The saved flag the block reports. A title marker is only meaningful for document-like
+    /// readers; anything else keeps the opener flag as recorded (or `None`).
     fn resolved_saved(&self) -> Option<bool> {
-        if self.dirty_source.as_deref() == Some("title-marker") && !self.is_file_backed() {
+        if self.dirty_source.as_deref() == Some("title-marker") && !self.title_marker_applies() {
             None
         } else {
             self.saved
@@ -522,7 +534,7 @@ impl ReaderReport {
     }
 
     fn resolved_dirty_source(&self) -> &str {
-        if self.dirty_source.as_deref() == Some("title-marker") && !self.is_file_backed() {
+        if self.dirty_source.as_deref() == Some("title-marker") && !self.title_marker_applies() {
             "none"
         } else {
             self.dirty_source.as_deref().unwrap_or("none")
@@ -536,10 +548,7 @@ impl ReaderReport {
     /// current. Only `Stale` and `Unknown` may pass through without an opener flag.
     fn resolved_freshness(&self) -> Freshness {
         let live = self.origin == ContentOrigin::AppLive;
-        let from_file = matches!(
-            self.origin,
-            ContentOrigin::File | ContentOrigin::FileLocator
-        );
+        let from_file = self.is_file_backed();
         match self.resolved_saved() {
             Some(saved) => freshness_for(Some(saved), live, from_file),
             None if live => Freshness::Live,
@@ -1038,6 +1047,49 @@ mod tests {
         assert!(text.contains("source.dirty_source: none"), "{text}");
         assert!(text.contains("content.freshness: unknown"), "{text}");
         assert!(!text.contains(STALE_NOTE), "{text}");
+    }
+
+    #[test]
+    fn a_title_marker_on_file_backed_media_is_ignored() {
+        // A local media reader names a file, but a player title is not a document title.
+        let text = ReaderReport::new(ReaderKind::Audio, ReaderLocator::file("/music/song.mp3"))
+            .origin(ContentOrigin::File)
+            .source_title(Some("Song • Artist"))
+            .render();
+        assert!(text.contains("source.saved: unknown"), "{text}");
+        assert!(text.contains("source.dirty_source: none"), "{text}");
+        assert!(text.contains("content.freshness: unknown"), "{text}");
+        assert!(!text.contains(STALE_NOTE), "{text}");
+    }
+
+    #[test]
+    fn a_title_marker_on_an_unsaved_live_document_is_kept() {
+        let text = ReaderReport::new(ReaderKind::Document, ReaderLocator::unsaved("draft"))
+            .origin(ContentOrigin::AppLive)
+            .source_title(Some("draft * - Writer"))
+            .render();
+        assert!(text.contains("source.saved: false"), "{text}");
+        assert!(text.contains("source.dirty_source: title-marker"), "{text}");
+        assert!(text.contains("content.freshness: live"), "{text}");
+    }
+
+    #[test]
+    fn a_named_file_is_stale_even_when_the_origin_was_not_set() {
+        // The saved line and the freshness line must use the same file-backed notion.
+        let opener = ReaderReport::new(ReaderKind::Document, ReaderLocator::file("/tmp/a.docx"))
+            .source_state(Some(false), "office-com.Saved")
+            .render();
+        assert!(opener.contains("content.origin: none"), "{opener}");
+        assert!(opener.contains("source.saved: false"), "{opener}");
+        assert!(opener.contains("content.freshness: stale"), "{opener}");
+        assert_eq!(opener.matches(STALE_NOTE).count(), 1, "{opener}");
+
+        let marker = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+            .source_title(Some("paper.pdf *"))
+            .render();
+        assert!(marker.contains("content.origin: none"), "{marker}");
+        assert!(marker.contains("content.freshness: stale"), "{marker}");
+        assert_eq!(marker.matches(STALE_NOTE).count(), 1, "{marker}");
     }
 
     #[test]
