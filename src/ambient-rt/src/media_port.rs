@@ -418,12 +418,15 @@ mod tests {
         assert_eq!(range.bytes, b"cde");
         assert_eq!(range.total_len, 6);
 
+        let (none, issues) = port.read_ephemeral(&media.id, 7, 3, T0);
+        assert!(none.is_none(), "an offset past the end is refused");
+        assert!(
+            issues.iter().any(|issue| issue.kind == IssueKind::Failed),
+            "a live item's bad offset is a range error, not expiry: {issues:?}"
+        );
+
         let (none, issues) = port.read_ephemeral(&media.id, 0, 3, T0 + Duration::from_secs(61));
         assert!(none.is_none());
-        assert!(issues.iter().any(|issue| issue.kind == IssueKind::Expired));
-
-        let (none, issues) = port.read_ephemeral(&media.id, 7, 3, T0 + Duration::from_secs(61));
-        assert!(none.is_none(), "an offset past the end is refused");
         assert!(issues.iter().any(|issue| issue.kind == IssueKind::Expired));
 
         std::fs::remove_dir_all(dir).ok();

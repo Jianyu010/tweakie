@@ -1,6 +1,6 @@
 # ADR-0008: A chunked media fetch over the Probe loopback IPC
 
-- Status: Accepted (2026-11-12, #242)
+- Status: Accepted (2026-11-12 by the repository owner, recorded in #242)
 - Date: 2026-11-12
 
 ## Context

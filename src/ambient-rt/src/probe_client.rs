@@ -14,12 +14,41 @@ use contracts::{
 use media_manager::api::{EphemeralEviction, EphemeralPriority, EphemeralPutOptions, MediaManager};
 use probe::api::{MAX_MEDIA_CHUNK_BYTES, read_frame, write_frame};
 
+/// How long to wait for the Probe to accept a fetch connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one frame read or write may block. A Probe frozen in native code is exactly the
+/// failure the process split exists for; the fetch must degrade, not wedge its caller.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest item a fetch may reassemble. The Probe's own ephemeral budget is 256 MiB, so a
+/// larger item cannot be a legitimate fetch and must not drive unbounded allocation here.
+const MAX_MEDIA_ITEM_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct LinkLimits {
+    connect: Duration,
+    io: Duration,
+}
+
+const LINK_LIMITS: LinkLimits = LinkLimits {
+    connect: CONNECT_TIMEOUT,
+    io: IO_TIMEOUT,
+};
+
 /// Reads one ephemeral item by fetching consecutive chunks and reassembling them. `None` on
-/// failure, with the reason; a truncated or stalled transfer is a failure rather than partial
-/// bytes. The connection is dropped at EOF, which releases the Probe's lease. A Probe that does
-/// not advertise `media_fetch` is sent no fetch request at all.
+/// failure, with the reason; a truncated, stalled or oversized transfer is a failure rather than
+/// partial bytes. The connection is dropped at EOF, which releases the Probe's lease. A Probe
+/// that does not advertise `media_fetch` is sent no fetch request at all.
 pub fn fetch_media(addr: SocketAddr, token: &str, id: &MediaId) -> (Option<Vec<u8>>, Vec<Issue>) {
-    let stream = match TcpStream::connect(addr) {
+    fetch_media_with(addr, token, id, LINK_LIMITS)
+}
+
+fn fetch_media_with(
+    addr: SocketAddr,
+    token: &str,
+    id: &MediaId,
+    limits: LinkLimits,
+) -> (Option<Vec<u8>>, Vec<Issue>) {
+    let stream = match TcpStream::connect_timeout(&addr, limits.connect) {
         Ok(stream) => stream,
         Err(error) => {
             return (
@@ -28,6 +57,15 @@ pub fn fetch_media(addr: SocketAddr, token: &str, id: &MediaId) -> (Option<Vec<u
             );
         }
     };
+    if let Err(error) = stream
+        .set_read_timeout(Some(limits.io))
+        .and_then(|()| stream.set_write_timeout(Some(limits.io)))
+    {
+        return (
+            None,
+            vec![failed(format!("cannot bound the Probe link: {error}"))],
+        );
+    }
     let writer = match stream.try_clone() {
         Ok(writer) => Arc::new(Mutex::new(writer)),
         Err(error) => {
@@ -43,6 +81,7 @@ pub fn fetch_media(addr: SocketAddr, token: &str, id: &MediaId) -> (Option<Vec<u
         Err(issues) => return (None, issues),
     };
     let mut assembled = Vec::new();
+    let mut total_len: Option<u64> = None;
     loop {
         let offset = assembled.len() as u64;
         let request_id = format!("fetch-{offset}");
@@ -88,9 +127,38 @@ pub fn fetch_media(addr: SocketAddr, token: &str, id: &MediaId) -> (Option<Vec<u
                 )],
             );
         }
+        // The first chunk fixes the item's length; every later chunk must agree, and no chunk may
+        // push the reassembly past it or past a sane ceiling. A peer cannot grow this Vec without
+        // bound or keep the loop spinning for an endless item.
+        let expected = match total_len {
+            Some(expected) if expected != chunk.total_len => {
+                return (
+                    None,
+                    vec![failed("the Probe changed the item's length mid-fetch")],
+                );
+            }
+            Some(expected) => expected,
+            None if chunk.total_len > MAX_MEDIA_ITEM_BYTES => {
+                return (
+                    None,
+                    vec![failed("the Probe announced an oversized media item")],
+                );
+            }
+            None => {
+                total_len = Some(chunk.total_len);
+                chunk.total_len
+            }
+        };
+        let next = offset.saturating_add(chunk.bytes.len() as u64);
+        if next > expected {
+            return (
+                None,
+                vec![failed("the Probe sent more bytes than the item's length")],
+            );
+        }
         assembled.extend_from_slice(&chunk.bytes);
         if chunk.eof {
-            if chunk.total_len != assembled.len() as u64 {
+            if expected != assembled.len() as u64 {
                 return (
                     None,
                     vec![failed(
@@ -205,7 +273,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use contracts::{
-        Capabilities, CaptureKind, GetCapabilitiesRequest, LeaseId, ObserveRequest,
+        Capabilities, CaptureKind, GetCapabilitiesRequest, LeaseId, MediaChunk, ObserveRequest,
         ObserveResponse, PROTOCOL_VERSION,
     };
     use probe::api::{HighCost, MediaRead, ProbeDaemon, ProbeService};
@@ -485,6 +553,89 @@ mod tests {
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_frozen_probe_times_out_instead_of_blocking_the_caller() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            // Accept and never answer, the shape of a Probe wedged in native capture.
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+
+        let started = std::time::Instant::now();
+        let (bytes, issues) = fetch_media_with(
+            addr,
+            "token",
+            &"m-1".to_owned(),
+            LinkLimits {
+                connect: Duration::from_millis(500),
+                io: Duration::from_millis(100),
+            },
+        );
+        assert!(bytes.is_none());
+        assert!(
+            issues.iter().any(|issue| issue.kind == IssueKind::Failed),
+            "{issues:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the fetch returned instead of waiting for the peer"
+        );
+    }
+
+    #[test]
+    fn an_oversized_announcement_is_refused_before_allocating_it() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = stream.try_clone().unwrap();
+            let writer = Arc::new(Mutex::new(stream));
+            let Ok(Some(ProbeMessage::GetCapabilities(request))) = read_frame(&mut reader) else {
+                return;
+            };
+            write_frame(
+                &writer,
+                &ProbeMessage::Capabilities(Capabilities {
+                    request_id: request.request_id,
+                    protocol_version: PROTOCOL_VERSION,
+                    captures: vec![],
+                    max_video_duration_secs: 0,
+                    max_screenshot_age_mins: 0,
+                    media_fetch: true,
+                    max_media_chunk_bytes: 1024,
+                    issues: vec![],
+                }),
+            )
+            .unwrap();
+            let _ = read_frame(&mut reader);
+            write_frame(
+                &writer,
+                &ProbeMessage::MediaChunk(MediaChunk {
+                    request_id: "fetch-0".into(),
+                    media_id: "m-1".into(),
+                    offset: 0,
+                    bytes: vec![1; 10],
+                    total_len: u64::MAX,
+                    eof: false,
+                    issues: vec![],
+                }),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+        });
+
+        let (bytes, issues) = fetch_media(addr, "token", &"m-1".to_owned());
+        assert!(bytes.is_none());
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Failed && issue.message.contains("oversized")),
+            "{issues:?}"
+        );
     }
 
     #[test]

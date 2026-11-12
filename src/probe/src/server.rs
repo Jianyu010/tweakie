@@ -36,6 +36,20 @@ fn chunk_without_bytes(request: &FetchMediaRequest, issue: Issue) -> ProbeMessag
     })
 }
 
+/// A fetch response that carries no bytes and ends the transfer, keeping the store's issue kinds:
+/// a wrong-range request is a `Failed`, not an expired item.
+fn chunk_with_issues(request: &FetchMediaRequest, issues: Vec<Issue>) -> ProbeMessage {
+    ProbeMessage::MediaChunk(MediaChunk {
+        request_id: request.request_id.clone(),
+        media_id: request.media_id.clone(),
+        offset: request.offset,
+        bytes: Vec::new(),
+        total_len: 0,
+        eof: true,
+        issues,
+    })
+}
+
 /// An unknown or expired item is always `Expired`, even when the store reported a plainer
 /// failure; the caller cannot distinguish "never existed" from "already reclaimed".
 fn expired_chunk(request: &FetchMediaRequest, issues: Vec<Issue>) -> ProbeMessage {
@@ -53,15 +67,7 @@ fn expired_chunk(request: &FetchMediaRequest, issues: Vec<Issue>) -> ProbeMessag
             })
             .collect()
     };
-    ProbeMessage::MediaChunk(MediaChunk {
-        request_id: request.request_id.clone(),
-        media_id: request.media_id.clone(),
-        offset: request.offset,
-        bytes: Vec::new(),
-        total_len: 0,
-        eof: true,
-        issues,
-    })
+    chunk_with_issues(request, issues)
 }
 
 /// Compare the per-launch token without an early exit on the first differing byte.
@@ -548,7 +554,17 @@ impl<S: ProbeService> ProbeDaemon<S> {
         let Some(read) = read else {
             leases.remove(&request.media_id);
             let _ = self.service.release_media(&lease);
-            return write_frame(writer, &expired_chunk(&request, issues));
+            // Keep the store's own diagnosis: an out-of-range request is `Failed`, not an expired
+            // item, so the consumer does not mistake its own offset bug for normal TTL loss.
+            let issues = if issues.is_empty() {
+                vec![Issue::new(
+                    IssueKind::Failed,
+                    "the store could not read the requested range",
+                )]
+            } else {
+                issues
+            };
+            return write_frame(writer, &chunk_with_issues(&request, issues));
         };
         let eof = request.offset.saturating_add(read.bytes.len() as u64) >= read.total_len;
         if eof {
@@ -1233,6 +1249,24 @@ mod tests {
                 .any(|issue| issue.kind == IssueKind::Expired),
             "{:?}",
             second.issues
+        );
+        assert_eq!(service.held_leases(), 0, "the failed chunk released it");
+    }
+
+    #[test]
+    fn a_wrong_range_keeps_its_failed_kind_instead_of_looking_expired() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        service.store_media("m-1", b"pixels");
+        let addr = start_fetch(service.clone(), "secret", 1024);
+
+        let chunk = fetch_chunk(addr, "secret", "m-1", 99, 1024);
+        assert!(chunk.bytes.is_empty());
+        assert!(chunk.eof);
+        assert_eq!(
+            chunk.issues.first().map(|issue| issue.kind),
+            Some(IssueKind::Failed),
+            "{:?}",
+            chunk.issues
         );
         assert_eq!(service.held_leases(), 0, "the failed chunk released it");
     }
