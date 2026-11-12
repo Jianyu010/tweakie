@@ -656,7 +656,7 @@ fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest, window: isize) ->
         max_depth,
         deadline: Instant::now() + UI_TREE_WALK_BUDGET,
     };
-    let mut remaining = max_nodes.saturating_sub(1);
+    let mut remaining = max_nodes;
     Ok(walk.node(&root, 0, &mut remaining))
 }
 
@@ -678,8 +678,14 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn node(&self, element: &IUIAutomationElement, depth: u32, remaining: &mut u32) -> UiNode {
         let mut node = node_from(element, self.display);
-        if depth >= self.max_depth || *remaining == 0 || Instant::now() >= self.deadline {
+        if *remaining == 0 || Instant::now() >= self.deadline {
             node.truncated = true;
+            return node;
+        }
+        // This node owns one unit of the budget; only a child left unread is a cut.
+        *remaining -= 1;
+        if depth >= self.max_depth {
+            node.truncated = self.has_children(element);
             return node;
         }
         // SAFETY: reads the element's direct children; no state is changed.
@@ -703,10 +709,17 @@ impl Walk<'_> {
             if unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
                 continue;
             }
-            *remaining -= 1;
             node.children.push(self.node(&child, depth + 1, remaining));
         }
         node
+    }
+
+    /// Whether the element has at least one child. Read only at the depth bound, where the
+    /// children are not walked: a leaf there is a complete read, a parent is a cut (#240 review).
+    fn has_children(&self, element: &IUIAutomationElement) -> bool {
+        // SAFETY: reads the element's direct children; no state is changed.
+        unsafe { element.FindAll(TreeScope_Children, self.condition) }
+            .is_ok_and(|children| unsafe { children.Length() }.unwrap_or(0) > 0)
     }
 }
 

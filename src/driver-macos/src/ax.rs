@@ -221,8 +221,13 @@ pub fn ui_tree(pid: u32, request: UiTreeRequest) -> Result<UiNode> {
         max_nodes: request.max_nodes,
         nodes: 0,
         deadline: Instant::now() + WALK_BUDGET,
+        truncated: false,
     };
-    Ok(read_node(&root, 0, display, &mut walk))
+    let mut tree = read_node(&root, 0, display, &mut walk);
+    // A stop recorded by the walk is visible on the root even when the node that tripped it
+    // was dropped before it could carry the flag (#240 review).
+    tree.truncated |= walk.truncated;
+    Ok(tree)
 }
 
 struct Walk {
@@ -230,6 +235,9 @@ struct Walk {
     max_nodes: u32,
     nodes: u32,
     deadline: Instant,
+    /// Set when a budget check dropped an element, including between a parent's check and its
+    /// recursion. The root carries the result so no cut disappears with a dropped node.
+    truncated: bool,
 }
 
 impl Walk {
@@ -247,6 +255,7 @@ fn read_node(
     walk: &mut Walk,
 ) -> UiNode {
     if walk.exhausted() {
+        walk.truncated = true;
         return UiNode::default();
     }
     walk.nodes += 1;
@@ -311,6 +320,7 @@ fn read_node(
             // the rest of the walk.
             for index in 0..children.count() {
                 if walk.exhausted() {
+                    walk.truncated = true;
                     node.truncated = true;
                     break;
                 }
@@ -329,8 +339,9 @@ fn read_node(
                     .push(read_node(&child, depth + 1, display, walk));
             }
         }
-    } else {
-        // The depth bound stopped the walk before this element's subtree was read.
+    } else if children(element).is_some_and(|children| children.count() > 0) {
+        // The depth bound stopped the walk before a real subtree was read. A leaf at the
+        // boundary is complete, so it is not marked (#240 review).
         node.truncated = true;
     }
     node
