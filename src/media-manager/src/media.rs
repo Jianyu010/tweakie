@@ -89,8 +89,8 @@ pub struct EphemeralPutOptions {
     /// Per-put budget override; `None` uses the manager's budget.
     pub budget_bytes: Option<u64>,
     pub eviction: EphemeralEviction,
-    /// The display the item shows. Each display's newest unexpired item is protected from
-    /// evictions made for another display.
+    /// The display the item shows. Each display's newest unexpired frame (a `Frame` or
+    /// `Screenshot`) is protected from evictions made for another display.
     pub display: Option<u64>,
     pub priority: EphemeralPriority,
 }
@@ -423,7 +423,7 @@ impl MediaManager {
     /// Stores bytes in memory under an explicit policy. An evicting put reclaims, in order,
     /// expired items, then frames of inactive displays, then other unleased frames, then the
     /// oldest item — never a live-leased item, a pinned one, or a display's newest unexpired
-    /// item (unless the newcomer belongs to that display). If the newcomer still cannot fit,
+    /// frame (unless the newcomer belongs to that display). If the newcomer still cannot fit,
     /// the put is refused and **nothing** is evicted. `now` is the clock used for TTL expiry
     /// and lease liveness; pass the same clock to `gc`. Ephemeral bytes never reach disk.
     pub fn put_ephemeral_with(
@@ -503,14 +503,16 @@ impl MediaManager {
 
     /// Items a put may reclaim, in eviction order, with their sizes: expired first, then
     /// inactive-display items, then frames, then the rest, oldest first. Live-leased items,
-    /// pinned items and each display's newest unexpired item are excluded.
+    /// pinned items and each display's newest unexpired frame are excluded.
     fn reclaimable(&self, now: SystemTime, incoming_display: Option<u64>) -> Vec<Reclaimable> {
+        // Protection is per display's newest *frame*: a newer crop or clip on the same
+        // display must not shield itself while the frame it belongs to stays evictable.
         let mut newest: HashMap<u64, (u64, &MediaId)> = HashMap::new();
         for (id, item) in &self.ephemeral {
             let Some(display) = item.display else {
                 continue;
             };
-            if is_expired(item, now) {
+            if is_expired(item, now) || !is_frame_kind(item.media.kind) {
                 continue;
             }
             let newer = newest.get(&display).is_none_or(|(seq, _)| item.seq > *seq);
@@ -2501,6 +2503,58 @@ mod tests {
         assert!(report.evicted.is_empty());
         assert_eq!(report.issues[0].kind, IssueKind::OverBudget);
         assert!(manager.get_ephemeral(&kept.id).is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn only_a_displays_newest_frame_is_protected_not_a_newer_other_item() {
+        let (mut manager, dir) = open();
+        let frame = manager
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaa",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+        // A newer non-frame item on the same display must not shield itself while the
+        // display's newest frame stays evictable.
+        let crop = manager
+            .put_ephemeral_with(
+                MediaKind::CursorCrop,
+                b"bbbb",
+                ttl(T0, 30),
+                T0,
+                EphemeralPutOptions {
+                    display: Some(1),
+                    ..evicting(10)
+                },
+            )
+            .media
+            .unwrap();
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"cccccc",
+            ttl(T0, 30),
+            T0,
+            EphemeralPutOptions {
+                display: Some(2),
+                ..evicting(10)
+            },
+        );
+
+        assert!(report.issues.is_empty());
+        assert_eq!(report.evicted, vec![crop.id]);
+        assert!(
+            manager.get_ephemeral(&frame.id).is_some(),
+            "display 1 keeps its newest frame, not merely its newest item"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

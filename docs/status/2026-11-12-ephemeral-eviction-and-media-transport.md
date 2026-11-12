@@ -9,4 +9,7 @@
   designed as an additive chunked fetch over the existing loopback TCP IPC (leases, bounded
   base64 chunks, a capability flag and a per-launch bearer token), recorded in
   [ADR-0008](../adr/0008-loopback-media-fetch.md), still `Proposed`; no protocol or shared-memory
-  code landed. Refs #207, closes #221.
+  code landed. Wiring display identity and priority through `probe::MediaPort` — the only
+  production ephemeral writer, which still takes kind/bytes/TTL and calls the refuse-only
+  `put_ephemeral` — is deliberate follow-up work, so production puts keep today's behavior
+  until that port changes. Refs #207, closes #221.
