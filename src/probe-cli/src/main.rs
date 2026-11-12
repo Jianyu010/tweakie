@@ -457,13 +457,13 @@ fn media_base() -> PathBuf {
 fn media_base_from(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     #[cfg(windows)]
     {
-        if let Some(root) = env("APPDATA") {
+        if let Some(root) = env("APPDATA").filter(|value| !value.is_empty()) {
             return PathBuf::from(root).join("app.tweakie").join("probe");
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = env("HOME") {
+        if let Some(home) = env("HOME").filter(|value| !value.is_empty()) {
             return PathBuf::from(home).join("Library/Application Support/app.tweakie/probe");
         }
     }
@@ -679,12 +679,32 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn daemon_media_base_ignores_an_empty_appdata() {
+        assert_eq!(
+            media_base_from(env_from(&[("APPDATA", "")])),
+            std::env::temp_dir().join("tweakie-probe"),
+            "an empty APPDATA must not produce a relative base"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn daemon_media_base_uses_application_support() {
         assert_eq!(
             media_base_from(env_from(&[("HOME", "/Users/me")])),
             PathBuf::from("/Users/me/Library/Application Support/app.tweakie/probe")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn daemon_media_base_ignores_an_empty_home() {
+        assert_eq!(
+            media_base_from(env_from(&[("HOME", "")])),
+            std::env::temp_dir().join("tweakie-probe"),
+            "an empty HOME must not produce a relative base"
         );
     }
 

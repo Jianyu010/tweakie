@@ -45,8 +45,9 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   [ADR-0008](adr/0008-loopback-media-fetch.md) (`Proposed`) with no platform code yet (#221).
   The policy now reaches production writers (#243): `probe::MediaPort::put_ephemeral_with`
   carries the frame's display and priority (the cursor display is `Normal`, other displays
-  `InactiveDisplay`) and the extraction clock, the legacy `put_ephemeral` keeps the refuse-only
-  default, the Probe daemon writes through a `MediaManager`-backed port with a 256 MiB budget,
+  `InactiveDisplay`; with no cursor crop no display is marked inactive) and the extraction
+  clock, the legacy `put_ephemeral` keeps the refuse-only default, the Probe daemon writes
+  through a `MediaManager`-backed port with a 256 MiB budget,
   and the desktop app constructs its own `MediaManager`; cross-process frame fetch remains
   #242/ADR-0008.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,

@@ -46,6 +46,14 @@ pub fn extract(
             ) * 60,
         );
         let ttl = age.max(Duration::from_secs(60));
+        // The recorder attaches a cursor crop only to the display under the cursor, and only
+        // where the platform can provide one. Without any crop we cannot tell which display is
+        // active, so no frame is marked inactive: guessing would tell the store to evict the
+        // display the user is looking at first.
+        let active_display = clip
+            .frames
+            .iter()
+            .find_map(|frame| frame.cursor_crop.as_ref().map(|_| frame.display));
         for frame in &clip.frames {
             let fresh = now
                 .duration_since(frame.at)
@@ -60,9 +68,7 @@ pub fn extract(
                 now,
                 MediaPutPolicy {
                     display: Some(frame.display),
-                    // The recorder attaches a cursor crop only to the display under the
-                    // cursor, so this frame is the one the user is looking at.
-                    priority: if frame.cursor_crop.is_some() {
+                    priority: if active_display == Some(frame.display) || active_display.is_none() {
                         MediaPriority::Normal
                     } else {
                         MediaPriority::InactiveDisplay
@@ -325,6 +331,29 @@ mod tests {
                 display: Some(3),
                 priority: MediaPriority::InactiveDisplay
             }
+        );
+    }
+
+    #[test]
+    fn without_cursor_information_no_display_is_marked_inactive() {
+        let media = FakeMedia::default();
+        let mut first = frame(t(1), 1);
+        first.display = 2;
+        let mut second = frame(t(2), 2);
+        second.display = 3;
+        let clip = AttentionClip {
+            frames: vec![first, second],
+            ..Default::default()
+        };
+
+        extract(&request(), &clip, &media, HighCost::Allowed, t(3));
+
+        let puts = media.puts.lock().unwrap();
+        assert_eq!(puts.len(), 2);
+        assert!(
+            puts.iter()
+                .all(|put| put.policy.priority == MediaPriority::Normal),
+            "with no cursor crop the active display is unknown, so none is marked inactive"
         );
     }
 
