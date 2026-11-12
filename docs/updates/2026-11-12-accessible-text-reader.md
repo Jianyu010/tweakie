@@ -6,8 +6,11 @@
   `content.position_alignment=same-source`; a truncated walk lowers confidence. It is a
   fallback reader: `ReaderRegistry::capture` runs specific readers first and offers it only when
   none produced evidence, recording one `Downgraded` note per skipped fallback otherwise. The
-  capability manifest gains three `any` opener rows (Windows UIA and macOS AX as `expected`,
-  Linux as `unsupported`), taking the seed to 46 openers. The macOS driver now implements
+  read carries the context app's pid and both drivers refuse a different foreground process
+  instead of returning another app's tree in between. The capability manifest gains three `any`
+  opener rows (Windows UIA and macOS AX as `expected`, Linux as `unsupported`), taking the seed
+  to 46 openers; a deliberate unsupported row stays visible on the platform it refuses instead
+  of being filtered out of the capability view. The macOS driver now implements
   `ui_tree` over AX under the Accessibility permission and the default-deny capture policy; the
   walk sets a short messaging timeout per element and never changes focus or user state. Windows
   evidence is local; macOS is compile-checked and awaits CI evidence; Linux stays compile/test

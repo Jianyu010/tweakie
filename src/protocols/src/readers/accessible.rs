@@ -77,9 +77,27 @@ impl Reader for AccessibleTextReader {
         cancel: &Cancel,
     ) -> Result<ReaderReport, ReaderFailure> {
         let started = Instant::now();
+        // The driver reads the frontmost window, so name the app this read belongs to: the
+        // context was sampled before the read, and a focus change in between must not return
+        // another app's text under this app's id (#240 review).
+        let Some(pid) = context.app.as_ref().and_then(|app| app.pid) else {
+            return Err(ReaderFailure::spent(
+                Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "{SCREEN_TEXT_TOOL} skipped: the focused app has no process id, so the \
+                         read cannot be bound"
+                    ),
+                ),
+                spent(started),
+            ));
+        };
         // One blocking driver call; the registry checks the budget and cancel before and after.
         // A platform without a tree returns `Unsupported`, which becomes a reader issue.
-        let tree = match self.driver.ui_tree(&UiTreeRequest::default()) {
+        let tree = match self.driver.ui_tree(&UiTreeRequest {
+            expected_pid: Some(pid),
+            ..UiTreeRequest::default()
+        }) {
             Ok(tree) => tree,
             Err(error) => return Err(ReaderFailure::spent(issue_from(error), spent(started))),
         };
@@ -207,6 +225,37 @@ mod tests {
     }
 
     #[test]
+    fn the_read_is_bound_to_the_context_app() {
+        let driver = Arc::new(FakeDriver {
+            tree: Mutex::new(Ok(tree())),
+            request: Mutex::new(None),
+        });
+        AccessibleTextReader::new(driver.clone())
+            .read(&context(), Budget::default(), &Cancel::default())
+            .expect("a report");
+        assert_eq!(
+            driver
+                .request
+                .lock()
+                .unwrap()
+                .expect("a request")
+                .expected_pid,
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn an_app_without_a_pid_is_not_read() {
+        let mut context = context();
+        context.app.as_mut().unwrap().pid = None;
+        let failure = reader(Ok(tree()))
+            .read(&context, Budget::default(), &Cancel::default())
+            .expect_err("an unbound read is refused");
+        assert_eq!(failure.issue.kind, IssueKind::Downgraded);
+        assert!(failure.spent.time.is_some());
+    }
+
+    #[test]
     fn a_permission_error_keeps_its_kind() {
         let failure = reader(Err(DriverError::PermissionDenied(
             Permission::Accessibility,
@@ -259,6 +308,17 @@ mod tests {
         let captured = registry.capture(&context, Budget::default(), &Cancel::default(), true);
         assert_eq!(captured.evidence.len(), 1);
         assert!(captured.evidence[0].provenance.tool == SCREEN_TEXT_TOOL);
+    }
+
+    #[test]
+    fn the_capability_view_keeps_the_linux_refusal() {
+        use crate::readers::capabilities::{ManifestPlatform, SupportStatus};
+
+        let registry = ReaderRegistry::new(vec![Arc::new(reader(Ok(tree())))]);
+        let view = registry.capabilities(ManifestPlatform::Linux).unwrap();
+        assert_eq!(view.readers.len(), 1);
+        assert_eq!(view.readers[0].tool, SCREEN_TEXT_TOOL);
+        assert_eq!(view.readers[0].statuses, vec![SupportStatus::Unsupported]);
     }
 
     #[test]
@@ -316,11 +376,13 @@ mod tests {
     fn reader(result: DriverResult<UiNode>) -> AccessibleTextReader {
         AccessibleTextReader::new(Arc::new(FakeDriver {
             tree: Mutex::new(result),
+            request: Mutex::new(None),
         }))
     }
 
     struct FakeDriver {
         tree: Mutex<DriverResult<UiNode>>,
+        request: Mutex<Option<UiTreeRequest>>,
     }
 
     impl OsDriver for FakeDriver {
@@ -352,7 +414,8 @@ mod tests {
         fn screenshot(&self, _: &ScreenshotRequest) -> DriverResult<Screenshot> {
             Err(DriverError::unsupported("screenshot", Platform::Windows))
         }
-        fn ui_tree(&self, _: &UiTreeRequest) -> DriverResult<UiNode> {
+        fn ui_tree(&self, request: &UiTreeRequest) -> DriverResult<UiNode> {
+            *self.request.lock().unwrap() = Some(*request);
             self.tree.lock().unwrap().clone()
         }
         fn perform(&self, _: &InputAction) -> DriverResult<()> {

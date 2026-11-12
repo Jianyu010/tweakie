@@ -552,6 +552,7 @@ mod tests {
         let request = UiTreeRequest {
             max_depth: 5,
             max_nodes: 50,
+            ..UiTreeRequest::default()
         };
         let fake = Fake(Mutex::new(None));
         let evidence = ui_tree_evidence(&fake, &request, EvidenceHandle("h2".into())).unwrap();

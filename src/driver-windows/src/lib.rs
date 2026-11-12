@@ -162,7 +162,7 @@ impl OsDriver for WindowsDriver {
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
         // Resolve and check the window once; reading that same window afterwards means a focus
         // change cannot swap in an excluded app's tree.
-        let Some(window) = process::ui_tree_window(&self.policy)? else {
+        let Some(window) = process::ui_tree_window(&self.policy, request.expected_pid)? else {
             return Ok(UiNode::default());
         };
         self.uia.ui_tree(*request, window.0 as isize)

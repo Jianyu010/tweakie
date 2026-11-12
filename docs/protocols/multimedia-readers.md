@@ -181,7 +181,9 @@ registry records one `Downgraded` note per skipped fallback instead of running i
 the context title), `content.origin=app-live`, `content.freshness=live` and
 `content.position_alignment=same-source`; truncation lowers confidence. Windows reads through
 UIA and macOS through the Accessibility tree; a platform without either returns an unsupported
-issue. The read is read-only and never focuses, scrolls or activates an element.
+issue. The read is bound to the context app's process id: a foreground change between context
+  capture and the tree read is refused rather than returning another app's text. The read is
+  read-only and never focuses, scrolls or activates an element.
 
 A failed adapter is an issue, not a fatal error: the reader keeps what it has, adds
 `Issue::downgraded` for the channel it had to skip, and reports lower confidence. It never

@@ -273,6 +273,12 @@ impl OsDriver for MacDriver {
                 operation: "ui_tree",
                 message: "the foreground app has no process id".into(),
             })?;
+            if request.expected_pid.is_some_and(|expected| expected != pid) {
+                return Err(DriverError::Os {
+                    operation: "ui_tree",
+                    message: "the foreground app changed before the accessibility read".into(),
+                });
+            }
             let focused = FocusedApp {
                 name: app.localizedName().map(|name| name.to_string()),
                 id: Some(id),

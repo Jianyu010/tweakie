@@ -258,11 +258,15 @@ impl OpenerCapability {
     /// Whether at least one of this entry's channels can run on `platform`. A platform-neutral
     /// entry that lists only Windows channels is not an answer on macOS or Linux.
     pub fn available_on(&self, platform: ManifestPlatform) -> bool {
+        // A deliberate refusal is an answer, not missing data: keep an `unsupported` row visible
+        // on the platform it refuses so a caller sees the refusal instead of an empty status
+        // list (#240 review).
         self.platform.applies_to(platform)
-            && self
-                .access
-                .iter()
-                .any(|access| access.supported_on(platform))
+            && (self.status == SupportStatus::Unsupported
+                || self
+                    .access
+                    .iter()
+                    .any(|access| access.supported_on(platform)))
     }
 }
 
@@ -391,6 +395,25 @@ mod tests {
         }
         let total: usize = manifest.content.iter().map(|c| c.openers.len()).sum();
         assert_eq!(total, 46);
+    }
+
+    #[test]
+    fn a_deliberate_refusal_stays_visible_on_its_platform() {
+        let linux = manifest().lookup(ReaderKind::ScreenText, "any", ManifestPlatform::Linux);
+        assert_eq!(linux.len(), 1, "{linux:?}");
+        assert_eq!(linux[0].status, SupportStatus::Unsupported);
+        assert!(
+            linux[0]
+                .notes
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains("unsupported on linux")
+        );
+
+        let windows = manifest().lookup(ReaderKind::ScreenText, "any", ManifestPlatform::Windows);
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        assert_eq!(windows[0].status, SupportStatus::Expected);
     }
 
     #[test]

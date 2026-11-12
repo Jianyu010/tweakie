@@ -16,6 +16,11 @@ use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds, CGError, CGGetDisp
 
 const MESSAGING_TIMEOUT_SECS: f32 = 1.0;
 
+/// What the shared renderer prints per element. Reading more than this spends memory for text
+/// the reader would drop anyway; a text area's AXValue can be the whole document (#240 review).
+const MAX_NAME_CHARS: usize = 160;
+const MAX_VALUE_CHARS: usize = 320;
+
 pub fn trusted() -> bool {
     // SAFETY: no arguments; reads this process's TCC state.
     unsafe { AXIsProcessTrusted() }
@@ -197,6 +202,9 @@ pub fn ui_tree(pid: u32, request: UiTreeRequest) -> Result<UiNode> {
     let Some(root) = focused_window(&app)? else {
         return Ok(UiNode::default());
     };
+    // The geometry read below is the first attribute read, so it needs the short timeout too.
+    // SAFETY: valid element; an unsupported timeout only leaves the previous value.
+    unsafe { root.set_messaging_timeout(MESSAGING_TIMEOUT_SECS) };
     let display = window_display(&root).map(DisplayId);
     let mut walk = Walk {
         max_depth: request.max_depth,
@@ -230,14 +238,17 @@ fn read_node(
     let title = string(element, "AXTitle")
         .ok()
         .flatten()
+        .map(|text| clip(&text, MAX_NAME_CHARS))
         .filter(|text| !text.trim().is_empty());
     let description = string(element, "AXDescription")
         .ok()
         .flatten()
+        .map(|text| clip(&text, MAX_NAME_CHARS))
         .filter(|text| !text.trim().is_empty());
     let text_value = string(element, "AXValue")
         .ok()
         .flatten()
+        .map(|text| clip(&text, MAX_VALUE_CHARS))
         .filter(|text| !text.trim().is_empty());
     // AXStaticText carries its text in AXValue, unlike UIA where the Name holds it. A text field
     // keeps its entered value separate from its label so the shared renderer can print both.
@@ -269,11 +280,16 @@ fn read_node(
                 break;
             }
             let raw = unsafe { children.value_at_index(index) };
-            let Some(raw) = NonNull::new(raw.cast_mut().cast::<AXUIElement>()) else {
+            let Some(raw) = NonNull::new(raw.cast_mut().cast::<CFType>()) else {
                 continue;
             };
-            // SAFETY: the +1 reference is ours and is dropped with `child`.
-            let child = unsafe { CFRetained::retain(raw) };
+            // SAFETY: the array holds a +1 reference; take our own before it can be released.
+            let value = unsafe { CFRetained::retain(raw) };
+            // AXChildren is provider data, not trusted: a value of another CF type is skipped
+            // rather than handed to AX calls as if it were an element.
+            let Ok(child) = value.downcast::<AXUIElement>() else {
+                continue;
+            };
             node.children
                 .push(read_node(&child, depth + 1, display, walk));
         }

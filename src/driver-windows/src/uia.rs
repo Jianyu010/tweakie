@@ -1069,6 +1069,7 @@ mod tests {
             tree_limits(&UiTreeRequest {
                 max_depth: 100,
                 max_nodes: 0,
+                ..UiTreeRequest::default()
             }),
             (MAX_TREE_DEPTH, 1)
         );
@@ -1076,6 +1077,7 @@ mod tests {
             tree_limits(&UiTreeRequest {
                 max_depth: 0,
                 max_nodes: u32::MAX,
+                ..UiTreeRequest::default()
             }),
             (0, MAX_TREE_NODES)
         );
