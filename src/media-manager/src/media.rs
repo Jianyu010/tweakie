@@ -4336,6 +4336,8 @@ mod tests {
         for worker in 0..4u64 {
             let manager = Arc::clone(&manager);
             writers.push(std::thread::spawn(move || {
+                let mut stored = 0;
+                let mut evictions = 0;
                 for step in 0..32u64 {
                     let policy = EphemeralPutOptions {
                         budget_bytes: None,
@@ -4349,14 +4351,17 @@ mod tests {
                     };
                     // Half the frames expire almost at once, half outlive the sweeps.
                     let ttl = ttl(T0, if worker % 2 == 0 { 1 } else { 60 });
-                    manager.lock().unwrap().put_ephemeral_with(
+                    let report = manager.lock().unwrap().put_ephemeral_with(
                         MediaKind::Screenshot,
                         &[worker as u8; 512],
                         ttl,
                         T0 + Duration::from_secs(step),
                         policy,
                     );
+                    stored += usize::from(report.media.is_some());
+                    evictions += report.evicted.len();
                 }
+                (stored, evictions)
             }));
         }
         let sweeper = {
@@ -4370,10 +4375,19 @@ mod tests {
                 }
             })
         };
+        let mut stored = 0;
+        let mut evictions = 0;
         for writer in writers {
-            writer.join().expect("a writer panicked");
+            let (worker_stored, worker_evictions) = writer.join().expect("a writer panicked");
+            stored += worker_stored;
+            evictions += worker_evictions;
         }
         sweeper.join().expect("the sweeper panicked");
+        assert_eq!(stored, 4 * 32, "every evicting put stored its frame");
+        assert!(
+            evictions > 0,
+            "the small budget forced puts to reclaim frames"
+        );
 
         let mut manager = manager.lock().unwrap();
         manager.gc_ephemeral(T0 + Duration::from_secs(5));
@@ -4427,10 +4441,12 @@ mod tests {
             let manager = Arc::clone(&manager);
             writers.push(std::thread::spawn(move || {
                 for step in 0..32u64 {
+                    // One writer's frames expire early, so the sweeper has candidates that
+                    // only a live lease (or the budget) can protect.
                     manager.lock().unwrap().put_ephemeral_with(
                         MediaKind::Screenshot,
                         &[worker as u8; 256],
-                        ttl(T0, 60),
+                        ttl(T0, if worker == 0 { 1 } else { 60 }),
                         T0 + Duration::from_secs(step),
                         EphemeralPutOptions {
                             budget_bytes: None,
@@ -4445,7 +4461,9 @@ mod tests {
         let sweeper = {
             let manager = Arc::clone(&manager);
             std::thread::spawn(move || {
-                for step in 0..32u64 {
+                // Run past the anchor's and every short-TTL frame's expiry, so the sweep sees
+                // expired items while the long-lived lease is still held.
+                for step in 0..80u64 {
                     manager
                         .lock()
                         .unwrap()
@@ -4489,6 +4507,15 @@ mod tests {
         );
         assert!(manager.ephemeral_bytes <= 2 * 1024, "the budget held");
         assert_ephemeral_accounting(&manager);
+
+        // The anchor's TTL (60 s) has passed while its lease (3600 s) is live: a sweep must
+        // spare the expired item, not just put-time eviction.
+        let sweeps = manager.gc_ephemeral(T0 + Duration::from_secs(120));
+        assert!(
+            !sweeps.evicted.contains(&anchor.id),
+            "an expired item under a live lease survived the sweep: {sweeps:?}"
+        );
+        assert!(manager.get_ephemeral(&anchor.id).is_some());
 
         assert!(manager.release(&lease).is_empty());
         let report = manager.gc_ephemeral(T0 + Duration::from_secs(3601));
