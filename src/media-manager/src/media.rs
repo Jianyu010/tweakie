@@ -2007,6 +2007,7 @@ fn frontmost_is_denied(policy: &CapturePolicy<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime};
 
     use contracts::{LeaseId, MediaKind, MediaLocation, MetadataKind, MetadataRecord, TtlPolicy};
@@ -4298,6 +4299,239 @@ mod tests {
         );
         std::fs::remove_file(&dir).ok();
         std::fs::remove_dir_all(outside).ok();
+    }
+
+    /// The in-memory indexes agree with each other, the byte counter and the leases.
+    fn assert_ephemeral_accounting(manager: &MediaManager) {
+        let bytes: u64 = manager
+            .ephemeral
+            .values()
+            .map(|item| item.bytes.len() as u64)
+            .sum();
+        assert_eq!(manager.ephemeral_bytes, bytes, "byte counter drift");
+        assert_eq!(
+            manager.order.len(),
+            manager.ephemeral.len(),
+            "order and item map disagree"
+        );
+        let mut seen = std::collections::HashSet::new();
+        for id in &manager.order {
+            assert!(seen.insert(id.clone()), "duplicate order id {id}");
+            assert!(manager.ephemeral.contains_key(id), "dangling order id {id}");
+        }
+        for lease in manager.leases.values() {
+            assert!(
+                manager.ephemeral.contains_key(&lease.media_id),
+                "lease {:?} names a missing item",
+                lease.media_id
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_puts_and_sweeps_keep_the_ephemeral_accounting_consistent() {
+        let (manager, dir) = open();
+        let manager = Arc::new(Mutex::new(manager.with_ephemeral_budget(4 * 1024)));
+        let mut writers = Vec::new();
+        for worker in 0..4u64 {
+            let manager = Arc::clone(&manager);
+            writers.push(std::thread::spawn(move || {
+                let mut stored = 0;
+                let mut evictions = 0;
+                for step in 0..32u64 {
+                    let policy = EphemeralPutOptions {
+                        budget_bytes: None,
+                        eviction: EphemeralEviction::Evict,
+                        display: Some(worker % 2),
+                        priority: if step % 3 == 0 {
+                            EphemeralPriority::InactiveDisplay
+                        } else {
+                            EphemeralPriority::Normal
+                        },
+                    };
+                    // Half the frames expire almost at once, half outlive the sweeps.
+                    let ttl = ttl(T0, if worker % 2 == 0 { 1 } else { 60 });
+                    let report = manager.lock().unwrap().put_ephemeral_with(
+                        MediaKind::Screenshot,
+                        &[worker as u8; 512],
+                        ttl,
+                        T0 + Duration::from_secs(step),
+                        policy,
+                    );
+                    stored += usize::from(report.media.is_some());
+                    evictions += report.evicted.len();
+                }
+                (stored, evictions)
+            }));
+        }
+        let sweeper = {
+            let manager = Arc::clone(&manager);
+            std::thread::spawn(move || {
+                for step in 0..32u64 {
+                    manager
+                        .lock()
+                        .unwrap()
+                        .gc_ephemeral(T0 + Duration::from_secs(step));
+                }
+            })
+        };
+        let mut stored = 0;
+        let mut evictions = 0;
+        for writer in writers {
+            let (worker_stored, worker_evictions) = writer.join().expect("a writer panicked");
+            stored += worker_stored;
+            evictions += worker_evictions;
+        }
+        sweeper.join().expect("the sweeper panicked");
+        assert_eq!(stored, 4 * 32, "every evicting put stored its frame");
+        assert!(
+            evictions > 0,
+            "the small budget forced puts to reclaim frames"
+        );
+
+        let mut manager = manager.lock().unwrap();
+        manager.gc_ephemeral(T0 + Duration::from_secs(5));
+        assert!(manager.ephemeral_bytes <= 4 * 1024, "the budget held");
+        assert!(manager.leases.is_empty());
+        assert!(
+            manager
+                .ephemeral
+                .values()
+                .all(|item| !is_expired(item, T0 + Duration::from_secs(5))),
+            "the final sweep reclaimed every expired item"
+        );
+        assert_ephemeral_accounting(&manager);
+        drop(manager);
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "concurrent ephemeral puts and sweeps created no file"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_live_lease_survives_concurrent_puts_sweeps_and_lease_churn() {
+        let (manager, dir) = open();
+        let manager = Arc::new(Mutex::new(manager.with_ephemeral_budget(2 * 1024)));
+        let anchor_bytes = [7u8; 256];
+        let report = manager.lock().unwrap().put_ephemeral_with(
+            MediaKind::Screenshot,
+            &anchor_bytes,
+            ttl(T0, 60),
+            T0,
+            EphemeralPutOptions {
+                budget_bytes: None,
+                eviction: EphemeralEviction::Evict,
+                display: None,
+                priority: EphemeralPriority::Normal,
+            },
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        let anchor = report.media.expect("the anchor is stored");
+        let (lease, issues) =
+            manager
+                .lock()
+                .unwrap()
+                .acquire(&anchor.id, T0, Duration::from_secs(3600));
+        assert!(issues.is_empty(), "{issues:?}");
+        let lease = lease.expect("the anchor is leased");
+
+        let mut writers = Vec::new();
+        for worker in 0..3u64 {
+            let manager = Arc::clone(&manager);
+            writers.push(std::thread::spawn(move || {
+                for step in 0..32u64 {
+                    // One writer's frames expire early, so the sweeper has candidates that
+                    // only a live lease (or the budget) can protect.
+                    manager.lock().unwrap().put_ephemeral_with(
+                        MediaKind::Screenshot,
+                        &[worker as u8; 256],
+                        ttl(T0, if worker == 0 { 1 } else { 60 }),
+                        T0 + Duration::from_secs(step),
+                        EphemeralPutOptions {
+                            budget_bytes: None,
+                            eviction: EphemeralEviction::Evict,
+                            display: None,
+                            priority: EphemeralPriority::Normal,
+                        },
+                    );
+                }
+            }));
+        }
+        let sweeper = {
+            let manager = Arc::clone(&manager);
+            std::thread::spawn(move || {
+                // Run past the anchor's and every short-TTL frame's expiry, so the sweep sees
+                // expired items while the long-lived lease is still held.
+                for step in 0..80u64 {
+                    manager
+                        .lock()
+                        .unwrap()
+                        .gc_ephemeral(T0 + Duration::from_secs(step));
+                }
+            })
+        };
+        let mut churn = Vec::new();
+        for _ in 0..2 {
+            let manager = Arc::clone(&manager);
+            let anchor_id = anchor.id.clone();
+            churn.push(std::thread::spawn(move || {
+                for _ in 0..32 {
+                    let (lease, issues) =
+                        manager
+                            .lock()
+                            .unwrap()
+                            .acquire(&anchor_id, T0, Duration::from_secs(3600));
+                    assert!(issues.is_empty(), "{issues:?}");
+                    let lease = lease.expect("the anchor is never evictable while leased");
+                    let issues = manager.lock().unwrap().release(&lease);
+                    assert!(issues.is_empty(), "{issues:?}");
+                }
+            }));
+        }
+        for thread in writers.into_iter().chain(churn) {
+            thread.join().expect("a writer panicked");
+        }
+        sweeper.join().expect("the sweeper panicked");
+
+        let mut manager = manager.lock().unwrap();
+        assert_eq!(
+            manager.get_ephemeral(&anchor.id),
+            Some(&anchor_bytes[..]),
+            "an evicting put never reclaims a live-leased item"
+        );
+        assert_eq!(
+            manager.leases.len(),
+            1,
+            "every churn lease was released; only the long-lived lease remains"
+        );
+        assert!(manager.ephemeral_bytes <= 2 * 1024, "the budget held");
+        assert_ephemeral_accounting(&manager);
+
+        // The anchor's TTL (60 s) has passed while its lease (3600 s) is live: a sweep must
+        // spare the expired item, not just put-time eviction.
+        let sweeps = manager.gc_ephemeral(T0 + Duration::from_secs(120));
+        assert!(
+            !sweeps.evicted.contains(&anchor.id),
+            "an expired item under a live lease survived the sweep: {sweeps:?}"
+        );
+        assert!(manager.get_ephemeral(&anchor.id).is_some());
+
+        assert!(manager.release(&lease).is_empty());
+        let report = manager.gc_ephemeral(T0 + Duration::from_secs(3601));
+        assert!(
+            report.evicted.contains(&anchor.id),
+            "once released and expired, the anchor is reclaimable: {report:?}"
+        );
+        assert!(manager.get_ephemeral(&anchor.id).is_none());
+        assert!(manager.leases.is_empty());
+        assert_ephemeral_accounting(&manager);
+        drop(manager);
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "puts, sweeps and leases created no file"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
