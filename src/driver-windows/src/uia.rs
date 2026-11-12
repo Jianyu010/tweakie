@@ -685,7 +685,7 @@ impl Walk<'_> {
         // This node owns one unit of the budget; only a child left unread is a cut.
         *remaining -= 1;
         if depth >= self.max_depth {
-            node.truncated = self.has_visible_children(element);
+            node.truncated = self.has_visible_children(element, *remaining);
             return node;
         }
         // SAFETY: reads the element's direct children; no state is changed.
@@ -716,18 +716,20 @@ impl Walk<'_> {
         node
     }
 
-    /// Whether the element has a child the walk would emit. Read only at the depth bound, where
-    /// the children are not walked: a leaf, or a node whose children are all offscreen, is a
-    /// complete read; a node with a visible child is a cut (#240 review). The same offscreen
-    /// allowance as [`children_to_scan`] bounds the peek.
-    fn has_visible_children(&self, element: &IUIAutomationElement) -> bool {
+    /// Whether the walk one level shallower would have read a child or left one unexamined.
+    /// Read only at the depth bound, where the children are not walked: a leaf, or a node whose
+    /// children are all offscreen within the scan allowance, is a complete read. The scan
+    /// allowance and the `count > scan` rule are the same as the normal child loop, so the
+    /// depth-bound answer does not depend on which side of the bound the node sits (#240 review).
+    fn has_visible_children(&self, element: &IUIAutomationElement, remaining: u32) -> bool {
         // SAFETY: reads the element's direct children; no state is changed.
         let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, self.condition) }) else {
             return false;
         };
         let count = unsafe { children.Length() }.unwrap_or(0);
-        let scan = children_to_scan(count, 0);
-        (0..scan).any(|index| self.child_visible(&children, index))
+        let scan = children_to_scan(count, remaining);
+        // Children beyond the allowance were not examined, whatever their visibility.
+        count > scan || (0..scan).any(|index| self.child_visible(&children, index))
     }
 
     /// Whether one direct child would be emitted by the walk. A child that cannot be read or
