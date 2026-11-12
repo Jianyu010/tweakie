@@ -326,6 +326,7 @@ mod tests {
                     window_title: Some("paper.pdf".into()),
                     document_path: Some("C:\\docs\\paper.pdf".into()),
                     display: Some(DisplayId(1)),
+                    window: None,
                 }),
             }
         }

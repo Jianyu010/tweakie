@@ -259,6 +259,7 @@ mod tests {
                     window_title: Some("Tweakie - GitHub".into()),
                     document_path: None,
                     display: None,
+                    window: None,
                 }),
                 focus_after: Mutex::new(None),
                 focus_reads: AtomicUsize::new(0),

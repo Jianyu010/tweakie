@@ -14,20 +14,25 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use driver::{CapturePolicy, DriverError, FocusedApp, Result, RunningApp};
-use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
+use driver::{
+    CapturePolicy, DriverError, FocusedApp, ProcessIdentity, Result, RunningApp, WindowId,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, FALSE, FILETIME, HANDLE, HWND, LPARAM, RECT, TRUE,
+};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
     WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
 
 const FRAME_HOST: &str = "ApplicationFrameHost.exe";
 
@@ -67,6 +72,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
             pid: Some(foreground_pid),
             window_title: title,
             display,
+            window: live_window(window, foreground_pid, foreground_pid),
             ..Default::default()
         });
     };
@@ -83,6 +89,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
             pid: Some(pid),
             window_title: title,
             display,
+            window: live_window(window, foreground_pid, pid),
             ..Default::default()
         });
     };
@@ -94,7 +101,16 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         window_title: title,
         document_path: None,
         display,
+        window: live_window(window, foreground_pid, pid),
     })
+}
+
+/// The window id a live handle may keep. A UWP app is hosted by `ApplicationFrameHost.exe`, so
+/// the foreground window belongs to the frame host while `pid` is the hosted app; an owner check
+/// could never accept that window. Such a handle keeps no window and validates by pid and
+/// creation stamp instead (#226).
+fn live_window(window: HWND, foreground_pid: u32, pid: u32) -> Option<WindowId> {
+    (pid != 0 && pid == foreground_pid).then_some(WindowId(window.0 as usize as u64))
 }
 
 /// The text of a top-level window. Empty titles are `None`, not an error.
@@ -308,6 +324,67 @@ pub(crate) fn exe_path(pid: u32) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
+/// The process's creation stamp, for a live reader handle (#226). `Ok(None)` means no process has
+/// this pid; an access or query failure is an `Os` error so validation reports `unverified`
+/// instead of telling the reader the (still running) app is gone. `started_at` stays `None` when
+/// the OS reports no creation time.
+pub(crate) fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
+    // SAFETY: asks for query access to a pid; the returned handle is owned by `Handle`.
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => Handle(handle),
+        // The only "this pid has no process" answer OpenProcess gives.
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(os(
+                "process_identity",
+                format!("cannot open pid {pid}: {error}"),
+            ));
+        }
+    };
+
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the four out-pointers are valid for the duration of the call.
+    unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) }
+        .map_err(|error| {
+            os(
+                "process_identity",
+                format!("cannot read the times of pid {pid}: {error}"),
+            )
+        })?;
+    // A terminated process object can still be opened while another handle (the shell, a crash
+    // handler, a debugger) keeps it alive. A non-zero exit time means the pid names a process
+    // that already ended, even though `OpenProcess` succeeded (#226 review).
+    let exit_ticks = ((exited.dwHighDateTime as u64) << 32) | exited.dwLowDateTime as u64;
+    if exit_ticks != 0 {
+        return Ok(None);
+    }
+    let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+    Ok(Some(ProcessIdentity {
+        pid,
+        started_at: (ticks != 0).then_some(ticks),
+    }))
+}
+
+/// Whether the window still exists and still belongs to `pid`. Windows recycles window ids, so
+/// existence alone could accept another app's window that received a freed id; the owner check
+/// rejects that (#226 review). Never touches the window beyond these two queries.
+pub(crate) fn window_alive(window: WindowId, pid: u32) -> bool {
+    let hwnd = HWND(window.0 as usize as *mut core::ffi::c_void);
+    // SAFETY: no arguments; a stale handle is a value, not a dereference.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let mut owner = 0u32;
+    // SAFETY: `owner` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+    owner == pid
+}
+
 /// Closes a process handle on every path.
 struct Handle(HANDLE);
 
@@ -477,6 +554,8 @@ fn os(operation: &'static str, message: String) -> DriverError {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
+
     use super::*;
 
     #[test]
@@ -526,5 +605,63 @@ mod tests {
         let app = focused_app().expect("focused app");
         println!("{app:?}");
         assert!(app.pid.is_some());
+        assert!(app.window.is_some());
+    }
+
+    #[test]
+    fn process_identity_reads_the_current_process_creation_stamp() {
+        let pid = std::process::id();
+        let identity = process_identity(pid)
+            .expect("the test's own process")
+            .expect("a live pid");
+        assert_eq!(identity.pid, pid);
+        assert!(identity.started_at.is_some(), "creation stamp");
+        // A second read returns the same stamp, so reuse would be detected by inequality.
+        assert_eq!(process_identity(pid).unwrap(), Some(identity));
+    }
+
+    #[test]
+    fn an_absent_pid_and_a_zero_window_are_reported_as_gone() {
+        assert_eq!(process_identity(0).unwrap(), None);
+        assert!(!window_alive(WindowId(0), 0));
+    }
+
+    #[test]
+    fn a_hosted_app_does_not_keep_the_frame_host_window() {
+        let window = HWND(42usize as *mut core::ffi::c_void);
+        assert_eq!(live_window(window, 100, 100), Some(WindowId(42)));
+        // UWP: the foreground window belongs to ApplicationFrameHost.exe, not the hosted app.
+        assert_eq!(live_window(window, 100, 200), None);
+    }
+
+    #[test]
+    fn an_exited_process_kept_open_by_a_handle_is_reported_as_gone() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn a short-lived child");
+        let pid = child.id();
+        child.wait().expect("the child exits");
+        // `child` still owns the process handle, so `OpenProcess` can succeed after exit; the
+        // exit time must still make the identity absent.
+        assert_eq!(process_identity(pid).unwrap(), None);
+        drop(child);
+    }
+
+    #[test]
+    fn a_window_must_still_belong_to_the_handle_pid() {
+        // The shell window has a stable owner; a wrong pid must not validate it.
+        let window = unsafe { GetShellWindow() };
+        if window.0.is_null() {
+            return;
+        }
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        if owner == 0 {
+            return;
+        }
+        let window = WindowId(window.0 as usize as u64);
+        assert!(window_alive(window, owner));
+        assert!(!window_alive(window, owner.wrapping_add(1)));
     }
 }

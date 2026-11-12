@@ -9,6 +9,7 @@
 
 mod capabilities;
 mod context;
+mod freshness;
 mod registry;
 mod report;
 
@@ -17,11 +18,12 @@ pub use capabilities::{
     ManifestPlatform, OpenerCapability, PlatformSupport, SupportStatus, capability_manifest,
 };
 pub use context::{ReaderApp, ReaderContext, read_context as read_reader_context};
+pub use freshness::{DIRTY_MARKERS, LiveHandle, LiveState, dirty_marker, freshness_for};
 pub use registry::{
     CapabilityView, Reader, ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderFailure,
     ReaderRegistry,
 };
 pub use report::{
     ContentOrigin, Freshness, LocatorKind, MAX_INLINE_CONTENT_CHARS, PositionAlignment,
-    READER_BLOCK_SCHEMA, ReaderField, ReaderKind, ReaderLocator, ReaderReport,
+    READER_BLOCK_SCHEMA, ReaderField, ReaderKind, ReaderLocator, ReaderReport, STALE_NOTE,
 };

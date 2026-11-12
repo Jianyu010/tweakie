@@ -37,6 +37,8 @@ there is no new `contracts` type and no new IPC field.
 schema: tweakie.multimedia-reader/0.1
 kind: pdf
 app.id: chrome.exe
+source.saved: true
+source.dirty_source: none
 locator.type: file
 locator.value: file:///tmp/paper.pdf
 locator.confidence: high
@@ -62,6 +64,11 @@ Rules:
 - Every metadata value goes through `common::one_line` (control characters, U+2028/U+2029 and
   `<`/`>` become spaces), so captured text cannot forge a second field line or close a model
   fence. Dynamic field names are reduced to `[a-z0-9_.-]`.
+- `source.saved` is `true`, `false` or `unknown`; `source.dirty_source` names where that came
+  from (`title-marker`, an opener's saved flag such as `office-com.Saved`, or `none`). Both are
+  always present. `handle.live.*` lines appear only when the result came from a live app: `type`
+  is `live`, `pid` and `window` are opaque platform ids, and `process_started_at` is the creation
+  stamp used to detect PID reuse (`unknown` when the platform cannot report it).
 - `locator.type` is `url`, `file`, `unsaved` or `none`. `unsaved` carries a display name only;
   it is not a path the agent can open.
 - The `---` delimiter ends the metadata and starts untrusted, possibly multiline content. The
@@ -83,14 +90,40 @@ elapsed)` is the production path.
 `content.freshness` is `live`, `saved`, `stale` or `unknown`; **the default is `unknown`**.
 
 - A file path names the last saved bytes. If the opener reports unsaved changes, a file read is
-  `stale` (and carries an issue); if dirty state cannot be read, it stays `unknown`.
+  `stale` and carries an issue; if dirty state cannot be read, it stays `unknown`.
+- Dirty state has two sources (#226): an opener's own saved flag, and the marker editors put in
+  the window title (`*`, `●`, `•`, `[Modified]`, `[Unsaved]`, `已修改`, `未保存`). A marker
+  upgrades a file-backed result to `stale` and records `source.dirty_source=title-marker`. An
+  absent marker is not proof of a match, so a clean title stays `unknown`; the title is only a
+  hint, never a live read. The heuristic applies only when the report has a saved copy or an
+  unsaved document to be about: a file-backed PDF/web/document report, or an `unsaved` document.
+  Audio/video titles routinely contain `•`, and a browser title for a URL or app-live page is
+  ignored because there is no saved copy to be stale. An unsaved document keeps its marker in
+  `source.saved` even though app-live content stays `live`.
 - An app-created unsaved document has `locator.type=unsaved` and no path. Its content and
-  position can only come from a live channel.
+  position can only come from a live channel; a reader must not invent a file path for it.
 - `content.origin` is `app-live`, `file` or `file-locator`; `content.position_alignment` is
   `same-source`, `cross-source` or `unknown`. A page number from a live app plus text from the
   saved file is `cross-source`, not proof that they describe the same bytes.
-- Live handles and dirty-state validation land in the freshness child issue (#226). This
-  boundary only fixes the vocabulary.
+- Live content is `live` even when the buffer is dirty: what the reader took from the app is
+  current. A reader's raw `Live` or `Saved` claim without the evidence those words require (an
+  `app-live` origin for live, a recorded `source.saved: true` for saved) is downgraded to
+  `unknown`; only `stale` and `unknown` pass through without an opener flag. The registry applies
+  the title heuristic and attaches the context's handle to an app-live report even when a reader
+  forgets, so these rules do not depend on each adapter remembering them.
+- A live result emits `handle.live.*`. Before a later expand treats the cached content as
+  current, it rechecks the handle: process exit, PID reuse (a different creation stamp for the
+  same pid) and window loss each make the handle invalid. An exited process object that another
+  handle keeps alive counts as gone, and a recycled window id is accepted only while it still
+  belongs to the handle's pid. A UWP app's window belongs to its frame host rather than the
+  reported process, so such a handle carries no window and validates by pid and creation stamp.
+  Both creation stamps are required to
+  claim `live`; a missing stamp leaves PID reuse possible and is `unverified`. A platform or
+  driver that cannot answer is `unverified` too, and that is never treated as live. Dead handles
+  carry an `Expired` note, unverifiable ones a `Downgraded` note.
+- The check is available at the protocol layer; the live adapters (#234–#236) attach the handle
+  when they produce live content. `context.expand` currently serves the session's evidence cache,
+  so a live re-read is what calls `validate`; until then a stored live item is not refreshed.
 
 ## 4. Capability manifest
 
