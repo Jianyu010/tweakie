@@ -21,7 +21,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::Cancel;
 use contracts::{
@@ -32,8 +32,9 @@ use contracts::{
 use driver::{OsDriver, UiNode, UiTreeRequest};
 use probe::api::{
     HighCost, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort, ProbeDaemon,
-    ProbeService, extract_context,
+    ProbeService, capture_readers_from, extract_context,
 };
+use protocols::api::ReaderRegistry;
 use recorder::api::Recorder;
 use rules::DebounceRules;
 
@@ -310,12 +311,16 @@ fn daemon(args: Vec<String>) -> ExitCode {
         "probe: starting the Recorder for the daemon ({} allowed app(s))",
         config.allowed.len()
     );
-    let recorder = Recorder::new(driver);
+    let recorder = Recorder::new(driver.clone());
     recorder.set_allowed_apps(config.allowed.clone());
     recorder.start();
     let service = DaemonService {
         recorder,
         media: MemoryMedia::default(),
+        driver,
+        // Reader adapters register in the child issues (#229–#236); until one is installed this
+        // registry is empty and the capture path never reads the driver for a second snapshot.
+        readers: ReaderRegistry::default(),
     };
     let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)) {
         Ok(listener) => listener,
@@ -337,6 +342,10 @@ fn daemon(args: Vec<String>) -> ExitCode {
 struct DaemonService {
     recorder: Recorder,
     media: MemoryMedia,
+    /// The same default-deny driver the Recorder uses; readers may read the focused app but never
+    /// take a second screenshot.
+    driver: Arc<dyn OsDriver>,
+    readers: ReaderRegistry,
 }
 
 impl ProbeService for DaemonService {
@@ -362,6 +371,7 @@ impl ProbeService for DaemonService {
         cancel: &Cancel,
         high_cost: HighCost,
     ) -> ObserveResponse {
+        let started = Instant::now();
         if cancel.is_cancelled() {
             return cancelled_response(request, observation_id);
         }
@@ -369,9 +379,29 @@ impl ProbeService for DaemonService {
         if cancel.is_cancelled() {
             return cancelled_response(request, observation_id);
         }
-        let extracted = extract_context(request, &clip, &self.media, high_cost, SystemTime::now());
+        let extracted = extract_context(
+            request,
+            &clip,
+            &self.media,
+            high_cost.clone(),
+            SystemTime::now(),
+        );
+        let readers = capture_readers_from(
+            &self.readers,
+            self.driver.as_ref(),
+            request,
+            cancel,
+            started,
+            high_cost,
+        );
+        if cancel.is_cancelled() {
+            return cancelled_response(request, observation_id);
+        }
         let mut issues = clip.issues.clone();
         issues.extend(extracted.issues);
+        issues.extend(readers.issues);
+        let mut bundle = extracted.bundle;
+        bundle.evidence.extend(readers.evidence);
         ObserveResponse {
             request_id: request.request_id.clone(),
             session_id: request.session_id.clone(),
@@ -382,7 +412,7 @@ impl ProbeService for DaemonService {
                 trigger: request.trigger,
                 occurred_at: request.occurred_at,
                 deadline: request.deadline,
-                bundle: extracted.bundle,
+                bundle,
                 media: extracted.media,
                 issues,
             },

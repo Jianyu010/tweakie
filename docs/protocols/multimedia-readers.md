@@ -36,6 +36,7 @@ there is no new `contracts` type and no new IPC field.
 ```text
 schema: tweakie.multimedia-reader/0.1
 kind: pdf
+app.id: chrome.exe
 locator.type: file
 locator.value: file:///tmp/paper.pdf
 locator.confidence: high
@@ -55,7 +56,9 @@ content.truncated: true
 Rules:
 
 - One line per metadata field. Fixed fields are always present; `position:` and `attention:`
-  read `unknown` when the reader has no such value.
+  read `unknown` when the reader has no such value. `app.id` is optional: the registry writes
+  the focused app's stable id when it has one, so a subscriber can apply its own `denied_apps`
+  list and drop the whole reader item; a consumer must not require it.
 - Every metadata value goes through `common::one_line` (control characters, U+2028/U+2029 and
   `<`/`>` become spaces), so captured text cannot forge a second field line or close a model
   fence. Dynamic field names are reduced to `[a-z0-9_.-]`.
@@ -139,6 +142,17 @@ A failed adapter is an issue, not a fatal error: the reader keeps what it has, a
 `Issue::downgraded` for the channel it had to skip, and reports lower confidence. It never
 scrolls, focuses, clicks, types or writes the clipboard. COM adapters only attach to an
 already-running app and never start, save, close or read document text.
+
+## 5a. Probe seam
+
+`protocols::ReaderContext` is the only input a reader sees besides its own budget: the focused
+app's id/name/pid/title, browser URL, document path, selection and platform. It is read under the
+driver's default-deny allowlist and the request's privacy policy, and it never takes a screenshot.
+`ReaderRegistry::capture` runs each applicable read-only reader once and returns evidence plus
+notes; `probe::capture_readers_from` reads that context after the Recorder snapshot and applies
+the request's deadline and remaining time budget. `probe-cli`'s daemon appends the result to the
+observation. The Connector still owns admission, debounce, dedup and leases; dropped requests
+never reach a reader, and an empty registry never touches the driver.
 
 ## 6. Out of scope for the boundary
 

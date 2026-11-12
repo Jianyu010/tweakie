@@ -18,6 +18,7 @@ mod context_extractor;
 mod executor;
 mod plan;
 mod ports;
+mod readers;
 mod server;
 mod strategist;
 mod v0;

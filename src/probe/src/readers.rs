@@ -1,0 +1,614 @@
+//! The Probe's reader seam (issue #225).
+//!
+//! A capture consults the reader registry once, after the Recorder snapshot. The registry is
+//! injected as [`protocols::api::ReaderRegistry`]; this module supplies the two things that
+//! cannot live in L2: reading the focused app's reader-visible context through the OS driver,
+//! and adapting one invocation to the L3 [`ToolRegistryPort`] shape the Hunter already uses.
+//!
+//! Readers are independent: one failure is an [`Issue`], never a failed capture, and an empty
+//! registry costs no driver call. The Connector's admission, debounce and lease lifecycle stay
+//! exactly as they were (#194); this seam only runs for a request it admitted.
+
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+use common::Cancel;
+use contracts::{Budget, Evidence, Issue, IssueKind, ObserveRequest, ToolManifest};
+use driver::OsDriver;
+use protocols::api::{ReaderContext, ReaderRegistry, read_reader_context};
+
+use crate::connector::HighCost;
+use crate::ports::{ToolFailure, ToolRegistryPort};
+
+/// What one capture's readers produced: Evidence to merge into the bundle and notes to merge
+/// into the observation's issues. Evidence never replaces the Recorder snapshot; it is appended.
+#[derive(Debug, Default, PartialEq)]
+pub struct ReaderExtraction {
+    pub evidence: Vec<Evidence>,
+    pub issues: Vec<Issue>,
+}
+
+impl ReaderExtraction {
+    fn issue(issue: Issue) -> Self {
+        Self {
+            issues: vec![issue],
+            ..Self::default()
+        }
+    }
+}
+
+/// Read the focused app's reader-visible context and run every applicable reader once.
+///
+/// The request's privacy policy and the driver's default-deny allowlist gate the context; the
+/// request's deadline and time budget bound both the context read and each reader. A cancelled
+/// request starts nothing, and a request whose deadline passed adds one `OverBudget` note rather
+/// than a late result. The function never fails: a failed reader contributes only its issue.
+pub fn capture_readers(
+    registry: &ReaderRegistry,
+    driver: &dyn OsDriver,
+    request: &ObserveRequest,
+    cancel: &Cancel,
+) -> ReaderExtraction {
+    capture_readers_from(
+        registry,
+        driver,
+        request,
+        cancel,
+        Instant::now(),
+        HighCost::Allowed,
+    )
+}
+
+/// The same seam with the capture's start time and the admission lease verdict. A paused lease
+/// skips the high-cost video/audio readers; the budget is narrowed by everything the capture
+/// already spent (the Recorder snapshot and context extraction), not just by the readers.
+pub fn capture_readers_from(
+    registry: &ReaderRegistry,
+    driver: &dyn OsDriver,
+    request: &ObserveRequest,
+    cancel: &Cancel,
+    started: Instant,
+    high_cost: HighCost,
+) -> ReaderExtraction {
+    if registry.is_empty() {
+        return ReaderExtraction::default();
+    }
+    if cancel.is_cancelled() {
+        return ReaderExtraction::issue(Issue::new(
+            IssueKind::Cancelled,
+            "cancelled before the readers ran",
+        ));
+    }
+    // Check the ceilings before the context read so an already-late capture touches no OS API.
+    let budget = match budget_for(request, started, SystemTime::now()) {
+        Ok(budget) => budget,
+        Err(issue) => return ReaderExtraction::issue(issue),
+    };
+
+    // The context read receives the same remaining budget and cancel token, so it stops before
+    // its next driver call once the capture is late or cancelled.
+    let (context, context_issues) =
+        read_reader_context(driver, &request.privacy_policy, budget, cancel);
+    let capture_cancelled = cancel.is_cancelled();
+    let mut issues: Vec<Issue> = context_issues
+        .into_iter()
+        .map(|issue| optional_note(issue, capture_cancelled))
+        .collect();
+    if capture_cancelled {
+        issues.push(Issue::new(
+            IssueKind::Cancelled,
+            "cancelled after the reader context was read",
+        ));
+        return ReaderExtraction {
+            evidence: Vec::new(),
+            issues,
+        };
+    }
+    let budget = match budget_for(request, started, SystemTime::now()) {
+        Ok(budget) => budget,
+        Err(issue) => {
+            issues.push(issue);
+            return ReaderExtraction {
+                evidence: Vec::new(),
+                issues,
+            };
+        }
+    };
+
+    let allow_high_cost = matches!(high_cost, HighCost::Allowed);
+    let captured = registry.capture(&context, budget, cancel, allow_high_cost);
+    let capture_cancelled = cancel.is_cancelled();
+    issues.extend(
+        captured
+            .issues
+            .into_iter()
+            .map(|issue| optional_note(issue, capture_cancelled)),
+    );
+    ReaderExtraction {
+        evidence: captured.evidence,
+        issues,
+    }
+}
+
+/// A reader or context-read failure is optional work: it must not trip the daemon's "failed
+/// capture" publish gate. The note keeps its explanation but is downgraded, like a skipped
+/// adapter channel. An `Expired` locator or a reader's own `Cancelled` sub-operation is optional
+/// too; only a cancellation of the capture itself keeps its kind, so the capture is not published.
+fn optional_note(issue: Issue, capture_cancelled: bool) -> Issue {
+    let optional = match issue.kind {
+        IssueKind::Failed | IssueKind::Expired => true,
+        IssueKind::Cancelled => !capture_cancelled,
+        _ => false,
+    };
+    if optional {
+        Issue::new(IssueKind::Downgraded, issue.message)
+    } else {
+        issue
+    }
+}
+
+/// The budget left for the readers, measured from `started`. The request's own time budget and
+/// its hard deadline are both ceilings; crossing either is `OverBudget`, never a late read.
+fn budget_for(
+    request: &ObserveRequest,
+    started: Instant,
+    now: SystemTime,
+) -> Result<Budget, Issue> {
+    // Each ceiling is measured from the clock it belongs to. The elapsed capture time narrows
+    // the request budget only; `deadline - now` is already what is left, so subtracting the
+    // elapsed time from it too would shortchange the readers whenever the snapshot ran long.
+    let budget_left = match request.budget.time {
+        Some(limit) => Some(limit.checked_sub(started.elapsed()).ok_or_else(|| {
+            Issue::new(
+                IssueKind::OverBudget,
+                "the capture used its time budget before the readers ran",
+            )
+        })?),
+        None => None,
+    };
+    let deadline_left = match request.deadline {
+        Some(deadline) => Some(deadline.duration_since(now).map_err(|_| {
+            Issue::new(
+                IssueKind::OverBudget,
+                "the observation deadline passed before the readers ran",
+            )
+        })?),
+        None => None,
+    };
+    let left = match (budget_left, deadline_left) {
+        (Some(budget), Some(deadline)) => Some(budget.min(deadline)),
+        (budget, deadline) => budget.or(deadline),
+    };
+    if left.is_some_and(|left| left.is_zero()) {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            "no time left for the readers",
+        ));
+    }
+    let mut budget = request.budget;
+    budget.time = left;
+    Ok(budget)
+}
+
+/// One reader registry bound to one capture's context, in the `ToolRegistryPort` shape.
+///
+/// The Hunter's tools are asked by manifest name with a JSON argument object; reader manifests
+/// take no arguments, so `args` is accepted and ignored. Build a port from an `Arc` registry
+/// and a finished context, then hand it to [`crate::api::Ports`] like any other L2 tool set.
+pub struct ReaderToolPort {
+    registry: Arc<ReaderRegistry>,
+    context: ReaderContext,
+}
+
+impl ReaderToolPort {
+    pub fn new(registry: Arc<ReaderRegistry>, context: ReaderContext) -> Self {
+        Self { registry, context }
+    }
+}
+
+impl ToolRegistryPort for ReaderToolPort {
+    fn catalog(&self) -> Vec<ToolManifest> {
+        self.registry.catalog()
+    }
+
+    fn invoke(
+        &self,
+        tool: &str,
+        _args: &serde_json::Value,
+        budget: Budget,
+        cancel: &Cancel,
+    ) -> Result<Evidence, ToolFailure> {
+        self.registry
+            .invoke(tool, &self.context, budget, cancel)
+            .map_err(|failure| ToolFailure::spent(failure.issue, failure.spent))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use contracts::{EvidenceContent, IssueKind, PrivacyPolicy, SideEffect, Tier};
+    use driver::{
+        CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
+        InputAction, Permission, PermissionStatus, Platform, Screenshot, ScreenshotRequest, UiNode,
+        UiTreeRequest,
+    };
+    use protocols::api::{Reader, ReaderFailure, ReaderKind, ReaderLocator, ReaderReport};
+
+    use super::*;
+
+    struct FakeReader {
+        name: &'static str,
+        behavior: Behavior,
+        calls: Arc<AtomicUsize>,
+    }
+
+    enum Behavior {
+        Ok,
+        Fail,
+        Expire,
+        Sleep(Duration),
+    }
+
+    impl FakeReader {
+        fn new(name: &'static str, behavior: Behavior) -> Self {
+            Self {
+                name,
+                behavior,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl Reader for FakeReader {
+        fn manifest(&self) -> ToolManifest {
+            ToolManifest {
+                name: self.name.into(),
+                description: "fake reader".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Text,
+                side_effect: SideEffect::ReadsUserState,
+            }
+        }
+
+        fn kind(&self) -> ReaderKind {
+            ReaderKind::Pdf
+        }
+
+        fn applies(&self, _: &ReaderContext) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _: &ReaderContext,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<ReaderReport, ReaderFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.behavior {
+                Behavior::Ok => Ok(ReaderReport::new(
+                    ReaderKind::Pdf,
+                    ReaderLocator::file("C:\\docs\\paper.pdf"),
+                )
+                .content_window("page 1", 1024)),
+                Behavior::Fail => Err(Issue::new(IssueKind::Failed, "fake reader failed").into()),
+                Behavior::Expire => {
+                    Err(Issue::new(IssueKind::Expired, "fake locator is stale").into())
+                }
+                Behavior::Sleep(duration) => {
+                    std::thread::sleep(duration);
+                    Ok(ReaderReport::new(
+                        ReaderKind::Pdf,
+                        ReaderLocator::file("C:\\docs\\paper.pdf"),
+                    )
+                    .content_window("late", 1024))
+                }
+            }
+        }
+    }
+
+    struct FakeDriver {
+        focused_calls: AtomicUsize,
+        app: driver::Result<FocusedApp>,
+    }
+
+    impl Default for FakeDriver {
+        fn default() -> Self {
+            Self {
+                focused_calls: AtomicUsize::new(0),
+                app: Ok(FocusedApp {
+                    name: Some("Reader".into()),
+                    id: Some("reader.exe".into()),
+                    pid: Some(7),
+                    window_title: Some("paper.pdf".into()),
+                    document_path: Some("C:\\docs\\paper.pdf".into()),
+                    display: Some(DisplayId(1)),
+                }),
+            }
+        }
+    }
+
+    impl OsDriver for FakeDriver {
+        fn platform(&self) -> Platform {
+            Platform::Windows
+        }
+        fn permissions(&self) -> Vec<PermissionStatus> {
+            vec![]
+        }
+        fn request_permission(&self, _: Permission) -> driver::Result<()> {
+            Ok(())
+        }
+        fn focused_app(&self) -> driver::Result<FocusedApp> {
+            self.focused_calls.fetch_add(1, Ordering::SeqCst);
+            self.app.clone()
+        }
+        fn selected_text(&self, _: Option<&FocusedApp>) -> driver::Result<Option<String>> {
+            Ok(None)
+        }
+        fn browser_url(&self, _: &FocusedApp) -> driver::Result<Option<String>> {
+            Ok(None)
+        }
+        fn cursor(&self) -> driver::Result<CursorPosition> {
+            Ok(CursorPosition {
+                display: DisplayId(1),
+                x: 0.0,
+                y: 0.0,
+            })
+        }
+        fn screenshot(&self, _: &ScreenshotRequest) -> driver::Result<Screenshot> {
+            Err(DriverError::unsupported("screenshot", Platform::Windows))
+        }
+        fn ui_tree(&self, _: &UiTreeRequest) -> driver::Result<UiNode> {
+            Err(DriverError::unsupported("ui_tree", Platform::Windows))
+        }
+        fn perform(&self, _: &InputAction) -> driver::Result<()> {
+            Ok(())
+        }
+        fn register_hotkey(&self, _: HotKey, _: HotKeyCallback) -> driver::Result<HotKeyId> {
+            Ok(HotKeyId(1))
+        }
+        fn unregister_hotkey(&self, _: HotKeyId) -> driver::Result<()> {
+            Ok(())
+        }
+        fn secret_get(&self, _: &str) -> driver::Result<Option<String>> {
+            Ok(None)
+        }
+        fn secret_set(&self, _: &str, _: &str) -> driver::Result<()> {
+            Ok(())
+        }
+        fn secret_delete(&self, _: &str) -> driver::Result<()> {
+            Ok(())
+        }
+        fn is_excluded(&self, _: &FocusedApp) -> bool {
+            false
+        }
+        fn capture_pause(&self) -> driver::Result<Option<driver::PauseReason>> {
+            Ok(None)
+        }
+    }
+
+    fn request() -> ObserveRequest {
+        ObserveRequest {
+            request_id: "r1".into(),
+            session_id: "s1".into(),
+            trigger: contracts::ProbeTrigger::Hotkey,
+            occurred_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+            deadline: None,
+            budget: Budget::default(),
+            privacy_policy: PrivacyPolicy::default(),
+            video_enabled: false,
+            video_duration_secs: 0,
+            screenshot_duration_mins: 10,
+        }
+    }
+
+    fn registry(reader: Arc<FakeReader>) -> ReaderRegistry {
+        ReaderRegistry::new(vec![reader])
+    }
+
+    #[test]
+    fn an_empty_registry_cost_nothing() {
+        let driver = FakeDriver::default();
+        let out = capture_readers(
+            &ReaderRegistry::default(),
+            &driver,
+            &request(),
+            &Cancel::default(),
+        );
+        assert!(out.evidence.is_empty());
+        assert!(out.issues.is_empty());
+        assert_eq!(driver.focused_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_admitted_capture_appends_reader_evidence_and_reads_context_once() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let driver = FakeDriver::default();
+        let out = capture_readers(
+            &registry(reader.clone()),
+            &driver,
+            &request(),
+            &Cancel::default(),
+        );
+        assert_eq!(out.evidence.len(), 1);
+        assert_eq!(out.evidence[0].tier, Tier::Text);
+        assert!(matches!(out.evidence[0].content, EvidenceContent::Text(_)));
+        assert!(out.issues.is_empty(), "{:?}", out.issues);
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.focused_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_pre_cancelled_capture_does_not_touch_the_driver() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let driver = FakeDriver::default();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let out = capture_readers(&registry(reader.clone()), &driver, &request(), &cancel);
+        assert!(out.evidence.is_empty());
+        assert_eq!(out.issues[0].kind, IssueKind::Cancelled);
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.focused_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_passed_deadline_starts_no_reader() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let driver = FakeDriver::default();
+        let mut request = request();
+        request.deadline = Some(SystemTime::UNIX_EPOCH);
+        let out = capture_readers(
+            &registry(reader.clone()),
+            &driver,
+            &request,
+            &Cancel::default(),
+        );
+        assert!(out.evidence.is_empty());
+        assert_eq!(out.issues[0].kind, IssueKind::OverBudget);
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.focused_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_slow_reader_is_dropped_at_the_time_budget() {
+        let reader = Arc::new(FakeReader::new(
+            "pdf_reader",
+            Behavior::Sleep(Duration::from_millis(25)),
+        ));
+        let driver = FakeDriver::default();
+        let mut request = request();
+        request.budget.time = Some(Duration::from_millis(5));
+        let out = capture_readers(&registry(reader), &driver, &request, &Cancel::default());
+        assert!(out.evidence.is_empty());
+        // The same 5 ms bounds the context read and the reader, so the note is `OverBudget`
+        // whether the budget ran out before the reader or while it slept; the call count would be
+        // timing-dependent and is covered deterministically by the registry's own late-reader
+        // test.
+        assert!(
+            out.issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget),
+            "{:?}",
+            out.issues
+        );
+    }
+
+    #[test]
+    fn a_failed_reader_only_adds_an_issue() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Fail));
+        let driver = FakeDriver::default();
+        let out = capture_readers(&registry(reader), &driver, &request(), &Cancel::default());
+        assert!(out.evidence.is_empty());
+        assert_eq!(out.issues.len(), 1);
+        assert_eq!(
+            out.issues[0].kind,
+            IssueKind::Downgraded,
+            "an optional reader failure must not suppress publishing"
+        );
+    }
+
+    #[test]
+    fn an_expired_reader_note_still_lets_the_capture_publish() {
+        // A stale locator is optional work: it must not trip the daemon's publish gate.
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Expire));
+        let driver = FakeDriver::default();
+        let out = capture_readers(&registry(reader), &driver, &request(), &Cancel::default());
+        assert!(out.evidence.is_empty());
+        assert_eq!(out.issues.len(), 1);
+        assert_eq!(out.issues[0].kind, IssueKind::Downgraded);
+    }
+
+    #[test]
+    fn optional_notes_keep_only_the_captures_own_cancellation() {
+        for kind in [IssueKind::Failed, IssueKind::Expired, IssueKind::Cancelled] {
+            assert_eq!(
+                optional_note(Issue::new(kind, "optional work"), false).kind,
+                IssueKind::Downgraded,
+                "{kind:?} from an optional read must not stop publishing"
+            );
+        }
+        assert_eq!(
+            optional_note(Issue::new(IssueKind::Cancelled, "capture cancelled"), true).kind,
+            IssueKind::Cancelled,
+            "a cancelled capture must stay unpublishable"
+        );
+    }
+
+    #[test]
+    fn a_future_deadline_is_not_shortened_by_the_elapsed_capture_time() {
+        // The snapshot already spent 100 ms; the deadline is still 200 ms away. Measuring the
+        // remaining time from the deadline and then subtracting the elapsed time again would
+        // leave only 100 ms.
+        let started = Instant::now() - Duration::from_millis(100);
+        let now = SystemTime::now();
+        let mut request = request();
+        request.deadline = Some(now + Duration::from_millis(200));
+        let budget = budget_for(&request, started, now).expect("the deadline is still ahead");
+        assert_eq!(budget.time, Some(Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn the_port_adapter_catalogs_and_invokes_the_registry() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let port =
+            ReaderToolPort::new(Arc::new(registry(reader.clone())), ReaderContext::default());
+        assert_eq!(port.catalog()[0].name, "pdf_reader");
+        let evidence = port
+            .invoke(
+                "pdf_reader",
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(evidence.tier, Tier::Text);
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+
+        let unknown = port
+            .invoke(
+                "missing",
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap_err();
+        assert_eq!(unknown.issue.kind, IssueKind::Unsupported);
+    }
+
+    #[test]
+    fn the_reader_evidence_never_needs_a_screenshot() {
+        // The fake driver's screenshot returns Unsupported; a successful capture proves the
+        // reader path never asks for a second screen.
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let driver = FakeDriver::default();
+        let out = capture_readers(&registry(reader), &driver, &request(), &Cancel::default());
+        assert_eq!(out.evidence.len(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_capture_drops_the_readers_result() {
+        let reader = Arc::new(FakeReader::new(
+            "pdf_reader",
+            Behavior::Sleep(Duration::from_millis(20)),
+        ));
+        let driver = FakeDriver::default();
+        let cancel = Cancel::default();
+        let trip = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            trip.cancel();
+        });
+        let out = capture_readers(&registry(reader), &driver, &request(), &cancel);
+        assert!(out.evidence.is_empty());
+        assert!(
+            out.issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Cancelled),
+            "{:?}",
+            out.issues
+        );
+    }
+}

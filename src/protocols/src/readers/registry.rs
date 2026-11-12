@@ -1,0 +1,902 @@
+//! The reader registry and the Probe-facing invocation seam (issue #225).
+//!
+//! A reader declares the same [`ToolManifest`] the Hunter plans with, and `invoke` has the same
+//! shape as `probe::ToolRegistryPort::invoke` (`tool`, `budget`, `cancel` → one [`Evidence`] or
+//! a failure carrying an [`Issue`]). The probe crate adapts this to its port; this crate cannot
+//! depend on the L3 trait without breaking the downward-only layer graph.
+//!
+//! Readers return a [`ReaderReport`], not `Evidence`: the registry mints the drill-down handle
+//! and records the wall-clock cost, so every reader uses one envelope and cannot forget the
+//! trust/provenance decisions from #224. A reader failure is a note, never a failed capture.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use common::Cancel;
+use contracts::{
+    Budget, Evidence, EvidenceHandle, Issue, IssueKind, SideEffect, Tier, ToolManifest,
+};
+
+use crate::readers::capabilities::{ContentCapability, ManifestPlatform, capability_manifest};
+use crate::readers::context::ReaderContext;
+use crate::readers::report::{ReaderKind, ReaderReport};
+
+/// A failed reader call: the issue to record and what it spent before failing. The shape mirrors
+/// `probe::ToolFailure`; a failed read still costs what it cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderFailure {
+    pub issue: Issue,
+    pub spent: Budget,
+}
+
+impl ReaderFailure {
+    pub fn new(issue: Issue) -> Self {
+        Self {
+            issue,
+            spent: Budget::default(),
+        }
+    }
+
+    pub fn spent(issue: Issue, spent: Budget) -> Self {
+        Self { issue, spent }
+    }
+}
+
+impl From<Issue> for ReaderFailure {
+    fn from(issue: Issue) -> Self {
+        Self::new(issue)
+    }
+}
+
+/// Call reader-supplied code behind a panic boundary. A reader is third-party code, so a panic
+/// in any of its trait calls is one `Failed` note naming the reader, never a failed capture; the
+/// daemon's outer catch stays as the last resort for the daemon's own code.
+fn guarded<T>(tool: &str, call: impl FnOnce() -> T) -> Result<T, Issue> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|_| {
+        Issue::new(
+            IssueKind::Failed,
+            format!("{tool} panicked; its result was dropped"),
+        )
+    })
+}
+
+/// One read-only reader. `manifest` is what the Hunter/Probe sees; `kind` joins it to the
+/// capability manifest; `applies` tells the registry whether this context is worth invoking.
+pub trait Reader: Send + Sync {
+    fn manifest(&self) -> ToolManifest;
+    fn kind(&self) -> ReaderKind;
+
+    /// Whether this reader can serve `context`. The default requires some source; a reader that
+    /// can handle a bare selection or another source may override it.
+    fn applies(&self, context: &ReaderContext) -> bool {
+        context.has_source()
+    }
+
+    /// Read the source. The registry bounds the call by `budget` and checks `cancel` before and
+    /// after; a wedged reader still has to return (the Probe's own deadline drops a late result).
+    fn read(
+        &self,
+        context: &ReaderContext,
+        budget: Budget,
+        cancel: &Cancel,
+    ) -> Result<ReaderReport, ReaderFailure>;
+}
+
+/// A catalog entry: the manifest a consumer plans with and the content kind it belongs to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReaderCatalogEntry {
+    pub manifest: ToolManifest,
+    pub kind: ReaderKind,
+}
+
+/// What one admitted capture's readers produced.
+#[derive(Debug, Default, PartialEq)]
+pub struct ReaderCapture {
+    pub evidence: Vec<Evidence>,
+    pub issues: Vec<Issue>,
+}
+
+/// The one registry every Probe capture consults. Readers are independent siblings; only this
+/// registry composes them, and only read-only manifests run.
+#[derive(Default)]
+pub struct ReaderRegistry {
+    readers: Vec<Arc<dyn Reader>>,
+    next_handle: AtomicU64,
+}
+
+impl ReaderRegistry {
+    pub fn new(readers: Vec<Arc<dyn Reader>>) -> Self {
+        Self {
+            readers,
+            next_handle: AtomicU64::new(0),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.readers.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.readers.len()
+    }
+
+    /// The manifests a `ToolRegistryPort`/Hunter catalog needs, in registration order. A reader
+    /// whose manifest panics is left out instead of unwinding the catalog.
+    pub fn catalog(&self) -> Vec<ToolManifest> {
+        self.readers
+            .iter()
+            .filter_map(|reader| guarded("a reader", || reader.manifest()).ok())
+            .collect()
+    }
+
+    pub fn catalog_entries(&self) -> Vec<ReaderCatalogEntry> {
+        self.readers
+            .iter()
+            .filter_map(|reader| {
+                let manifest = guarded("a reader", || reader.manifest()).ok()?;
+                let kind = guarded(&manifest.name, || reader.kind()).ok()?;
+                Some(ReaderCatalogEntry { manifest, kind })
+            })
+            .collect()
+    }
+
+    /// The capability rows for a registered reader's kind. This is the only availability table:
+    /// the registry does not invent a second one.
+    pub fn capability_for(&self, tool: &str) -> Result<Option<&'static ContentCapability>, Issue> {
+        let Some(reader) = self.reader(tool)? else {
+            return Ok(None);
+        };
+        let kind = guarded(tool, || reader.kind())?;
+        Ok(capability_manifest()?.content(kind))
+    }
+
+    /// Invoke one reader by manifest name. The result is one `Evidence` text item; every failure
+    /// is a [`ReaderFailure`], never a panic. The reader's own `budget.time` is a hard limit: a
+    /// call that returns later is discarded and reported as `OverBudget`.
+    pub fn invoke(
+        &self,
+        tool: &str,
+        context: &ReaderContext,
+        budget: Budget,
+        cancel: &Cancel,
+    ) -> Result<Evidence, ReaderFailure> {
+        let reader = match self.reader(tool) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => return Err(ReaderFailure::new(Issue::unsupported(tool))),
+            Err(issue) => return Err(ReaderFailure::new(issue)),
+        };
+        self.invoke_reader(reader, tool, context, budget, cancel)
+    }
+
+    /// Invoke this exact registered reader. `capture` uses it so two readers that share a
+    /// manifest name each run once instead of the first one running twice.
+    fn invoke_reader(
+        &self,
+        reader: &Arc<dyn Reader>,
+        tool: &str,
+        context: &ReaderContext,
+        budget: Budget,
+        cancel: &Cancel,
+    ) -> Result<Evidence, ReaderFailure> {
+        let manifest = match guarded(tool, || reader.manifest()) {
+            Ok(manifest) => manifest,
+            Err(issue) => return Err(ReaderFailure::new(issue)),
+        };
+        if manifest.name != tool {
+            return Err(ReaderFailure::new(Issue::unsupported(tool)));
+        }
+        if manifest.side_effect > SideEffect::ReadsUserState || manifest.tier != Tier::Text {
+            return Err(ReaderFailure::new(Issue::new(
+                IssueKind::Unsupported,
+                format!("{tool} is not a read-only text reader"),
+            )));
+        }
+        match guarded(tool, || reader.applies(context)) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ReaderFailure::new(Issue::new(
+                    IssueKind::Unsupported,
+                    format!("{tool} does not apply to the focused app"),
+                )));
+            }
+            Err(issue) => return Err(ReaderFailure::new(issue)),
+        }
+        if cancel.is_cancelled() {
+            return Err(ReaderFailure::new(Issue::new(
+                IssueKind::Cancelled,
+                format!("{tool} was cancelled before it started"),
+            )));
+        }
+        if budget.time == Some(Duration::ZERO) {
+            return Err(ReaderFailure::new(Issue::new(
+                IssueKind::OverBudget,
+                format!("no time left for {tool}"),
+            )));
+        }
+
+        let started = Instant::now();
+        let result = match guarded(tool, || reader.read(context, budget, cancel)) {
+            Ok(result) => result,
+            Err(issue) => Err(issue.into()),
+        };
+        let elapsed = started.elapsed();
+        if cancel.is_cancelled() {
+            return Err(ReaderFailure::spent(
+                Issue::new(
+                    IssueKind::Cancelled,
+                    format!("{tool} was cancelled; its partial result was dropped"),
+                ),
+                Budget {
+                    time: Some(elapsed),
+                    ..Budget::default()
+                },
+            ));
+        }
+        if let Some(limit) = budget.time
+            && elapsed > limit
+        {
+            return Err(ReaderFailure::spent(
+                Issue::new(
+                    IssueKind::OverBudget,
+                    format!(
+                        "{tool} took {} ms, over its {} ms budget; its result was dropped",
+                        elapsed.as_millis(),
+                        limit.as_millis()
+                    ),
+                ),
+                Budget {
+                    time: Some(elapsed),
+                    ..Budget::default()
+                },
+            ));
+        }
+        match result {
+            Ok(report) => {
+                // The block carries the app id so a subscriber can apply its own denied_apps
+                // policy to reader evidence, whose content is otherwise opaque.
+                let report = match context.app_id() {
+                    Some(id) => report.app_id(id),
+                    None => report,
+                };
+                let handle = EvidenceHandle(format!(
+                    "reader-{}-{tool}",
+                    self.next_handle.fetch_add(1, Ordering::Relaxed)
+                ));
+                Ok(report.into_evidence(handle, elapsed))
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// Run every applicable read-only reader once, stopping at cancellation or the overall time
+    /// budget. A failed reader contributes only its issue; the others still run.
+    pub fn capture(
+        &self,
+        context: &ReaderContext,
+        budget: Budget,
+        cancel: &Cancel,
+        allow_high_cost: bool,
+    ) -> ReaderCapture {
+        let mut out = ReaderCapture::default();
+        let started = Instant::now();
+        let deadline = budget.time.and_then(|limit| started.checked_add(limit));
+
+        for reader in &self.readers {
+            // Every reader-supplied call is third-party code; a panic is one note here, never a
+            // failed capture, so each call stays inside the same boundary.
+            let manifest = match guarded("a reader", || reader.manifest()) {
+                Ok(manifest) => manifest,
+                Err(issue) => {
+                    out.issues.push(issue);
+                    continue;
+                }
+            };
+            if manifest.side_effect > SideEffect::ReadsUserState || manifest.tier != Tier::Text {
+                out.issues.push(Issue::new(
+                    IssueKind::Unsupported,
+                    format!("{} is not a read-only text reader", manifest.name),
+                ));
+                continue;
+            }
+            match guarded(&manifest.name, || reader.applies(context)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(issue) => {
+                    out.issues.push(issue);
+                    continue;
+                }
+            }
+            let kind = match guarded(&manifest.name, || reader.kind()) {
+                Ok(kind) => kind,
+                Err(issue) => {
+                    out.issues.push(issue);
+                    continue;
+                }
+            };
+            if !allow_high_cost && matches!(kind, ReaderKind::Video | ReaderKind::Audio) {
+                out.issues.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "{} skipped: high-cost capture is paused until the next heartbeat",
+                        manifest.name
+                    ),
+                ));
+                continue;
+            }
+            if cancel.is_cancelled() {
+                out.issues.push(Issue::new(
+                    IssueKind::Cancelled,
+                    format!("cancelled before {}", manifest.name),
+                ));
+                break;
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                out.issues.push(Issue::new(
+                    IssueKind::OverBudget,
+                    format!("the reader deadline passed before {}", manifest.name),
+                ));
+                break;
+            }
+            let narrowed = Budget {
+                time: deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
+                ..budget
+            };
+            match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
+                Ok(evidence) => out.evidence.push(evidence),
+                Err(failure) => {
+                    // Only the capture's own limits stop the remaining readers: a reader that
+                    // cancelled its internal sub-operation or reported its own `OverBudget`
+                    // contributes its note, like any other optional failure, and the next reader
+                    // still runs while the capture has time left.
+                    let out_of_time = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                    let stop = cancel.is_cancelled()
+                        || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
+                    out.issues.push(failure.issue);
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The registry's capability view for a platform, used by the connector's status surface. A
+    /// reader whose manifest or kind panics is left out rather than unwinding the caller.
+    pub fn capabilities(&self, platform: ManifestPlatform) -> Result<CapabilityView, Issue> {
+        let manifest = capability_manifest()?;
+        let readers = self
+            .readers
+            .iter()
+            .filter_map(|reader| {
+                let tool = guarded("a reader", || reader.manifest()).ok()?.name;
+                let kind = guarded(&tool, || reader.kind()).ok()?;
+                let statuses = manifest
+                    .openers(kind)
+                    .iter()
+                    .filter(|opener| opener.available_on(platform))
+                    .map(|opener| opener.status)
+                    .collect();
+                Some(ReaderAvailability {
+                    tool,
+                    kind,
+                    statuses,
+                })
+            })
+            .collect();
+        Ok(CapabilityView { platform, readers })
+    }
+
+    /// Find a reader by manifest name. The name comes from reader code, so the lookup is guarded:
+    /// an unrelated panicking manifest is skipped, and the failure is returned only when no
+    /// reader matched, so a healthy lookup is never broken by a neighbour.
+    fn reader(&self, tool: &str) -> Result<Option<&Arc<dyn Reader>>, Issue> {
+        let mut panic = None;
+        for reader in &self.readers {
+            match guarded("a reader", || reader.manifest()) {
+                Ok(manifest) if manifest.name == tool => return Ok(Some(reader)),
+                Ok(_) => {}
+                Err(issue) => panic = panic.or(Some(issue)),
+            }
+        }
+        match panic {
+            Some(issue) => Err(issue),
+            None => Ok(None),
+        }
+    }
+}
+
+/// One registered reader's capability rows for a platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderAvailability {
+    pub tool: String,
+    pub kind: ReaderKind,
+    /// Every status the manifest has for this kind and platform; empty means no manifest entry.
+    pub statuses: Vec<crate::readers::capabilities::SupportStatus>,
+}
+
+/// The connector-facing status surface derived from the #224 manifest, never a second table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityView {
+    pub platform: ManifestPlatform,
+    pub readers: Vec<ReaderAvailability>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use contracts::{
+        Budget, CaptureMethod, Confidence, EvidenceContent, IssueKind, RedactionStatus, Tier,
+    };
+
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Behaviour {
+        Ok,
+        Fail,
+        Panic,
+        CancelInternally,
+        OverBudget,
+        Sleep(Duration),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PanicAt {
+        Manifest,
+        Kind,
+        Applies,
+    }
+
+    struct FakeReader {
+        name: String,
+        kind: ReaderKind,
+        side_effect: SideEffect,
+        applies: bool,
+        behaviour: Behaviour,
+        panic_at: Option<PanicAt>,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl FakeReader {
+        fn new(name: &str, kind: ReaderKind) -> Self {
+            Self {
+                name: name.into(),
+                kind,
+                side_effect: SideEffect::ReadsUserState,
+                applies: true,
+                behaviour: Behaviour::Ok,
+                panic_at: None,
+                calls: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    impl Reader for FakeReader {
+        fn manifest(&self) -> ToolManifest {
+            assert_ne!(
+                self.panic_at,
+                Some(PanicAt::Manifest),
+                "fake manifest panic"
+            );
+            ToolManifest {
+                name: self.name.clone(),
+                description: "fake reader".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Text,
+                side_effect: self.side_effect,
+            }
+        }
+
+        fn kind(&self) -> ReaderKind {
+            assert_ne!(self.panic_at, Some(PanicAt::Kind), "fake kind panic");
+            self.kind
+        }
+
+        fn applies(&self, _: &ReaderContext) -> bool {
+            assert_ne!(self.panic_at, Some(PanicAt::Applies), "fake applies panic");
+            self.applies
+        }
+
+        fn read(
+            &self,
+            _: &ReaderContext,
+            _: Budget,
+            _cancel: &Cancel,
+        ) -> Result<ReaderReport, ReaderFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.behaviour {
+                Behaviour::Ok => Ok(ReaderReport::new(
+                    self.kind,
+                    crate::readers::report::ReaderLocator::url("https://example.test"),
+                )
+                .content_window("body", 1024)),
+                Behaviour::Fail => Err(Issue::new(IssueKind::Failed, "fake failure").into()),
+                Behaviour::Panic => panic!("the fake reader panicked"),
+                Behaviour::CancelInternally => Err(Issue::new(
+                    IssueKind::Cancelled,
+                    "the reader cancelled its internal sub-operation",
+                )
+                .into()),
+                Behaviour::OverBudget => {
+                    Err(Issue::new(IssueKind::OverBudget, "the reader timed itself out").into())
+                }
+                Behaviour::Sleep(duration) => {
+                    std::thread::sleep(duration);
+                    Ok(ReaderReport::new(
+                        self.kind,
+                        crate::readers::report::ReaderLocator::url("https://example.test"),
+                    )
+                    .content_window("late", 1024))
+                }
+            }
+        }
+    }
+
+    fn context() -> ReaderContext {
+        ReaderContext {
+            app: Some(crate::readers::context::ReaderApp {
+                id: Some("test.exe".into()),
+                name: Some("Test".into()),
+                pid: Some(1),
+                window_title: Some("Test".into()),
+            }),
+            ..ReaderContext::default()
+        }
+    }
+
+    #[test]
+    fn a_catalog_entry_is_discoverable_with_its_kind() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader::new(
+            "pdf_reader",
+            ReaderKind::Pdf,
+        ))]);
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.catalog()[0].name, "pdf_reader");
+        assert_eq!(registry.catalog_entries()[0].kind, ReaderKind::Pdf);
+        assert_eq!(
+            registry.capability_for("pdf_reader").unwrap().unwrap().kind,
+            ReaderKind::Pdf
+        );
+    }
+
+    #[test]
+    fn one_invocation_returns_text_evidence_with_a_minted_handle() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader::new(
+            "webpage_reader",
+            ReaderKind::WebPage,
+        ))]);
+        let evidence = registry
+            .invoke(
+                "webpage_reader",
+                &context(),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(evidence.tier, Tier::Text);
+        assert_eq!(evidence.provenance.method, CaptureMethod::Adapter);
+        assert_eq!(evidence.provenance.tool, "webpage_reader");
+        assert_eq!(evidence.redaction.status, RedactionStatus::None);
+        assert_eq!(evidence.provenance.confidence, Confidence::High);
+        assert!(matches!(evidence.content, EvidenceContent::Text(_)));
+        assert!(evidence.handle.0.starts_with("reader-0-webpage_reader"));
+    }
+
+    #[test]
+    fn capture_runs_each_applicable_reader_once() {
+        let first = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf));
+        let second = Arc::new(FakeReader {
+            applies: false,
+            ..FakeReader::new("audio_analyzer", ReaderKind::Audio)
+        });
+        let calls = first.calls.clone();
+        let registry = ReaderRegistry::new(vec![first, second]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.evidence.len(), 1);
+        assert!(captured.issues.is_empty(), "{:?}", captured.issues);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_reader_only_adds_an_issue() {
+        let failure = Arc::new(FakeReader {
+            behaviour: Behaviour::Fail,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let success = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
+        let registry = ReaderRegistry::new(vec![failure, success]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.evidence.len(), 1);
+        assert_eq!(captured.issues.len(), 1);
+        assert_eq!(captured.issues[0].kind, IssueKind::Failed);
+    }
+
+    #[test]
+    fn a_reader_panicking_outside_read_is_also_one_note() {
+        let readers: Vec<Arc<dyn Reader>> = vec![
+            Arc::new(FakeReader {
+                panic_at: Some(PanicAt::Manifest),
+                ..FakeReader::new("manifest_reader", ReaderKind::Pdf)
+            }),
+            Arc::new(FakeReader {
+                panic_at: Some(PanicAt::Applies),
+                ..FakeReader::new("applies_reader", ReaderKind::WebPage)
+            }),
+            Arc::new(FakeReader {
+                panic_at: Some(PanicAt::Kind),
+                ..FakeReader::new("kind_reader", ReaderKind::Document)
+            }),
+            Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf)),
+        ];
+        let registry = ReaderRegistry::new(readers);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), false);
+        assert_eq!(captured.evidence.len(), 1, "the healthy reader still runs");
+        assert_eq!(captured.issues.len(), 3);
+        assert!(
+            captured
+                .issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::Failed),
+            "{:?}",
+            captured.issues
+        );
+    }
+
+    #[test]
+    fn catalog_and_capabilities_skip_a_reader_whose_manifest_panics() {
+        let registry = ReaderRegistry::new(vec![
+            Arc::new(FakeReader {
+                panic_at: Some(PanicAt::Manifest),
+                ..FakeReader::new("broken_reader", ReaderKind::Pdf)
+            }),
+            Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf)),
+        ]);
+        let catalog = registry.catalog();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].name, "pdf_reader");
+        assert_eq!(registry.catalog_entries().len(), 1);
+        let view = registry.capabilities(ManifestPlatform::Windows).unwrap();
+        assert_eq!(view.readers.len(), 1);
+        assert_eq!(view.readers[0].tool, "pdf_reader");
+        // The healthy reader stays reachable even though an earlier manifest panicked.
+        assert!(
+            registry
+                .invoke(
+                    "pdf_reader",
+                    &context(),
+                    Budget::default(),
+                    &Cancel::default()
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_matches_nothing_surfaces_a_panicking_manifest_as_a_failure() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader {
+            panic_at: Some(PanicAt::Manifest),
+            ..FakeReader::new("broken_reader", ReaderKind::Pdf)
+        })]);
+        let failure = registry
+            .invoke("missing", &context(), Budget::default(), &Cancel::default())
+            .unwrap_err();
+        assert_eq!(failure.issue.kind, IssueKind::Failed);
+        assert!(registry.capability_for("missing").is_err());
+    }
+
+    #[test]
+    fn a_panicking_reader_is_one_note_and_later_readers_still_run() {
+        let panicking = Arc::new(FakeReader {
+            behaviour: Behaviour::Panic,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
+        let later_calls = later.calls.clone();
+        let registry = ReaderRegistry::new(vec![panicking, later]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.issues.len(), 1);
+        assert_eq!(captured.issues[0].kind, IssueKind::Failed);
+        assert_eq!(captured.evidence.len(), 1, "the capture itself survives");
+        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_pre_cancelled_call_runs_nothing() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf));
+        let calls = reader.calls.clone();
+        let registry = ReaderRegistry::new(vec![reader]);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let captured = registry.capture(&context(), Budget::default(), &cancel, true);
+        assert!(captured.evidence.is_empty());
+        assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_cancel_while_the_reader_runs_drops_its_result() {
+        let reader = Arc::new(FakeReader {
+            behaviour: Behaviour::Sleep(Duration::from_millis(30)),
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let registry = Arc::new(ReaderRegistry::new(vec![reader]));
+        let cancel = Cancel::default();
+        let trip = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            trip.cancel();
+        });
+        let captured = registry.capture(&context(), Budget::default(), &cancel, true);
+        assert!(captured.evidence.is_empty());
+        assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
+    }
+
+    #[test]
+    fn a_late_reader_is_dropped_and_the_budget_is_reported() {
+        let reader = Arc::new(FakeReader {
+            behaviour: Behaviour::Sleep(Duration::from_millis(25)),
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let registry = ReaderRegistry::new(vec![reader]);
+        let captured = registry.capture(
+            &context(),
+            Budget {
+                time: Some(Duration::from_millis(5)),
+                ..Budget::default()
+            },
+            &Cancel::default(),
+            true,
+        );
+        assert!(captured.evidence.is_empty());
+        assert_eq!(captured.issues[0].kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn a_mutating_reader_never_runs() {
+        let reader = Arc::new(FakeReader {
+            side_effect: SideEffect::Mutates,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let calls = reader.calls.clone();
+        let registry = ReaderRegistry::new(vec![reader]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert!(captured.evidence.is_empty());
+        assert_eq!(captured.issues[0].kind, IssueKind::Unsupported);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_paused_lease_skips_only_the_high_cost_readers() {
+        let video = Arc::new(FakeReader::new("video_watcher", ReaderKind::Video));
+        let audio = Arc::new(FakeReader::new("audio_analyzer", ReaderKind::Audio));
+        let pdf = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf));
+        let video_calls = video.calls.clone();
+        let audio_calls = audio.calls.clone();
+        let pdf_calls = pdf.calls.clone();
+        let registry = ReaderRegistry::new(vec![video, audio, pdf]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), false);
+        assert_eq!(captured.evidence.len(), 1);
+        assert_eq!(video_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(audio_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pdf_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(captured.issues.len(), 2);
+        assert!(
+            captured
+                .issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_reader_cancelling_its_own_sub_operation_does_not_stop_later_readers() {
+        let cancelling = Arc::new(FakeReader {
+            behaviour: Behaviour::CancelInternally,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
+        let later_calls = later.calls.clone();
+        let registry = ReaderRegistry::new(vec![cancelling, later]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.issues.len(), 1);
+        assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
+        assert_eq!(
+            captured.evidence.len(),
+            1,
+            "the reader after the one that cancelled itself still runs"
+        );
+        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_reader_reporting_its_own_over_budget_does_not_stop_later_readers() {
+        let limited = Arc::new(FakeReader {
+            behaviour: Behaviour::OverBudget,
+            ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+        });
+        let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
+        let later_calls = later.calls.clone();
+        let registry = ReaderRegistry::new(vec![limited, later]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.issues.len(), 1);
+        assert_eq!(captured.issues[0].kind, IssueKind::OverBudget);
+        assert_eq!(
+            captured.evidence.len(),
+            1,
+            "the capture still had time, so the next reader runs"
+        );
+        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_block_records_the_app_for_subscriber_deny_filters() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader::new(
+            "pdf_reader",
+            ReaderKind::Pdf,
+        ))]);
+        let evidence = registry
+            .invoke(
+                "pdf_reader",
+                &context(),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        let EvidenceContent::Text(text) = &evidence.content else {
+            panic!("expected text")
+        };
+        assert!(text.contains("\napp.id: test.exe\n"), "{text}");
+    }
+
+    #[test]
+    fn two_readers_sharing_a_manifest_name_each_run_once() {
+        let first = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf));
+        let second = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Document));
+        let first_calls = first.calls.clone();
+        let second_calls = second.calls.clone();
+        let registry = ReaderRegistry::new(vec![first, second]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.evidence.len(), 2);
+        assert!(captured.issues.is_empty(), "{:?}", captured.issues);
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn capabilities_do_not_list_a_channel_the_platform_cannot_run() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader::new(
+            "audio_analyzer",
+            ReaderKind::Audio,
+        ))]);
+        let linux = registry.capabilities(ManifestPlatform::Linux).unwrap();
+        assert_eq!(
+            linux.readers[0].statuses,
+            vec![
+                crate::readers::capabilities::SupportStatus::Untested,
+                crate::readers::capabilities::SupportStatus::Tested,
+            ],
+            "only the project connector and the platform-neutral file parser remain on Linux"
+        );
+        let windows = registry.capabilities(ManifestPlatform::Windows).unwrap();
+        assert!(windows.readers[0].statuses.len() > linux.readers[0].statuses.len());
+    }
+
+    #[test]
+    fn capabilities_come_from_the_manifest_for_the_platform() {
+        let registry = ReaderRegistry::new(vec![Arc::new(FakeReader::new(
+            "pdf_reader",
+            ReaderKind::Pdf,
+        ))]);
+        let view = registry.capabilities(ManifestPlatform::Windows).unwrap();
+        assert_eq!(view.platform, ManifestPlatform::Windows);
+        assert_eq!(view.readers.len(), 1);
+        assert!(
+            view.readers[0]
+                .statuses
+                .contains(&crate::readers::capabilities::SupportStatus::Tested)
+        );
+    }
+}

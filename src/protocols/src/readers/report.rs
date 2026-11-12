@@ -12,6 +12,7 @@
 //! ```text
 //! schema: tweakie.multimedia-reader/0.1
 //! kind: pdf
+//! app.id: chrome.exe
 //! locator.type: file
 //! locator.value: file:///tmp/paper.pdf
 //! locator.confidence: high
@@ -27,8 +28,10 @@
 //! <bounded page text>
 //! ```
 //!
-//! `provenance.source` repeats the locator for consumers that rank evidence before reading the
-//! block; `provenance.tool` names the reader (`pdf_reader`, ...), and the evidence is always
+//! `app.id` is optional: it is present when the registry had an identified focused app and lets
+//! a subscriber apply its own `denied_apps` policy to the reader evidence. `provenance.source`
+//! repeats the locator for consumers that rank evidence before reading the block;
+//! `provenance.tool` names the reader (`pdf_reader`, ...), and the evidence is always
 //! `Tier::Text`, `Trust::Untrusted`, `CaptureMethod::Adapter`.
 
 use std::fmt::Write as _;
@@ -88,6 +91,19 @@ impl ReaderKind {
             Self::Audio => "audio_analyzer",
             Self::Document => "document_reader",
         }
+    }
+
+    /// The kind whose reader uses `tool`, for joining a registry catalog to the manifest.
+    pub fn from_tool_name(tool: &str) -> Option<Self> {
+        [
+            Self::Pdf,
+            Self::WebPage,
+            Self::Video,
+            Self::Audio,
+            Self::Document,
+        ]
+        .into_iter()
+        .find(|kind| kind.tool() == tool)
     }
 }
 
@@ -241,6 +257,9 @@ impl ReaderField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReaderReport {
     kind: ReaderKind,
+    /// The focused app's stable id, when the registry knows it. It lets a subscriber deny the
+    /// app without parsing the content, which is the only place the identity appears.
+    app_id: Option<String>,
     locator: ReaderLocator,
     position: Vec<ReaderField>,
     attention: Vec<ReaderField>,
@@ -260,6 +279,7 @@ impl ReaderReport {
     pub fn new(kind: ReaderKind, locator: ReaderLocator) -> Self {
         Self {
             kind,
+            app_id: None,
             locator,
             position: Vec::new(),
             attention: Vec::new(),
@@ -274,6 +294,13 @@ impl ReaderReport {
             issues: Vec::new(),
             redaction: RedactionStatus::None,
         }
+    }
+
+    /// Record the focused app whose content this report contains. The registry sets it before
+    /// minting evidence; a subscriber uses it to apply its own `denied_apps` policy.
+    pub fn app_id(mut self, id: impl Into<String>) -> Self {
+        self.app_id = Some(id.into());
+        self
     }
 
     pub fn position(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -334,6 +361,9 @@ impl ReaderReport {
         let mut out = String::new();
         let _ = writeln!(out, "schema: {READER_BLOCK_SCHEMA}");
         let _ = writeln!(out, "kind: {}", self.kind.as_str());
+        if let Some(app_id) = &self.app_id {
+            let _ = writeln!(out, "app.id: {}", metadata(app_id, MAX_METADATA_CHARS));
+        }
         let _ = writeln!(out, "locator.type: {}", self.locator.kind.as_str());
         let _ = writeln!(
             out,
