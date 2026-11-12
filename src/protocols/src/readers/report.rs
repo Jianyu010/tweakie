@@ -80,6 +80,8 @@ pub enum ReaderKind {
     Video,
     Audio,
     Document,
+    /// Generic accessibility-tree text for an app without a dedicated adapter (#240).
+    ScreenText,
 }
 
 impl ReaderKind {
@@ -91,6 +93,7 @@ impl ReaderKind {
             Self::Video => "video",
             Self::Audio => "audio",
             Self::Document => "document",
+            Self::ScreenText => "screen-text",
         }
     }
 
@@ -102,6 +105,7 @@ impl ReaderKind {
             Self::Video => "video_watcher",
             Self::Audio => "audio_analyzer",
             Self::Document => "document_reader",
+            Self::ScreenText => "screen_text_reader",
         }
     }
 
@@ -113,6 +117,7 @@ impl ReaderKind {
             Self::Video,
             Self::Audio,
             Self::Document,
+            Self::ScreenText,
         ]
         .into_iter()
         .find(|kind| kind.tool() == tool)
@@ -720,6 +725,16 @@ mod tests {
         .source_state(Some(true), "test-opener.Saved")
         .position_alignment(PositionAlignment::SameSource)
         .content_window("page three text", 16 * 1024)
+    }
+
+    #[test]
+    fn screen_text_has_its_own_kind_and_tool_name() {
+        assert_eq!(ReaderKind::ScreenText.as_str(), "screen-text");
+        assert_eq!(ReaderKind::ScreenText.tool(), "screen_text_reader");
+        assert_eq!(
+            ReaderKind::from_tool_name("screen_text_reader"),
+            Some(ReaderKind::ScreenText)
+        );
     }
 
     #[test]

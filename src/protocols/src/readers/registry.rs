@@ -73,6 +73,13 @@ pub trait Reader: Send + Sync {
         context.has_source()
     }
 
+    /// Whether this is a generic fallback. `capture` runs fallback readers only when no
+    /// non-fallback reader produced evidence for the same capture (#240). An explicit `invoke`
+    /// still runs it, because the caller named it directly.
+    fn fallback(&self) -> bool {
+        false
+    }
+
     /// Read the source. The registry bounds the call by `budget` and checks `cancel` before and
     /// after; a wedged reader still has to return (the Probe's own deadline drops a late result).
     fn read(
@@ -293,79 +300,129 @@ impl ReaderRegistry {
         let started = Instant::now();
         let deadline = budget.time.and_then(|limit| started.checked_add(limit));
 
-        for reader in &self.readers {
-            // Every reader-supplied call is third-party code; a panic is one note here, never a
-            // failed capture, so each call stays inside the same boundary.
-            let manifest = match guarded("a reader", || reader.manifest()) {
-                Ok(manifest) => manifest,
-                Err(issue) => {
-                    out.issues.push(issue);
+        // Specific readers run first. A fallback reader (the generic accessibility read) only
+        // runs when none of them produced evidence for this capture (#240).
+        for fallback_pass in [false, true] {
+            if fallback_pass {
+                if cancel.is_cancelled()
+                    || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    break;
+                }
+                if !out.evidence.is_empty() {
+                    for reader in &self.readers {
+                        // A panicking manifest/applies/fallback call was already reported when
+                        // the specific pass visited this reader; do not add a second note here.
+                        let Ok(manifest) = guarded("a reader", || reader.manifest()) else {
+                            continue;
+                        };
+                        if !matches!(
+                            guarded(&manifest.name, || reader.applies(context)),
+                            Ok(true)
+                        ) {
+                            continue;
+                        }
+                        if matches!(guarded(&manifest.name, || reader.fallback()), Ok(true)) {
+                            out.issues.push(Issue::new(
+                                IssueKind::Downgraded,
+                                format!(
+                                    "{} skipped: a specific reader produced evidence",
+                                    manifest.name
+                                ),
+                            ));
+                        }
+                    }
+                    break;
+                }
+            }
+
+            for reader in &self.readers {
+                // Every reader-supplied call is third-party code; a panic is one note here,
+                // never a failed capture, so each call stays inside the same boundary.
+                let manifest = match guarded("a reader", || reader.manifest()) {
+                    Ok(manifest) => manifest,
+                    Err(issue) => {
+                        out.issues.push(issue);
+                        continue;
+                    }
+                };
+                if manifest.side_effect > SideEffect::ReadsUserState || manifest.tier != Tier::Text
+                {
+                    out.issues.push(Issue::new(
+                        IssueKind::Unsupported,
+                        format!("{} is not a read-only text reader", manifest.name),
+                    ));
                     continue;
                 }
-            };
-            if manifest.side_effect > SideEffect::ReadsUserState || manifest.tier != Tier::Text {
-                out.issues.push(Issue::new(
-                    IssueKind::Unsupported,
-                    format!("{} is not a read-only text reader", manifest.name),
-                ));
-                continue;
-            }
-            match guarded(&manifest.name, || reader.applies(context)) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(issue) => {
-                    out.issues.push(issue);
+                let is_fallback = match guarded(&manifest.name, || reader.fallback()) {
+                    Ok(fallback) => fallback,
+                    Err(issue) => {
+                        out.issues.push(issue);
+                        continue;
+                    }
+                };
+                if is_fallback != fallback_pass {
                     continue;
                 }
-            }
-            let kind = match guarded(&manifest.name, || reader.kind()) {
-                Ok(kind) => kind,
-                Err(issue) => {
-                    out.issues.push(issue);
+                match guarded(&manifest.name, || reader.applies(context)) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(issue) => {
+                        out.issues.push(issue);
+                        continue;
+                    }
+                }
+                let kind = match guarded(&manifest.name, || reader.kind()) {
+                    Ok(kind) => kind,
+                    Err(issue) => {
+                        out.issues.push(issue);
+                        continue;
+                    }
+                };
+                if !allow_high_cost && matches!(kind, ReaderKind::Video | ReaderKind::Audio) {
+                    out.issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        format!(
+                            "{} skipped: high-cost capture is paused until the next heartbeat",
+                            manifest.name
+                        ),
+                    ));
                     continue;
                 }
-            };
-            if !allow_high_cost && matches!(kind, ReaderKind::Video | ReaderKind::Audio) {
-                out.issues.push(Issue::new(
-                    IssueKind::Downgraded,
-                    format!(
-                        "{} skipped: high-cost capture is paused until the next heartbeat",
-                        manifest.name
-                    ),
-                ));
-                continue;
-            }
-            if cancel.is_cancelled() {
-                out.issues.push(Issue::new(
-                    IssueKind::Cancelled,
-                    format!("cancelled before {}", manifest.name),
-                ));
-                break;
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                out.issues.push(Issue::new(
-                    IssueKind::OverBudget,
-                    format!("the reader deadline passed before {}", manifest.name),
-                ));
-                break;
-            }
-            let narrowed = Budget {
-                time: deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
-                ..budget
-            };
-            match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
-                Ok(evidence) => out.evidence.push(evidence),
-                Err(failure) => {
-                    // Only the capture's own limits stop the remaining readers: a reader that
-                    // cancelled its internal sub-operation or reported its own `OverBudget`
-                    // contributes its note, like any other optional failure, and the next reader
-                    // still runs while the capture has time left.
-                    let out_of_time = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-                    let stop = cancel.is_cancelled()
-                        || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
-                    out.issues.push(failure.issue);
-                    if stop {
-                        break;
+                if cancel.is_cancelled() {
+                    out.issues.push(Issue::new(
+                        IssueKind::Cancelled,
+                        format!("cancelled before {}", manifest.name),
+                    ));
+                    break;
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    out.issues.push(Issue::new(
+                        IssueKind::OverBudget,
+                        format!("the reader deadline passed before {}", manifest.name),
+                    ));
+                    break;
+                }
+                let narrowed = Budget {
+                    time: deadline
+                        .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+                    ..budget
+                };
+                match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
+                    Ok(evidence) => out.evidence.push(evidence),
+                    Err(failure) => {
+                        // Only the capture's own limits stop the remaining readers: a reader that
+                        // cancelled its internal sub-operation or reported its own `OverBudget`
+                        // contributes its note, like any other optional failure, and the next reader
+                        // still runs while the capture has time left.
+                        let out_of_time =
+                            deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                        let stop = cancel.is_cancelled()
+                            || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
+                        out.issues.push(failure.issue);
+                        if stop {
+                            break;
+                        }
                     }
                 }
             }

@@ -7,12 +7,14 @@
 //! [`context`] is the read-only focused-app snapshot a reader may see, and [`registry`] composes
 //! the independent readers without introducing a second protocol tree.
 
+mod accessible;
 mod capabilities;
 mod context;
 mod freshness;
 mod registry;
 mod report;
 
+pub use accessible::{AccessibleTextReader, SCREEN_TEXT_TOOL};
 pub use capabilities::{
     AccessMode, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest, ContentCapability,
     ManifestPlatform, OpenerCapability, PlatformSupport, SupportStatus, capability_manifest,

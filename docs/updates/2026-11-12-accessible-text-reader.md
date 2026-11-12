@@ -1,0 +1,14 @@
+- 2026-11-12 — **Generic accessible-text reader for unadapted apps (#240)**: readers now have a
+  sixth kind, `screen-text` (`screen_text_reader`), for apps without a dedicated adapter. It
+  reads the focused window's UIA/AX tree bounded by depth and node count and renders it through
+  the shared `ui_tree` text renderer, producing one `ReaderReport` with `locator.type=none`,
+  `position.window`, `content.origin=app-live`, `content.freshness=live` and
+  `content.position_alignment=same-source`; a truncated walk lowers confidence. It is a
+  fallback reader: `ReaderRegistry::capture` runs specific readers first and offers it only when
+  none produced evidence, recording one `Downgraded` note per skipped fallback otherwise. The
+  capability manifest gains three `any` opener rows (Windows UIA and macOS AX as `expected`,
+  Linux as `unsupported`), taking the seed to 46 openers. The macOS driver now implements
+  `ui_tree` over AX under the Accessibility permission and the default-deny capture policy; the
+  walk sets a short messaging timeout per element and never changes focus or user state. Windows
+  evidence is local; macOS is compile-checked and awaits CI evidence; Linux stays compile/test
+  only. Refs #205, refs #240.

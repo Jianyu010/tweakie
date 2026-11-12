@@ -373,15 +373,16 @@ mod tests {
     }
 
     #[test]
-    fn the_seed_has_all_five_kinds_and_forty_three_openers() {
+    fn the_seed_has_all_six_kinds_and_forty_six_openers() {
         let manifest = manifest();
-        assert_eq!(manifest.content.len(), 5);
+        assert_eq!(manifest.content.len(), 6);
         for kind in [
             ReaderKind::Pdf,
             ReaderKind::WebPage,
             ReaderKind::Video,
             ReaderKind::Audio,
             ReaderKind::Document,
+            ReaderKind::ScreenText,
         ] {
             let content = manifest.content(kind).expect("kind is present");
             assert!(!content.formats.is_empty(), "{kind:?} formats");
@@ -389,7 +390,7 @@ mod tests {
             assert!(!content.openers.is_empty(), "{kind:?} openers");
         }
         let total: usize = manifest.content.iter().map(|c| c.openers.len()).sum();
-        assert_eq!(total, 43);
+        assert_eq!(total, 46);
     }
 
     #[test]

@@ -245,8 +245,48 @@ impl OsDriver for MacDriver {
         screen::displays()
     }
 
-    fn ui_tree(&self, _request: &UiTreeRequest) -> Result<UiNode> {
-        Err(todo("ui_tree"))
+    // AX tree of the frontmost window. Accessibility must be granted, the app must have a stable
+    // identity, and the driver's default-deny policy must allow it before any element is read
+    // (#240). The walk is bounded by depth and node count and never changes the user's state.
+    fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
+        autoreleasepool(|_| {
+            if !ax::trusted() {
+                return Err(DriverError::PermissionDenied(Permission::Accessibility));
+            }
+            let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+                return Err(DriverError::Os {
+                    operation: "ui_tree",
+                    message: "no frontmost app".into(),
+                });
+            };
+            let id = app
+                .bundleIdentifier()
+                .map(|id| id.to_string())
+                .filter(|id| !id.trim().is_empty());
+            let Some(id) = id else {
+                return Err(DriverError::Os {
+                    operation: "ui_tree",
+                    message: "the foreground app could not be identified".into(),
+                });
+            };
+            let pid = u32::try_from(app.processIdentifier()).map_err(|_| DriverError::Os {
+                operation: "ui_tree",
+                message: "the foreground app has no process id".into(),
+            })?;
+            let focused = FocusedApp {
+                name: app.localizedName().map(|name| name.to_string()),
+                id: Some(id),
+                pid: Some(pid),
+                ..FocusedApp::default()
+            };
+            if self.policy.is_excluded(&focused) {
+                return Err(DriverError::Os {
+                    operation: "ui_tree",
+                    message: "the foreground app is excluded".into(),
+                });
+            }
+            ax::ui_tree(pid, *request)
+        })
     }
 
     fn perform(&self, _action: &InputAction) -> Result<()> {
