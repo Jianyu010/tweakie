@@ -18,7 +18,7 @@ use ambient_rt::api::{
 };
 use contracts::AttentionTail;
 use driver::{DriverError, HotKeyId, OsDriver};
-use media_manager::api::{ConversationStore, EvidenceCache};
+use media_manager::api::{ConversationStore, EvidenceCache, MediaManager};
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
 use recorder::api::Recorder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -61,6 +61,10 @@ pub struct App {
     /// The full items behind this conversation's drill-down handles (#4, slice E). Memory only,
     /// and cleared whenever the panel starts a new conversation or resumes another.
     pub evidence_cache: Arc<EvidenceCache>,
+    /// The L1 owner for ephemeral frames and, later, metadata/artifact writes (#243). It opens
+    /// lazily, so constructing it writes nothing; in-process capture will inject it through
+    /// `ambient_rt::api::media_port` once the desktop Probe client lands (#242).
+    pub media: Arc<Mutex<MediaManager>>,
     pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// The in-memory recent-activity buffer (ADR-0003); runs only while the setting is on.
     pub recorder: Arc<Recorder>,
@@ -693,7 +697,9 @@ fn main() {
 
             let paths = app.path();
             let settings_path = Settings::path(paths.app_config_dir()?);
-            let history_path = ConversationStore::default_path(&paths.data_dir()?);
+            let data_dir = paths.data_dir()?;
+            let history_path = ConversationStore::default_path(&data_dir);
+            let media_base = data_dir.join("Tweakie");
             let settings = Settings::load(&settings_path);
             let first_launch = settings.agent.is_none();
             app.manage(App {
@@ -705,6 +711,7 @@ fn main() {
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::default()),
                 evidence_cache: Arc::new(EvidenceCache::new()),
+                media: Arc::new(Mutex::new(MediaManager::new(media_base))),
                 task: Mutex::new(None),
                 recorder,
                 tails,

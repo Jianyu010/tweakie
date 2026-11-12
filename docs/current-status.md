@@ -1,6 +1,6 @@
 # Current status
 
-Updated 2026-11-11. This page is mutable current guidance, not a history log.
+Updated 2026-11-12. This page is mutable current guidance, not a history log.
 
 ## What is accepted and built on `main` today
 
@@ -45,8 +45,13 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   the default `put_ephemeral` still refuses without evicting), and the cross-process frame
   transport direction — additive chunked fetch over the existing loopback IPC — is recorded in
   [ADR-0008](adr/0008-loopback-media-fetch.md) (`Proposed`) with no platform code yet (#221).
-  The per-put policy is not yet wired through `probe::MediaPort`, which still calls the
-  refuse-only `put_ephemeral`; that port change is follow-up work.
+  The policy now reaches production writers (#243): `probe::MediaPort::put_ephemeral_with`
+  carries the frame's display and priority (the cursor display is `Normal`, other displays
+  `InactiveDisplay`; with no cursor crop no display is marked inactive) and the extraction
+  clock, the legacy `put_ephemeral` keeps the refuse-only default, the Probe daemon writes
+  through a `MediaManager`-backed port with a 256 MiB budget,
+  and the desktop app constructs its own `MediaManager`; cross-process frame fetch remains
+  #242/ADR-0008.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
   confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
 - **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (length-prefixed JSON)

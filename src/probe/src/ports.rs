@@ -1,23 +1,63 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use common::Cancel;
 use contracts::{AttentionClip, Budget, Evidence, Issue, MediaKind, MediaRef, ToolManifest};
 
 pub use media_manager::api::EvidenceCachePort;
 
+/// What one ephemeral put says about the item beyond kind, bytes and lifetime. It is not a
+/// serialized boundary type: the store's budget and whether it may evict stay with the store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaPutPolicy {
+    /// The display the bytes show, as the driver numbers them.
+    pub display: Option<u64>,
+    /// How readily a put-time budget eviction may reclaim the item.
+    pub priority: MediaPriority,
+}
+
+/// How valuable an ephemeral item is under memory pressure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaPriority {
+    /// An item of a display the user is not looking at.
+    InactiveDisplay,
+    /// An ordinary item; also the historical default.
+    #[default]
+    Normal,
+    /// Never reclaimed by a put (a TTL sweep still applies).
+    Pinned,
+}
+
 /// Where the Probe writes the pixels and clips behind an observation's `media` refs. The runtime
 /// injects the media manager (#193); the Probe only ever sees this trait, so the media store can
 /// land, change or crash independently of the capture path. Strictly ephemeral: nothing here is
-/// persisted (Invariants 4 & 6). Any budget eviction policy (display identity, priority,
-/// leases) belongs to the injected manager, not this port; carrying that policy across this
-/// port is pending follow-up work (see #221's status entry).
+/// persisted (Invariants 4 & 6). A caller that knows more about an item opts in through
+/// [`Self::put_ephemeral_with`]; an implementor that cannot evict keeps the refuse-only behavior
+/// of [`Self::put_ephemeral`] through its default.
 pub trait MediaPort: Send + Sync {
     /// Stores `bytes` as memory-resident media expiring after `ttl`; returns the handle the
     /// observation carries plus any issues (over budget, denied, …). A failed put returns a ref
-    /// with empty `id`, never made-up data.
+    /// with empty `id`, never made-up data. This path never asks the store to evict.
     fn put_ephemeral(&self, kind: MediaKind, bytes: &[u8], ttl: Duration)
     -> (MediaRef, Vec<Issue>);
+
+    /// Stores `bytes` with display identity and priority, expiring after `ttl` from `now`; the
+    /// same `now` governs lease liveness, so caller and store agree on time. An eviction-capable
+    /// store overrides this and may reclaim unleased, unpinned items to make room. The default
+    /// ignores the policy and delegates to [`Self::put_ephemeral`], so the historical
+    /// refuse-only contract remains for stores that do not opt in. A failed put still returns
+    /// an empty-id ref.
+    fn put_ephemeral_with(
+        &self,
+        kind: MediaKind,
+        bytes: &[u8],
+        ttl: Duration,
+        now: SystemTime,
+        policy: MediaPutPolicy,
+    ) -> (MediaRef, Vec<Issue>) {
+        let _ = (now, policy);
+        self.put_ephemeral(kind, bytes, ttl)
+    }
 }
 
 /// Structured one-shot model calls (`inference`), for the model leaves.
@@ -95,4 +135,61 @@ pub struct Ports {
     /// an insert carrying a session the cache has already left is refused, so a hunt abandoned
     /// by a new ask or a conversation switch cannot write into the next session (#4, slice E).
     pub cache_session: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use contracts::{IssueKind, MediaLocation};
+
+    use super::*;
+
+    /// A store that predates the policy-aware put: only the refuse-only method exists.
+    struct Refusing;
+
+    impl MediaPort for Refusing {
+        fn put_ephemeral(
+            &self,
+            kind: MediaKind,
+            bytes: &[u8],
+            _ttl: Duration,
+        ) -> (MediaRef, Vec<Issue>) {
+            (
+                MediaRef {
+                    id: String::new(),
+                    kind,
+                    location: MediaLocation::Memory,
+                    ttl: None,
+                    size_bytes: 0,
+                    created_at: SystemTime::UNIX_EPOCH,
+                    issues: vec![],
+                },
+                vec![Issue::new(
+                    IssueKind::OverBudget,
+                    format!("refused {} bytes", bytes.len()),
+                )],
+            )
+        }
+    }
+
+    #[test]
+    fn the_default_policy_put_keeps_the_refuse_only_contract() {
+        let store = Refusing;
+        let (media, issues) = store.put_ephemeral_with(
+            MediaKind::Screenshot,
+            b"pixels",
+            Duration::from_secs(30),
+            SystemTime::UNIX_EPOCH,
+            MediaPutPolicy {
+                display: Some(2),
+                priority: MediaPriority::Pinned,
+            },
+        );
+
+        assert!(
+            media.id.is_empty(),
+            "the default returns the store's refusal"
+        );
+        assert_eq!(issues[0].kind, IssueKind::OverBudget);
+        assert_eq!(issues[0].message, "refused 6 bytes");
+    }
 }

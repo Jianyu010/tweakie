@@ -54,12 +54,12 @@ L0 Shared:       contracts · common · rules
 | `protocols` | `driver`, `contracts`, `common`, `rules` | Read-only sensing tools and UI tree inspectors. |
 | `inference` | `contracts`, `common`, `rules` | Structured LLM/VLM callers; zero dependency on UI or agent backends. |
 | `engines` | `driver`, `guard`, `contracts`, `common`, `rules` | Action actuation engines behind Guard checks. |
-| `probe` | `recorder`, `protocols`, `inference`, `driver`, `contracts`, `common`, `rules` | **FORBIDDEN: `engines`**. Context probing is read-only by construction. |
+| `probe` | `recorder`, `protocols`, `inference`, `driver`, `media-manager`, `contracts`, `common`, `rules` | **FORBIDDEN: `engines`**. Context probing is read-only by construction; `media-manager` is used only for the `EvidenceCachePort` trait re-export. |
 | `model-call` | `inference`, `contracts`, `common`, `rules` | Agent providers and prompt renderers; no direct OS or engine calls. |
 | `tweaker` | `engines`, `protocols`, `guard`, `contracts`, `common`, `rules` | Action intent routing and post-action sensor verification. |
 | `ambient-rt` | `probe`, `model-call`, `tweaker`, `recorder`, `protocols`, `inference`, `engines`, `driver`, `guard`, `media-manager`, `contracts`, `common`, `rules` | Composition root and orchestration state machine. |
 | `ui` | `ambient-rt`, `model-call`, `recorder`, `protocols`, `media-manager`, `guard`, `driver`, `driver-macos`, `driver-windows`, `contracts`, `common`, `rules` | Tauri frontend, system tray, window lifecycle. |
-| `probe-cli` | `probe`, `protocols`, `recorder`, `driver`, `driver-macos`, `driver-windows`, `contracts`, `common`, `rules` | Headless diagnostic tool. |
+| `probe-cli` | `ambient-rt`, `probe`, `protocols`, `recorder`, `media-manager`, `driver`, `driver-macos`, `driver-windows`, `contracts`, `common`, `rules` | Headless diagnostic tool; `ambient-rt` supplies the MediaManager-backed `MediaPort`. |
 | `usecase` | `ambient-rt`, `probe`, `model-call`, `recorder`, `protocols`, `media-manager`, `driver`, `driver-macos`, `driver-windows`, `contracts`, `common`, `rules` | Automated end-to-end evaluation harness. |
 | `mcp-server` | `ambient-rt`, `contracts`, `common`, `rules` | External Model Context Protocol interface. |
 
