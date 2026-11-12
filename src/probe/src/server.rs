@@ -4,25 +4,87 @@
 //! takes the accept loop or the other connections down — the daemon keeps serving. Everything
 //! request-shaped is answered; heartbeats are one-way liveness and get no frame.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use common::Cancel;
 use contracts::{
-    Capabilities, GetCapabilitiesRequest, Issue, IssueKind, ObservationEvent, ObservationId,
-    ObserveRequest, ObserveResponse, PrivacyPolicy, ProbeMessage, ProbeSessionId, ProbeTrigger,
-    SubscribeRequest,
+    Capabilities, FetchMediaRequest, GetCapabilitiesRequest, Issue, IssueKind, LeaseId, MediaChunk,
+    MediaId, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PrivacyPolicy,
+    ProbeMessage, ProbeSessionId, ProbeTrigger, SubscribeRequest,
 };
 use rules::DebounceRules;
 
 use crate::connector::{Connector, Decision, HighCost};
+use crate::ports::MediaRead;
+
+/// A fetch response that carries no bytes and ends the transfer, with the reason.
+fn chunk_without_bytes(request: &FetchMediaRequest, issue: Issue) -> ProbeMessage {
+    ProbeMessage::MediaChunk(MediaChunk {
+        request_id: request.request_id.clone(),
+        media_id: request.media_id.clone(),
+        offset: request.offset,
+        bytes: Vec::new(),
+        total_len: 0,
+        eof: true,
+        issues: vec![issue],
+    })
+}
+
+/// An unknown or expired item is always `Expired`, even when the store reported a plainer
+/// failure; the caller cannot distinguish "never existed" from "already reclaimed".
+fn expired_chunk(request: &FetchMediaRequest, issues: Vec<Issue>) -> ProbeMessage {
+    let issues = if issues.is_empty() {
+        vec![Issue::new(
+            IssueKind::Expired,
+            format!("ephemeral media {} is no longer held", request.media_id),
+        )]
+    } else {
+        issues
+            .into_iter()
+            .map(|issue| Issue {
+                kind: IssueKind::Expired,
+                ..issue
+            })
+            .collect()
+    };
+    ProbeMessage::MediaChunk(MediaChunk {
+        request_id: request.request_id.clone(),
+        media_id: request.media_id.clone(),
+        offset: request.offset,
+        bytes: Vec::new(),
+        total_len: 0,
+        eof: true,
+        issues,
+    })
+}
+
+/// Compare the per-launch token without an early exit on the first differing byte.
+fn tokens_match(expected: &str, presented: &str) -> bool {
+    let expected = expected.as_bytes();
+    let presented = presented.as_bytes();
+    expected.len() == presented.len()
+        && expected
+            .iter()
+            .zip(presented)
+            .fold(0u8, |different, (a, b)| different | (a ^ b))
+            == 0
+}
 
 /// Frames longer than this are a bug or an attack on the loopback link; the connection is dropped.
 const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
+
+/// The largest raw media chunk a fetch response carries. Base64 inflates it by a third, still
+/// far below [`MAX_FRAME_BYTES`].
+pub const MAX_MEDIA_CHUNK_BYTES: u32 = 4 * 1024 * 1024;
+
+/// How long a fetched item stays protected from eviction when a reader abandons it mid-fetch.
+const MEDIA_LEASE_TTL: Duration = Duration::from_secs(300);
 
 /// At most this many observations stay replayable in the log; the oldest are evicted and a
 /// subscriber resuming behind the retained range is told its cursor was lost.
@@ -45,6 +107,48 @@ pub trait ProbeService: Send + Sync + 'static {
         cancel: &Cancel,
         high_cost: HighCost,
     ) -> ObserveResponse;
+
+    /// Reads up to `max_bytes` of an ephemeral item at `offset`. The default service cannot read
+    /// back what it stored and reports `Unsupported`.
+    fn read_media(
+        &self,
+        id: &MediaId,
+        offset: u64,
+        max_bytes: usize,
+        now: SystemTime,
+    ) -> (Option<MediaRead>, Vec<Issue>) {
+        let _ = (id, offset, max_bytes, now);
+        (
+            None,
+            vec![Issue::new(
+                IssueKind::Unsupported,
+                "this Probe cannot read ephemeral media back",
+            )],
+        )
+    }
+
+    /// Takes the lease a fetch holds while it reads an item. The default refuses.
+    fn lease_media(
+        &self,
+        id: &MediaId,
+        now: SystemTime,
+        ttl: Duration,
+    ) -> (Option<LeaseId>, Vec<Issue>) {
+        let _ = (id, now, ttl);
+        (
+            None,
+            vec![Issue::new(
+                IssueKind::Unsupported,
+                "this Probe cannot lease ephemeral media for fetching",
+            )],
+        )
+    }
+
+    /// Releases a fetch lease; a service that cannot lease has nothing to release.
+    fn release_media(&self, lease: &LeaseId) -> Vec<Issue> {
+        let _ = lease;
+        Vec::new()
+    }
 }
 
 /// Completed observations in cursor order; a reconnecting subscriber replays from here.
@@ -249,6 +353,29 @@ pub struct ProbeDaemon<S: ProbeService> {
     /// Events buffered per live subscription before the subscriber is treated as stuck and
     /// unregistered; small in tests.
     subscription_queue: usize,
+    /// Fetch support is off until the launcher supplies a token; without it the daemon neither
+    /// advertises nor serves fetch, so an older or unconfigured peer never sees the path.
+    media_fetch: Option<MediaFetch>,
+}
+
+struct MediaFetch {
+    token: String,
+    max_chunk_bytes: u32,
+}
+
+/// Per-connection fetch leases. Dropping the guard releases whatever a fetch still held when the
+/// peer hung up, so an abandoned reader cannot pin memory until the lease TTL expires.
+struct MediaLeases<'a, S: ProbeService> {
+    service: &'a S,
+    leases: HashMap<MediaId, LeaseId>,
+}
+
+impl<S: ProbeService> Drop for MediaLeases<'_, S> {
+    fn drop(&mut self) {
+        for lease in self.leases.values() {
+            let _ = self.service.release_media(lease);
+        }
+    }
 }
 
 impl<S: ProbeService> ProbeDaemon<S> {
@@ -261,7 +388,23 @@ impl<S: ProbeService> ProbeDaemon<S> {
             next_subscription: Mutex::new(0),
             next_connection: AtomicU64::new(0),
             subscription_queue: SUBSCRIPTION_QUEUE,
+            media_fetch: None,
         }
+    }
+
+    /// Enables `FetchMedia` with a per-launch bearer token. The launcher generates the token and
+    /// delivers it out of band (an environment variable, not argv, so it does not appear in the
+    /// process list); the daemon never logs it. `max_chunk_bytes` is clamped to
+    /// [`MAX_MEDIA_CHUNK_BYTES`].
+    pub fn with_media_fetch(mut self, token: impl Into<String>, max_chunk_bytes: u32) -> Self {
+        let token = token.into();
+        if !token.is_empty() {
+            self.media_fetch = Some(MediaFetch {
+                token,
+                max_chunk_bytes: max_chunk_bytes.clamp(1, MAX_MEDIA_CHUNK_BYTES),
+            });
+        }
+        self
     }
 
     /// Answer requests until the process is signalled. The default SIGTERM/SIGINT disposition
@@ -301,14 +444,33 @@ impl<S: ProbeService> ProbeDaemon<S> {
     ) -> io::Result<()> {
         let mut reader = stream.try_clone()?;
         let writer = Arc::new(Mutex::new(stream));
+        let mut media_leases = MediaLeases {
+            service: self.service.as_ref(),
+            leases: HashMap::new(),
+        };
         loop {
             let Some(message) = read_frame(&mut reader)? else {
                 return Ok(());
             };
             match message {
                 ProbeMessage::GetCapabilities(request) => {
-                    let response = ProbeMessage::Capabilities(self.service.capabilities(&request));
-                    write_frame(&writer, &response)?;
+                    let mut capabilities = self.service.capabilities(&request);
+                    // The transport, not the capture service, owns fetch availability: it is on
+                    // only when a token was configured and is within the chunk cap.
+                    match &self.media_fetch {
+                        Some(fetch) => {
+                            capabilities.media_fetch = true;
+                            capabilities.max_media_chunk_bytes = fetch.max_chunk_bytes;
+                        }
+                        None => {
+                            capabilities.media_fetch = false;
+                            capabilities.max_media_chunk_bytes = 0;
+                        }
+                    }
+                    write_frame(&writer, &ProbeMessage::Capabilities(capabilities))?;
+                }
+                ProbeMessage::FetchMedia(request) => {
+                    self.handle_fetch(request, &mut media_leases.leases, &writer)?;
                 }
                 ProbeMessage::Observe(request) => {
                     let daemon = self.clone();
@@ -339,9 +501,70 @@ impl<S: ProbeService> ProbeDaemon<S> {
                 ProbeMessage::Capabilities(_)
                 | ProbeMessage::ObserveResponse(_)
                 | ProbeMessage::Observation(_)
-                | ProbeMessage::Cancelled(_) => {}
+                | ProbeMessage::Cancelled(_)
+                | ProbeMessage::MediaChunk(_) => {}
             }
         }
+    }
+
+    /// Serve one bounded media chunk. The first chunk for an id takes a lease; EOF or a failure
+    /// releases it, and a connection that disappears releases it through [`MediaLeases`].
+    fn handle_fetch(
+        &self,
+        request: FetchMediaRequest,
+        leases: &mut HashMap<MediaId, LeaseId>,
+        writer: &Arc<Mutex<TcpStream>>,
+    ) -> io::Result<()> {
+        let Some(fetch) = &self.media_fetch else {
+            let issue = Issue::new(IssueKind::PermissionDenied, "media fetch is not enabled");
+            return write_frame(writer, &chunk_without_bytes(&request, issue));
+        };
+        if !tokens_match(&fetch.token, &request.token) {
+            let issue = Issue::new(
+                IssueKind::PermissionDenied,
+                "media fetch requires the daemon's bearer token",
+            );
+            return write_frame(writer, &chunk_without_bytes(&request, issue));
+        }
+        let now = SystemTime::now();
+        let max_bytes = usize::try_from(request.max_bytes.min(fetch.max_chunk_bytes).max(1))
+            .unwrap_or(usize::MAX);
+        let lease = match leases.get(&request.media_id) {
+            Some(lease) => lease.clone(),
+            None => {
+                let (lease, issues) =
+                    self.service
+                        .lease_media(&request.media_id, now, MEDIA_LEASE_TTL);
+                let Some(lease) = lease else {
+                    return write_frame(writer, &expired_chunk(&request, issues));
+                };
+                leases.insert(request.media_id.clone(), lease.clone());
+                lease
+            }
+        };
+        let (read, issues) =
+            self.service
+                .read_media(&request.media_id, request.offset, max_bytes, now);
+        let Some(read) = read else {
+            leases.remove(&request.media_id);
+            let _ = self.service.release_media(&lease);
+            return write_frame(writer, &expired_chunk(&request, issues));
+        };
+        let eof = request.offset.saturating_add(read.bytes.len() as u64) >= read.total_len;
+        if eof {
+            leases.remove(&request.media_id);
+            let _ = self.service.release_media(&lease);
+        }
+        let chunk = MediaChunk {
+            request_id: request.request_id,
+            media_id: request.media_id,
+            offset: request.offset,
+            bytes: read.bytes,
+            total_len: read.total_len,
+            eof,
+            issues,
+        };
+        write_frame(writer, &ProbeMessage::MediaChunk(chunk))
     }
 
     /// Gate one Observe, run its capture off the connection thread, then publish and answer.
@@ -667,9 +890,13 @@ mod tests {
 
     use super::*;
 
-    /// A service whose capture behaviour each test defines as a closure.
+    /// A service whose capture behaviour each test defines as a closure. It also holds a small
+    /// in-memory media map and lease set for the fetch tests.
     struct FakeService {
         capture: Box<CaptureFn>,
+        media: Mutex<HashMap<MediaId, Vec<u8>>>,
+        leases: Mutex<HashMap<String, MediaId>>,
+        next_lease: AtomicU64,
     }
 
     type CaptureFn =
@@ -684,7 +911,23 @@ mod tests {
         ) -> Self {
             Self {
                 capture: Box::new(capture),
+                media: Mutex::new(HashMap::new()),
+                leases: Mutex::new(HashMap::new()),
+                next_lease: AtomicU64::new(0),
             }
+        }
+
+        fn store_media(&self, id: &str, bytes: &[u8]) {
+            self.media.lock().unwrap().insert(id.into(), bytes.to_vec());
+        }
+
+        /// Models an item whose TTL or eviction reclaims it between two chunks.
+        fn expire_media(&self, id: &str) {
+            self.media.lock().unwrap().remove(id);
+        }
+
+        fn held_leases(&self) -> usize {
+            self.leases.lock().unwrap().len()
         }
 
         /// One capture per call, with the given trigger stamped on a marker event.
@@ -722,6 +965,8 @@ mod tests {
                 captures: vec![CaptureKind::Screenshot, CaptureKind::Video],
                 max_video_duration_secs: crate::connector::MAX_VIDEO_DURATION_SECS,
                 max_screenshot_age_mins: crate::connector::MAX_SCREENSHOT_AGE_MINS,
+                media_fetch: false,
+                max_media_chunk_bytes: 0,
                 issues: vec![],
             }
         }
@@ -735,6 +980,65 @@ mod tests {
         ) -> ObserveResponse {
             (self.capture)(request, observation_id, cancel, high_cost)
         }
+
+        fn read_media(
+            &self,
+            id: &MediaId,
+            offset: u64,
+            max_bytes: usize,
+            _now: SystemTime,
+        ) -> (Option<MediaRead>, Vec<Issue>) {
+            let media = self.media.lock().unwrap();
+            let Some(bytes) = media.get(id) else {
+                return (
+                    None,
+                    vec![Issue::new(IssueKind::Expired, format!("no media {id}"))],
+                );
+            };
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start > bytes.len() {
+                return (
+                    None,
+                    vec![Issue::new(IssueKind::Failed, "offset past the item")],
+                );
+            }
+            let end = start.saturating_add(max_bytes).min(bytes.len());
+            (
+                Some(MediaRead {
+                    bytes: bytes[start..end].to_vec(),
+                    total_len: bytes.len() as u64,
+                }),
+                vec![],
+            )
+        }
+
+        fn lease_media(
+            &self,
+            id: &MediaId,
+            _now: SystemTime,
+            _ttl: Duration,
+        ) -> (Option<LeaseId>, Vec<Issue>) {
+            if !self.media.lock().unwrap().contains_key(id) {
+                return (
+                    None,
+                    vec![Issue::new(IssueKind::Expired, format!("no media {id}"))],
+                );
+            }
+            let lease = LeaseId(format!(
+                "lease-{}",
+                self.next_lease.fetch_add(1, Ordering::SeqCst)
+            ));
+            self.leases
+                .lock()
+                .unwrap()
+                .insert(lease.0.clone(), id.clone());
+            (Some(lease), vec![])
+        }
+
+        fn release_media(&self, lease: &LeaseId) -> Vec<Issue> {
+            self.leases.lock().unwrap().remove(&lease.0);
+            vec![]
+        }
     }
 
     /// Bind a daemon on a loopback port and serve it; also hand the tests the daemon so
@@ -746,6 +1050,217 @@ mod tests {
         let running = daemon.clone();
         std::thread::spawn(move || running.run(listener));
         (addr, daemon)
+    }
+
+    fn start_fetch(service: Arc<FakeService>, token: &str, max_chunk: u32) -> SocketAddr {
+        let daemon = Arc::new(
+            ProbeDaemon::new(service, DebounceRules::default()).with_media_fetch(token, max_chunk),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || daemon.run(listener));
+        addr
+    }
+
+    fn fetch_chunk(
+        addr: SocketAddr,
+        token: &str,
+        id: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> MediaChunk {
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::FetchMedia(FetchMediaRequest {
+            request_id: "f".into(),
+            media_id: id.into(),
+            offset,
+            max_bytes,
+            token: token.into(),
+        }));
+        match client.recv() {
+            ProbeMessage::MediaChunk(chunk) => chunk,
+            other => panic!("expected MediaChunk, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_chunked_fetch_reassembles_the_bytes_and_releases_its_lease() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        let payload: Vec<u8> = (0..3000).map(|byte| byte as u8).collect();
+        service.store_media("m-1", &payload);
+        let addr = start_fetch(service.clone(), "secret", 1024);
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::GetCapabilities(GetCapabilitiesRequest {
+            request_id: "c".into(),
+            protocol_version: contracts::PROTOCOL_VERSION,
+        }));
+        let ProbeMessage::Capabilities(capabilities) = client.recv() else {
+            panic!("expected Capabilities");
+        };
+        assert!(capabilities.media_fetch);
+        assert_eq!(capabilities.max_media_chunk_bytes, 1024);
+
+        let mut assembled = Vec::new();
+        loop {
+            client.send(&ProbeMessage::FetchMedia(FetchMediaRequest {
+                request_id: "f".into(),
+                media_id: "m-1".into(),
+                offset: assembled.len() as u64,
+                // A larger request is clamped to the advertised cap.
+                max_bytes: u32::MAX,
+                token: "secret".into(),
+            }));
+            let ProbeMessage::MediaChunk(chunk) = client.recv() else {
+                panic!("expected MediaChunk");
+            };
+            assert!(chunk.issues.is_empty(), "{:?}", chunk.issues);
+            assert!(chunk.bytes.len() <= 1024, "the chunk cap was honoured");
+            assert_eq!(chunk.total_len, payload.len() as u64);
+            assembled.extend_from_slice(&chunk.bytes);
+            if chunk.eof {
+                break;
+            }
+        }
+        assert_eq!(assembled, payload, "the chunks reassemble the item");
+        assert_eq!(service.held_leases(), 0, "EOF released the fetch lease");
+    }
+
+    #[test]
+    fn a_fetch_without_a_valid_token_is_refused() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        service.store_media("m-1", b"pixels");
+        let addr = start_fetch(service.clone(), "secret", 1024);
+
+        for token in ["", "wrong"] {
+            let chunk = fetch_chunk(addr, token, "m-1", 0, 1024);
+            assert!(chunk.bytes.is_empty(), "no bytes for {token:?}");
+            assert!(chunk.eof);
+            assert!(
+                chunk
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == IssueKind::PermissionDenied),
+                "{:?}",
+                chunk.issues
+            );
+        }
+        assert_eq!(service.held_leases(), 0, "a refused fetch takes no lease");
+    }
+
+    #[test]
+    fn an_unknown_item_is_expired_and_a_connection_close_releases_the_lease() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        service.store_media("m-1", &[7u8; 2048]);
+        let addr = start_fetch(service.clone(), "secret", 1024);
+
+        let unknown = fetch_chunk(addr, "secret", "m-404", 0, 1024);
+        assert!(unknown.bytes.is_empty());
+        assert!(unknown.eof);
+        assert!(
+            unknown
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Expired),
+            "{:?}",
+            unknown.issues
+        );
+
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::FetchMedia(FetchMediaRequest {
+            request_id: "f".into(),
+            media_id: "m-1".into(),
+            offset: 0,
+            max_bytes: 1024,
+            token: "secret".into(),
+        }));
+        let ProbeMessage::MediaChunk(chunk) = client.recv() else {
+            panic!("expected MediaChunk");
+        };
+        assert!(!chunk.eof);
+        assert_eq!(service.held_leases(), 1, "a mid-fetch item is leased");
+        drop(client);
+        for _ in 0..100 {
+            if service.held_leases() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            service.held_leases(),
+            0,
+            "the closed connection released it"
+        );
+    }
+
+    #[test]
+    fn an_item_that_expires_mid_fetch_answers_expired_and_releases_the_lease() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        service.store_media("m-1", &[7u8; 2048]);
+        let addr = start_fetch(service.clone(), "secret", 1024);
+        let mut client = Client::connect(addr);
+
+        client.send(&ProbeMessage::FetchMedia(FetchMediaRequest {
+            request_id: "f1".into(),
+            media_id: "m-1".into(),
+            offset: 0,
+            max_bytes: 1024,
+            token: "secret".into(),
+        }));
+        let ProbeMessage::MediaChunk(first) = client.recv() else {
+            panic!("expected MediaChunk");
+        };
+        assert_eq!(first.bytes.len(), 1024);
+        assert!(!first.eof);
+        assert_eq!(service.held_leases(), 1);
+
+        service.expire_media("m-1");
+        client.send(&ProbeMessage::FetchMedia(FetchMediaRequest {
+            request_id: "f2".into(),
+            media_id: "m-1".into(),
+            offset: 1024,
+            max_bytes: 1024,
+            token: "secret".into(),
+        }));
+        let ProbeMessage::MediaChunk(second) = client.recv() else {
+            panic!("expected MediaChunk");
+        };
+        assert!(second.bytes.is_empty(), "no bytes after expiry");
+        assert!(second.eof);
+        assert!(
+            second
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Expired),
+            "{:?}",
+            second.issues
+        );
+        assert_eq!(service.held_leases(), 0, "the failed chunk released it");
+    }
+
+    #[test]
+    fn fetch_is_not_advertised_without_a_launch_token() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        service.store_media("m-1", b"pixels");
+        let (addr, _) = start(service.clone());
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::GetCapabilities(GetCapabilitiesRequest {
+            request_id: "c".into(),
+            protocol_version: contracts::PROTOCOL_VERSION,
+        }));
+        let ProbeMessage::Capabilities(capabilities) = client.recv() else {
+            panic!("expected Capabilities");
+        };
+        assert!(!capabilities.media_fetch);
+        assert_eq!(capabilities.max_media_chunk_bytes, 0);
+
+        let chunk = fetch_chunk(addr, "secret", "m-1", 0, 1024);
+        assert!(chunk.bytes.is_empty());
+        assert!(
+            chunk
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::PermissionDenied)
+        );
     }
 
     struct Client {

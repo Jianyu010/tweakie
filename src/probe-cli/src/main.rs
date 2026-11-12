@@ -27,14 +27,14 @@ use std::time::{Duration, Instant, SystemTime};
 use common::Cancel;
 use contracts::{
     AttentionEvent, AttentionEventKind, Capabilities, CaptureKind, EvidenceContent, EvidenceHandle,
-    Frame, FrameTier, GetCapabilitiesRequest, Issue, IssueKind, ObservationEvent, ObservationId,
-    ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
+    Frame, FrameTier, GetCapabilitiesRequest, Issue, IssueKind, LeaseId, MediaId, ObservationEvent,
+    ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
 };
 use driver::{OsDriver, UiNode, UiTreeRequest};
 use media_manager::api::MediaManager;
 use probe::api::{
-    HighCost, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort, ProbeDaemon,
-    ProbeService, capture_readers_from, extract_context,
+    HighCost, MAX_MEDIA_CHUNK_BYTES, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort,
+    MediaRead, ProbeDaemon, ProbeService, capture_readers_from, extract_context,
 };
 use protocols::api::ReaderRegistry;
 use recorder::api::Recorder;
@@ -337,7 +337,18 @@ fn daemon(args: Vec<String>) -> ExitCode {
         .expect("a bound listener has an address");
     println!("probe daemon listening on {bound}");
     eprintln!("probe: serving the Probe protocol until SIGTERM");
-    Arc::new(ProbeDaemon::new(service, DebounceRules::default())).run(listener);
+    let mut daemon = ProbeDaemon::new(service, DebounceRules::default());
+    // The launcher (the companion process) generates the token and passes it out of band; absent
+    // or empty means fetch stays off and is never advertised. The value is never logged.
+    if let Some(token) = media_fetch_token(|key| std::env::var(key).ok()) {
+        daemon = daemon.with_media_fetch(token, MAX_MEDIA_CHUNK_BYTES);
+    }
+    Arc::new(daemon).run(listener);
+}
+
+/// `TWEAKIE_PROBE_MEDIA_TOKEN` enables media fetch; an empty value is treated as absent.
+fn media_fetch_token(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    env("TWEAKIE_PROBE_MEDIA_TOKEN").filter(|token| !token.is_empty())
 }
 
 /// The daemon's capture implementation: a Recorder snapshot packaged by the Probe's context
@@ -363,8 +374,34 @@ impl ProbeService for DaemonService {
             ],
             max_video_duration_secs: MAX_VIDEO_DURATION_SECS,
             max_screenshot_age_mins: MAX_SCREENSHOT_AGE_MINS,
+            // The daemon's transport advertises fetch once a launch token is configured.
+            media_fetch: false,
+            max_media_chunk_bytes: 0,
             issues: vec![],
         }
+    }
+
+    fn read_media(
+        &self,
+        id: &MediaId,
+        offset: u64,
+        max_bytes: usize,
+        now: SystemTime,
+    ) -> (Option<MediaRead>, Vec<Issue>) {
+        self.media.read_ephemeral(id, offset, max_bytes, now)
+    }
+
+    fn lease_media(
+        &self,
+        id: &MediaId,
+        now: SystemTime,
+        ttl: Duration,
+    ) -> (Option<LeaseId>, Vec<Issue>) {
+        self.media.lease_ephemeral(id, now, ttl)
+    }
+
+    fn release_media(&self, lease: &LeaseId) -> Vec<Issue> {
+        self.media.release_ephemeral(lease)
     }
 
     fn capture(
@@ -730,6 +767,22 @@ mod tests {
             media_base_from(env_from(&[("XDG_DATA_HOME", ""), ("HOME", "/home/me")])),
             PathBuf::from("/home/me/.local/share/tweakie/probe"),
             "an empty XDG_DATA_HOME is ignored"
+        );
+    }
+
+    #[test]
+    fn a_launch_token_is_read_only_from_its_own_variable() {
+        assert_eq!(media_fetch_token(|_| None), None, "absent keeps fetch off");
+        assert_eq!(
+            media_fetch_token(|_| Some(String::new())),
+            None,
+            "an empty token keeps fetch off"
+        );
+        assert_eq!(
+            media_fetch_token(|key| {
+                (key == "TWEAKIE_PROBE_MEDIA_TOKEN").then(|| "launch-token".to_owned())
+            }),
+            Some("launch-token".to_owned())
         );
     }
 }

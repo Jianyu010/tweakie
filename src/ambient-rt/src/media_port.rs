@@ -5,9 +5,11 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use contracts::{Issue, IssueKind, MediaKind, MediaLocation, MediaRef, TtlPolicy};
+use contracts::{
+    Issue, IssueKind, LeaseId, MediaId, MediaKind, MediaLocation, MediaRef, TtlPolicy,
+};
 use media_manager::api::{EphemeralEviction, EphemeralPriority, EphemeralPutOptions, MediaManager};
-use probe::api::{MediaPort, MediaPriority, MediaPutPolicy};
+use probe::api::{MediaPort, MediaPriority, MediaPutPolicy, MediaRead};
 
 /// The shared media manager as the Probe's media port. The caller configures the manager's
 /// budget and base before wrapping it; the port can only add items, never choose the budget.
@@ -90,6 +92,65 @@ impl MediaPort for MediaManagerPort {
         }));
         (report.media.unwrap_or_else(|| refused(kind, now)), issues)
     }
+
+    fn read_ephemeral(
+        &self,
+        id: &MediaId,
+        offset: u64,
+        max_bytes: usize,
+        now: SystemTime,
+    ) -> (Option<MediaRead>, Vec<Issue>) {
+        let mut manager = self.lock();
+        // Expiry is enforced on the read path too: a fetch after the TTL reports `Expired` rather
+        // than resurrecting data, and the memory-only sweep never touches the artifact store.
+        manager.gc_ephemeral(now);
+        let Some(bytes) = manager.get_ephemeral(id) else {
+            return (
+                None,
+                vec![Issue::new(
+                    IssueKind::Expired,
+                    format!("ephemeral media {id} is no longer held"),
+                )],
+            );
+        };
+        let total_len = bytes.len() as u64;
+        let Ok(start) = usize::try_from(offset) else {
+            return (None, vec![offset_issue(offset, total_len)]);
+        };
+        if start > bytes.len() {
+            return (None, vec![offset_issue(offset, total_len)]);
+        }
+        let end = start.saturating_add(max_bytes).min(bytes.len());
+        (
+            Some(MediaRead {
+                bytes: bytes[start..end].to_vec(),
+                total_len,
+            }),
+            Vec::new(),
+        )
+    }
+
+    fn lease_ephemeral(
+        &self,
+        id: &MediaId,
+        now: SystemTime,
+        ttl: Duration,
+    ) -> (Option<LeaseId>, Vec<Issue>) {
+        let mut manager = self.lock();
+        manager.gc_ephemeral(now);
+        manager.acquire(id, now, ttl)
+    }
+
+    fn release_ephemeral(&self, lease: &LeaseId) -> Vec<Issue> {
+        self.lock().release(lease)
+    }
+}
+
+fn offset_issue(offset: u64, total_len: u64) -> Issue {
+    Issue::new(
+        IssueKind::Failed,
+        format!("media offset {offset} is beyond the {total_len} byte item"),
+    )
 }
 
 /// The refusal shape the port promises: empty id, no TTL, no bytes.
@@ -334,6 +395,84 @@ mod tests {
             !base_of(&manager).join("media.sqlite3").exists(),
             "the artifact database was never opened"
         );
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_read_returns_the_requested_range_and_the_total_length() {
+        let dir = temp_base("read");
+        let manager = manager_with(&dir, 100);
+        let port = media_port(manager.clone());
+        let (media, _) = port.put_ephemeral_with(
+            MediaKind::Frame,
+            b"abcdef",
+            Duration::from_secs(60),
+            T0,
+            MediaPutPolicy::default(),
+        );
+
+        let (range, issues) = port.read_ephemeral(&media.id, 2, 3, T0);
+        assert!(issues.is_empty(), "{issues:?}");
+        let range = range.expect("the item is held");
+        assert_eq!(range.bytes, b"cde");
+        assert_eq!(range.total_len, 6);
+
+        let (none, issues) = port.read_ephemeral(&media.id, 0, 3, T0 + Duration::from_secs(61));
+        assert!(none.is_none());
+        assert!(issues.iter().any(|issue| issue.kind == IssueKind::Expired));
+
+        let (none, issues) = port.read_ephemeral(&media.id, 7, 3, T0 + Duration::from_secs(61));
+        assert!(none.is_none(), "an offset past the end is refused");
+        assert!(issues.iter().any(|issue| issue.kind == IssueKind::Expired));
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_port_lease_blocks_put_eviction_until_release() {
+        let dir = temp_base("lease");
+        let manager = manager_with(&dir, 10);
+        let port = media_port(manager.clone());
+        let (first, _) = port.put_ephemeral_with(
+            MediaKind::Frame,
+            &[1; 10],
+            Duration::from_secs(60),
+            T0,
+            MediaPutPolicy::default(),
+        );
+        let (lease, issues) = port.lease_ephemeral(&first.id, T0, Duration::from_secs(60));
+        assert!(issues.is_empty(), "{issues:?}");
+        let lease = lease.expect("the item is held");
+
+        let (refused, issues) = port.put_ephemeral_with(
+            MediaKind::Frame,
+            &[2; 1],
+            Duration::from_secs(60),
+            T0,
+            MediaPutPolicy::default(),
+        );
+        assert!(refused.id.is_empty(), "the leased item was not evicted");
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget)
+        );
+        assert!(stored(&manager, &first.id));
+
+        assert!(port.release_ephemeral(&lease).is_empty());
+        let (second, issues) = port.put_ephemeral_with(
+            MediaKind::Frame,
+            &[2; 1],
+            Duration::from_secs(60),
+            T0,
+            MediaPutPolicy::default(),
+        );
+        assert!(!second.id.is_empty());
+        assert!(!stored(&manager, &first.id), "released, then reclaimed");
+        assert!(issues.iter().any(|issue| {
+            issue.kind == IssueKind::OverBudget && issue.message.contains(&first.id)
+        }));
 
         std::fs::remove_dir_all(dir).ok();
     }
