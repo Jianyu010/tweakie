@@ -685,7 +685,7 @@ impl Walk<'_> {
         // This node owns one unit of the budget; only a child left unread is a cut.
         *remaining -= 1;
         if depth >= self.max_depth {
-            node.truncated = self.has_children(element);
+            node.truncated = self.has_visible_children(element);
             return node;
         }
         // SAFETY: reads the element's direct children; no state is changed.
@@ -695,6 +695,8 @@ impl Walk<'_> {
         let count = unsafe { children.Length() }.unwrap_or(0);
         let scan = children_to_scan(count, *remaining);
         if count > scan {
+            // Children beyond the scan allowance were not examined at all, whatever their
+            // visibility; the subtree is partial.
             node.truncated = true;
         }
         for index in 0..scan {
@@ -714,12 +716,28 @@ impl Walk<'_> {
         node
     }
 
-    /// Whether the element has at least one child. Read only at the depth bound, where the
-    /// children are not walked: a leaf there is a complete read, a parent is a cut (#240 review).
-    fn has_children(&self, element: &IUIAutomationElement) -> bool {
+    /// Whether the element has a child the walk would emit. Read only at the depth bound, where
+    /// the children are not walked: a leaf, or a node whose children are all offscreen, is a
+    /// complete read; a node with a visible child is a cut (#240 review). The same offscreen
+    /// allowance as [`children_to_scan`] bounds the peek.
+    fn has_visible_children(&self, element: &IUIAutomationElement) -> bool {
         // SAFETY: reads the element's direct children; no state is changed.
-        unsafe { element.FindAll(TreeScope_Children, self.condition) }
-            .is_ok_and(|children| unsafe { children.Length() }.unwrap_or(0) > 0)
+        let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, self.condition) }) else {
+            return false;
+        };
+        let count = unsafe { children.Length() }.unwrap_or(0);
+        let scan = children_to_scan(count, 0);
+        (0..scan).any(|index| self.child_visible(&children, index))
+    }
+
+    /// Whether one direct child would be emitted by the walk. A child that cannot be read or
+    /// whose offscreen state cannot be read is treated like the loop treats it: unreadable is
+    /// skipped, unknown visibility is kept.
+    fn child_visible(&self, children: &IUIAutomationElementArray, index: i32) -> bool {
+        let Ok(child) = (unsafe { children.GetElement(index) }) else {
+            return false;
+        };
+        !unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool())
     }
 }
 
