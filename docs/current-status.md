@@ -49,9 +49,10 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   carries the frame's display and priority (the cursor display is `Normal`, other displays
   `InactiveDisplay`; with no cursor crop no display is marked inactive) and the extraction
   clock, the legacy `put_ephemeral` keeps the refuse-only default, the Probe daemon writes
-  through a `MediaManager`-backed port with a 256 MiB budget,
-  and the desktop app constructs its own `MediaManager`; cross-process frame fetch remains
-  #242/ADR-0008.
+  through a `MediaManager`-backed port with a 256 MiB budget, and the desktop app constructs
+  its own `MediaManager`; cross-process frame fetch remains #242/ADR-0008. Concurrent evicting
+  puts, `gc_ephemeral` sweeps and lease churn are stress-tested: the byte counter, order index
+  and leases stay consistent and no file appears (#245).
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
   confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
 - **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (length-prefixed JSON)
