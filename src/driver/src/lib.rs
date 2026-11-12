@@ -67,10 +67,12 @@ pub trait OsDriver: Send + Sync {
         ))
     }
 
-    /// Whether `window` still names an existing window on this platform. Read-only; it never
-    /// focuses, activates or inspects the window. The default is for drivers with no window ids.
-    fn window_exists(&self, window: WindowId) -> Result<bool> {
-        let _ = window;
+    /// Whether `window` still names an existing window of `pid` on this platform. Read-only; it
+    /// never focuses, activates or inspects the window. Platforms recycle window ids, so the
+    /// owner check rejects a stale id that now belongs to another process. The default is for
+    /// drivers with no window ids.
+    fn window_exists(&self, window: WindowId, pid: u32) -> Result<bool> {
+        let _ = (window, pid);
         Err(DriverError::unsupported("window_exists", self.platform()))
     }
 

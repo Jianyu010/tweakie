@@ -113,7 +113,9 @@ elapsed)` is the production path.
   forgets, so these rules do not depend on each adapter remembering them.
 - A live result emits `handle.live.*`. Before a later expand treats the cached content as
   current, it rechecks the handle: process exit, PID reuse (a different creation stamp for the
-  same pid) and window loss each make the handle invalid. Both creation stamps are required to
+  same pid) and window loss each make the handle invalid. An exited process object that another
+  handle keeps alive counts as gone, and a recycled window id is accepted only while it still
+  belongs to the handle's pid. Both creation stamps are required to
   claim `live`; a missing stamp leaves PID reuse possible and is `unverified`. A platform or
   driver that cannot answer is `unverified` too, and that is never treated as live. Dead handles
   carry an `Expired` note, unverifiable ones a `Downgraded` note.

@@ -90,14 +90,16 @@ impl OsDriver for WindowsDriver {
         process::focused_app()
     }
 
-    // A reader's live handle is validated at expand time: the pid must still name the same
-    // process (the creation stamp catches reuse) and the window must still exist (#226).
+    // A reader's live handle is validated at expand time: the pid must still name a running
+    // process (an exit time catches a process object another handle keeps alive, and the
+    // creation stamp catches reuse) and the window must still exist and belong to that pid
+    // (#226).
     fn process_identity(&self, pid: u32) -> Result<Option<ProcessIdentity>> {
         process::process_identity(pid)
     }
 
-    fn window_exists(&self, window: WindowId) -> Result<bool> {
-        Ok(process::window_alive(window))
+    fn window_exists(&self, window: WindowId, pid: u32) -> Result<bool> {
+        Ok(process::window_alive(window, pid))
     }
 
     fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {

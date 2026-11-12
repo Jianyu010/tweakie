@@ -110,7 +110,7 @@ impl LiveHandle {
         let Some(window) = self.window else {
             return LiveState::Live;
         };
-        match driver.window_exists(window) {
+        match driver.window_exists(window, self.pid) {
             Ok(true) => LiveState::Live,
             Ok(false) => LiveState::WindowGone,
             Err(_) => LiveState::Unverified,
@@ -373,7 +373,7 @@ mod tests {
         fn process_identity(&self, _: u32) -> DriverResult<Option<ProcessIdentity>> {
             self.identity.lock().unwrap().clone()
         }
-        fn window_exists(&self, _: WindowId) -> DriverResult<bool> {
+        fn window_exists(&self, _: WindowId, _: u32) -> DriverResult<bool> {
             self.window_alive.lock().unwrap().clone()
         }
         fn selected_text(&self, _: Option<&FocusedApp>) -> DriverResult<Option<String>> {

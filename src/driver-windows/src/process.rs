@@ -351,6 +351,13 @@ pub(crate) fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
                 format!("cannot read the times of pid {pid}: {error}"),
             )
         })?;
+    // A terminated process object can still be opened while another handle (the shell, a crash
+    // handler, a debugger) keeps it alive. A non-zero exit time means the pid names a process
+    // that already ended, even though `OpenProcess` succeeded (#226 review).
+    let exit_ticks = ((exited.dwHighDateTime as u64) << 32) | exited.dwLowDateTime as u64;
+    if exit_ticks != 0 {
+        return Ok(None);
+    }
     let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
     Ok(Some(ProcessIdentity {
         pid,
@@ -358,11 +365,19 @@ pub(crate) fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
     }))
 }
 
-/// Whether the window still exists. Never touches the window beyond the existence check.
-pub(crate) fn window_alive(window: WindowId) -> bool {
+/// Whether the window still exists and still belongs to `pid`. Windows recycles window ids, so
+/// existence alone could accept another app's window that received a freed id; the owner check
+/// rejects that (#226 review). Never touches the window beyond these two queries.
+pub(crate) fn window_alive(window: WindowId, pid: u32) -> bool {
     let hwnd = HWND(window.0 as usize as *mut core::ffi::c_void);
     // SAFETY: no arguments; a stale handle is a value, not a dereference.
-    unsafe { IsWindow(Some(hwnd)) }.as_bool()
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let mut owner = 0u32;
+    // SAFETY: `owner` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+    owner == pid
 }
 
 /// Closes a process handle on every path.
@@ -534,6 +549,8 @@ fn os(operation: &'static str, message: String) -> DriverError {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
+
     use super::*;
 
     #[test]
@@ -601,6 +618,37 @@ mod tests {
     #[test]
     fn an_absent_pid_and_a_zero_window_are_reported_as_gone() {
         assert_eq!(process_identity(0).unwrap(), None);
-        assert!(!window_alive(WindowId(0)));
+        assert!(!window_alive(WindowId(0), 0));
+    }
+
+    #[test]
+    fn an_exited_process_kept_open_by_a_handle_is_reported_as_gone() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn a short-lived child");
+        let pid = child.id();
+        child.wait().expect("the child exits");
+        // `child` still owns the process handle, so `OpenProcess` can succeed after exit; the
+        // exit time must still make the identity absent.
+        assert_eq!(process_identity(pid).unwrap(), None);
+        drop(child);
+    }
+
+    #[test]
+    fn a_window_must_still_belong_to_the_handle_pid() {
+        // The shell window has a stable owner; a wrong pid must not validate it.
+        let window = unsafe { GetShellWindow() };
+        if window.0.is_null() {
+            return;
+        }
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        if owner == 0 {
+            return;
+        }
+        let window = WindowId(window.0 as usize as u64);
+        assert!(window_alive(window, owner));
+        assert!(!window_alive(window, owner.wrapping_add(1)));
     }
 }
