@@ -45,8 +45,9 @@ pub fn fetch_media(addr: SocketAddr, token: &str, id: &MediaId) -> (Option<Vec<u
     let mut assembled = Vec::new();
     loop {
         let offset = assembled.len() as u64;
+        let request_id = format!("fetch-{offset}");
         let request = ProbeMessage::FetchMedia(FetchMediaRequest {
-            request_id: format!("fetch-{offset}"),
+            request_id: request_id.clone(),
             media_id: id.clone(),
             offset,
             max_bytes,
@@ -79,10 +80,12 @@ pub fn fetch_media(addr: SocketAddr, token: &str, id: &MediaId) -> (Option<Vec<u
         if !chunk.issues.is_empty() {
             return (None, chunk.issues);
         }
-        if chunk.media_id != *id || chunk.offset != offset {
+        if chunk.request_id != request_id || chunk.media_id != *id || chunk.offset != offset {
             return (
                 None,
-                vec![failed("the Probe sent a chunk for another range")],
+                vec![failed(
+                    "the Probe sent a chunk for another request or range",
+                )],
             );
         }
         assembled.extend_from_slice(&chunk.bytes);
