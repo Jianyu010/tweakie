@@ -45,8 +45,6 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
 
     let title = window_title(window);
     let display = crate::screen::window_display(window);
-    // The foreground top-level window, kept as an opaque id for a reader's live handle.
-    let window_id = Some(WindowId(window.0 as usize as u64));
     let mut foreground_pid = 0u32;
     // SAFETY: `foreground_pid` is a valid out-pointer; the return value is the thread id.
     unsafe { GetWindowThreadProcessId(window, Some(&mut foreground_pid)) };
@@ -54,7 +52,6 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         return Ok(FocusedApp {
             window_title: title,
             display,
-            window: window_id,
             ..Default::default()
         });
     }
@@ -75,7 +72,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
             pid: Some(foreground_pid),
             window_title: title,
             display,
-            window: window_id,
+            window: live_window(window, foreground_pid, foreground_pid),
             ..Default::default()
         });
     };
@@ -92,7 +89,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
             pid: Some(pid),
             window_title: title,
             display,
-            window: window_id,
+            window: live_window(window, foreground_pid, pid),
             ..Default::default()
         });
     };
@@ -104,8 +101,16 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         window_title: title,
         document_path: None,
         display,
-        window: window_id,
+        window: live_window(window, foreground_pid, pid),
     })
+}
+
+/// The window id a live handle may keep. A UWP app is hosted by `ApplicationFrameHost.exe`, so
+/// the foreground window belongs to the frame host while `pid` is the hosted app; an owner check
+/// could never accept that window. Such a handle keeps no window and validates by pid and
+/// creation stamp instead (#226).
+fn live_window(window: HWND, foreground_pid: u32, pid: u32) -> Option<WindowId> {
+    (pid != 0 && pid == foreground_pid).then_some(WindowId(window.0 as usize as u64))
 }
 
 /// The text of a top-level window. Empty titles are `None`, not an error.
@@ -619,6 +624,14 @@ mod tests {
     fn an_absent_pid_and_a_zero_window_are_reported_as_gone() {
         assert_eq!(process_identity(0).unwrap(), None);
         assert!(!window_alive(WindowId(0), 0));
+    }
+
+    #[test]
+    fn a_hosted_app_does_not_keep_the_frame_host_window() {
+        let window = HWND(42usize as *mut core::ffi::c_void);
+        assert_eq!(live_window(window, 100, 100), Some(WindowId(42)));
+        // UWP: the foreground window belongs to ApplicationFrameHost.exe, not the hosted app.
+        assert_eq!(live_window(window, 100, 200), None);
     }
 
     #[test]

@@ -115,7 +115,9 @@ elapsed)` is the production path.
   current, it rechecks the handle: process exit, PID reuse (a different creation stamp for the
   same pid) and window loss each make the handle invalid. An exited process object that another
   handle keeps alive counts as gone, and a recycled window id is accepted only while it still
-  belongs to the handle's pid. Both creation stamps are required to
+  belongs to the handle's pid. A UWP app's window belongs to its frame host rather than the
+  reported process, so such a handle carries no window and validates by pid and creation stamp.
+  Both creation stamps are required to
   claim `live`; a missing stamp leaves PID reuse possible and is `unverified`. A platform or
   driver that cannot answer is `unverified` too, and that is never treated as live. Dead handles
   carry an `Expired` note, unverifiable ones a `Downgraded` note.

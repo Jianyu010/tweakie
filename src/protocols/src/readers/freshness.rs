@@ -58,7 +58,8 @@ pub struct LiveHandle {
     /// Stable app id of the focused app when the registry knew it.
     pub app_id: Option<String>,
     pub pid: u32,
-    /// The focused top-level window, where the platform names one.
+    /// The focused top-level window, where the platform names one and it belongs to `pid`. A UWP
+    /// frame-host window is not kept, so such a handle validates by pid and creation stamp only.
     pub window: Option<WindowId>,
     /// The process creation stamp sampled when the handle was minted; a different stamp for the
     /// same pid at expand time means the pid was reused.
@@ -307,6 +308,17 @@ mod tests {
         assert_eq!(handle.validate(&driver), LiveState::Unverified);
         *driver.identity.lock().unwrap() = Ok(None);
         assert_eq!(handle.validate(&driver), LiveState::ProcessGone);
+    }
+
+    #[test]
+    fn a_handle_without_a_window_validates_by_pid_and_stamp() {
+        // UWP frame-host windows are not kept; the handle still has a live pid and stamp.
+        let driver = FakeDriver::default();
+        let handle = LiveHandle {
+            window: None,
+            ..handle()
+        };
+        assert_eq!(handle.validate(&driver), LiveState::Live);
     }
 
     #[test]

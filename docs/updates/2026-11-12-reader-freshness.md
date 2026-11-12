@@ -12,7 +12,8 @@
   results emit `handle.live.*` (pid, window, creation stamp) and `LiveHandle::validate` detects
   process exit (including a process object another handle keeps alive), PID reuse and window loss
   (including a recycled window id owned by another pid) at an expand boundary, reporting
-  `unverified` where the platform cannot answer. `ReaderContext` samples the handle read-only, and the driver gains
+  `unverified` where the platform cannot answer. A UWP frame-host window belongs to the host
+  process, so that handle carries no window and validates by pid and creation stamp. `ReaderContext` samples the handle read-only, and the driver gains
   read-only `process_identity`/`window_exists` (implemented on Windows; other platforms keep the
   unsupported default). No new `contracts` field or `IssueKind`. Windows evidence is local;
   macOS declares the validation unsupported until AX evidence exists; Linux stays compile/test

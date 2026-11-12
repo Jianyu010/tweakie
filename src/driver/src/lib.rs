@@ -334,8 +334,10 @@ pub struct FocusedApp {
     /// The display the focused window is on, when the driver can tell. This is the window's
     /// monitor, not the cursor's: a keyboard switch moves no pointer.
     pub display: Option<DisplayId>,
-    /// The focused top-level window, when the platform can name it (`HWND`). A live reader
-    /// handle keeps it so a later expand can tell whether the window is still open (#226).
+    /// The focused top-level window, when the platform can name it (`HWND`) and it belongs to
+    /// the reported app process. A live reader handle keeps it so a later expand can tell
+    /// whether the window is still open (#226). A UWP app's window belongs to its frame host, not
+    /// the hosted process, so the handle keeps no window there and validates by pid instead.
     pub window: Option<WindowId>,
 }
 
