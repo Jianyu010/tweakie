@@ -2783,6 +2783,7 @@ dependencies = [
  "driver",
  "driver-macos",
  "driver-windows",
+ "media-manager",
  "objc2-core-foundation",
  "probe",
  "protocols",

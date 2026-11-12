@@ -13,6 +13,7 @@ mod diff;
 mod harness;
 mod hunt;
 mod lanes;
+mod media_port;
 mod model_router;
 mod presentation;
 mod router;

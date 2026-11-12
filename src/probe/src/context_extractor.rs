@@ -12,7 +12,7 @@ use contracts::{
 };
 
 use crate::connector::{HighCost, MAX_SCREENSHOT_AGE_MINS};
-use crate::ports::MediaPort;
+use crate::ports::{MediaPort, MediaPriority, MediaPutPolicy};
 
 /// The packaged observation payload: the ranked context, the media handles, and every note.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +53,22 @@ pub fn extract(
             if !fresh {
                 continue;
             }
-            let (media_ref, issues) = media.put_ephemeral(MediaKind::Screenshot, &frame.jpeg, ttl);
+            let (media_ref, issues) = media.put_ephemeral_with(
+                MediaKind::Screenshot,
+                &frame.jpeg,
+                ttl,
+                now,
+                MediaPutPolicy {
+                    display: Some(frame.display),
+                    // The recorder attaches a cursor crop only to the display under the
+                    // cursor, so this frame is the one the user is looking at.
+                    priority: if frame.cursor_crop.is_some() {
+                        MediaPriority::Normal
+                    } else {
+                        MediaPriority::InactiveDisplay
+                    },
+                },
+            );
             out.issues.extend(issues);
             if media_ref.id.is_empty() {
                 continue;
@@ -144,10 +159,30 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(1_000 + secs)
     }
 
-    /// Records every put; returns refs with ttl honouring the caller.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Put {
+        kind: MediaKind,
+        len: usize,
+        ttl: Duration,
+        now: SystemTime,
+        policy: MediaPutPolicy,
+    }
+
+    /// Records every put; returns refs honouring the caller's clock and TTL.
     #[derive(Default)]
     struct FakeMedia {
-        puts: Mutex<Vec<(MediaKind, usize, Duration)>>,
+        puts: Mutex<Vec<Put>>,
+        /// The byte length this store refuses with an over-budget note.
+        refuse_len: Option<usize>,
+    }
+
+    impl FakeMedia {
+        fn refusing(len: usize) -> Self {
+            Self {
+                refuse_len: Some(len),
+                ..Self::default()
+            }
+        }
     }
 
     impl MediaPort for FakeMedia {
@@ -157,18 +192,53 @@ mod tests {
             bytes: &[u8],
             ttl: Duration,
         ) -> (MediaRef, Vec<Issue>) {
-            self.puts.lock().unwrap().push((kind, bytes.len(), ttl));
+            self.put_ephemeral_with(kind, bytes, ttl, t(0), MediaPutPolicy::default())
+        }
+
+        fn put_ephemeral_with(
+            &self,
+            kind: MediaKind,
+            bytes: &[u8],
+            ttl: Duration,
+            now: SystemTime,
+            policy: MediaPutPolicy,
+        ) -> (MediaRef, Vec<Issue>) {
+            let mut puts = self.puts.lock().unwrap();
+            puts.push(Put {
+                kind,
+                len: bytes.len(),
+                ttl,
+                now,
+                policy,
+            });
+            if self.refuse_len == Some(bytes.len()) {
+                return (
+                    MediaRef {
+                        id: String::new(),
+                        kind,
+                        location: contracts::MediaLocation::Memory,
+                        ttl: None,
+                        size_bytes: 0,
+                        created_at: now,
+                        issues: vec![],
+                    },
+                    vec![Issue::new(
+                        IssueKind::OverBudget,
+                        "fake: the item is over budget",
+                    )],
+                );
+            }
             (
                 MediaRef {
-                    id: format!("m-{}", self.puts.lock().unwrap().len()),
+                    id: format!("m-{}", puts.len()),
                     kind,
                     location: contracts::MediaLocation::Memory,
                     ttl: Some(contracts::TtlPolicy {
-                        created_at: t(0),
+                        created_at: now,
                         duration: ttl,
                     }),
                     size_bytes: bytes.len() as u64,
-                    created_at: t(0),
+                    created_at: now,
                     issues: vec![],
                 },
                 vec![],
@@ -218,6 +288,78 @@ mod tests {
                 .iter()
                 .all(|item| !matches!(item.content, EvidenceContent::Image(_))),
             "pixels stay behind media refs, never inline in the bundle"
+        );
+    }
+
+    #[test]
+    fn the_display_under_the_cursor_is_normal_and_other_displays_are_inactive() {
+        let media = FakeMedia::default();
+        let mut under_cursor = frame(t(1), 1);
+        under_cursor.display = 2;
+        under_cursor.cursor_crop = Some(contracts::CursorCrop {
+            jpeg: vec![1],
+            region: (0.5, 0.5, 0.1, 0.1),
+        });
+        let mut other = frame(t(2), 2);
+        other.display = 3;
+        let clip = AttentionClip {
+            frames: vec![under_cursor, other],
+            ..Default::default()
+        };
+
+        extract(&request(), &clip, &media, HighCost::Allowed, t(3));
+
+        let puts = media.puts.lock().unwrap();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(
+            puts[0].policy,
+            MediaPutPolicy {
+                display: Some(2),
+                priority: MediaPriority::Normal
+            },
+            "the display with the cursor crop is the one being looked at"
+        );
+        assert_eq!(
+            puts[1].policy,
+            MediaPutPolicy {
+                display: Some(3),
+                priority: MediaPriority::InactiveDisplay
+            }
+        );
+    }
+
+    #[test]
+    fn media_puts_receive_the_extraction_clock() {
+        let media = FakeMedia::default();
+        let clip = AttentionClip {
+            frames: vec![frame(t(1), 1)],
+            ..Default::default()
+        };
+
+        extract(&request(), &clip, &media, HighCost::Allowed, t(9));
+
+        let puts = media.puts.lock().unwrap();
+        assert_eq!(puts[0].now, t(9));
+        assert_eq!(puts[0].ttl, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn a_refused_put_contributes_no_media_ref_and_keeps_its_note() {
+        let media = FakeMedia::refusing(1);
+        let clip = AttentionClip {
+            frames: vec![frame(t(1), 1), frame(t(2), 2)],
+            ..Default::default()
+        };
+
+        let out = extract(&request(), &clip, &media, HighCost::Allowed, t(3));
+
+        assert_eq!(media.puts.lock().unwrap().len(), 2, "both frames were put");
+        assert!(out.media.is_empty(), "a refused put yields no media ref");
+        assert_eq!(out.issues.len(), 2);
+        assert!(
+            out.issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::OverBudget)
         );
     }
 

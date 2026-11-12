@@ -1778,9 +1778,11 @@ impl MediaManager {
         Vec::new()
     }
 
-    /// Reclaims expired leases, then evicts expired-TTL ephemeral items deterministically,
-    /// oldest first, never evicting an item a still-live lease holds.
-    pub fn gc(&mut self, now: SystemTime) -> GcReport {
+    /// Reclaims expired leases and expired-TTL ephemeral items deterministically, oldest first,
+    /// never evicting an item a still-live lease holds. Strictly in memory: unlike [`Self::gc`],
+    /// it never opens the database or touches `base/media`, so an ephemeral-only caller can
+    /// sweep before every put without creating a file.
+    pub fn gc_ephemeral(&mut self, now: SystemTime) -> GcReport {
         let before = self.leases.len();
         self.leases.retain(|_, lease| now < lease.expires_at);
         let mut report = GcReport {
@@ -1805,6 +1807,14 @@ impl MediaManager {
             }
         }
         self.order.retain(|id| self.ephemeral.contains_key(id));
+        report
+    }
+
+    /// Reclaims expired leases and ephemeral items in memory (see [`Self::gc_ephemeral`]), then
+    /// — only when this manager has touched its persistent side — repairs the artifact store.
+    /// A manager that has held ephemeral frames only still creates no file on disk.
+    pub fn gc(&mut self, now: SystemTime) -> GcReport {
+        let mut report = self.gc_ephemeral(now);
 
         // Artifacts are swept only when this manager has touched the persistent side, so a
         // manager that has held ephemeral frames only still creates no file on disk.
@@ -4007,6 +4017,61 @@ mod tests {
             "the leased item survives even though its TTL passed first"
         );
         assert!(manager.release(&lease.unwrap()).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn gc_ephemeral_reclaims_expired_items_and_leases() {
+        let (mut manager, dir) = open();
+        let expired = manager
+            .put_ephemeral(MediaKind::Frame, b"a", ttl(T0, 5), None)
+            .0
+            .unwrap();
+        let held = manager
+            .put_ephemeral(MediaKind::Frame, b"bb", ttl(T0, 5), None)
+            .0
+            .unwrap();
+        let (lease, _) = manager.acquire(&held.id, T0, Duration::from_secs(50));
+
+        let report = manager.gc_ephemeral(T0 + Duration::from_secs(10));
+        assert_eq!(report.evicted, vec![expired.id.clone()]);
+        assert_eq!(report.leases_expired, 0);
+        assert_eq!(manager.get_ephemeral(&expired.id), None);
+        assert!(
+            manager.get_ephemeral(&held.id).is_some(),
+            "a live lease still holds its item"
+        );
+
+        let report = manager.gc_ephemeral(T0 + Duration::from_secs(60));
+        assert_eq!(report.leases_expired, 1);
+        assert_eq!(report.evicted, vec![held.id.clone()]);
+        assert!(manager.release(&lease.unwrap())[0].kind == IssueKind::Failed);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn gc_ephemeral_never_opens_the_artifact_store() {
+        let (mut manager, dir) = open();
+        std::fs::create_dir_all(manager.artifact_root()).unwrap();
+        let keep = manager.artifact_root().join("keep.bin");
+        std::fs::write(&keep, b"keep").unwrap();
+        let media = manager
+            .put_ephemeral(MediaKind::Frame, b"a", ttl(T0, 1), None)
+            .0
+            .unwrap();
+
+        let report = manager.gc_ephemeral(T0 + Duration::from_secs(2));
+
+        assert_eq!(report.evicted, vec![media.id]);
+        assert_eq!(
+            std::fs::read(&keep).unwrap(),
+            b"keep",
+            "the artifact directory is not swept"
+        );
+        assert!(
+            !manager.base.join("media.sqlite3").exists(),
+            "no database is opened or created"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

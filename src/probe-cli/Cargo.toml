@@ -13,6 +13,7 @@ driver.workspace = true
 probe.workspace = true
 recorder.workspace = true
 ambient-rt.workspace = true
+media-manager.workspace = true
 protocols.workspace = true
 rules.workspace = true
 

@@ -18,18 +18,20 @@
 //! died in (#149). The Recorder's own thread is not instrumented, so a crash there can show the
 //! main thread's current marker. The quickest way to check a driver while writing it.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use common::Cancel;
 use contracts::{
     AttentionEvent, AttentionEventKind, Capabilities, CaptureKind, EvidenceContent, EvidenceHandle,
-    Frame, FrameTier, GetCapabilitiesRequest, Issue, IssueKind, MediaKind, MediaLocation, MediaRef,
-    ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION, TtlPolicy,
+    Frame, FrameTier, GetCapabilitiesRequest, Issue, IssueKind, ObservationEvent, ObservationId,
+    ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
 };
 use driver::{OsDriver, UiNode, UiTreeRequest};
+use media_manager::api::MediaManager;
 use probe::api::{
     HighCost, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort, ProbeDaemon,
     ProbeService, capture_readers_from, extract_context,
@@ -314,9 +316,10 @@ fn daemon(args: Vec<String>) -> ExitCode {
     let recorder = Recorder::new(driver.clone());
     recorder.set_allowed_apps(config.allowed.clone());
     recorder.start();
+    let manager = MediaManager::new(media_base()).with_ephemeral_budget(MEDIA_CAP_BYTES);
     let service = DaemonService {
         recorder,
-        media: MemoryMedia::default(),
+        media: ambient_rt::api::media_port(Arc::new(std::sync::Mutex::new(manager))),
         driver,
         // Reader adapters register in the child issues (#229–#236); until one is installed this
         // registry is empty and the capture path never reads the driver for a second snapshot.
@@ -338,10 +341,10 @@ fn daemon(args: Vec<String>) -> ExitCode {
 }
 
 /// The daemon's capture implementation: a Recorder snapshot packaged by the Probe's context
-/// extractor, with media stored through the port's stub store.
+/// extractor, with media stored through the injected port.
 struct DaemonService {
     recorder: Recorder,
-    media: MemoryMedia,
+    media: Arc<dyn MediaPort>,
     /// The same default-deny driver the Recorder uses; readers may read the focused app but never
     /// take a second screenshot.
     driver: Arc<dyn OsDriver>,
@@ -382,7 +385,7 @@ impl ProbeService for DaemonService {
         let extracted = extract_context(
             request,
             &clip,
-            &self.media,
+            self.media.as_ref(),
             high_cost.clone(),
             SystemTime::now(),
         );
@@ -440,123 +443,44 @@ fn cancelled_response(request: &ObserveRequest, observation_id: &ObservationId) 
     }
 }
 
-/// The daemon's memory-resident media store until the runtime injects the media manager behind
-/// [`MediaPort`] (#193): bytes stay in RAM with a TTL, expired and over-budget items are
-/// evicted on every put, nothing is ever written to disk (Invariant 4), and the process dying
-/// takes the pixels with it. A read/lease path arrives with the media manager; this store only
-/// honours the port's write contract.
+/// The daemon's ephemeral media budget: 256 MiB, passed to the media manager because its own
+/// default is 32 MiB. The store is memory-only; nothing is written to disk.
 const MEDIA_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
-struct MemoryMedia {
-    next_id: AtomicU64,
-    items: std::sync::Mutex<std::collections::HashMap<String, StoredMedia>>,
-    cap_bytes: u64,
+/// Where the daemon's media manager lives: a dedicated subtree of the OS data directory, so it
+/// can never share another component's database or artifact root. The manager creates nothing
+/// until a persistent API is used, and the daemon only uses the memory side.
+fn media_base() -> PathBuf {
+    media_base_from(|key| std::env::var_os(key))
 }
 
-impl Default for MemoryMedia {
-    fn default() -> Self {
-        Self {
-            next_id: AtomicU64::new(0),
-            items: std::sync::Mutex::new(std::collections::HashMap::new()),
-            cap_bytes: MEDIA_CAP_BYTES,
+fn media_base_from(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = env("APPDATA") {
+            return PathBuf::from(root).join("app.tweakie").join("probe");
         }
     }
-}
-
-struct StoredMedia {
-    bytes: Vec<u8>,
-    created_at: SystemTime,
-    expires_at: SystemTime,
-}
-
-impl MemoryMedia {
-    /// One lock scope for the whole put: sweep expired items, evict the oldest until the
-    /// newcomer fits the cap, then insert. An item bigger than the cap alone is refused
-    /// (`stored == false`), never stored.
-    fn put(&self, id: String, bytes: &[u8], ttl: Duration, now: SystemTime) -> (Vec<Issue>, bool) {
-        let mut items = self.items.lock().unwrap();
-        items.retain(|_, item| item.expires_at > now);
-        if bytes.len() as u64 > self.cap_bytes {
-            return (
-                vec![Issue::new(
-                    IssueKind::OverBudget,
-                    format!(
-                        "refusing {} bytes: larger than the ephemeral cap of {} bytes",
-                        bytes.len(),
-                        self.cap_bytes
-                    ),
-                )],
-                false,
-            );
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/app.tweakie/probe");
         }
-        let mut issues = Vec::new();
-        let mut total: u64 = items.values().map(|item| item.bytes.len() as u64).sum();
-        while total + bytes.len() as u64 > self.cap_bytes {
-            let oldest = items
-                .iter()
-                .min_by_key(|(_, item)| item.created_at)
-                .map(|(id, _)| id.clone());
-            match oldest {
-                Some(evicted) => {
-                    let item = items.remove(&evicted).expect("the id came from the map");
-                    total -= item.bytes.len() as u64;
-                    issues.push(Issue::new(
-                        IssueKind::OverBudget,
-                        format!("evicted media {evicted} to stay within the ephemeral byte cap"),
-                    ));
-                }
-                None => break,
-            }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(root) = env("XDG_DATA_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            return root.join("tweakie").join("probe");
         }
-        items.insert(
-            id,
-            StoredMedia {
-                bytes: bytes.to_vec(),
-                created_at: now,
-                expires_at: now + ttl,
-            },
-        );
-        (issues, true)
+        if let Some(home) = env("HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(home).join(".local/share/tweakie/probe");
+        }
     }
-}
-
-impl MediaPort for MemoryMedia {
-    fn put_ephemeral(
-        &self,
-        kind: MediaKind,
-        bytes: &[u8],
-        ttl: Duration,
-    ) -> (MediaRef, Vec<Issue>) {
-        let id = format!("mem-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
-        let now = SystemTime::now();
-        let (issues, stored) = self.put(id.clone(), bytes, ttl, now);
-        let media_ref = if stored {
-            MediaRef {
-                id,
-                kind,
-                location: MediaLocation::Memory,
-                ttl: Some(TtlPolicy {
-                    created_at: now,
-                    duration: ttl,
-                }),
-                size_bytes: bytes.len() as u64,
-                created_at: now,
-                issues: vec![],
-            }
-        } else {
-            // A refused put returns a ref with an empty id, per the MediaPort contract.
-            MediaRef {
-                id: String::new(),
-                kind,
-                location: MediaLocation::Memory,
-                ttl: None,
-                size_bytes: 0,
-                created_at: now,
-                issues: vec![],
-            }
-        };
-        (media_ref, issues)
-    }
+    std::env::temp_dir().join("tweakie-probe")
 }
 
 fn usage() -> ExitCode {
@@ -727,69 +651,65 @@ mod tests {
         assert!(parse(&["--allow"], &[]).is_err());
     }
 
+    fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
     #[test]
-    fn expired_media_is_evicted_on_the_next_put() {
-        let media = MemoryMedia {
-            cap_bytes: 1_000,
-            ..MemoryMedia::default()
-        };
-        // A zero TTL expires immediately; the next put must sweep it.
-        media.put_ephemeral(MediaKind::Screenshot, &[1u8; 10], Duration::ZERO);
-        assert_eq!(media.items.lock().unwrap().len(), 1);
-        let (_, issues) =
-            media.put_ephemeral(MediaKind::Screenshot, &[2u8; 10], Duration::from_secs(60));
+    fn daemon_media_base_falls_back_to_temp() {
         assert_eq!(
-            media.items.lock().unwrap().len(),
-            1,
-            "the expired item is swept"
-        );
-        assert!(
-            issues.is_empty(),
-            "TTL expiry is silent, not an over-budget note"
+            media_base_from(env_from(&[])),
+            std::env::temp_dir().join("tweakie-probe")
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn an_item_larger_than_the_cap_is_refused_not_stored() {
-        let media = MemoryMedia {
-            cap_bytes: 10,
-            ..MemoryMedia::default()
-        };
-        let (media_ref, issues) =
-            media.put_ephemeral(MediaKind::Screenshot, &[1u8; 11], Duration::from_secs(60));
-        assert!(media_ref.id.is_empty(), "a refused put returns an empty id");
-        assert!(
-            issues
-                .iter()
-                .any(|issue| issue.kind == IssueKind::OverBudget),
-            "the refusal is a note: {issues:?}"
+    fn daemon_media_base_uses_appdata() {
+        assert_eq!(
+            media_base_from(env_from(&[("APPDATA", r"C:\Users\me\AppData\Roaming")])),
+            PathBuf::from(r"C:\Users\me\AppData\Roaming")
+                .join("app.tweakie")
+                .join("probe")
         );
-        assert!(media.items.lock().unwrap().is_empty());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn the_oldest_media_is_evicted_past_the_byte_cap_with_a_note() {
-        let media = MemoryMedia {
-            cap_bytes: 20,
-            ..MemoryMedia::default()
-        };
-        let (first, _) =
-            media.put_ephemeral(MediaKind::Screenshot, &[1u8; 10], Duration::from_secs(60));
-        let (second, _) =
-            media.put_ephemeral(MediaKind::Screenshot, &[2u8; 10], Duration::from_secs(60));
-        assert_eq!(media.items.lock().unwrap().len(), 2);
-        let (third, issues) =
-            media.put_ephemeral(MediaKind::Screenshot, &[3u8; 10], Duration::from_secs(60));
-        let items = media.items.lock().unwrap();
-        assert_eq!(items.len(), 2);
-        assert!(!items.contains_key(&first.id), "the oldest is evicted");
-        assert!(items.contains_key(&second.id));
-        assert!(items.contains_key(&third.id));
-        assert!(
-            issues
-                .iter()
-                .any(|issue| issue.kind == IssueKind::OverBudget),
-            "eviction is reported as a note: {issues:?}"
+    fn daemon_media_base_uses_application_support() {
+        assert_eq!(
+            media_base_from(env_from(&[("HOME", "/Users/me")])),
+            PathBuf::from("/Users/me/Library/Application Support/app.tweakie/probe")
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn daemon_media_base_prefers_xdg_then_home() {
+        assert_eq!(
+            media_base_from(env_from(&[
+                ("XDG_DATA_HOME", "/data"),
+                ("HOME", "/home/me")
+            ])),
+            PathBuf::from("/data/tweakie/probe")
+        );
+        assert_eq!(
+            media_base_from(env_from(&[
+                ("XDG_DATA_HOME", "relative"),
+                ("HOME", "/home/me")
+            ])),
+            PathBuf::from("/home/me/.local/share/tweakie/probe"),
+            "a relative XDG_DATA_HOME is ignored"
+        );
+        assert_eq!(
+            media_base_from(env_from(&[("XDG_DATA_HOME", ""), ("HOME", "/home/me")])),
+            PathBuf::from("/home/me/.local/share/tweakie/probe"),
+            "an empty XDG_DATA_HOME is ignored"
         );
     }
 }
