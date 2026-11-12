@@ -15,6 +15,7 @@ use driver::{
 };
 
 use crate::readers::capabilities::ManifestPlatform;
+use crate::readers::freshness::LiveHandle;
 
 /// The focused app, as much as a reader may know about it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,6 +34,9 @@ pub struct ReaderContext {
     pub document_path: Option<String>,
     pub selection: Option<String>,
     pub platform: Platform,
+    /// The process/window this context describes, sampled at read time (#226). A reader that
+    /// reads live content attaches it to its report; a later expand revalidates it.
+    pub live: Option<LiveHandle>,
 }
 
 impl Default for ReaderContext {
@@ -43,6 +47,7 @@ impl Default for ReaderContext {
             document_path: None,
             selection: None,
             platform: Platform::current(),
+            live: None,
         }
     }
 }
@@ -173,6 +178,12 @@ pub fn read_context(
         ));
     }
 
+    // Sample the process/window identity now, while the app is the one the context describes.
+    // A reader attaches it only when it produces live content; validation happens at expand.
+    context.live = match bound.call(|| LiveHandle::capture(driver, &app)) {
+        Ok(handle) => handle,
+        Err(issue) => return stopped(context, issues, issue),
+    };
     context.app = Some(ReaderApp {
         id: app.id.clone(),
         name: app.name.clone(),
@@ -323,8 +334,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use driver::{
-        DisplayId, HotKey, HotKeyCallback, HotKeyId, InputAction, Screenshot, ScreenshotRequest,
-        UiNode, UiTreeRequest,
+        DisplayId, HotKey, HotKeyCallback, HotKeyId, InputAction, ProcessIdentity, Screenshot,
+        ScreenshotRequest, UiNode, UiTreeRequest, WindowId,
     };
 
     use super::*;
@@ -353,6 +364,7 @@ mod tests {
                     window_title: Some("paper.pdf".into()),
                     document_path: Some("C:\\docs\\paper.pdf".into()),
                     display: Some(DisplayId(1)),
+                    window: Some(WindowId(7)),
                 }),
                 permissions: vec![],
                 selection: Ok(Some("highlighted".into())),
@@ -381,6 +393,12 @@ mod tests {
         fn focused_app(&self) -> driver::Result<FocusedApp> {
             *self.focused_requests.lock().unwrap() += 1;
             self.app.clone()
+        }
+        fn process_identity(&self, pid: u32) -> driver::Result<Option<ProcessIdentity>> {
+            Ok(Some(ProcessIdentity {
+                pid,
+                started_at: Some(900),
+            }))
         }
         fn selected_text(&self, _: Option<&FocusedApp>) -> driver::Result<Option<String>> {
             *self.selection_requests.lock().unwrap() += 1;
@@ -468,6 +486,24 @@ mod tests {
         );
         assert_eq!(context.selection.as_deref(), Some("highlighted"));
         assert_eq!(context.manifest_platform(), ManifestPlatform::Windows);
+        let live = context.live.as_ref().expect("a live handle");
+        assert_eq!(live.pid, 42);
+        assert_eq!(live.window, Some(WindowId(7)));
+        assert_eq!(live.process_started_at, Some(900));
+        assert_eq!(live.app_id.as_deref(), Some("chrome.exe"));
+    }
+
+    #[test]
+    fn an_app_without_a_pid_has_no_live_handle() {
+        let mut app = FakeDriver::default().app.unwrap();
+        app.pid = None;
+        let driver = FakeDriver {
+            app: Ok(app),
+            ..FakeDriver::default()
+        };
+        let (context, issues) = read(&driver, &policy());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(context.live, None);
     }
 
     #[test]

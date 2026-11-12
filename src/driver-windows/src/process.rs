@@ -14,17 +14,20 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use driver::{CapturePolicy, DriverError, FocusedApp, Result, RunningApp};
-use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
+use driver::{
+    CapturePolicy, DriverError, FocusedApp, ProcessIdentity, Result, RunningApp, WindowId,
+};
+use windows::Win32::Foundation::{CloseHandle, FALSE, FILETIME, HANDLE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
     WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -40,6 +43,8 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
 
     let title = window_title(window);
     let display = crate::screen::window_display(window);
+    // The foreground top-level window, kept as an opaque id for a reader's live handle.
+    let window_id = Some(WindowId(window.0 as usize as u64));
     let mut foreground_pid = 0u32;
     // SAFETY: `foreground_pid` is a valid out-pointer; the return value is the thread id.
     unsafe { GetWindowThreadProcessId(window, Some(&mut foreground_pid)) };
@@ -47,6 +52,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         return Ok(FocusedApp {
             window_title: title,
             display,
+            window: window_id,
             ..Default::default()
         });
     }
@@ -67,6 +73,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
             pid: Some(foreground_pid),
             window_title: title,
             display,
+            window: window_id,
             ..Default::default()
         });
     };
@@ -83,6 +90,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
             pid: Some(pid),
             window_title: title,
             display,
+            window: window_id,
             ..Default::default()
         });
     };
@@ -94,6 +102,7 @@ pub(crate) fn focused_app() -> Result<FocusedApp> {
         window_title: title,
         document_path: None,
         display,
+        window: window_id,
     })
 }
 
@@ -306,6 +315,33 @@ pub(crate) fn exe_path(pid: u32) -> Option<PathBuf> {
 
     let path = String::from_utf16_lossy(&buffer[..length as usize]);
     (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// The process's creation stamp, for a live reader handle (#226). `None` when the pid names no
+/// process the caller may query; `started_at` stays `None` when the OS reports no creation time.
+pub(crate) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    // SAFETY: asks for query access to a pid; the returned handle is owned by `Handle`.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let handle = Handle(handle);
+
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the four out-pointers are valid for the duration of the call.
+    unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+    Some(ProcessIdentity {
+        pid,
+        started_at: (ticks != 0).then_some(ticks),
+    })
+}
+
+/// Whether the window still exists. Never touches the window beyond the existence check.
+pub(crate) fn window_alive(window: WindowId) -> bool {
+    let hwnd = HWND(window.0 as usize as *mut core::ffi::c_void);
+    // SAFETY: no arguments; a stale handle is a value, not a dereference.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
 /// Closes a process handle on every path.
@@ -526,5 +562,24 @@ mod tests {
         let app = focused_app().expect("focused app");
         println!("{app:?}");
         assert!(app.pid.is_some());
+        assert!(app.window.is_some());
+    }
+
+    #[test]
+    fn process_identity_reads_the_current_process_creation_stamp() {
+        let pid = std::process::id();
+        let identity = process_identity(pid).expect("the test's own process");
+        assert_eq!(identity.pid, pid);
+        assert!(identity.started_at.is_some(), "creation stamp");
+        // A second read returns the same stamp, so reuse would be detected by inequality.
+        assert_eq!(process_identity(pid).unwrap(), identity);
+    }
+
+    #[test]
+    fn an_absent_pid_and_a_zero_window_are_reported_as_gone() {
+        // 0 is never a valid pid; if the OS unexpectedly names it, the test would be flaky, not
+        // wrong, so it stays out of the acceptance path.
+        assert_eq!(process_identity(0), None);
+        assert!(!window_alive(WindowId(0)));
     }
 }

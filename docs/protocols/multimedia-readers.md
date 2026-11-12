@@ -37,12 +37,18 @@ there is no new `contracts` type and no new IPC field.
 schema: tweakie.multimedia-reader/0.1
 kind: pdf
 app.id: chrome.exe
+source.saved: true
+source.dirty_source: none
 locator.type: file
 locator.value: file:///tmp/paper.pdf
 locator.confidence: high
 position.page: 3
 position.pages: 12
 attention.selection: the highlighted sentence
+handle.live.type: live
+handle.live.pid: 4812
+handle.live.window: 67502
+handle.live.process_started_at: 133876402187500000
 content.freshness: saved
 content.origin: file
 content.position_alignment: same-source
@@ -62,6 +68,11 @@ Rules:
 - Every metadata value goes through `common::one_line` (control characters, U+2028/U+2029 and
   `<`/`>` become spaces), so captured text cannot forge a second field line or close a model
   fence. Dynamic field names are reduced to `[a-z0-9_.-]`.
+- `source.saved` is `true`, `false` or `unknown`; `source.dirty_source` names where that came
+  from (`title-marker`, an opener's saved flag such as `office-com.Saved`, or `none`). Both are
+  always present. `handle.live.*` lines appear only when the result came from a live app: `type`
+  is `live`, `pid` and `window` are opaque platform ids, and `process_started_at` is the creation
+  stamp used to detect PID reuse (`unknown` when the platform cannot report it).
 - `locator.type` is `url`, `file`, `unsaved` or `none`. `unsaved` carries a display name only;
   it is not a path the agent can open.
 - The `---` delimiter ends the metadata and starts untrusted, possibly multiline content. The
@@ -83,14 +94,30 @@ elapsed)` is the production path.
 `content.freshness` is `live`, `saved`, `stale` or `unknown`; **the default is `unknown`**.
 
 - A file path names the last saved bytes. If the opener reports unsaved changes, a file read is
-  `stale` (and carries an issue); if dirty state cannot be read, it stays `unknown`.
+  `stale` and carries an issue; if dirty state cannot be read, it stays `unknown`.
+- Dirty state has two sources (#226): an opener's own saved flag, and the marker editors put in
+  the window title (`*`, `●`, `•`, `[Modified]`, `[Unsaved]`, `已修改`, `未保存`). A marker
+  upgrades a file-backed result to `stale` and records `source.dirty_source=title-marker`. An
+  absent marker is not proof of a match, so a clean title stays `unknown`; the title is only a
+  hint, never a live read.
 - An app-created unsaved document has `locator.type=unsaved` and no path. Its content and
-  position can only come from a live channel.
+  position can only come from a live channel; a reader must not invent a file path for it.
 - `content.origin` is `app-live`, `file` or `file-locator`; `content.position_alignment` is
   `same-source`, `cross-source` or `unknown`. A page number from a live app plus text from the
   saved file is `cross-source`, not proof that they describe the same bytes.
-- Live handles and dirty-state validation land in the freshness child issue (#226). This
-  boundary only fixes the vocabulary.
+- Live content is `live` even when the buffer is dirty: what the reader took from the app is
+  current. Saved bytes cannot claim `live` without an `app-live` origin; the block downgrades
+  such a claim to `unknown`. The registry applies the title heuristic and attaches the context's
+  handle to an app-live report even when a reader forgets, so these rules do not depend on each
+  adapter remembering them.
+- A live result emits `handle.live.*`. Before a later expand treats the cached content as
+  current, it rechecks the handle: process exit, PID reuse (a different creation stamp for the
+  same pid) and window loss each make the handle invalid. A platform or driver that cannot
+  answer reports `unverified`; that is never treated as live. Dead handles carry an `Expired`
+  note, unverifiable ones a `Downgraded` note.
+- The check is available at the protocol layer; the live adapters (#234–#236) attach the handle
+  when they produce live content. `context.expand` currently serves the session's evidence cache,
+  so a live re-read is what calls `validate`; until then a stored live item is not refreshed.
 
 ## 4. Capability manifest
 

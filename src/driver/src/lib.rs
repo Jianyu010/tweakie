@@ -53,6 +53,27 @@ pub trait OsDriver: Send + Sync {
     /// The app and window the user is looking at.
     fn focused_app(&self) -> Result<FocusedApp>;
 
+    /// What the OS still knows about `pid`, read fresh. `None` means no process has that pid.
+    ///
+    /// A live reader handle stores the pid and creation stamp when it is minted and calls this
+    /// before a later expand, so a closed process or a reused pid is detected (#226). Drivers
+    /// that cannot query processes keep the default: validation then reports `unverified`
+    /// instead of claiming the handle is live.
+    fn process_identity(&self, pid: u32) -> Result<Option<ProcessIdentity>> {
+        let _ = pid;
+        Err(DriverError::unsupported(
+            "process_identity",
+            self.platform(),
+        ))
+    }
+
+    /// Whether `window` still names an existing window on this platform. Read-only; it never
+    /// focuses, activates or inspects the window. The default is for drivers with no window ids.
+    fn window_exists(&self, window: WindowId) -> Result<bool> {
+        let _ = window;
+        Err(DriverError::unsupported("window_exists", self.platform()))
+    }
+
     /// Text selected in `app`'s focused element, or `None` when nothing is selected.
     ///
     /// Drivers read the selection from `app` itself where the platform allows it, so a focus
@@ -311,6 +332,22 @@ pub struct FocusedApp {
     /// The display the focused window is on, when the driver can tell. This is the window's
     /// monitor, not the cursor's: a keyboard switch moves no pointer.
     pub display: Option<DisplayId>,
+    /// The focused top-level window, when the platform can name it (`HWND`). A live reader
+    /// handle keeps it so a later expand can tell whether the window is still open (#226).
+    pub window: Option<WindowId>,
+}
+
+/// A platform window id: an `HWND` on Windows, a window number on macOS. Opaque to callers; it
+/// is only compared and passed back to [`OsDriver::window_exists`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowId(pub u64);
+
+/// What the OS still says about a process a live handle names. `started_at` is an opaque
+/// platform creation stamp (Windows `FILETIME` ticks); comparing it detects PID reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub started_at: Option<u64>,
 }
 
 /// An app running now, as the Settings picker lists it (#164).

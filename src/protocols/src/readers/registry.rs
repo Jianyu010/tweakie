@@ -253,6 +253,17 @@ impl ReaderRegistry {
         }
         match result {
             Ok(report) => {
+                // Apply the shared freshness rules even when a reader forgot them: the focused
+                // window's unsaved marker can downgrade a file result to stale, and a report
+                // that already claims app-live content gets the context's live handle.
+                let report = report
+                    .source_title(
+                        context
+                            .app
+                            .as_ref()
+                            .and_then(|app| app.window_title.as_deref()),
+                    )
+                    .live_from_context(context);
                 // The block carries the app id so a subscriber can apply its own denied_apps
                 // policy to reader evidence, whose content is otherwise opaque.
                 let report = match context.app_id() {
@@ -436,6 +447,8 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Behaviour {
         Ok,
+        File,
+        Live,
         Fail,
         Panic,
         CancelInternally,
@@ -513,6 +526,18 @@ mod tests {
                     crate::readers::report::ReaderLocator::url("https://example.test"),
                 )
                 .content_window("body", 1024)),
+                Behaviour::File => Ok(ReaderReport::new(
+                    self.kind,
+                    crate::readers::report::ReaderLocator::file("C:\\docs\\a.docx"),
+                )
+                .origin(crate::readers::report::ContentOrigin::File)
+                .content_window("saved bytes", 1024)),
+                Behaviour::Live => Ok(ReaderReport::new(
+                    self.kind,
+                    crate::readers::report::ReaderLocator::none(),
+                )
+                .origin(crate::readers::report::ContentOrigin::AppLive)
+                .content_window("live text", 1024)),
                 Behaviour::Fail => Err(Issue::new(IssueKind::Failed, "fake failure").into()),
                 Behaviour::Panic => panic!("the fake reader panicked"),
                 Behaviour::CancelInternally => Err(Issue::new(
@@ -545,6 +570,53 @@ mod tests {
             }),
             ..ReaderContext::default()
         }
+    }
+
+    fn capture_one(behaviour: Behaviour, context: &ReaderContext) -> String {
+        let mut reader = FakeReader::new("document_reader", ReaderKind::Document);
+        reader.behaviour = behaviour;
+        let registry = ReaderRegistry::new(vec![Arc::new(reader)]);
+        let out = registry.capture(context, Budget::default(), &Cancel::default(), true);
+        assert_eq!(out.evidence.len(), 1, "{:?}", out.issues);
+        match &out.evidence[0].content {
+            EvidenceContent::Text(text) => text.clone(),
+            other => panic!("expected text evidence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dirty_focused_title_makes_a_file_reader_stale() {
+        let mut context = context();
+        context.app.as_mut().unwrap().window_title = Some("a.docx * - Writer".into());
+        let text = capture_one(Behaviour::File, &context);
+        assert!(text.contains("source.dirty_source: title-marker"), "{text}");
+        assert!(text.contains("content.freshness: stale"), "{text}");
+        assert!(text.contains(crate::readers::report::STALE_NOTE), "{text}");
+    }
+
+    #[test]
+    fn a_clean_focused_title_does_not_make_a_file_reader_saved() {
+        let text = capture_one(Behaviour::File, &context());
+        assert!(text.contains("source.saved: unknown"), "{text}");
+        assert!(text.contains("content.freshness: unknown"), "{text}");
+    }
+
+    #[test]
+    fn a_live_reader_gets_the_context_handle_and_a_file_reader_does_not() {
+        let mut context = context();
+        context.live = Some(crate::readers::freshness::LiveHandle {
+            app_id: Some("test.exe".into()),
+            pid: 1,
+            window: Some(driver::WindowId(9)),
+            process_started_at: Some(100),
+        });
+        let live = capture_one(Behaviour::Live, &context);
+        assert!(live.contains("handle.live.pid: 1"), "{live}");
+        assert!(live.contains("handle.live.window: 9"), "{live}");
+        assert!(live.contains("content.freshness: live"), "{live}");
+
+        let file = capture_one(Behaviour::File, &context);
+        assert!(!file.contains("handle.live."), "{file}");
     }
 
     #[test]

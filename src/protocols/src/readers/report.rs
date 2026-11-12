@@ -13,11 +13,17 @@
 //! schema: tweakie.multimedia-reader/0.1
 //! kind: pdf
 //! app.id: chrome.exe
+//! source.saved: true
+//! source.dirty_source: none
 //! locator.type: file
 //! locator.value: file:///tmp/paper.pdf
 //! locator.confidence: high
 //! position.page: 3
 //! attention.selection: ...
+//! handle.live.type: live
+//! handle.live.pid: 4812
+//! handle.live.window: 67502
+//! handle.live.process_started_at: 133876402187500000
 //! content.freshness: saved
 //! content.origin: file
 //! content.position_alignment: unknown
@@ -29,7 +35,9 @@
 //! ```
 //!
 //! `app.id` is optional: it is present when the registry had an identified focused app and lets
-//! a subscriber apply its own `denied_apps` policy to the reader evidence. `provenance.source`
+//! a subscriber apply its own `denied_apps` policy to the reader evidence. `source.*` records
+//! dirty state and `handle.live.*` is present only for a live result (#226); the freshness rules
+//! live in [`super::freshness`]. `provenance.source`
 //! repeats the locator for consumers that rank evidence before reading the block;
 //! `provenance.tool` names the reader (`pdf_reader`, ...), and the evidence is always
 //! `Tier::Text`, `Trust::Untrusted`, `CaptureMethod::Adapter`.
@@ -43,6 +51,14 @@ use contracts::{
     Provenance, Redaction, RedactionStatus, Tier, Trust,
 };
 use serde::{Deserialize, Serialize};
+
+use super::context::ReaderContext;
+use super::freshness::{LiveHandle, dirty_marker, freshness_for};
+
+/// The stale note a file result carries when the opener reports unsaved changes. The message is
+/// fixed so the renderer can add it once even when a reader also supplied a note (#226).
+pub const STALE_NOTE: &str =
+    "the opener reports unsaved changes; the file content may be older than the screen";
 
 /// The block's schema version. A consumer that parses the block may reject a different version.
 pub const READER_BLOCK_SCHEMA: &str = "tweakie.multimedia-reader/0.1";
@@ -266,6 +282,13 @@ pub struct ReaderReport {
     freshness: Freshness,
     origin: ContentOrigin,
     alignment: PositionAlignment,
+    /// The opener's unsaved-changes flag: `Some(true)` saved, `Some(false)` dirty, `None` unknown.
+    saved: Option<bool>,
+    /// How the dirty state was learned (`title-marker`, an opener's `Saved` field, ...), or
+    /// `None` when it is unknown.
+    dirty_source: Option<String>,
+    /// The process/window a live result came from; emitted so a later expand can revalidate it.
+    live: Option<LiveHandle>,
     content: String,
     content_total_chars: usize,
     content_included_chars: usize,
@@ -286,6 +309,9 @@ impl ReaderReport {
             freshness: Freshness::Unknown,
             origin: ContentOrigin::None,
             alignment: PositionAlignment::Unknown,
+            saved: None,
+            dirty_source: None,
+            live: None,
             content: String::new(),
             content_total_chars: 0,
             content_included_chars: 0,
@@ -328,6 +354,43 @@ impl ReaderReport {
         self
     }
 
+    /// Record what the opener says about unsaved changes, and how that was learned (for example
+    /// `office-com.Saved` or `title-marker`). The rendered freshness is derived from this and
+    /// the content origin, so a file result cannot claim to be live (#226).
+    pub fn source_state(mut self, saved: Option<bool>, dirty_source: impl Into<String>) -> Self {
+        self.saved = saved;
+        self.dirty_source = Some(dirty_source.into());
+        self
+    }
+
+    /// Apply the window-title heuristic when the opener has no better dirty state: a common
+    /// unsaved marker makes a file-backed result `Stale` and adds [`STALE_NOTE`]. A clean title
+    /// changes nothing, because an absent marker is not proof that the file matches.
+    pub fn source_title(mut self, title: Option<&str>) -> Self {
+        if self.saved.is_none() && title.and_then(dirty_marker).is_some() {
+            self.saved = Some(false);
+            self.dirty_source = Some("title-marker".into());
+        }
+        self
+    }
+
+    /// Attach the process/window a live result came from. Callers validate it with
+    /// [`LiveHandle::validate`] before treating a cached result as current.
+    pub fn live(mut self, handle: LiveHandle) -> Self {
+        self.live = Some(handle);
+        self
+    }
+
+    /// Attach the context's sampled handle when this report is app-live and the reader did not
+    /// supply one. File-backed results never get a live handle, so a saved file cannot be
+    /// mistaken for a live session by a later expand (#226).
+    pub fn live_from_context(mut self, context: &ReaderContext) -> Self {
+        if self.origin == ContentOrigin::AppLive && self.live.is_none() {
+            self.live = context.live.clone();
+        }
+        self
+    }
+
     /// Set the inline window and the reader's cap for this kind. The helper applies the smaller
     /// of `max_chars` and [`MAX_INLINE_CONTENT_CHARS`] and truncates eagerly, so the report never
     /// retains the full document even briefly; `content.chars` still reports the full length.
@@ -364,6 +427,23 @@ impl ReaderReport {
         if let Some(app_id) = &self.app_id {
             let _ = writeln!(out, "app.id: {}", metadata(app_id, MAX_METADATA_CHARS));
         }
+        let _ = writeln!(
+            out,
+            "source.saved: {}",
+            match self.saved {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            }
+        );
+        let _ = writeln!(
+            out,
+            "source.dirty_source: {}",
+            metadata(
+                self.dirty_source.as_deref().unwrap_or("none"),
+                MAX_METADATA_CHARS
+            )
+        );
         let _ = writeln!(out, "locator.type: {}", self.locator.kind.as_str());
         let _ = writeln!(
             out,
@@ -377,7 +457,26 @@ impl ReaderReport {
         );
         write_fields(&mut out, "position", &self.position);
         write_fields(&mut out, "attention", &self.attention);
-        let _ = writeln!(out, "content.freshness: {}", self.freshness.as_str());
+        if let Some(live) = &self.live {
+            let _ = writeln!(out, "handle.live.type: live");
+            let _ = writeln!(out, "handle.live.pid: {}", live.pid);
+            let _ = writeln!(
+                out,
+                "handle.live.window: {}",
+                live.window
+                    .map(|window| window.0.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            let _ = writeln!(
+                out,
+                "handle.live.process_started_at: {}",
+                live.process_started_at
+                    .map(|stamp| stamp.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            );
+        }
+        let freshness = self.resolved_freshness();
+        let _ = writeln!(out, "content.freshness: {}", freshness.as_str());
         let _ = writeln!(out, "content.origin: {}", self.origin.as_str());
         let _ = writeln!(
             out,
@@ -391,7 +490,7 @@ impl ReaderReport {
             self.content_included_chars
         );
         let _ = writeln!(out, "content.truncated: {}", self.content_truncated);
-        for (index, issue) in self.issues.iter().enumerate() {
+        for (index, issue) in self.resolved_issues().iter().enumerate() {
             let _ = writeln!(
                 out,
                 "issue.{index}.{}: {}",
@@ -402,6 +501,40 @@ impl ReaderReport {
         out.push_str("---\n");
         out.push_str(&self.content);
         out
+    }
+
+    /// The freshness the block reports. App-live content is always live (unsaved changes in a
+    /// live buffer are current). Otherwise a recorded opener flag decides: saved bytes with
+    /// unsaved changes are `Stale`, and a file result that merely claims `Live` without an
+    /// app-live origin is downgraded to `Unknown` instead of being presented as current.
+    fn resolved_freshness(&self) -> Freshness {
+        let live = self.origin == ContentOrigin::AppLive;
+        let from_file = matches!(
+            self.origin,
+            ContentOrigin::File | ContentOrigin::FileLocator
+        );
+        match self.saved {
+            Some(saved) => freshness_for(Some(saved), live, from_file),
+            None if live => Freshness::Live,
+            // No opener evidence: a reader's raw "live" claim is not proof, but a cautious
+            // reader's explicit `Saved`, `Stale` or `Unknown` stands.
+            None => match self.freshness {
+                Freshness::Live => Freshness::Unknown,
+                other => other,
+            },
+        }
+    }
+
+    /// The reader's notes plus the one stale note the freshness rule requires. A stale result is
+    /// never silent: the agent must be able to tell it is the last saved version.
+    fn resolved_issues(&self) -> Vec<Issue> {
+        let mut issues = self.issues.clone();
+        if self.resolved_freshness() == Freshness::Stale
+            && !issues.iter().any(|issue| issue.message == STALE_NOTE)
+        {
+            issues.push(Issue::new(IssueKind::Downgraded, STALE_NOTE));
+        }
+        issues
     }
 
     /// Build the one evidence item for this read. `handle` is minted by the caller and is the
@@ -716,5 +849,130 @@ mod tests {
         let evidence = ReaderReport::new(ReaderKind::Audio, ReaderLocator::none())
             .into_evidence(EvidenceHandle("h".into()), Duration::ZERO);
         assert_eq!(evidence.provenance.source, None);
+    }
+
+    #[test]
+    fn dirty_state_lines_are_always_present_and_unknown_by_default() {
+        let text = report().render();
+        assert!(text.contains("source.saved: unknown"), "{text}");
+        assert!(text.contains("source.dirty_source: none"), "{text}");
+        // The explicit `freshness(Saved)` with no opener flag still says saved; it is a reader
+        // that knows the file was read, not a claim about a dirty editor.
+        assert!(text.contains("content.freshness: saved"), "{text}");
+    }
+
+    #[test]
+    fn a_title_marker_makes_a_file_result_stale_with_one_note() {
+        let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+            .origin(ContentOrigin::File)
+            .freshness(Freshness::Saved)
+            .source_title(Some("paper.pdf * - Reader"))
+            .render();
+        assert!(text.contains("source.saved: false"), "{text}");
+        assert!(text.contains("source.dirty_source: title-marker"), "{text}");
+        assert!(text.contains("content.freshness: stale"), "{text}");
+        assert_eq!(text.matches(STALE_NOTE).count(), 1, "{text}");
+        assert!(text.contains("issue.0.downgraded:"), "{text}");
+        assert!(
+            text.contains("locator.value: /tmp/paper.pdf"),
+            "the locator is still available for a live re-read"
+        );
+    }
+
+    #[test]
+    fn the_stale_note_is_not_duplicated_when_a_reader_added_it() {
+        let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+            .origin(ContentOrigin::File)
+            .issue(Issue::new(IssueKind::Downgraded, STALE_NOTE))
+            .source_title(Some("paper.pdf [Modified]"))
+            .render();
+        assert_eq!(text.matches(STALE_NOTE).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_clean_title_does_not_prove_the_file_matches() {
+        let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+            .origin(ContentOrigin::File)
+            .source_title(Some("paper.pdf - Reader"))
+            .render();
+        assert!(text.contains("source.saved: unknown"), "{text}");
+        assert!(text.contains("source.dirty_source: none"), "{text}");
+        assert!(text.contains("content.freshness: unknown"), "{text}");
+        assert!(!text.contains(STALE_NOTE), "{text}");
+    }
+
+    #[test]
+    fn an_opener_flag_wins_over_the_default_and_marks_a_dirty_file_stale() {
+        let text = ReaderReport::new(ReaderKind::Document, ReaderLocator::file("/tmp/a.docx"))
+            .origin(ContentOrigin::File)
+            .source_state(Some(false), "office-com.Saved")
+            .source_title(Some("a.docx - Word"))
+            .render();
+        assert!(text.contains("source.saved: false"), "{text}");
+        assert!(
+            text.contains("source.dirty_source: office-com.Saved"),
+            "{text}"
+        );
+        assert!(text.contains("content.freshness: stale"), "{text}");
+        assert!(text.contains(STALE_NOTE), "{text}");
+    }
+
+    #[test]
+    fn live_content_is_current_even_when_the_buffer_is_dirty() {
+        let text = ReaderReport::new(ReaderKind::Document, ReaderLocator::unsaved("draft"))
+            .origin(ContentOrigin::AppLive)
+            .source_state(Some(false), "wps-com.Saved")
+            .source_title(Some("draft * - Writer"))
+            .render();
+        assert!(text.contains("source.saved: false"), "{text}");
+        assert!(text.contains("content.freshness: live"), "{text}");
+        assert!(!text.contains(STALE_NOTE), "{text}");
+    }
+
+    #[test]
+    fn saved_bytes_cannot_claim_to_be_live() {
+        let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+            .origin(ContentOrigin::File)
+            .freshness(Freshness::Live)
+            .render();
+        assert!(text.contains("content.freshness: unknown"), "{text}");
+        assert!(!text.contains("content.freshness: live"), "{text}");
+    }
+
+    #[test]
+    fn a_live_handle_is_emitted_with_its_validation_fields() {
+        let text = ReaderReport::new(ReaderKind::Video, ReaderLocator::none())
+            .origin(ContentOrigin::AppLive)
+            .live(LiveHandle {
+                app_id: Some("app.example".into()),
+                pid: 42,
+                window: Some(driver::WindowId(0x1a2b)),
+                process_started_at: Some(133_000),
+            })
+            .render();
+        assert!(text.contains("handle.live.type: live"), "{text}");
+        assert!(text.contains("handle.live.pid: 42"), "{text}");
+        assert!(text.contains("handle.live.window: 6699"), "{text}");
+        assert!(
+            text.contains("handle.live.process_started_at: 133000"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unstamped_handle_says_unknown_instead_of_zero() {
+        let text = ReaderReport::new(ReaderKind::Video, ReaderLocator::none())
+            .live(LiveHandle {
+                app_id: None,
+                pid: 42,
+                window: None,
+                process_started_at: None,
+            })
+            .render();
+        assert!(text.contains("handle.live.window: unknown"), "{text}");
+        assert!(
+            text.contains("handle.live.process_started_at: unknown"),
+            "{text}"
+        );
     }
 }
