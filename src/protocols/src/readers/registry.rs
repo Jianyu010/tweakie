@@ -49,6 +49,18 @@ impl From<Issue> for ReaderFailure {
     }
 }
 
+/// Call reader-supplied code behind a panic boundary. A reader is third-party code, so a panic
+/// in any of its trait calls is one `Failed` note naming the reader, never a failed capture; the
+/// daemon's outer catch stays as the last resort for the daemon's own code.
+fn guarded<T>(tool: &str, call: impl FnOnce() -> T) -> Result<T, Issue> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|_| {
+        Issue::new(
+            IssueKind::Failed,
+            format!("{tool} panicked; its result was dropped"),
+        )
+    })
+}
+
 /// One read-only reader. `manifest` is what the Hunter/Probe sees; `kind` joins it to the
 /// capability manifest; `applies` tells the registry whether this context is worth invoking.
 pub trait Reader: Send + Sync {
@@ -162,7 +174,10 @@ impl ReaderRegistry {
         budget: Budget,
         cancel: &Cancel,
     ) -> Result<Evidence, ReaderFailure> {
-        let manifest = reader.manifest();
+        let manifest = match guarded(tool, || reader.manifest()) {
+            Ok(manifest) => manifest,
+            Err(issue) => return Err(ReaderFailure::new(issue)),
+        };
         if manifest.name != tool {
             return Err(ReaderFailure::new(Issue::unsupported(tool)));
         }
@@ -172,11 +187,15 @@ impl ReaderRegistry {
                 format!("{tool} is not a read-only text reader"),
             )));
         }
-        if !reader.applies(context) {
-            return Err(ReaderFailure::new(Issue::new(
-                IssueKind::Unsupported,
-                format!("{tool} does not apply to the focused app"),
-            )));
+        match guarded(tool, || reader.applies(context)) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ReaderFailure::new(Issue::new(
+                    IssueKind::Unsupported,
+                    format!("{tool} does not apply to the focused app"),
+                )));
+            }
+            Err(issue) => return Err(ReaderFailure::new(issue)),
         }
         if cancel.is_cancelled() {
             return Err(ReaderFailure::new(Issue::new(
@@ -192,17 +211,9 @@ impl ReaderRegistry {
         }
 
         let started = Instant::now();
-        // A reader is third-party code; a panic in it is one failed note, not a failed capture.
-        // The daemon's outer catch stays as the last resort for its own code.
-        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            reader.read(context, budget, cancel)
-        })) {
+        let result = match guarded(tool, || reader.read(context, budget, cancel)) {
             Ok(result) => result,
-            Err(_) => Err(Issue::new(
-                IssueKind::Failed,
-                format!("{tool} panicked; its result was dropped"),
-            )
-            .into()),
+            Err(issue) => Err(issue.into()),
         };
         let elapsed = started.elapsed();
         if cancel.is_cancelled() {
@@ -267,7 +278,15 @@ impl ReaderRegistry {
         let deadline = budget.time.and_then(|limit| started.checked_add(limit));
 
         for reader in &self.readers {
-            let manifest = reader.manifest();
+            // Every reader-supplied call is third-party code; a panic is one note here, never a
+            // failed capture, so each call stays inside the same boundary.
+            let manifest = match guarded("a reader", || reader.manifest()) {
+                Ok(manifest) => manifest,
+                Err(issue) => {
+                    out.issues.push(issue);
+                    continue;
+                }
+            };
             if manifest.side_effect > SideEffect::ReadsUserState || manifest.tier != Tier::Text {
                 out.issues.push(Issue::new(
                     IssueKind::Unsupported,
@@ -275,10 +294,22 @@ impl ReaderRegistry {
                 ));
                 continue;
             }
-            if !reader.applies(context) {
-                continue;
+            match guarded(&manifest.name, || reader.applies(context)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(issue) => {
+                    out.issues.push(issue);
+                    continue;
+                }
             }
-            if !allow_high_cost && matches!(reader.kind(), ReaderKind::Video | ReaderKind::Audio) {
+            let kind = match guarded(&manifest.name, || reader.kind()) {
+                Ok(kind) => kind,
+                Err(issue) => {
+                    out.issues.push(issue);
+                    continue;
+                }
+            };
+            if !allow_high_cost && matches!(kind, ReaderKind::Video | ReaderKind::Audio) {
                 out.issues.push(Issue::new(
                     IssueKind::Downgraded,
                     format!(
@@ -393,12 +424,20 @@ mod tests {
         Sleep(Duration),
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PanicAt {
+        Manifest,
+        Kind,
+        Applies,
+    }
+
     struct FakeReader {
         name: String,
         kind: ReaderKind,
         side_effect: SideEffect,
         applies: bool,
         behaviour: Behaviour,
+        panic_at: Option<PanicAt>,
         calls: Arc<AtomicU64>,
     }
 
@@ -410,6 +449,7 @@ mod tests {
                 side_effect: SideEffect::ReadsUserState,
                 applies: true,
                 behaviour: Behaviour::Ok,
+                panic_at: None,
                 calls: Arc::new(AtomicU64::new(0)),
             }
         }
@@ -417,6 +457,11 @@ mod tests {
 
     impl Reader for FakeReader {
         fn manifest(&self) -> ToolManifest {
+            assert_ne!(
+                self.panic_at,
+                Some(PanicAt::Manifest),
+                "fake manifest panic"
+            );
             ToolManifest {
                 name: self.name.clone(),
                 description: "fake reader".into(),
@@ -427,10 +472,12 @@ mod tests {
         }
 
         fn kind(&self) -> ReaderKind {
+            assert_ne!(self.panic_at, Some(PanicAt::Kind), "fake kind panic");
             self.kind
         }
 
         fn applies(&self, _: &ReaderContext) -> bool {
+            assert_ne!(self.panic_at, Some(PanicAt::Applies), "fake applies panic");
             self.applies
         }
 
@@ -546,6 +593,37 @@ mod tests {
         assert_eq!(captured.evidence.len(), 1);
         assert_eq!(captured.issues.len(), 1);
         assert_eq!(captured.issues[0].kind, IssueKind::Failed);
+    }
+
+    #[test]
+    fn a_reader_panicking_outside_read_is_also_one_note() {
+        let readers: Vec<Arc<dyn Reader>> = vec![
+            Arc::new(FakeReader {
+                panic_at: Some(PanicAt::Manifest),
+                ..FakeReader::new("manifest_reader", ReaderKind::Pdf)
+            }),
+            Arc::new(FakeReader {
+                panic_at: Some(PanicAt::Applies),
+                ..FakeReader::new("applies_reader", ReaderKind::WebPage)
+            }),
+            Arc::new(FakeReader {
+                panic_at: Some(PanicAt::Kind),
+                ..FakeReader::new("kind_reader", ReaderKind::Document)
+            }),
+            Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf)),
+        ];
+        let registry = ReaderRegistry::new(readers);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), false);
+        assert_eq!(captured.evidence.len(), 1, "the healthy reader still runs");
+        assert_eq!(captured.issues.len(), 3);
+        assert!(
+            captured
+                .issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::Failed),
+            "{:?}",
+            captured.issues
+        );
     }
 
     #[test]
