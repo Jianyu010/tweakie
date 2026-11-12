@@ -20,10 +20,6 @@
 //! locator.confidence: high
 //! position.page: 3
 //! attention.selection: ...
-//! handle.live.type: live
-//! handle.live.pid: 4812
-//! handle.live.window: 67502
-//! handle.live.process_started_at: 133876402187500000
 //! content.freshness: saved
 //! content.origin: file
 //! content.position_alignment: unknown
@@ -36,8 +32,8 @@
 //!
 //! `app.id` is optional: it is present when the registry had an identified focused app and lets
 //! a subscriber apply its own `denied_apps` policy to the reader evidence. `source.*` records
-//! dirty state and `handle.live.*` is present only for a live result (#226); the freshness rules
-//! live in [`super::freshness`]. `provenance.source`
+//! dirty state and `handle.live.*` is present only when the content itself is app-live (#226);
+//! the freshness rules live in [`super::freshness`]. `provenance.source`
 //! repeats the locator for consumers that rank evidence before reading the block;
 //! `provenance.tool` names the reader (`pdf_reader`, ...), and the evidence is always
 //! `Tier::Text`, `Trust::Untrusted`, `CaptureMethod::Adapter`.
@@ -365,7 +361,8 @@ impl ReaderReport {
 
     /// Apply the window-title heuristic when the opener has no better dirty state: a common
     /// unsaved marker makes a file-backed result `Stale` and adds [`STALE_NOTE`]. A clean title
-    /// changes nothing, because an absent marker is not proof that the file matches.
+    /// changes nothing, because an absent marker is not proof that the file matches. A marker on
+    /// a report that reads no file is ignored at render time (media titles often contain `•`).
     pub fn source_title(mut self, title: Option<&str>) -> Self {
         if self.saved.is_none() && title.and_then(dirty_marker).is_some() {
             self.saved = Some(false);
@@ -430,7 +427,7 @@ impl ReaderReport {
         let _ = writeln!(
             out,
             "source.saved: {}",
-            match self.saved {
+            match self.resolved_saved() {
                 Some(true) => "true",
                 Some(false) => "false",
                 None => "unknown",
@@ -439,10 +436,7 @@ impl ReaderReport {
         let _ = writeln!(
             out,
             "source.dirty_source: {}",
-            metadata(
-                self.dirty_source.as_deref().unwrap_or("none"),
-                MAX_METADATA_CHARS
-            )
+            metadata(self.resolved_dirty_source(), MAX_METADATA_CHARS)
         );
         let _ = writeln!(out, "locator.type: {}", self.locator.kind.as_str());
         let _ = writeln!(
@@ -457,7 +451,11 @@ impl ReaderReport {
         );
         write_fields(&mut out, "position", &self.position);
         write_fields(&mut out, "attention", &self.attention);
-        if let Some(live) = &self.live {
+        // A live handle names the app whose current content this is. It is never rendered for
+        // saved bytes, so a file result cannot advertise an app-live session (#226 review).
+        if self.origin == ContentOrigin::AppLive
+            && let Some(live) = &self.live
+        {
             let _ = writeln!(out, "handle.live.type: live");
             let _ = writeln!(out, "handle.live.pid: {}", live.pid);
             let _ = writeln!(
@@ -503,6 +501,34 @@ impl ReaderReport {
         out
     }
 
+    /// Whether this report reads a file (or names one) and so can have an opener dirty state.
+    /// Audio/video transport titles routinely contain `•`; the marker is not evidence of a file.
+    fn is_file_backed(&self) -> bool {
+        self.locator.kind == LocatorKind::File
+            || matches!(
+                self.origin,
+                ContentOrigin::File | ContentOrigin::FileLocator
+            )
+    }
+
+    /// The saved flag the block reports. A title marker is only meaningful for file-backed
+    /// content; anything else keeps the opener flag as recorded (or `None`).
+    fn resolved_saved(&self) -> Option<bool> {
+        if self.dirty_source.as_deref() == Some("title-marker") && !self.is_file_backed() {
+            None
+        } else {
+            self.saved
+        }
+    }
+
+    fn resolved_dirty_source(&self) -> &str {
+        if self.dirty_source.as_deref() == Some("title-marker") && !self.is_file_backed() {
+            "none"
+        } else {
+            self.dirty_source.as_deref().unwrap_or("none")
+        }
+    }
+
     /// The freshness the block reports. App-live content is always live (unsaved changes in a
     /// live buffer are current). Otherwise a recorded opener flag decides: saved bytes with
     /// unsaved changes are `Stale`, and a result that merely claims `Live` or `Saved` without
@@ -514,7 +540,7 @@ impl ReaderReport {
             self.origin,
             ContentOrigin::File | ContentOrigin::FileLocator
         );
-        match self.saved {
+        match self.resolved_saved() {
             Some(saved) => freshness_for(Some(saved), live, from_file),
             None if live => Freshness::Live,
             // No opener evidence: a raw `Live` or `Saved` claim has no basis, but a cautious
@@ -987,8 +1013,37 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_on_a_file_result_is_not_rendered() {
+        let text = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("/tmp/paper.pdf"))
+            .origin(ContentOrigin::File)
+            .source_state(Some(true), "reader.Saved")
+            .live(LiveHandle {
+                app_id: Some("app.example".into()),
+                pid: 42,
+                window: Some(driver::WindowId(9)),
+                process_started_at: Some(100),
+            })
+            .render();
+        assert!(!text.contains("handle.live."), "{text}");
+        assert!(text.contains("content.origin: file"), "{text}");
+    }
+
+    #[test]
+    fn a_title_marker_on_a_non_file_report_is_ignored() {
+        // Media titles routinely contain `•`; it is not evidence of an unsaved file.
+        let text = ReaderReport::new(ReaderKind::Audio, ReaderLocator::url("https://music.test"))
+            .source_title(Some("Song • Artist"))
+            .render();
+        assert!(text.contains("source.saved: unknown"), "{text}");
+        assert!(text.contains("source.dirty_source: none"), "{text}");
+        assert!(text.contains("content.freshness: unknown"), "{text}");
+        assert!(!text.contains(STALE_NOTE), "{text}");
+    }
+
+    #[test]
     fn an_unstamped_handle_says_unknown_instead_of_zero() {
         let text = ReaderReport::new(ReaderKind::Video, ReaderLocator::none())
+            .origin(ContentOrigin::AppLive)
             .live(LiveHandle {
                 app_id: None,
                 pid: 42,

@@ -45,10 +45,6 @@ locator.confidence: high
 position.page: 3
 position.pages: 12
 attention.selection: the highlighted sentence
-handle.live.type: live
-handle.live.pid: 4812
-handle.live.window: 67502
-handle.live.process_started_at: 133876402187500000
 content.freshness: saved
 content.origin: file
 content.position_alignment: same-source
@@ -99,7 +95,8 @@ elapsed)` is the production path.
   the window title (`*`, `●`, `•`, `[Modified]`, `[Unsaved]`, `已修改`, `未保存`). A marker
   upgrades a file-backed result to `stale` and records `source.dirty_source=title-marker`. An
   absent marker is not proof of a match, so a clean title stays `unknown`; the title is only a
-  hint, never a live read.
+  hint, never a live read. A marker on a report that reads no file is ignored (media titles
+  routinely contain `•`).
 - An app-created unsaved document has `locator.type=unsaved` and no path. Its content and
   position can only come from a live channel; a reader must not invent a file path for it.
 - `content.origin` is `app-live`, `file` or `file-locator`; `content.position_alignment` is
