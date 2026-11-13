@@ -6,8 +6,8 @@
 //! owns only cloned WinRT handles and exits when the OS call returns. At most four such reads run
 //! at once, so repeated polling of a hung shell cannot accumulate threads without bound.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::Cancel;
@@ -31,28 +31,42 @@ const POLL: Duration = Duration::from_millis(50);
 /// A hung WinRT call keeps its worker alive after the caller gives up. Bound how many such
 /// workers can exist so repeated polling cannot accumulate threads without limit.
 const MAX_IN_FLIGHT_READS: usize = 4;
-static IN_FLIGHT_READS: AtomicUsize = AtomicUsize::new(0);
+/// Guarded by the same mutex as the count so a freed slot cannot be missed by a waiter.
+static WORKERS: Mutex<usize> = Mutex::new(0);
+static WORKERS_CHANGED: Condvar = Condvar::new();
 
 struct InFlightRead;
 
 impl Drop for InFlightRead {
     fn drop(&mut self) {
-        IN_FLIGHT_READS.fetch_sub(1, Ordering::AcqRel);
+        let mut in_flight = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
+        *in_flight = in_flight.saturating_sub(1);
+        drop(in_flight);
+        WORKERS_CHANGED.notify_one();
     }
 }
 
+#[cfg(test)]
 fn reserve_worker() -> Option<InFlightRead> {
-    if IN_FLIGHT_READS.fetch_add(1, Ordering::AcqRel) >= MAX_IN_FLIGHT_READS {
-        IN_FLIGHT_READS.fetch_sub(1, Ordering::AcqRel);
+    let mut in_flight = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if *in_flight >= MAX_IN_FLIGHT_READS {
         return None;
     }
+    *in_flight += 1;
     Some(InFlightRead)
 }
 
+/// Take a worker slot, sleeping on the condvar when the pool is full so a read that frees its
+/// slot wakes the waiter immediately instead of waiting for the next poll.
 fn reserve_worker_until(deadline: Instant, cancel: &Cancel) -> Result<InFlightRead, Issue> {
+    let mut in_flight = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled_issue());
+        }
+        if *in_flight < MAX_IN_FLIGHT_READS {
+            *in_flight += 1;
+            return Ok(InFlightRead);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -62,10 +76,12 @@ fn reserve_worker_until(deadline: Instant, cancel: &Cancel) -> Result<InFlightRe
                  deadline",
             ));
         }
-        if let Some(slot) = reserve_worker() {
-            return Ok(slot);
-        }
-        std::thread::sleep(POLL.min(remaining));
+        // The shorter slice only bounds how long `Cancel` can go unnoticed; a freed slot
+        // notifies the condvar and returns at once.
+        in_flight = WORKERS_CHANGED
+            .wait_timeout(in_flight, remaining.min(POLL))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
     }
 }
 
@@ -393,8 +409,8 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_reader_waits_for_a_slot_until_the_deadline() {
-        let slots: Vec<_> = (0..MAX_IN_FLIGHT_READS)
+    fn a_full_reader_pool_waits_and_wakes_on_a_freed_slot() {
+        let mut slots: Vec<_> = (0..MAX_IN_FLIGHT_READS)
             .map(|_| reserve_worker().expect("a free worker slot"))
             .collect();
         assert!(
@@ -405,11 +421,23 @@ mod tests {
             Instant::now() + Duration::from_millis(10),
             &Cancel::default(),
         ) {
-            Ok(_) => panic!("a full pool cannot hand out a slot"),
+            Ok(_) => panic!("a full pool cannot hand out a slot before its deadline"),
             Err(issue) => issue,
         };
         assert_eq!(issue.kind, IssueKind::OverBudget);
         assert!(issue.message.contains("busy"), "{issue:?}");
+
+        let waiter = std::thread::spawn(|| {
+            reserve_worker_until(Instant::now() + Duration::from_secs(5), &Cancel::default())
+                .is_ok()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(slots.pop());
+        assert!(
+            waiter.join().expect("the waiting thread"),
+            "a freed slot must wake the waiter"
+        );
+
         drop(slots);
         assert!(
             reserve_worker().is_some(),

@@ -12,7 +12,8 @@
   `Failed` issues. The read has a default two-second hard deadline
   (`media_sessions_with_timeout` for a caller budget), observes `Cancel`, runs WinRT on an MTA
   worker so a slow shell cannot block the caller, caps detached workers at four in-flight reads
-  (a busy pool waits for a slot until the deadline instead of failing immediately), rejects an
+  (a busy pool waits on a condition variable until the deadline and is woken as soon as a slot
+  frees, instead of failing immediately), rejects an
   out-of-range deadline as `OverBudget` rather than panicking, and bounds the list to 16 sessions
   with a truncation note; `current` is selected from the list,
   and a listed current session is reused by COM identity instead of being read twice. The sensor only queries playback; it never plays,
