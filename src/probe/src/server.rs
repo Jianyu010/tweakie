@@ -51,7 +51,9 @@ fn chunk_with_issues(request: &FetchMediaRequest, issues: Vec<Issue>) -> ProbeMe
 }
 
 /// An unknown or expired item is always `Expired`, even when the store reported a plainer
-/// failure; the caller cannot distinguish "never existed" from "already reclaimed".
+/// failure; the caller cannot distinguish "never existed" from "already reclaimed". A backend
+/// that cannot serve fetch at all keeps its `Unsupported`/`PermissionDenied` diagnosis instead of
+/// looking like a normal TTL loss.
 fn expired_chunk(request: &FetchMediaRequest, issues: Vec<Issue>) -> ProbeMessage {
     let issues = if issues.is_empty() {
         vec![Issue::new(
@@ -61,9 +63,12 @@ fn expired_chunk(request: &FetchMediaRequest, issues: Vec<Issue>) -> ProbeMessag
     } else {
         issues
             .into_iter()
-            .map(|issue| Issue {
-                kind: IssueKind::Expired,
-                ..issue
+            .map(|issue| match issue.kind {
+                IssueKind::Expired | IssueKind::Failed => Issue {
+                    kind: IssueKind::Expired,
+                    ..issue
+                },
+                _ => issue,
             })
             .collect()
     };
@@ -1068,6 +1073,50 @@ mod tests {
         (addr, daemon)
     }
 
+    /// A service that keeps the trait's default read/lease methods, i.e. a backend the fetch path
+    /// cannot actually serve.
+    struct NoMediaService;
+
+    impl ProbeService for NoMediaService {
+        fn capabilities(&self, request: &GetCapabilitiesRequest) -> Capabilities {
+            Capabilities {
+                request_id: request.request_id.clone(),
+                protocol_version: contracts::PROTOCOL_VERSION,
+                captures: vec![CaptureKind::Screenshot],
+                max_video_duration_secs: crate::connector::MAX_VIDEO_DURATION_SECS,
+                max_screenshot_age_mins: crate::connector::MAX_SCREENSHOT_AGE_MINS,
+                media_fetch: false,
+                max_media_chunk_bytes: 0,
+                issues: vec![],
+            }
+        }
+
+        fn capture(
+            &self,
+            request: &ObserveRequest,
+            observation_id: &ObservationId,
+            _cancel: &Cancel,
+            _high_cost: HighCost,
+        ) -> ObserveResponse {
+            ObserveResponse {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+                observation: ObservationEvent {
+                    cursor: 0,
+                    observation_id: observation_id.clone(),
+                    session_id: request.session_id.clone(),
+                    trigger: ProbeTrigger::Explicit,
+                    occurred_at: request.occurred_at,
+                    deadline: request.deadline,
+                    bundle: Default::default(),
+                    media: vec![],
+                    issues: vec![],
+                },
+                issues: vec![],
+            }
+        }
+    }
+
     fn start_fetch(service: Arc<FakeService>, token: &str, max_chunk: u32) -> SocketAddr {
         let daemon = Arc::new(
             ProbeDaemon::new(service, DebounceRules::default()).with_media_fetch(token, max_chunk),
@@ -1269,6 +1318,26 @@ mod tests {
             chunk.issues
         );
         assert_eq!(service.held_leases(), 0, "the failed chunk released it");
+    }
+
+    #[test]
+    fn a_backend_without_media_support_keeps_its_unsupported_diagnosis() {
+        let daemon = Arc::new(
+            ProbeDaemon::new(NoMediaService, DebounceRules::default())
+                .with_media_fetch("secret", 1024),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || daemon.run(listener));
+
+        let chunk = fetch_chunk(addr, "secret", "m-1", 0, 1024);
+        assert!(chunk.bytes.is_empty());
+        assert_eq!(
+            chunk.issues.first().map(|issue| issue.kind),
+            Some(IssueKind::Unsupported),
+            "{:?}",
+            chunk.issues
+        );
     }
 
     #[test]
