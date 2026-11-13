@@ -222,16 +222,20 @@ impl BufferPool {
 
     /// A buffer with at least `len` capacity, preferring the smallest suitable one. A frame
     /// below [`BUFFER_POOL_MIN_BYTES`] allocates its own buffer rather than consuming a
-    /// retained high-resolution one. The returned buffer is empty.
+    /// retained high-resolution one, and a buffer more than twice `len` is left for a frame
+    /// that needs it: excess checked-out capacity is otherwise uncounted, and a 16 MiB buffer
+    /// backing a 300 KiB frame would defeat the item budget and the pool caps. The returned
+    /// buffer is empty.
     fn take(&mut self, len: usize) -> Vec<u8> {
         if len < BUFFER_POOL_MIN_BYTES {
             return Vec::with_capacity(len);
         }
+        let largest_useful = len.saturating_mul(2);
         let smallest = self
             .buffers
             .iter()
             .enumerate()
-            .filter(|(_, buffer)| buffer.capacity() >= len)
+            .filter(|(_, buffer)| buffer.capacity() >= len && buffer.capacity() <= largest_useful)
             .min_by_key(|(_, buffer)| buffer.capacity())
             .map(|(index, _)| index);
         if let Some(index) = smallest {
@@ -4946,6 +4950,65 @@ mod tests {
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(manager.buffer_pool.reuses, 0);
         assert_eq!(manager.buffer_pool.buffers.len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_oversized_buffer_is_left_for_a_large_frame() {
+        let (mut manager, dir) = open();
+        manager.ephemeral_budget_bytes = 8 * 1024 * 1024;
+        manager.buffer_pool = BufferPool::new(16 * 1024 * 1024, 16);
+        let large = vec![0xAB; 4 * 1024 * 1024];
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            &large,
+            ttl(T0, 1),
+            None,
+            &CapturePolicy::default(),
+        );
+        assert!(media.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+        manager.gc_ephemeral(T0 + Duration::from_secs(2));
+        assert_eq!(manager.buffer_pool.buffers.len(), 1);
+
+        // A 256 KiB frame must not take the 4 MiB buffer: checked-out capacity is not counted
+        // by the item budget, so an arbitrarily larger buffer would hide memory outside it.
+        let medium = vec![0xCD; 256 * 1024];
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            &medium,
+            ttl(T0, 60),
+            None,
+            &CapturePolicy::default(),
+        );
+        assert!(media.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(manager.buffer_pool.reuses, 0);
+        assert_eq!(
+            manager.buffer_pool.buffers.len(),
+            1,
+            "the large buffer stays pooled"
+        );
+        assert!(
+            manager
+                .ephemeral
+                .values()
+                .all(|item| item.bytes.capacity() <= 2 * item.bytes.len()),
+            "a checked-out buffer is at most twice its frame"
+        );
+
+        // A 3 MiB frame may use it: 4 MiB is within twice that frame's size.
+        let bigger = vec![0xEF; 3 * 1024 * 1024];
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            &bigger,
+            ttl(T0, 60),
+            None,
+            &CapturePolicy::default(),
+        );
+        assert!(media.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(manager.buffer_pool.reuses, 1);
         std::fs::remove_dir_all(dir).ok();
     }
 
