@@ -80,6 +80,8 @@ pub enum ReaderKind {
     Video,
     Audio,
     Document,
+    /// Generic accessibility-tree text for an app without a dedicated adapter (#240).
+    ScreenText,
 }
 
 impl ReaderKind {
@@ -91,6 +93,7 @@ impl ReaderKind {
             Self::Video => "video",
             Self::Audio => "audio",
             Self::Document => "document",
+            Self::ScreenText => "screen-text",
         }
     }
 
@@ -102,6 +105,7 @@ impl ReaderKind {
             Self::Video => "video_watcher",
             Self::Audio => "audio_analyzer",
             Self::Document => "document_reader",
+            Self::ScreenText => "screen_text_reader",
         }
     }
 
@@ -113,6 +117,7 @@ impl ReaderKind {
             Self::Video,
             Self::Audio,
             Self::Document,
+            Self::ScreenText,
         ]
         .into_iter()
         .find(|kind| kind.tool() == tool)
@@ -401,6 +406,14 @@ impl ReaderReport {
         self.content_total_chars = window.total_chars;
         self.content_included_chars = window.included_chars;
         self.content_truncated = window.truncated;
+        self
+    }
+
+    /// Mark the window as partial even when `content_window` itself did not truncate it, for a
+    /// producer whose own renderer already stopped early (the accessibility tree's character,
+    /// node or time cap). It can only turn truncation on, never off (#240 review).
+    pub fn content_already_truncated(mut self, truncated: bool) -> Self {
+        self.content_truncated |= truncated;
         self
     }
 
@@ -723,6 +736,16 @@ mod tests {
     }
 
     #[test]
+    fn screen_text_has_its_own_kind_and_tool_name() {
+        assert_eq!(ReaderKind::ScreenText.as_str(), "screen-text");
+        assert_eq!(ReaderKind::ScreenText.tool(), "screen_text_reader");
+        assert_eq!(
+            ReaderKind::from_tool_name("screen_text_reader"),
+            Some(ReaderKind::ScreenText)
+        );
+    }
+
+    #[test]
     fn the_block_has_the_stable_fields_and_content_window() {
         let text = report().render();
         let (metadata, content) = text.split_once("---\n").unwrap();
@@ -806,6 +829,22 @@ mod tests {
         assert!(metadata.contains("content.included_chars: 4"));
         assert!(metadata.contains("content.truncated: true"));
         assert_eq!(content, "abc…");
+    }
+
+    #[test]
+    fn a_producer_can_report_its_own_early_stop() {
+        let text = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .content_window("rendered tree", 1024)
+            .content_already_truncated(true)
+            .render();
+        assert!(text.contains("content.truncated: true"), "{text}");
+
+        // It can only add truncation, never claim a cut window is complete.
+        let cut = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .content_window("abcdef", 4)
+            .content_already_truncated(false)
+            .render();
+        assert!(cut.contains("content.truncated: true"), "{cut}");
     }
 
     #[test]

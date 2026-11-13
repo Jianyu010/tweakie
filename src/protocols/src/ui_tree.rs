@@ -16,7 +16,7 @@ use driver::{DriverError, OsDriver, UiNode, UiRole, UiTreeRequest};
 
 /// The hardened upper bound on one block. The caller's token budget is the assembler's job; this
 /// only keeps one huge tree from producing an unbounded string.
-const MAX_TEXT_CHARS: usize = 20_000;
+pub(crate) const MAX_TEXT_CHARS: usize = 20_000;
 
 /// Per-name and per-value caps: a provider-supplied string never fills the block on its own.
 const MAX_NAME_CHARS: usize = 160;
@@ -91,13 +91,20 @@ fn evidence_from(
     }
 }
 
-fn issue_from(error: DriverError) -> Issue {
+pub(crate) fn issue_from(error: DriverError) -> Issue {
     let kind = match &error {
         DriverError::Unsupported { .. } => IssueKind::Unsupported,
         DriverError::PermissionDenied(_) => IssueKind::PermissionDenied,
         DriverError::HotKeyTaken(_) | DriverError::Os { .. } => IssueKind::Failed,
     };
     Issue::new(kind, error.to_string())
+}
+
+/// Render a tree for the generic accessible-text reader (#240): the same bounded text
+/// [`ui_tree_evidence`] uses, plus whether the character cap cut it.
+pub(crate) fn render_text(root: &UiNode) -> (String, bool) {
+    let rendered = render(root);
+    (rendered.text, rendered.truncated)
 }
 
 /// The rendered block, and whether the character cap stopped the walk before the tree ended.
@@ -545,6 +552,7 @@ mod tests {
         let request = UiTreeRequest {
             max_depth: 5,
             max_nodes: 50,
+            ..UiTreeRequest::default()
         };
         let fake = Fake(Mutex::new(None));
         let evidence = ui_tree_evidence(&fake, &request, EvidenceHandle("h2".into())).unwrap();

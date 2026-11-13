@@ -531,6 +531,11 @@ pub struct UiTreeRequest {
     pub max_depth: u32,
     /// Stop after this many nodes.
     pub max_nodes: u32,
+    /// When set, the driver reads only this process's frontmost window. A different frontmost
+    /// app is refused instead of read, so a focus change between context capture and the tree
+    /// read cannot return another app's text under the captured app's identity (#240). `None`
+    /// keeps the unbound behaviour used by the context compiler's probe.
+    pub expected_pid: Option<u32>,
 }
 
 impl Default for UiTreeRequest {
@@ -538,6 +543,7 @@ impl Default for UiTreeRequest {
         Self {
             max_depth: 12,
             max_nodes: 2_000,
+            expected_pid: None,
         }
     }
 }
@@ -554,6 +560,9 @@ pub struct UiNode {
     pub bounds: Option<Rect>,
     pub focused: bool,
     pub enabled: bool,
+    /// The walk stopped at a depth, node or time bound before this element's subtree was
+    /// complete. An untruncated tree has this `false` on every node.
+    pub truncated: bool,
     pub children: Vec<UiNode>,
 }
 

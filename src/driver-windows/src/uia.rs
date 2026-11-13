@@ -656,7 +656,7 @@ fn ui_tree(automation: &IUIAutomation, request: UiTreeRequest, window: isize) ->
         max_depth,
         deadline: Instant::now() + UI_TREE_WALK_BUDGET,
     };
-    let mut remaining = max_nodes.saturating_sub(1);
+    let mut remaining = max_nodes;
     Ok(walk.node(&root, 0, &mut remaining))
 }
 
@@ -678,7 +678,14 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn node(&self, element: &IUIAutomationElement, depth: u32, remaining: &mut u32) -> UiNode {
         let mut node = node_from(element, self.display);
-        if depth >= self.max_depth || *remaining == 0 || Instant::now() >= self.deadline {
+        if *remaining == 0 || Instant::now() >= self.deadline {
+            node.truncated = true;
+            return node;
+        }
+        // This node owns one unit of the budget; only a child left unread is a cut.
+        *remaining -= 1;
+        if depth >= self.max_depth {
+            node.truncated = self.has_visible_children(element, *remaining);
             return node;
         }
         // SAFETY: reads the element's direct children; no state is changed.
@@ -686,8 +693,15 @@ impl Walk<'_> {
             return node;
         };
         let count = unsafe { children.Length() }.unwrap_or(0);
-        for index in 0..children_to_scan(count, *remaining) {
+        let scan = children_to_scan(count, *remaining);
+        if count > scan {
+            // Children beyond the scan allowance were not examined at all, whatever their
+            // visibility; the subtree is partial.
+            node.truncated = true;
+        }
+        for index in 0..scan {
             if *remaining == 0 || Instant::now() >= self.deadline {
+                node.truncated = true;
                 break;
             }
             let Ok(child) = (unsafe { children.GetElement(index) }) else {
@@ -697,10 +711,48 @@ impl Walk<'_> {
             if unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool()) {
                 continue;
             }
-            *remaining -= 1;
             node.children.push(self.node(&child, depth + 1, remaining));
         }
         node
+    }
+
+    /// Whether the walk one level shallower would have read a child or left one unexamined.
+    /// Read only at the depth bound, where the children are not walked: a leaf, or a node whose
+    /// children are all offscreen within the scan allowance, is a complete read. The scan
+    /// allowance and the `count > scan` rule are the same as the normal child loop, so the
+    /// depth-bound answer does not depend on which side of the bound the node sits (#240 review).
+    fn has_visible_children(&self, element: &IUIAutomationElement, remaining: u32) -> bool {
+        // SAFETY: reads the element's direct children; no state is changed.
+        let Ok(children) = (unsafe { element.FindAll(TreeScope_Children, self.condition) }) else {
+            return false;
+        };
+        let count = unsafe { children.Length() }.unwrap_or(0);
+        let scan = children_to_scan(count, remaining);
+        // Children beyond the allowance were not examined, whatever their visibility.
+        if count > scan {
+            return true;
+        }
+        // Each provider call can be slow; stop at the walk deadline like the child loop does,
+        // and report the uncertainty as a cut rather than overrun the request timeout.
+        for index in 0..scan {
+            if Instant::now() >= self.deadline {
+                return true;
+            }
+            if self.child_visible(&children, index) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether one direct child would be emitted by the walk. A child that cannot be read or
+    /// whose offscreen state cannot be read is treated like the loop treats it: unreadable is
+    /// skipped, unknown visibility is kept.
+    fn child_visible(&self, children: &IUIAutomationElementArray, index: i32) -> bool {
+        let Ok(child) = (unsafe { children.GetElement(index) }) else {
+            return false;
+        };
+        !unsafe { child.CurrentIsOffscreen() }.is_ok_and(|offscreen| offscreen.as_bool())
     }
 }
 
@@ -745,6 +797,7 @@ fn node_from(element: &IUIAutomationElement, display: Option<RECT>) -> UiNode {
         focused: unsafe { element.CurrentHasKeyboardFocus() }
             .is_ok_and(|focused| focused.as_bool()),
         enabled: unsafe { element.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool()),
+        truncated: false,
         children: Vec::new(),
     }
 }
@@ -1069,6 +1122,7 @@ mod tests {
             tree_limits(&UiTreeRequest {
                 max_depth: 100,
                 max_nodes: 0,
+                ..UiTreeRequest::default()
             }),
             (MAX_TREE_DEPTH, 1)
         );
@@ -1076,6 +1130,7 @@ mod tests {
             tree_limits(&UiTreeRequest {
                 max_depth: 0,
                 max_nodes: u32::MAX,
+                ..UiTreeRequest::default()
             }),
             (0, MAX_TREE_NODES)
         );

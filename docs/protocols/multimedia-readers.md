@@ -19,7 +19,7 @@ A reader returns `contracts::Evidence` with:
 | `tier` | `Tier::Text` |
 | `content` | `EvidenceContent::Text(block)` |
 | `trust` | `Trust::Untrusted` |
-| `provenance.tool` | `pdf_reader`, `webpage_reader`, `video_watcher`, `audio_analyzer`, `document_reader` |
+| `provenance.tool` | `pdf_reader`, `webpage_reader`, `video_watcher`, `audio_analyzer`, `document_reader`, `screen_text_reader` |
 | `provenance.source` | the locator (URL, file path or unsaved display name), sanitized and bounded like the block, when there is one |
 | `provenance.method` | `CaptureMethod::Adapter` |
 | `provenance.confidence` | how sure the reader is, not the app's trust |
@@ -136,7 +136,7 @@ Axes:
 content kind × opener × access mode × field level (L1–L4) × platform × status
 ```
 
-- **Kinds:** `pdf`, `webpage`, `video`, `audio`, `document`.
+- **Kinds:** `pdf`, `webpage`, `video`, `audio`, `document`, `screen-text`.
 - **Openers:** process or family name (`chrome.exe`, `Acrobat.exe|AcroRd32.exe`, `any`), or the
   human-readable name in `name` for callers that have only a window/display name.
 - **Access modes:** `cdp`, `extension`, `uia`, `ax`, `file`, `http`, `http-locator`, `smtc`,
@@ -150,10 +150,10 @@ content kind × opener × access mode × field level (L1–L4) × platform × st
 - **Statuses:** `tested` (end-to-end), `partial` (tested with a degraded channel), `expected`
   (shared mechanism, not validated), `untested` (no evidence), `unsupported` (refused).
 
-The seed is the exploration's opener combinations (43 entries after splitting the mixed
-Firefox/Safari audio row by platform). Windows is the only platform with live exploration
-evidence. macOS is expected through the existing Accessibility driver but has not been exercised;
-Linux is compile/test only. `CapabilityManifest::lookup` returns every matching entry, and `find`
+The seed is the exploration's opener combinations (46 entries after splitting the mixed
+Firefox/Safari audio row by platform, plus the generic `screen-text` rows). Windows is the only
+platform with live exploration evidence. macOS is expected through the existing Accessibility
+driver but has not been exercised; Linux is compile/test only. `CapabilityManifest::lookup` returns every matching entry, and `find`
 returns the first match across kind, app, platform and access; specific entries precede `any`
 entries so a dedicated adapter wins over the generic fallback.
 
@@ -170,6 +170,23 @@ From most specific to last resort:
 4. SMTC media session
 5. file parser for a known path
 6. OCR/screenshot
+
+Step 3 has a generic implementation: `AccessibleTextReader` (`screen_text_reader`, kind
+`screen-text`) reads the focused window's UIA/AX tree, bounded by depth and node count, and
+renders it with the shared `ui_tree` text renderer (#240). It is a fallback reader, not a
+specific one: `ReaderRegistry::capture` runs specific readers first and offers this reader only
+when no specific reader produced evidence. When a specific reader did produce evidence, the
+registry records one `Downgraded` note per skipped fallback instead of running it. A
+`screen-text` report has `locator.type=none`, `position.window=<window title>` (falling back to
+the context title), `content.origin=app-live`, `content.freshness=live` and
+`content.position_alignment=same-source`; truncation lowers confidence. Windows reads through
+UIA and macOS through the Accessibility tree; a platform without either returns an unsupported
+issue. The read is bound to the context app's process id: a foreground change between context
+  capture and the tree read is refused rather than returning another app's text. A secure text
+  field's value is never read (macOS checks `AXSubrole` and fails closed when it cannot), an
+  empty tree is a `Downgraded` note rather than an empty live block, and a walk stopped by the
+  depth, node or time bound sets `content.truncated` and lowers confidence. The read is
+  read-only and never focuses, scrolls or activates an element.
 
 A failed adapter is an issue, not a fatal error: the reader keeps what it has, adds
 `Issue::downgraded` for the channel it had to skip, and reports lower confidence. It never
@@ -192,4 +209,5 @@ never reach a reader, and an empty registry never touches the driver.
 Actual PDF/web/video/audio/document readers (#229–#233), CDP/COM/UIA/AX/media-session adapters
 (#227/#228/#234–#236), OCR fallback, browser extensions, and platform-specific Feishu-class
 integrations are separate child issues. The boundary and manifest must not claim their
-capabilities as implemented.
+capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
+is not a per-app adapter and does not replace any of the specific readers above.

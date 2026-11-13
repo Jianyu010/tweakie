@@ -26,13 +26,15 @@ Updated 2026-11-12. This page is mutable current guidance, not a history log.
 Wave 2B/2C and feature streams (#193–#197, #205–#210):
 
 - **Stream 1 (#205)**: Multimodal `protocols` readers (`pdf_reader`, `webpage_reader`, `video_watcher`,
-  `audio_analyzer`, document family). The shared evidence-text boundary and the 43-entry opener
+  `audio_analyzer`, document family). The shared evidence-text boundary and the 46-entry opener
   capability manifest are implemented (#224), together with the read-only `ReaderContext`,
   `ReaderRegistry` and the Probe capture seam (#225), and the freshness/live-handle rules (#226):
   dirty title markers, `source.saved`/`source.dirty_source`, and `handle.live.*` validated for
-  process exit, PID reuse and window loss. Concrete readers and live adapters are in flight
-  (#227–#236). Windows is the only platform with live reader evidence; macOS shares the same seam
-  and is expected through AX, and Linux is compile/test only.
+  process exit, PID reuse and window loss. The generic accessible-text fallback
+  (`screen_text_reader`, kind `screen-text`) is implemented for Windows UIA and macOS AX trees
+  (#240); it runs only when no specific reader produced evidence. Concrete readers and live
+  adapters are in flight (#227–#236). Windows is the only platform with live reader evidence;
+  macOS shares the same seam and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).
 - **Stream 3 (#207, #193)**: `media-manager` unified storage — SQLite WAL history and metadata

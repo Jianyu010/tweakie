@@ -131,8 +131,13 @@ fn window_title(window: HWND) -> Option<String> {
 }
 
 /// The foreground window to read for `ui_tree`. `Ok(None)` when there is no foreground window.
-/// Unidentified and unallowed apps are refused (#177).
-pub(crate) fn ui_tree_window(policy: &CapturePolicy) -> Result<Option<HWND>> {
+/// Unidentified and unallowed apps are refused (#177). When `expected_pid` is set, a foreground
+/// window from another process is refused too: the caller's context names an app, and reading a
+/// window the user switched to in between would return the wrong app's text (#240).
+pub(crate) fn ui_tree_window(
+    policy: &CapturePolicy,
+    expected_pid: Option<u32>,
+) -> Result<Option<HWND>> {
     // SAFETY: no arguments; returns the current foreground window or null.
     let window = unsafe { GetForegroundWindow() };
     if window.0.is_null() {
@@ -153,6 +158,12 @@ pub(crate) fn ui_tree_window(policy: &CapturePolicy) -> Result<Option<HWND>> {
     };
     if policy.is_excluded(&app) {
         return Err(os("ui_tree", "the foreground app is excluded".into()));
+    }
+    if expected_pid.is_some_and(|expected| expected != pid) {
+        return Err(os(
+            "ui_tree",
+            "the foreground app changed before the accessibility read".into(),
+        ));
     }
     Ok(Some(window))
 }

@@ -6,13 +6,29 @@
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
+use std::time::{Duration, Instant};
 
-use driver::{DriverError, Permission, Result};
+use driver::{DisplayId, DriverError, Permission, Rect, Result, UiNode, UiRole, UiTreeRequest};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGError, CGGetDisplaysWithRect};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
+};
+use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds, CGError, CGGetDisplaysWithRect};
 
 const MESSAGING_TIMEOUT_SECS: f32 = 1.0;
+
+/// The whole walk's budget, matching the Windows UIA walk. Each element's attributes are
+/// individually bounded, but without this a large or slow provider could still spend the node
+/// budget one timeout at a time (#240 review).
+const WALK_BUDGET: Duration = Duration::from_secs(8);
+
+/// What the shared renderer prints per element. Reading more than this spends memory for text
+/// the reader would drop anyway; a text area's AXValue can be the whole document (#240 review).
+const MAX_NAME_CHARS: usize = 160;
+const MAX_VALUE_CHARS: usize = 320;
+
+/// The subrole macOS gives a password field; its AXValue must never be read.
+const SECURE_TEXT_FIELD_SUBROLE: &str = "AXSecureTextField";
 
 pub fn trusted() -> bool {
     // SAFETY: no arguments; reads this process's TCC state.
@@ -182,4 +198,262 @@ pub fn selected_text(root: &AXUIElement) -> Result<Option<String>> {
         return Ok(None);
     };
     Ok(string(&focused, "AXSelectedText")?.filter(|t| !t.is_empty()))
+}
+
+/// A bounded AX read of the app's focused window for the generic accessible-text reader (#240).
+///
+/// The caller has already checked Accessibility, the app identity and the capture policy. Each
+/// element gets the short messaging timeout before any attribute is read, so one hung element
+/// cannot use CoreFoundation's long default. A failed optional attribute is simply absent; the
+/// walk is capped by `max_depth`, `max_nodes` and [`WALK_BUDGET`] and marks each node where it
+/// stopped, so the caller can treat the tree as partial. Secure text field values are never read.
+pub fn ui_tree(pid: u32, request: UiTreeRequest) -> Result<UiNode> {
+    let app = application(pid as i32);
+    let Some(root) = focused_window(&app)? else {
+        return Ok(UiNode::default());
+    };
+    // The geometry read below is the first attribute read, so it needs the short timeout too.
+    // SAFETY: valid element; an unsupported timeout only leaves the previous value.
+    unsafe { root.set_messaging_timeout(MESSAGING_TIMEOUT_SECS) };
+    let display = window_display(&root).map(DisplayId);
+    let mut walk = Walk {
+        max_depth: request.max_depth,
+        max_nodes: request.max_nodes,
+        nodes: 0,
+        deadline: Instant::now() + WALK_BUDGET,
+        truncated: false,
+    };
+    let mut tree = read_node(&root, 0, display, &mut walk);
+    // A stop recorded by the walk is visible on the root even when the node that tripped it
+    // was dropped before it could carry the flag (#240 review).
+    tree.truncated |= walk.truncated;
+    Ok(tree)
+}
+
+struct Walk {
+    max_depth: u32,
+    max_nodes: u32,
+    nodes: u32,
+    deadline: Instant,
+    /// Set when a budget check dropped an element, including between a parent's check and its
+    /// recursion. The root carries the result so no cut disappears with a dropped node.
+    truncated: bool,
+}
+
+impl Walk {
+    /// Whether the node or time budget is spent. The caller returns a partial tree and marks
+    /// the element it stopped at as truncated.
+    fn exhausted(&self) -> bool {
+        self.nodes >= self.max_nodes || Instant::now() >= self.deadline
+    }
+}
+
+fn read_node(
+    element: &AXUIElement,
+    depth: u32,
+    display: Option<DisplayId>,
+    walk: &mut Walk,
+) -> UiNode {
+    if walk.exhausted() {
+        walk.truncated = true;
+        return UiNode::default();
+    }
+    walk.nodes += 1;
+    // SAFETY: valid element; an unsupported timeout only leaves the previous value.
+    unsafe { element.set_messaging_timeout(MESSAGING_TIMEOUT_SECS) };
+
+    let platform_role = string(element, "AXRole").ok().flatten().unwrap_or_default();
+    let role = role_from(&platform_role);
+    let title = string(element, "AXTitle")
+        .ok()
+        .flatten()
+        .map(|text| clip(&text, MAX_NAME_CHARS))
+        .filter(|text| !text.trim().is_empty());
+    let description = string(element, "AXDescription")
+        .ok()
+        .flatten()
+        .map(|text| clip(&text, MAX_NAME_CHARS))
+        .filter(|text| !text.trim().is_empty());
+    // AXStaticText carries its text in AXValue, unlike UIA where the Name holds it. A text field
+    // keeps its entered value separate from its label so the shared renderer can print both.
+    // The value is only read for those roles, and a password field's is never read at all.
+    let (name, value) = match role {
+        UiRole::StaticText => {
+            let text = string(element, "AXValue")
+                .ok()
+                .flatten()
+                .map(|text| clip(&text, MAX_VALUE_CHARS))
+                .filter(|text| !text.trim().is_empty());
+            (title.or(description).or(text), None)
+        }
+        UiRole::TextField => {
+            let value = match secure_text_field(element) {
+                Some(false) => string(element, "AXValue")
+                    .ok()
+                    .flatten()
+                    .map(|text| clip(&text, MAX_VALUE_CHARS))
+                    .filter(|text| !text.trim().is_empty()),
+                // Secure, or a subrole we could not read: fail closed on the typed value.
+                Some(true) | None => None,
+            };
+            (title.or(description), value)
+        }
+        _ => (title.or(description), None),
+    };
+
+    let mut node = UiNode {
+        role,
+        platform_role,
+        name,
+        value,
+        bounds: bounds(element, display),
+        focused: boolean(element, "AXFocused").unwrap_or(false),
+        // Most elements omit AXEnabled when enabled; only an explicit false disables one.
+        enabled: boolean(element, "AXEnabled").unwrap_or(true),
+        truncated: false,
+        children: Vec::new(),
+    };
+    if depth < walk.max_depth {
+        if let Some(children) = children(element) {
+            // SAFETY: `index` is below `children.count()`; every AXChildren value is an
+            // AXUIElement. Retaining it before the array is released keeps the child alive for
+            // the rest of the walk.
+            for index in 0..children.count() {
+                if walk.exhausted() {
+                    walk.truncated = true;
+                    node.truncated = true;
+                    break;
+                }
+                let raw = unsafe { children.value_at_index(index) };
+                let Some(raw) = NonNull::new(raw.cast_mut().cast::<CFType>()) else {
+                    continue;
+                };
+                // SAFETY: the array holds a +1 reference; take our own before it can be released.
+                let value = unsafe { CFRetained::retain(raw) };
+                // AXChildren is provider data, not trusted: a value of another CF type is skipped
+                // rather than handed to AX calls as if it were an element.
+                let Ok(child) = value.downcast::<AXUIElement>() else {
+                    continue;
+                };
+                node.children
+                    .push(read_node(&child, depth + 1, display, walk));
+            }
+        }
+    } else if children(element).is_some_and(|children| children.count() > 0) {
+        // The depth bound stopped the walk before a real subtree was read. A leaf at the
+        // boundary is complete, so it is not marked (#240 review).
+        node.truncated = true;
+    }
+    node
+}
+
+/// `Some(true)` for a secure text field, `Some(false)` for an ordinary one, and `None` when the
+/// subrole could not be read. The caller treats `None` as secure: text it cannot prove safe is
+/// never emitted (#240 review).
+fn secure_text_field(element: &AXUIElement) -> Option<bool> {
+    match string(element, "AXSubrole") {
+        Ok(Some(subrole)) => Some(subrole == SECURE_TEXT_FIELD_SUBROLE),
+        Ok(None) => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn children(element: &AXUIElement) -> Option<CFRetained<CFArray>> {
+    attribute(element, "AXChildren")
+        .ok()
+        .flatten()?
+        .downcast::<CFArray>()
+        .ok()
+}
+
+fn boolean(element: &AXUIElement, name: &'static str) -> Option<bool> {
+    Some(
+        attribute(element, name)
+            .ok()
+            .flatten()?
+            .downcast::<CFBoolean>()
+            .ok()?
+            .value(),
+    )
+}
+
+/// Bounds as fractions of the window's display, matching the Windows driver. AX positions are
+/// global points; a missing display or geometry simply leaves bounds unset.
+fn bounds(element: &AXUIElement, display: Option<DisplayId>) -> Option<Rect> {
+    let display = display?;
+    let position = attribute(element, "AXPosition")
+        .ok()
+        .flatten()?
+        .downcast::<AXValue>()
+        .ok()?;
+    let size = attribute(element, "AXSize")
+        .ok()
+        .flatten()?
+        .downcast::<AXValue>()
+        .ok()?;
+    let mut origin = CGPoint { x: 0.0, y: 0.0 };
+    let mut size_value = CGSize {
+        width: 0.0,
+        height: 0.0,
+    };
+    // SAFETY: the out-pointers point at initialized CGPoint/CGSize values of the requested type.
+    unsafe {
+        if !position.value(
+            AXValueType::CGPoint,
+            NonNull::new(&mut origin as *mut CGPoint as *mut c_void).unwrap(),
+        ) || !size.value(
+            AXValueType::CGSize,
+            NonNull::new(&mut size_value as *mut CGSize as *mut c_void).unwrap(),
+        ) {
+            return None;
+        }
+    }
+    let display = CGDirectDisplayID::try_from(display.0).ok()?;
+    let screen = CGDisplayBounds(display);
+    if screen.size.width <= 0.0 || screen.size.height <= 0.0 {
+        return None;
+    }
+    let fraction = |value: f64, start: f64, len: f64| ((value - start) / len).clamp(0.0, 1.0);
+    Some(Rect {
+        x: fraction(origin.x, screen.origin.x, screen.size.width),
+        y: fraction(origin.y, screen.origin.y, screen.size.height),
+        width: (size_value.width / screen.size.width).clamp(0.0, 1.0),
+        height: (size_value.height / screen.size.height).clamp(0.0, 1.0),
+    })
+}
+
+/// AX role names to the shared [`UiRole`] vocabulary. Text areas read as `TextField` so their
+/// `AXValue` is emitted like a UIA text element; unknown roles keep their AX name for the reader.
+fn role_from(role: &str) -> UiRole {
+    match role {
+        "AXWindow" | "AXSheet" | "AXDialog" => UiRole::Window,
+        "AXButton" | "AXPopUpButton" | "AXMenuButton" | "AXDisclosureTriangle" => UiRole::Button,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => UiRole::TextField,
+        "AXStaticText" => UiRole::StaticText,
+        "AXLink" => UiRole::Link,
+        "AXList" | "AXOutline" | "AXTable" => UiRole::List,
+        "AXRow" | "AXOutlineRow" | "AXListItem" => UiRole::ListItem,
+        "AXMenu" | "AXMenuBar" => UiRole::Menu,
+        "AXMenuItem" | "AXMenuBarItem" => UiRole::MenuItem,
+        "AXCheckBox" | "AXRadioButton" | "AXSwitch" => UiRole::CheckBox,
+        "AXImage" => UiRole::Image,
+        "AXGroup" | "AXScrollArea" | "AXSplitter" | "AXToolbar" | "AXTabGroup" => UiRole::Group,
+        "AXWebArea" | "AXDocument" => UiRole::Document,
+        _ => UiRole::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_map_to_the_shared_vocabulary() {
+        assert_eq!(role_from("AXWindow"), UiRole::Window);
+        assert_eq!(role_from("AXTextField"), UiRole::TextField);
+        assert_eq!(role_from("AXStaticText"), UiRole::StaticText);
+        assert_eq!(role_from("AXWebArea"), UiRole::Document);
+        assert_eq!(role_from("AXOutlineRow"), UiRole::ListItem);
+        assert_eq!(role_from("AXSomethingNew"), UiRole::Unknown);
+    }
 }

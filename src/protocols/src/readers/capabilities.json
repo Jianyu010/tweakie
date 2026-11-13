@@ -774,6 +774,61 @@
           "notes": "Content and structure only. Current line, page, sheet or slide requires a live app adapter."
         }
       ]
+    },
+    {
+      "kind": "screen-text",
+      "formats": [
+        "UIA control-view text",
+        "AX tree text"
+      ],
+      "fields": {
+        "window_title": "L1",
+        "visible_text": "L2",
+        "focused_element": "L2",
+        "document_text": "L3",
+        "full_text": "L4"
+      },
+      "openers": [
+        {
+          "app": "any",
+          "name": "Windows UI Automation",
+          "platform": "windows",
+          "access": ["uia"],
+          "status": "expected",
+          "provides": {
+            "window_title": "L1",
+            "visible_text": "L2",
+            "focused_element": "L2",
+            "document_text": "L3"
+          },
+          "notes": "Generic fallback after specific adapters. Bounded control-tree text, never a screenshot. Expected until a local run with the project driver is recorded."
+        },
+        {
+          "app": "any",
+          "name": "macOS Accessibility",
+          "platform": "macos",
+          "access": ["ax"],
+          "status": "expected",
+          "provides": {
+            "window_title": "L1",
+            "visible_text": "L2",
+            "focused_element": "L2",
+            "document_text": "L3"
+          },
+          "notes": "AX tree walk; requires Accessibility permission. The implementation lands with this reader but has no end-to-end evidence yet."
+        },
+        {
+          "app": "any",
+          "name": "Linux accessibility",
+          "platform": "linux",
+          "access": ["uia"],
+          "status": "unsupported",
+          "provides": {
+            "window_title": "L1"
+          },
+          "notes": "AT-SPI is out of scope; the generic reader is unsupported on Linux."
+        }
+      ]
     }
   ]
 }

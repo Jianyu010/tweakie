@@ -73,6 +73,13 @@ pub trait Reader: Send + Sync {
         context.has_source()
     }
 
+    /// Whether this is a generic fallback. `capture` runs fallback readers only when no
+    /// non-fallback reader produced evidence for the same capture (#240). An explicit `invoke`
+    /// still runs it, because the caller named it directly.
+    fn fallback(&self) -> bool {
+        false
+    }
+
     /// Read the source. The registry bounds the call by `budget` and checks `cancel` before and
     /// after; a wedged reader still has to return (the Probe's own deadline drops a late result).
     fn read(
@@ -293,9 +300,17 @@ impl ReaderRegistry {
         let started = Instant::now();
         let deadline = budget.time.and_then(|limit| started.checked_add(limit));
 
+        // Every reader-supplied call is third-party code; a panic is one note here, never a
+        // failed capture. Classify each reader once: the fallback pass must not repeat the
+        // pre-check notes the specific pass already recorded.
+        struct Candidate {
+            reader: Arc<dyn Reader>,
+            manifest: ToolManifest,
+            fallback: bool,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(self.readers.len());
         for reader in &self.readers {
-            // Every reader-supplied call is third-party code; a panic is one note here, never a
-            // failed capture, so each call stays inside the same boundary.
             let manifest = match guarded("a reader", || reader.manifest()) {
                 Ok(manifest) => manifest,
                 Err(issue) => {
@@ -310,6 +325,13 @@ impl ReaderRegistry {
                 ));
                 continue;
             }
+            let fallback = match guarded(&manifest.name, || reader.fallback()) {
+                Ok(fallback) => fallback,
+                Err(issue) => {
+                    out.issues.push(issue);
+                    continue;
+                }
+            };
             match guarded(&manifest.name, || reader.applies(context)) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -318,54 +340,93 @@ impl ReaderRegistry {
                     continue;
                 }
             }
-            let kind = match guarded(&manifest.name, || reader.kind()) {
-                Ok(kind) => kind,
-                Err(issue) => {
-                    out.issues.push(issue);
+            candidates.push(Candidate {
+                reader: Arc::clone(reader),
+                manifest,
+                fallback,
+            });
+        }
+
+        // Specific readers run first. A fallback reader (the generic accessibility read) only
+        // runs when none of them produced evidence for this capture (#240).
+        for fallback_pass in [false, true] {
+            if fallback_pass {
+                if cancel.is_cancelled()
+                    || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    break;
+                }
+                if !out.evidence.is_empty() {
+                    for candidate in candidates.iter().filter(|candidate| candidate.fallback) {
+                        out.issues.push(Issue::new(
+                            IssueKind::Downgraded,
+                            format!(
+                                "{} skipped: a specific reader produced evidence",
+                                candidate.manifest.name
+                            ),
+                        ));
+                    }
+                    break;
+                }
+            }
+
+            for candidate in &candidates {
+                if candidate.fallback != fallback_pass {
                     continue;
                 }
-            };
-            if !allow_high_cost && matches!(kind, ReaderKind::Video | ReaderKind::Audio) {
-                out.issues.push(Issue::new(
-                    IssueKind::Downgraded,
-                    format!(
-                        "{} skipped: high-cost capture is paused until the next heartbeat",
-                        manifest.name
-                    ),
-                ));
-                continue;
-            }
-            if cancel.is_cancelled() {
-                out.issues.push(Issue::new(
-                    IssueKind::Cancelled,
-                    format!("cancelled before {}", manifest.name),
-                ));
-                break;
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                out.issues.push(Issue::new(
-                    IssueKind::OverBudget,
-                    format!("the reader deadline passed before {}", manifest.name),
-                ));
-                break;
-            }
-            let narrowed = Budget {
-                time: deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
-                ..budget
-            };
-            match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
-                Ok(evidence) => out.evidence.push(evidence),
-                Err(failure) => {
-                    // Only the capture's own limits stop the remaining readers: a reader that
-                    // cancelled its internal sub-operation or reported its own `OverBudget`
-                    // contributes its note, like any other optional failure, and the next reader
-                    // still runs while the capture has time left.
-                    let out_of_time = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-                    let stop = cancel.is_cancelled()
-                        || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
-                    out.issues.push(failure.issue);
-                    if stop {
-                        break;
+                let manifest = &candidate.manifest;
+                let reader = &candidate.reader;
+                let kind = match guarded(&manifest.name, || reader.kind()) {
+                    Ok(kind) => kind,
+                    Err(issue) => {
+                        out.issues.push(issue);
+                        continue;
+                    }
+                };
+                if !allow_high_cost && matches!(kind, ReaderKind::Video | ReaderKind::Audio) {
+                    out.issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        format!(
+                            "{} skipped: high-cost capture is paused until the next heartbeat",
+                            manifest.name
+                        ),
+                    ));
+                    continue;
+                }
+                if cancel.is_cancelled() {
+                    out.issues.push(Issue::new(
+                        IssueKind::Cancelled,
+                        format!("cancelled before {}", manifest.name),
+                    ));
+                    break;
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    out.issues.push(Issue::new(
+                        IssueKind::OverBudget,
+                        format!("the reader deadline passed before {}", manifest.name),
+                    ));
+                    break;
+                }
+                let narrowed = Budget {
+                    time: deadline
+                        .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+                    ..budget
+                };
+                match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
+                    Ok(evidence) => out.evidence.push(evidence),
+                    Err(failure) => {
+                        // Only the capture's own limits stop the remaining readers: a reader that
+                        // cancelled its internal sub-operation or reported its own `OverBudget`
+                        // contributes its note, like any other optional failure, and the next reader
+                        // still runs while the capture has time left.
+                        let out_of_time =
+                            deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                        let stop = cancel.is_cancelled()
+                            || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
+                        out.issues.push(failure.issue);
+                        if stop {
+                            break;
+                        }
                     }
                 }
             }
@@ -468,6 +529,7 @@ mod tests {
         kind: ReaderKind,
         side_effect: SideEffect,
         applies: bool,
+        fallback: bool,
         behaviour: Behaviour,
         panic_at: Option<PanicAt>,
         calls: Arc<AtomicU64>,
@@ -480,6 +542,7 @@ mod tests {
                 kind,
                 side_effect: SideEffect::ReadsUserState,
                 applies: true,
+                fallback: false,
                 behaviour: Behaviour::Ok,
                 panic_at: None,
                 calls: Arc::new(AtomicU64::new(0)),
@@ -511,6 +574,10 @@ mod tests {
         fn applies(&self, _: &ReaderContext) -> bool {
             assert_ne!(self.panic_at, Some(PanicAt::Applies), "fake applies panic");
             self.applies
+        }
+
+        fn fallback(&self) -> bool {
+            self.fallback
         }
 
         fn read(
@@ -715,6 +782,56 @@ mod tests {
             "{:?}",
             captured.issues
         );
+    }
+
+    #[test]
+    fn pre_check_notes_are_not_repeated_when_the_fallback_pass_runs() {
+        // No specific reader produces evidence, so the fallback pass runs. Classification
+        // happens once, before either pass, so a broken or mutating reader gets one note.
+        let broken = Arc::new(FakeReader {
+            panic_at: Some(PanicAt::Manifest),
+            ..FakeReader::new("broken_reader", ReaderKind::Pdf)
+        });
+        let mutating = Arc::new(FakeReader {
+            side_effect: SideEffect::Mutates,
+            ..FakeReader::new("mutating_reader", ReaderKind::Pdf)
+        });
+        let failing = Arc::new(FakeReader {
+            behaviour: Behaviour::Fail,
+            ..FakeReader::new("failing_reader", ReaderKind::Pdf)
+        });
+        let fallback = Arc::new(FakeReader {
+            fallback: true,
+            behaviour: Behaviour::Fail,
+            ..FakeReader::new("fallback_reader", ReaderKind::ScreenText)
+        });
+        let failing_calls = failing.calls.clone();
+        let fallback_calls = fallback.calls.clone();
+        let registry = ReaderRegistry::new(vec![broken, mutating, failing, fallback]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert!(captured.evidence.is_empty());
+        assert_eq!(
+            captured
+                .issues
+                .iter()
+                .filter(|issue| issue.kind == IssueKind::Failed)
+                .count(),
+            3,
+            "one broken-manifest, one failing and one fallback note: {:?}",
+            captured.issues
+        );
+        assert_eq!(
+            captured
+                .issues
+                .iter()
+                .filter(|issue| issue.kind == IssueKind::Unsupported)
+                .count(),
+            1,
+            "the mutating reader is one note: {:?}",
+            captured.issues
+        );
+        assert_eq!(failing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

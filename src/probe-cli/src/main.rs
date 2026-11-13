@@ -36,7 +36,7 @@ use probe::api::{
     HighCost, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort, ProbeDaemon,
     ProbeService, capture_readers_from, extract_context,
 };
-use protocols::api::ReaderRegistry;
+use protocols::api::{AccessibleTextReader, ReaderRegistry};
 use recorder::api::Recorder;
 use rules::DebounceRules;
 
@@ -317,13 +317,15 @@ fn daemon(args: Vec<String>) -> ExitCode {
     recorder.set_allowed_apps(config.allowed.clone());
     recorder.start();
     let manager = MediaManager::new(media_base()).with_ephemeral_budget(MEDIA_CAP_BYTES);
+    // The generic accessible-text reader is the registry fallback (#240): it runs after the
+    // dedicated adapters and only when none of them produced evidence. Dedicated readers
+    // register here as their child issues land (#229–#236).
+    let readers = ReaderRegistry::new(vec![Arc::new(AccessibleTextReader::new(driver.clone()))]);
     let service = DaemonService {
         recorder,
         media: ambient_rt::api::media_port(Arc::new(std::sync::Mutex::new(manager))),
         driver,
-        // Reader adapters register in the child issues (#229–#236); until one is installed this
-        // registry is empty and the capture path never reads the driver for a second snapshot.
-        readers: ReaderRegistry::default(),
+        readers,
     };
     let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)) {
         Ok(listener) => listener,
