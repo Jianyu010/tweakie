@@ -182,6 +182,90 @@ struct EphemeralItem {
     priority: EphemeralPriority,
 }
 
+/// Only buffers at least this large are worth retaining: smaller frames allocate cheaply and
+/// would crowd out the high-resolution buffers the pool exists for.
+const BUFFER_POOL_MIN_BYTES: usize = 256 * 1024;
+/// The default number of retained buffers.
+const DEFAULT_BUFFER_POOL_BUFFERS: usize = 16;
+/// The default total capacity of retained buffers.
+const DEFAULT_BUFFER_POOL_BYTES: usize = 16 * 1024 * 1024;
+
+/// A bounded pool of zeroed frame buffers, so a burst of high-resolution puts reuses
+/// allocations instead of spiking transient memory. It holds no item identity and no reference
+/// to a session: a released buffer is zeroed across its whole capacity before it is retained,
+/// so neither stale pixels nor an earlier session's content can be observed through a later
+/// put. Buffers are stored with `len == capacity` after zeroing; `take` empties the length
+/// before the caller fills it.
+#[derive(Debug)]
+struct BufferPool {
+    buffers: Vec<Vec<u8>>,
+    /// Sum of the retained buffers' capacities.
+    bytes: usize,
+    byte_cap: usize,
+    count_cap: usize,
+    /// Test-only count of puts served from the pool.
+    #[cfg(test)]
+    reuses: u64,
+}
+
+impl BufferPool {
+    fn new(byte_cap: usize, count_cap: usize) -> Self {
+        Self {
+            buffers: Vec::new(),
+            bytes: 0,
+            byte_cap,
+            count_cap,
+            #[cfg(test)]
+            reuses: 0,
+        }
+    }
+
+    /// A buffer with at least `len` capacity, preferring the smallest suitable one. A frame
+    /// below [`BUFFER_POOL_MIN_BYTES`] allocates its own buffer rather than consuming a
+    /// retained high-resolution one. The returned buffer is empty.
+    fn take(&mut self, len: usize) -> Vec<u8> {
+        if len < BUFFER_POOL_MIN_BYTES {
+            return Vec::with_capacity(len);
+        }
+        let smallest = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, buffer)| buffer.capacity() >= len)
+            .min_by_key(|(_, buffer)| buffer.capacity())
+            .map(|(index, _)| index);
+        if let Some(index) = smallest {
+            let mut buffer = self.buffers.swap_remove(index);
+            self.bytes = self.bytes.saturating_sub(buffer.capacity());
+            #[cfg(test)]
+            {
+                self.reuses += 1;
+            }
+            buffer.clear();
+            return buffer;
+        }
+        Vec::with_capacity(len)
+    }
+
+    /// Retains a released buffer if it is large enough and both caps allow it, zeroing its
+    /// whole capacity first; otherwise the buffer is dropped.
+    fn release(&mut self, mut buffer: Vec<u8>) {
+        let capacity = buffer.capacity();
+        if capacity < BUFFER_POOL_MIN_BYTES
+            || self.buffers.len() >= self.count_cap
+            || self.bytes.saturating_add(capacity) > self.byte_cap
+        {
+            return;
+        }
+        // `resize` fills any capacity beyond the current length; `fill` zeroes the bytes the
+        // frame itself occupied.
+        buffer.resize(capacity, 0);
+        buffer.fill(0);
+        self.bytes += capacity;
+        self.buffers.push(buffer);
+    }
+}
+
 /// One item a put may reclaim, with its eviction-rank key (`expired`, not inactive, not a
 /// frame, sequence; ascending) and its size in bytes.
 struct Reclaimable {
@@ -212,6 +296,9 @@ pub struct MediaManager {
     artifact_root: PathBuf,
     ephemeral_budget_bytes: u64,
     ephemeral_bytes: u64,
+    /// Large released frame buffers, reused by later puts; bounded separately from the
+    /// ephemeral budget and always zeroed before reuse.
+    buffer_pool: BufferPool,
     next_seq: u64,
     next_media: u64,
     next_lease: u64,
@@ -370,6 +457,7 @@ impl MediaManager {
             base,
             ephemeral_budget_bytes: DEFAULT_EPHEMERAL_BUDGET_BYTES,
             ephemeral_bytes: 0,
+            buffer_pool: BufferPool::new(DEFAULT_BUFFER_POOL_BYTES, DEFAULT_BUFFER_POOL_BUFFERS),
             next_seq: 0,
             next_media: 0,
             next_lease: 0,
@@ -510,8 +598,9 @@ impl MediaManager {
                 if self.ephemeral_bytes.saturating_add(newcomer) <= budget {
                     break;
                 }
-                if self.ephemeral.remove(&candidate.id).is_some() {
+                if let Some(item) = self.ephemeral.remove(&candidate.id) {
                     self.ephemeral_bytes = self.ephemeral_bytes.saturating_sub(candidate.size);
+                    self.buffer_pool.release(item.bytes);
                     report.evicted.push(candidate.id);
                 }
             }
@@ -598,11 +687,13 @@ impl MediaManager {
             .ephemeral_bytes
             .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         self.order.push(id.clone());
+        let mut stored = self.buffer_pool.take(bytes.len());
+        stored.extend_from_slice(bytes);
         self.ephemeral.insert(
             id,
             EphemeralItem {
                 media: media.clone(),
-                bytes: bytes.to_vec(),
+                bytes: stored,
                 seq: self.next_seq,
                 display,
                 priority,
@@ -1857,6 +1948,7 @@ impl MediaManager {
         for id in expired {
             if let Some(item) = self.ephemeral.remove(id) {
                 self.ephemeral_bytes -= item.bytes.len() as u64;
+                self.buffer_pool.release(item.bytes);
                 report.evicted.push(id.clone());
             }
         }
@@ -4674,6 +4766,186 @@ mod tests {
             "the leased item survives even though its TTL passed first"
         );
         assert!(manager.release(&lease.unwrap()).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_burst_of_large_frames_reuses_pooled_buffers() {
+        let (mut manager, dir) = open();
+        manager.ephemeral_budget_bytes = 600 * 1024;
+        manager.buffer_pool = BufferPool::new(4 * 1024 * 1024, 4);
+        let frame = vec![0xAB; 512 * 1024];
+
+        for _ in 0..6 {
+            let report = manager.put_ephemeral_with(
+                MediaKind::Screenshot,
+                &frame,
+                ttl(T0, 60),
+                T0,
+                evicting(600 * 1024),
+                &CapturePolicy::default(),
+            );
+            assert!(report.media.is_some(), "{:?}", report.issues);
+        }
+
+        assert!(
+            manager.buffer_pool.reuses >= 4,
+            "evicted frame buffers are reused by later puts"
+        );
+        assert!(manager.buffer_pool.buffers.len() <= 4);
+        assert!(manager.buffer_pool.bytes <= 4 * 1024 * 1024);
+        assert!(manager.ephemeral_bytes <= 600 * 1024);
+        assert!(
+            !dir.join("media.sqlite3").exists() && !manager.artifact_root.exists(),
+            "a memory-only burst still creates no file"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn released_buffers_are_zeroed_across_their_capacity() {
+        let (mut manager, dir) = open();
+        manager.buffer_pool = BufferPool::new(4 * 1024 * 1024, 4);
+        let frame = vec![0xAB; 512 * 1024];
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            &frame,
+            ttl(T0, 1),
+            None,
+            &CapturePolicy::default(),
+        );
+        assert!(media.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+
+        let report = manager.gc_ephemeral(T0 + Duration::from_secs(2));
+
+        assert_eq!(report.evicted.len(), 1);
+        assert_eq!(manager.buffer_pool.buffers.len(), 1);
+        let buffer = &manager.buffer_pool.buffers[0];
+        assert_eq!(buffer.len(), buffer.capacity());
+        assert!(
+            buffer.iter().all(|byte| *byte == 0),
+            "a released buffer has no stale pixels anywhere in its capacity"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_pool_drops_buffers_past_its_byte_and_count_caps() {
+        let (mut manager, dir) = open();
+        manager.ephemeral_budget_bytes = 8 * 1024 * 1024;
+        manager.buffer_pool = BufferPool::new(1024 * 1024, 2);
+        let frame = vec![1u8; 512 * 1024];
+        for _ in 0..3 {
+            let (media, issues) = manager.put_ephemeral(
+                MediaKind::Screenshot,
+                &frame,
+                ttl(T0, 1),
+                None,
+                &CapturePolicy::default(),
+            );
+            assert!(media.is_some());
+            assert!(issues.is_empty(), "{issues:?}");
+        }
+
+        let report = manager.gc_ephemeral(T0 + Duration::from_secs(2));
+
+        assert_eq!(report.evicted.len(), 3);
+        assert_eq!(manager.buffer_pool.buffers.len(), 2, "the count cap holds");
+        assert!(
+            manager.buffer_pool.bytes <= 1024 * 1024,
+            "the byte cap holds"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_refused_put_retains_no_buffer() {
+        let (mut manager, dir) = open();
+        manager.buffer_pool = BufferPool::new(4 * 1024 * 1024, 4);
+        let frame = vec![0xCD; 512 * 1024];
+        let paused = CapturePolicy {
+            paused: true,
+            ..CapturePolicy::default()
+        };
+
+        let (media, issues) =
+            manager.put_ephemeral(MediaKind::Screenshot, &frame, ttl(T0, 60), None, &paused);
+
+        assert!(media.is_none());
+        assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+        assert!(manager.ephemeral.is_empty());
+        assert!(manager.buffer_pool.buffers.is_empty());
+        assert_eq!(manager.buffer_pool.bytes, 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_reused_buffer_carries_only_the_new_frame() {
+        let (mut manager, dir) = open();
+        manager.ephemeral_budget_bytes = 1024 * 1024;
+        manager.buffer_pool = BufferPool::new(4 * 1024 * 1024, 4);
+        let first = vec![0xAB; 512 * 1024];
+        let second = vec![0xCD; 400 * 1024];
+        let (first_ref, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            &first,
+            ttl(T0, 60),
+            None,
+            &CapturePolicy::default(),
+        );
+        assert!(first_ref.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+
+        let report = manager.put_ephemeral_with(
+            MediaKind::Screenshot,
+            &second,
+            ttl(T0, 60),
+            T0,
+            evicting(800 * 1024),
+            &CapturePolicy::default(),
+        );
+        let second_ref = report.media.expect("the second frame is stored");
+
+        assert_eq!(manager.buffer_pool.reuses, 1);
+        assert_eq!(
+            manager.get_ephemeral(&second_ref.id),
+            Some(second.as_slice()),
+            "the reused buffer holds exactly the new frame"
+        );
+        assert!(manager.get_ephemeral(&first_ref.unwrap().id).is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_small_frame_does_not_consume_a_pooled_high_resolution_buffer() {
+        let (mut manager, dir) = open();
+        manager.buffer_pool = BufferPool::new(4 * 1024 * 1024, 4);
+        let large = vec![0xAB; 512 * 1024];
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            &large,
+            ttl(T0, 1),
+            None,
+            &CapturePolicy::default(),
+        );
+        assert!(media.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+        manager.gc_ephemeral(T0 + Duration::from_secs(2));
+        assert_eq!(manager.buffer_pool.buffers.len(), 1);
+
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            b"a small frame",
+            ttl(T0, 60),
+            None,
+            &CapturePolicy::default(),
+        );
+
+        assert!(media.is_some());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(manager.buffer_pool.reuses, 0);
+        assert_eq!(manager.buffer_pool.buffers.len(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 
