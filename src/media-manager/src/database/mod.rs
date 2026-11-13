@@ -255,7 +255,8 @@ impl Database {
         if !self.writable {
             return None;
         }
-        let size = self.wal_size();
+        // An unreadable sidecar cannot prove the log is clear, so keep the mark and any note.
+        let size = self.wal_size()?;
         let mark = self.wal_checkpoint_mark.load(Ordering::Relaxed);
         if size < mark {
             // A truncating checkpoint (or a reopen) shrank the file, so the frames an earlier
@@ -270,10 +271,15 @@ impl Database {
         Some(self.checkpoint_passive())
     }
 
-    /// The current `-wal` sidecar length, or 0 when it does not exist yet.
-    fn wal_size(&self) -> u64 {
+    /// The current `-wal` sidecar length: `Some(0)` when it does not exist yet, `None` when it
+    /// exists but cannot be read. An unreadable sidecar must not look like a truncated one.
+    fn wal_size(&self) -> Option<u64> {
         let wal = sidecar_path(&self.path, "-wal");
-        std::fs::metadata(&wal).map_or(0, |metadata| metadata.len())
+        match std::fs::metadata(&wal) {
+            Ok(metadata) => Some(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
+            Err(_) => None,
+        }
     }
 
     /// Runs `PRAGMA wal_checkpoint(PASSIVE)`, which copies what it can without blocking a
@@ -305,9 +311,11 @@ impl Database {
         });
         // Advance the window even when the checkpoint was incomplete: a busy log is retried
         // after another threshold of growth, or immediately by the explicit tick, instead of
-        // running a checkpoint after every write.
-        self.wal_checkpoint_mark
-            .store(self.wal_size(), Ordering::Relaxed);
+        // running a checkpoint after every write. If the sidecar cannot be read, keep the old
+        // mark rather than treating the failure as a completed checkpoint.
+        if let Some(size) = self.wal_size() {
+            self.wal_checkpoint_mark.store(size, Ordering::Relaxed);
+        }
         match result {
             Ok(()) => Vec::new(),
             Err(issue) => vec![issue],
@@ -660,6 +668,19 @@ mod tests {
     #[test]
     fn the_platform_sqlite_has_fts5() {
         super::fts5_available().unwrap();
+    }
+
+    /// A missing `-wal` is an empty log, not an unreadable one; a write makes it measurable.
+    #[test]
+    fn a_missing_wal_sidecar_reads_as_zero_and_a_present_one_is_measured() {
+        let dir = crate::testutil::unique_temp_dir("wal-size");
+        let path = dir.join("store.sqlite3");
+        let missing = super::Database::unavailable(path.clone());
+        assert_eq!(missing.wal_size(), Some(0));
+        let (db, issues) = super::Database::open(path, super::Schema::History);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(db.wal_size().is_some_and(|size| size > 0));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Extreme stored values are rejected, never a panic from `SystemTime` arithmetic.
