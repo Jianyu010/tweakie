@@ -8,7 +8,8 @@
   URL, title, selection, scroll, viewport, bounded body/viewport text and links; first
   `<video>`/`<audio>` source, currentTime, duration, state, volume/rate and text tracks; and
   Chrome's PDF viewer page/total from its extension target's shadow DOM, with a caller-bounded
-  variant for a probe that only tests whether a tab is a PDF. The synchronous
+  variant (discovery, connect and evaluation) for a probe that only tests whether a tab is a
+  PDF. The synchronous
   loopback WebSocket transport exposes only `Runtime.evaluate` and document navigation; there is
   no input dispatch, no clipboard access and no third-party extension, and non-loopback
   WebSocket URLs are refused. A user tab is reachable only when a caller explicitly names that

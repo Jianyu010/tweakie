@@ -120,7 +120,15 @@ impl CdpEndpoint {
 
     /// Every target the browser reports, including extension and worker targets.
     pub fn targets(&self, cancel: &common::Cancel) -> Result<Vec<CdpTarget>, CdpError> {
-        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        self.targets_until(Instant::now() + DISCOVERY_TIMEOUT, cancel)
+    }
+
+    /// [`CdpEndpoint::targets`] bounded by the caller's deadline.
+    pub(crate) fn targets_until(
+        &self,
+        deadline: Instant,
+        cancel: &common::Cancel,
+    ) -> Result<Vec<CdpTarget>, CdpError> {
         let value = http::request_json(self.port, "GET", "/json/list", deadline, cancel)?;
         Ok(value
             .as_array()
@@ -203,11 +211,21 @@ impl CdpEndpoint {
         target: &CdpTarget,
         cancel: &common::Cancel,
     ) -> Result<CdpConnection, CdpError> {
+        self.connect_until(target, Instant::now() + CONNECT_TIMEOUT, cancel)
+    }
+
+    /// [`CdpEndpoint::connect`] bounded by the caller's deadline.
+    pub(crate) fn connect_until(
+        &self,
+        target: &CdpTarget,
+        deadline: Instant,
+        cancel: &common::Cancel,
+    ) -> Result<CdpConnection, CdpError> {
         let url = target
             .websocket_url
             .as_deref()
             .ok_or_else(|| CdpError::failed("the CDP target has no WebSocket debugger URL"))?;
-        let socket = WebSocket::connect(url, Instant::now() + CONNECT_TIMEOUT, cancel)?;
+        let socket = WebSocket::connect(url, deadline, cancel)?;
         Ok(CdpConnection { socket })
     }
 }
@@ -353,8 +371,11 @@ impl CdpPage {
         cancel: &common::Cancel,
     ) -> Result<Option<PdfPosition>, CdpError> {
         let deadline = Instant::now() + timeout.min(PDF_VIEWER_TIMEOUT);
-        if let Some(position) = self.read_pdf_position(deadline, cancel)? {
-            return Ok(Some(position));
+        match self.read_pdf_position(deadline, cancel) {
+            Ok(Some(position)) => return Ok(Some(position)),
+            Ok(None) => {}
+            Err(CdpError::Timeout) if Instant::now() >= deadline => return Ok(None),
+            Err(error) => return Err(error),
         }
         loop {
             if cancel.is_cancelled() {
@@ -363,28 +384,35 @@ impl CdpPage {
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            let targets = self.endpoint.targets(cancel)?;
+            let targets = match self.endpoint.targets_until(deadline, cancel) {
+                Ok(targets) => targets,
+                Err(CdpError::Timeout) if Instant::now() >= deadline => return Ok(None),
+                Err(error) => return Err(error),
+            };
             for target in targets {
                 if target.id == self.target.id || !target.url.contains(PDF_VIEWER_TARGET_MARKER) {
                     continue;
                 }
-                let Ok(mut viewer) = self.endpoint.connect(&target, cancel) else {
-                    continue;
+                let mut viewer = match self.endpoint.connect_until(&target, deadline, cancel) {
+                    Ok(viewer) => viewer,
+                    Err(CdpError::Cancelled) => return Err(CdpError::Cancelled),
+                    Err(CdpError::Timeout) if Instant::now() >= deadline => return Ok(None),
+                    // The extension target can be replaced while the document loads; the next
+                    // discovery round may find the new one.
+                    Err(_) => continue,
                 };
                 for _ in 0..5 {
                     let Ok(value) = viewer.evaluate_until(pdf_expression(), deadline, cancel)
                     else {
-                        // The extension target can be replaced while the document loads; the
-                        // next discovery round may find the new one.
                         break;
                     };
                     if let Some(position) = PdfPosition::from_value(&value) {
                         return Ok(Some(position));
                     }
-                    sleep(POLL);
+                    sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
                 }
             }
-            sleep(POLL);
+            sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
@@ -499,6 +527,27 @@ mod tests {
             );
         }
         assert!(CdpEndpoint::loopback(0).is_err());
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_discovery_and_connect() {
+        let endpoint = CdpEndpoint::loopback(9).unwrap();
+        let cancel = common::Cancel::default();
+        assert!(matches!(
+            endpoint.targets_until(Instant::now(), &cancel),
+            Err(CdpError::Timeout)
+        ));
+        let target = CdpTarget {
+            id: "page".into(),
+            kind: "page".into(),
+            title: String::new(),
+            url: "about:blank".into(),
+            websocket_url: Some("ws://127.0.0.1:9/devtools/page/page".into()),
+        };
+        assert!(matches!(
+            endpoint.connect_until(&target, Instant::now(), &cancel),
+            Err(CdpError::Timeout)
+        ));
     }
 
     #[test]
