@@ -733,7 +733,7 @@ impl MediaManager {
     fn checkpoint_if_due(&self) -> Vec<Issue> {
         self.db
             .as_ref()
-            .map(Database::checkpoint_if_due)
+            .and_then(Database::checkpoint_if_due)
             .unwrap_or_default()
     }
 

@@ -246,22 +246,24 @@ impl Database {
     /// so a long-running, write-heavy session cannot let the log grow without a bound. Growth,
     /// not absolute size, is the trigger: a passive checkpoint leaves the sidecar at its
     /// high-water mark, so an absolute check would run one on every later write. The check is a
-    /// sidecar metadata read, so an idle or small store does no SQLite work.
-    pub(crate) fn checkpoint_if_due(&self) -> Vec<Issue> {
+    /// sidecar metadata read, so an idle or small store does no SQLite work. `None` means no
+    /// checkpoint was due — distinct from `Some` with no issues, which means one ran and
+    /// succeeded — so a caller does not withdraw an outstanding blocked-checkpoint note.
+    pub(crate) fn checkpoint_if_due(&self) -> Option<Vec<Issue>> {
         if !self.writable {
-            return Vec::new();
+            return None;
         }
         let size = self.wal_size();
         let mark = self.wal_checkpoint_mark.load(Ordering::Relaxed);
         if size < mark {
             // A truncating checkpoint (or a reopen) shrank the file; start a new window.
             self.wal_checkpoint_mark.store(size, Ordering::Relaxed);
-            return Vec::new();
+            return None;
         }
         if size - mark < WAL_CHECKPOINT_THRESHOLD_BYTES {
-            return Vec::new();
+            return None;
         }
-        self.checkpoint_passive()
+        Some(self.checkpoint_passive())
     }
 
     /// The current `-wal` sidecar length, or 0 when it does not exist yet.

@@ -173,8 +173,11 @@ impl ConversationStore {
                 history_repo::save(conn, conversation, Self::MAX_CONVERSATIONS)
             })
             .map_err(io_error)?;
-        let checkpoint = self.db.checkpoint_if_due();
-        self.record_checkpoint(checkpoint);
+        // Only a checkpoint that actually ran may replace the outstanding note; a save below
+        // the growth window must leave a reader-blocked warning in place.
+        if let Some(issues) = self.db.checkpoint_if_due() {
+            self.record_checkpoint(issues);
+        }
         self.conversations
             .retain(|stored| stored.id != conversation.id);
         if !conversation.turns.is_empty() {
@@ -823,6 +826,17 @@ mod tests {
                 .count(),
             1,
             "repeated blocked ticks keep one note, not one per tick"
+        );
+        // A save below the growth window runs no checkpoint, so it must not withdraw the note.
+        store
+            .save(&conversation("small write", T0 + Duration::from_secs(3)))
+            .unwrap();
+        assert!(
+            store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "a save that runs no checkpoint keeps the outstanding warning"
         );
 
         reader.execute_batch("COMMIT;").unwrap();
