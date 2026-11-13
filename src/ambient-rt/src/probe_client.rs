@@ -90,6 +90,7 @@ fn fetch_media_with(
     };
     let mut assembled = Vec::new();
     let mut total_len: Option<u64> = None;
+    let mut requests = 0u64;
     loop {
         if started.elapsed() > limits.total {
             return (
@@ -97,6 +98,23 @@ fn fetch_media_with(
                 vec![failed("the media fetch exceeded its overall deadline")],
             );
         }
+        // Once the length is known, no item needs more than one chunk per floor size plus the
+        // final one. A peer that keeps returning short non-final chunks is cut off by work, not
+        // just by wall time.
+        if let Some(len) = total_len {
+            let limit = len
+                .div_ceil(u64::from(MIN_MEDIA_CHUNK_BYTES))
+                .saturating_add(1);
+            if requests >= limit {
+                return (
+                    None,
+                    vec![failed(
+                        "the Probe sent too many chunks for the item's length",
+                    )],
+                );
+            }
+        }
+        requests += 1;
         let offset = assembled.len() as u64;
         let request_id = format!("fetch-{offset}");
         let request = ProbeMessage::FetchMedia(FetchMediaRequest {
@@ -702,6 +720,57 @@ mod tests {
             requests.recv_timeout(Duration::from_secs(1)),
             Ok(false),
             "the client sent no byte-range request"
+        );
+    }
+
+    #[test]
+    fn short_non_final_chunks_are_cut_off_by_the_chunk_budget() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = stream.try_clone().unwrap();
+            let writer = Arc::new(Mutex::new(stream));
+            let Ok(Some(ProbeMessage::GetCapabilities(request))) = read_frame(&mut reader) else {
+                return;
+            };
+            write_frame(
+                &writer,
+                &ProbeMessage::Capabilities(Capabilities {
+                    request_id: request.request_id,
+                    protocol_version: PROTOCOL_VERSION,
+                    captures: vec![],
+                    max_video_duration_secs: 0,
+                    max_screenshot_age_mins: 0,
+                    media_fetch: true,
+                    max_media_chunk_bytes: MIN_MEDIA_CHUNK_BYTES,
+                    issues: vec![],
+                }),
+            )
+            .unwrap();
+            while let Ok(Some(ProbeMessage::FetchMedia(fetch))) = read_frame(&mut reader) {
+                write_frame(
+                    &writer,
+                    &ProbeMessage::MediaChunk(MediaChunk {
+                        request_id: fetch.request_id,
+                        media_id: fetch.media_id,
+                        offset: fetch.offset,
+                        bytes: vec![7; 1],
+                        total_len: 1000,
+                        eof: false,
+                        issues: vec![],
+                    }),
+                )
+                .unwrap();
+            }
+        });
+
+        let (bytes, issues) = fetch_media(addr, "token", &"m-1".to_owned());
+        assert!(bytes.is_none());
+        assert!(
+            issues.iter().any(|issue| issue.kind == IssueKind::Failed
+                && issue.message.contains("too many chunks")),
+            "{issues:?}"
         );
     }
 
