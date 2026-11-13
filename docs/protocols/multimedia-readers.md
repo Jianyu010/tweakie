@@ -153,9 +153,12 @@ content kind × opener × access mode × field level (L1–L4) × platform × st
 The seed is the exploration's opener combinations (46 entries after splitting the mixed
 Firefox/Safari audio row by platform, plus the generic `screen-text` rows). Windows is the only
 platform with live exploration evidence. macOS is expected through the existing Accessibility
-driver but has not been exercised; Linux is compile/test only. `CapabilityManifest::lookup` returns every matching entry, and `find`
-returns the first match across kind, app, platform and access; specific entries precede `any`
-entries so a dedicated adapter wins over the generic fallback.
+driver but has not been exercised; Linux is compile/test only. Chrome's CDP rows are `tested` on
+Windows; Edge, Brave, Vivaldi and Arc remain `expected` until their own run. The shared
+controlled-browser channel is compiled on macOS, but no live macOS Chrome run exists, so no
+macOS Chrome row claims more than that mechanism. `CapabilityManifest::lookup` returns every
+matching entry, and `find` returns the first match across kind, app, platform and access;
+specific entries precede `any` entries so a dedicated adapter wins over the generic fallback.
 
 A status is never upgraded by sharing a mechanism. Edge/Chromium, Firefox, Safari, Acrobat,
 VLC and similar entries remain `expected` or `untested` until a run produces evidence.
@@ -171,6 +174,14 @@ From most specific to last resort:
 5. file parser for a known path
 6. OCR/screenshot
 
+Step 2's CDP half has an implementation: `protocols::ControlledBrowser` starts a Chromium-family
+browser with a fresh private profile and an ephemeral loopback debug port, and `CdpPage` exposes
+typed reads for the web, PDF, video and audio readers (#227). It never discovers or implicitly
+attaches to a browser the user is already using and never scans for a debug port; an endpoint is
+created only for a port Tweakie launched or a port the caller names explicitly. The channel
+declares `SideEffect::MutatesShadowView`: it changes only its own shadow view, not the user's
+tabs. Third-party browser extensions remain out of scope.
+
 Step 3 has a generic implementation: `AccessibleTextReader` (`screen_text_reader`, kind
 `screen-text`) reads the focused window's UIA/AX tree, bounded by depth and node count, and
 renders it with the shared `ui_tree` text renderer (#240). It is a fallback reader, not a
@@ -182,11 +193,11 @@ the context title), `content.origin=app-live`, `content.freshness=live` and
 `content.position_alignment=same-source`; truncation lowers confidence. Windows reads through
 UIA and macOS through the Accessibility tree; a platform without either returns an unsupported
 issue. The read is bound to the context app's process id: a foreground change between context
-  capture and the tree read is refused rather than returning another app's text. A secure text
-  field's value is never read (macOS checks `AXSubrole` and fails closed when it cannot), an
-  empty tree is a `Downgraded` note rather than an empty live block, and a walk stopped by the
-  depth, node or time bound sets `content.truncated` and lowers confidence. The read is
-  read-only and never focuses, scrolls or activates an element.
+capture and the tree read is refused rather than returning another app's text. A secure text
+field's value is never read (macOS checks `AXSubrole` and fails closed when it cannot), an empty
+tree is a `Downgraded` note rather than an empty live block, and a walk stopped by the depth,
+node or time bound sets `content.truncated` and lowers confidence. The read is read-only and
+never focuses, scrolls or activates an element.
 
 A failed adapter is an issue, not a fatal error: the reader keeps what it has, adds
 `Issue::downgraded` for the channel it had to skip, and reports lower confidence. It never
@@ -204,10 +215,60 @@ the request's deadline and remaining time budget. `probe-cli`'s daemon appends t
 observation. The Connector still owns admission, debounce, dedup and leases; dropped requests
 never reach a reader, and an empty registry never touches the driver.
 
+## 5b. Controlled Chromium channel
+
+`ControlledBrowser::launch` starts a Chromium-family browser that the process owns:
+
+- `--user-data-dir` is a fresh directory under the OS temp directory, removed on drop after the
+  child process is killed. The user's own profile, history and cookies are never opened, and no
+  process is killed by image name.
+- `--remote-debugging-port=0` and `--remote-debugging-address=127.0.0.1` bind an ephemeral
+  loopback port. The port is read from the profile's `DevToolsActivePort`.
+- Headless by default, with background networking, sync, component updates and default apps
+  off. `--no-sandbox` is never used.
+- The executable is Chrome, Edge, Brave or Vivaldi from its standard install location, or an
+  explicit path; family status still follows the manifest (`Chrome` tested on Windows, the rest
+  `expected`).
+
+`CdpEndpoint` is always explicit: there is no port scan and no default port, so a normal user
+browser is not discoverable. `ControlledBrowser::open` creates a new about:blank target and
+`CdpPage` exposes three typed reads:
+
+- `snapshot`: URL, title, selection, scroll fraction, viewport geometry, bounded main text,
+  viewport text and links.
+- `media_state`: the first `<video>`, else the first `<audio>`: source(s), `currentTime`,
+  `duration`, paused/ended, ready state, mute/volume/rate and text tracks.
+- `pdf_position`: Chrome's PDF viewer page and total from the `VIEWER-PAGE-SELECTOR` shadow DOM
+  in the built-in viewer's extension target; polling is bounded and returns `None` for a page
+  that is not a PDF. `pdf_position_with_timeout` bounds the whole probe, including target
+  discovery and connect, by the caller's remaining budget instead of the default 8 seconds, for
+  a caller that is only testing whether a tab is a PDF.
+
+The transport is a synchronous loopback WebSocket implemented in the crate. It implements only
+the subset Chrome uses (the handshake, masked text frames, fragmentation, ping/pong and close)
+with bounded messages, so no async runtime or general WebSocket client is added. Only
+`Runtime.evaluate` and `Page.navigate` are reachable, and navigation accepts `http`, `https`,
+`file`, `data` and `about:blank` only; `javascript:`, `chrome://` and `devtools://` are refused.
+A window title or target list cannot make the channel contact a non-loopback host. No third-party
+extension is installed, and there is no input dispatch or clipboard API; the built-in PDF viewer
+is used read-only. A caller can reach a user's tab only by explicitly naming that browser's
+already-open debug port, which is the documented escape hatch, not discovery.
+
+Every command has a hard deadline (3 s discovery/connect, 5 s evaluate, 15 s navigation and
+launch, 8 s PDF viewer) and polls reads every 100 ms so `Cancel` is observed while the browser is
+quiet. A failed read becomes a `Failed`, `OverBudget`, `Cancelled` or `Unsupported` `Issue`; a
+closed browser is a note, never a panic. `cdp_manifest()` declares
+`SideEffect::MutatesShadowView`. Linux returns `Unsupported`; macOS compiles the same mechanism
+(including `--use-mock-keychain`, so a fresh profile does not touch the login keychain) but has no
+live evidence yet. The optional live probe is an ignored Rust test:
+`cargo test -p protocols live_chrome_reads_a_page -- --ignored`.
+
 ## 6. Out of scope for the boundary
 
-Actual PDF/web/video/audio/document readers (#229–#233), CDP/COM/UIA/AX/media-session adapters
-(#227/#228/#234–#236), OCR fallback, browser extensions, and platform-specific Feishu-class
+Actual PDF/web/video/audio/document readers (#229–#233), the SMTC, COM, UIA and AX adapters
+(#228/#234–#236), OCR fallback, browser extensions, and platform-specific Feishu-class
 integrations are separate child issues. The boundary and manifest must not claim their
 capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
-is not a per-app adapter and does not replace any of the specific readers above.
+is not a per-app adapter and does not replace any of the specific readers above. The CDP
+channel (#227) is a transport and typed probe surface, not a reader: no reader is registered
+with it yet.

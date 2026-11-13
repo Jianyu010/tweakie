@@ -1,5 +1,10 @@
 //! The facade: everything other crates may use from `protocols`.
 
+pub use crate::cdp::{
+    BrowserOptions, CDP_TOOL, CdpEndpoint, CdpError, CdpPage, CdpTarget, ChromiumFamily,
+    ControlledBrowser, MAX_LINKS, MAX_PAGE_TEXT_CHARS, MAX_VIEWPORT_TEXT_CHARS, MediaElement,
+    MediaState, PageLink, PageSnapshot, PdfPosition, TextTrack, Viewport, cdp_manifest,
+};
 pub use crate::readers::{
     AccessMode, AccessibleTextReader, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest,
     CapabilityView, ContentCapability, ContentOrigin, DIRTY_MARKERS, Freshness, LiveHandle,

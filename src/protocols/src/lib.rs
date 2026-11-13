@@ -6,6 +6,7 @@
 pub mod api;
 
 mod adapters;
+mod cdp;
 mod fetchers;
 mod manifest;
 mod media;
