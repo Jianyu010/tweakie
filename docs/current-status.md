@@ -45,8 +45,8 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   same seam and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).
-- **Stream 3 (#207, #193)**: `media-manager` unified storage — SQLite WAL history and metadata
-  landed and accepted ([ADR-0007](adr/0007-media-manager-sqlite-store.md), owner-accepted
+- **Stream 3 (#207, #193) — closed 2026-11-13**: `media-manager` unified storage — SQLite WAL
+  history and metadata landed and accepted ([ADR-0007](adr/0007-media-manager-sqlite-store.md), owner-accepted
   2026-11-13) with FTS5 search, verified legacy import, and erasure; memory ring (`LeaseId`/TTL)
   and blob files landed in #193.
   The content-addressed artifact store landed: SHA-256 objects with atomic writes and dedup,
@@ -81,9 +81,11 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   16 buffers / 16 MiB default): a released buffer is zeroed across its whole capacity, only
   large puts draw from the pool, a reused buffer is at most twice the frame's size so uncounted
   checked-out capacity stays bounded, and refusals or expired items store nothing; the
-  zero-disk guarantees are unchanged. `ThemeSessionId` queries,
+  zero-disk guarantees are unchanged. RFC #207 is closed (2026-11-13). `ThemeSessionId` queries,
   artifact app-scoping and shared-memory zero-copy are not in #207 (owner decisions, 2026-11-13);
-  chunked base64 over loopback is the accepted transport.
+  chunked base64 over loopback is the accepted transport. Artifacts stay un-scoped by app
+  (#253): `MediaErase::App` removes metadata only and saved artifact objects remain, and an
+  app-scoped erasure surface must state that before it runs.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
   confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
 - **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (length-prefixed JSON)
