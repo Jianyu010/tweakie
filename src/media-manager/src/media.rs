@@ -706,12 +706,35 @@ impl MediaManager {
             }
         };
         match self.record_artifact(file_name, &hex, media_type, bytes.len(), now) {
-            Ok(descriptor) => (Some(descriptor), issues),
+            Ok(descriptor) => {
+                issues.extend(self.checkpoint_if_due());
+                (Some(descriptor), issues)
+            }
             Err(issue) => {
                 issues.push(issue);
                 (None, issues)
             }
         }
+    }
+
+    /// Runs a passive WAL checkpoint for a caller's periodic tick. Writes also check the log
+    /// size themselves. A manager that has not opened the database does nothing, so an
+    /// ephemeral-only caller still creates no file (Invariant 4). A checkpoint a reader keeps
+    /// from completing is returned as an `Issue` and retried on a later tick.
+    pub fn checkpoint(&mut self) -> Vec<Issue> {
+        self.db
+            .as_ref()
+            .map(Database::checkpoint_passive)
+            .unwrap_or_default()
+    }
+
+    /// The threshold check after a successful write. The database is opened lazily, so this
+    /// never opens it.
+    fn checkpoint_if_due(&self) -> Vec<Issue> {
+        self.db
+            .as_ref()
+            .and_then(Database::checkpoint_if_due)
+            .unwrap_or_default()
     }
 
     /// The descriptor of a stored artifact. Persisted descriptors are loaded on the first
@@ -1632,6 +1655,8 @@ impl MediaManager {
                     record.id, issue.message
                 ),
             ));
+        } else {
+            issues.extend(self.checkpoint_if_due());
         }
         issues
     }
@@ -1856,6 +1881,7 @@ impl MediaManager {
             report.imported_legacy = sweep.imported_legacy;
             report.issues.extend(sweep.issues);
             self.artifacts_swept = true;
+            report.issues.extend(self.checkpoint_if_due());
         }
         report
     }
@@ -3620,6 +3646,83 @@ mod tests {
             manager.metadata().len(),
             1,
             "the metadata write itself still succeeds"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_metadata_write_burst_keeps_the_media_wal_bounded() {
+        use crate::database::WAL_CHECKPOINT_THRESHOLD_BYTES;
+
+        let (mut manager, dir) = open();
+        let text = "x".repeat(64 * 1024);
+        for index in 0..96u64 {
+            let issues = manager.append_metadata(
+                record_with_payload(
+                    &format!("md-{index}"),
+                    MetadataKind::Observation,
+                    T0 + Duration::from_secs(index),
+                    serde_json::json!({ "text": text }),
+                ),
+                &CapturePolicy::default(),
+            );
+            assert!(
+                !issues
+                    .iter()
+                    .any(|issue| issue.message.contains("passive WAL checkpoint")),
+                "an uncontended burst checkpoints cleanly: {issues:?}"
+            );
+        }
+
+        let wal = dir.join("media.sqlite3-wal");
+        let size = std::fs::metadata(&wal).map_or(0, |metadata| metadata.len());
+        assert!(
+            size < 2 * WAL_CHECKPOINT_THRESHOLD_BYTES,
+            "the automatic checkpoint bounds the log: {size} bytes"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_busy_media_checkpoint_reports_and_retries() {
+        let (mut manager, dir) = open();
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(descriptor.is_some());
+        let reader = rusqlite::Connection::open(dir.join("media.sqlite3")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM artifacts;")
+            .unwrap();
+        // This frame is newer than the reader's snapshot, so a passive checkpoint cannot copy
+        // it and must report the log as still busy.
+        let (descriptor, issues) = manager.put_artifact(
+            "b.png",
+            b"more bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(descriptor.is_some());
+
+        let issues = manager.checkpoint();
+        assert!(
+            issues.iter().any(|issue| issue
+                .message
+                .contains("passive WAL checkpoint is incomplete")),
+            "a checkpoint limited by a reader is reported: {issues:?}"
+        );
+
+        reader.execute_batch("COMMIT;").unwrap();
+        assert!(
+            manager.checkpoint().is_empty(),
+            "the log is retried on the next tick"
         );
         std::fs::remove_dir_all(dir).ok();
     }

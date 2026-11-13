@@ -173,6 +173,11 @@ impl ConversationStore {
                 history_repo::save(conn, conversation, Self::MAX_CONVERSATIONS)
             })
             .map_err(io_error)?;
+        // Only a checkpoint that actually ran may replace the outstanding note; a save below
+        // the growth window must leave a reader-blocked warning in place.
+        if let Some(issues) = self.db.checkpoint_if_due() {
+            self.record_checkpoint(issues);
+        }
         self.conversations
             .retain(|stored| stored.id != conversation.id);
         if !conversation.turns.is_empty() {
@@ -203,6 +208,25 @@ impl ConversationStore {
         }
     }
 
+    /// Runs a passive WAL checkpoint for a caller's periodic tick. A checkpoint a reader keeps
+    /// from completing is returned as an `Issue` and retried on a later tick; writes also check
+    /// the log size themselves. Erasure keeps its own `TRUNCATE` checkpoint and `VACUUM`, which
+    /// this never replaces.
+    pub fn checkpoint(&mut self) -> Vec<Issue> {
+        let issues = self.db.checkpoint_passive();
+        self.record_checkpoint(issues.clone());
+        issues
+    }
+
+    /// Replaces the previous checkpoint note instead of accumulating one per write or tick: a
+    /// long-held reader must not grow `issues()` without bound, and a later successful
+    /// checkpoint withdraws the stale warning.
+    fn record_checkpoint(&mut self, issues: Vec<Issue>) {
+        self.issues
+            .retain(|issue| !issue.message.contains("passive WAL checkpoint"));
+        self.issues.extend(issues);
+    }
+
     /// Removes what `target` names, then checkpoints and vacuums so erased text does not linger.
     /// A retained legacy `history.json` is removed too, because importing it on a later start
     /// would bring back the erased rows; erase-all removes it even when the store itself could
@@ -230,7 +254,13 @@ impl ConversationStore {
         if !erased && matches!(target, HistoryErase::All) {
             issues.extend(self.discard_legacy());
         }
-        issues.extend(self.db.vacuum());
+        let vacuum_issues = self.db.vacuum();
+        if vacuum_issues.is_empty() {
+            // The truncating checkpoint removed any frames an earlier passive checkpoint
+            // could not, so its warning is stale.
+            self.record_checkpoint(Vec::new());
+        }
+        issues.extend(vacuum_issues);
         issues.extend(self.reload());
         (report, issues)
     }
@@ -244,6 +274,11 @@ impl ConversationStore {
         let legacy_issues = self.discard_legacy();
         self.issues.extend(legacy_issues);
         let vacuum_issues = self.db.vacuum();
+        if vacuum_issues.is_empty() {
+            // As in `erase`, a completed truncate makes an earlier passive-checkpoint warning
+            // stale.
+            self.record_checkpoint(Vec::new());
+        }
         self.issues.extend(vacuum_issues);
         Ok(())
     }
@@ -722,6 +757,196 @@ mod tests {
             "a blocked checkpoint is reported, not hidden: {issues:?}"
         );
         reader.execute_batch("COMMIT;").unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_write_burst_keeps_the_wal_bounded() {
+        use crate::database::WAL_CHECKPOINT_THRESHOLD_BYTES;
+
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        let answer = "x".repeat(64 * 1024);
+        for index in 0..96u64 {
+            let conversation = Conversation {
+                turns: vec![turn(
+                    &format!("question {index}"),
+                    &answer,
+                    T0 + Duration::from_secs(index),
+                )],
+                ..Default::default()
+            };
+            store.save(&conversation).unwrap();
+        }
+
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let size = std::fs::metadata(&wal).map_or(0, |metadata| metadata.len());
+        assert!(
+            size < 2 * WAL_CHECKPOINT_THRESHOLD_BYTES,
+            "the automatic checkpoint bounds the log: {size} bytes"
+        );
+        assert!(
+            !store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "an uncontended burst checkpoints cleanly: {:?}",
+            store.issues()
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_busy_passive_checkpoint_reports_and_retries() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        store
+            .save(&conversation(
+                "before the reader",
+                T0 + Duration::from_secs(1),
+            ))
+            .unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM conversations;")
+            .unwrap();
+        // This frame is newer than the reader's snapshot, so a passive checkpoint cannot copy
+        // it and must report the log as still busy.
+        store
+            .save(&conversation(
+                "after the reader",
+                T0 + Duration::from_secs(2),
+            ))
+            .unwrap();
+
+        let issues = store.checkpoint();
+        assert!(
+            issues.iter().any(|issue| issue
+                .message
+                .contains("passive WAL checkpoint is incomplete")),
+            "a checkpoint limited by a reader is reported: {issues:?}"
+        );
+        for _ in 0..3 {
+            let _ = store.checkpoint();
+        }
+        assert_eq!(
+            store
+                .issues()
+                .iter()
+                .filter(|issue| issue.message.contains("passive WAL checkpoint"))
+                .count(),
+            1,
+            "repeated blocked ticks keep one note, not one per tick"
+        );
+        // A save below the growth window runs no checkpoint, so it must not withdraw the note.
+        store
+            .save(&conversation("small write", T0 + Duration::from_secs(3)))
+            .unwrap();
+        assert!(
+            store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "a save that runs no checkpoint keeps the outstanding warning"
+        );
+
+        reader.execute_batch("COMMIT;").unwrap();
+        assert!(
+            store.checkpoint().is_empty(),
+            "the log is retried on the next tick"
+        );
+        assert!(
+            !store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "a later success withdraws the stale warning"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn an_erasure_withdraws_a_stale_blocked_checkpoint_note() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        store
+            .save(&conversation(
+                "before the reader",
+                T0 + Duration::from_secs(1),
+            ))
+            .unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM conversations;")
+            .unwrap();
+        store
+            .save(&conversation(
+                "after the reader",
+                T0 + Duration::from_secs(2),
+            ))
+            .unwrap();
+        let _ = store.checkpoint();
+        assert!(
+            store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "the blocked checkpoint is reported first"
+        );
+
+        reader.execute_batch("COMMIT;").unwrap();
+        let (_, issues) = store.erase(&HistoryErase::All);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(
+            !store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "a completed truncate withdraws the stale warning"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_large_wal_does_not_checkpoint_on_every_later_write() {
+        use std::sync::atomic::Ordering;
+
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        let answer = "x".repeat(64 * 1024);
+        for index in 0..96u64 {
+            let conversation = Conversation {
+                turns: vec![turn(
+                    &format!("question {index}"),
+                    &answer,
+                    T0 + Duration::from_secs(index),
+                )],
+                ..Default::default()
+            };
+            store.save(&conversation).unwrap();
+        }
+        let after_burst = store.db.checkpoint_runs.load(Ordering::Relaxed);
+        assert!(after_burst >= 1, "the burst crossed the threshold");
+
+        for index in 0..4u64 {
+            let conversation = Conversation {
+                turns: vec![turn(
+                    &format!("small {index}"),
+                    "an answer",
+                    T0 + Duration::from_secs(200 + index),
+                )],
+                ..Default::default()
+            };
+            store.save(&conversation).unwrap();
+        }
+
+        assert_eq!(
+            store.db.checkpoint_runs.load(Ordering::Relaxed),
+            after_burst,
+            "writes below the growth threshold reuse the existing window instead of \
+             checkpointing every write"
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
