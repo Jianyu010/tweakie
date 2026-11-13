@@ -1,0 +1,19 @@
+- 2026-11-13 — **Web page reader (#230)**: `protocols::WebPageReader` returns the URL locator
+  first, then reads a public `http(s)` page with one anonymous `GET` or a local `file://` HTML
+  document. The fetch has no cookies or browser profile, at most 5 redirects, an 8-second timeout
+  and a 5 MiB body cap; the body is decoded by declared charset, `<meta charset>`, UTF-8, then
+  Windows-1252. A small readability-style extractor prefers `article`/`main`/role=main, removes
+  navigation, footers, scripts and styles, and emits clean text with 64 KiB inline, at most 20
+  links (4 KiB reserved) and 2 KiB of viewport text; parsing is bounded by node, depth and
+  attribute caps. An injected `LivePageProvider` consumes a #227 `PageSnapshot` and adds the
+  tab's selection, scroll fraction and viewport text, labelled `app-live`/`live`/`same-source`;
+  when it fails the issue is kept and the fetch still runs. HTTP 401/403/429 is a locator plus a
+  `Downgraded` issue, other non-success statuses are `Failed`, non-HTML bodies are not extracted,
+  and a login/captcha/anti-bot wall is a locator plus an issue with no content. Tweakie never uses
+  the user's cookies, bypasses the wall or drives the user's browser. The reader checks
+  cancellation and the caller's deadline, is `SideEffect::ReadsUserState`, and is registered in
+  `probe-cli` without a live provider. Hermetic tests cover article extraction, login walls,
+  refused and non-HTML responses, fetch failure, local files, live snapshots and caps, fallback,
+  cancellation, entity decoding, malformed HTML and the untrusted registry evidence. No live web
+  evidence is claimed, and the capability manifest keeps its existing statuses. Refs #205 and
+  #230.

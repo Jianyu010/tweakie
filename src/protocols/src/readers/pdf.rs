@@ -28,6 +28,7 @@ use crate::readers::registry::{Reader, ReaderFailure};
 use crate::readers::report::{
     ContentOrigin, PositionAlignment, ReaderKind, ReaderLocator, ReaderReport,
 };
+use crate::readers::url::{file_url_path, is_http_url, url_ends_with_extension};
 
 /// The reader and `provenance.tool` name.
 pub const PDF_TOOL: &str = "pdf_reader";
@@ -518,7 +519,7 @@ fn detect(context: &ReaderContext) -> Option<PdfSource> {
     }
 
     if let Some(url) = context.url.as_deref().map(str::trim) {
-        if is_http_pdf(url) {
+        if is_http_url(url) && url_ends_with_extension(url, "pdf") {
             return Some(PdfSource {
                 locator: ReaderLocator::url(url),
                 path: None,
@@ -600,74 +601,6 @@ fn is_pdf_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
-}
-
-fn is_http_pdf(url: &str) -> bool {
-    let url = url.trim();
-    let without_fragment = url.split(['?', '#']).next().unwrap_or(url);
-    let lower = without_fragment.to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://")) && lower.ends_with(".pdf")
-}
-
-/// Convert a `file://` URL to a local path. A query or fragment is not part of the path, so it
-/// is removed before percent-decoding (a literal `#` or `?` in a name is encoded). Only an empty
-/// or `localhost` host is local; any other host is refused rather than resolved against the
-/// daemon's working directory. On Windows a leading slash before a drive letter is removed.
-fn file_url_path(url: &str) -> Option<PathBuf> {
-    let rest = url.trim().strip_prefix("file://")?;
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    let path = match rest.strip_prefix('/') {
-        Some(path) => format!("/{path}"),
-        None => {
-            let (host, path) = rest.split_once('/')?;
-            if !host.eq_ignore_ascii_case("localhost") {
-                return None;
-            }
-            format!("/{path}")
-        }
-    };
-    let path = percent_decode(&path)?;
-    #[cfg(windows)]
-    let path = if path.starts_with('/')
-        && path.as_bytes().get(2) == Some(&b':')
-        && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
-    {
-        path[1..].to_owned()
-    } else {
-        path
-    };
-    let path = PathBuf::from(path);
-    (path.is_absolute() && !path.as_os_str().is_empty()).then_some(path)
-}
-
-fn percent_decode(value: &str) -> Option<String> {
-    if value.len() > 8 * 1024 {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let high = *bytes.get(index + 1)?;
-            let low = *bytes.get(index + 2)?;
-            out.push(hex(high)? << 4 | hex(low)?);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// One document-information string, sanitized later by the report. A value that is not a text
@@ -1217,21 +1150,14 @@ mod tests {
     }
 
     #[test]
-    fn url_helpers_are_bounded() {
-        assert!(is_http_pdf("HTTPS://example.test/A.PDF#page=2"));
-        assert!(!is_http_pdf("https://example.test/a.html"));
-        // A `file://` path must be absolute for the host platform.
-        let base = if cfg!(windows) {
-            "file:///C:/tmp"
-        } else {
-            "file:///tmp"
-        };
-        assert!(file_url_path(&format!("{base}/a%20b.pdf")).is_some());
-        assert!(file_url_path(&format!("{base}/a%ZZ.pdf")).is_none());
-        assert!(file_url_path(&format!("{base}/a.pdf#page=2")).is_some());
-        assert!(file_url_path(&format!("{base}/a.pdf?download=1")).is_some());
-        assert!(file_url_path(&format!("file://localhost{}", &base[7..])).is_some());
-        assert!(file_url_path("file://host/share/a.pdf").is_none());
-        assert!(file_url_path("http://example.test/a.pdf").is_none());
+    fn a_pdf_url_needs_http_and_the_extension() {
+        assert!(
+            is_http_url("HTTPS://example.test/A.PDF#page=2")
+                && url_ends_with_extension("HTTPS://example.test/A.PDF#page=2", "pdf")
+        );
+        assert!(!url_ends_with_extension(
+            "https://example.test/a.html",
+            "pdf"
+        ));
     }
 }

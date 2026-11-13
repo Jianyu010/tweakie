@@ -343,12 +343,45 @@ read-only `SideEffect::ReadsUserState` manifest. `lopdf` cannot be interrupted i
 the size caps bound that call. Remote URLs and file parsing work on every platform; the live page
 providers are platform-specific.
 
+## 5e. Web page reader
+
+`protocols::WebPageReader` (#230) resolves a URL locator first and then reads the best available
+channel:
+
+1. an injected live tab snapshot (the controlled Chromium channel, #227), when one is attached;
+2. an anonymous `GET` for a public `http(s)` URL, or the file itself for a `file://` HTML
+   document.
+
+The locator is the URL in every case. A live snapshot is labelled `app-live` / `live` /
+`same-source` and adds the tab's own selection, scroll fraction and a bounded viewport window. A
+fetch is labelled `http`, a local file `file`, and its content `None` / `unknown`, so saved and
+live evidence cannot be confused. When a live channel errors, the issue is kept and the fetch is
+still tried.
+
+The fetch is read-only: no cookies, no browser profile, at most 5 redirects, an 8-second timeout,
+and a 5 MiB body cap. The body is decoded by its declared charset, its `<meta charset>`, UTF-8,
+then Windows-1252. A small readability-style extractor prefers an `article`/`main`/role=main
+container, drops navigation, footers, scripts and styles, and emits clean text. The inline body is
+[`WEBPAGE_BODY_CHARS`] (64 KiB), links are capped at [`WEBPAGE_LINKS`] with 4 KiB reserved for
+the link section, and viewport text is capped at [`WEBPAGE_VIEWPORT_CHARS`] (2 KiB). Parsing is
+bounded by node, depth and attribute caps, and decoded entities are resolved without a script
+engine.
+
+Degradation is explicit. An HTTP 401/403/429 is a locator plus a `Downgraded` issue; another
+non-success status is `Failed`. A body that is not HTML is not extracted. A login, captcha or
+anti-bot wall is detected (a password field or challenge marker, or a short page asking to sign in)
+and becomes a locator plus an issue with no content, never an empty success. Tweakie never
+bypasses the wall, uses the user's cookies or drives the user's browser. A `.pdf` URL belongs to
+the PDF reader instead. The reader checks cancellation and the caller's deadline, and declares
+`SideEffect::ReadsUserState`; `probe-cli` registers it without a live provider.
+
 ## 6. Out of scope for the boundary
 
-Actual PDF/web/video/audio/document readers (#229–#233), the COM, UIA and AX adapters
+Actual video/audio/document readers (#231–#233), the COM, UIA and AX adapters
 (#234–#236), OCR fallback, browser extensions, and platform-specific Feishu-class
 integrations are separate child issues. The boundary and manifest must not claim their
 capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
 is not a per-app adapter and does not replace any of the specific readers above. The CDP
-channel (#227) is a transport and typed probe surface; the PDF reader can consume it through an
-injected page provider, but the Probe does not discover or attach to a browser debug port.
+channel (#227) is a transport and typed probe surface; the PDF and web page readers can consume
+it through an injected page provider, but the Probe does not discover or attach to a browser
+debug port.
