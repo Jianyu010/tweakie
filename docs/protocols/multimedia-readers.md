@@ -170,7 +170,7 @@ From most specific to last resort:
 1. specific app adapter (WPS/Office COM, Notepad UIA, platform video)
 2. CDP on a controlled browser, or a browser extension
 3. UIA/AX
-4. SMTC media session
+4. SMTC media session (`protocols::media_sessions`, #228)
 5. file parser for a known path
 6. OCR/screenshot
 
@@ -263,10 +263,42 @@ closed browser is a note, never a panic. `cdp_manifest()` declares
 live evidence yet. The optional live probe is an ignored Rust test:
 `cargo test -p protocols live_chrome_reads_a_page -- --ignored`.
 
+## 5c. Media-session sensor
+
+`protocols::media_sessions` is the read-only SMTC sensor for the video and audio readers (#228).
+On Windows it reads `GlobalSystemMediaTransportControlsSessionManager`; the result is a
+`MediaSessions` with SMTC's current session and every listed session. Each `MediaSession` carries:
+
+- `app_id` (SMTC's source app user model id), `title`, `artist`, `album`, bounded and sanitized
+  through `common::one_line` like every other captured title;
+- `playback_state`: `closed`, `opened`, `changing`, `stopped`, `playing`, `paused` or `unknown`;
+- `start_seconds` and `end_seconds` from the SMTC timeline;
+- `last_updated`, SMTC's `LastUpdatedTime` converted to `SystemTime`;
+- `position` with an explicit `source`: `smtc` for the value as reported,
+  `smtc-extrapolated` while playing when the sensor advances it by the time since
+  `last_updated`; the `observed_seconds` field keeps the raw value and `detail` states the
+  estimate, for example `position extrapolated 3.571 s past the last SMTC update`. The estimate
+  is clamped to the timeline's start/end. Every non-playing state keeps its raw position; an
+  update older than five minutes, a future stamp or a missing stamp is reported
+  as `smtc` with an explanatory `detail` instead of inventing progress;
+- a missing position is `None` plus a `Downgraded` issue, and per-field SMTC failures become
+  `Failed` issues on the session while the rest of the session is kept.
+
+The read has a default two-second hard deadline (`media_sessions_with_timeout` for a caller's
+budget) and observes `Cancel`. WinRT runs on a worker thread that initializes an MTA, so a slow
+shell cannot block the caller; if the caller gives up, that worker is detached and exits when its
+OS call returns. At most 16 sessions are returned, with a `Downgraded` truncation note.
+
+macOS has no stable, permission-safe system-wide Now Playing API: `MPNowPlayingInfoCenter`
+describes only the calling app, and the private MediaRemote framework is not used. The sensor
+returns `Unsupported` there rather than scraping a player's UI; Linux is unsupported too. The
+sensor never plays, pauses, stops, seeks, changes volume or focuses an app, and
+`media_session_manifest()` declares `SideEffect::ReadsUserState`.
+
 ## 6. Out of scope for the boundary
 
-Actual PDF/web/video/audio/document readers (#229–#233), the SMTC, COM, UIA and AX adapters
-(#228/#234–#236), OCR fallback, browser extensions, and platform-specific Feishu-class
+Actual PDF/web/video/audio/document readers (#229–#233), the COM, UIA and AX adapters
+(#234–#236), OCR fallback, browser extensions, and platform-specific Feishu-class
 integrations are separate child issues. The boundary and manifest must not claim their
 capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
 is not a per-app adapter and does not replace any of the specific readers above. The CDP
