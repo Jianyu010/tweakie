@@ -134,13 +134,15 @@ pub fn extract(
     out
 }
 
-/// The app named by the latest `FocusChanged` event at or before `at`, when the clip knows one.
-/// `None` means unknown (no focus event yet, or the event could not identify the app), which the
-/// store treats as denied whenever a deny list exists.
+/// The app named by the latest `FocusChanged` event strictly before `at`, when the clip knows
+/// one. A change at the same instant is not treated as in force: the frame may have been
+/// captured before it, so the earlier (possibly denied) app stands. `None` means unknown (no
+/// focus event yet, or the event could not identify the app), which the store treats as denied
+/// whenever a deny list exists.
 fn frontmost_app_at(clip: &AttentionClip, at: SystemTime) -> Option<&str> {
     clip.events
         .iter()
-        .filter(|event| event.at <= at)
+        .filter(|event| event.at < at)
         .filter_map(|event| match &event.kind {
             AttentionEventKind::FocusChanged { app, .. } => Some((event.at, app.as_deref())),
             _ => None,
@@ -389,7 +391,61 @@ mod tests {
         let mut req = request();
         req.privacy_policy.denied_apps = vec!["BankApp".into()];
         let clip = AttentionClip {
-            frames: vec![frame(t(0), 1), frame(t(2), 2)],
+            frames: vec![frame(t(1), 1), frame(t(3), 2)],
+            events: vec![
+                AttentionEvent {
+                    at: t(0),
+                    kind: AttentionEventKind::FocusChanged {
+                        display: Some(1),
+                        display_since: None,
+                        app: Some("BankApp".into()),
+                        window_title: None,
+                    },
+                },
+                AttentionEvent {
+                    at: t(2),
+                    kind: AttentionEventKind::FocusChanged {
+                        display: Some(1),
+                        display_since: None,
+                        app: Some("IDE".into()),
+                        window_title: None,
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+
+        extract(&req, &clip, &media, HighCost::Allowed, t(4));
+
+        let puts = media.puts.lock().unwrap();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(
+            puts[0].capture,
+            CapturedPolicy {
+                paused: false,
+                denied_apps: vec!["BankApp".into()],
+                frontmost_app: Some("BankApp".into()),
+            },
+            "the BankApp frame carries the denied app in force when it was captured"
+        );
+        assert_eq!(
+            puts[1].capture,
+            CapturedPolicy {
+                paused: false,
+                denied_apps: vec!["BankApp".into()],
+                frontmost_app: Some("IDE".into()),
+            },
+            "the later frame carries the app in force at its capture time"
+        );
+    }
+
+    #[test]
+    fn a_focus_change_at_the_frame_time_does_not_displace_the_earlier_app() {
+        let media = FakeMedia::default();
+        let mut req = request();
+        req.privacy_policy.denied_apps = vec!["BankApp".into()];
+        let clip = AttentionClip {
+            frames: vec![frame(t(1), 1)],
             events: vec![
                 AttentionEvent {
                     at: t(0),
@@ -413,27 +469,13 @@ mod tests {
             ..Default::default()
         };
 
-        extract(&req, &clip, &media, HighCost::Allowed, t(3));
+        extract(&req, &clip, &media, HighCost::Allowed, t(2));
 
         let puts = media.puts.lock().unwrap();
-        assert_eq!(puts.len(), 2);
         assert_eq!(
-            puts[0].capture,
-            CapturedPolicy {
-                paused: false,
-                denied_apps: vec!["BankApp".into()],
-                frontmost_app: Some("BankApp".into()),
-            },
-            "the BankApp frame carries the denied app in force when it was captured"
-        );
-        assert_eq!(
-            puts[1].capture,
-            CapturedPolicy {
-                paused: false,
-                denied_apps: vec!["BankApp".into()],
-                frontmost_app: Some("IDE".into()),
-            },
-            "the later frame carries the app in force at its capture time"
+            puts[0].capture.frontmost_app,
+            Some("BankApp".into()),
+            "an equal-timestamp change is ambiguous and must not allow the denied app"
         );
     }
 
