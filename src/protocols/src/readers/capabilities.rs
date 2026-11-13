@@ -398,6 +398,36 @@ mod tests {
     }
 
     #[test]
+    fn chrome_cdp_is_tested_and_other_chromium_is_expected() {
+        let manifest = manifest();
+        for kind in [
+            ReaderKind::Pdf,
+            ReaderKind::WebPage,
+            ReaderKind::Video,
+            ReaderKind::Audio,
+        ] {
+            let chrome = manifest
+                .find(
+                    kind,
+                    "chrome.exe",
+                    ManifestPlatform::Windows,
+                    AccessMode::Cdp,
+                )
+                .unwrap_or_else(|| panic!("Chrome CDP row missing for {kind:?}"));
+            assert_eq!(chrome.status, SupportStatus::Tested, "{kind:?}");
+            let edge = manifest
+                .find(
+                    kind,
+                    "msedge.exe",
+                    ManifestPlatform::Windows,
+                    AccessMode::Cdp,
+                )
+                .unwrap_or_else(|| panic!("Edge CDP row missing for {kind:?}"));
+            assert_eq!(edge.status, SupportStatus::Expected, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn a_deliberate_refusal_stays_visible_on_its_platform() {
         let linux = manifest().lookup(ReaderKind::ScreenText, "any", ManifestPlatform::Linux);
         assert_eq!(linux.len(), 1, "{linux:?}");

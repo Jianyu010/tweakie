@@ -32,9 +32,14 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   dirty title markers, `source.saved`/`source.dirty_source`, and `handle.live.*` validated for
   process exit, PID reuse and window loss. The generic accessible-text fallback
   (`screen_text_reader`, kind `screen-text`) is implemented for Windows UIA and macOS AX trees
-  (#240); it runs only when no specific reader produced evidence. Concrete readers and live
-  adapters are in flight (#227–#236). Windows is the only platform with live reader evidence;
-  macOS shares the same seam and is expected through AX, and Linux is compile/test only.
+  (#240); it runs only when no specific reader produced evidence. The controlled Chromium CDP
+  channel is implemented (#227): a private headless browser, explicit loopback target discovery,
+  bounded read-only snapshots for URL/DOM/selection/scroll/viewport, media state and the PDF
+  viewer's page/total, with hard deadlines, cancellation and `MutatesShadowView`; Linux returns
+  `Unsupported`, and macOS compiles the same mechanism without a live run. The concrete
+  readers that consume it remain in flight (#229–#233), as do the other live adapters
+  (#228/#234–#236). Windows is the only platform with live reader evidence; macOS shares the
+  same seam and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).
 - **Stream 3 (#207, #193)**: `media-manager` unified storage — SQLite WAL history and metadata
