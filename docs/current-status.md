@@ -45,16 +45,20 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   ephemeral budget eviction landed (`put_ephemeral_with`: expired, inactive-display frames,
   other unleased frames, then oldest; live leases and each display's newest frame protected;
   the default `put_ephemeral` still refuses without evicting), and the cross-process frame
-  transport direction — additive chunked fetch over the existing loopback IPC — is recorded in
-  [ADR-0008](adr/0008-loopback-media-fetch.md) (`Proposed`) with no platform code yet (#221).
+  transport — additive chunked fetch over the existing loopback IPC — is accepted in
+  [ADR-0008](adr/0008-loopback-media-fetch.md) and implemented (#242): `FetchMedia`/`MediaChunk`
+  carry base64 byte ranges in bounded chunks, the daemon advertises the capability and serves it
+  only for the per-launch bearer token while leasing the item, and `ambient-rt`'s `fetch_into`
+  reassembles the bytes and re-homes them in the consumer's own in-memory `MediaManager`; no
+  path writes pixels to disk.
   The policy now reaches production writers (#243): `probe::MediaPort::put_ephemeral_with`
   carries the frame's display and priority (the cursor display is `Normal`, other displays
   `InactiveDisplay`; with no cursor crop no display is marked inactive) and the extraction
   clock, the legacy `put_ephemeral` keeps the refuse-only default, the Probe daemon writes
   through a `MediaManager`-backed port with a 256 MiB budget, and the desktop app constructs
-  its own `MediaManager`; cross-process frame fetch remains #242/ADR-0008. Concurrent evicting
-  puts, `gc_ephemeral` sweeps and lease churn are stress-tested: the byte counter, order index
-  and leases stay consistent and no file appears (#245).
+  its own `MediaManager`. Concurrent evicting puts, `gc_ephemeral` sweeps and lease churn are
+  stress-tested: the byte counter, order index and leases stay consistent and no file appears
+  (#245).
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
   confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
 - **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (length-prefixed JSON)

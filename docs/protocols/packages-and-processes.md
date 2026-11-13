@@ -93,10 +93,13 @@ Tweakie coordinates execution across three distinct process boundaries:
    memory allocation spikes, sensing runs out-of-process. Communication occurs over local
    loopback TCP (`127.0.0.1:<port>`) as 4-byte big-endian length-prefixed UTF-8 JSON frames
    of the `contracts::ProbeMessage` enum (serde_json), with a 32 MiB frame cap. Observations
-   carry only `contracts::MediaRef` handles; reading the pixels behind them from another
-   process is designed in [ADR-0008](../adr/0008-loopback-media-fetch.md) (`Proposed`) and
-   not implemented. A crash or restart in the Probe subsystem does not kill the UI or lose
-   conversation history.
+   carry only `contracts::MediaRef` handles; a `MediaLocation::Memory` ref is
+   producer-relative, so the companion process reads its bytes with the capability-negotiated,
+   token-gated `FetchMedia`/`MediaChunk` exchange of
+   [ADR-0008](../adr/0008-loopback-media-fetch.md). Chunks are bounded and base64-encoded, the
+   Probe leases the item while a fetch reads it, and the consumer reassembles and re-homes the
+   bytes in its own in-memory store; no fetch path writes pixels to disk. A crash or restart in
+   the Probe subsystem does not kill the UI or lose conversation history.
 
 3. **External Subprocesses & Standalone Binaries:**
    - `ClaudeCodeProvider` launches the local `claude` CLI as an isolated headless child

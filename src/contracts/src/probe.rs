@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Budget, ContextBundle, Issue};
+use crate::{Budget, ContextBundle, Issue, MediaId};
 
 /// The wire schema version; bump on any breaking field change.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -34,6 +34,53 @@ pub enum ProbeMessage {
     Cancel(CancelRequest),
     Cancelled(Cancelled),
     Heartbeat(Heartbeat),
+    FetchMedia(FetchMediaRequest),
+    MediaChunk(MediaChunk),
+}
+
+/// A request for one byte range of an ephemeral media item the Probe holds. The server clamps
+/// `max_bytes` to the chunk size it advertised; a media id is producer-relative, so only a peer
+/// that received the ref should ask for it. `token` is the per-launch bearer token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FetchMediaRequest {
+    pub request_id: RequestId,
+    pub media_id: MediaId,
+    pub offset: u64,
+    pub max_bytes: u32,
+    /// Never logged; an empty value means the caller sent no token.
+    #[serde(default)]
+    pub token: String,
+}
+
+/// One range of an ephemeral item. Bytes travel base64-encoded inside the JSON frame; an unknown,
+/// expired or refused item carries an `Issue` and no bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaChunk {
+    pub request_id: RequestId,
+    pub media_id: MediaId,
+    pub offset: u64,
+    #[serde(with = "base64_bytes")]
+    pub bytes: Vec<u8>,
+    /// The item's full length, so the caller can size the reassembly and detect truncation.
+    pub total_len: u64,
+    pub eof: bool,
+    #[serde(default)]
+    pub issues: Vec<Issue>,
+}
+
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        STANDARD.decode(text).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +97,13 @@ pub struct Capabilities {
     /// Hard ceilings the Probe enforces regardless of what a request asks for.
     pub max_video_duration_secs: u32,
     pub max_screenshot_age_mins: u32,
+    /// Whether this Probe serves `FetchMedia`; serde-defaulted off so an older peer never gets
+    /// fetch traffic.
+    #[serde(default)]
+    pub media_fetch: bool,
+    /// The largest raw chunk a `MediaChunk` may carry, zero when `media_fetch` is off.
+    #[serde(default)]
+    pub max_media_chunk_bytes: u32,
     pub issues: Vec<Issue>,
 }
 
@@ -246,6 +300,24 @@ mod tests {
                 captures: vec![CaptureKind::Screenshot, CaptureKind::Video],
                 max_video_duration_secs: 60,
                 max_screenshot_age_mins: 10,
+                media_fetch: true,
+                max_media_chunk_bytes: 4 * 1024 * 1024,
+                issues: vec![],
+            }),
+            ProbeMessage::FetchMedia(FetchMediaRequest {
+                request_id: "r".into(),
+                media_id: "m-1".into(),
+                offset: 0,
+                max_bytes: 1024,
+                token: "secret".into(),
+            }),
+            ProbeMessage::MediaChunk(MediaChunk {
+                request_id: "r".into(),
+                media_id: "m-1".into(),
+                offset: 0,
+                bytes: vec![0x00, 0xff, 0x10],
+                total_len: 3,
+                eof: true,
                 issues: vec![],
             }),
             ProbeMessage::Observe(sample_observe()),
@@ -306,6 +378,43 @@ mod tests {
             );
         }
         assert!(json.contains("\"video_enabled\":true"));
+    }
+
+    #[test]
+    fn an_older_capabilities_payload_defaults_media_fetch_off() {
+        let json = r#"{"request_id":"r","protocol_version":1,"captures":[],
+            "max_video_duration_secs":60,"max_screenshot_age_mins":10,"issues":[]}"#;
+        let capabilities: Capabilities = serde_json::from_str(json).unwrap();
+        assert!(!capabilities.media_fetch);
+        assert_eq!(capabilities.max_media_chunk_bytes, 0);
+    }
+
+    #[test]
+    fn media_chunk_bytes_are_base64_on_the_wire() {
+        let chunk = MediaChunk {
+            request_id: "r".into(),
+            media_id: "m-1".into(),
+            offset: 0,
+            bytes: vec![0x00, 0xff, 0x10],
+            total_len: 3,
+            eof: true,
+            issues: vec![],
+        };
+        let json = serde_json::to_string(&chunk).unwrap();
+        assert!(json.contains(r#""bytes":"AP8Q""#), "{json}");
+        let back: MediaChunk = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, chunk);
+    }
+
+    #[test]
+    fn a_fetch_request_without_a_token_defaults_it_empty() {
+        let json = r#"{"type":"fetch-media","request_id":"r","media_id":"m-1",
+            "offset":0,"max_bytes":1024}"#;
+        let request: ProbeMessage = serde_json::from_str(json).unwrap();
+        let ProbeMessage::FetchMedia(request) = request else {
+            panic!("a fetch request was expected");
+        };
+        assert!(request.token.is_empty());
     }
 
     #[test]

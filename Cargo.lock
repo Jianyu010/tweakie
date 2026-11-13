@@ -375,6 +375,7 @@ version = "0.1.0"
 name = "contracts"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "common",
  "serde",
  "serde_json",

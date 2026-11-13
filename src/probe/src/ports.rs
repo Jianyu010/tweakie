@@ -2,9 +2,20 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::Cancel;
-use contracts::{AttentionClip, Budget, Evidence, Issue, MediaKind, MediaRef, ToolManifest};
+use contracts::{
+    AttentionClip, Budget, Evidence, Issue, IssueKind, LeaseId, MediaId, MediaKind, MediaRef,
+    ToolManifest,
+};
 
 pub use media_manager::api::EvidenceCachePort;
+
+/// One byte range of an ephemeral item, read for another process. `total_len` is the item's full
+/// length so the reader can size its reassembly and detect truncation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaRead {
+    pub bytes: Vec<u8>,
+    pub total_len: u64,
+}
 
 /// What one ephemeral put says about the item beyond kind, bytes and lifetime. It is not a
 /// serialized boundary type: the store's budget and whether it may evict stay with the store.
@@ -57,6 +68,50 @@ pub trait MediaPort: Send + Sync {
     ) -> (MediaRef, Vec<Issue>) {
         let _ = (now, policy);
         self.put_ephemeral(kind, bytes, ttl)
+    }
+
+    /// Reads up to `max_bytes` from `offset` of an item, expiring it at `now` first. A store that
+    /// cannot serve reads keeps the default: an `Unsupported` issue and no bytes. A live lease
+    /// taken with [`Self::lease_ephemeral`] keeps the item from being evicted or swept meanwhile.
+    fn read_ephemeral(
+        &self,
+        id: &MediaId,
+        offset: u64,
+        max_bytes: usize,
+        now: SystemTime,
+    ) -> (Option<MediaRead>, Vec<Issue>) {
+        let _ = (id, offset, max_bytes, now);
+        (
+            None,
+            vec![Issue::new(
+                IssueKind::Unsupported,
+                "this media store cannot read ephemeral items back",
+            )],
+        )
+    }
+
+    /// Takes a reader's hold on an item. The default refuses because a store that cannot read has
+    /// nothing to protect; a caller must not fetch without it.
+    fn lease_ephemeral(
+        &self,
+        id: &MediaId,
+        now: SystemTime,
+        ttl: Duration,
+    ) -> (Option<LeaseId>, Vec<Issue>) {
+        let _ = (id, now, ttl);
+        (
+            None,
+            vec![Issue::new(
+                IssueKind::Unsupported,
+                "this media store cannot lease ephemeral items for reading",
+            )],
+        )
+    }
+
+    /// Gives a reader's hold back; a store that cannot lease has nothing to release.
+    fn release_ephemeral(&self, lease: &LeaseId) -> Vec<Issue> {
+        let _ = lease;
+        Vec::new()
     }
 }
 

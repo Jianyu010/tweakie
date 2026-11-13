@@ -22,6 +22,7 @@ pub use crate::model_router::{
 pub use crate::presentation::{
     AnalysisResult, ArbiterOutput, HighlightRequest, PresentationArbiter,
 };
+pub use crate::probe_client::{fetch_into, fetch_media};
 pub use crate::session::{PanelState, Session, TurnView};
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
 pub use crate::theme_router::{

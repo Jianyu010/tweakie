@@ -16,6 +16,7 @@ mod lanes;
 mod media_port;
 mod model_router;
 mod presentation;
+mod probe_client;
 mod router;
 mod session;
 mod tails;

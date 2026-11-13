@@ -39,9 +39,10 @@ pub use presentation::{
     RaiseChatbox, ScreenRect, ShowBubble, ShowHighlight,
 };
 pub use probe::{
-    CancelRequest, CancelTarget, Cancelled, Capabilities, CaptureKind, GetCapabilitiesRequest,
-    Heartbeat, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
-    PrivacyPolicy, ProbeMessage, ProbeSessionId, ProbeTrigger, RequestId, SubscribeRequest,
+    CancelRequest, CancelTarget, Cancelled, Capabilities, CaptureKind, FetchMediaRequest,
+    GetCapabilitiesRequest, Heartbeat, MediaChunk, ObservationEvent, ObservationId, ObserveRequest,
+    ObserveResponse, PROTOCOL_VERSION, PrivacyPolicy, ProbeMessage, ProbeSessionId, ProbeTrigger,
+    RequestId, SubscribeRequest,
 };
 pub use router::{ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId};
 pub use tool::{SideEffect, ToolManifest};
