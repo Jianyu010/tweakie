@@ -3,8 +3,10 @@
 //! `GlobalSystemMediaTransportControlsSessionManager` is a WinRT object. Every call runs on a
 //! worker thread that initializes an MTA, so a slow shell cannot block the reader and the caller's
 //! deadline and [`common::Cancel`] still apply. The worker is detached if the caller gives up; it
-//! owns only cloned WinRT handles and exits when the OS call returns.
+//! owns only cloned WinRT handles and exits when the OS call returns. At most four such reads run
+//! at once, so repeated polling of a hung shell cannot accumulate threads without bound.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +17,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as WinPlaybackStatus,
 };
+use windows::Win32::Foundation::{E_POINTER, S_OK};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
 use super::{
@@ -25,6 +28,26 @@ use super::{
 /// 100 ns ticks between 1601-01-01 (WinRT's epoch) and 1970-01-01 (UNIX's epoch).
 const WINRT_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 const POLL: Duration = Duration::from_millis(50);
+/// A hung WinRT call keeps its worker alive after the caller gives up. Bound how many such
+/// workers can exist so repeated polling cannot accumulate threads without limit.
+const MAX_IN_FLIGHT_READS: usize = 4;
+static IN_FLIGHT_READS: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightRead;
+
+impl Drop for InFlightRead {
+    fn drop(&mut self) {
+        IN_FLIGHT_READS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn reserve_worker() -> Option<InFlightRead> {
+    if IN_FLIGHT_READS.fetch_add(1, Ordering::AcqRel) >= MAX_IN_FLIGHT_READS {
+        IN_FLIGHT_READS.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    Some(InFlightRead)
+}
 
 pub(super) fn read_sessions(timeout: Duration, cancel: &Cancel) -> Result<MediaSessions, Issue> {
     if cancel.is_cancelled() {
@@ -33,12 +56,19 @@ pub(super) fn read_sessions(timeout: Duration, cancel: &Cancel) -> Result<MediaS
     if timeout.is_zero() {
         return Err(over_budget_issue(timeout));
     }
+    let slot = reserve_worker().ok_or_else(|| {
+        Issue::new(
+            IssueKind::OverBudget,
+            "another media-session read is still running; the worker limit was reached",
+        )
+    })?;
     let deadline = Instant::now() + timeout;
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_cancel = cancel.clone();
     std::thread::Builder::new()
         .name("media-sessions".into())
         .spawn(move || {
+            let _slot = slot;
             let _ = tx.send(read_winrt_sessions(&worker_cancel));
         })
         .map_err(|error| {
@@ -78,14 +108,6 @@ fn read_winrt_sessions(cancel: &Cancel) -> Result<MediaSessions, Issue> {
         .and_then(|operation| operation.get())
         .map_err(|error| winrt_issue("requesting the SMTC manager", error))?;
 
-    let now = SystemTime::now();
-    let current = match manager.GetCurrentSession() {
-        Ok(session) => Some(read_session(&session, cancel)?),
-        // SMTC returns an error when there is no current session; that is an empty result, not a
-        // failure of the whole read.
-        Err(_) => None,
-    };
-
     let mut issues = Vec::new();
     let sessions = manager
         .GetSessions()
@@ -93,19 +115,63 @@ fn read_winrt_sessions(cancel: &Cancel) -> Result<MediaSessions, Issue> {
     let count = sessions
         .Size()
         .map_err(|error| winrt_issue("counting media sessions", error))?;
-    // Read one extra so `snapshot_from_raw` can report truncation instead of silently dropping.
-    let limit = count.min(MAX_SESSIONS as u32 + 1);
+    let truncated = count > MAX_SESSIONS as u32;
+    if truncated {
+        issues.push(Issue::new(
+            IssueKind::Downgraded,
+            format!("more than {MAX_SESSIONS} media sessions; the list was truncated"),
+        ));
+    }
+    let limit = count.min(MAX_SESSIONS as u32);
+    let mut objects = Vec::with_capacity(limit as usize);
     let mut raw_sessions = Vec::with_capacity(limit as usize);
     for index in 0..limit {
         if cancel.is_cancelled() {
             return Err(cancelled_issue());
         }
         match sessions.GetAt(index) {
-            Ok(session) => raw_sessions.push(read_session(&session, cancel)?),
+            Ok(session) => {
+                let raw = read_session(&session, cancel)?;
+                objects.push(session);
+                raw_sessions.push(raw);
+            }
             Err(error) => issues.push(winrt_issue("reading a media session", error)),
         }
     }
 
+    // Reuse the listed session when SMTC's current session is one of them. Equality is COM
+    // identity, not field equality, so this neither re-reads the properties nor merges two
+    // different sessions that happen to share a title.
+    let current = match manager.GetCurrentSession() {
+        Ok(session) => match objects.iter().position(|listed| listed == &session) {
+            Some(index) => Some(index),
+            None => {
+                let raw = read_session(&session, cancel)?;
+                if raw_sessions.len() >= MAX_SESSIONS {
+                    raw_sessions.pop();
+                    if !truncated {
+                        issues.push(Issue::new(
+                            IssueKind::Downgraded,
+                            format!(
+                                "more than {MAX_SESSIONS} media sessions; the list was truncated"
+                            ),
+                        ));
+                    }
+                }
+                raw_sessions.push(raw);
+                Some(raw_sessions.len() - 1)
+            }
+        },
+        // A null WinRT interface arrives as an empty `S_OK` error (and some projections use
+        // E_POINTER); that is an empty result, not a failure. Any other error is real.
+        Err(error) if error.code() == S_OK || error.code() == E_POINTER => None,
+        Err(error) => {
+            issues.push(winrt_issue("reading the current media session", error));
+            None
+        }
+    };
+
+    let now = SystemTime::now();
     let mut snapshot = snapshot_from_raw(current, raw_sessions, now);
     snapshot.issues.extend(issues);
     Ok(snapshot)
@@ -132,9 +198,13 @@ fn read_session(
         .and_then(|operation| operation.get())
     {
         Ok(properties) => (
-            hstring(properties.Title()),
-            hstring(properties.Artist()),
-            hstring(properties.AlbumTitle()),
+            hstring(properties.Title(), "reading the media title", &mut issues),
+            hstring(properties.Artist(), "reading the media artist", &mut issues),
+            hstring(
+                properties.AlbumTitle(),
+                "reading the media album",
+                &mut issues,
+            ),
         ),
         Err(error) => {
             issues.push(winrt_issue("reading media properties", error));
@@ -162,10 +232,34 @@ fn read_session(
     let mut last_updated = None;
     match session.GetTimelineProperties() {
         Ok(timeline) => {
-            start = timeline.StartTime().ok().and_then(time_span);
-            end = timeline.EndTime().ok().and_then(time_span);
-            position = timeline.Position().ok().and_then(time_span);
-            last_updated = timeline.LastUpdatedTime().ok().and_then(date_time);
+            start = match timeline.StartTime() {
+                Ok(value) => time_span(value),
+                Err(error) => {
+                    issues.push(winrt_issue("reading the timeline start", error));
+                    None
+                }
+            };
+            end = match timeline.EndTime() {
+                Ok(value) => time_span(value),
+                Err(error) => {
+                    issues.push(winrt_issue("reading the timeline end", error));
+                    None
+                }
+            };
+            position = match timeline.Position() {
+                Ok(value) => time_span(value),
+                Err(error) => {
+                    issues.push(winrt_issue("reading the timeline position", error));
+                    None
+                }
+            };
+            last_updated = match timeline.LastUpdatedTime() {
+                Ok(value) => date_time(value),
+                Err(error) => {
+                    issues.push(winrt_issue("reading the timeline update time", error));
+                    None
+                }
+            };
         }
         Err(error) => issues.push(winrt_issue("reading the media timeline", error)),
     }
@@ -184,8 +278,18 @@ fn read_session(
     })
 }
 
-fn hstring(value: windows::core::Result<windows::core::HSTRING>) -> Option<String> {
-    value.ok().map(|value| value.to_string_lossy())
+fn hstring(
+    value: windows::core::Result<windows::core::HSTRING>,
+    operation: &str,
+    issues: &mut Vec<Issue>,
+) -> Option<String> {
+    match value {
+        Ok(value) => Some(value.to_string_lossy()),
+        Err(error) => {
+            issues.push(winrt_issue(operation, error));
+            None
+        }
+    }
 }
 
 fn playback_state(status: WinPlaybackStatus) -> PlaybackState {
@@ -269,6 +373,22 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_reads_are_capped() {
+        let slots: Vec<_> = (0..MAX_IN_FLIGHT_READS)
+            .map(|_| reserve_worker().expect("a free worker slot"))
+            .collect();
+        assert!(
+            reserve_worker().is_none(),
+            "the cap must reject a new worker"
+        );
+        drop(slots);
+        assert!(
+            reserve_worker().is_some(),
+            "a finished worker frees its slot"
+        );
+    }
+
+    #[test]
     fn a_zero_timeout_reports_over_budget() {
         match read_sessions(Duration::ZERO, &Cancel::default()) {
             Ok(_) => panic!("a zero deadline cannot finish a WinRT read"),
@@ -293,6 +413,7 @@ mod tests {
     fn live_windows_media_sessions() {
         let sessions = super::read_sessions(Duration::from_secs(2), &Cancel::default())
             .expect("the SMTC manager");
+        assert!(sessions.issues.is_empty(), "{:?}", sessions.issues);
         for session in &sessions.sessions {
             assert!(!session.app_id.is_empty());
             if let Some(position) = &session.position {

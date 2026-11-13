@@ -278,16 +278,22 @@ On Windows it reads `GlobalSystemMediaTransportControlsSessionManager`; the resu
   `smtc-extrapolated` while playing when the sensor advances it by the time since
   `last_updated`; the `observed_seconds` field keeps the raw value and `detail` states the
   estimate, for example `position extrapolated 3.571 s past the last SMTC update`. The estimate
-  is clamped to the timeline's start/end. Every non-playing state keeps its raw position; an
-  update older than five minutes, a future stamp or a missing stamp is reported
-  as `smtc` with an explanatory `detail` instead of inventing progress;
+  is clamped only to a well-formed end (`EndTime > StartTime` and non-zero); a zero or
+  behind-start end, common on live streams, is treated as unknown and never zeroes the position.
+  Every non-playing state keeps its raw position; an update older than five minutes, a future
+  stamp or a missing stamp is reported as `smtc` with an explanatory `detail` instead of
+  inventing progress;
 - a missing position is `None` plus a `Downgraded` issue, and per-field SMTC failures become
   `Failed` issues on the session while the rest of the session is kept.
 
 The read has a default two-second hard deadline (`media_sessions_with_timeout` for a caller's
 budget) and observes `Cancel`. WinRT runs on a worker thread that initializes an MTA, so a slow
 shell cannot block the caller; if the caller gives up, that worker is detached and exits when its
-OS call returns. At most 16 sessions are returned, with a `Downgraded` truncation note.
+OS call returns. At most four such workers may be in flight, and a read beyond that returns
+`OverBudget` without spawning another, so repeated polling of a hung shell cannot accumulate
+threads. At most 16 sessions are returned, with a `Downgraded` truncation note; `current` is
+selected from that list and never adds an extra session. The Windows adapter reuses a listed
+session when SMTC's current session is one of them (COM identity) instead of reading it twice.
 
 macOS has no stable, permission-safe system-wide Now Playing API: `MPNowPlayingInfoCenter`
 describes only the calling app, and the private MediaRemote framework is not used. The sensor

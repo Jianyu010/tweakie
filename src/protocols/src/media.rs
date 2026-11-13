@@ -42,8 +42,8 @@ pub const MAX_EXTRAPOLATION: Duration = Duration::from_secs(300);
 /// One read of the OS media sessions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MediaSessions {
-    /// The session the OS currently considers current, when it names one. It is normally also in
-    /// `sessions`; the sensor does not assume the OS's two lists are the same.
+    /// The session the OS currently considers current, when it names one. It is selected from
+    /// `sessions`, never added as an extra beyond the list's bound.
     pub current: Option<MediaSession>,
     /// Every session the OS returned, in its own order.
     pub sessions: Vec<MediaSession>,
@@ -230,10 +230,12 @@ pub(crate) struct RawMediaSession {
     pub(crate) issues: Vec<Issue>,
 }
 
-/// Build a snapshot from platform-neutral raw values at one `now`.
+/// Build a snapshot from platform-neutral raw values at one `now`. `current` is an index into
+/// `sessions`, so the current session is always one of the returned list and cannot raise the
+/// list's bound.
 #[cfg(any(windows, test))]
 pub(crate) fn snapshot_from_raw(
-    current: Option<RawMediaSession>,
+    current: Option<usize>,
     mut sessions: Vec<RawMediaSession>,
     now: SystemTime,
 ) -> MediaSessions {
@@ -245,12 +247,16 @@ pub(crate) fn snapshot_from_raw(
             format!("more than {MAX_SESSIONS} media sessions; the list was truncated"),
         ));
     }
+    let sessions: Vec<MediaSession> = sessions
+        .into_iter()
+        .map(|session| session.into_session(now))
+        .collect();
+    let current = current
+        .filter(|index| *index < sessions.len())
+        .and_then(|index| sessions.get(index).cloned());
     MediaSessions {
-        current: current.map(|session| session.into_session(now)),
-        sessions: sessions
-            .into_iter()
-            .map(|session| session.into_session(now))
-            .collect(),
+        current,
+        sessions,
         issues,
     }
 }
@@ -316,7 +322,7 @@ fn position_from(
     let observed_seconds = raw.as_secs_f64();
     if !state.is_playing() {
         return Some(MediaPosition {
-            seconds: clamp(raw, start, end).as_secs_f64(),
+            seconds: raw.as_secs_f64(),
             observed_seconds,
             source: MediaPositionSource::Smtc,
             detail: None,
@@ -324,7 +330,7 @@ fn position_from(
     }
     let Some(last_updated) = last_updated else {
         return Some(MediaPosition {
-            seconds: clamp(raw, start, end).as_secs_f64(),
+            seconds: raw.as_secs_f64(),
             observed_seconds,
             source: MediaPositionSource::Smtc,
             detail: Some(
@@ -336,7 +342,7 @@ fn position_from(
         Ok(elapsed) if elapsed <= MAX_EXTRAPOLATION => elapsed,
         Ok(_) => {
             return Some(MediaPosition {
-                seconds: clamp(raw, start, end).as_secs_f64(),
+                seconds: raw.as_secs_f64(),
                 observed_seconds,
                 source: MediaPositionSource::Smtc,
                 detail: Some(
@@ -347,7 +353,7 @@ fn position_from(
         }
         Err(_) => {
             return Some(MediaPosition {
-                seconds: clamp(raw, start, end).as_secs_f64(),
+                seconds: raw.as_secs_f64(),
                 observed_seconds,
                 source: MediaPositionSource::Smtc,
                 detail: Some(
@@ -358,13 +364,13 @@ fn position_from(
     };
     if elapsed.is_zero() {
         return Some(MediaPosition {
-            seconds: clamp(raw, start, end).as_secs_f64(),
+            seconds: raw.as_secs_f64(),
             observed_seconds,
             source: MediaPositionSource::Smtc,
             detail: None,
         });
     }
-    let estimated = clamp(raw.saturating_add(elapsed), start, end);
+    let estimated = clamp_estimate(raw.saturating_add(elapsed), start, end);
     Some(MediaPosition {
         seconds: estimated.as_secs_f64(),
         observed_seconds,
@@ -376,20 +382,17 @@ fn position_from(
     })
 }
 
+/// A live stream or a player that omits its duration can report `EndTime` zero or behind
+/// `StartTime`. That is an unknown end, not a ceiling: only a well-formed end can cap an estimate.
 #[cfg(any(windows, test))]
-fn clamp(value: Duration, start: Option<Duration>, end: Option<Duration>) -> Duration {
-    let mut value = value;
-    if let Some(start) = start
-        && value < start
-    {
-        value = start;
+fn clamp_estimate(value: Duration, start: Option<Duration>, end: Option<Duration>) -> Duration {
+    let Some(end) = end else {
+        return value;
+    };
+    if end.is_zero() || start.is_some_and(|start| end <= start) {
+        return value;
     }
-    if let Some(end) = end
-        && value > end
-    {
-        value = end;
-    }
-    value
+    value.min(end)
 }
 
 #[cfg(windows)]
@@ -450,6 +453,36 @@ mod tests {
         let position = session.into_session(now).position.expect("a position");
         assert!((position.seconds - 38.0).abs() < 1e-9, "{position:?}");
         assert_eq!(position.source, MediaPositionSource::SmtcExtrapolated);
+    }
+
+    #[test]
+    fn an_unknown_end_does_not_clamp_a_live_position_to_zero() {
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        let mut session = raw(
+            PlaybackState::Playing,
+            Some(Duration::from_secs(120)),
+            Some(now - Duration::from_secs(5)),
+        );
+        session.end = Some(Duration::ZERO);
+        let position = session.into_session(now).position.expect("a position");
+        assert!((position.seconds - 125.0).abs() < 1e-9, "{position:?}");
+        assert_eq!(position.source, MediaPositionSource::SmtcExtrapolated);
+    }
+
+    #[test]
+    fn a_non_playing_position_is_returned_as_reported() {
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        let mut session = raw(
+            PlaybackState::Paused,
+            Some(Duration::from_secs(45)),
+            Some(now - Duration::from_secs(5)),
+        );
+        session.start = Some(Duration::from_secs(10));
+        session.end = Some(Duration::from_secs(40));
+        let position = session.into_session(now).position.expect("a position");
+        assert!((position.seconds - 45.0).abs() < 1e-9, "{position:?}");
+        assert_eq!(position.observed_seconds, 45.0);
+        assert_eq!(position.source, MediaPositionSource::Smtc);
     }
 
     #[test]
@@ -515,6 +548,20 @@ mod tests {
         let snapshot = snapshot_from_raw(None, Vec::new(), UNIX_EPOCH);
         assert_eq!(snapshot.current, None);
         assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.issues.is_empty());
+    }
+
+    #[test]
+    fn the_current_session_is_selected_from_the_list() {
+        let now = UNIX_EPOCH;
+        let current = raw(PlaybackState::Paused, Some(Duration::from_secs(1)), None);
+        let other = raw(PlaybackState::Playing, Some(Duration::from_secs(2)), None);
+        let snapshot = snapshot_from_raw(Some(1), vec![current, other], now);
+        assert_eq!(
+            snapshot.current.as_ref().unwrap().playback_state,
+            PlaybackState::Playing
+        );
+        assert_eq!(snapshot.sessions.len(), 2);
         assert!(snapshot.issues.is_empty());
     }
 

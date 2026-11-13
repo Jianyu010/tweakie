@@ -3,12 +3,15 @@
   returns every session's app id, title, artist, album, playback state, timeline start/end and
   `LastUpdatedTime`. A playing session's position is advanced by the time since its last update
   and labelled `smtc-extrapolated` with an `observed_seconds` value and an explicit estimate
-  detail; paused, stopped and closed sessions keep the raw `smtc` value, an update older than
-  five minutes or a missing/future stamp is not advanced, and the estimate is clamped to the
-  timeline. A session with no position is kept with a `Downgraded` issue. The read has a default
-  two-second hard deadline (`media_sessions_with_timeout` for a caller budget), observes
-  `Cancel`, runs WinRT on an MTA worker so a slow shell cannot block the caller, and bounds the
-  list to 16 sessions with a truncation note. The sensor only queries playback; it never plays,
+  detail; non-playing sessions keep the raw `smtc` value, an update older than five minutes or a
+  missing/future stamp is not advanced, and the estimate is clamped only to a well-formed end
+  (a zero or behind-start end is unknown, so a live stream does not collapse to zero). A session
+  with no position is kept with a `Downgraded` issue, and per-field SMTC getter failures become
+  `Failed` issues. The read has a default two-second hard deadline
+  (`media_sessions_with_timeout` for a caller budget), observes `Cancel`, runs WinRT on an MTA
+  worker so a slow shell cannot block the caller, caps detached workers at four in-flight reads,
+  and bounds the list to 16 sessions with a truncation note; `current` is selected from the list,
+  and a listed current session is reused by COM identity instead of being read twice. The sensor only queries playback; it never plays,
   pauses, stops, seeks, changes volume or focuses an app, and its manifest is
   `SideEffect::ReadsUserState`. macOS has no stable, permission-safe system-wide Now Playing API
   (`MPNowPlayingInfoCenter` describes only the calling app, and private MediaRemote is not used),
