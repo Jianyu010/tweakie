@@ -11,8 +11,12 @@
   `PageProvider` (the CDP and WPS adapters will supply one, #227/#235); without one the page is
   unknown and the locator/page count/title/outline survive with a note instead of a guessed page
   1. A live page hint paired with saved-file text is labelled `cross-source`. The reader is
-  `SideEffect::ReadsUserState` and is registered before the generic accessibility fallback in
-  `probe-cli`. Hermetic tests build synthetic PDFs for page text, locator forms (file, `file://`,
+  `SideEffect::ReadsUserState`. A provider-less instance is exported but not yet registered in
+  `probe-cli`: it would return locator-only evidence and replace the generic accessibility
+  fallback that still supplies visible PDF text, so it joins the registry with a CDP/WPS page
+  provider (#227/#235). Title-derived paths are accepted only from a known PDF opener and only as
+  absolute local paths (no UNC, no relative names), and are probed in `read` rather than in
+  `applies`. Hermetic tests build synthetic PDFs for page text, locator forms (file, `file://`,
   remote URL, title), missing, encrypted and oversized files, out-of-range hints, scanned pages,
   cancellation and the read-only manifest. No live PDF viewer evidence is claimed, and the capability manifest keeps
   its existing statuses. Refs #205 and #229.

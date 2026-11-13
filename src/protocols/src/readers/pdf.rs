@@ -11,18 +11,19 @@
 //! The current page comes from an injected [`PageProvider`] (the Chrome CDP and WPS adapters
 //! provide one, #227/#235). Without a provider the page is unknown: the locator and file
 //! metadata are returned with a note, never a guessed page. The reader only opens the file named
-//! by the context or an existing path in the window title; it never touches a live player, never
-//! navigates and never focuses an app.
+//! by the context or an absolute local path in a known PDF opener's window title; it never
+//! touches a live player, never navigates and never focuses an app.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use common::Cancel;
 use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
-use lopdf::Document;
+use lopdf::{Document, Object};
 
-use crate::readers::context::ReaderContext;
+use crate::readers::context::{ReaderApp, ReaderContext};
 use crate::readers::registry::{Reader, ReaderFailure};
 use crate::readers::report::{
     ContentOrigin, PositionAlignment, ReaderKind, ReaderLocator, ReaderReport,
@@ -106,8 +107,8 @@ impl Reader for PdfReader {
         ReaderKind::Pdf
     }
 
-    /// Run only when the context names a PDF. Checking the title for an existing path is a
-    /// metadata-only test; the file is not opened here.
+    /// Run only when the context names a PDF. This is a syntactic check: a title-derived
+    /// candidate is not probed on disk here, so `applies` cannot block on a share.
     fn applies(&self, context: &ReaderContext) -> bool {
         detect(context).is_some()
     }
@@ -115,12 +116,16 @@ impl Reader for PdfReader {
     fn read(
         &self,
         context: &ReaderContext,
-        _budget: Budget,
+        budget: Budget,
         cancel: &Cancel,
     ) -> Result<ReaderReport, ReaderFailure> {
         let started = Instant::now();
+        let deadline = budget.time.and_then(|limit| started.checked_add(limit));
         if cancel.is_cancelled() {
             return Err(cancelled(started));
+        }
+        if out_of_time(deadline) {
+            return Err(over_budget(started));
         }
         let Some(source) = detect(context) else {
             return Err(ReaderFailure::spent(
@@ -151,6 +156,9 @@ impl Reader for PdfReader {
         if cancel.is_cancelled() {
             return Err(cancelled(started));
         }
+        if out_of_time(deadline) {
+            return Err(over_budget(started));
+        }
 
         let Some(path) = source.path else {
             return Ok(report.issue(Issue::new(
@@ -159,8 +167,8 @@ impl Reader for PdfReader {
             )));
         };
 
-        let size = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata.len(),
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
             Err(error) => {
                 return Ok(report
                     .origin(ContentOrigin::FileLocator)
@@ -171,6 +179,18 @@ impl Reader for PdfReader {
                     )));
             }
         };
+        // A FIFO, device or symlink named `.pdf` could block `Document::load` or read an
+        // unbounded stream; only a regular file is opened.
+        if !metadata.file_type().is_file() {
+            return Ok(report
+                .origin(ContentOrigin::FileLocator)
+                .confidence(Confidence::Low)
+                .issue(Issue::new(
+                    IssueKind::Unsupported,
+                    "the PDF locator is not a regular file; it was not opened",
+                )));
+        }
+        let size = metadata.len();
         if size > MAX_PDF_BYTES {
             return Ok(report
                 .origin(ContentOrigin::FileLocator)
@@ -184,6 +204,11 @@ impl Reader for PdfReader {
                 )));
         }
 
+        if out_of_time(deadline) {
+            return Err(over_budget(started));
+        }
+        // `lopdf` cannot be interrupted inside one call; the 64 MiB file cap and the per-page
+        // decompression cap bound it. The deadline is checked between every step instead.
         let document = match Document::load(&path) {
             Ok(document) => document,
             Err(error) => {
@@ -196,6 +221,9 @@ impl Reader for PdfReader {
                     )));
             }
         };
+        if out_of_time(deadline) {
+            return Err(over_budget(started));
+        }
         // `was_encrypted` is only set when `lopdf` could authenticate an empty password.
         // A password-protected file still loads as raw objects, so check the trailer too
         // rather than parsing ciphertext.
@@ -218,36 +246,26 @@ impl Reader for PdfReader {
         if let Some(author) = info_text(&document, b"Author") {
             report = report.position("author", author);
         }
-        // A PDF without bookmarks is normal, and `get_toc` reports that as a missing
-        // `Outlines` entry rather than a distinct error on some documents, so check first.
-        let has_outline = document
-            .catalog()
-            .ok()
-            .and_then(|catalog| catalog.get(b"Outlines").ok())
-            .is_some();
-        if has_outline {
-            match document.get_toc() {
-                Ok(toc) => {
-                    let entries = toc.toc.len();
-                    let kept = entries.min(PDF_OUTLINE_ENTRIES);
-                    report = report.position("outline_entries", kept.to_string());
-                    if kept < entries {
-                        report = report.issue(Issue::new(
-                            IssueKind::Downgraded,
-                            format!(
-                                "the PDF outline has {entries} entries; only the first \
-                                 {PDF_OUTLINE_ENTRIES} were counted"
-                            ),
-                        ));
-                    }
-                }
-                Err(error) => {
-                    report = report.issue(Issue::new(
-                        IssueKind::Downgraded,
-                        format!("the PDF outline could not be read: {error}"),
-                    ));
-                }
-            }
+        // Count the outline ourselves instead of materializing `get_toc`: the count is capped
+        // before traversal continues, and a `Next` cycle or an over-deep tree stops with a note.
+        let outline = scan_outline(&document, cancel);
+        if outline.entries > 0 {
+            report = report.position("outline_entries", outline.entries.to_string());
+        }
+        if outline.truncated {
+            report = report.issue(Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "the PDF outline has more than {PDF_OUTLINE_ENTRIES} entries; only that many \
+                     were counted"
+                ),
+            ));
+        }
+        if let Some(reason) = outline.stopped {
+            report = report.issue(Issue::new(
+                IssueKind::Downgraded,
+                format!("the PDF outline traversal stopped: {reason}"),
+            ));
         }
 
         if pages == 0 {
@@ -303,34 +321,50 @@ impl Reader for PdfReader {
             return Err(cancelled(started));
         }
 
-        let (text_chars, scanned_pages) = scan_text_chars(&document, pages, cancel);
+        let (text_chars, scanned_pages) = scan_text_chars(&document, pages, cancel, deadline);
         report = report.position("text_chars", text_chars.to_string());
         if scanned_pages < pages {
             report = report.position("text_chars_lower_bound", "true");
         }
-        // A page with no text at all is the scanned-PDF signal; the scan covers the whole file
-        // when it is within the page cap, so this is not just a current-page accident.
+        // A document with no text at all is the scanned-PDF signal, but only an exhaustive scan
+        // can say that. A stopped scan names what was actually examined and keeps the lower-bound
+        // marker instead of contradicting it.
         if page_extract_ok && page_chars == 0 && text_chars == 0 {
-            report = report.issue(Issue::new(
-                IssueKind::Downgraded,
-                "the PDF has no extractable text; it may be scanned and OCR is out of scope",
-            ));
+            let note = if scanned_pages == pages {
+                "the PDF has no extractable text; it may be scanned and OCR is out of scope"
+                    .to_owned()
+            } else {
+                format!(
+                    "no extractable text was found in the first {scanned_pages} of {pages} pages; \
+                     the scan stopped there"
+                )
+            };
+            report = report.issue(Issue::new(IssueKind::Downgraded, note));
         }
         if cancel.is_cancelled() {
             return Err(cancelled(started));
+        }
+        if out_of_time(deadline) {
+            return Err(over_budget(started));
         }
         Ok(report)
     }
 }
 
 /// The full-text character count over at most [`PDF_SCAN_PAGES`] pages. A page that cannot be
-/// decompressed stops the scan; the caller marks the count as a lower bound.
-fn scan_text_chars(document: &Document, pages: u32, cancel: &Cancel) -> (usize, u32) {
+/// decompressed or the caller's deadline stops the scan; the caller marks the count as a lower
+/// bound.
+fn scan_text_chars(
+    document: &Document,
+    pages: u32,
+    cancel: &Cancel,
+    deadline: Option<Instant>,
+) -> (usize, u32) {
     let limit = pages.min(PDF_SCAN_PAGES);
     let mut chars = 0usize;
     let mut scanned = 0u32;
     for page in 1..=limit {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || out_of_time(deadline) {
             break;
         }
         match document.extract_text_with_limit(&[page], MAX_PAGE_DECOMPRESSED_BYTES) {
@@ -342,6 +376,88 @@ fn scan_text_chars(document: &Document, pages: u32, cancel: &Cancel) -> (usize, 
         }
     }
     (chars, scanned)
+}
+
+/// The outline count, bounded before any deeper work. A PDF without an `/Outlines` tree is
+/// normal and reports zero entries.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OutlineScan {
+    entries: usize,
+    /// The tree has more entries than [`PDF_OUTLINE_ENTRIES`]; the count stopped at the cap.
+    truncated: bool,
+    /// Why a traversal stopped early: a `Next` cycle, an over-deep tree, or cancellation.
+    stopped: Option<&'static str>,
+}
+
+/// Traverse the outline tree with an entry cap, a depth cap and a visited set. This replaces
+/// `Document::get_toc`, which materializes the whole tree and follows a `Next` cycle without
+/// bound.
+fn scan_outline(document: &Document, cancel: &Cancel) -> OutlineScan {
+    let mut scan = OutlineScan::default();
+    let Ok(catalog) = document.catalog() else {
+        return scan;
+    };
+    let Ok(root) = catalog.get(b"Outlines") else {
+        return scan;
+    };
+    let Some(first) = outline_child(document, root, b"First") else {
+        return scan;
+    };
+    let mut visited = BTreeSet::new();
+    scan_outline_chain(document, &first, 0, cancel, &mut visited, &mut scan);
+    scan
+}
+
+const MAX_OUTLINE_DEPTH: usize = 64;
+
+fn scan_outline_chain(
+    document: &Document,
+    first: &Object,
+    depth: usize,
+    cancel: &Cancel,
+    visited: &mut BTreeSet<lopdf::ObjectId>,
+    scan: &mut OutlineScan,
+) {
+    if depth > MAX_OUTLINE_DEPTH {
+        scan.stopped = Some("the outline is nested too deeply");
+        return;
+    }
+    let mut next = Some(first.clone());
+    while let Some(node) = next {
+        if cancel.is_cancelled() {
+            scan.stopped = Some("the reader was cancelled");
+            return;
+        }
+        if scan.entries >= PDF_OUTLINE_ENTRIES {
+            scan.truncated = true;
+            return;
+        }
+        if let Ok(id) = node.as_reference()
+            && !visited.insert(id)
+        {
+            scan.stopped = Some("the outline contains a cycle");
+            return;
+        }
+        scan.entries += 1;
+        if let Some(child) = outline_child(document, &node, b"First") {
+            scan_outline_chain(document, &child, depth + 1, cancel, visited, scan);
+        }
+        if scan.truncated || scan.stopped.is_some() {
+            return;
+        }
+        next = outline_child(document, &node, b"Next");
+    }
+}
+
+/// One `/First` or `/Next` value, whether the node is an indirect reference or a direct
+/// dictionary. A malformed value is absent rather than an error.
+fn outline_child(document: &Document, node: &Object, key: &[u8]) -> Option<Object> {
+    let dictionary = match node {
+        Object::Reference(id) => document.get_dictionary(*id).ok()?,
+        Object::Dictionary(dictionary) => dictionary,
+        _ => return None,
+    };
+    dictionary.get(key).ok().cloned()
 }
 
 /// Whitespace produced by page layout is not text content. Counting visible characters keeps an
@@ -358,6 +474,20 @@ fn cancelled(started: Instant) -> ReaderFailure {
         ),
         spent(started),
     )
+}
+
+fn over_budget(started: Instant) -> ReaderFailure {
+    ReaderFailure::spent(
+        Issue::new(
+            IssueKind::OverBudget,
+            "pdf_reader ran out of time; its partial result was dropped",
+        ),
+        spent(started),
+    )
+}
+
+fn out_of_time(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 fn spent(started: Instant) -> Budget {
@@ -401,12 +531,39 @@ fn detect(context: &ReaderContext) -> Option<PdfSource> {
         }
     }
 
+    // A window title is attacker-controlled (a web page can set it), so only a known PDF
+    // opener's title is considered, and only an absolute local path is accepted. The path is
+    // not probed here; `read` reports a missing file as a locator plus an issue.
     context
         .app
         .as_ref()
+        .filter(|app| is_pdf_opener(app))
         .and_then(|app| app.window_title.as_deref())
         .and_then(path_from_title)
         .map(|path| file_source(path, Confidence::Medium))
+}
+
+/// Whether the focused app is a dedicated PDF viewer. Browsers are deliberately excluded: a web
+/// page can put any `.pdf` path in a tab title, and a browser PDF already reports its URL.
+fn is_pdf_opener(app: &ReaderApp) -> bool {
+    const OPENERS: [&str; 11] = [
+        "acrobat",
+        "acrord32",
+        "acrord64",
+        "foxit",
+        "sumatra",
+        "nitro",
+        "pdfxcview",
+        "wps",
+        "preview",
+        "okular",
+        "evince",
+    ];
+    let name = app.name.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let id = app.id.as_deref().unwrap_or_default().to_ascii_lowercase();
+    OPENERS
+        .iter()
+        .any(|opener| name.contains(opener) || id.contains(opener))
 }
 
 fn file_source(path: PathBuf, confidence: Confidence) -> PdfSource {
@@ -418,8 +575,9 @@ fn file_source(path: PathBuf, confidence: Confidence) -> PdfSource {
     }
 }
 
-/// A PDF path from a window title. Only an existing file is accepted, so a page title that merely
-/// mentions a PDF is not treated as a path.
+/// A PDF path from a window title. Only an absolute local path is accepted: a title segment
+/// such as a bare `paper.pdf` or a `\\host\share\paper.pdf` UNC path is not a locator, so a title
+/// can neither trigger a network access nor resolve against the daemon's working directory.
 fn path_from_title(title: &str) -> Option<PathBuf> {
     let mut candidates = vec![title.trim()];
     for separator in [" | ", " – ", " — ", " - "] {
@@ -430,11 +588,11 @@ fn path_from_title(title: &str) -> Option<PathBuf> {
     }
     candidates.into_iter().find_map(|candidate| {
         let candidate = candidate.trim().trim_matches('"').trim();
-        if candidate.is_empty() {
+        if candidate.is_empty() || candidate.starts_with("\\\\") || candidate.starts_with("//") {
             return None;
         }
         let path = PathBuf::from(candidate);
-        (is_pdf_path(&path) && path.is_file()).then_some(path)
+        (is_pdf_path(&path) && path.is_absolute()).then_some(path)
     })
 }
 
@@ -451,12 +609,24 @@ fn is_http_pdf(url: &str) -> bool {
     (lower.starts_with("http://") || lower.starts_with("https://")) && lower.ends_with(".pdf")
 }
 
-/// Convert a `file://` URL to a local path. Percent escapes are decoded; on Windows a leading
-/// slash before a drive letter is removed.
+/// Convert a `file://` URL to a local path. A query or fragment is not part of the path, so it
+/// is removed before percent-decoding (a literal `#` or `?` in a name is encoded). Only an empty
+/// or `localhost` host is local; any other host is refused rather than resolved against the
+/// daemon's working directory. On Windows a leading slash before a drive letter is removed.
 fn file_url_path(url: &str) -> Option<PathBuf> {
     let rest = url.trim().strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let path = percent_decode(rest)?;
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let path = match rest.strip_prefix('/') {
+        Some(path) => format!("/{path}"),
+        None => {
+            let (host, path) = rest.split_once('/')?;
+            if !host.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            format!("/{path}")
+        }
+    };
+    let path = percent_decode(&path)?;
     #[cfg(windows)]
     let path = if path.starts_with('/')
         && path.as_bytes().get(2) == Some(&b':')
@@ -466,7 +636,8 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
     } else {
         path
     };
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    let path = PathBuf::from(path);
+    (path.is_absolute() && !path.as_os_str().is_empty()).then_some(path)
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -613,6 +784,50 @@ mod tests {
 
     fn pdf_with_pages(texts: &[&str]) -> TempPdf {
         temp_pdf("paper.pdf", pdf_document(texts))
+    }
+
+    /// Two sibling outline entries whose `Next` chain loops back to the first.
+    fn pdf_with_outline_cycle() -> TempPdf {
+        let mut document = pdf_document(&["page"]);
+        let catalog_id = document
+            .trailer
+            .get(b"Root")
+            .expect("a root")
+            .as_reference()
+            .expect("a root reference");
+        let outlines_id = document.new_object_id();
+        let first_id = document.new_object_id();
+        let second_id = document.new_object_id();
+        document.objects.insert(
+            first_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("One"),
+                "Parent" => outlines_id,
+                "Next" => second_id,
+            }),
+        );
+        document.objects.insert(
+            second_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Two"),
+                "Parent" => outlines_id,
+                "Next" => first_id,
+            }),
+        );
+        document.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => first_id,
+                "Last" => second_id,
+            }),
+        );
+        if let Object::Dictionary(catalog) =
+            document.objects.get_mut(&catalog_id).expect("the catalog")
+        {
+            catalog.set("Outlines", outlines_id);
+        }
+        temp_pdf("outline.pdf", document)
     }
 
     struct FixedPage(Option<u32>);
@@ -813,9 +1028,120 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_title_is_not_a_pdf_locator() {
+        let pdf = pdf_with_pages(&["title page"]);
+        let title = format!("paper.pdf - {}", pdf.path.display());
+        let context = ReaderContext {
+            app: Some(crate::readers::context::ReaderApp {
+                id: Some("chrome.exe".into()),
+                name: Some("Chrome".into()),
+                window_title: Some(title),
+                ..crate::readers::context::ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        };
+        assert!(!PdfReader::new().applies(&context));
+    }
+
+    #[test]
+    fn a_relative_or_unc_title_path_is_not_a_locator() {
+        for title in [
+            "paper.pdf - Acrobat".to_owned(),
+            "\\\\host\\share\\paper.pdf - Acrobat".to_owned(),
+        ] {
+            let context = ReaderContext {
+                app: Some(crate::readers::context::ReaderApp {
+                    id: Some("Acrobat.exe".into()),
+                    name: Some("Acrobat".into()),
+                    window_title: Some(title.clone()),
+                    ..crate::readers::context::ReaderApp::default()
+                }),
+                ..ReaderContext::default()
+            };
+            assert!(!PdfReader::new().applies(&context), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_missing_title_path_is_still_a_locator_plus_an_issue() {
+        let path = scratch_dir().join(format!(
+            "tweakie-pdf-{}-missing-title.pdf",
+            std::process::id()
+        ));
+        let context = ReaderContext {
+            app: Some(crate::readers::context::ReaderApp {
+                id: Some("Acrobat.exe".into()),
+                name: Some("Acrobat".into()),
+                window_title: Some(format!("paper.pdf - {}", path.display())),
+                ..crate::readers::context::ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        };
+        assert!(PdfReader::new().applies(&context));
+        let report = read(&PdfReader::new(), &context);
+        let text = text_of(&report);
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("locator.confidence: medium"), "{text}");
+        assert!(text.contains("the PDF file could not be opened"), "{text}");
+    }
+
+    #[test]
+    fn an_outline_cycle_stops_with_a_note() {
+        let pdf = pdf_with_outline_cycle();
+        let report = read(&PdfReader::new(), &context_for(&pdf.path));
+        let text = text_of(&report);
+        assert!(text.contains("position.outline_entries: 2"), "{text}");
+        assert!(text.contains("the outline contains a cycle"), "{text}");
+    }
+
+    #[test]
+    fn a_non_regular_file_is_not_opened() {
+        let directory =
+            scratch_dir().join(format!("tweakie-pdf-{}-directory.pdf", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory with a .pdf name");
+        let report = read(&PdfReader::new(), &context_for(&directory));
+        let text = text_of(&report);
+        assert!(text.contains("not a regular file"), "{text}");
+        assert!(text.contains("content.origin: file-locator"), "{text}");
+        let _ = std::fs::remove_dir(&directory);
+    }
+
+    #[test]
+    fn an_expired_deadline_is_over_budget_not_a_partial_report() {
+        let pdf = pdf_with_pages(&["first page"]);
+        let failure = PdfReader::new()
+            .read(
+                &context_for(&pdf.path),
+                Budget {
+                    time: Some(std::time::Duration::ZERO),
+                    ..Budget::default()
+                },
+                &Cancel::default(),
+            )
+            .expect_err("no time");
+        assert_eq!(failure.issue.kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn a_partial_scan_does_not_claim_the_whole_pdf_has_no_text() {
+        let pdf = pdf_with_pages(&[""; 65]);
+        let report = read(&PdfReader::new(), &context_for(&pdf.path));
+        let text = text_of(&report);
+        assert!(
+            text.contains("position.text_chars_lower_bound: true"),
+            "{text}"
+        );
+        assert!(text.contains("first 64 of 65 pages"), "{text}");
+        assert!(!text.contains("may be scanned"), "{text}");
+    }
+
+    #[test]
     fn a_file_url_is_local_and_percent_decoded() {
         let pdf = pdf_with_pages(&["url page"]);
-        let url = format!("file:///{}", pdf.path.to_string_lossy().replace('\\', "/"));
+        let url = format!(
+            "file:///{}#page=1",
+            pdf.path.to_string_lossy().replace('\\', "/")
+        );
         let context = ReaderContext {
             url: Some(url),
             ..ReaderContext::default()
@@ -894,8 +1220,18 @@ mod tests {
     fn url_helpers_are_bounded() {
         assert!(is_http_pdf("HTTPS://example.test/A.PDF#page=2"));
         assert!(!is_http_pdf("https://example.test/a.html"));
-        assert!(file_url_path("file:///tmp/a%20b.pdf").is_some());
-        assert!(file_url_path("file:///tmp/a%ZZ.pdf").is_none());
+        // A `file://` path must be absolute for the host platform.
+        let base = if cfg!(windows) {
+            "file:///C:/tmp"
+        } else {
+            "file:///tmp"
+        };
+        assert!(file_url_path(&format!("{base}/a%20b.pdf")).is_some());
+        assert!(file_url_path(&format!("{base}/a%ZZ.pdf")).is_none());
+        assert!(file_url_path(&format!("{base}/a.pdf#page=2")).is_some());
+        assert!(file_url_path(&format!("{base}/a.pdf?download=1")).is_some());
+        assert!(file_url_path(&format!("file://localhost{}", &base[7..])).is_some());
+        assert!(file_url_path("file://host/share/a.pdf").is_none());
         assert!(file_url_path("http://example.test/a.pdf").is_none());
     }
 }

@@ -330,11 +330,18 @@ local file is still a file locator plus a `Failed` issue. A local file is parsed
 The current page comes from an injected `PageProvider`; the Chrome CDP and WPS adapters implement
 one when they land (#227/#235). Without a provider the page is unknown: the block keeps the
 locator, page count, title/author and outline count, adds a note, and never guesses page 1. A
-provider page outside `1..=pages` is a note too. `content.position_alignment` is `cross-source`
-when a live page hint is paired with text parsed from the saved file. The reader checks
-cancellation between steps, opens only the named file, and has a read-only
-`SideEffect::ReadsUserState` manifest. Remote URLs and file parsing work on every platform; the
-live page providers are platform-specific.
+provider page outside `1..=pages` is a note too. Because a provider-less report has no page text,
+`probe-cli` does not register the reader yet: it would replace the generic accessibility fallback
+that still supplies visible PDF text. It joins the registry with a live page provider. A title is
+not a trusted locator: only a known PDF opener's title is considered, only an absolute local path
+is accepted (no UNC or relative names), and the file is opened later in `read`, where a missing
+path is a locator plus an issue. `content.position_alignment` is `cross-source` when a live page
+hint is paired with text parsed from the saved file. The outline is counted by the reader with an
+entry cap, a depth cap and a visited set so a cyclic `/Next` chain cannot loop. The reader checks
+cancellation and the caller's deadline between steps, opens only a regular file, and has a
+read-only `SideEffect::ReadsUserState` manifest. `lopdf` cannot be interrupted inside one call;
+the size caps bound that call. Remote URLs and file parsing work on every platform; the live page
+providers are platform-specific.
 
 ## 6. Out of scope for the boundary
 
