@@ -135,11 +135,17 @@ pub fn extract(
 }
 
 /// The app named by the latest `FocusChanged` event strictly before `at`, when the clip knows
-/// one. A change at the same instant is not treated as in force: the frame may have been
-/// captured before it, so the earlier (possibly denied) app stands. `None` means unknown (no
-/// focus event yet, or the event could not identify the app), which the store treats as denied
-/// whenever a deny list exists.
+/// one. A change at the same instant is ambiguous — the frame may show either side — so it
+/// yields `None`, which the store treats as denied whenever a deny list exists. This fails
+/// closed in both directions: an earlier denied app cannot be displaced by an allowed boundary
+/// app, and a boundary denied app cannot be hidden behind an earlier allowed one. `None` also
+/// means unknown when there is no earlier focus event or it could not identify the app.
 fn frontmost_app_at(clip: &AttentionClip, at: SystemTime) -> Option<&str> {
+    if clip.events.iter().any(|event| {
+        event.at == at && matches!(event.kind, AttentionEventKind::FocusChanged { .. })
+    }) {
+        return None;
+    }
     clip.events
         .iter()
         .filter(|event| event.at < at)
@@ -440,43 +446,46 @@ mod tests {
     }
 
     #[test]
-    fn a_focus_change_at_the_frame_time_does_not_displace_the_earlier_app() {
-        let media = FakeMedia::default();
-        let mut req = request();
-        req.privacy_policy.denied_apps = vec!["BankApp".into()];
-        let clip = AttentionClip {
-            frames: vec![frame(t(1), 1)],
-            events: vec![
-                AttentionEvent {
-                    at: t(0),
-                    kind: AttentionEventKind::FocusChanged {
-                        display: Some(1),
-                        display_since: None,
-                        app: Some("BankApp".into()),
-                        window_title: None,
+    fn a_focus_change_at_the_frame_time_is_ambiguous_and_fails_closed() {
+        // Either side of the boundary may be on screen, so neither an earlier allowed app may
+        // hide a newly denied one, nor an earlier denied app be cleared by an allowed one.
+        for (earlier, boundary) in [("BankApp", "IDE"), ("IDE", "BankApp")] {
+            let media = FakeMedia::default();
+            let mut req = request();
+            req.privacy_policy.denied_apps = vec!["BankApp".into()];
+            let clip = AttentionClip {
+                frames: vec![frame(t(1), 1)],
+                events: vec![
+                    AttentionEvent {
+                        at: t(0),
+                        kind: AttentionEventKind::FocusChanged {
+                            display: Some(1),
+                            display_since: None,
+                            app: Some(earlier.into()),
+                            window_title: None,
+                        },
                     },
-                },
-                AttentionEvent {
-                    at: t(1),
-                    kind: AttentionEventKind::FocusChanged {
-                        display: Some(1),
-                        display_since: None,
-                        app: Some("IDE".into()),
-                        window_title: None,
+                    AttentionEvent {
+                        at: t(1),
+                        kind: AttentionEventKind::FocusChanged {
+                            display: Some(1),
+                            display_since: None,
+                            app: Some(boundary.into()),
+                            window_title: None,
+                        },
                     },
-                },
-            ],
-            ..Default::default()
-        };
+                ],
+                ..Default::default()
+            };
 
-        extract(&req, &clip, &media, HighCost::Allowed, t(2));
+            extract(&req, &clip, &media, HighCost::Allowed, t(2));
 
-        let puts = media.puts.lock().unwrap();
-        assert_eq!(
-            puts[0].capture.frontmost_app,
-            Some("BankApp".into()),
-            "an equal-timestamp change is ambiguous and must not allow the denied app"
-        );
+            let puts = media.puts.lock().unwrap();
+            assert_eq!(
+                puts[0].capture.frontmost_app, None,
+                "{earlier} -> {boundary} at the frame time must be unknown so the store denies it"
+            );
+        }
     }
 
     #[test]
