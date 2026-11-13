@@ -18,5 +18,11 @@
   absolute local paths (no UNC, no relative names), and are probed in `read` rather than in
   `applies`. Hermetic tests build synthetic PDFs for page text, locator forms (file, `file://`,
   remote URL, title), missing, encrypted and oversized files, out-of-range hints, scanned pages,
-  cancellation and the read-only manifest. No live PDF viewer evidence is claimed, and the capability manifest keeps
-  its existing statuses. Refs #205 and #229.
+  cancellation and the read-only manifest. Review hardening: a title-derived path must be on a
+  local volume (mapped Windows drives and Unix network mount roots are refused), a decoded
+  leading `//` in a `file://` URL cannot become a UNC path, `lopdf` loads with a 4 MiB
+  per-stream decompression bound covering eager object/xref streams, title/author metadata is
+  capped, a live page hint on a remote URL is reported as unverified, and a post-parse deadline
+  returns the collected report with an `OverBudget` note instead of dropping it. No live PDF
+  viewer evidence is claimed, and the capability manifest keeps its existing statuses. Refs #205
+  and #229.

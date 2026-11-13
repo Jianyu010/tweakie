@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use common::Cancel;
 use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
-use lopdf::{Document, Object};
+use lopdf::{Document, LoadOptions, Object};
 
 use crate::readers::context::{ReaderApp, ReaderContext};
 use crate::readers::registry::{Reader, ReaderFailure};
@@ -48,6 +48,13 @@ pub const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound one page's decompressed content stream. `lopdf` would otherwise inflate a crafted stream
 /// without limit.
 const MAX_PAGE_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+/// The bound on any one stream while `lopdf` loads the document. Object and cross-reference
+/// streams are decompressed eagerly during load, so the page cap alone does not cover them.
+const MAX_STREAM_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+/// The largest document title or author placed in the evidence block.
+const MAX_METADATA_CHARS: usize = 1024;
 
 /// A current-page hint from a viewer that can see the document. Implementations should be
 /// read-only and should not open, focus or navigate the app. A provider error is a note on the
@@ -161,6 +168,16 @@ impl Reader for PdfReader {
         }
 
         let Some(path) = source.path else {
+            // A live viewer can know the current page even when the file is remote. The hint
+            // cannot be checked against a page count without downloading, so it is reported as
+            // an unverified position rather than discarded.
+            if let Some(page) = page_hint {
+                report = report.position("page", page.to_string()).issue(Issue::new(
+                    IssueKind::Downgraded,
+                    "the page hint comes from a live viewer; the remote PDF is not downloaded, so \
+                     the hint is unverified and page text/count are unknown",
+                ));
+            }
             return Ok(report.issue(Issue::new(
                 IssueKind::Downgraded,
                 "remote PDF URLs are returned as a locator; Tweakie does not download them",
@@ -207,18 +224,32 @@ impl Reader for PdfReader {
         if out_of_time(deadline) {
             return Err(over_budget(started));
         }
-        // `lopdf` cannot be interrupted inside one call; the 64 MiB file cap and the per-page
-        // decompression cap bound it. The deadline is checked between every step instead.
-        let document = match Document::load(&path) {
+        // `lopdf` cannot be interrupted inside one call. The 64 MiB file cap, the per-stream
+        // decompression bound below (object and xref streams are decoded during load) and the
+        // per-page bound after it keep a small compressed file from inflating without limit.
+        let load_options = LoadOptions::with_max_decompressed_size(MAX_STREAM_DECOMPRESSED_BYTES);
+        let document = match Document::load_with_options(&path, load_options) {
             Ok(document) => document,
             Err(error) => {
+                let (kind, note) = match error {
+                    lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                        ..
+                    }) => (
+                        IssueKind::Unsupported,
+                        format!(
+                            "a PDF stream would decompress beyond {} MiB; the file was not parsed",
+                            MAX_STREAM_DECOMPRESSED_BYTES / (1024 * 1024)
+                        ),
+                    ),
+                    error => (
+                        IssueKind::Failed,
+                        format!("the PDF could not be parsed: {error}"),
+                    ),
+                };
                 return Ok(report
                     .origin(ContentOrigin::FileLocator)
                     .confidence(Confidence::Low)
-                    .issue(Issue::new(
-                        IssueKind::Failed,
-                        format!("the PDF could not be parsed: {error}"),
-                    )));
+                    .issue(Issue::new(kind, note)));
             }
         };
         if out_of_time(deadline) {
@@ -240,11 +271,22 @@ impl Reader for PdfReader {
         report = report.origin(ContentOrigin::File);
         let pages = document.get_pages().len() as u32;
         report = report.position("pages", pages.to_string());
-        if let Some(title) = info_text(&document, b"Title") {
+        let mut metadata_truncated = false;
+        if let Some((title, truncated)) = info_text(&document, b"Title") {
             report = report.position("title", title);
+            metadata_truncated |= truncated;
         }
-        if let Some(author) = info_text(&document, b"Author") {
+        if let Some((author, truncated)) = info_text(&document, b"Author") {
             report = report.position("author", author);
+            metadata_truncated |= truncated;
+        }
+        if metadata_truncated {
+            report = report.issue(Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "the PDF title/author metadata was capped at {MAX_METADATA_CHARS} characters"
+                ),
+            ));
         }
         // Count the outline ourselves instead of materializing `get_toc`: the count is capped
         // before traversal continues, and a `Next` cycle or an over-deep tree stops with a note.
@@ -344,8 +386,14 @@ impl Reader for PdfReader {
         if cancel.is_cancelled() {
             return Err(cancelled(started));
         }
+        // Everything usable has already been collected. A deadline that expires here is a note,
+        // not a reason to throw the locator, page text and metadata away.
         if out_of_time(deadline) {
-            return Err(over_budget(started));
+            report = report.issue(Issue::new(
+                IssueKind::OverBudget,
+                "pdf_reader reached its deadline after the parse; the locator and the collected \
+                 text are returned",
+            ));
         }
         Ok(report)
     }
@@ -592,8 +640,38 @@ fn path_from_title(title: &str) -> Option<PathBuf> {
             return None;
         }
         let path = PathBuf::from(candidate);
-        (is_pdf_path(&path) && path.is_absolute()).then_some(path)
+        (is_pdf_path(&path) && path.is_absolute() && is_local_title_path(&path)).then_some(path)
     })
+}
+
+/// A title-derived path must not make the reader touch a network volume. On Windows a mapped
+/// drive is refused by its drive type (the check does not connect to the share); UNC paths were
+/// already rejected. On Unix the conventional network mount roots are refused. A
+/// `document_path` is not filtered this way: opening the document the app reports is the point.
+#[cfg(windows)]
+fn is_local_title_path(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+
+    const DRIVE_REMOTE: u32 = 4;
+    let Some(std::path::Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let mut root: Vec<u16> = prefix.as_os_str().encode_wide().collect();
+    if !root.ends_with(&[u16::from(b'\\')]) {
+        root.push(u16::from(b'\\'));
+    }
+    root.push(0);
+    // SAFETY: `root` is NUL-terminated and lives for the call.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) != DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn is_local_title_path(path: &Path) -> bool {
+    const NETWORK_ROOTS: [&str; 5] = ["/Volumes/", "/mnt/", "/media/", "/net/", "/run/media/"];
+    !NETWORK_ROOTS.iter().any(|root| path.starts_with(root))
 }
 
 fn is_pdf_path(path: &Path) -> bool {
@@ -628,13 +706,27 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
     };
     let path = percent_decode(&path)?;
     #[cfg(windows)]
-    let path = if path.starts_with('/')
-        && path.as_bytes().get(2) == Some(&b':')
-        && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
-    {
-        path[1..].to_owned()
-    } else {
-        path
+    let path = {
+        // `file:////server/...`, `file://localhost//server/...` and an encoded `%2F` must not
+        // become a UNC path: Windows accepts a leading `//` as a network location.
+        if path.starts_with("//") || path.starts_with(r"\\") {
+            return None;
+        }
+        if path.starts_with('/')
+            && path.as_bytes().get(2) == Some(&b':')
+            && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        {
+            path[1..].to_owned()
+        } else {
+            path
+        }
+    };
+    #[cfg(not(windows))]
+    let path = match path.strip_prefix("//") {
+        // POSIX leaves a leading `//` implementation-defined; treat it as the single-slash path
+        // it almost always means, so a four-slash URL cannot smuggle a UNC path on another OS.
+        Some(rest) => format!("/{rest}"),
+        None => path,
     };
     let path = PathBuf::from(path);
     (path.is_absolute() && !path.as_os_str().is_empty()).then_some(path)
@@ -670,16 +762,25 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-/// One document-information string, sanitized later by the report. A value that is not a text
-/// string is treated as absent rather than guessed at.
-fn info_text(document: &Document, key: &[u8]) -> Option<String> {
+/// One document-information string, sanitized later by the report, and whether it was capped.
+/// A value that is not a text string is treated as absent rather than guessed at.
+fn info_text(document: &Document, key: &[u8]) -> Option<(String, bool)> {
     let info = document.trailer.get(b"Info").ok()?;
     let info_id = info.as_reference().ok()?;
     let dictionary = document.get_dictionary(info_id).ok()?;
     let value = dictionary.get(key).ok()?;
     let text = lopdf::decode_text_string(value).ok()?;
     let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    if text.is_empty() {
+        return None;
+    }
+    let truncated = text.chars().count() > MAX_METADATA_CHARS;
+    let text = if truncated {
+        text.chars().take(MAX_METADATA_CHARS).collect()
+    } else {
+        text.to_owned()
+    };
+    Some((text, truncated))
 }
 
 #[cfg(test)]
@@ -911,6 +1012,50 @@ mod tests {
         );
         assert!(text.contains("does not download"), "{text}");
         assert!(text.contains("position: unknown"), "{text}");
+    }
+
+    #[test]
+    fn a_remote_pdf_keeps_an_unverified_page_hint() {
+        let context = ReaderContext {
+            url: Some("https://example.test/paper.pdf".into()),
+            ..ReaderContext::default()
+        };
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(3))));
+        let text = text_of(&read(&reader, &context));
+        assert!(text.contains("locator.type: url"), "{text}");
+        assert!(text.contains("position.page: 3"), "{text}");
+        assert!(text.contains("the hint is unverified"), "{text}");
+        assert!(text.contains("does not download"), "{text}");
+    }
+
+    #[test]
+    fn oversized_document_metadata_is_capped() {
+        let mut document = pdf_document(&["page"]);
+        let info_id = document
+            .trailer
+            .get(b"Info")
+            .expect("an info dictionary")
+            .as_reference()
+            .expect("an info reference");
+        document
+            .get_dictionary_mut(info_id)
+            .expect("the info dictionary")
+            .set(
+                "Title",
+                Object::string_literal("x".repeat(MAX_METADATA_CHARS + 500)),
+            );
+        let pdf = temp_pdf("long-title.pdf", document);
+        let text = text_of(&read(&PdfReader::new(), &context_for(&pdf.path)));
+        let title = text
+            .lines()
+            .find(|line| line.starts_with("position.title: "))
+            .expect("a title line");
+        assert!(title.ends_with('…'), "{title}");
+        assert!(
+            title.chars().count() <= "position.title: ".len() + MAX_METADATA_CHARS,
+            "{title}"
+        );
+        assert!(text.contains("capped at 1024 characters"), "{text}");
     }
 
     #[test]
@@ -1153,6 +1298,35 @@ mod tests {
             "{}",
             text_of(&report)
         );
+    }
+
+    #[test]
+    fn a_double_slash_file_url_cannot_become_a_unc_path() {
+        #[cfg(windows)]
+        {
+            assert!(file_url_path("file:////server/share/a.pdf").is_none());
+            assert!(file_url_path("file://localhost//server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///%2Fserver/share/a.pdf").is_none());
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                file_url_path("file:////server/share/a.pdf"),
+                Some(PathBuf::from("/server/share/a.pdf"))
+            );
+            assert_eq!(
+                file_url_path("file://localhost//server/share/a.pdf"),
+                Some(PathBuf::from("/server/share/a.pdf"))
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_title_path_on_a_network_mount_is_not_a_locator() {
+        assert!(path_from_title("/mnt/share/paper.pdf").is_none());
+        assert!(path_from_title("/Volumes/share/paper.pdf").is_none());
+        assert!(path_from_title("/home/user/paper.pdf").is_some());
     }
 
     #[test]

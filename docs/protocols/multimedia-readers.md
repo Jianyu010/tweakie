@@ -339,9 +339,16 @@ path is a locator plus an issue. `content.position_alignment` is `cross-source` 
 hint is paired with text parsed from the saved file. The outline is counted by the reader with an
 entry cap, a depth cap and a visited set so a cyclic `/Next` chain cannot loop. The reader checks
 cancellation and the caller's deadline between steps, opens only a regular file, and has a
-read-only `SideEffect::ReadsUserState` manifest. `lopdf` cannot be interrupted inside one call;
-the size caps bound that call. Remote URLs and file parsing work on every platform; the live page
-providers are platform-specific.
+read-only `SideEffect::ReadsUserState` manifest. A title-derived path must also be on a local
+volume: on Windows a mapped network drive is refused by drive type and on Unix the conventional
+network mount roots are refused, so a title cannot stall a capture on a share. The file-URL
+conversion rejects a leading `//` (a decoded `%2F` included) on Windows instead of treating it as
+a UNC path. `lopdf` cannot be interrupted inside one call; the 64 MiB file cap, a 4 MiB
+per-stream decompression bound during load (covering eager object and cross-reference streams)
+and the per-page bound keep that call bounded. Title and author metadata are capped, a live page
+hint on a remote URL is reported as unverified, and a deadline that expires after the parse
+returns the collected report with an `OverBudget` note instead of dropping it. Remote URLs and
+file parsing work on every platform; the live page providers are platform-specific.
 
 ## 6. Out of scope for the boundary
 
