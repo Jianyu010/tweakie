@@ -12,6 +12,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -69,7 +70,17 @@ impl WebFetcher for HttpFetcher {
         }
         let client = Client::builder()
             .timeout(timeout)
-            .redirect(Policy::limited(MAX_REDIRECTS))
+            // A public page must not redirect the daemon into a loopback, private or intranet
+            // destination: the browser cannot read those cross-origin, and the daemon must not
+            // become the proxy that does. The initial URL is the page the user is viewing and is
+            // fetched as given.
+            .redirect(Policy::custom(|attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS || !is_public_redirect(attempt.url()) {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .user_agent(USER_AGENT)
             .build()
             .map_err(|error| {
@@ -78,10 +89,29 @@ impl WebFetcher for HttpFetcher {
                     format!("the web fetch client could not be built: {error}"),
                 )
             })?;
-        let response = client
-            .get(url)
-            .send()
+        // `send()` blocks through DNS, connect and TLS and cannot be interrupted in place. Run it
+        // on a worker so cancellation returns immediately; the request timeout still ends the
+        // worker, which is detached if the caller has already moved on.
+        let request_url = url.to_owned();
+        let worker = std::thread::spawn(move || client.get(&request_url).send());
+        while !worker.is_finished() {
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let response = worker
+            .join()
+            .map_err(|_| {
+                Issue::new(
+                    IssueKind::Failed,
+                    "the web fetch worker stopped unexpectedly",
+                )
+            })?
             .map_err(|error| fetch_issue(&error))?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -206,6 +236,46 @@ fn is_latin1(label: &str) -> bool {
     )
 }
 
+/// Whether a redirect target is a public destination. A literal loopback/private/link-local IP,
+/// `localhost`, a `.local`/`.internal` name or a single-label intranet name is refused. The
+/// initial URL is exempt: the user is already looking at it.
+fn is_public_redirect(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_public_ip(ip);
+    }
+    let host = host.to_ascii_lowercase();
+    !(host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || !host.contains('.'))
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.octets()[0] == 0)
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xfe00) == 0xfc00)
+        }
+    }
+}
+
 fn fetch_issue(error: &reqwest::Error) -> Issue {
     let kind = if error.is_timeout() {
         IssueKind::OverBudget
@@ -292,6 +362,51 @@ mod tests {
             .fetch("http://127.0.0.1:1/", Duration::from_secs(1), &cancel)
             .expect_err("cancelled");
         assert_eq!(issue.kind, IssueKind::Cancelled);
+    }
+
+    #[test]
+    fn a_cancel_is_observed_while_the_request_is_in_flight() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let address = listener.local_addr().expect("a local address");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        });
+        let cancel = Cancel::default();
+        let canceller = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            canceller.cancel();
+        });
+        let started = std::time::Instant::now();
+        let issue = HttpFetcher::new()
+            .fetch(
+                &format!("http://{address}/"),
+                Duration::from_secs(3),
+                &cancel,
+            )
+            .expect_err("cancelled");
+        assert_eq!(issue.kind, IssueKind::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the fetch waited for the server"
+        );
+        server.join().expect("the server thread");
+    }
+
+    #[test]
+    fn a_redirect_to_a_private_address_is_not_followed() {
+        let (url, handle) = serve(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let page = HttpFetcher::new()
+            .fetch(&url, Duration::from_secs(3), &Cancel::default())
+            .expect("the redirect response itself");
+        handle.join().expect("the server thread");
+        assert_eq!(page.status, 302);
     }
 
     #[test]

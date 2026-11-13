@@ -359,13 +359,18 @@ live evidence cannot be confused. When a live channel errors, the issue is kept 
 still tried.
 
 The fetch is read-only: no cookies, no browser profile, at most 5 redirects, an 8-second timeout,
-and a 5 MiB body cap. The body is decoded by its declared charset, its `<meta charset>`, UTF-8,
-then Windows-1252. A small readability-style extractor prefers an `article`/`main`/role=main
-container, drops navigation, footers, scripts and styles, and emits clean text. The inline body is
-[`WEBPAGE_BODY_CHARS`] (64 KiB), links are capped at [`WEBPAGE_LINKS`] with 4 KiB reserved for
+and a 5 MiB body cap. A redirect to a loopback, private, link-local or single-label intranet
+destination is stopped rather than followed, so a public page cannot turn the daemon into an SSRF
+proxy; the initial URL is the page the user is viewing and is fetched as given. The blocking
+`send()` runs on a worker that the reader polls against `Cancel`, so cancellation returns
+immediately while the request timeout still ends the worker. The body is decoded by its declared
+charset, its `<meta charset>`, UTF-8, then Windows-1252. A small readability-style extractor
+prefers an `article`/`main`/role=main container, drops navigation, footers, scripts and styles,
+and emits clean text; an unclosed script or style consumes to EOF and is dropped. The inline body
+is [`WEBPAGE_BODY_CHARS`] (64 KiB), links are capped at [`WEBPAGE_LINKS`] with 4 KiB reserved for
 the link section, and viewport text is capped at [`WEBPAGE_VIEWPORT_CHARS`] (2 KiB). Parsing is
 bounded by node, depth and attribute caps, and decoded entities are resolved without a script
-engine.
+engine; byte slices at the HTML-prologue and entity bounds are clamped to character boundaries.
 
 Degradation is explicit. An HTTP 401/403/429 is a locator plus a `Downgraded` issue; another
 non-success status is `Failed`. A body that is not HTML is not extracted. A login, captcha or
@@ -373,7 +378,10 @@ anti-bot wall is detected (a password field or challenge marker, or a short page
 and becomes a locator plus an issue with no content, never an empty success. Tweakie never
 bypasses the wall, uses the user's cookies or drives the user's browser. A `.pdf` URL belongs to
 the PDF reader instead. The reader checks cancellation and the caller's deadline, and declares
-`SideEffect::ReadsUserState`; `probe-cli` registers it without a live provider.
+`SideEffect::ReadsUserState`; `probe-cli` registers it without a live provider. The registry keeps
+the locator-only report but still runs the generic accessibility fallback when no specific reader
+produced content, so a login wall, a JS-only page or a failed fetch does not lose the visible
+text the fallback can read.
 
 ## 6. Out of scope for the boundary
 

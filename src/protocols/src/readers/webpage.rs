@@ -337,7 +337,11 @@ fn looks_like_html(html: &str, content_type: Option<&str>) -> bool {
     }) {
         return true;
     }
-    let prologue = html[..html.len().min(1024)].to_ascii_lowercase();
+    let mut end = html.len().min(1024);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prologue = html[..end].to_ascii_lowercase();
     ["<html", "<!doctype html", "<head", "<body", "<article"]
         .iter()
         .any(|marker| prologue.contains(marker))
@@ -732,9 +736,12 @@ fn parse_html(html: &str) -> (Vec<Node>, String, bool) {
             continue;
         }
         if RAW_TAGS.contains(&name.as_str()) {
-            if let Some(close) = find_close(html, index, &name) {
-                index = after_tag(html, close);
-            }
+            // A script or style consumes to EOF when its close tag is missing, as in HTML; it
+            // must not be parsed as page text, and a body cut at the byte cap often ends here.
+            index = match find_close(html, index, &name) {
+                Some(close) => after_tag(html, close),
+                None => html.len(),
+            };
             continue;
         }
         if VOID_TAGS.contains(&name.as_str()) || self_closing {
@@ -1024,7 +1031,12 @@ fn decode_entities(text: &str) -> String {
         let amp = index + found;
         out.push_str(&text[index..amp]);
         let rest = &text[amp..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        let end = rest
+            .char_indices()
+            .nth(12)
+            .map(|(index, _)| index)
+            .unwrap_or(rest.len());
+        let Some(semi) = rest[..end].find(';') else {
             out.push('&');
             index = amp + 1;
             continue;
@@ -1431,6 +1443,29 @@ mod tests {
             2_000
         ));
         assert!(looks_like_challenge("<input type=\"password\">", 5_000));
+    }
+
+    #[test]
+    fn a_multibyte_prologue_is_not_sliced_mid_character() {
+        let mut html = "<html>".to_owned();
+        html.push_str(&"中".repeat(340));
+        assert!(!html.is_char_boundary(1024));
+        assert!(looks_like_html(&html, None));
+    }
+
+    #[test]
+    fn an_entity_after_multibyte_text_is_still_decoded() {
+        assert_eq!(decode_entities("AT&amp;B 中文中文"), "AT&B 中文中文");
+        assert_eq!(decode_entities("中文 &mdash; 中文"), "中文 — 中文");
+    }
+
+    #[test]
+    fn an_unclosed_script_or_style_is_dropped_to_the_end() {
+        let extracted = extract_html("<article><p>visible</p><script>var secret = 1;");
+        assert!(extracted.text.contains("visible"), "{:?}", extracted.text);
+        assert!(!extracted.text.contains("secret"), "{:?}", extracted.text);
+        let extracted = extract_html("<article><p>visible</p><style>.secret { color: red }");
+        assert!(!extracted.text.contains("secret"), "{:?}", extracted.text);
     }
 
     #[test]

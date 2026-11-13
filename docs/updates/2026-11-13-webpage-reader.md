@@ -12,8 +12,13 @@
   and a login/captcha/anti-bot wall is a locator plus an issue with no content. Tweakie never uses
   the user's cookies, bypasses the wall or drives the user's browser. The reader checks
   cancellation and the caller's deadline, is `SideEffect::ReadsUserState`, and is registered in
-  `probe-cli` without a live provider. Hermetic tests cover article extraction, login walls,
-  refused and non-HTML responses, fetch failure, local files, live snapshots and caps, fallback,
-  cancellation, entity decoding, malformed HTML and the untrusted registry evidence. No live web
-  evidence is claimed, and the capability manifest keeps its existing statuses. Refs #205 and
-  #230.
+  `probe-cli` without a live provider. Review hardening: the HTML-prologue and entity bounds are
+  clamped to character boundaries (no panic on a page whose 1024th byte or entity window is
+  mid-character), an unclosed script/style is dropped to EOF, redirects to loopback/private/
+  link-local/single-label hosts are stopped, the blocking `send()` runs on a worker polled
+  against `Cancel`, and a locator-only specific report no longer suppresses the generic
+  accessibility fallback. Hermetic tests cover article extraction, login walls, refused and
+  non-HTML responses, fetch failure, local files, live snapshots and caps, fallback, cancellation
+  (including in-flight), redirect refusal, entity decoding, malformed HTML and the untrusted
+  registry evidence. No live web evidence is claimed, and the capability manifest keeps its
+  existing statuses. Refs #205 and #230.

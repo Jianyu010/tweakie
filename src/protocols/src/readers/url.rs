@@ -43,13 +43,27 @@ pub(crate) fn file_url_path(url: &str) -> Option<PathBuf> {
     };
     let path = percent_decode(&path)?;
     #[cfg(windows)]
-    let path = if path.starts_with('/')
-        && path.as_bytes().get(2) == Some(&b':')
-        && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
-    {
-        path[1..].to_owned()
-    } else {
-        path
+    let path = {
+        // `file:////server/...`, `file://localhost//server/...` and an encoded `%2F` must not
+        // become a UNC path: Windows accepts a leading `//` as a network location.
+        if path.starts_with("//") || path.starts_with(r"\\") {
+            return None;
+        }
+        if path.starts_with('/')
+            && path.as_bytes().get(2) == Some(&b':')
+            && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        {
+            path[1..].to_owned()
+        } else {
+            path
+        }
+    };
+    #[cfg(not(windows))]
+    let path = match path.strip_prefix("//") {
+        // POSIX leaves a leading `//` implementation-defined; treat it as the single-slash path
+        // it almost always means, so a four-slash URL cannot smuggle a UNC path on another OS.
+        Some(rest) => format!("/{rest}"),
+        None => path,
     };
     let path = PathBuf::from(path);
     (path.is_absolute() && !path.as_os_str().is_empty()).then_some(path)
@@ -130,5 +144,26 @@ mod tests {
         assert!(file_url_path(&format!("file://localhost{}", &base[7..])).is_some());
         assert!(file_url_path("file://host/share/a.pdf").is_none());
         assert!(file_url_path("http://example.test/a.pdf").is_none());
+    }
+
+    #[test]
+    fn a_double_slash_file_url_cannot_become_a_unc_path() {
+        #[cfg(windows)]
+        {
+            assert!(file_url_path("file:////server/share/a.pdf").is_none());
+            assert!(file_url_path("file://localhost//server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///%2Fserver/share/a.pdf").is_none());
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                file_url_path("file:////server/share/a.pdf"),
+                Some(PathBuf::from("/server/share/a.pdf"))
+            );
+            assert_eq!(
+                file_url_path("file://localhost//server/share/a.pdf"),
+                Some(PathBuf::from("/server/share/a.pdf"))
+            );
+        }
     }
 }

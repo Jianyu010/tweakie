@@ -338,7 +338,7 @@ mod tests {
                 .any(|issue| issue.kind == IssueKind::Downgraded
                     && issue
                         .message
-                        .contains("a specific reader produced evidence")),
+                        .contains("a specific reader produced content")),
             "{:?}",
             captured.issues
         );
