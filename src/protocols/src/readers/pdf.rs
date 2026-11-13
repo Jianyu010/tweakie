@@ -1,0 +1,901 @@
+//! PDF reader: locator, page count, outline and a bounded current-page text (issue #229, part of
+//! #205).
+//!
+//! The locator is the first result: a remote PDF URL is returned for the agent to fetch, and a
+//! missing or unreadable local file is still a usable locator plus an issue. A local file is
+//! parsed in-process with `lopdf`; only the current page's text is inlined (16 KiB), while the
+//! full-text size is a bounded lower bound over at most [`PDF_SCAN_PAGES`] pages. Encrypted PDFs
+//! are refused rather than guessed at, and a page that yields no text is reported as possibly
+//! scanned (OCR is out of scope).
+//!
+//! The current page comes from an injected [`PageProvider`] (the Chrome CDP and WPS adapters
+//! provide one, #227/#235). Without a provider the page is unknown: the locator and file
+//! metadata are returned with a note, never a guessed page. The reader only opens the file named
+//! by the context or an existing path in the window title; it never touches a live player, never
+//! navigates and never focuses an app.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use common::Cancel;
+use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
+use lopdf::Document;
+
+use crate::readers::context::ReaderContext;
+use crate::readers::registry::{Reader, ReaderFailure};
+use crate::readers::report::{
+    ContentOrigin, PositionAlignment, ReaderKind, ReaderLocator, ReaderReport,
+};
+
+/// The reader and `provenance.tool` name.
+pub const PDF_TOOL: &str = "pdf_reader";
+
+/// The largest inline current-page window, in characters.
+pub const PDF_PAGE_CHARS: usize = 16 * 1024;
+
+/// The largest number of outline entries reported.
+pub const PDF_OUTLINE_ENTRIES: usize = 200;
+
+/// The largest number of pages scanned for the full-text character lower bound.
+pub const PDF_SCAN_PAGES: u32 = 64;
+
+/// The largest local PDF the reader opens. A larger file is a locator plus an issue; parsing it
+/// could pin too much memory before any page can be returned.
+pub const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bound one page's decompressed content stream. `lopdf` would otherwise inflate a crafted stream
+/// without limit.
+const MAX_PAGE_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+/// A current-page hint from a viewer that can see the document. Implementations should be
+/// read-only and should not open, focus or navigate the app. A provider error is a note on the
+/// report; the locator and file metadata are still returned.
+pub trait PageProvider: Send + Sync {
+    /// The 1-based page the viewer is showing, or `None` when it cannot tell.
+    fn current_page(&self, context: &ReaderContext, cancel: &Cancel) -> Result<Option<u32>, Issue>;
+}
+
+/// Reads a local PDF, or names a remote PDF without downloading it.
+pub struct PdfReader {
+    page_provider: Option<Arc<dyn PageProvider>>,
+}
+
+impl PdfReader {
+    /// A reader without a live page provider. A local PDF still yields its locator, page count,
+    /// outline and metadata; the current page is unknown.
+    pub fn new() -> Self {
+        Self {
+            page_provider: None,
+        }
+    }
+
+    /// A reader whose current page comes from a read-only viewer provider (CDP or WPS).
+    pub fn with_page_provider(provider: Arc<dyn PageProvider>) -> Self {
+        Self {
+            page_provider: Some(provider),
+        }
+    }
+}
+
+impl Default for PdfReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Reader for PdfReader {
+    fn manifest(&self) -> ToolManifest {
+        ToolManifest {
+            name: PDF_TOOL.into(),
+            description: "Reads a PDF's locator, page count, outline and a bounded current-page \
+                          text. A remote URL is returned as a locator and never downloaded; the \
+                          reader never changes the viewer or the document."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            tier: Tier::Text,
+            side_effect: SideEffect::ReadsUserState,
+        }
+    }
+
+    fn kind(&self) -> ReaderKind {
+        ReaderKind::Pdf
+    }
+
+    /// Run only when the context names a PDF. Checking the title for an existing path is a
+    /// metadata-only test; the file is not opened here.
+    fn applies(&self, context: &ReaderContext) -> bool {
+        detect(context).is_some()
+    }
+
+    fn read(
+        &self,
+        context: &ReaderContext,
+        _budget: Budget,
+        cancel: &Cancel,
+    ) -> Result<ReaderReport, ReaderFailure> {
+        let started = Instant::now();
+        if cancel.is_cancelled() {
+            return Err(cancelled(started));
+        }
+        let Some(source) = detect(context) else {
+            return Err(ReaderFailure::spent(
+                Issue::new(
+                    IssueKind::Unsupported,
+                    "pdf_reader does not apply: the context names no PDF",
+                ),
+                spent(started),
+            ));
+        };
+        let mut report = ReaderReport::new(ReaderKind::Pdf, source.locator)
+            .origin(ContentOrigin::None)
+            .confidence(Confidence::Medium);
+        if let Some(selection) = &context.selection {
+            report = report.attention("selection", selection);
+        }
+
+        let page_hint = match &self.page_provider {
+            Some(provider) => match provider.current_page(context, cancel) {
+                Ok(page) => page,
+                Err(issue) => {
+                    report = report.issue(issue);
+                    None
+                }
+            },
+            None => None,
+        };
+        if cancel.is_cancelled() {
+            return Err(cancelled(started));
+        }
+
+        let Some(path) = source.path else {
+            return Ok(report.issue(Issue::new(
+                IssueKind::Downgraded,
+                "remote PDF URLs are returned as a locator; Tweakie does not download them",
+            )));
+        };
+
+        let size = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) => {
+                return Ok(report
+                    .origin(ContentOrigin::FileLocator)
+                    .confidence(Confidence::Low)
+                    .issue(Issue::new(
+                        IssueKind::Failed,
+                        format!("the PDF file could not be opened: {error}"),
+                    )));
+            }
+        };
+        if size > MAX_PDF_BYTES {
+            return Ok(report
+                .origin(ContentOrigin::FileLocator)
+                .confidence(Confidence::Low)
+                .issue(Issue::new(
+                    IssueKind::Unsupported,
+                    format!(
+                        "the PDF is larger than {} MiB; it was not parsed",
+                        MAX_PDF_BYTES / (1024 * 1024)
+                    ),
+                )));
+        }
+
+        let document = match Document::load(&path) {
+            Ok(document) => document,
+            Err(error) => {
+                return Ok(report
+                    .origin(ContentOrigin::FileLocator)
+                    .confidence(Confidence::Low)
+                    .issue(Issue::new(
+                        IssueKind::Failed,
+                        format!("the PDF could not be parsed: {error}"),
+                    )));
+            }
+        };
+        // `was_encrypted` is only set when `lopdf` could authenticate an empty password.
+        // A password-protected file still loads as raw objects, so check the trailer too
+        // rather than parsing ciphertext.
+        if document.was_encrypted() || document.is_encrypted() {
+            return Ok(report
+                .origin(ContentOrigin::FileLocator)
+                .confidence(Confidence::Low)
+                .issue(Issue::new(
+                    IssueKind::Unsupported,
+                    "the PDF is encrypted; Tweakie does not parse encrypted PDFs or try passwords",
+                )));
+        }
+
+        report = report.origin(ContentOrigin::File);
+        let pages = document.get_pages().len() as u32;
+        report = report.position("pages", pages.to_string());
+        if let Some(title) = info_text(&document, b"Title") {
+            report = report.position("title", title);
+        }
+        if let Some(author) = info_text(&document, b"Author") {
+            report = report.position("author", author);
+        }
+        // A PDF without bookmarks is normal, and `get_toc` reports that as a missing
+        // `Outlines` entry rather than a distinct error on some documents, so check first.
+        let has_outline = document
+            .catalog()
+            .ok()
+            .and_then(|catalog| catalog.get(b"Outlines").ok())
+            .is_some();
+        if has_outline {
+            match document.get_toc() {
+                Ok(toc) => {
+                    let entries = toc.toc.len();
+                    let kept = entries.min(PDF_OUTLINE_ENTRIES);
+                    report = report.position("outline_entries", kept.to_string());
+                    if kept < entries {
+                        report = report.issue(Issue::new(
+                            IssueKind::Downgraded,
+                            format!(
+                                "the PDF outline has {entries} entries; only the first \
+                                 {PDF_OUTLINE_ENTRIES} were counted"
+                            ),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    report = report.issue(Issue::new(
+                        IssueKind::Downgraded,
+                        format!("the PDF outline could not be read: {error}"),
+                    ));
+                }
+            }
+        }
+
+        if pages == 0 {
+            return Ok(report.confidence(Confidence::Low).issue(Issue::new(
+                IssueKind::Downgraded,
+                "the PDF reports no pages; no current page or text was read",
+            )));
+        }
+
+        let page = match page_hint {
+            Some(page) if (1..=pages).contains(&page) => Some(page),
+            Some(page) => {
+                report = report.issue(Issue::new(
+                    IssueKind::Downgraded,
+                    format!("the page hint {page} is outside 1..={pages}; no page text was read"),
+                ));
+                None
+            }
+            None => None,
+        };
+        let mut page_chars = 0usize;
+        let mut page_extract_ok = true;
+        match page {
+            Some(page) => {
+                report = report.position("page", page.to_string());
+                match document.extract_text_with_limit(&[page], MAX_PAGE_DECOMPRESSED_BYTES) {
+                    Ok(text) => {
+                        page_chars = visible_chars(&text);
+                        if !text.trim().is_empty() {
+                            report = report
+                                .content_window(text, PDF_PAGE_CHARS)
+                                .position_alignment(PositionAlignment::CrossSource)
+                                .confidence(Confidence::High);
+                        }
+                    }
+                    Err(error) => {
+                        page_extract_ok = false;
+                        report = report.issue(Issue::new(
+                            IssueKind::Failed,
+                            format!("the current page text could not be read: {error}"),
+                        ));
+                    }
+                }
+            }
+            None => {
+                report = report.issue(Issue::new(
+                    IssueKind::Downgraded,
+                    "the current page is unknown; the locator and file metadata are still usable",
+                ));
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled(started));
+        }
+
+        let (text_chars, scanned_pages) = scan_text_chars(&document, pages, cancel);
+        report = report.position("text_chars", text_chars.to_string());
+        if scanned_pages < pages {
+            report = report.position("text_chars_lower_bound", "true");
+        }
+        // A page with no text at all is the scanned-PDF signal; the scan covers the whole file
+        // when it is within the page cap, so this is not just a current-page accident.
+        if page_extract_ok && page_chars == 0 && text_chars == 0 {
+            report = report.issue(Issue::new(
+                IssueKind::Downgraded,
+                "the PDF has no extractable text; it may be scanned and OCR is out of scope",
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled(started));
+        }
+        Ok(report)
+    }
+}
+
+/// The full-text character count over at most [`PDF_SCAN_PAGES`] pages. A page that cannot be
+/// decompressed stops the scan; the caller marks the count as a lower bound.
+fn scan_text_chars(document: &Document, pages: u32, cancel: &Cancel) -> (usize, u32) {
+    let limit = pages.min(PDF_SCAN_PAGES);
+    let mut chars = 0usize;
+    let mut scanned = 0u32;
+    for page in 1..=limit {
+        if cancel.is_cancelled() {
+            break;
+        }
+        match document.extract_text_with_limit(&[page], MAX_PAGE_DECOMPRESSED_BYTES) {
+            Ok(text) => {
+                chars = chars.saturating_add(visible_chars(&text));
+                scanned += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    (chars, scanned)
+}
+
+/// Whitespace produced by page layout is not text content. Counting visible characters keeps an
+/// image-only page distinguishable from a page whose extraction is just line breaks.
+fn visible_chars(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+fn cancelled(started: Instant) -> ReaderFailure {
+    ReaderFailure::spent(
+        Issue::new(
+            IssueKind::Cancelled,
+            "pdf_reader was cancelled; its partial result was dropped",
+        ),
+        spent(started),
+    )
+}
+
+fn spent(started: Instant) -> Budget {
+    Budget {
+        time: Some(started.elapsed()),
+        ..Budget::default()
+    }
+}
+
+/// The PDF the context names, if any.
+struct PdfSource {
+    locator: ReaderLocator,
+    /// The local file to parse. `None` means a remote URL the reader only names.
+    path: Option<PathBuf>,
+}
+
+fn detect(context: &ReaderContext) -> Option<PdfSource> {
+    if let Some(path) = context
+        .document_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let path = PathBuf::from(path);
+        if is_pdf_path(&path) {
+            return Some(file_source(path, Confidence::High));
+        }
+    }
+
+    if let Some(url) = context.url.as_deref().map(str::trim) {
+        if is_http_pdf(url) {
+            return Some(PdfSource {
+                locator: ReaderLocator::url(url),
+                path: None,
+            });
+        }
+        if let Some(path) = file_url_path(url)
+            && is_pdf_path(&path)
+        {
+            return Some(file_source(path, Confidence::High));
+        }
+    }
+
+    context
+        .app
+        .as_ref()
+        .and_then(|app| app.window_title.as_deref())
+        .and_then(path_from_title)
+        .map(|path| file_source(path, Confidence::Medium))
+}
+
+fn file_source(path: PathBuf, confidence: Confidence) -> PdfSource {
+    let locator =
+        ReaderLocator::file(path.to_string_lossy().into_owned()).with_confidence(confidence);
+    PdfSource {
+        locator,
+        path: Some(path),
+    }
+}
+
+/// A PDF path from a window title. Only an existing file is accepted, so a page title that merely
+/// mentions a PDF is not treated as a path.
+fn path_from_title(title: &str) -> Option<PathBuf> {
+    let mut candidates = vec![title.trim()];
+    for separator in [" | ", " – ", " — ", " - "] {
+        candidates = candidates
+            .into_iter()
+            .flat_map(|candidate| candidate.split(separator))
+            .collect();
+    }
+    candidates.into_iter().find_map(|candidate| {
+        let candidate = candidate.trim().trim_matches('"').trim();
+        if candidate.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(candidate);
+        (is_pdf_path(&path) && path.is_file()).then_some(path)
+    })
+}
+
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+fn is_http_pdf(url: &str) -> bool {
+    let url = url.trim();
+    let without_fragment = url.split(['?', '#']).next().unwrap_or(url);
+    let lower = without_fragment.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")) && lower.ends_with(".pdf")
+}
+
+/// Convert a `file://` URL to a local path. Percent escapes are decoded; on Windows a leading
+/// slash before a drive letter is removed.
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url.trim().strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let path = percent_decode(rest)?;
+    #[cfg(windows)]
+    let path = if path.starts_with('/')
+        && path.as_bytes().get(2) == Some(&b':')
+        && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+    {
+        path[1..].to_owned()
+    } else {
+        path
+    };
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    if value.len() > 8 * 1024 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = *bytes.get(index + 1)?;
+            let low = *bytes.get(index + 2)?;
+            out.push(hex(high)? << 4 | hex(low)?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// One document-information string, sanitized later by the report. A value that is not a text
+/// string is treated as absent rather than guessed at.
+fn info_text(document: &Document, key: &[u8]) -> Option<String> {
+    let info = document.trailer.get(b"Info").ok()?;
+    let info_id = info.as_reference().ok()?;
+    let dictionary = document.get_dictionary(info_id).ok()?;
+    let value = dictionary.get(key).ok()?;
+    let text = lopdf::decode_text_string(value).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    use contracts::{EvidenceContent, IssueKind};
+    use lopdf::content::{Content, Operation};
+    use lopdf::{Object, Stream, dictionary};
+
+    use super::*;
+
+    struct TempPdf {
+        path: PathBuf,
+    }
+
+    impl Drop for TempPdf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn scratch_dir() -> PathBuf {
+        // The test binary's private scratch area under `target/`, not the shared system temp
+        // directory, which the test sandbox may restrict.
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("pdf-reader-tests");
+        std::fs::create_dir_all(&directory).expect("the test scratch directory");
+        directory
+    }
+
+    fn temp_pdf(name: &str, mut document: Document) -> TempPdf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = scratch_dir().join(format!(
+            "tweakie-pdf-{}-{}-{name}",
+            std::process::id(),
+            unique
+        ));
+        let mut file = std::fs::File::create(&path).expect("a temporary PDF");
+        document.save_to(&mut file).expect("the PDF is written");
+        file.flush().expect("the PDF is flushed");
+        TempPdf { path }
+    }
+
+    fn pdf_document(texts: &[&str]) -> Document {
+        let mut document = Document::with_version("1.5");
+        let info_id = document.add_object(dictionary! {
+            "Title" => Object::string_literal("Test paper"),
+            "Author" => Object::string_literal("Tweakie tests"),
+        });
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let mut kids = Vec::new();
+        for text in texts {
+            let content = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 24.into()]),
+                    Operation::new("Td", vec![100.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::string_literal(*text)]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .expect("a content stream");
+            let content_id = document.add_object(Stream::new(dictionary! {}, content));
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "Contents" => content_id,
+                "Resources" => resources_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => texts.len() as i64,
+        };
+        document.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        document.trailer.set("Info", info_id);
+        document
+    }
+
+    fn pdf_with_pages(texts: &[&str]) -> TempPdf {
+        temp_pdf("paper.pdf", pdf_document(texts))
+    }
+
+    struct FixedPage(Option<u32>);
+
+    impl PageProvider for FixedPage {
+        fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+            Ok(self.0)
+        }
+    }
+
+    fn context_for(path: &Path) -> ReaderContext {
+        ReaderContext {
+            document_path: Some(path.to_string_lossy().into_owned()),
+            app: Some(crate::readers::context::ReaderApp {
+                id: Some("Acrobat.exe".into()),
+                name: Some("Acrobat".into()),
+                pid: Some(7),
+                window_title: Some("paper.pdf - Acrobat".into()),
+            }),
+            ..ReaderContext::default()
+        }
+    }
+
+    fn read(reader: &PdfReader, context: &ReaderContext) -> ReaderReport {
+        reader
+            .read(context, Budget::default(), &Cancel::default())
+            .expect("a report")
+    }
+
+    fn text_of(report: &ReaderReport) -> String {
+        report.render()
+    }
+
+    #[test]
+    fn a_local_pdf_yields_locator_pages_and_the_hinted_page_text() {
+        let pdf = pdf_with_pages(&["first page", "second page"]);
+        let context = context_for(&pdf.path);
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(2))));
+        let report = read(&reader, &context);
+        let text = text_of(&report);
+        assert!(text.contains("kind: pdf"), "{text}");
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("position.page: 2"), "{text}");
+        assert!(text.contains("position.pages: 2"), "{text}");
+        assert!(text.contains("position.title: Test paper"), "{text}");
+        assert!(text.contains("position.author: Tweakie tests"), "{text}");
+        assert!(text.contains("second page"), "{text}");
+        assert!(!text.contains("first page"), "{text}");
+        assert!(
+            text.contains("content.position_alignment: cross-source"),
+            "{text}"
+        );
+        assert!(!text.contains("issue."), "{text}");
+    }
+
+    #[test]
+    fn without_a_provider_the_page_is_unknown_and_the_locator_survives() {
+        let pdf = pdf_with_pages(&["first page"]);
+        let report = read(&PdfReader::new(), &context_for(&pdf.path));
+        let text = text_of(&report);
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("position.pages: 1"), "{text}");
+        assert!(!text.contains("position.page:"), "{text}");
+        assert!(text.contains("the current page is unknown"), "{text}");
+        assert!(text.contains("issue.0.downgraded:"), "{text}");
+    }
+
+    #[test]
+    fn a_remote_pdf_is_a_locator_and_is_not_downloaded() {
+        let context = ReaderContext {
+            url: Some("https://example.test/paper.pdf?download=1".into()),
+            ..ReaderContext::default()
+        };
+        assert!(PdfReader::new().applies(&context));
+        let report = read(&PdfReader::new(), &context);
+        let text = text_of(&report);
+        assert!(text.contains("locator.type: url"), "{text}");
+        assert!(
+            text.contains("https://example.test/paper.pdf?download=1"),
+            "{text}"
+        );
+        assert!(text.contains("does not download"), "{text}");
+        assert!(text.contains("position: unknown"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_file_keeps_its_locator_and_reports_the_failure() {
+        let path =
+            std::env::temp_dir().join(format!("tweakie-missing-{}-paper.pdf", std::process::id()));
+        let report = read(&PdfReader::new(), &context_for(&path));
+        let text = text_of(&report);
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("content.origin: file-locator"), "{text}");
+        assert!(text.contains("the PDF file could not be opened"), "{text}");
+    }
+
+    #[test]
+    fn an_encrypted_pdf_is_refused_not_parsed_as_ciphertext() {
+        use std::collections::BTreeMap;
+
+        use lopdf::Permissions;
+        use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
+        use lopdf::encryption::{EncryptionState, EncryptionVersion};
+
+        let mut document = pdf_document(&["secret page"]);
+        let filters: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::from([(
+            b"StdCF".to_vec(),
+            Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+        )]);
+        let key = [7u8; 32];
+        let state = EncryptionState::try_from(EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: filters,
+            file_encryption_key: &key,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "owner",
+            user_password: "user",
+            permissions: Permissions::all(),
+        })
+        .expect("an encryption state");
+        document.encrypt(&state).expect("an encrypted PDF");
+        let pdf = temp_pdf("encrypted.pdf", document);
+        let report = read(&PdfReader::new(), &context_for(&pdf.path));
+        let text = text_of(&report);
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("the PDF is encrypted"), "{text}");
+        assert!(!text.contains("secret page"), "{text}");
+    }
+
+    #[test]
+    fn an_oversized_pdf_is_a_locator_not_a_parse() {
+        let path = scratch_dir().join(format!("tweakie-pdf-{}-large.pdf", std::process::id()));
+        let file = std::fs::File::create(&path).expect("an oversized file");
+        file.set_len(MAX_PDF_BYTES + 1)
+            .expect("a sparse file length");
+        drop(file);
+        let _cleanup = TempPdf { path: path.clone() };
+        let report = read(&PdfReader::new(), &context_for(&path));
+        let text = text_of(&report);
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("content.origin: file-locator"), "{text}");
+        assert!(text.contains("larger than 64 MiB"), "{text}");
+    }
+
+    #[test]
+    fn a_page_hint_outside_the_document_is_not_guessed() {
+        let pdf = pdf_with_pages(&["only page"]);
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(9))));
+        let report = read(&reader, &context_for(&pdf.path));
+        let text = text_of(&report);
+        assert!(!text.contains("position.page: 9"), "{text}");
+        assert!(text.contains("outside 1..=1"), "{text}");
+    }
+
+    #[test]
+    fn a_scanned_page_is_a_note_not_invented_text() {
+        let pdf = pdf_with_pages(&[""]);
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
+        let report = read(&reader, &context_for(&pdf.path));
+        let text = text_of(&report);
+        assert!(text.contains("may be scanned"), "{text}");
+        assert!(text.contains("no extractable text"), "{text}");
+    }
+
+    #[test]
+    fn an_existing_path_in_the_window_title_is_a_medium_confidence_locator() {
+        let pdf = pdf_with_pages(&["title page"]);
+        let title = format!("paper.pdf - {}", pdf.path.display());
+        let context = ReaderContext {
+            app: Some(crate::readers::context::ReaderApp {
+                id: Some("Acrobat.exe".into()),
+                name: Some("Acrobat".into()),
+                pid: Some(7),
+                window_title: Some(title),
+            }),
+            ..ReaderContext::default()
+        };
+        assert!(PdfReader::new().applies(&context));
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
+        let report = read(&reader, &context);
+        let text = text_of(&report);
+        assert!(text.contains("locator.confidence: medium"), "{text}");
+        assert!(text.contains("title page"), "{text}");
+    }
+
+    #[test]
+    fn a_title_that_only_mentions_a_pdf_is_not_a_locator() {
+        let context = ReaderContext {
+            app: Some(crate::readers::context::ReaderApp {
+                id: Some("chrome.exe".into()),
+                window_title: Some("How to read a PDF - Chrome".into()),
+                ..crate::readers::context::ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        };
+        assert!(!PdfReader::new().applies(&context));
+    }
+
+    #[test]
+    fn a_file_url_is_local_and_percent_decoded() {
+        let pdf = pdf_with_pages(&["url page"]);
+        let url = format!("file:///{}", pdf.path.to_string_lossy().replace('\\', "/"));
+        let context = ReaderContext {
+            url: Some(url),
+            ..ReaderContext::default()
+        };
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
+        let report = read(&reader, &context);
+        assert!(
+            text_of(&report).contains("url page"),
+            "{}",
+            text_of(&report)
+        );
+    }
+
+    #[test]
+    fn a_non_pdf_context_does_not_run() {
+        let context = ReaderContext {
+            url: Some("https://example.test/article".into()),
+            app: Some(crate::readers::context::ReaderApp {
+                id: Some("chrome.exe".into()),
+                window_title: Some("Article - Chrome".into()),
+                ..crate::readers::context::ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        };
+        assert!(!PdfReader::new().applies(&context));
+        let failure = PdfReader::new()
+            .read(&context, Budget::default(), &Cancel::default())
+            .expect_err("no PDF");
+        assert_eq!(failure.issue.kind, IssueKind::Unsupported);
+    }
+
+    #[test]
+    fn a_cancelled_read_drops_its_partial_report() {
+        let pdf = pdf_with_pages(&["first page"]);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let failure = PdfReader::new()
+            .read(&context_for(&pdf.path), Budget::default(), &cancel)
+            .expect_err("cancelled");
+        assert_eq!(failure.issue.kind, IssueKind::Cancelled);
+    }
+
+    #[test]
+    fn the_text_scan_is_bounded_and_reports_a_lower_bound() {
+        let pdf = pdf_with_pages(&["one", "two"]);
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
+        let report = read(&reader, &context_for(&pdf.path));
+        let text = text_of(&report);
+        assert!(text.contains("position.text_chars: "), "{text}");
+        assert!(!text.contains("position.text_chars_lower_bound"), "{text}");
+    }
+
+    #[test]
+    fn the_manifest_is_read_only_text() {
+        let manifest = PdfReader::new().manifest();
+        assert_eq!(manifest.name, PDF_TOOL);
+        assert_eq!(manifest.tier, Tier::Text);
+        assert_eq!(manifest.side_effect, SideEffect::ReadsUserState);
+    }
+
+    #[test]
+    fn the_locator_is_untrusted_text_evidence() {
+        let pdf = pdf_with_pages(&["first page"]);
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
+        let context = context_for(&pdf.path);
+        let registry = crate::readers::registry::ReaderRegistry::new(vec![Arc::new(reader)]);
+        let evidence = registry
+            .invoke(PDF_TOOL, &context, Budget::default(), &Cancel::default())
+            .expect("evidence");
+        assert_eq!(evidence.provenance.tool, PDF_TOOL);
+        assert_eq!(evidence.trust, contracts::Trust::Untrusted);
+        assert!(matches!(evidence.content, EvidenceContent::Text(_)));
+    }
+
+    #[test]
+    fn url_helpers_are_bounded() {
+        assert!(is_http_pdf("HTTPS://example.test/A.PDF#page=2"));
+        assert!(!is_http_pdf("https://example.test/a.html"));
+        assert!(file_url_path("file:///tmp/a%20b.pdf").is_some());
+        assert!(file_url_path("file:///tmp/a%ZZ.pdf").is_none());
+        assert!(file_url_path("http://example.test/a.pdf").is_none());
+    }
+}

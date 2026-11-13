@@ -14,11 +14,13 @@ pub use crate::media::{
 pub use crate::readers::{
     AccessMode, AccessibleTextReader, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest,
     CapabilityView, ContentCapability, ContentOrigin, DIRTY_MARKERS, Freshness, LiveHandle,
-    LiveState, LocatorKind, MAX_INLINE_CONTENT_CHARS, ManifestPlatform, OpenerCapability,
-    PlatformSupport, PositionAlignment, READER_BLOCK_SCHEMA, Reader, ReaderApp, ReaderAvailability,
-    ReaderCapture, ReaderCatalogEntry, ReaderContext, ReaderFailure, ReaderField, ReaderKind,
-    ReaderLocator, ReaderRegistry, ReaderReport, SCREEN_TEXT_TOOL, STALE_NOTE, SupportStatus,
-    capability_manifest, dirty_marker, freshness_for, read_reader_context,
+    LiveState, LocatorKind, MAX_INLINE_CONTENT_CHARS, MAX_PDF_BYTES, ManifestPlatform,
+    OpenerCapability, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES, PDF_TOOL, PageProvider,
+    PdfReader, PlatformSupport, PositionAlignment, READER_BLOCK_SCHEMA, Reader, ReaderApp,
+    ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderContext, ReaderFailure,
+    ReaderField, ReaderKind, ReaderLocator, ReaderRegistry, ReaderReport, SCREEN_TEXT_TOOL,
+    STALE_NOTE, SupportStatus, capability_manifest, dirty_marker, freshness_for,
+    read_reader_context,
 };
 pub use crate::sensors::{capture_context, capture_context_traced};
 pub use crate::ui_tree::ui_tree_evidence;

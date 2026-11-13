@@ -304,6 +304,38 @@ returns `Unsupported` there rather than scraping a player's UI; Linux is unsuppo
 sensor never plays, pauses, stops, seeks, changes volume or focuses an app, and
 `media_session_manifest()` declares `SideEffect::ReadsUserState`.
 
+## 5d. PDF reader
+
+`protocols::PdfReader` is the first concrete reader (#229). It resolves a locator in this order:
+
+1. the focused app's `document_path` when it names a `.pdf`;
+2. a `file://` PDF URL, or a public `http(s)` URL ending in `.pdf`;
+3. an existing PDF path in the window title, split on common title separators. A title that only
+   mentions "PDF" is not a path.
+
+A remote HTTP(S) PDF is returned as a URL locator and never downloaded. A missing or unreadable
+local file is still a file locator plus a `Failed` issue. A local file is parsed with `lopdf`:
+
+- page count and `Title`/`Author` metadata; a missing outline is normal and only a malformed
+  outline becomes a note;
+- at most [`PDF_OUTLINE_ENTRIES`] outline entries are counted, and a longer outline is noted;
+- only the current page is inlined, capped at [`PDF_PAGE_CHARS`] (16 KiB);
+- the full-text character count scans at most [`PDF_SCAN_PAGES`] pages and is marked
+  `text_chars_lower_bound` when the scan stopped early; whitespace-only extraction counts as no
+  text;
+- files over [`MAX_PDF_BYTES`] are not opened, and each page's decompressed stream is bounded;
+- encrypted PDFs are refused (`Unsupported`) instead of guessed at or retried with passwords;
+- an image-only page yields no text and a `Downgraded` note naming OCR as out of scope.
+
+The current page comes from an injected `PageProvider`; the Chrome CDP and WPS adapters implement
+one when they land (#227/#235). Without a provider the page is unknown: the block keeps the
+locator, page count, title/author and outline count, adds a note, and never guesses page 1. A
+provider page outside `1..=pages` is a note too. `content.position_alignment` is `cross-source`
+when a live page hint is paired with text parsed from the saved file. The reader checks
+cancellation between steps, opens only the named file, and has a read-only
+`SideEffect::ReadsUserState` manifest. Remote URLs and file parsing work on every platform; the
+live page providers are platform-specific.
+
 ## 6. Out of scope for the boundary
 
 Actual PDF/web/video/audio/document readers (#229–#233), the COM, UIA and AX adapters
@@ -311,5 +343,5 @@ Actual PDF/web/video/audio/document readers (#229–#233), the COM, UIA and AX a
 integrations are separate child issues. The boundary and manifest must not claim their
 capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
 is not a per-app adapter and does not replace any of the specific readers above. The CDP
-channel (#227) is a transport and typed probe surface, not a reader: no reader is registered
-with it yet.
+channel (#227) is a transport and typed probe surface; the PDF reader can consume it through an
+injected page provider, but the Probe does not discover or attach to a browser debug port.
