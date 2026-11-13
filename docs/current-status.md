@@ -70,8 +70,12 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   write while capture is paused or the frontmost app is denied; an unidentified frontmost app is
   denied whenever a deny list exists. The Probe port and the `fetch_into` re-home path forward
   the same policy, and the extractor derives it from the request's deny list and the latest focus
-  event. `ThemeSessionId` queries, artifact app-scoping and shared-memory zero-copy are not in
-  #207 (owner decisions, 2026-11-13); chunked base64 over loopback is the accepted transport.
+  event. Both SQLite stores now bound WAL growth (#252): after a successful write they run
+  `PRAGMA wal_checkpoint(PASSIVE)` once the `-wal` sidecar passes 4 MiB, and `checkpoint()` lets a
+  periodic caller tick the same check; an incomplete checkpoint (a reader holding a snapshot) is
+  reported and retried, and erasure keeps its `TRUNCATE` + `VACUUM`. `ThemeSessionId` queries,
+  artifact app-scoping and shared-memory zero-copy are not in #207 (owner decisions, 2026-11-13);
+  chunked base64 over loopback is the accepted transport.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
   confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
 - **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (length-prefixed JSON)

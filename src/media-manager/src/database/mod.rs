@@ -22,6 +22,11 @@ mod schema;
 
 pub(crate) use schema::Schema;
 
+/// How large the write-ahead log may grow before a passive checkpoint is due. SQLite's own
+/// auto-checkpoint is page-count based and can stall behind a long-lived reader, so the stores
+/// also check the sidecar's size after writes and on a caller tick.
+pub(crate) const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The connection state of one store. `None` means opening failed; the store then answers
 /// every operation with an `Issue`.
 #[derive(Debug)]
@@ -217,6 +222,54 @@ impl Database {
             ));
         }
         self.with_connection(f)
+    }
+
+    /// Checkpoints when the write-ahead log has grown to
+    /// [`WAL_CHECKPOINT_THRESHOLD_BYTES`]. Callers tick this after a write or on their periodic
+    /// maintenance so a long-running, write-heavy session cannot let the log grow without a
+    /// bound. The check is a sidecar metadata read, so an idle or small store does no SQLite
+    /// work.
+    pub(crate) fn checkpoint_if_due(&self) -> Vec<Issue> {
+        if !self.writable {
+            return Vec::new();
+        }
+        let wal = sidecar_path(&self.path, "-wal");
+        let size = std::fs::metadata(&wal).map_or(0, |metadata| metadata.len());
+        if size < WAL_CHECKPOINT_THRESHOLD_BYTES {
+            return Vec::new();
+        }
+        self.checkpoint_passive()
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(PASSIVE)`, which copies what it can without blocking a
+    /// reader. It never replaces the post-erasure `TRUNCATE` + `VACUUM`. An incomplete result
+    /// (a reader still holds a snapshot) is reported as an `Issue` — the log still holds the
+    /// frames — and the next write or tick retries.
+    pub(crate) fn checkpoint_passive(&self) -> Vec<Issue> {
+        if !self.writable {
+            return Vec::new();
+        }
+        let result = self.with_connection(|conn| -> Result<(), String> {
+            let (busy, log, copied): (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|error| error.to_string())?;
+            // A passive checkpoint always copies the frames no reader needs and reports the
+            // rest instead of blocking; a reader snapshot therefore shows up as fewer copied
+            // frames, not necessarily as the busy flag.
+            if busy != 0 || copied < log {
+                return Err(format!(
+                    "the passive WAL checkpoint is incomplete ({copied} of {log} frames copied, \
+                     busy {busy}); the log will be retried on the next write or tick"
+                ));
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => Vec::new(),
+            Err(issue) => vec![issue],
+        }
     }
 
     /// Checkpoints the WAL and rewrites the file so erased text does not linger in free pages.
