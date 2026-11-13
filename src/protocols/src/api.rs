@@ -5,6 +5,12 @@ pub use crate::cdp::{
     ControlledBrowser, MAX_LINKS, MAX_PAGE_TEXT_CHARS, MAX_VIEWPORT_TEXT_CHARS, MediaElement,
     MediaState, PageLink, PageSnapshot, PdfPosition, TextTrack, Viewport, cdp_manifest,
 };
+pub use crate::media::{
+    DEFAULT_TIMEOUT as MEDIA_SESSION_DEFAULT_TIMEOUT, MAX_EXTRAPOLATION, MAX_SESSION_TEXT_CHARS,
+    MAX_SESSIONS, MEDIA_SESSION_TOOL, MediaPosition, MediaPositionSource, MediaSession,
+    MediaSessions, PlaybackState, media_session_manifest, media_sessions,
+    media_sessions_with_timeout,
+};
 pub use crate::readers::{
     AccessMode, AccessibleTextReader, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest,
     CapabilityView, ContentCapability, ContentOrigin, DIRTY_MARKERS, Freshness, LiveHandle,

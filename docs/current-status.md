@@ -36,9 +36,12 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   channel is implemented (#227): a private headless browser, explicit loopback target discovery,
   bounded read-only snapshots for URL/DOM/selection/scroll/viewport, media state and the PDF
   viewer's page/total, with hard deadlines, cancellation and `MutatesShadowView`; Linux returns
-  `Unsupported`, and macOS compiles the same mechanism without a live run. The concrete
+  `Unsupported`, and macOS compiles the same mechanism without a live run. The read-only
+  media-session sensor is implemented (#228): Windows SMTC app/title/artist/album, playback
+  state, timeline and a position labelled `smtc` or `smtc-extrapolated` with its estimate
+  detail; macOS and Linux return `Unsupported` rather than scraping player UI. The concrete
   readers that consume it remain in flight (#229–#233), as do the other live adapters
-  (#228/#234–#236). Windows is the only platform with live reader evidence; macOS shares the
+  (#234–#236). Windows is the only platform with live reader evidence; macOS shares the
   same seam and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).
