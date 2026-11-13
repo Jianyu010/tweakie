@@ -403,10 +403,9 @@ mod tests {
     #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn linux_refuses_the_channel() {
-        assert_eq!(
-            ControlledBrowser::launch(BrowserOptions::default(), &Cancel::default())
-                .expect_err("Linux has no controlled browser channel"),
-            CdpError::Unsupported
-        );
+        match ControlledBrowser::launch(BrowserOptions::default(), &Cancel::default()) {
+            Ok(_) => panic!("Linux has no controlled browser channel"),
+            Err(error) => assert_eq!(error, CdpError::Unsupported),
+        }
     }
 }
