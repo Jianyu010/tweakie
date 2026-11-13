@@ -5,7 +5,7 @@
 
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use contracts::{
     FetchMediaRequest, GetCapabilitiesRequest, Issue, IssueKind, MediaId, MediaRef,
@@ -19,6 +19,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long one frame read or write may block. A Probe frozen in native code is exactly the
 /// failure the process split exists for; the fetch must degrade, not wedge its caller.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the whole fetch may take, however many chunks it needs.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// The smallest chunk worth requesting. A peer that advertises less would turn one item into
+/// millions of round trips; it is refused as unsupported instead.
+const MIN_MEDIA_CHUNK_BYTES: u32 = 16 * 1024;
 /// The largest item a fetch may reassemble. The Probe's own ephemeral budget is 256 MiB, so a
 /// larger item cannot be a legitimate fetch and must not drive unbounded allocation here.
 const MAX_MEDIA_ITEM_BYTES: u64 = 256 * 1024 * 1024;
@@ -27,11 +32,13 @@ const MAX_MEDIA_ITEM_BYTES: u64 = 256 * 1024 * 1024;
 struct LinkLimits {
     connect: Duration,
     io: Duration,
+    total: Duration,
 }
 
 const LINK_LIMITS: LinkLimits = LinkLimits {
     connect: CONNECT_TIMEOUT,
     io: IO_TIMEOUT,
+    total: FETCH_TIMEOUT,
 };
 
 /// Reads one ephemeral item by fetching consecutive chunks and reassembling them. `None` on
@@ -48,6 +55,7 @@ fn fetch_media_with(
     id: &MediaId,
     limits: LinkLimits,
 ) -> (Option<Vec<u8>>, Vec<Issue>) {
+    let started = Instant::now();
     let stream = match TcpStream::connect_timeout(&addr, limits.connect) {
         Ok(stream) => stream,
         Err(error) => {
@@ -83,6 +91,12 @@ fn fetch_media_with(
     let mut assembled = Vec::new();
     let mut total_len: Option<u64> = None;
     loop {
+        if started.elapsed() > limits.total {
+            return (
+                None,
+                vec![failed("the media fetch exceeded its overall deadline")],
+            );
+        }
         let offset = assembled.len() as u64;
         let request_id = format!("fetch-{offset}");
         let request = ProbeMessage::FetchMedia(FetchMediaRequest {
@@ -250,6 +264,12 @@ fn negotiate(writer: &Arc<Mutex<TcpStream>>, reader: &mut TcpStream) -> Result<u
         return Err(vec![Issue::new(
             IssueKind::Unsupported,
             "the Probe does not serve media fetch",
+        )]);
+    }
+    if advertised.max_media_chunk_bytes < MIN_MEDIA_CHUNK_BYTES {
+        return Err(vec![Issue::new(
+            IssueKind::Unsupported,
+            "the Probe advertises a media chunk size too small to fetch",
         )]);
     }
     Ok(advertised.max_media_chunk_bytes.min(MAX_MEDIA_CHUNK_BYTES))
@@ -452,12 +472,13 @@ mod tests {
     #[test]
     fn a_chunked_fetch_reassembles_and_re_homes_into_memory() {
         let probe = FakeProbe::new();
-        let payload: Vec<u8> = (0..50).map(|byte| byte as u8).collect();
+        // Three chunks at the 16 KiB floor.
+        let payload: Vec<u8> = (0..40_000).map(|byte| byte as u8).collect();
         probe.store("remote-42", &payload);
-        let addr = serve(probe.clone(), "secret", 7);
+        let addr = serve(probe.clone(), "secret", MIN_MEDIA_CHUNK_BYTES);
         let dir = temp_base();
         let manager = Arc::new(Mutex::new(
-            MediaManager::new(&dir).with_ephemeral_budget(1024),
+            MediaManager::new(&dir).with_ephemeral_budget(128 * 1024),
         ));
 
         let (stored, issues) = fetch_into(
@@ -492,7 +513,7 @@ mod tests {
     fn a_wrong_token_fetches_nothing_and_stores_nothing() {
         let probe = FakeProbe::new();
         probe.store("m-1", b"pixels");
-        let addr = serve(probe.clone(), "secret", 1024);
+        let addr = serve(probe.clone(), "secret", MIN_MEDIA_CHUNK_BYTES);
         let dir = temp_base();
         let manager = Arc::new(Mutex::new(MediaManager::new(&dir)));
 
@@ -573,6 +594,7 @@ mod tests {
             LinkLimits {
                 connect: Duration::from_millis(500),
                 io: Duration::from_millis(100),
+                total: Duration::from_secs(5),
             },
         );
         assert!(bytes.is_none());
@@ -606,7 +628,7 @@ mod tests {
                     max_video_duration_secs: 0,
                     max_screenshot_age_mins: 0,
                     media_fetch: true,
-                    max_media_chunk_bytes: 1024,
+                    max_media_chunk_bytes: MIN_MEDIA_CHUNK_BYTES,
                     issues: vec![],
                 }),
             )
@@ -639,9 +661,54 @@ mod tests {
     }
 
     #[test]
+    fn a_tiny_advertised_chunk_size_is_refused_without_a_fetch_request() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (requested, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = stream.try_clone().unwrap();
+            let writer = Arc::new(Mutex::new(stream));
+            let Ok(Some(ProbeMessage::GetCapabilities(request))) = read_frame(&mut reader) else {
+                return;
+            };
+            write_frame(
+                &writer,
+                &ProbeMessage::Capabilities(Capabilities {
+                    request_id: request.request_id,
+                    protocol_version: PROTOCOL_VERSION,
+                    captures: vec![],
+                    max_video_duration_secs: 0,
+                    max_screenshot_age_mins: 0,
+                    media_fetch: true,
+                    max_media_chunk_bytes: MIN_MEDIA_CHUNK_BYTES - 1,
+                    issues: vec![],
+                }),
+            )
+            .unwrap();
+            // Anything after negotiation is a violation of the advertised floor.
+            let _ = requested.send(read_frame(&mut reader).ok().flatten().is_some());
+        });
+
+        let (bytes, issues) = fetch_media(addr, "token", &"m-1".to_owned());
+        assert!(bytes.is_none());
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Unsupported),
+            "{issues:?}"
+        );
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(1)),
+            Ok(false),
+            "the client sent no byte-range request"
+        );
+    }
+
+    #[test]
     fn an_expired_item_reports_expired_and_stores_nothing() {
         let probe = FakeProbe::new();
-        let addr = serve(probe.clone(), "secret", 1024);
+        let addr = serve(probe.clone(), "secret", MIN_MEDIA_CHUNK_BYTES);
         let dir = temp_base();
         let manager = Arc::new(Mutex::new(MediaManager::new(&dir)));
 

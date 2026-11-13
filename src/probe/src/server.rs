@@ -405,14 +405,19 @@ impl<S: ProbeService> ProbeDaemon<S> {
 
     /// Enables `FetchMedia` with a per-launch bearer token. The launcher generates the token and
     /// delivers it out of band (an environment variable, not argv, so it does not appear in the
-    /// process list); the daemon never logs it. `max_chunk_bytes` is clamped to
-    /// [`MAX_MEDIA_CHUNK_BYTES`].
+    /// process list); the daemon never logs it. `max_chunk_bytes` is capped at
+    /// [`MAX_MEDIA_CHUNK_BYTES`], and zero means that cap rather than a one-byte chunk.
     pub fn with_media_fetch(mut self, token: impl Into<String>, max_chunk_bytes: u32) -> Self {
         let token = token.into();
         if !token.is_empty() {
+            let max_chunk_bytes = if max_chunk_bytes == 0 {
+                MAX_MEDIA_CHUNK_BYTES
+            } else {
+                max_chunk_bytes.min(MAX_MEDIA_CHUNK_BYTES)
+            };
             self.media_fetch = Some(MediaFetch {
                 token,
-                max_chunk_bytes: max_chunk_bytes.clamp(1, MAX_MEDIA_CHUNK_BYTES),
+                max_chunk_bytes,
             });
         }
         self
@@ -1338,6 +1343,28 @@ mod tests {
             "{:?}",
             chunk.issues
         );
+    }
+
+    #[test]
+    fn a_zero_chunk_setting_means_the_configured_cap_not_one_byte() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        let daemon = Arc::new(
+            ProbeDaemon::new(service, DebounceRules::default()).with_media_fetch("secret", 0),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || daemon.run(listener));
+
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::GetCapabilities(GetCapabilitiesRequest {
+            request_id: "c".into(),
+            protocol_version: contracts::PROTOCOL_VERSION,
+        }));
+        let ProbeMessage::Capabilities(capabilities) = client.recv() else {
+            panic!("expected Capabilities");
+        };
+        assert!(capabilities.media_fetch);
+        assert_eq!(capabilities.max_media_chunk_bytes, MAX_MEDIA_CHUNK_BYTES);
     }
 
     #[test]
