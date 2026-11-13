@@ -729,7 +729,20 @@ impl Walk<'_> {
         let count = unsafe { children.Length() }.unwrap_or(0);
         let scan = children_to_scan(count, remaining);
         // Children beyond the allowance were not examined, whatever their visibility.
-        count > scan || (0..scan).any(|index| self.child_visible(&children, index))
+        if count > scan {
+            return true;
+        }
+        // Each provider call can be slow; stop at the walk deadline like the child loop does,
+        // and report the uncertainty as a cut rather than overrun the request timeout.
+        for index in 0..scan {
+            if Instant::now() >= self.deadline {
+                return true;
+            }
+            if self.child_visible(&children, index) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether one direct child would be emitted by the walk. A child that cannot be read or
