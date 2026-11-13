@@ -1,6 +1,6 @@
 # ADR-0007: An embedded SQLite store for MediaManager history and metadata
 
-- Status: Proposed
+- Status: Accepted (2026-11-13 by the repository owner, recorded in #207)
 - Date: 2026-11-11
 
 ## Context

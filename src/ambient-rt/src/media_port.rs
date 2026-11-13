@@ -9,7 +9,7 @@ use contracts::{
     Issue, IssueKind, LeaseId, MediaId, MediaKind, MediaLocation, MediaRef, TtlPolicy,
 };
 use media_manager::api::{EphemeralEviction, EphemeralPriority, EphemeralPutOptions, MediaManager};
-use probe::api::{MediaPort, MediaPriority, MediaPutPolicy, MediaRead};
+use probe::api::{CapturePolicy, MediaPort, MediaPriority, MediaPutPolicy, MediaRead};
 
 /// The shared media manager as the Probe's media port. The caller configures the manager's
 /// budget and base before wrapping it; the port can only add items, never choose the budget.
@@ -36,6 +36,7 @@ impl MediaPort for MediaManagerPort {
         kind: MediaKind,
         bytes: &[u8],
         ttl: Duration,
+        capture: &CapturePolicy<'_>,
     ) -> (MediaRef, Vec<Issue>) {
         // The historical method has no clock of its own; the store and the TTL share this one.
         let now = SystemTime::now();
@@ -44,10 +45,15 @@ impl MediaPort for MediaManagerPort {
             duration: ttl,
         };
         let mut manager = self.lock();
+        // Refuse before the sweep and the put, so a paused or denied capture has no side effect.
+        if let Some(issue) = manager.capture_refusal(capture, &format!("ephemeral {kind:?} media"))
+        {
+            return (refused(kind, now), vec![issue]);
+        }
         // Sweep like the old in-memory store did, but only the memory half: this path must never
         // open the artifact database or touch `base/media`.
         manager.gc_ephemeral(now);
-        let (media, issues) = manager.put_ephemeral(kind, bytes, ttl, None);
+        let (media, issues) = manager.put_ephemeral(kind, bytes, ttl, None, capture);
         (media.unwrap_or_else(|| refused(kind, now)), issues)
     }
 
@@ -58,6 +64,7 @@ impl MediaPort for MediaManagerPort {
         ttl: Duration,
         now: SystemTime,
         policy: MediaPutPolicy,
+        capture: &CapturePolicy<'_>,
     ) -> (MediaRef, Vec<Issue>) {
         let ttl = TtlPolicy {
             created_at: now,
@@ -66,6 +73,11 @@ impl MediaPort for MediaManagerPort {
         // One lock scope for the sweep and the put, so concurrent captures cannot interleave
         // them. The policy opts into budget eviction; the budget itself stays with the manager.
         let mut manager = self.lock();
+        // Refuse before the sweep and the put, so a paused or denied capture has no side effect.
+        if let Some(issue) = manager.capture_refusal(capture, &format!("ephemeral {kind:?} media"))
+        {
+            return (refused(kind, now), vec![issue]);
+        }
         manager.gc_ephemeral(now);
         let report = manager.put_ephemeral_with(
             kind,
@@ -82,6 +94,7 @@ impl MediaPort for MediaManagerPort {
                     MediaPriority::Pinned => EphemeralPriority::Pinned,
                 },
             },
+            capture,
         );
         let mut issues = report.issues;
         issues.extend(report.evicted.iter().map(|id| {
@@ -217,13 +230,21 @@ mod tests {
         let manager = manager_with(&dir, 10);
         let port = media_port(manager.clone());
 
-        let (first, issues) =
-            port.put_ephemeral(MediaKind::Screenshot, &[1; 10], Duration::from_secs(60));
+        let (first, issues) = port.put_ephemeral(
+            MediaKind::Screenshot,
+            &[1; 10],
+            Duration::from_secs(60),
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         assert!(!first.id.is_empty());
 
-        let (refused, issues) =
-            port.put_ephemeral(MediaKind::Screenshot, &[2; 1], Duration::from_secs(60));
+        let (refused, issues) = port.put_ephemeral(
+            MediaKind::Screenshot,
+            &[2; 1],
+            Duration::from_secs(60),
+            &CapturePolicy::default(),
+        );
         assert!(refused.id.is_empty(), "a refused put returns an empty id");
         assert!(refused.ttl.is_none());
         assert_eq!(refused.size_bytes, 0);
@@ -239,6 +260,56 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_or_denied_capture_is_refused_before_the_sweep_and_the_put() {
+        let dir = temp_base("privacy-gate");
+        let manager = manager_with(&dir, 128);
+        let port = media_port(manager.clone());
+        let (first, _) = port.put_ephemeral(
+            MediaKind::Screenshot,
+            &[1; 10],
+            Duration::from_secs(60),
+            &CapturePolicy::default(),
+        );
+        assert!(stored(&manager, &first.id));
+        let denied = ["BankApp".to_owned()];
+
+        for policy in [
+            CapturePolicy {
+                paused: true,
+                ..CapturePolicy::default()
+            },
+            CapturePolicy {
+                denied_apps: &denied,
+                frontmost_app: Some("BankApp"),
+                ..CapturePolicy::default()
+            },
+            CapturePolicy {
+                denied_apps: &denied,
+                frontmost_app: None,
+                ..CapturePolicy::default()
+            },
+        ] {
+            let (refused, issues) = port.put_ephemeral_with(
+                MediaKind::Screenshot,
+                &[2; 10],
+                Duration::from_secs(60),
+                T0,
+                MediaPutPolicy::default(),
+                &policy,
+            );
+            assert!(refused.id.is_empty());
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+        }
+
+        assert!(
+            stored(&manager, &first.id),
+            "a refused put has no side effect on the store"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn an_expired_item_is_swept_on_the_next_put() {
         let dir = temp_base("expiry");
         let manager = manager_with(&dir, 1_000);
@@ -250,6 +321,7 @@ mod tests {
             Duration::ZERO,
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
         let (second, issues) = port.put_ephemeral_with(
             MediaKind::Frame,
@@ -257,6 +329,7 @@ mod tests {
             Duration::from_secs(60),
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
 
         assert!(!first.id.is_empty() && !second.id.is_empty());
@@ -284,6 +357,7 @@ mod tests {
                     display: Some(1),
                     priority: MediaPriority::Normal,
                 },
+                &CapturePolicy::default(),
             )
             .0;
         let inactive = port
@@ -296,6 +370,7 @@ mod tests {
                     display: Some(2),
                     priority: MediaPriority::InactiveDisplay,
                 },
+                &CapturePolicy::default(),
             )
             .0;
 
@@ -308,6 +383,7 @@ mod tests {
                 display: Some(3),
                 priority: MediaPriority::Normal,
             },
+            &CapturePolicy::default(),
         );
 
         assert!(!normal.id.is_empty() && !inactive.id.is_empty());
@@ -341,6 +417,7 @@ mod tests {
                 display: Some(1),
                 priority: MediaPriority::Pinned,
             },
+            &CapturePolicy::default(),
         );
 
         let (refused, issues) = port.put_ephemeral_with(
@@ -352,6 +429,7 @@ mod tests {
                 display: Some(2),
                 priority: MediaPriority::Normal,
             },
+            &CapturePolicy::default(),
         );
 
         assert!(refused.id.is_empty(), "nothing reclaimable was left");
@@ -380,6 +458,7 @@ mod tests {
             Duration::from_secs(60),
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
         // Force an expired sweep too: the sweep must stay in memory.
         port.put_ephemeral_with(
@@ -388,6 +467,7 @@ mod tests {
             Duration::ZERO,
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
 
         assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
@@ -410,6 +490,7 @@ mod tests {
             Duration::from_secs(60),
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
 
         let (range, issues) = port.read_ephemeral(&media.id, 2, 3, T0);
@@ -443,6 +524,7 @@ mod tests {
             Duration::from_secs(60),
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
         let (lease, issues) = port.lease_ephemeral(&first.id, T0, Duration::from_secs(60));
         assert!(issues.is_empty(), "{issues:?}");
@@ -454,6 +536,7 @@ mod tests {
             Duration::from_secs(60),
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
         assert!(refused.id.is_empty(), "the leased item was not evicted");
         assert!(
@@ -470,6 +553,7 @@ mod tests {
             Duration::from_secs(60),
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
         assert!(!second.id.is_empty());
         assert!(!stored(&manager, &first.id), "released, then reclaimed");
@@ -492,6 +576,7 @@ mod tests {
             Duration::from_secs(60),
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
         port.put_ephemeral_with(
             MediaKind::Frame,
@@ -499,6 +584,7 @@ mod tests {
             Duration::ZERO,
             T0,
             MediaPutPolicy::default(),
+            &CapturePolicy::default(),
         );
 
         let entries: Vec<_> = std::fs::read_dir(base_of(&manager))

@@ -1,6 +1,6 @@
 # Current status
 
-Updated 2026-11-12. This page is mutable current guidance, not a history log.
+Updated 2026-11-13. This page is mutable current guidance, not a history log.
 
 ## What is accepted and built on `main` today
 
@@ -43,8 +43,9 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).
 - **Stream 3 (#207, #193)**: `media-manager` unified storage — SQLite WAL history and metadata
-  landed ([ADR-0007](adr/0007-media-manager-sqlite-store.md), `Proposed`) with FTS5 search,
-  verified legacy import, and erasure; memory ring (`LeaseId`/TTL) and blob files landed in #193.
+  landed and accepted ([ADR-0007](adr/0007-media-manager-sqlite-store.md), owner-accepted
+  2026-11-13) with FTS5 search, verified legacy import, and erasure; memory ring (`LeaseId`/TTL)
+  and blob files landed in #193.
   The content-addressed artifact store landed: SHA-256 objects with atomic writes and dedup,
   a `media.sqlite3` v2 artifact index, and `gc` reconciliation/legacy import (#220). An opt-in
   ephemeral budget eviction landed (`put_ephemeral_with`: expired, inactive-display frames,
@@ -63,7 +64,14 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   through a `MediaManager`-backed port with a 256 MiB budget, and the desktop app constructs
   its own `MediaManager`. Concurrent evicting puts, `gc_ephemeral` sweeps and lease churn are
   stress-tested: the byte counter, order index and leases stay consistent and no file appears
-  (#245).
+  (#245). The privacy gate now reaches every media write entry point (#250): `put_ephemeral`,
+  `put_ephemeral_with` and `put_artifact` require the caller's `CapturePolicy` and refuse with
+  `PermissionDenied` before any budget check, sweep, database open, directory creation or object
+  write while capture is paused or the frontmost app is denied; an unidentified frontmost app is
+  denied whenever a deny list exists. The Probe port and the `fetch_into` re-home path forward
+  the same policy, and the extractor derives it from the request's deny list and the latest focus
+  event. `ThemeSessionId` queries, artifact app-scoping and shared-memory zero-copy are not in
+  #207 (owner decisions, 2026-11-13); chunked base64 over loopback is the accepted transport.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
   confirmation tickets, audit log; [ADR-0004](adr/0004-agents-act-only-through-tweakie.md) remains `Proposed`).
 - **Stream 5 (#209, #194)**: Isolated `probe` subsystem over loopback TCP (length-prefixed JSON)

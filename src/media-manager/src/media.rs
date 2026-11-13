@@ -26,8 +26,9 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_EPHEMERAL_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The caller's capture rules, passed in so the manager applies no policy of its own: when
-/// capture is paused (Secure Input, lock) or the frontmost app is denied, sensitive records are
-/// dropped with an `Issue` noting why — a privacy gate that degrades, never fails.
+/// capture is paused (Secure Input, lock) or the frontmost app is denied, sensitive records,
+/// ephemeral media and artifacts are refused with an `Issue` noting why — a privacy gate that
+/// degrades, never fails.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CapturePolicy<'a> {
     /// The Recorder is paused (Secure Input, lock): nothing sensitive is written.
@@ -397,15 +398,27 @@ impl MediaManager {
         &self.artifact_root
     }
 
+    /// The issue a media write would receive under `policy`, computed without touching the store.
+    /// A caller that must not even sweep or lock before admission (for example a port adapter
+    /// that sweeps before every put) checks this first; every write method checks it again.
+    pub fn capture_refusal(&self, policy: &CapturePolicy<'_>, subject: &str) -> Option<Issue> {
+        capture_refusal_issue(policy, subject)
+    }
+
     /// Stores bytes strictly in memory with a TTL; they are never written to disk. A put that
     /// would pass the ephemeral budget is refused with `OverBudget` — a leased item is never
     /// evicted to make room. [`Self::put_ephemeral_with`] opts into budget eviction explicitly.
+    ///
+    /// The privacy gate is applied first: a paused capture or a denied frontmost app refuses the
+    /// put with `PermissionDenied`, stores nothing and creates no file. Every ephemeral media
+    /// kind is sensitive.
     pub fn put_ephemeral(
         &mut self,
         kind: MediaKind,
         bytes: &[u8],
         ttl: TtlPolicy,
         budget_bytes: Option<u64>,
+        policy: &CapturePolicy<'_>,
     ) -> (Option<MediaRef>, Vec<Issue>) {
         let report = self.put_ephemeral_with(
             kind,
@@ -416,6 +429,7 @@ impl MediaManager {
                 budget_bytes,
                 ..EphemeralPutOptions::default()
             },
+            policy,
         );
         (report.media, report.issues)
     }
@@ -426,6 +440,9 @@ impl MediaManager {
     /// frame (unless the newcomer belongs to that display). If the newcomer still cannot fit,
     /// the put is refused and **nothing** is evicted. `now` is the clock used for TTL expiry
     /// and lease liveness; pass the same clock to `gc`. Ephemeral bytes never reach disk.
+    ///
+    /// The privacy gate runs before the budget check or any eviction: a paused capture or a
+    /// denied frontmost app refuses the put with `PermissionDenied` and stores nothing.
     pub fn put_ephemeral_with(
         &mut self,
         kind: MediaKind,
@@ -433,10 +450,15 @@ impl MediaManager {
         ttl: TtlPolicy,
         now: SystemTime,
         options: EphemeralPutOptions,
+        policy: &CapturePolicy<'_>,
     ) -> EphemeralPutReport {
+        let mut report = EphemeralPutReport::default();
+        if let Some(issue) = self.capture_refusal(policy, &format!("ephemeral {kind:?} media")) {
+            report.issues.push(issue);
+            return report;
+        }
         let budget = options.budget_bytes.unwrap_or(self.ephemeral_budget_bytes);
         let newcomer = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let mut report = EphemeralPutReport::default();
         if newcomer > budget {
             report.issues.push(if options.eviction == EphemeralEviction::Refuse {
                 // Refuse keeps its historical message for every over-budget put.
@@ -610,13 +632,20 @@ impl MediaManager {
     /// its descriptor under `file_name`: identical bytes are stored once, while the logical
     /// name stays unique and exact. A file name that is not one safe path segment is refused;
     /// so is a name already recorded, even after a restart.
+    ///
+    /// The privacy gate runs before any directory, database or object write: a paused capture or
+    /// a denied frontmost app refuses the artifact with `PermissionDenied` and writes nothing.
     pub fn put_artifact(
         &mut self,
         file_name: &str,
         bytes: &[u8],
         media_type: &str,
         now: SystemTime,
+        policy: &CapturePolicy<'_>,
     ) -> (Option<ArtifactDescriptor>, Vec<Issue>) {
+        if let Some(issue) = self.capture_refusal(policy, &format!("artifact {file_name:?}")) {
+            return (None, vec![issue]);
+        }
         if !is_safe_file_name(file_name) {
             return (
                 None,
@@ -2005,6 +2034,28 @@ fn frontmost_is_denied(policy: &CapturePolicy<'_>) -> bool {
     }
 }
 
+/// The privacy refusal every media write entry point shares: a paused capture or a denied
+/// frontmost app refuses the write, stores nothing and creates no file. `subject` names what
+/// would have been stored, for the issue the caller receives.
+fn capture_refusal_issue(policy: &CapturePolicy<'_>, subject: &str) -> Option<Issue> {
+    if policy.paused {
+        return Some(Issue::new(
+            IssueKind::PermissionDenied,
+            format!("capture is paused; {subject} not stored"),
+        ));
+    }
+    if frontmost_is_denied(policy) {
+        return Some(Issue::new(
+            IssueKind::PermissionDenied,
+            format!(
+                "frontmost app {:?} is on the deny list; {subject} not stored",
+                policy.frontmost_app.unwrap_or_default()
+            ),
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -2109,6 +2160,7 @@ mod tests {
             b"fake pixels",
             ttl(T0, 30),
             Some(1_000_000),
+            &CapturePolicy::default(),
         );
 
         assert!(issues.is_empty());
@@ -2154,20 +2206,188 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_capture_refuses_ephemeral_puts_without_storing_or_writing_anything() {
+        let (mut manager, dir) = open();
+        let policy = CapturePolicy {
+            paused: true,
+            ..CapturePolicy::default()
+        };
+
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            b"secret pixels",
+            ttl(T0, 30),
+            Some(1_000_000),
+            &policy,
+        );
+
+        assert!(media.is_none(), "a refused put has no handle");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "a refused ephemeral put creates no file or database"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_denied_frontmost_app_refuses_ephemeral_puts() {
+        let (mut manager, dir) = open();
+        let denied = ["BankApp".to_owned()];
+        let policy = CapturePolicy {
+            denied_apps: &denied,
+            frontmost_app: Some("BankApp"),
+            ..CapturePolicy::default()
+        };
+
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            b"secret pixels",
+            ttl(T0, 30),
+            Some(1_000_000),
+            &policy,
+        );
+
+        assert!(media.is_none());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_unidentified_frontmost_app_fails_closed_for_ephemeral_puts() {
+        let (mut manager, dir) = open();
+        let denied = ["BankApp".to_owned()];
+        let policy = CapturePolicy {
+            denied_apps: &denied,
+            frontmost_app: None,
+            ..CapturePolicy::default()
+        };
+
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            b"secret pixels",
+            ttl(T0, 30),
+            Some(1_000_000),
+            &policy,
+        );
+
+        assert!(
+            media.is_none(),
+            "an unknown app is denied whenever a deny list exists"
+        );
+        assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_allowing_policy_still_stores_ephemeral_bytes() {
+        let (mut manager, dir) = open();
+        let denied = ["BankApp".to_owned()];
+        let policy = CapturePolicy {
+            denied_apps: &denied,
+            frontmost_app: Some("IDE"),
+            ..CapturePolicy::default()
+        };
+
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::Screenshot,
+            b"allowed pixels",
+            ttl(T0, 30),
+            Some(1_000_000),
+            &policy,
+        );
+
+        assert!(issues.is_empty(), "{issues:?}");
+        let media = media.expect("allowed");
+        assert_eq!(
+            manager.get_ephemeral(&media.id).expect("held"),
+            b"allowed pixels"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_paused_or_denied_capture_refuses_artifacts_before_writing_anything() {
+        let (mut manager, dir) = open();
+        let denied = ["BankApp".to_owned()];
+        for policy in [
+            CapturePolicy {
+                paused: true,
+                ..CapturePolicy::default()
+            },
+            CapturePolicy {
+                denied_apps: &denied,
+                frontmost_app: Some("BankApp"),
+                ..CapturePolicy::default()
+            },
+            CapturePolicy {
+                denied_apps: &denied,
+                frontmost_app: None,
+                ..CapturePolicy::default()
+            },
+        ] {
+            let (artifact, issues) =
+                manager.put_artifact("clip.png", b"png bytes", "image/png", T0, &policy);
+            assert!(artifact.is_none());
+            assert_eq!(issues.len(), 1);
+            assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+            assert!(
+                !manager.artifact_root().exists(),
+                "a refused artifact creates no directory"
+            );
+        }
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "no database or file was created by any refused artifact"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_allowing_policy_still_writes_artifacts() {
+        let (mut manager, dir) = open();
+        let denied = ["BankApp".to_owned()];
+        let policy = CapturePolicy {
+            denied_apps: &denied,
+            frontmost_app: Some("IDE"),
+            ..CapturePolicy::default()
+        };
+
+        let (artifact, issues) =
+            manager.put_artifact("clip.png", b"png bytes", "image/png", T0, &policy);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(artifact.is_some(), "an allowed artifact is written");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn an_over_budget_put_returns_an_issue_and_evicts_nothing() {
         let (mut manager, dir) = open();
         let budget = Some(10);
 
-        let (first, issues) =
-            manager.put_ephemeral(MediaKind::Frame, b"12345", ttl(T0, 30), budget);
+        let (first, issues) = manager.put_ephemeral(
+            MediaKind::Frame,
+            b"12345",
+            ttl(T0, 30),
+            budget,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty());
         let first = first.unwrap();
         let (lease, issues) = manager.acquire(&first.id, T0, Duration::from_secs(60));
         assert!(issues.is_empty());
         let lease = lease.unwrap();
 
-        let (refused, issues) =
-            manager.put_ephemeral(MediaKind::Frame, b"6789012", ttl(T0, 30), budget);
+        let (refused, issues) = manager.put_ephemeral(
+            MediaKind::Frame,
+            b"6789012",
+            ttl(T0, 30),
+            budget,
+            &CapturePolicy::default(),
+        );
         assert!(refused.is_none());
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].kind, IssueKind::OverBudget);
@@ -2194,7 +2414,14 @@ mod tests {
     fn an_evicting_put_reclaims_expired_items_before_inactive_ones() {
         let (mut manager, dir) = open();
         let expired = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaa", ttl(T0, 1), T0, evicting(10))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaa",
+                ttl(T0, 1),
+                T0,
+                evicting(10),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let inactive = manager
@@ -2208,6 +2435,7 @@ mod tests {
                     priority: EphemeralPriority::InactiveDisplay,
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2221,6 +2449,7 @@ mod tests {
                 display: Some(1),
                 ..evicting(10)
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.issues.is_empty());
@@ -2242,11 +2471,25 @@ mod tests {
             ..evicting(12)
         };
         let older_inactive = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaa", ttl(T0, 30), T0, inactive())
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaa",
+                ttl(T0, 30),
+                T0,
+                inactive(),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let newest_inactive = manager
-            .put_ephemeral_with(MediaKind::Frame, b"bbbb", ttl(T0, 30), T0, inactive())
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbbb",
+                ttl(T0, 30),
+                T0,
+                inactive(),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let active = manager
@@ -2259,6 +2502,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(12)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2272,6 +2516,7 @@ mod tests {
                 display: Some(1),
                 ..evicting(12)
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.issues.is_empty());
@@ -2291,20 +2536,47 @@ mod tests {
     fn an_evicting_put_evicts_oldest_first_and_reports_the_order() {
         let (mut manager, dir) = open();
         let first = manager
-            .put_ephemeral_with(MediaKind::Frame, b"1111", ttl(T0, 30), T0, evicting(16))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"1111",
+                ttl(T0, 30),
+                T0,
+                evicting(16),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let second = manager
-            .put_ephemeral_with(MediaKind::Frame, b"2222", ttl(T0, 30), T0, evicting(16))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"2222",
+                ttl(T0, 30),
+                T0,
+                evicting(16),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let third = manager
-            .put_ephemeral_with(MediaKind::Frame, b"3333", ttl(T0, 30), T0, evicting(16))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"3333",
+                ttl(T0, 30),
+                T0,
+                evicting(16),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
 
-        let report =
-            manager.put_ephemeral_with(MediaKind::Frame, &[0u8; 16], ttl(T0, 30), T0, evicting(16));
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            &[0u8; 16],
+            ttl(T0, 30),
+            T0,
+            evicting(16),
+            &CapturePolicy::default(),
+        );
 
         assert!(report.issues.is_empty());
         assert_eq!(report.evicted, vec![first.id, second.id, third.id]);
@@ -2316,19 +2588,39 @@ mod tests {
     fn a_live_lease_is_never_evicted_by_a_put() {
         let (mut manager, dir) = open();
         let leased = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaaaa", ttl(T0, 30), T0, evicting(12))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaaaa",
+                ttl(T0, 30),
+                T0,
+                evicting(12),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let unleased = manager
-            .put_ephemeral_with(MediaKind::Frame, b"bbbbb", ttl(T0, 30), T0, evicting(12))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbbbb",
+                ttl(T0, 30),
+                T0,
+                evicting(12),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let (lease, issues) = manager.acquire(&leased.id, T0, Duration::from_secs(60));
         assert!(issues.is_empty());
         let lease = lease.unwrap();
 
-        let report =
-            manager.put_ephemeral_with(MediaKind::Frame, b"cccccc", ttl(T0, 30), T0, evicting(12));
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"cccccc",
+            ttl(T0, 30),
+            T0,
+            evicting(12),
+            &CapturePolicy::default(),
+        );
 
         assert!(report.issues.is_empty());
         assert_eq!(report.evicted, vec![unleased.id]);
@@ -2339,15 +2631,28 @@ mod tests {
         // With only the leased item left, the put is refused instead of evicting it.
         let (mut manager, dir) = open();
         let leased = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaaaa", ttl(T0, 30), T0, evicting(10))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaaaa",
+                ttl(T0, 30),
+                T0,
+                evicting(10),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let (lease, issues) = manager.acquire(&leased.id, T0, Duration::from_secs(60));
         assert!(issues.is_empty());
         let lease = lease.unwrap();
 
-        let report =
-            manager.put_ephemeral_with(MediaKind::Frame, b"bbbbbb", ttl(T0, 30), T0, evicting(10));
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"bbbbbb",
+            ttl(T0, 30),
+            T0,
+            evicting(10),
+            &CapturePolicy::default(),
+        );
 
         assert!(report.media.is_none());
         assert!(report.evicted.is_empty());
@@ -2361,7 +2666,14 @@ mod tests {
     fn an_expired_lease_no_longer_pins_an_item_from_put_eviction() {
         let (mut manager, dir) = open();
         let media = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaaaa", ttl(T0, 30), T0, evicting(10))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaaaa",
+                ttl(T0, 30),
+                T0,
+                evicting(10),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let (lease, issues) = manager.acquire(&media.id, T0, Duration::from_secs(5));
@@ -2373,6 +2685,7 @@ mod tests {
             ttl(T0, 30),
             T0 + Duration::from_secs(10),
             evicting(10),
+            &CapturePolicy::default(),
         );
 
         assert!(report.issues.is_empty());
@@ -2395,6 +2708,7 @@ mod tests {
                     priority: EphemeralPriority::Pinned,
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2408,6 +2722,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2421,6 +2736,7 @@ mod tests {
                 display: Some(1),
                 ..evicting(10)
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.issues.is_empty());
@@ -2447,6 +2763,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2460,6 +2777,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2473,6 +2791,7 @@ mod tests {
                 display: Some(2),
                 ..evicting(10)
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.issues.is_empty());
@@ -2495,6 +2814,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2508,6 +2828,7 @@ mod tests {
                 display: Some(2),
                 ..evicting(10)
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.media.is_none());
@@ -2530,6 +2851,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2545,6 +2867,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2558,6 +2881,7 @@ mod tests {
                 display: Some(2),
                 ..evicting(10)
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.issues.is_empty());
@@ -2582,6 +2906,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2595,6 +2920,7 @@ mod tests {
                 display: Some(1),
                 ..evicting(10)
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.issues.is_empty());
@@ -2607,12 +2933,25 @@ mod tests {
     fn an_oversized_item_is_refused_without_evicting_anything() {
         let (mut manager, dir) = open();
         let kept = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaaa", ttl(T0, 30), T0, evicting(10))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaaa",
+                ttl(T0, 30),
+                T0,
+                evicting(10),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
 
-        let report =
-            manager.put_ephemeral_with(MediaKind::Frame, &[0u8; 11], ttl(T0, 30), T0, evicting(10));
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            &[0u8; 11],
+            ttl(T0, 30),
+            T0,
+            evicting(10),
+            &CapturePolicy::default(),
+        );
 
         assert!(report.media.is_none());
         assert!(report.evicted.is_empty());
@@ -2634,6 +2973,7 @@ mod tests {
                     display: Some(1),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2647,6 +2987,7 @@ mod tests {
                     display: Some(2),
                     ..evicting(10)
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2660,6 +3001,7 @@ mod tests {
                 display: Some(3),
                 ..evicting(10)
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.media.is_none());
@@ -2674,7 +3016,14 @@ mod tests {
     fn the_refuse_policy_evicts_nothing_and_keeps_the_historical_issue() {
         let (mut manager, dir) = open();
         let kept = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaaa", ttl(T0, 30), T0, evicting(10))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaaa",
+                ttl(T0, 30),
+                T0,
+                evicting(10),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
 
@@ -2687,6 +3036,7 @@ mod tests {
                 budget_bytes: Some(10),
                 ..EphemeralPutOptions::default()
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.media.is_none());
@@ -2700,16 +3050,36 @@ mod tests {
     fn a_put_eviction_leaves_gc_consistent() {
         let (mut manager, dir) = open();
         let first = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaaa", ttl(T0, 30), T0, evicting(10))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaaa",
+                ttl(T0, 30),
+                T0,
+                evicting(10),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         let second = manager
-            .put_ephemeral_with(MediaKind::Frame, b"bbbb", ttl(T0, 30), T0, evicting(10))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbbb",
+                ttl(T0, 30),
+                T0,
+                evicting(10),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
 
-        let report =
-            manager.put_ephemeral_with(MediaKind::Frame, b"ccccc", ttl(T0, 30), T0, evicting(10));
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"ccccc",
+            ttl(T0, 30),
+            T0,
+            evicting(10),
+            &CapturePolicy::default(),
+        );
         assert_eq!(report.evicted, vec![first.id.clone()]);
         assert!(manager.get_ephemeral(&first.id).is_none());
         let third = report.media.unwrap();
@@ -2725,16 +3095,36 @@ mod tests {
     fn evicting_puts_and_gc_never_create_a_file() {
         let (mut manager, dir) = open();
         let evicted = manager
-            .put_ephemeral_with(MediaKind::Frame, b"aaaa", ttl(T0, 30), T0, evicting(8))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"aaaa",
+                ttl(T0, 30),
+                T0,
+                evicting(8),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
         manager
-            .put_ephemeral_with(MediaKind::Frame, b"bbbb", ttl(T0, 30), T0, evicting(8))
+            .put_ephemeral_with(
+                MediaKind::Frame,
+                b"bbbb",
+                ttl(T0, 30),
+                T0,
+                evicting(8),
+                &CapturePolicy::default(),
+            )
             .media
             .unwrap();
 
-        let report =
-            manager.put_ephemeral_with(MediaKind::Frame, b"cccc", ttl(T0, 30), T0, evicting(8));
+        let report = manager.put_ephemeral_with(
+            MediaKind::Frame,
+            b"cccc",
+            ttl(T0, 30),
+            T0,
+            evicting(8),
+            &CapturePolicy::default(),
+        );
         assert_eq!(report.evicted, vec![evicted.id]);
         let report = manager.gc(T0 + Duration::from_secs(60));
 
@@ -2761,6 +3151,7 @@ mod tests {
                     eviction: EphemeralEviction::Evict,
                     ..EphemeralPutOptions::default()
                 },
+                &CapturePolicy::default(),
             )
             .media
             .unwrap();
@@ -2774,6 +3165,7 @@ mod tests {
                 eviction: EphemeralEviction::Evict,
                 ..EphemeralPutOptions::default()
             },
+            &CapturePolicy::default(),
         );
 
         assert!(report.issues.is_empty());
@@ -2786,7 +3178,13 @@ mod tests {
     fn artifact_put_writes_the_file_and_records_the_descriptor() {
         let (mut manager, dir) = open();
 
-        let (descriptor, issues) = manager.put_artifact("clip.png", b"png bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "clip.png",
+            b"png bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
 
         assert!(issues.is_empty());
         let descriptor = descriptor.unwrap();
@@ -2841,7 +3239,8 @@ mod tests {
             "trailing ",
             "a\0b.png",
         ] {
-            let (descriptor, issues) = manager.put_artifact(name, b"bytes", "image/png", T0);
+            let (descriptor, issues) =
+                manager.put_artifact(name, b"bytes", "image/png", T0, &CapturePolicy::default());
             assert!(descriptor.is_none(), "{name:?} was refused");
             assert_eq!(issues.len(), 1, "{name:?}");
             assert_eq!(issues[0].kind, IssueKind::Failed);
@@ -2857,11 +3256,23 @@ mod tests {
     fn a_reused_artifact_name_is_refused_and_the_first_descriptor_stays_exact() {
         let (mut manager, dir) = open();
 
-        let (first, issues) = manager.put_artifact("shot.png", b"first", "image/png", T0);
+        let (first, issues) = manager.put_artifact(
+            "shot.png",
+            b"first",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty());
         let first = first.unwrap();
 
-        let (second, issues) = manager.put_artifact("shot.png", b"second-bytes", "image/png", T0);
+        let (second, issues) = manager.put_artifact(
+            "shot.png",
+            b"second-bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(second.is_none(), "the name is taken");
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].kind, IssueKind::Failed);
@@ -2879,10 +3290,22 @@ mod tests {
     fn identical_bytes_share_one_object_and_both_names_survive_a_restart() {
         let dir = unique_temp_dir("media-manager-artifact-dedup");
         let mut manager = MediaManager::new(&dir);
-        let (first, issues) = manager.put_artifact("a.png", b"same bytes", "image/png", T0);
+        let (first, issues) = manager.put_artifact(
+            "a.png",
+            b"same bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let first = first.unwrap();
-        let (second, issues) = manager.put_artifact("b.png", b"same bytes", "image/png", T0);
+        let (second, issues) = manager.put_artifact(
+            "b.png",
+            b"same bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let second = second.unwrap();
 
@@ -2919,13 +3342,25 @@ mod tests {
     fn an_artifact_name_stays_taken_after_a_restart() {
         let dir = unique_temp_dir("media-manager-artifact-name-restart");
         let mut manager = MediaManager::new(&dir);
-        let (first, issues) = manager.put_artifact("shot.png", b"first", "image/png", T0);
+        let (first, issues) = manager.put_artifact(
+            "shot.png",
+            b"first",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let first = first.unwrap();
         drop(manager);
 
         let mut manager = MediaManager::new(&dir);
-        let (second, issues) = manager.put_artifact("shot.png", b"second", "image/png", T0);
+        let (second, issues) = manager.put_artifact(
+            "shot.png",
+            b"second",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
 
         assert!(second.is_none(), "the persisted name is still taken");
         assert_eq!(issues.len(), 1);
@@ -2946,7 +3381,13 @@ mod tests {
         let dir = unique_temp_dir("media-manager-artifact-gc");
         let mut manager = MediaManager::new(&dir);
         manager.sweep_grace = Duration::ZERO;
-        let (descriptor, issues) = manager.put_artifact("kept.png", b"kept", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "kept.png",
+            b"kept",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let descriptor = descriptor.unwrap();
 
@@ -2994,7 +3435,13 @@ mod tests {
     fn a_fresh_temporary_file_is_left_for_a_live_writer() {
         let dir = unique_temp_dir("media-manager-artifact-grace");
         let mut manager = MediaManager::new(&dir);
-        let (_, issues) = manager.put_artifact("kept.png", b"kept", "image/png", T0);
+        let (_, issues) = manager.put_artifact(
+            "kept.png",
+            b"kept",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let tmp = manager.artifact_root().join(TMP_DIR);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -3070,7 +3517,13 @@ mod tests {
     fn a_legacy_file_survives_a_row_whose_object_is_missing() {
         let dir = unique_temp_dir("media-manager-artifact-legacy-rescue");
         let mut manager = MediaManager::new(&dir);
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let descriptor = descriptor.unwrap();
         // Simulate a crash after the row insert but before the object rename: the row and the
@@ -3104,12 +3557,24 @@ mod tests {
         let dir = unique_temp_dir("media-manager-artifact-tamper");
         let mut manager = MediaManager::new(&dir);
         manager.sweep_grace = Duration::ZERO;
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let descriptor = descriptor.unwrap();
         std::fs::write(&descriptor.path, b"BYTES").unwrap();
 
-        let (reused, issues) = manager.put_artifact("b.png", b"bytes", "image/png", T0);
+        let (reused, issues) = manager.put_artifact(
+            "b.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(reused.is_none(), "the tampered object was not reused");
         assert!(
             issues
@@ -3164,7 +3629,13 @@ mod tests {
         let dir = unique_temp_dir("media-manager-artifact-load-retry");
         let descriptor = {
             let mut manager = MediaManager::new(&dir);
-            let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+            let (descriptor, issues) = manager.put_artifact(
+                "a.png",
+                b"bytes",
+                "image/png",
+                T0,
+                &CapturePolicy::default(),
+            );
             assert!(issues.is_empty(), "{issues:?}");
             descriptor.unwrap()
         };
@@ -3219,7 +3690,13 @@ mod tests {
         let (mut manager, dir) = open();
         let far_future = T0 + Duration::from_millis(253_402_300_800_000);
 
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", far_future);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            far_future,
+            &CapturePolicy::default(),
+        );
 
         assert!(descriptor.is_none());
         assert_eq!(issues.len(), 1);
@@ -3240,7 +3717,13 @@ mod tests {
         let dir = unique_temp_dir("media-manager-artifact-unloadable-row");
         let descriptor = {
             let mut manager = MediaManager::new(&dir);
-            let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+            let (descriptor, issues) = manager.put_artifact(
+                "a.png",
+                b"bytes",
+                "image/png",
+                T0,
+                &CapturePolicy::default(),
+            );
             assert!(issues.is_empty(), "{issues:?}");
             descriptor.unwrap()
         };
@@ -3277,7 +3760,13 @@ mod tests {
             report.issues
         );
         assert!(manager.get_artifact(&descriptor.media.id).is_some());
-        let (placed, issues) = manager.put_artifact("bad.png", b"new bytes", "image/png", T0);
+        let (placed, issues) = manager.put_artifact(
+            "bad.png",
+            b"new bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(
             placed.is_some(),
             "the dropped row freed its name: {issues:?}"
@@ -3290,7 +3779,13 @@ mod tests {
         let dir = unique_temp_dir("media-manager-artifact-inconsistent-row");
         let descriptor = {
             let mut manager = MediaManager::new(&dir);
-            let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+            let (descriptor, issues) = manager.put_artifact(
+                "a.png",
+                b"bytes",
+                "image/png",
+                T0,
+                &CapturePolicy::default(),
+            );
             assert!(issues.is_empty(), "{issues:?}");
             descriptor.unwrap()
         };
@@ -3334,7 +3829,13 @@ mod tests {
         );
         let report = manager.gc(T0);
         assert_eq!(report.missing_rows_removed, 1, "{:?}", report.issues);
-        let (placed, issues) = manager.put_artifact("liar.png", b"new bytes", "image/png", T0);
+        let (placed, issues) = manager.put_artifact(
+            "liar.png",
+            b"new bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(
             placed.is_some(),
             "the dropped row freed its name: {issues:?}"
@@ -3347,13 +3848,24 @@ mod tests {
         let dir = unique_temp_dir("media-manager-artifact-id-namespace");
         let descriptor = {
             let mut manager = MediaManager::new(&dir);
-            let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+            let (descriptor, issues) = manager.put_artifact(
+                "a.png",
+                b"bytes",
+                "image/png",
+                T0,
+                &CapturePolicy::default(),
+            );
             assert!(issues.is_empty(), "{issues:?}");
             descriptor.unwrap()
         };
         let mut manager = MediaManager::new(&dir);
-        let (ephemeral, issues) =
-            manager.put_ephemeral(MediaKind::Frame, b"pixels", ttl(T0, 30), None);
+        let (ephemeral, issues) = manager.put_ephemeral(
+            MediaKind::Frame,
+            b"pixels",
+            ttl(T0, 30),
+            None,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let ephemeral = ephemeral.unwrap();
 
@@ -3378,7 +3890,13 @@ mod tests {
     fn a_read_only_index_still_serves_persisted_artifacts() {
         let dir = unique_temp_dir("media-manager-artifact-read-only");
         let mut manager = MediaManager::new(&dir);
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let descriptor = descriptor.unwrap();
         drop(manager);
@@ -3421,7 +3939,13 @@ mod tests {
         }
 
         let mut manager = MediaManager::new(&dir);
-        let (descriptor, issues) = manager.put_artifact("migrated.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "migrated.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
 
         assert!(issues.is_empty(), "{issues:?}");
         assert!(descriptor.is_some(), "the v2 artifact index is usable");
@@ -3449,7 +3973,13 @@ mod tests {
         )
         .unwrap();
 
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
 
         assert!(descriptor.is_none());
         assert_eq!(issues[0].kind, IssueKind::Failed);
@@ -3962,8 +4492,13 @@ mod tests {
     #[test]
     fn a_live_lease_prevents_gc_and_an_expired_one_allows_it() {
         let (mut manager, dir) = open();
-        let (media, issues) =
-            manager.put_ephemeral(MediaKind::CursorCrop, b"crop", ttl(T0, 10), None);
+        let (media, issues) = manager.put_ephemeral(
+            MediaKind::CursorCrop,
+            b"crop",
+            ttl(T0, 10),
+            None,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty());
         let media = media.unwrap();
         let (lease, issues) = manager.acquire(&media.id, T0, Duration::from_secs(15));
@@ -3997,16 +4532,34 @@ mod tests {
         // All three are expired at GC time but were inserted young → old → middle; the
         // eviction must follow insertion order (oldest first), skipping the leased item.
         let young = manager
-            .put_ephemeral(MediaKind::Frame, b"a", ttl(T0, 1), None)
+            .put_ephemeral(
+                MediaKind::Frame,
+                b"a",
+                ttl(T0, 1),
+                None,
+                &CapturePolicy::default(),
+            )
             .0
             .unwrap();
         let old = manager
-            .put_ephemeral(MediaKind::Frame, b"bb", ttl(T0, 2), None)
+            .put_ephemeral(
+                MediaKind::Frame,
+                b"bb",
+                ttl(T0, 2),
+                None,
+                &CapturePolicy::default(),
+            )
             .0
             .unwrap();
         let (lease, _) = manager.acquire(&young.id, T0, Duration::from_secs(500));
         let middle = manager
-            .put_ephemeral(MediaKind::Screenshot, b"ccc", ttl(T0, 3), None)
+            .put_ephemeral(
+                MediaKind::Screenshot,
+                b"ccc",
+                ttl(T0, 3),
+                None,
+                &CapturePolicy::default(),
+            )
             .0
             .unwrap();
 
@@ -4025,11 +4578,23 @@ mod tests {
     fn gc_ephemeral_reclaims_expired_items_and_leases() {
         let (mut manager, dir) = open();
         let expired = manager
-            .put_ephemeral(MediaKind::Frame, b"a", ttl(T0, 5), None)
+            .put_ephemeral(
+                MediaKind::Frame,
+                b"a",
+                ttl(T0, 5),
+                None,
+                &CapturePolicy::default(),
+            )
             .0
             .unwrap();
         let held = manager
-            .put_ephemeral(MediaKind::Frame, b"bb", ttl(T0, 5), None)
+            .put_ephemeral(
+                MediaKind::Frame,
+                b"bb",
+                ttl(T0, 5),
+                None,
+                &CapturePolicy::default(),
+            )
             .0
             .unwrap();
         let (lease, _) = manager.acquire(&held.id, T0, Duration::from_secs(50));
@@ -4057,7 +4622,13 @@ mod tests {
         let keep = manager.artifact_root().join("keep.bin");
         std::fs::write(&keep, b"keep").unwrap();
         let media = manager
-            .put_ephemeral(MediaKind::Frame, b"a", ttl(T0, 1), None)
+            .put_ephemeral(
+                MediaKind::Frame,
+                b"a",
+                ttl(T0, 1),
+                None,
+                &CapturePolicy::default(),
+            )
             .0
             .unwrap();
 
@@ -4097,7 +4668,13 @@ mod tests {
     fn an_overflowing_lease_ttl_is_an_issue_not_a_panic() {
         let (mut manager, dir) = open();
         let media = manager
-            .put_ephemeral(MediaKind::Frame, b"a", ttl(T0, 30), None)
+            .put_ephemeral(
+                MediaKind::Frame,
+                b"a",
+                ttl(T0, 30),
+                None,
+                &CapturePolicy::default(),
+            )
             .0
             .unwrap();
 
@@ -4124,7 +4701,13 @@ mod tests {
         symlink(&outside, manager.artifact_root().join(OBJECTS_DIR))
             .expect("a planted symlink for the object store");
 
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
 
         assert!(
             descriptor.is_none(),
@@ -4202,7 +4785,13 @@ mod tests {
         let outside = unique_temp_dir("media-manager-outside");
         symlink(&outside, dir.join("media")).expect("a planted symlink for the root");
 
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
 
         assert!(descriptor.is_none());
         assert!(!issues.is_empty());
@@ -4227,7 +4816,13 @@ mod tests {
         let mut manager = MediaManager::new(&dir);
         symlink(&outside, &dir).expect("a planted symlink for the base");
 
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
 
         assert!(descriptor.is_none());
         assert!(!issues.is_empty());
@@ -4248,7 +4843,13 @@ mod tests {
         let dir = unique_temp_dir("media-manager-base-swap");
         let mut manager = MediaManager::new(&dir);
         manager.sweep_grace = Duration::ZERO;
-        let (descriptor, issues) = manager.put_artifact("a.png", b"bytes", "image/png", T0);
+        let (descriptor, issues) = manager.put_artifact(
+            "a.png",
+            b"bytes",
+            "image/png",
+            T0,
+            &CapturePolicy::default(),
+        );
         assert!(issues.is_empty(), "{issues:?}");
         let descriptor = descriptor.unwrap();
 
@@ -4357,6 +4958,7 @@ mod tests {
                         ttl,
                         T0 + Duration::from_secs(step),
                         policy,
+                        &CapturePolicy::default(),
                     );
                     stored += usize::from(report.media.is_some());
                     evictions += report.evicted.len();
@@ -4425,6 +5027,7 @@ mod tests {
                 display: None,
                 priority: EphemeralPriority::Normal,
             },
+            &CapturePolicy::default(),
         );
         assert!(report.issues.is_empty(), "{:?}", report.issues);
         let anchor = report.media.expect("the anchor is stored");
@@ -4454,6 +5057,7 @@ mod tests {
                             display: None,
                             priority: EphemeralPriority::Normal,
                         },
+                        &CapturePolicy::default(),
                     );
                 }
             }));

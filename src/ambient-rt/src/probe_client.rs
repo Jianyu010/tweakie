@@ -12,7 +12,7 @@ use contracts::{
     PROTOCOL_VERSION, ProbeMessage, TtlPolicy,
 };
 use media_manager::api::{EphemeralEviction, EphemeralPriority, EphemeralPutOptions, MediaManager};
-use probe::api::{MAX_MEDIA_CHUNK_BYTES, read_frame, write_frame};
+use probe::api::{CapturePolicy, MAX_MEDIA_CHUNK_BYTES, read_frame, write_frame};
 
 /// How long to wait for the Probe to accept a fetch connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -219,7 +219,19 @@ pub fn fetch_into(
     media: &MediaRef,
     ttl: Duration,
     now: SystemTime,
+    capture: &CapturePolicy<'_>,
 ) -> (Option<MediaRef>, Vec<Issue>) {
+    // The re-homed copy is a new write into this store, so it passes the same privacy gate.
+    // Check before contacting the Probe or sweeping, so a paused or denied capture neither reads
+    // sensitive pixels nor touches the store.
+    {
+        let manager = lock(manager);
+        if let Some(issue) =
+            manager.capture_refusal(capture, &format!("ephemeral {:?} media", media.kind))
+        {
+            return (None, vec![issue]);
+        }
+    }
     let (bytes, issues) = fetch_media(addr, token, &media.id);
     let Some(bytes) = bytes else {
         return (None, issues);
@@ -242,6 +254,7 @@ pub fn fetch_into(
             display: None,
             priority: EphemeralPriority::Normal,
         },
+        capture,
     );
     let mut issues = issues;
     issues.extend(report.issues);
@@ -506,6 +519,7 @@ mod tests {
             &ref_of(contracts::MediaKind::Screenshot, "remote-42"),
             Duration::from_secs(60),
             T0,
+            &CapturePolicy::default(),
         );
         assert!(issues.is_empty(), "{issues:?}");
         let stored = stored.expect("the fetched copy is stored");
@@ -528,6 +542,39 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_capture_fetches_and_re_homes_nothing() {
+        let probe = FakeProbe::new();
+        probe.store("remote-42", b"remote pixels");
+        let addr = serve(probe.clone(), "secret", MIN_MEDIA_CHUNK_BYTES);
+        let dir = temp_base();
+        let manager = Arc::new(Mutex::new(MediaManager::new(&dir)));
+        let policy = CapturePolicy {
+            paused: true,
+            ..CapturePolicy::default()
+        };
+
+        let (stored, issues) = fetch_into(
+            &manager,
+            addr,
+            "secret",
+            &ref_of(contracts::MediaKind::Screenshot, "remote-42"),
+            Duration::from_secs(60),
+            T0,
+            &policy,
+        );
+
+        assert!(stored.is_none());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
+        assert_eq!(probe.reads(), 0, "no fetch was attempted");
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "a refused fetch re-homes nothing and writes no file"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn a_wrong_token_fetches_nothing_and_stores_nothing() {
         let probe = FakeProbe::new();
         probe.store("m-1", b"pixels");
@@ -542,6 +589,7 @@ mod tests {
             &ref_of(contracts::MediaKind::Screenshot, "m-1"),
             Duration::from_secs(60),
             T0,
+            &CapturePolicy::default(),
         );
         assert!(stored.is_none());
         assert!(
@@ -579,6 +627,7 @@ mod tests {
             &ref_of(contracts::MediaKind::Screenshot, "remote-42"),
             Duration::from_secs(60),
             T0,
+            &CapturePolicy::default(),
         );
         assert!(stored.is_none());
         assert!(
@@ -788,6 +837,7 @@ mod tests {
             &ref_of(contracts::MediaKind::Screenshot, "m-404"),
             Duration::from_secs(60),
             T0,
+            &CapturePolicy::default(),
         );
         assert!(stored.is_none());
         assert!(
