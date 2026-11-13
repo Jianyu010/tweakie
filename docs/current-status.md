@@ -76,7 +76,12 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   event. Both SQLite stores now bound WAL growth (#252): after a successful write they run
   `PRAGMA wal_checkpoint(PASSIVE)` once the `-wal` sidecar has grown 4 MiB since the last check,
   and `checkpoint()` lets a periodic caller tick the same check; an incomplete checkpoint (a
-  reader holding a snapshot) is reported and retried, and erasure keeps its `TRUNCATE` + `VACUUM`. `ThemeSessionId` queries,
+  reader holding a snapshot) is reported and retried, and erasure keeps its `TRUNCATE` + `VACUUM`.
+  Large ephemeral frames (#251) now reuse a bounded pool of released buffers (256 KiB minimum,
+  16 buffers / 16 MiB default): a released buffer is zeroed across its whole capacity, only
+  large puts draw from the pool, a reused buffer is at most twice the frame's size so uncounted
+  checked-out capacity stays bounded, and refusals or expired items store nothing; the
+  zero-disk guarantees are unchanged. `ThemeSessionId` queries,
   artifact app-scoping and shared-memory zero-copy are not in #207 (owner decisions, 2026-11-13);
   chunked base64 over loopback is the accepted transport.
 - **Stream 4 (#208)**: `rules` hot-reload/validation and `guard` enforcement (grants, budgets,
