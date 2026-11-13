@@ -7,7 +7,7 @@ use contracts::{
     ToolManifest,
 };
 
-pub use media_manager::api::EvidenceCachePort;
+pub use media_manager::api::{CapturePolicy, EvidenceCachePort};
 
 /// One byte range of an ephemeral item, read for another process. `total_len` is the item's full
 /// length so the reader can size its reassembly and detect truncation.
@@ -48,16 +48,24 @@ pub enum MediaPriority {
 pub trait MediaPort: Send + Sync {
     /// Stores `bytes` as memory-resident media expiring after `ttl`; returns the handle the
     /// observation carries plus any issues (over budget, denied, …). A failed put returns a ref
-    /// with empty `id`, never made-up data. This path never asks the store to evict.
-    fn put_ephemeral(&self, kind: MediaKind, bytes: &[u8], ttl: Duration)
-    -> (MediaRef, Vec<Issue>);
+    /// with empty `id`, never made-up data. `capture` is the caller's privacy policy: the store
+    /// refuses the put with `PermissionDenied` while capture is paused or the frontmost app is
+    /// denied, and writes nothing. This path never asks the store to evict.
+    fn put_ephemeral(
+        &self,
+        kind: MediaKind,
+        bytes: &[u8],
+        ttl: Duration,
+        capture: &CapturePolicy<'_>,
+    ) -> (MediaRef, Vec<Issue>);
 
     /// Stores `bytes` with display identity and priority, expiring after `ttl` from `now`; the
     /// same `now` governs lease liveness, so caller and store agree on time. An eviction-capable
     /// store overrides this and may reclaim unleased, unpinned items to make room. The default
-    /// ignores the policy and delegates to [`Self::put_ephemeral`], so the historical
-    /// refuse-only contract remains for stores that do not opt in. A failed put still returns
-    /// an empty-id ref.
+    /// ignores the put policy and delegates to [`Self::put_ephemeral`], so the historical
+    /// refuse-only contract remains for stores that do not opt in. `capture` is applied by both
+    /// paths; the Probe has no pause signal of its own, so it passes `paused: false` and the
+    /// policy it can derive from the request. A failed put still returns an empty-id ref.
     fn put_ephemeral_with(
         &self,
         kind: MediaKind,
@@ -65,9 +73,10 @@ pub trait MediaPort: Send + Sync {
         ttl: Duration,
         now: SystemTime,
         policy: MediaPutPolicy,
+        capture: &CapturePolicy<'_>,
     ) -> (MediaRef, Vec<Issue>) {
         let _ = (now, policy);
-        self.put_ephemeral(kind, bytes, ttl)
+        self.put_ephemeral(kind, bytes, ttl, capture)
     }
 
     /// Reads up to `max_bytes` from `offset` of an item, expiring it at `now` first. A store that
@@ -207,6 +216,7 @@ mod tests {
             kind: MediaKind,
             bytes: &[u8],
             _ttl: Duration,
+            _capture: &CapturePolicy<'_>,
         ) -> (MediaRef, Vec<Issue>) {
             (
                 MediaRef {
@@ -238,6 +248,7 @@ mod tests {
                 display: Some(2),
                 priority: MediaPriority::Pinned,
             },
+            &CapturePolicy::default(),
         );
 
         assert!(

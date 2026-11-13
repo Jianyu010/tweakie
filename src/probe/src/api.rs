@@ -19,8 +19,8 @@ pub use crate::connector::{
 };
 pub use crate::context_extractor::{Extraction, extract as extract_context};
 pub use crate::ports::{
-    EvidenceCachePort, MediaPort, MediaPriority, MediaPutPolicy, MediaRead, ModelPort, Ports,
-    RecorderPort, ToolFailure, ToolRegistryPort,
+    CapturePolicy, EvidenceCachePort, MediaPort, MediaPriority, MediaPutPolicy, MediaRead,
+    ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
 };
 pub use crate::readers::{ReaderExtraction, ReaderToolPort, capture_readers, capture_readers_from};
 pub use crate::server::{

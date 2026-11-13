@@ -12,7 +12,7 @@ use contracts::{
 };
 
 use crate::connector::{HighCost, MAX_SCREENSHOT_AGE_MINS};
-use crate::ports::{MediaPort, MediaPriority, MediaPutPolicy};
+use crate::ports::{CapturePolicy, MediaPort, MediaPriority, MediaPutPolicy};
 
 /// The packaged observation payload: the ranked context, the media handles, and every note.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +69,14 @@ pub fn extract(
             if !fresh {
                 continue;
             }
+            // The Probe only sees frames that capture admission already produced, so it has no
+            // pause signal of its own. The focus event in force when this frame was captured is
+            // the app it knows; a denied or unknown app fails closed in the store.
+            let capture = CapturePolicy {
+                paused: false,
+                denied_apps: &request.privacy_policy.denied_apps,
+                frontmost_app: frontmost_app_at(clip, frame.at),
+            };
             let (media_ref, issues) = media.put_ephemeral_with(
                 MediaKind::Screenshot,
                 &frame.jpeg,
@@ -82,6 +90,7 @@ pub fn extract(
                         MediaPriority::InactiveDisplay
                     },
                 },
+                &capture,
             );
             out.issues.extend(issues);
             if media_ref.id.is_empty() {
@@ -125,6 +134,21 @@ pub fn extract(
     out
 }
 
+/// The app named by the latest `FocusChanged` event at or before `at`, when the clip knows one.
+/// `None` means unknown (no focus event yet, or the event could not identify the app), which the
+/// store treats as denied whenever a deny list exists.
+fn frontmost_app_at(clip: &AttentionClip, at: SystemTime) -> Option<&str> {
+    clip.events
+        .iter()
+        .filter(|event| event.at <= at)
+        .filter_map(|event| match &event.kind {
+            AttentionEventKind::FocusChanged { app, .. } => Some((event.at, app.as_deref())),
+            _ => None,
+        })
+        .max_by_key(|(event_at, _)| *event_at)
+        .and_then(|(_, app)| app)
+}
+
 /// One line per noteworthy event, honouring the request's privacy policy: denied apps
 /// contribute nothing, URLs and selections only when the policy includes them.
 fn describe_events(request: &ObserveRequest, clip: &AttentionClip) -> Vec<String> {
@@ -165,7 +189,9 @@ mod tests {
     use std::sync::Mutex;
     use std::time::UNIX_EPOCH;
 
-    use contracts::{Frame, FrameTier, IssueKind, PrivacyPolicy};
+    use contracts::{
+        AttentionEvent, AttentionEventKind, Frame, FrameTier, IssueKind, PrivacyPolicy,
+    };
 
     use super::*;
 
@@ -173,13 +199,21 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(1_000 + secs)
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CapturedPolicy {
+        paused: bool,
+        denied_apps: Vec<String>,
+        frontmost_app: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
     struct Put {
         kind: MediaKind,
         len: usize,
         ttl: Duration,
         now: SystemTime,
         policy: MediaPutPolicy,
+        capture: CapturedPolicy,
     }
 
     /// Records every put; returns refs honouring the caller's clock and TTL.
@@ -205,8 +239,9 @@ mod tests {
             kind: MediaKind,
             bytes: &[u8],
             ttl: Duration,
+            capture: &CapturePolicy<'_>,
         ) -> (MediaRef, Vec<Issue>) {
-            self.put_ephemeral_with(kind, bytes, ttl, t(0), MediaPutPolicy::default())
+            self.put_ephemeral_with(kind, bytes, ttl, t(0), MediaPutPolicy::default(), capture)
         }
 
         fn put_ephemeral_with(
@@ -216,6 +251,7 @@ mod tests {
             ttl: Duration,
             now: SystemTime,
             policy: MediaPutPolicy,
+            capture: &CapturePolicy<'_>,
         ) -> (MediaRef, Vec<Issue>) {
             let mut puts = self.puts.lock().unwrap();
             puts.push(Put {
@@ -224,6 +260,11 @@ mod tests {
                 ttl,
                 now,
                 policy,
+                capture: CapturedPolicy {
+                    paused: capture.paused,
+                    denied_apps: capture.denied_apps.to_vec(),
+                    frontmost_app: capture.frontmost_app.map(str::to_owned),
+                },
             });
             if self.refuse_len == Some(bytes.len()) {
                 return (
@@ -340,6 +381,77 @@ mod tests {
                 priority: MediaPriority::InactiveDisplay
             }
         );
+    }
+
+    #[test]
+    fn puts_carry_the_deny_list_and_the_focus_in_force_for_each_frame() {
+        let media = FakeMedia::default();
+        let mut req = request();
+        req.privacy_policy.denied_apps = vec!["BankApp".into()];
+        let clip = AttentionClip {
+            frames: vec![frame(t(0), 1), frame(t(2), 2)],
+            events: vec![
+                AttentionEvent {
+                    at: t(0),
+                    kind: AttentionEventKind::FocusChanged {
+                        display: Some(1),
+                        display_since: None,
+                        app: Some("BankApp".into()),
+                        window_title: None,
+                    },
+                },
+                AttentionEvent {
+                    at: t(1),
+                    kind: AttentionEventKind::FocusChanged {
+                        display: Some(1),
+                        display_since: None,
+                        app: Some("IDE".into()),
+                        window_title: None,
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+
+        extract(&req, &clip, &media, HighCost::Allowed, t(3));
+
+        let puts = media.puts.lock().unwrap();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(
+            puts[0].capture,
+            CapturedPolicy {
+                paused: false,
+                denied_apps: vec!["BankApp".into()],
+                frontmost_app: Some("BankApp".into()),
+            },
+            "the BankApp frame carries the denied app in force when it was captured"
+        );
+        assert_eq!(
+            puts[1].capture,
+            CapturedPolicy {
+                paused: false,
+                denied_apps: vec!["BankApp".into()],
+                frontmost_app: Some("IDE".into()),
+            },
+            "the later frame carries the app in force at its capture time"
+        );
+    }
+
+    #[test]
+    fn a_clip_without_a_focus_event_passes_an_unknown_frontmost_app() {
+        let media = FakeMedia::default();
+        let mut req = request();
+        req.privacy_policy.denied_apps = vec!["BankApp".into()];
+        let clip = AttentionClip {
+            frames: vec![frame(t(1), 1)],
+            ..Default::default()
+        };
+
+        extract(&req, &clip, &media, HighCost::Allowed, t(3));
+
+        let puts = media.puts.lock().unwrap();
+        assert_eq!(puts[0].capture.frontmost_app, None);
+        assert_eq!(puts[0].capture.denied_apps, ["BankApp".to_owned()]);
     }
 
     #[test]
