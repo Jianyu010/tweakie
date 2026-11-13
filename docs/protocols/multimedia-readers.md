@@ -289,9 +289,11 @@ On Windows it reads `GlobalSystemMediaTransportControlsSessionManager`; the resu
 The read has a default two-second hard deadline (`media_sessions_with_timeout` for a caller's
 budget) and observes `Cancel`. WinRT runs on a worker thread that initializes an MTA, so a slow
 shell cannot block the caller; if the caller gives up, that worker is detached and exits when its
-OS call returns. At most four such workers may be in flight, and a read beyond that returns
-`OverBudget` without spawning another, so repeated polling of a hung shell cannot accumulate
-threads. At most 16 sessions are returned, with a `Downgraded` truncation note; `current` is
+OS call returns. At most four such workers may be in flight; a read that finds all four busy
+waits for a slot until its deadline (observing `Cancel`) and returns `OverBudget` only if none
+frees up, so repeated polling of a hung shell cannot accumulate threads. An unreasonably large
+timeout that cannot form a deadline is an `OverBudget` issue, not a panic. At most 16 sessions
+are returned, with a `Downgraded` truncation note; `current` is
 selected from that list and never adds an extra session. The Windows adapter reuses a listed
 session when SMTC's current session is one of them (COM identity) instead of reading it twice.
 

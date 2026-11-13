@@ -49,6 +49,26 @@ fn reserve_worker() -> Option<InFlightRead> {
     Some(InFlightRead)
 }
 
+fn reserve_worker_until(deadline: Instant, cancel: &Cancel) -> Result<InFlightRead, Issue> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled_issue());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                "the media-session reader is busy; no worker slot became available before the \
+                 deadline",
+            ));
+        }
+        if let Some(slot) = reserve_worker() {
+            return Ok(slot);
+        }
+        std::thread::sleep(POLL.min(remaining));
+    }
+}
+
 pub(super) fn read_sessions(timeout: Duration, cancel: &Cancel) -> Result<MediaSessions, Issue> {
     if cancel.is_cancelled() {
         return Err(cancelled_issue());
@@ -56,13 +76,13 @@ pub(super) fn read_sessions(timeout: Duration, cancel: &Cancel) -> Result<MediaS
     if timeout.is_zero() {
         return Err(over_budget_issue(timeout));
     }
-    let slot = reserve_worker().ok_or_else(|| {
-        Issue::new(
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return Err(Issue::new(
             IssueKind::OverBudget,
-            "another media-session read is still running; the worker limit was reached",
-        )
-    })?;
-    let deadline = Instant::now() + timeout;
+            "the media-session deadline is out of range",
+        ));
+    };
+    let slot = reserve_worker_until(deadline, cancel)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let worker_cancel = cancel.clone();
     std::thread::Builder::new()
@@ -373,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn in_flight_reads_are_capped() {
+    fn a_busy_reader_waits_for_a_slot_until_the_deadline() {
         let slots: Vec<_> = (0..MAX_IN_FLIGHT_READS)
             .map(|_| reserve_worker().expect("a free worker slot"))
             .collect();
@@ -381,11 +401,28 @@ mod tests {
             reserve_worker().is_none(),
             "the cap must reject a new worker"
         );
+        let issue = match reserve_worker_until(
+            Instant::now() + Duration::from_millis(10),
+            &Cancel::default(),
+        ) {
+            Ok(_) => panic!("a full pool cannot hand out a slot"),
+            Err(issue) => issue,
+        };
+        assert_eq!(issue.kind, IssueKind::OverBudget);
+        assert!(issue.message.contains("busy"), "{issue:?}");
         drop(slots);
         assert!(
             reserve_worker().is_some(),
             "a finished worker frees its slot"
         );
+    }
+
+    #[test]
+    fn an_out_of_range_deadline_is_an_issue_not_a_panic() {
+        match read_sessions(Duration::MAX, &Cancel::default()) {
+            Ok(_) => panic!("an out-of-range deadline cannot finish a read"),
+            Err(issue) => assert_eq!(issue.kind, IssueKind::OverBudget),
+        }
     }
 
     #[test]

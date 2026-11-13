@@ -370,26 +370,42 @@ fn position_from(
             detail: None,
         });
     }
-    let estimated = clamp_estimate(raw.saturating_add(elapsed), start, end);
+    let candidate = raw.saturating_add(elapsed);
+    let estimated = clamp_estimate(candidate, raw, start, end);
+    let advance = estimated.saturating_sub(raw);
+    let detail = if advance < elapsed {
+        format!(
+            "position extrapolated {:.3} s past the last SMTC update and capped at the timeline end",
+            advance.as_secs_f64()
+        )
+    } else {
+        format!(
+            "position extrapolated {:.3} s past the last SMTC update",
+            elapsed.as_secs_f64()
+        )
+    };
     Some(MediaPosition {
         seconds: estimated.as_secs_f64(),
         observed_seconds,
         source: MediaPositionSource::SmtcExtrapolated,
-        detail: Some(format!(
-            "position extrapolated {:.3} s past the last SMTC update",
-            elapsed.as_secs_f64()
-        )),
+        detail: Some(detail),
     })
 }
 
 /// A live stream or a player that omits its duration can report `EndTime` zero or behind
-/// `StartTime`. That is an unknown end, not a ceiling: only a well-formed end can cap an estimate.
+/// `StartTime`. That is an unknown end, not a ceiling: only a well-formed end beyond the raw
+/// observation can cap an estimate, so a stale end never moves a playing position backwards.
 #[cfg(any(windows, test))]
-fn clamp_estimate(value: Duration, start: Option<Duration>, end: Option<Duration>) -> Duration {
+fn clamp_estimate(
+    value: Duration,
+    observed: Duration,
+    start: Option<Duration>,
+    end: Option<Duration>,
+) -> Duration {
     let Some(end) = end else {
         return value;
     };
-    if end.is_zero() || start.is_some_and(|start| end <= start) {
+    if end.is_zero() || end <= observed || start.is_some_and(|start| end <= start) {
         return value;
     }
     value.min(end)
@@ -452,6 +468,25 @@ mod tests {
         session.end = Some(Duration::from_secs(38));
         let position = session.into_session(now).position.expect("a position");
         assert!((position.seconds - 38.0).abs() < 1e-9, "{position:?}");
+        assert_eq!(position.source, MediaPositionSource::SmtcExtrapolated);
+        assert!(position.detail.unwrap().contains("capped"));
+    }
+
+    #[test]
+    fn an_estimate_never_moves_below_the_observed_position() {
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        let mut session = raw(
+            PlaybackState::Playing,
+            Some(Duration::from_secs(39)),
+            Some(now - Duration::from_secs(5)),
+        );
+        session.end = Some(Duration::from_secs(38));
+        let position = session.into_session(now).position.expect("a position");
+        assert!((position.seconds - 44.0).abs() < 1e-9, "{position:?}");
+        assert!(
+            position.seconds >= position.observed_seconds,
+            "{position:?}"
+        );
         assert_eq!(position.source, MediaPositionSource::SmtcExtrapolated);
     }
 
