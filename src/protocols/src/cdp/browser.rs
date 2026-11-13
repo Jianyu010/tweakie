@@ -161,7 +161,13 @@ impl ControlledBrowser {
     /// Open a new controlled tab and navigate it to `url`.
     pub fn open(&self, url: &str, cancel: &Cancel) -> Result<CdpPage, CdpError> {
         let target = self.endpoint.new_target(cancel)?;
-        let mut connection = self.endpoint.connect(&target, cancel)?;
+        let mut connection = match self.endpoint.connect(&target, cancel) {
+            Ok(connection) => connection,
+            Err(error) => {
+                let _ = self.endpoint.close_target(&target.id, cancel);
+                return Err(error);
+            }
+        };
         if let Err(error) = connection.navigate(url, cancel) {
             let _ = self.endpoint.close_target(&target.id, cancel);
             return Err(error);
@@ -294,13 +300,19 @@ fn candidates() -> Vec<(ChromiumFamily, PathBuf)> {
         ),
         ("Vivaldi/Application/vivaldi.exe", ChromiumFamily::Vivaldi),
     ];
-    bases
+    ordered_candidates(&installs, &bases)
+}
+
+/// Order by browser family first, then by install base. Otherwise a per-user `expected` browser
+/// would hide a machine-wide `tested` Chrome and contradict the documented discovery order.
+#[cfg(any(windows, target_os = "macos"))]
+fn ordered_candidates(
+    installs: &[(&str, ChromiumFamily)],
+    bases: &[PathBuf],
+) -> Vec<(ChromiumFamily, PathBuf)> {
+    installs
         .iter()
-        .flat_map(|base| {
-            installs
-                .iter()
-                .map(move |(relative, family)| (*family, base.join(relative)))
-        })
+        .flat_map(|&(relative, family)| bases.iter().map(move |base| (family, base.join(relative))))
         .collect()
 }
 
@@ -328,14 +340,7 @@ fn candidates() -> Vec<(ChromiumFamily, PathBuf)> {
             ChromiumFamily::Vivaldi,
         ),
     ];
-    applications
-        .iter()
-        .flat_map(|base| {
-            installs
-                .iter()
-                .map(move |(relative, family)| (*family, base.join(relative)))
-        })
-        .collect()
+    ordered_candidates(&installs, &applications)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -351,7 +356,7 @@ fn family_of(path: &Path) -> ChromiumFamily {
         .to_ascii_lowercase();
     if name.contains("chrome") {
         ChromiumFamily::Chrome
-    } else if name.contains("msedge") {
+    } else if name.contains("msedge") || name.contains("microsoft edge") {
         ChromiumFamily::Edge
     } else if name.contains("brave") {
         ChromiumFamily::Brave
@@ -387,6 +392,20 @@ mod tests {
         assert!(!first.exists());
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn browser_family_order_wins_over_install_base_order() {
+        let installs = [
+            ("Chrome/chrome.exe", ChromiumFamily::Chrome),
+            ("Edge/msedge.exe", ChromiumFamily::Edge),
+        ];
+        let bases = [PathBuf::from("user"), PathBuf::from("machine")];
+        let ordered = ordered_candidates(&installs, &bases);
+        assert_eq!(ordered[0].0, ChromiumFamily::Chrome);
+        assert_eq!(ordered[1].0, ChromiumFamily::Chrome);
+        assert_eq!(ordered[2].0, ChromiumFamily::Edge);
+    }
+
     #[test]
     fn family_comes_from_the_executable_name() {
         assert_eq!(
@@ -394,7 +413,9 @@ mod tests {
             ChromiumFamily::Chrome
         );
         assert_eq!(
-            family_of(Path::new("/Applications/Microsoft Edge.app/msedge")),
+            family_of(Path::new(
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+            )),
             ChromiumFamily::Edge
         );
         assert_eq!(family_of(Path::new("/opt/chromium")), ChromiumFamily::Other);

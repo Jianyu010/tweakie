@@ -7,7 +7,7 @@
 //! 100 ms timeout so cancellation and the hard deadline are checked while a browser is quiet.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,28 +50,25 @@ impl WebSocket {
     pub(crate) fn connect(url: &str, deadline: Instant, cancel: &Cancel) -> Result<Self, CdpError> {
         let (host, port, path) = parse_ws_url(url)?;
         check(deadline, cancel)?;
-        let mut addrs = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|error| CdpError::failed(format!("cannot resolve the CDP endpoint: {error}")))?
-            .filter(|addr| addr.ip().is_loopback());
-        let addr = addrs
-            .next()
-            .ok_or_else(|| CdpError::failed("the CDP endpoint is not a loopback address"))?;
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(2))
-            .max(Duration::from_millis(1));
-        let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|error| {
-            CdpError::failed(format!("cannot connect to the CDP endpoint: {error}"))
-        })?;
+        let mut stream = connect_any(
+            (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|error| {
+                    CdpError::failed(format!("cannot resolve the CDP endpoint: {error}"))
+                })?
+                .filter(|addr| addr.ip().is_loopback()),
+            deadline,
+            cancel,
+        )?;
         stream.set_read_timeout(Some(READ_POLL))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let key = STANDARD.encode(nonce());
         let expected = STANDARD.encode(Sha1::digest(format!("{key}{WEBSOCKET_GUID}").as_bytes()));
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n\
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            host_header(&host, port)
         );
         check(deadline, cancel)?;
         stream
@@ -427,6 +424,57 @@ pub(crate) fn parse_ws_url(url: &str) -> Result<(String, u16, String), CdpError>
     Ok((host, port, path))
 }
 
+/// Try every loopback address the resolver returned with the remaining deadline. A dual-stack
+/// `localhost` can list `::1` before `127.0.0.1`, while the browser listens on only one of them.
+fn connect_any(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    deadline: Instant,
+    cancel: &Cancel,
+) -> Result<TcpStream, CdpError> {
+    connect_any_with(addresses, deadline, cancel, TcpStream::connect_timeout)
+}
+
+fn connect_any_with(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    deadline: Instant,
+    cancel: &Cancel,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> std::io::Result<TcpStream>,
+) -> Result<TcpStream, CdpError> {
+    let mut last_error = None;
+    let mut any = false;
+    for addr in addresses {
+        any = true;
+        check(deadline, cancel)?;
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(2))
+            .max(Duration::from_millis(1));
+        match connect(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if !any {
+        return Err(CdpError::failed(
+            "the CDP endpoint is not a loopback address",
+        ));
+    }
+    check(deadline, cancel)?;
+    let error = last_error.ok_or_else(|| CdpError::failed("cannot connect to the CDP endpoint"))?;
+    Err(CdpError::failed(format!(
+        "cannot connect to the CDP endpoint: {error}"
+    )))
+}
+
+/// A bracketed IPv6 authority is required in the `Host` header; the resolver wants it unbracketed.
+fn host_header(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn check(deadline: Instant, cancel: &Cancel) -> Result<(), CdpError> {
     if cancel.is_cancelled() {
         Err(CdpError::Cancelled)
@@ -478,6 +526,10 @@ mod tests {
                 .1,
             1
         );
+        assert_eq!(
+            parse_ws_url("ws://[::1]:9222/devtools/page/A").unwrap(),
+            ("::1".into(), 9222, "/devtools/page/A".into())
+        );
         for url in [
             "wss://127.0.0.1:9222/devtools/page/A",
             "ws://example.com:9222/devtools/page/A",
@@ -489,6 +541,39 @@ mod tests {
         ] {
             assert!(parse_ws_url(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn an_ipv6_host_header_keeps_its_brackets() {
+        assert_eq!(host_header("::1", 9222), "[::1]:9222");
+        assert_eq!(host_header("127.0.0.1", 9222), "127.0.0.1:9222");
+    }
+
+    #[test]
+    fn a_dead_loopback_address_falls_through_to_a_live_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = listener.local_addr().unwrap();
+        let dead = SocketAddr::from(([127, 0, 0, 1], 9));
+        let mut attempts = 0;
+        let stream = connect_any_with(
+            [dead, live],
+            Instant::now() + Duration::from_secs(2),
+            &Cancel::default(),
+            |addr, timeout| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::new(
+                        ErrorKind::ConnectionRefused,
+                        "the first address is dead",
+                    ))
+                } else {
+                    TcpStream::connect_timeout(addr, timeout)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        drop(stream);
     }
 
     #[test]

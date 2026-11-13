@@ -335,12 +335,24 @@ impl CdpPage {
 
     /// Chrome's PDF viewer page and total. The viewer's toolbar lives in its own extension target
     /// and appears after the document starts loading, so this polls until the viewer answers or
-    /// the viewer deadline passes. A non-PDF page returns `None`.
+    /// the viewer deadline passes. A non-PDF page returns `None` after up to 8 seconds; callers
+    /// that are only testing a tab should use [`CdpPage::pdf_position_with_timeout`] with their
+    /// remaining budget.
     pub fn pdf_position(
         &mut self,
         cancel: &common::Cancel,
     ) -> Result<Option<PdfPosition>, CdpError> {
-        let deadline = Instant::now() + PDF_VIEWER_TIMEOUT;
+        self.pdf_position_with_timeout(PDF_VIEWER_TIMEOUT, cancel)
+    }
+
+    /// [`CdpPage::pdf_position`] bounded by the caller's timeout, never longer than the 8-second
+    /// viewer deadline. Use this when the caller's own budget is shorter.
+    pub fn pdf_position_with_timeout(
+        &mut self,
+        timeout: Duration,
+        cancel: &common::Cancel,
+    ) -> Result<Option<PdfPosition>, CdpError> {
+        let deadline = Instant::now() + timeout.min(PDF_VIEWER_TIMEOUT);
         if let Some(position) = self.read_pdf_position(deadline, cancel)? {
             return Ok(Some(position));
         }

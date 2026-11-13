@@ -240,7 +240,8 @@ browser is not discoverable. `ControlledBrowser::open` creates a new about:blank
   `duration`, paused/ended, ready state, mute/volume/rate and text tracks.
 - `pdf_position`: Chrome's PDF viewer page and total from the `VIEWER-PAGE-SELECTOR` shadow DOM
   in the built-in viewer's extension target; polling is bounded and returns `None` for a page
-  that is not a PDF.
+  that is not a PDF. `pdf_position_with_timeout` bounds it by the caller's remaining budget
+  instead of the default 8 seconds, for a caller that is only testing whether a tab is a PDF.
 
 The transport is a synchronous loopback WebSocket implemented in the crate. It implements only
 the subset Chrome uses (the handshake, masked text frames, fragmentation, ping/pong and close)
