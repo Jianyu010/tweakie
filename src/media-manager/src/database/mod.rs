@@ -9,6 +9,7 @@
 //! never a panic (Invariant 8).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,9 +23,9 @@ mod schema;
 
 pub(crate) use schema::Schema;
 
-/// How large the write-ahead log may grow before a passive checkpoint is due. SQLite's own
+/// How much the write-ahead log may grow before a passive checkpoint is due. SQLite's own
 /// auto-checkpoint is page-count based and can stall behind a long-lived reader, so the stores
-/// also check the sidecar's size after writes and on a caller tick.
+/// also check the sidecar's growth after writes and on a caller tick.
 pub(crate) const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The connection state of one store. `None` means opening failed; the store then answers
@@ -34,6 +35,13 @@ pub(crate) struct Database {
     path: PathBuf,
     connection: Mutex<Option<Connection>>,
     writable: bool,
+    /// The `-wal` length at the last threshold check. A passive checkpoint leaves the sidecar
+    /// at its high-water mark, so the trigger is growth since this mark, not absolute size.
+    wal_checkpoint_mark: AtomicU64,
+    /// Test-only count of passive checkpoint attempts, so tests can prove a large log does
+    /// not turn every later write into a checkpoint.
+    #[cfg(test)]
+    pub(crate) checkpoint_runs: AtomicU64,
 }
 
 /// Why [`prepare`] did not yield a usable writable connection.
@@ -118,6 +126,9 @@ impl Database {
                         path,
                         connection: Mutex::new(Some(conn)),
                         writable,
+                        wal_checkpoint_mark: AtomicU64::new(0),
+                        #[cfg(test)]
+                        checkpoint_runs: AtomicU64::new(0),
                     },
                     issues,
                 )
@@ -138,6 +149,9 @@ impl Database {
                             path,
                             connection: Mutex::new(Some(conn)),
                             writable,
+                            wal_checkpoint_mark: AtomicU64::new(0),
+                            #[cfg(test)]
+                            checkpoint_runs: AtomicU64::new(0),
                         },
                         issues,
                     )
@@ -172,6 +186,9 @@ impl Database {
             path,
             connection: Mutex::new(None),
             writable: false,
+            wal_checkpoint_mark: AtomicU64::new(0),
+            #[cfg(test)]
+            checkpoint_runs: AtomicU64::new(0),
         }
     }
 
@@ -224,21 +241,33 @@ impl Database {
         self.with_connection(f)
     }
 
-    /// Checkpoints when the write-ahead log has grown to
-    /// [`WAL_CHECKPOINT_THRESHOLD_BYTES`]. Callers tick this after a write or on their periodic
-    /// maintenance so a long-running, write-heavy session cannot let the log grow without a
-    /// bound. The check is a sidecar metadata read, so an idle or small store does no SQLite
-    /// work.
+    /// Checkpoints when the write-ahead log has grown by [`WAL_CHECKPOINT_THRESHOLD_BYTES`]
+    /// since the last check. Callers tick this after a write or on their periodic maintenance
+    /// so a long-running, write-heavy session cannot let the log grow without a bound. Growth,
+    /// not absolute size, is the trigger: a passive checkpoint leaves the sidecar at its
+    /// high-water mark, so an absolute check would run one on every later write. The check is a
+    /// sidecar metadata read, so an idle or small store does no SQLite work.
     pub(crate) fn checkpoint_if_due(&self) -> Vec<Issue> {
         if !self.writable {
             return Vec::new();
         }
-        let wal = sidecar_path(&self.path, "-wal");
-        let size = std::fs::metadata(&wal).map_or(0, |metadata| metadata.len());
-        if size < WAL_CHECKPOINT_THRESHOLD_BYTES {
+        let size = self.wal_size();
+        let mark = self.wal_checkpoint_mark.load(Ordering::Relaxed);
+        if size < mark {
+            // A truncating checkpoint (or a reopen) shrank the file; start a new window.
+            self.wal_checkpoint_mark.store(size, Ordering::Relaxed);
+            return Vec::new();
+        }
+        if size - mark < WAL_CHECKPOINT_THRESHOLD_BYTES {
             return Vec::new();
         }
         self.checkpoint_passive()
+    }
+
+    /// The current `-wal` sidecar length, or 0 when it does not exist yet.
+    fn wal_size(&self) -> u64 {
+        let wal = sidecar_path(&self.path, "-wal");
+        std::fs::metadata(&wal).map_or(0, |metadata| metadata.len())
     }
 
     /// Runs `PRAGMA wal_checkpoint(PASSIVE)`, which copies what it can without blocking a
@@ -249,6 +278,8 @@ impl Database {
         if !self.writable {
             return Vec::new();
         }
+        #[cfg(test)]
+        self.checkpoint_runs.fetch_add(1, Ordering::Relaxed);
         let result = self.with_connection(|conn| -> Result<(), String> {
             let (busy, log, copied): (i64, i64, i64) = conn
                 .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
@@ -266,6 +297,11 @@ impl Database {
             }
             Ok(())
         });
+        // Advance the window even when the checkpoint was incomplete: a busy log is retried
+        // after another threshold of growth, or immediately by the explicit tick, instead of
+        // running a checkpoint after every write.
+        self.wal_checkpoint_mark
+            .store(self.wal_size(), Ordering::Relaxed);
         match result {
             Ok(()) => Vec::new(),
             Err(issue) => vec![issue],

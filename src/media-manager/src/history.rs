@@ -173,7 +173,8 @@ impl ConversationStore {
                 history_repo::save(conn, conversation, Self::MAX_CONVERSATIONS)
             })
             .map_err(io_error)?;
-        self.issues.extend(self.db.checkpoint_if_due());
+        let checkpoint = self.db.checkpoint_if_due();
+        self.record_checkpoint(checkpoint);
         self.conversations
             .retain(|stored| stored.id != conversation.id);
         if !conversation.turns.is_empty() {
@@ -210,8 +211,17 @@ impl ConversationStore {
     /// this never replaces.
     pub fn checkpoint(&mut self) -> Vec<Issue> {
         let issues = self.db.checkpoint_passive();
-        self.issues.extend(issues.clone());
+        self.record_checkpoint(issues.clone());
         issues
+    }
+
+    /// Replaces the previous checkpoint note instead of accumulating one per write or tick: a
+    /// long-held reader must not grow `issues()` without bound, and a later successful
+    /// checkpoint withdraws the stale warning.
+    fn record_checkpoint(&mut self, issues: Vec<Issue>) {
+        self.issues
+            .retain(|issue| !issue.message.contains("passive WAL checkpoint"));
+        self.issues.extend(issues);
     }
 
     /// Removes what `target` names, then checkpoints and vacuums so erased text does not linger.
@@ -802,11 +812,72 @@ mod tests {
                 .contains("passive WAL checkpoint is incomplete")),
             "a checkpoint limited by a reader is reported: {issues:?}"
         );
+        for _ in 0..3 {
+            let _ = store.checkpoint();
+        }
+        assert_eq!(
+            store
+                .issues()
+                .iter()
+                .filter(|issue| issue.message.contains("passive WAL checkpoint"))
+                .count(),
+            1,
+            "repeated blocked ticks keep one note, not one per tick"
+        );
 
         reader.execute_batch("COMMIT;").unwrap();
         assert!(
             store.checkpoint().is_empty(),
             "the log is retried on the next tick"
+        );
+        assert!(
+            !store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "a later success withdraws the stale warning"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_large_wal_does_not_checkpoint_on_every_later_write() {
+        use std::sync::atomic::Ordering;
+
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        let answer = "x".repeat(64 * 1024);
+        for index in 0..96u64 {
+            let conversation = Conversation {
+                turns: vec![turn(
+                    &format!("question {index}"),
+                    &answer,
+                    T0 + Duration::from_secs(index),
+                )],
+                ..Default::default()
+            };
+            store.save(&conversation).unwrap();
+        }
+        let after_burst = store.db.checkpoint_runs.load(Ordering::Relaxed);
+        assert!(after_burst >= 1, "the burst crossed the threshold");
+
+        for index in 0..4u64 {
+            let conversation = Conversation {
+                turns: vec![turn(
+                    &format!("small {index}"),
+                    "an answer",
+                    T0 + Duration::from_secs(200 + index),
+                )],
+                ..Default::default()
+            };
+            store.save(&conversation).unwrap();
+        }
+
+        assert_eq!(
+            store.db.checkpoint_runs.load(Ordering::Relaxed),
+            after_burst,
+            "writes below the growth threshold reuse the existing window instead of \
+             checkpointing every write"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
