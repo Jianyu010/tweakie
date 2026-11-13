@@ -254,7 +254,13 @@ impl ConversationStore {
         if !erased && matches!(target, HistoryErase::All) {
             issues.extend(self.discard_legacy());
         }
-        issues.extend(self.db.vacuum());
+        let vacuum_issues = self.db.vacuum();
+        if vacuum_issues.is_empty() {
+            // The truncating checkpoint removed any frames an earlier passive checkpoint
+            // could not, so its warning is stale.
+            self.record_checkpoint(Vec::new());
+        }
+        issues.extend(vacuum_issues);
         issues.extend(self.reload());
         (report, issues)
     }
@@ -268,6 +274,11 @@ impl ConversationStore {
         let legacy_issues = self.discard_legacy();
         self.issues.extend(legacy_issues);
         let vacuum_issues = self.db.vacuum();
+        if vacuum_issues.is_empty() {
+            // As in `erase`, a completed truncate makes an earlier passive-checkpoint warning
+            // stale.
+            self.record_checkpoint(Vec::new());
+        }
         self.issues.extend(vacuum_issues);
         Ok(())
     }
@@ -850,6 +861,49 @@ mod tests {
                 .iter()
                 .any(|issue| issue.message.contains("passive WAL checkpoint")),
             "a later success withdraws the stale warning"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn an_erasure_withdraws_a_stale_blocked_checkpoint_note() {
+        let path = temp_store_path("sqlite3");
+        let mut store = ConversationStore::open(&path);
+        store
+            .save(&conversation(
+                "before the reader",
+                T0 + Duration::from_secs(1),
+            ))
+            .unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM conversations;")
+            .unwrap();
+        store
+            .save(&conversation(
+                "after the reader",
+                T0 + Duration::from_secs(2),
+            ))
+            .unwrap();
+        let _ = store.checkpoint();
+        assert!(
+            store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "the blocked checkpoint is reported first"
+        );
+
+        reader.execute_batch("COMMIT;").unwrap();
+        let (_, issues) = store.erase(&HistoryErase::All);
+
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(
+            !store
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("passive WAL checkpoint")),
+            "a completed truncate withdraws the stale warning"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }

@@ -247,8 +247,10 @@ impl Database {
     /// not absolute size, is the trigger: a passive checkpoint leaves the sidecar at its
     /// high-water mark, so an absolute check would run one on every later write. The check is a
     /// sidecar metadata read, so an idle or small store does no SQLite work. `None` means no
-    /// checkpoint was due — distinct from `Some` with no issues, which means one ran and
-    /// succeeded — so a caller does not withdraw an outstanding blocked-checkpoint note.
+    /// checkpoint was due. `Some` means the log is now clear of the frames an earlier note may
+    /// have warned about — either a checkpoint ran (carrying its issues), or the sidecar shrank
+    /// because a truncating checkpoint already finished — so a caller replaces or withdraws the
+    /// outstanding note only for `Some`.
     pub(crate) fn checkpoint_if_due(&self) -> Option<Vec<Issue>> {
         if !self.writable {
             return None;
@@ -256,9 +258,11 @@ impl Database {
         let size = self.wal_size();
         let mark = self.wal_checkpoint_mark.load(Ordering::Relaxed);
         if size < mark {
-            // A truncating checkpoint (or a reopen) shrank the file; start a new window.
+            // A truncating checkpoint (or a reopen) shrank the file, so the frames an earlier
+            // incomplete checkpoint left behind are gone: report "ran with no issue" so a
+            // stale warning is withdrawn, and start a new window.
             self.wal_checkpoint_mark.store(size, Ordering::Relaxed);
-            return None;
+            return Some(Vec::new());
         }
         if size - mark < WAL_CHECKPOINT_THRESHOLD_BYTES {
             return None;
