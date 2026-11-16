@@ -51,7 +51,12 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   an optional injected keyframe provider. The audio reader is implemented (#232): locator,
   explicit position, an injected `TranscriptionPort` (no bundled engine), a bounded transcript
   window and an optional ffmpeg audio-track extractor; remote streams stay metadata-only. The
-  remaining document reader (#233) and the live page providers (#234–#236) remain in flight. Windows is the only platform with live reader evidence; macOS shares the same seam
+  document-family reader is implemented (#233): TXT/Markdown text with an encoding/line count
+  and Markdown outline, and DOCX/XLSX/PPTX structure (headings and paragraphs, sheet dimensions
+  and a bounded grid preview, slide text and notes) parsed from the bounded ZIP package without
+  running macros or evaluating formulas, with an injected live-position provider for save
+  state and page/sheet/slide/line. The live position adapters (#234–#236) remain in flight.
+  Windows is the only platform with live reader evidence; macOS shares the same seam
   and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: Implemented `ambient-rt` `AttentionWorkingSet` (model-free spatial +
   temporal multi-window attention scoring), upgraded `BehaviorEngine` (split-screen seam avoidance &

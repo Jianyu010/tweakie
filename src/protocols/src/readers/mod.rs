@@ -12,7 +12,9 @@ mod accessible;
 mod audio;
 mod capabilities;
 mod context;
+mod document;
 mod freshness;
+mod package;
 mod pdf;
 mod registry;
 mod report;
@@ -32,6 +34,12 @@ pub use capabilities::{
     ManifestPlatform, OpenerCapability, PlatformSupport, SupportStatus, capability_manifest,
 };
 pub use context::{ReaderApp, ReaderContext, read_context as read_reader_context};
+pub use document::{
+    DOCUMENT_CONTENT_CHARS, DOCUMENT_OUTLINE_ENTRIES, DOCUMENT_PREVIEW_COLUMNS,
+    DOCUMENT_PREVIEW_ROWS, DOCUMENT_PREVIEW_SHEETS, DOCUMENT_SHEETS, DOCUMENT_TOOL, DocumentFormat,
+    DocumentHeading, DocumentLiveState, DocumentPosition, DocumentPositionProvider, DocumentReader,
+    MAX_DOCUMENT_BYTES,
+};
 pub use freshness::{DIRTY_MARKERS, LiveHandle, LiveState, dirty_marker, freshness_for};
 pub use pdf::{
     MAX_PDF_BYTES, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES, PDF_TOOL, PageProvider,

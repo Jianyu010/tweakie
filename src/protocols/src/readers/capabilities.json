@@ -771,7 +771,7 @@
             "outline": "L3",
             "text": "L3"
           },
-          "notes": "Content and structure only. Current line, page, sheet or slide requires a live app adapter."
+          "notes": "Saved-file content and structure only (headings, sheet dimensions and a bounded preview, slide text and notes); macros and formulas are never run. Current line, page, sheet or slide requires a live app adapter."
         }
       ]
     },
