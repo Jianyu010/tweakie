@@ -495,23 +495,32 @@ untested.
 
 ## 5g. Audio reader
 
-`protocols::AudioReader` reads a local audio file, a local video file's audio track, or an
-`http(s)` audio URL (#232). It reports the locator, state, position, duration, the position
-source (`cdp`, `smtc`, `file` or `none`), the media element and the CDP `src`. Position follows
-the video reader's rules: CDP first with the seek-reset guard, SMTC as a fallback for the
-focused app (an exact file-stem title match only when the app id does not match), and a
-stored `file` position trusted as given. A remote stream is metadata only: the reader never
-fetches or records it, and loopback capture remains out of scope.
+`protocols::AudioReader` reads a local audio file, a local video file's audio track, an
+`http(s)` audio URL, or a streaming app with no file source (#232). It reports the locator,
+state, position, duration, the position source (`cdp`, `smtc`, `file` or `none`), the media
+element and the CDP `src`. Position follows the video reader's rules: CDP first with the
+seek-reset guard, SMTC as a fallback for the focused app (an exact file-stem title match only
+when the app id does not match), and a stored `file` position trusted as given. A remote stream
+is metadata only: the reader never fetches or records it, and loopback capture remains out of
+scope. A streaming app is recognized when the context has no file or audio-extension URL but
+the focused app owns an OS media session; it yields a `none` locator, the session's
+state/position/duration/title and a `Downgraded` note that content capture is loopback. The
+`applies` probe bounds the session enumeration to 500 ms; the read itself uses the caller's
+deadline.
 
 Transcription is an injected `TranscriptionPort`; this crate bundles no model, starts no
 process and never picks an engine silently. Without a port the block still carries the locator
 and position plus an `Unsupported` note. A local video needs a separate injected
 `AudioExtractionPort`; the built-in `FfmpegAudio` runs `ffmpeg -i <file> -vn -ac 1 -ar 16000 -f
-wav` under the smaller of 30 seconds and the caller's remaining budget, kills it on
-cancellation, and removes the temporary WAV after the transcription attempt. A missing ffmpeg
-is `Unsupported` and writes nothing. Encrypted media is detected and never transcribed. Engine
-segments are validated (finite, non-negative, ordered times; non-empty text), sorted and capped
-at 4000; a malformed batch is a `Downgraded` note. The inline window is ±30 s around the
+wav -fs <32 MiB>` under the smaller of 30 seconds and the caller's remaining budget, kills it
+on cancellation, and removes the temporary WAV after the transcription attempt. It never
+removes a path equal to the source, so an extractor that returns the video itself cannot delete
+user media. A track above the 32 MiB cap, empty or not a regular file is rejected and removed,
+so an unusable intermediate does not accumulate. A missing ffmpeg is `Unsupported` and writes
+nothing. Encrypted media is detected and never transcribed. Engine segments are validated
+(finite, non-negative, ordered times; non-empty text), sorted and capped at 4000; over the cap,
+the segments nearest the anchor are kept (the earliest when the anchor is unknown) so a late
+position still has a window, and a malformed batch is a `Downgraded` note. The inline window is ±30 s around the
 position (anchor 0 with `anchor_source: none`), in time order, at most 60 segments and 8 KiB;
 clipping is `content.truncated`. The block records the transcript source, channel (`file` or
 `extracted`), segment and character counts, window counts, anchor, language and engine detail.
@@ -523,8 +532,8 @@ observe `Cancel`. `content.origin` is `file`;
 `src` names that file, `cross-source` for SMTC or an unmatched CDP source, otherwise `unknown`.
 `probe-cli` registers the reader without a media-state, transcription or extraction provider,
 so it reports metadata and the no-engine note for audio until a caller injects them, and leaves
-a local video to the video reader (the audio reader claims a video only when an engine is
-injected). macOS compiles the
+a local video to the video reader (the audio reader claims a video only when both an engine and
+an extractor are injected). macOS compiles the
 same local-file, extraction and transcript paths; SMTC is `Unsupported` there.
 
 ## 6. Out of scope for the boundary

@@ -58,6 +58,15 @@ pub const MAX_TRANSCRIPT_SEGMENT_CHARS: usize = 2_000;
 /// The hard deadline for one audio-track extraction.
 pub const AUDIO_EXTRACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The largest extracted audio track accepted, in bytes (32 MiB; about 17 minutes of 16 kHz
+/// mono PCM). `FfmpegAudio` also passes it to `ffmpeg -fs`, so an over-long track is never
+/// written past the cap.
+pub const MAX_AUDIO_TRACK_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The media-session probe used by [`AudioReader::applies`] to recognize a streaming app. It
+/// only bounds the session enumeration, not the read itself.
+const SESSION_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
+
 // `ts`/`mts` are deliberately absent: they are also TypeScript source extensions.
 const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "mp3", "m4a", "aac", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff", "caf", "amr",
@@ -97,8 +106,10 @@ pub trait TranscriptionPort: Send + Sync {
 }
 
 /// Extracts a local video's audio track into a temporary file for [`TranscriptionPort`]. The
-/// reader removes the returned file after the transcription attempt; an implementation must
-/// write only to caller-owned managed storage and observe `cancel` and `deadline`.
+/// reader removes the returned file after the transcription attempt only when it is not the
+/// source path, so an extractor that points at the video itself can never make the reader
+/// delete the user's media. An implementation must write only to caller-owned managed storage
+/// and observe `cancel` and `deadline`.
 pub trait AudioExtractionPort: Send + Sync {
     fn extract(
         &self,
@@ -191,11 +202,18 @@ impl AudioReader {
                     "the audio source is remote; transcription needs a local file",
                 ));
             }
+            AudioSourceKind::Streaming => {
+                return Err(Issue::new(
+                    IssueKind::Unsupported,
+                    "the audio source is a streaming app; transcription needs a local file",
+                ));
+            }
         };
         let extracted = kind == AudioSourceKind::VideoFile;
         let result = transcriber.transcribe(&audio, deadline, cancel);
-        if extracted {
-            // The extracted track is an intermediate; the transcript owns the content.
+        if extracted && audio.as_path() != path {
+            // The extracted track is an intermediate; the transcript owns the content. Never
+            // remove the source itself: a caller-supplied extractor may return the video path.
             let _ = std::fs::remove_file(&audio);
         }
         let transcript = result?;
@@ -235,16 +253,29 @@ impl Reader for AudioReader {
         ReaderKind::Audio
     }
 
-    /// Run for a local audio file, a local video file (its audio track) or an `http(s)` audio
-    /// URL. A video is claimed only when a transcription engine is injected, so an
+    /// Run for a local audio file, a local video file (its audio track), an `http(s)` audio URL,
+    /// or a streaming app with no file source whose focused-app media session exists. A video is
+    /// claimed only when both a transcription engine and an extractor are injected, so an
     /// unconfigured reader does not add a second, transcript-less item to the video reader's
-    /// capture. A bare browser page or a streaming app without a file source is not claimed:
-    /// loopback capture is a separate opt-in issue.
+    /// capture. The streaming probe enumerates OS sessions once with a short bound; loopback
+    /// capture remains a separate opt-in issue.
     fn applies(&self, context: &ReaderContext) -> bool {
-        match detect(context) {
-            Some(source) => source.kind != AudioSourceKind::VideoFile || self.transcriber.is_some(),
-            None => false,
+        if let Some(source) = detect(context) {
+            return match source.kind {
+                AudioSourceKind::VideoFile => {
+                    self.transcriber.is_some() && self.extractor.is_some()
+                }
+                AudioSourceKind::AudioFile | AudioSourceKind::Remote => true,
+                AudioSourceKind::Streaming => unreachable!("detect never returns a stream"),
+            };
         }
+        if context.document_path.is_some() {
+            return false;
+        }
+        let probe = Instant::now() + SESSION_DISCOVERY_TIMEOUT;
+        self.sessions
+            .sessions(Some(probe), &Cancel::default())
+            .is_ok_and(|sessions| session_source(context, &sessions).is_some())
     }
 
     fn read(
@@ -261,15 +292,29 @@ impl Reader for AudioReader {
         if out_of_time(deadline) {
             return Err(over_budget(started));
         }
-        let Some(source) = detect(context) else {
-            return Err(ReaderFailure::spent(
-                Issue::new(
-                    IssueKind::Unsupported,
-                    "audio_analyzer does not apply: the context names no audio file, video file \
-                     or audio URL",
-                ),
-                spent(started),
-            ));
+        let mut issues = Vec::new();
+        let mut sessions_snapshot = None;
+        let source = match detect(context) {
+            Some(source) => source,
+            None => match self.sessions.sessions(deadline, cancel) {
+                Ok(sessions) => match session_source(context, &sessions) {
+                    Some(source) => {
+                        sessions_snapshot = Some(sessions);
+                        source
+                    }
+                    None => {
+                        return Err(ReaderFailure::spent(
+                            Issue::new(
+                                IssueKind::Unsupported,
+                                "audio_analyzer does not apply: the context names no audio file, \
+                                 video file or audio URL, and the focused app has no media session",
+                            ),
+                            spent(started),
+                        ));
+                    }
+                },
+                Err(issue) => return Err(ReaderFailure::spent(issue, spent(started))),
+            },
         };
         let AudioSource {
             locator,
@@ -283,7 +328,6 @@ impl Reader for AudioReader {
             report = report.attention("selection", selection);
         }
 
-        let mut issues = Vec::new();
         let mut position = PositionInfo::default();
         if let Some(provider) = &self.state {
             match provider.state(context, deadline, cancel) {
@@ -300,9 +344,14 @@ impl Reader for AudioReader {
             return Err(cancelled(started));
         }
 
-        // The OS session is the fallback, not a second opinion: an exact CDP position wins.
+        // The OS session is the fallback, not a second opinion: an exact CDP position wins. A
+        // streaming source already fetched the sessions to identify itself, so reuse them.
         if position.source.is_none() {
-            match self.sessions.sessions(deadline, cancel) {
+            let sessions = match sessions_snapshot.take() {
+                Some(sessions) => Ok(sessions),
+                None => self.sessions.sessions(deadline, cancel),
+            };
+            match sessions {
                 Ok(sessions) => {
                     let (info, more) = position_from_sessions(context, &sessions, path.as_deref());
                     merge_position(&mut position, info);
@@ -325,10 +374,17 @@ impl Reader for AudioReader {
                 "the audio source is a remote stream; only metadata and position are reported \
                  (loopback capture is out of scope)",
             ));
+        } else if kind == AudioSourceKind::Streaming {
+            issues.push(Issue::new(
+                IssueKind::Downgraded,
+                "the audio source is a streaming app with no local file; only metadata and \
+                 position are reported (loopback capture is out of scope)",
+            ));
         } else if let Some(local) = path.as_deref().filter(|_| !out_of_time(deadline)) {
             match self.transcribe_source(local, kind, deadline, cancel) {
                 Ok((raw, label, channel)) => {
-                    let (transcript, more) = sanitize_transcript(raw);
+                    let (transcript, more) =
+                        sanitize_transcript(raw, position.seconds.map(|anchor| anchor.max(0.0)));
                     issues.extend(more);
                     if transcript.segments.is_empty() {
                         issues.push(Issue::new(
@@ -491,7 +547,9 @@ impl AudioExtractionPort for FfmpegAudio {
         let mut child = Command::new(&self.binary)
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
             .arg(video)
-            .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "-y"])
+            .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "-fs"])
+            .arg(MAX_AUDIO_TRACK_BYTES.to_string())
+            .arg("-y")
             .arg(&track)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -561,6 +619,15 @@ impl AudioExtractionPort for FfmpegAudio {
 }
 
 fn check_track(path: &Path) -> Result<(), Issue> {
+    let result = check_track_inner(path);
+    if result.is_err() {
+        // An unusable intermediate must not accumulate in the caller's managed directory.
+        remove_track(path);
+    }
+    result
+}
+
+fn check_track_inner(path: &Path) -> Result<(), Issue> {
     let metadata = std::fs::metadata(path).map_err(|error| {
         Issue::new(
             IssueKind::Failed,
@@ -571,6 +638,15 @@ fn check_track(path: &Path) -> Result<(), Issue> {
         return Err(Issue::new(
             IssueKind::Failed,
             "ffmpeg produced no regular audio track; it was not used",
+        ));
+    }
+    if metadata.len() > MAX_AUDIO_TRACK_BYTES {
+        return Err(Issue::new(
+            IssueKind::Downgraded,
+            format!(
+                "ffmpeg wrote more than the {MAX_AUDIO_TRACK_BYTES}-byte audio-track cap; the \
+                 track was not used"
+            ),
         ));
     }
     Ok(())
@@ -587,6 +663,8 @@ enum AudioSourceKind {
     AudioFile,
     VideoFile,
     Remote,
+    /// A streaming app with no file or audio URL, identified by its focused-app media session.
+    Streaming,
 }
 
 struct AudioSource {
@@ -618,6 +696,18 @@ fn detect(context: &ReaderContext) -> Option<AudioSource> {
         return source_for_path(path);
     }
     None
+}
+
+/// A streaming app with no file source: it has no locator, but the focused app's media session
+/// supplies state, position, duration and title. #232 says such a source yields metadata plus an
+/// issue and never invented content.
+fn session_source(context: &ReaderContext, sessions: &MediaSessions) -> Option<AudioSource> {
+    select_session(context, sessions, None)?;
+    Some(AudioSource {
+        locator: ReaderLocator::none(),
+        path: None,
+        kind: AudioSourceKind::Streaming,
+    })
 }
 
 fn source_for_path(path: PathBuf) -> Option<AudioSource> {
@@ -945,9 +1035,15 @@ fn with_position(mut report: ReaderReport, position: &PositionInfo) -> ReaderRep
 
 // --- Transcript ------------------------------------------------------------------------------
 
-/// Drop malformed or empty segments, put the rest in time order, and apply the count cap. The
-/// engine is caller-supplied code, so its output is validated like any other untrusted input.
-fn sanitize_transcript(mut transcript: Transcript) -> (Transcript, Vec<Issue>) {
+/// Drop malformed or empty segments, put the rest in time order, and apply the count cap. When
+/// the engine returns more than [`MAX_TRANSCRIPT_SEGMENTS`], keep the segments nearest `anchor`
+/// so a long recording's current position still has a transcript window; with no anchor, keep
+/// the earliest ones. The engine is caller-supplied code, so its output is validated like any
+/// other untrusted input.
+fn sanitize_transcript(
+    mut transcript: Transcript,
+    anchor: Option<f64>,
+) -> (Transcript, Vec<Issue>) {
     let mut issues = Vec::new();
     let mut valid = Vec::with_capacity(transcript.segments.len());
     let mut skipped = 0usize;
@@ -967,15 +1063,36 @@ fn sanitize_transcript(mut transcript: Transcript) -> (Transcript, Vec<Issue>) {
         valid.push(segment);
     }
     valid.sort_by(|left, right| left.start_s.total_cmp(&right.start_s));
+    let last_end = valid.last().map(|segment| segment.end_s);
     if valid.len() > MAX_TRANSCRIPT_SEGMENTS {
-        valid.truncate(MAX_TRANSCRIPT_SEGMENTS);
+        let anchor = anchor.filter(|anchor| anchor.is_finite());
+        if let Some(anchor) = anchor {
+            valid.sort_by(|left, right| {
+                segment_distance(left, anchor).total_cmp(&segment_distance(right, anchor))
+            });
+            valid.truncate(MAX_TRANSCRIPT_SEGMENTS);
+            valid.sort_by(|left, right| left.start_s.total_cmp(&right.start_s));
+        } else {
+            valid.truncate(MAX_TRANSCRIPT_SEGMENTS);
+        }
+        // The cap can drop the tail, so keep a duration derived from the full result.
+        if transcript.duration_seconds.is_none() {
+            transcript.duration_seconds = last_end.filter(|end| *end > 0.0);
+        }
         transcript.truncated = true;
         issues.push(Issue::new(
             IssueKind::Downgraded,
-            format!(
-                "the transcription returned more than {MAX_TRANSCRIPT_SEGMENTS} segments; the \
-                 rest was dropped"
-            ),
+            if anchor.is_some() {
+                format!(
+                    "the transcription returned more than {MAX_TRANSCRIPT_SEGMENTS} segments; \
+                     only those nearest the current position were kept"
+                )
+            } else {
+                format!(
+                    "the transcription returned more than {MAX_TRANSCRIPT_SEGMENTS} segments; \
+                     the earliest were kept"
+                )
+            },
         ));
     }
     if skipped > 0 {
@@ -992,6 +1109,17 @@ fn sanitize_transcript(mut transcript: Transcript) -> (Transcript, Vec<Issue>) {
         transcript.duration_seconds = None;
     }
     (transcript, issues)
+}
+
+/// Seconds between `anchor` and the nearest edge of `segment`; zero when the anchor is inside.
+fn segment_distance(segment: &TranscriptSegment, anchor: f64) -> f64 {
+    if anchor < segment.start_s {
+        segment.start_s - anchor
+    } else if anchor > segment.end_s {
+        anchor - segment.end_s
+    } else {
+        0.0
+    }
 }
 
 fn render_transcript_window(segments: &[TranscriptSegment], anchor: f64) -> (String, usize, bool) {
@@ -1211,6 +1339,38 @@ mod tests {
         }
     }
 
+    fn session(app_id: &str, title: &str, seconds: f64, end: f64) -> MediaSession {
+        MediaSession {
+            app_id: app_id.into(),
+            title: Some(title.into()),
+            artist: None,
+            album: None,
+            playback_state: PlaybackState::Playing,
+            start_seconds: Some(0.0),
+            end_seconds: Some(end),
+            position: Some(MediaPosition {
+                seconds,
+                observed_seconds: seconds,
+                source: MediaPositionSource::Smtc,
+                detail: None,
+            }),
+            last_updated: None,
+            issues: Vec::new(),
+        }
+    }
+
+    fn streaming_context(app_id: &str, name: &str) -> ReaderContext {
+        ReaderContext {
+            app: Some(ReaderApp {
+                id: Some(app_id.into()),
+                name: Some(name.into()),
+                pid: Some(7),
+                window_title: None,
+            }),
+            ..ReaderContext::default()
+        }
+    }
+
     fn segment(start_s: f64, end_s: f64, text: &str) -> TranscriptSegment {
         TranscriptSegment {
             start_s,
@@ -1278,6 +1438,15 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             write(&self.track, "RIFF");
             Ok(self.track.clone())
+        }
+    }
+
+    /// A degenerate but documented shape: the extractor points the reader at the video itself.
+    struct SourceExtractor;
+
+    impl AudioExtractionPort for SourceExtractor {
+        fn extract(&self, video: &Path, _: Option<Instant>, _: &Cancel) -> Result<PathBuf, Issue> {
+            Ok(video.to_path_buf())
         }
     }
 
@@ -1424,6 +1593,36 @@ mod tests {
             text.contains("content.position_alignment: cross-source"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_streaming_app_with_no_file_reports_metadata_and_an_issue() {
+        let sessions = MediaSessions {
+            current: Some(session("spotify.exe", "Track", 42.0, 300.0)),
+            sessions: Vec::new(),
+            issues: Vec::new(),
+        };
+        let reader = AudioReader::new().with_media_sessions(Arc::new(FixedSessions { sessions }));
+        let context = streaming_context("spotify.exe", "Spotify");
+        assert!(reader.applies(&context));
+
+        let text = read(&reader, &context);
+        assert!(text.contains("kind: audio"), "{text}");
+        assert!(text.contains("locator.type: none"), "{text}");
+        assert!(text.contains("position.state: playing"), "{text}");
+        assert!(text.contains("position.position_source: smtc"), "{text}");
+        assert!(text.contains("position.position_s: 42.000"), "{text}");
+        assert!(text.contains("position.duration_s: 300.000"), "{text}");
+        assert!(text.contains("position.title: Track"), "{text}");
+        assert!(text.contains("streaming app with no local file"), "{text}");
+        assert!(!text.contains("transcript."), "{text}");
+    }
+
+    #[test]
+    fn a_streaming_app_without_a_matching_session_is_not_claimed() {
+        let reader = AudioReader::new().with_media_sessions(Arc::new(NoSessions));
+        let context = streaming_context("spotify.exe", "Spotify");
+        assert!(!reader.applies(&context));
     }
 
     #[test]
@@ -1617,6 +1816,67 @@ mod tests {
     }
 
     #[test]
+    fn an_extractor_returning_the_source_never_deletes_it() {
+        let video = scratch_path("source.mp4");
+        write(&video, "the user's media");
+        let reader = reader_with_state(
+            media_state(MediaElement::Video, 12.0, false, 4, file_url(&video)),
+            Some(Arc::new(FixedTranscriber::new(default_transcript()))),
+        )
+        .with_audio_extractor(Arc::new(SourceExtractor));
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(text.contains("transcript.channel: extracted"), "{text}");
+        assert!(video.exists(), "the source video must survive the read");
+    }
+
+    #[test]
+    fn an_unusable_extracted_track_is_removed() {
+        let empty = scratch_path("empty-track.wav");
+        write(&empty, "");
+        let issue = check_track(&empty).expect_err("an empty track");
+        assert_eq!(issue.kind, IssueKind::Failed);
+        assert!(!empty.exists(), "the empty track is not kept");
+
+        let oversized = scratch_path("oversized-track.wav");
+        let file = std::fs::File::create(&oversized).expect("a sparse track");
+        file.set_len(MAX_AUDIO_TRACK_BYTES + 1)
+            .expect("a sparse track length");
+        drop(file);
+        let issue = check_track(&oversized).expect_err("an oversized track");
+        assert_eq!(issue.kind, IssueKind::Downgraded);
+        assert!(!oversized.exists(), "the oversized track is not kept");
+    }
+
+    #[test]
+    fn a_capped_transcript_keeps_the_segments_near_the_position() {
+        let audio = scratch_path("many.wav");
+        write(&audio, "RIFF");
+        let count = MAX_TRANSCRIPT_SEGMENTS + 100;
+        let segments = (0..count)
+            .map(|index| segment(index as f64, index as f64 + 0.5, &format!("line {index}")))
+            .collect();
+        let anchor = (count - 5) as f64;
+        let reader = reader_with_state(
+            audio_state(anchor, false, 4, file_url(&audio)),
+            Some(Arc::new(FixedTranscriber::new(Transcript {
+                segments,
+                ..Transcript::default()
+            }))),
+        );
+        let text = read(&reader, &context(Some(&audio), None));
+        assert!(
+            text.contains(&format!("transcript.segments: {MAX_TRANSCRIPT_SEGMENTS}")),
+            "{text}"
+        );
+        assert!(text.contains("transcript.truncated: true"), "{text}");
+        assert!(
+            text.contains(&format!("] line {}", count - 5)),
+            "the segment at the position must survive the cap: {text}"
+        );
+        assert!(text.contains("nearest the current position"), "{text}");
+    }
+
+    #[test]
     fn an_expired_budget_does_not_start_a_read() {
         let audio = scratch_path("expired.wav");
         write(&audio, "RIFF");
@@ -1649,7 +1909,7 @@ mod tests {
 
     #[test]
     fn applies_only_to_audio_files_and_audio_urls_until_an_engine_is_injected() {
-        let reader = AudioReader::new();
+        let reader = AudioReader::new().with_media_sessions(Arc::new(NoSessions));
         for name in ["a.wav", "b.mp3", "c.m4a", "d.flac"] {
             let path = PathBuf::from(name);
             assert!(reader.applies(&context(Some(&path), None)), "{name}");
@@ -1661,11 +1921,19 @@ mod tests {
         assert!(reader.applies(&context(None, Some("https://cdn.test/talk.mp3"))));
         assert!(!reader.applies(&context(None, Some("https://example.test/page"))));
 
+        // A video needs both ports: a transcriber alone would duplicate the video reader with
+        // a metadata-only audio item.
         let with_engine = AudioReader::new()
+            .with_media_sessions(Arc::new(NoSessions))
             .with_transcriber(Arc::new(FixedTranscriber::new(default_transcript())));
         for name in ["e.mp4", "f.mkv"] {
             let path = PathBuf::from(name);
-            assert!(with_engine.applies(&context(Some(&path), None)), "{name}");
+            assert!(!with_engine.applies(&context(Some(&path), None)), "{name}");
+        }
+        let complete = with_engine.with_audio_extractor(Arc::new(SourceExtractor));
+        for name in ["e.mp4", "f.mkv"] {
+            let path = PathBuf::from(name);
+            assert!(complete.applies(&context(Some(&path), None)), "{name}");
         }
     }
 

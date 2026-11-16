@@ -12,21 +12,29 @@
   note. A local video's audio track needs a separate injected `AudioExtractionPort`; the built-in
   `FfmpegAudio` extracts a 16 kHz mono WAV under the smaller of 30 seconds and the caller's
   remaining budget, kills ffmpeg on cancel, and removes the temporary WAV after the transcription
-  attempt. A missing ffmpeg is `Unsupported` and writes nothing. Engine segments are validated,
-  sorted and capped at 4000; empty, non-finite, negative or backwards segments are skipped with a
-  note. The window is ±30 s around the position, at most 60 segments and 8 KiB, with
-  `content.truncated` for clipping; the block records the source, channel (`file` or `extracted`),
-  counts, anchor, language and engine detail. A transcript duration fills an absent channel
-  duration. Remote streams stay metadata-only: the reader never fetches or records them and
-  loopback capture is out of scope. Encrypted audio is never transcribed. `content.origin` is
-  `file`, and `content.position_alignment` is `same-source`, `cross-source` or `unknown` under
-  the video reader's rules. A local video is claimed only when an engine is injected, so an
-  unconfigured capture does not add a second, transcript-less item to the video reader's.
+  attempt. Extraction passes `-fs 33554432`, and an empty, non-regular or above-32-MiB track is
+  rejected and removed; a path equal to the source is never removed, so an extractor returning
+  the video cannot delete user media. A missing ffmpeg is `Unsupported` and writes nothing.
+  Engine segments are validated and sorted; empty, non-finite, negative or backwards segments are
+  skipped with a note. More than 4000 segments are cut to the ones nearest the position (the
+  earliest when no position is known), so a late position still has a window. The window is ±30 s
+  around the position, at most 60 segments and 8 KiB, with `content.truncated` for clipping; the
+  block records the source, channel (`file` or `extracted`), counts, anchor, language and engine
+  detail. A transcript duration fills an absent channel duration. Remote streams and streaming
+  apps stay metadata-only: the reader never fetches or records them and loopback capture is out
+  of scope. A streaming app with no file or audio-extension URL is recognized through the focused
+  app's OS media session and yields a `none` locator, session metadata and a `Downgraded` note;
+  its `applies` probe bounds session enumeration to 500 ms. Encrypted audio is never transcribed.
+  `content.origin` is `file`, and `content.position_alignment` is `same-source`, `cross-source`
+  or `unknown` under the video reader's rules. A local video is claimed only when both an engine
+  and an extractor are injected, so an unconfigured capture does not add a second,
+  transcript-less item to the video reader's.
   `probe-cli` registers the reader without a state, engine or extractor, so it reports metadata
   plus the no-engine note for audio until a caller injects them. Hermetic tests cover
-  a local WAV with a window, no engine, a remote stream, SMTC fallback, a seek reset, encrypted
-  audio, malformed and capped segments, transcript duration, engine failure, video extraction and
-  temporary-file removal, an expired budget, cancellation, applicability, a missing ffmpeg and
-  untrusted registry evidence. No live transcription or loopback evidence is claimed; macOS
+  a local WAV with a window, no engine, a remote stream, a streaming app, SMTC fallback, a seek
+  reset, encrypted audio, malformed segments, a cap near a late position, transcript duration,
+  engine failure, video extraction and temporary-file removal, source preservation, unusable-track
+  removal, an expired budget, cancellation, applicability, a missing ffmpeg and untrusted
+  registry evidence. No live transcription or loopback evidence is claimed; macOS
   compiles the same local-file, extraction and transcript paths with no SMTC fallback.
   Refs #205 and #232.

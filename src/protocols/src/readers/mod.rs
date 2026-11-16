@@ -23,9 +23,9 @@ mod webpage;
 pub use accessible::{AccessibleTextReader, SCREEN_TEXT_TOOL};
 pub use audio::{
     AUDIO_EXTRACTION_TIMEOUT, AUDIO_TOOL, AudioExtractionPort, AudioReader, FfmpegAudio,
-    MAX_TRANSCRIPT_SEGMENT_CHARS, MAX_TRANSCRIPT_SEGMENTS, TRANSCRIPT_WINDOW_CHARS,
-    TRANSCRIPT_WINDOW_SECONDS, TRANSCRIPT_WINDOW_SEGMENTS, Transcript, TranscriptSegment,
-    TranscriptionPort,
+    MAX_AUDIO_TRACK_BYTES, MAX_TRANSCRIPT_SEGMENT_CHARS, MAX_TRANSCRIPT_SEGMENTS,
+    TRANSCRIPT_WINDOW_CHARS, TRANSCRIPT_WINDOW_SECONDS, TRANSCRIPT_WINDOW_SEGMENTS, Transcript,
+    TranscriptSegment, TranscriptionPort,
 };
 pub use capabilities::{
     AccessMode, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest, ContentCapability,
