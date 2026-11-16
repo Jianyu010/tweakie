@@ -150,12 +150,12 @@ pub(crate) fn media_expression() -> String {
           const v = document.querySelector('video') || document.querySelector('audio');
           if (!v) return null;
           const finite = (n) => Number.isFinite(n) ? n : null;
-          // `TextTrack` has no `src`; the `<track>` element does. Pair them by index, the
-          // order Chrome reports for the element's own tracks. A track added through
-          // `addTextTrack` has no element and therefore no source.
+          // `TextTrack` has no `src`; the `<track>` element does. Chrome links the two with
+          // `element.track`, so match by identity instead of by index: a track added through
+          // `addTextTrack` (common for MSE players) has no element and therefore no source.
           const trackElements = [...(v.querySelectorAll ? v.querySelectorAll('track') : [])];
-          const tracks = [...(v.textTracks || [])].slice(0, {max_tracks}).map((t, i) => {{
-            const element = trackElements[i];
+          const tracks = [...(v.textTracks || [])].slice(0, {max_tracks}).map((t) => {{
+            const element = trackElements.find((candidate) => candidate.track === t);
             let src = '';
             try {{
               src = element && element.src
@@ -520,6 +520,13 @@ mod tests {
         assert!(snapshot.text.ends_with('…'));
         assert_eq!(snapshot.text_chars, MAX_PAGE_TEXT_CHARS + 5);
         assert!(snapshot.truncated);
+    }
+
+    #[test]
+    fn the_media_expression_matches_tracks_by_identity() {
+        let expression = media_expression();
+        assert!(expression.contains("candidate.track === t"), "{expression}");
+        assert!(!expression.contains("trackElements[i]"), "{expression}");
     }
 
     #[test]

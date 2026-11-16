@@ -429,31 +429,39 @@ content.
 `protocols::VideoReader` (#231) resolves a locator from the focused app's `document_path` when it
 names a local video, a `file://` video URL, or a public `http(s)` URL whose path ends in a known
 video extension. A page URL without such an extension is left to a platform adapter, which is out
-of scope. The reader then reports an explicit position and a bounded caption window:
+of scope. `ts`/`mts` are deliberately not treated as video extensions because they also name
+TypeScript sources. The reader then reports an explicit position and a bounded caption window:
 
 1. position from an injected `VideoStateProvider` (the controlled Chromium channel, #227) when it
    sees the tab's `<video>`, labelled `cdp`;
 2. otherwise the OS media session (#228) for the focused app, labelled `smtc`, with the sensor's
    extrapolation and a `detail`; a session that belongs to another app is refused rather than
-   borrowed;
+   borrowed, and without an app match only an exact normalized title match to the local file
+   stem is accepted (a substring or a common stem such as `video` is not);
 3. a caller-supplied provider may report a stored position as `file`;
 4. when none answers, `position.position_source: none` and the timestamp is `unknown`.
 
 No position source is inferred from the locator. The block always carries `position_s`,
 `duration_s` and `position_source`, plus `state`, and an SMTC estimate also carries `estimated`
-and `observed_s`. A player that reports 0 s while `readyState <= 1` is still loading: that may be
-a seek reset on a source without Range support, so it is reported as `none` with `buffering` and
-an issue, never as an exact `0.000`. A `mediaKeys` element is DRM: the reader records
-`encrypted`, reports `Unsupported`, and never parses protected content or extracts its frames.
+and `observed_s`. A CDP player that reports 0 s while `readyState <= 1` is still loading: that may
+be a seek reset on a source without Range support, so it is reported as `none` with `buffering`
+and an issue, never as an exact `0.000`. A stored `file` position is trusted as reported. An
+SMTC fallback keeps a primary channel's observed timestamp (including the reset's 0 s) and drops
+its buffering flag. A `mediaKeys` element is DRM: the reader records `encrypted`, reports
+`Unsupported`, and never parses protected content or extracts its frames.
 
 Captions are decoupled from the player. The candidates are the page's caption/subtitle `<track>`
 source, then sidecars next to a local video (`<stem>.vtt`/`.srt` and
-`<stem>.<language>.vtt`/`.srt`, found with one flat, bounded directory listing). A `file://`
-track is read as a regular file with the same non-blocking open and handle re-check as the web
-reader; an `http(s)` track is one anonymous `GET` with the web reader's timeout, redirect policy
-and 5 MiB cap, then bounded to 1 MiB. A refused track is a note and the sidecar is still tried.
-VTT and SRT cues are parsed without a browser; a malformed timestamp or a cue that ends before it
-starts is skipped, and cue text is capped per cue. The window is ±30 s around the position
+`<stem>.<language>.vtt`/`.srt`, found with one flat, bounded directory listing). A page-supplied
+`file://` track is accepted only when the locator is a local video and the track is a regular file
+in that video's own directory; it is read with the same non-blocking open and handle re-check as
+the web reader. An `http(s)` track must be a public destination (a literal loopback, private,
+link-local or single-label host is refused before any request), then it is one anonymous `GET`
+with the web reader's timeout, redirect policy and 5 MiB cap, bounded to 1 MiB. A refused track is
+a note and the sidecar is still tried. Local VTT/SRT bytes are decoded as UTF-8 then Windows-1252
+(never lossy UTF-8), and a BOM is stripped before parsing. VTT and SRT cues are parsed without a
+browser; a malformed timestamp or a cue that ends before it starts is skipped, and cue text is
+capped per cue. The window is ±30 s around the position
 (anchor 0 when the position is unknown, with `anchor_source: none`), in time order, at most 40
 cues and 8 KiB; a clipped window is `content.truncated`. The block records the caption source,
 channel, kind, total cue count, window cue/character counts, anchor and language/label. A missing
@@ -462,14 +470,15 @@ can still supply visible text.
 
 `content.position_alignment` is `same-source` for a CDP position and a page track, or for a CDP
 position whose `src` names the same local file as the sidecar; an SMTC position with a sidecar is
-`cross-source`; an unknown position is `unknown`. The position and caption fetches observe
-`Cancel` and the caller's deadline; once the locator is resolved an expired deadline returns what
-was read with an `OverBudget` note rather than dropping it.
+`cross-source`; an unknown position is `unknown`. The position providers receive the caller's
+deadline, and the position and caption fetches observe `Cancel` and that deadline; once the
+locator is resolved an expired deadline returns what was read with an `OverBudget` note rather
+than dropping it.
 
 A keyframe is optional and never a screen capture. An injected `KeyframeProvider` receives the
-local file and position; `FfmpegKeyframes` runs `ffmpeg -ss <position> -i <file> -frames:v 1`
-with a 30-second hard deadline, kills it on cancellation, and writes one JPEG to a caller-owned
-managed directory. A missing ffmpeg is an `Unsupported` note and writes nothing; an encrypted
+local file, position and caller deadline; `FfmpegKeyframes` runs `ffmpeg -ss <position> -i <file>
+-frames:v 1` with a hard deadline of the smaller of 30 seconds and the caller's remaining budget,
+kills it on cancellation, and writes one JPEG to a caller-owned managed directory. A missing ffmpeg is an `Unsupported` note and writes nothing; an encrypted
 element is never extracted. `probe-cli` registers the reader without a CDP media-state or
 keyframe provider, so a local sidecar (and a caption `<track>` it can reach over HTTP) and the
 Windows SMTC fallback work out of the box; a browser position or keyframe joins when a caller

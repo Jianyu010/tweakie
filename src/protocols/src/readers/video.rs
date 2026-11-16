@@ -24,8 +24,11 @@ use common::Cancel;
 use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
 
 use crate::cdp::{MediaElement, MediaState, TextTrack};
-use crate::fetchers::{HttpFetcher, WebFetcher, decode_body, read_text_file};
-use crate::media::{MediaSession, MediaSessions, media_sessions};
+use crate::fetchers::{HttpFetcher, WebFetcher, decode_body, is_public_http_url, read_text_file};
+use crate::media::{
+    DEFAULT_TIMEOUT as MEDIA_SESSION_DEFAULT_TIMEOUT, MediaSession, MediaSessions,
+    media_sessions_with_timeout,
+};
 use crate::readers::context::ReaderContext;
 use crate::readers::registry::{Reader, ReaderFailure};
 use crate::readers::report::{
@@ -62,8 +65,10 @@ const MAX_CUE_TEXT_CHARS: usize = 2_000;
 const MAX_CAPTION_SIDECARS: usize = 8;
 const MAX_DIRECTORY_ENTRIES: usize = 512;
 const CAPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+// `ts`/`mts` are deliberately absent: they are also TypeScript source extensions, and the
+// focused app's document path would otherwise turn an editor buffer into a video.
 const VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "m4v", "webm", "mkv", "mov", "avi", "ts", "m2ts", "mts", "ogv", "3gp",
+    "mp4", "m4v", "webm", "mkv", "mov", "avi", "m2ts", "ogv", "3gp",
 ];
 
 /// Where a position came from. Every position carries one of these; `None` is not a guess.
@@ -101,18 +106,32 @@ pub struct VideoState {
 /// A read-only channel that can see a video element. The controlled Chromium adapter (#227)
 /// implements this; a test or an extension bridge can inject another.
 pub trait VideoStateProvider: Send + Sync {
-    fn state(&self, context: &ReaderContext, cancel: &Cancel) -> Result<Option<VideoState>, Issue>;
+    /// `deadline` is the caller's remaining budget; an implementation must return an
+    /// `OverBudget` issue rather than run past it.
+    fn state(
+        &self,
+        context: &ReaderContext,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<VideoState>, Issue>;
 }
 
 /// A read-only source of OS media sessions. The production implementation is the #228 sensor.
 pub trait MediaSessionProvider: Send + Sync {
-    fn sessions(&self, cancel: &Cancel) -> Result<MediaSessions, Issue>;
+    fn sessions(&self, deadline: Option<Instant>, cancel: &Cancel) -> Result<MediaSessions, Issue>;
 }
 
 /// Extracts one frame from a local video at a position. Implementations must write only to
-/// managed media storage, never capture the desktop or the player's window, and observe `cancel`.
+/// managed media storage, never capture the desktop or the player's window, and observe `cancel`
+/// and `deadline`.
 pub trait KeyframeProvider: Send + Sync {
-    fn extract(&self, video: &Path, position: f64, cancel: &Cancel) -> Result<PathBuf, Issue>;
+    fn extract(
+        &self,
+        video: &Path,
+        position: f64,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<PathBuf, Issue>;
 }
 
 /// The production media-session source: the #228 SMTC sensor (Windows) or its `Unsupported`
@@ -120,8 +139,21 @@ pub trait KeyframeProvider: Send + Sync {
 struct SystemMediaSessions;
 
 impl MediaSessionProvider for SystemMediaSessions {
-    fn sessions(&self, cancel: &Cancel) -> Result<MediaSessions, Issue> {
-        media_sessions(cancel)
+    fn sessions(&self, deadline: Option<Instant>, cancel: &Cancel) -> Result<MediaSessions, Issue> {
+        let timeout = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Issue::new(
+                        IssueKind::OverBudget,
+                        "no time is left for the media-session read",
+                    ));
+                }
+                remaining.min(MEDIA_SESSION_DEFAULT_TIMEOUT)
+            }
+            None => MEDIA_SESSION_DEFAULT_TIMEOUT,
+        };
+        media_sessions_with_timeout(timeout, cancel)
     }
 }
 
@@ -173,6 +205,7 @@ impl VideoReader {
     fn load_caption(
         &self,
         candidate: &CaptionCandidate,
+        video: Option<&Path>,
         budget: Budget,
         started: Instant,
         cancel: &Cancel,
@@ -189,7 +222,7 @@ impl VideoReader {
                     channel: "sidecar",
                     from_track: false,
                     local: true,
-                    text: decode_caption(body),
+                    text: decode_body(&body, None),
                     truncated,
                 })
             }
@@ -202,6 +235,16 @@ impl VideoReader {
                     ));
                 }
                 if let Some(path) = file_url_path(source) {
+                    // The page controls this URL. A local track is acceptable only next to the
+                    // local video it is supposed to caption; otherwise the page could make the
+                    // daemon read an arbitrary file.
+                    if !video.is_some_and(|video| same_parent(video, &path)) {
+                        return Err(Issue::new(
+                            IssueKind::Unsupported,
+                            "the page's file caption track is outside the local video's \
+                             directory; it was not read",
+                        ));
+                    }
                     let (body, truncated) = read_text_file(
                         &path,
                         MAX_CAPTION_FILE_BYTES,
@@ -216,7 +259,7 @@ impl VideoReader {
                         channel: "track",
                         from_track: true,
                         local: true,
-                        text: decode_caption(body),
+                        text: decode_body(&body, None),
                         truncated,
                     });
                 }
@@ -224,6 +267,12 @@ impl VideoReader {
                     return Err(Issue::new(
                         IssueKind::Unsupported,
                         "the page's caption track is not a file or HTTP URL; it was not read",
+                    ));
+                }
+                if !is_public_http_url(source) {
+                    return Err(Issue::new(
+                        IssueKind::Unsupported,
+                        "the page's caption track is not a public destination; it was not fetched",
                     ));
                 }
                 let timeout = fetch_timeout(budget, started);
@@ -337,7 +386,7 @@ impl Reader for VideoReader {
         let mut issues = Vec::new();
         let mut position = PositionInfo::default();
         if let Some(provider) = &self.state {
-            match provider.state(context, cancel) {
+            match provider.state(context, deadline, cancel) {
                 Ok(Some(state)) => {
                     let (info, more) = position_from_media_state(state);
                     position = info;
@@ -354,7 +403,7 @@ impl Reader for VideoReader {
         // The OS session is the fallback, not a second opinion: it can fill in a missing
         // position (and its state/duration/title), but an exact CDP position wins.
         if position.source.is_none() {
-            match self.sessions.sessions(cancel) {
+            match self.sessions.sessions(deadline, cancel) {
                 Ok(sessions) => {
                     let (info, more) = position_from_sessions(context, &sessions, path.as_deref());
                     merge_position(&mut position, info);
@@ -385,7 +434,7 @@ impl Reader for VideoReader {
             if out_of_time(deadline) {
                 return Ok(report.issue(over_budget_note()));
             }
-            match self.load_caption(candidate, budget, started, cancel) {
+            match self.load_caption(candidate, path.as_deref(), budget, started, cancel) {
                 Ok(caption) => {
                     let parsed = parse_captions(&caption.text);
                     if parsed.cues.is_empty() {
@@ -470,7 +519,7 @@ impl Reader for VideoReader {
             if out_of_time(deadline) {
                 return Ok(report.issue(over_budget_note()));
             }
-            match provider.extract(video, seconds, cancel) {
+            match provider.extract(video, seconds, deadline, cancel) {
                 Ok(frame) => match check_frame(&frame) {
                     Ok(()) => {
                         report = report
@@ -524,11 +573,30 @@ impl FfmpegKeyframes {
 }
 
 impl KeyframeProvider for FfmpegKeyframes {
-    fn extract(&self, video: &Path, position: f64, cancel: &Cancel) -> Result<PathBuf, Issue> {
+    fn extract(
+        &self,
+        video: &Path,
+        position: f64,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<PathBuf, Issue> {
         if cancel.is_cancelled() {
             return Err(Issue::new(
                 IssueKind::Cancelled,
                 "the keyframe extraction was cancelled",
+            ));
+        }
+        // The caller's remaining budget caps the fixed extraction deadline; a short capture
+        // request must not wait the full 30 seconds for a frame.
+        let limit = deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .map_or(KEYFRAME_TIMEOUT, |remaining| {
+                remaining.min(KEYFRAME_TIMEOUT)
+            });
+        if limit.is_zero() {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                "no time is left for the keyframe extraction",
             ));
         }
         if !position.is_finite() || position < 0.0 {
@@ -597,15 +665,15 @@ impl KeyframeProvider for FfmpegKeyframes {
                     "the keyframe extraction was cancelled",
                 ));
             }
-            if started.elapsed() >= KEYFRAME_TIMEOUT {
+            if started.elapsed() >= limit {
                 let _ = child.kill();
                 let _ = child.wait();
                 remove_frame(&frame);
                 return Err(Issue::new(
                     IssueKind::OverBudget,
                     format!(
-                        "ffmpeg did not finish within {} s; the keyframe was not kept",
-                        KEYFRAME_TIMEOUT.as_secs()
+                        "ffmpeg did not finish within {:.1} s; the keyframe was not kept",
+                        limit.as_secs_f64()
                     ),
                 ));
             }
@@ -770,10 +838,12 @@ fn position_from_media_state(state: VideoState) -> (PositionInfo, Vec<Issue>) {
         ));
         return (position, issues);
     }
-    // A seek on a source without Range support can leave `currentTime` at zero with the media
-    // still loading. That number is not the user's position, so it is reported as unknown with
-    // an explanation instead of an exact 0.000.
-    let reset_suspected = !media.paused
+    // A CDP seek on a source without Range support can leave `currentTime` at zero with the
+    // media still loading. That number is not the user's position, so it is reported as unknown
+    // with an explanation instead of an exact 0.000. Only a CDP observation can be a parser
+    // reset: a `file` provider reports a stored position, so its 0 s is trusted as given.
+    let reset_suspected = state.source == VideoPositionSource::Cdp
+        && !media.paused
         && !media.ended
         && current <= 0.5
         && media.ready_state <= 1
@@ -858,9 +928,12 @@ fn merge_position(base: &mut PositionInfo, filled: PositionInfo) {
     if base.source.is_none() && filled.source.is_some() {
         base.source = filled.source;
         base.seconds = filled.seconds;
-        base.observed_seconds = filled.observed_seconds;
+        base.observed_seconds = base.observed_seconds.or(filled.observed_seconds);
         base.estimated = filled.estimated;
         base.detail = filled.detail;
+        // The buffering flag belongs to the primary channel's reset observation; the position
+        // reported now came from the fallback channel.
+        base.buffering = false;
     }
     if base.state.is_none() {
         base.state = filled.state;
@@ -890,9 +963,6 @@ fn select_session<'a>(
         .iter()
         .chain(sessions.sessions.iter())
         .collect();
-    if context.app.is_none() {
-        return candidates.first().copied();
-    }
     if let Some(session) = candidates
         .iter()
         .copied()
@@ -900,16 +970,19 @@ fn select_session<'a>(
     {
         return Some(session);
     }
-    let stem = video.and_then(|video| video.file_stem())?;
-    let stem = normalize(stem.to_string_lossy().as_ref());
-    if stem.len() < 3 {
+    // The title is weaker evidence than the app id, so only an exact normalized match to the
+    // file stem is accepted. A substring match would let a common stem such as "video" borrow
+    // an unrelated app's session titled "A video"; with no focused app, no title is enough
+    // unless it names the file exactly.
+    let stem = normalize(video?.file_stem()?.to_string_lossy().as_ref());
+    if stem.is_empty() {
         return None;
     }
     candidates.iter().copied().find(|session| {
         session
             .title
             .as_deref()
-            .is_some_and(|title| normalize(title).contains(&stem))
+            .is_some_and(|title| normalize(title) == stem)
     })
 }
 
@@ -1333,6 +1406,28 @@ fn same_path(src: &str, path: &Path) -> bool {
     }
 }
 
+/// Whether a page-supplied local track sits in the local video's directory. A track in a
+/// subdirectory is not accepted: the page does not get to name a path outside the video's folder.
+fn same_parent(video: &Path, track: &Path) -> bool {
+    let video = lexical_path(video);
+    let track = lexical_path(track);
+    match (video.parent(), track.parent()) {
+        (Some(video), Some(track)) => {
+            #[cfg(windows)]
+            {
+                video
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&track.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                video == track
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Remove `.` and resolve `..` without touching the filesystem, so a `file://` URL whose path
 /// contains `..` compares equal to the app-reported path.
 fn lexical_path(path: &Path) -> PathBuf {
@@ -1349,14 +1444,6 @@ fn lexical_path(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-fn decode_caption(bytes: Vec<u8>) -> String {
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if text.starts_with('\u{feff}') {
-        text.drain(..'\u{feff}'.len_utf8());
-    }
-    text
 }
 
 fn cap_text(mut text: String, max_bytes: usize) -> (String, bool) {
@@ -1550,7 +1637,12 @@ mod tests {
     }
 
     impl VideoStateProvider for FixedState {
-        fn state(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<VideoState>, Issue> {
+        fn state(
+            &self,
+            _: &ReaderContext,
+            _: Option<Instant>,
+            _: &Cancel,
+        ) -> Result<Option<VideoState>, Issue> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.state.clone())
         }
@@ -1559,7 +1651,7 @@ mod tests {
     struct NoSessions;
 
     impl MediaSessionProvider for NoSessions {
-        fn sessions(&self, _: &Cancel) -> Result<MediaSessions, Issue> {
+        fn sessions(&self, _: Option<Instant>, _: &Cancel) -> Result<MediaSessions, Issue> {
             Ok(MediaSessions::default())
         }
     }
@@ -1569,7 +1661,7 @@ mod tests {
     }
 
     impl MediaSessionProvider for FixedSessions {
-        fn sessions(&self, _: &Cancel) -> Result<MediaSessions, Issue> {
+        fn sessions(&self, _: Option<Instant>, _: &Cancel) -> Result<MediaSessions, Issue> {
             Ok(self.sessions.clone())
         }
     }
@@ -1617,7 +1709,13 @@ mod tests {
     }
 
     impl KeyframeProvider for FixedKeyframes {
-        fn extract(&self, _: &Path, _: f64, _: &Cancel) -> Result<PathBuf, Issue> {
+        fn extract(
+            &self,
+            _: &Path,
+            _: f64,
+            _: Option<Instant>,
+            _: &Cancel,
+        ) -> Result<PathBuf, Issue> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail {
                 return Err(Issue::new(IssueKind::Failed, "ffmpeg failed"));
@@ -1947,6 +2045,154 @@ mod tests {
     }
 
     #[test]
+    fn a_page_caption_track_on_a_private_host_is_not_fetched() {
+        let video = scratch_path("private-track.mp4");
+        let mut state = media_state(10.0, true, 4, file_url(&video));
+        state.tracks = vec![TextTrack {
+            kind: "captions".into(),
+            label: "Private".into(),
+            language: "en".into(),
+            mode: "showing".into(),
+            src: "http://127.0.0.1:9/captions.vtt".into(),
+        }];
+        let fetcher = Arc::new(FixedFetcher::ok(VTT));
+        let reader = reader_with_state(state).with_fetcher(fetcher.clone());
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(text.contains("not a public destination"), "{text}");
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
+        assert!(!text.contains("second"), "{text}");
+    }
+
+    #[test]
+    fn a_page_file_track_outside_the_video_directory_is_refused() {
+        let directory = scratch_path("confined-dir");
+        std::fs::create_dir_all(&directory).expect("a video directory");
+        let video = directory.join("confined.mp4");
+        let outside = scratch_path("outside.vtt");
+        write(&outside, VTT);
+        let mut state = media_state(10.0, true, 4, file_url(&video));
+        state.tracks = vec![TextTrack {
+            kind: "captions".into(),
+            label: "Outside".into(),
+            language: "en".into(),
+            mode: "showing".into(),
+            src: file_url(&outside),
+        }];
+        let reader = reader_with_state(state);
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(
+            text.contains("outside the local video's directory"),
+            "{text}"
+        );
+        assert!(!text.contains("second"), "{text}");
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_common_file_stem_does_not_borrow_another_apps_session() {
+        let directory = scratch_path("common-stem-dir");
+        std::fs::create_dir_all(&directory).expect("a video directory");
+        let video = directory.join("video.mp4");
+        let reader = VideoReader::new().with_media_sessions(Arc::new(FixedSessions {
+            sessions: sessions_with(smtc_session("Spotify.exe", Some(16.831))),
+        }));
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(text.contains("position.position_source: none"), "{text}");
+        assert!(
+            text.contains("does not belong to the focused app"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn an_exact_title_match_can_name_a_local_video() {
+        let directory = scratch_path("exact-title-dir");
+        std::fs::create_dir_all(&directory).expect("a video directory");
+        let video = directory.join("concert.mp4");
+        let mut session = smtc_session("Unknown.exe", Some(20.0));
+        session.title = Some("concert".into());
+        let reader = VideoReader::new().with_media_sessions(Arc::new(FixedSessions {
+            sessions: sessions_with(session),
+        }));
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(text.contains("position.position_source: smtc"), "{text}");
+        assert!(text.contains("position.position_s: 20.000"), "{text}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_stored_position_at_zero_is_trusted() {
+        let video = scratch_path("stored.mp4");
+        let reader = VideoReader::new()
+            .with_state_provider(Arc::new(FixedState {
+                state: Some(VideoState {
+                    media: media_state(0.0, false, 0, file_url(&video)),
+                    source: VideoPositionSource::File,
+                }),
+                calls: AtomicU64::new(0),
+            }))
+            .with_media_sessions(Arc::new(NoSessions));
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(text.contains("position.position_source: file"), "{text}");
+        assert!(text.contains("position.position_s: 0.000"), "{text}");
+        assert!(!text.contains("position.buffering"), "{text}");
+    }
+
+    #[test]
+    fn an_smtc_fallback_keeps_the_reset_observation() {
+        let video = scratch_path("reset-smtc.mp4");
+        let reader = VideoReader::new()
+            .with_state_provider(Arc::new(FixedState {
+                state: Some(VideoState {
+                    media: media_state(0.0, false, 1, file_url(&video)),
+                    source: VideoPositionSource::Cdp,
+                }),
+                calls: AtomicU64::new(0),
+            }))
+            .with_media_sessions(Arc::new(FixedSessions {
+                sessions: sessions_with(smtc_session("Chrome", Some(42.0))),
+            }));
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(text.contains("position.position_source: smtc"), "{text}");
+        assert!(text.contains("position.position_s: 42.000"), "{text}");
+        assert!(text.contains("position.observed_s: 0.000"), "{text}");
+        assert!(!text.contains("position.buffering: true"), "{text}");
+    }
+
+    #[test]
+    fn a_windows_1252_sidecar_is_decoded_not_replaced() {
+        let video = scratch_path("latin1.mp4");
+        let sidecar = video.with_extension("srt");
+        std::fs::write(
+            &sidecar,
+            b"1\r\n00:00:00,000 --> 00:00:02,000\r\ncaf\xe9\r\n",
+        )
+        .expect("a sidecar");
+        let reader = reader_with_state(media_state(1.0, true, 4, file_url(&video)));
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(text.contains("café"), "{text}");
+        let _ = std::fs::remove_file(&sidecar);
+    }
+
+    #[test]
+    fn an_expired_deadline_skips_the_keyframe() {
+        let directory = scratch_path("frame-deadline");
+        let video = scratch_path("deadline.mp4");
+        write(&video, "not really a video");
+        let provider = FfmpegKeyframes::with_binary(&directory, "ffmpeg-does-not-exist");
+        let deadline = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a past instant");
+        let issue = provider
+            .extract(&video, 1.0, Some(deadline), &Cancel::default())
+            .expect_err("an expired deadline");
+        assert_eq!(issue.kind, IssueKind::OverBudget);
+        assert!(!directory.exists());
+    }
+
+    #[test]
     fn no_caption_source_is_a_note_but_the_position_is_kept() {
         let video = scratch_path("silent.mp4");
         let reader = reader_with_state(media_state(12.0, true, 4, file_url(&video)));
@@ -1964,6 +2210,8 @@ mod tests {
         assert!(reader.applies(&context(None, Some("https://example.test/a.webm?x=1"))));
         assert!(!reader.applies(&context(Some(Path::new("C:\\v\\a.pdf")), None)));
         assert!(!reader.applies(&context(Some(Path::new("C:\\v\\a.html")), None)));
+        assert!(!reader.applies(&context(Some(Path::new("C:\\v\\a.ts")), None)));
+        assert!(!reader.applies(&context(Some(Path::new("C:\\v\\a.mts")), None)));
         assert!(!reader.applies(&context(None, Some("https://example.test/watch?v=1"))));
     }
 
@@ -2134,7 +2382,7 @@ mod tests {
         let provider =
             FfmpegKeyframes::with_binary(scratch_dir(), "tweakie-no-such-ffmpeg-binary-9f3c");
         let issue = provider
-            .extract(&video, 1.0, &Cancel::default())
+            .extract(&video, 1.0, None, &Cancel::default())
             .expect_err("no ffmpeg");
         assert_eq!(issue.kind, IssueKind::Unsupported);
         assert!(
@@ -2151,7 +2399,7 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("a directory");
         let provider = FfmpegKeyframes::new(scratch_dir());
         let issue = provider
-            .extract(&directory, 1.0, &Cancel::default())
+            .extract(&directory, 1.0, None, &Cancel::default())
             .expect_err("not a file");
         assert_eq!(issue.kind, IssueKind::Unsupported);
         let _ = std::fs::remove_dir(&directory);

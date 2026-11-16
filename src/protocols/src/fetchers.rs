@@ -291,10 +291,21 @@ fn is_latin1(label: &str) -> bool {
     )
 }
 
+/// Whether a URL that came from page content (a caption track) is a public destination. Unlike a
+/// redirect check, this validates the initial URL too: the user is not looking at this address.
+pub(crate) fn is_public_http_url(value: &str) -> bool {
+    reqwest::Url::parse(value)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && is_public_url(&url))
+}
+
 /// Whether a redirect target is a public destination. A literal loopback/private/link-local IP,
 /// `localhost`, a `.local`/`.internal` name or a single-label intranet name is refused. The
 /// initial URL is exempt: the user is already looking at it.
 fn is_public_redirect(url: &reqwest::Url) -> bool {
+    is_public_url(url)
+}
+
+fn is_public_url(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -321,6 +332,11 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 || ip.octets()[0] == 0)
         }
         IpAddr::V6(ip) => {
+            // An IPv4-mapped address reaches the same service as the IPv4 address; judge it as
+            // one instead of treating `::ffff:127.0.0.1` as an ordinary global IPv6 address.
+            if let Some(ip) = ip.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(ip));
+            }
             let segments = ip.segments();
             !(ip.is_loopback()
                 || ip.is_unspecified()
@@ -363,6 +379,29 @@ mod tests {
             .join("webpage-reader-tests");
         std::fs::create_dir_all(&directory).expect("the test scratch directory");
         directory
+    }
+
+    #[test]
+    fn only_public_initial_urls_are_accepted_for_page_content() {
+        for private in [
+            "http://127.0.0.1:9/a.vtt",
+            "http://[::1]/a.vtt",
+            "http://[::ffff:127.0.0.1]/a.vtt",
+            "http://169.254.169.254/latest",
+            "http://10.0.0.1/a.vtt",
+            "http://localhost/a.vtt",
+            "http://router.local/a.vtt",
+            "http://intranet/a.vtt",
+            "file:///tmp/a.vtt",
+        ] {
+            assert!(!is_public_http_url(private), "{private}");
+        }
+        for public in [
+            "https://example.com/a.vtt",
+            "http://example.com:8080/a.vtt?x=1",
+        ] {
+            assert!(is_public_http_url(public), "{public}");
+        }
     }
 
     /// A one-request loopback server; returns its URL and the serving thread.
