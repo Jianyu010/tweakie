@@ -443,20 +443,7 @@ impl Reader for PdfReader {
                 format!("the text scan could not read page {page}: {error}"),
             ));
         }
-        // A document with no text at all is the scanned-PDF signal, but only an exhaustive,
-        // error-free scan can say that. A stopped scan names what was examined and keeps the
-        // lower-bound marker; a failed page is a read failure, not a scanned document.
-        if page_extract_ok && page_chars == 0 && scan.chars == 0 && scan.failed.is_none() {
-            let note = if scan.scanned == pages {
-                "the PDF has no extractable text; it may be scanned and OCR is out of scope"
-                    .to_owned()
-            } else {
-                format!(
-                    "no extractable text was found in the first {} of {pages} pages; the scan \
-                     stopped there",
-                    scan.scanned
-                )
-            };
+        if let Some(note) = scanned_note(page_extract_ok, page_chars, &scan, pages) {
             report = report.issue(Issue::new(IssueKind::Downgraded, note));
         }
         if cancel.is_cancelled() {
@@ -478,6 +465,31 @@ struct TextScan {
     chars: usize,
     scanned: u32,
     failed: Option<(u32, String)>,
+}
+
+/// The note about a scan that found no text, if it is safe to say anything. A failed page is a
+/// read failure and a scan that examined no page at all (the deadline expired first) is not a
+/// statement about the document; in both cases the failure or `OverBudget` note already explains
+/// it. Only an exhaustive scan can call the document scanned.
+fn scanned_note(
+    page_extract_ok: bool,
+    page_chars: usize,
+    scan: &TextScan,
+    pages: u32,
+) -> Option<String> {
+    if !page_extract_ok || page_chars > 0 || scan.chars > 0 || scan.failed.is_some() {
+        return None;
+    }
+    match scan.scanned {
+        scanned if scanned == pages => Some(
+            "the PDF has no extractable text; it may be scanned and OCR is out of scope".into(),
+        ),
+        0 => None,
+        scanned => Some(format!(
+            "no extractable text was found in the first {scanned} of {pages} pages; the scan \
+             stopped there"
+        )),
+    }
 }
 
 /// The full-text character count over at most [`PDF_SCAN_PAGES`] pages.
@@ -1204,6 +1216,52 @@ mod tests {
         let text = text_of(&read(&PdfReader::new(), &context_for(&link)));
         assert!(text.contains("not a regular file"), "{text}");
         let _ = std::fs::remove_dir(&directory);
+    }
+
+    #[test]
+    fn a_scan_that_examined_no_page_claims_nothing() {
+        let none = TextScan {
+            chars: 0,
+            scanned: 0,
+            failed: None,
+        };
+        assert_eq!(scanned_note(true, 0, &none, 5), None);
+
+        let partial = TextScan {
+            chars: 0,
+            scanned: 3,
+            failed: None,
+        };
+        assert!(
+            scanned_note(true, 0, &partial, 5)
+                .expect("a note")
+                .contains("first 3 of 5 pages")
+        );
+
+        let whole = TextScan {
+            chars: 0,
+            scanned: 5,
+            failed: None,
+        };
+        assert!(
+            scanned_note(true, 0, &whole, 5)
+                .expect("a note")
+                .contains("may be scanned")
+        );
+
+        let failed = TextScan {
+            chars: 0,
+            scanned: 2,
+            failed: Some((3, "boom".into())),
+        };
+        assert_eq!(scanned_note(true, 0, &failed, 5), None);
+
+        let with_text = TextScan {
+            chars: 5,
+            scanned: 1,
+            failed: None,
+        };
+        assert_eq!(scanned_note(true, 0, &with_text, 5), None);
     }
 
     #[test]

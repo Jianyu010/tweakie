@@ -32,5 +32,6 @@
   replaced between the checks cannot become a device or grow past the bound; on Unix the open is
   non-blocking so a FIFO swapped in after the metadata check cannot stall it. A page whose text
   extraction fails is reported as a `Failed` issue naming the page instead of the scanned-PDF
-  note, which now requires an error-free scan. No live PDF viewer evidence is claimed, and the
+  note, which now requires an error-free scan; a scan that examined no page (deadline expired
+  first) says nothing about the document. No live PDF viewer evidence is claimed, and the
   capability manifest keeps its existing statuses. Refs #205 and #229.
