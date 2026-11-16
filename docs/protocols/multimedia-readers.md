@@ -2,9 +2,9 @@
 
 [Documentation updates](../UPDATES.md) · [Pending entries](../updates/README.md)
 
-**Status: implemented boundary (issue #224, part of #205). The PDF, web page, video and audio
-readers are implemented; the document family and live adapters are in-flight child issues; the
-capability statuses below say what is actually verified.**
+**Status: implemented boundary (issue #224, part of #205). The PDF, web page, video, audio and
+document-family readers are implemented; the live position adapters (#234–#236) are in-flight
+child issues; the capability statuses below say what is actually verified.**
 
 Stream 1 reads the long content a user is looking at: PDF, web page, video, audio, and the
 document family (TXT/MD/DOCX/XLSX/PPTX). The reader boundary is deliberately locator-first: a
@@ -547,9 +547,53 @@ a local video to the video reader (the audio reader claims a video only when bot
 an extractor are injected). macOS compiles the
 same local-file, extraction and transcript paths; SMTC is `Unsupported` there.
 
+## 5h. Document reader
+
+`protocols::DocumentReader` reads a TXT, Markdown, DOCX, XLSX or PPTX document named by the
+focused app's `document_path` or a `file://` URL, or an `http(s)` URL with one of those
+extensions (#233). It reports the locator, the format (`position.format`), a bounded content
+window and the structure the file itself carries:
+
+- TXT: the text window, `line_count` and the detected `encoding` (BOM-aware UTF-8/UTF-16, else
+  UTF-8, else Windows-1252).
+- Markdown: the same, plus an ATX/setext heading outline of at most 200 entries rendered as
+  `position.outline.N` values under an 8 KiB total, and the first H1 as `title`.
+- DOCX: paragraph text with heading depth from `pStyle`/`outlineLvl`, the paragraph count, an
+  outline, and `docProps/core.xml` title/author.
+- XLSX: sheet count, and per sheet its name, hidden flag and dimension; the first three sheets
+  are previewed for at most 20 rows and 8 columns. Shared strings are resolved; formulas are
+  never evaluated, only cached values are shown, with a note.
+- PPTX: slide count in presentation order from `ppt/presentation.xml` relationships (falling
+  back to numeric part order), slide text and speaker notes, and `slides_read`.
+
+A package is read only from the saved file. The reader opens the bounded regular file (64 MiB
+cap) once, re-checks the handle, and parses the ZIP in memory. Package limits are a 16 MiB
+decompressed part, 48 MiB decompressed per read, and 10,000 entries; only stored and deflate
+entries are accepted, encrypted and ZIP64-size entries are refused, the local header name must
+match the central directory, and a size mismatch or an over-declared expansion is a failure.
+DOCX/XLSX/PPTX macros are reported by the presence of `vbaProject.bin` and never run; external
+relationships are never followed and embedded objects are never extracted. A remote document
+URL is a locator only — the reader does not download it. Non-package formats are decoded from
+the bounded bytes without a parser library, and a malformed package or missing required part is
+a locator plus a `Failed` issue rather than content.
+
+The live position belongs to the running editor, not the file. The reader accepts an injected
+`DocumentPositionProvider` (the Office COM, WPS and Notepad adapters of #234–#236 implement it)
+and never imports those adapters. A provider report is merged as `page`, `sheet`, `slide`,
+`line`, `column` and `position_source`; its saved flag sets `source.saved`, and a false flag
+makes the file content `stale`. File content is never reported `live`. Without a position the
+block carries a `Downgraded` note that the live position is unknown, and
+`content.position_alignment` is `unknown`; with a position it is `cross-source`, because the
+file bytes and the editor's cursor are not proof of the same state. `probe-cli` registers the
+reader without a provider, so it parses the saved file and reports the unknown-position note.
+Hermetic tests cover all five formats, the outline/window caps, encoding fallbacks, the package
+bounds and refusals, macro/formula notes, remote locators, provider save/position merging, and
+cancellation/deadline handling. No live editor position is claimed until the adapters of
+#234–#236 land; macOS compiles and tests the same file paths.
+
 ## 6. Out of scope for the boundary
 
-Document readers (#233), the COM, UIA and AX adapters
+The COM, UIA and AX adapters
 (#234–#236), OCR fallback, browser extensions, platform video adapters (Bilibili, YouTube),
 concrete transcription engines and models (the port is the boundary), loopback audio capture,
 meeting-app integrations, and platform-specific Feishu-class

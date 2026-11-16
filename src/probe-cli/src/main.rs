@@ -37,7 +37,7 @@ use probe::api::{
     MediaRead, ProbeDaemon, ProbeService, capture_readers_from, extract_context,
 };
 use protocols::api::{
-    AccessibleTextReader, AudioReader, ReaderRegistry, VideoReader, WebPageReader,
+    AccessibleTextReader, AudioReader, DocumentReader, ReaderRegistry, VideoReader, WebPageReader,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -334,6 +334,11 @@ fn daemon(args: Vec<String>) -> ExitCode {
         Arc::new(WebPageReader::new()),
         Arc::new(VideoReader::new()),
         Arc::new(AudioReader::new()),
+        // The document reader (#233) parses the saved file without a live position provider; an
+        // open editor's page/sheet/slide/caret position joins when a caller injects one
+        // (#234–#236). The generic reader stays last: it runs only when no specific reader
+        // produced evidence (#240).
+        Arc::new(DocumentReader::new()),
         Arc::new(AccessibleTextReader::new(driver.clone())),
     ]);
     let service = DaemonService {

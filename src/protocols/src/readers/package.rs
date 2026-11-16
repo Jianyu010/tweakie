@@ -1,0 +1,568 @@
+//! Bounded read-only ZIP access for the Office Open XML document family (issue #233).
+//!
+//! DOCX, XLSX and PPTX are ZIP packages. This module reads the central directory, then inflates
+//! only the parts a reader names, never extracting anything to disk and never trusting a size
+//! the package declares for more than a cap. It exists instead of a general unzip dependency so
+//! the reader controls every bound: the package file, the entry count, one part's decompressed
+//! size and the total decompressed bytes per read. Encrypted entries and compression methods
+//! other than stored/deflate are refused rather than guessed at.
+
+use std::io::Read;
+use std::time::Instant;
+
+use common::Cancel;
+use contracts::{Issue, IssueKind};
+use flate2::read::DeflateDecoder;
+
+/// The largest package file the document reader opens. A larger file is a locator plus an issue.
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The largest decompressed size accepted for one part (one XML document).
+pub(crate) const MAX_PART_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most central-directory entries a package may declare.
+pub(crate) const MAX_PACKAGE_PARTS: usize = 10_000;
+
+/// The most decompressed bytes one read may take from all parts together.
+pub(crate) const MAX_DECOMPRESSED_BYTES: usize = 48 * 1024 * 1024;
+
+const EOCD_SIGNATURE: u32 = 0x0605_4b50;
+const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
+const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
+const ZIP64_EOCD_SIGNATURE: u32 = 0x0606_4b50;
+const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
+
+/// An end-of-central-directory record is 22 bytes plus a comment of at most 65 535 bytes.
+const MAX_EOCD_SEARCH: usize = 22 + u16::MAX as usize;
+
+/// One central-directory entry. Sizes are the declared values; `read` still caps the bytes it
+/// actually produces.
+#[derive(Debug)]
+struct Entry {
+    name: String,
+    raw_name: Vec<u8>,
+    method: u16,
+    flags: u16,
+    compressed: usize,
+    uncompressed: usize,
+    offset: usize,
+}
+
+/// A parsed ZIP package over borrowed bytes.
+#[derive(Debug)]
+pub(crate) struct Package<'a> {
+    bytes: &'a [u8],
+    entries: Vec<Entry>,
+}
+
+impl<'a> Package<'a> {
+    /// Parse the central directory. A file that is not ZIP, or whose directory is inconsistent,
+    /// is a `Failed` issue; a shape the reader refuses on purpose (multi-disk, ZIP64 entry
+    /// sizes, too many entries) is `Unsupported`.
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, Issue> {
+        let eocd = find_eocd(bytes)?;
+        let comment_len = usize::from(read_u16(bytes, eocd + 20).unwrap_or(0));
+        if eocd
+            .checked_add(22)
+            .and_then(|end| end.checked_add(comment_len))
+            .is_none_or(|end| end > bytes.len())
+        {
+            return Err(failed("the ZIP end-of-directory record is truncated"));
+        }
+        let disk = read_u16(bytes, eocd + 4).unwrap_or(0);
+        let directory_disk = read_u16(bytes, eocd + 6).unwrap_or(0);
+        let disk_entries = read_u16(bytes, eocd + 8).unwrap_or(0);
+        let entries = read_u16(bytes, eocd + 10).unwrap_or(0);
+        let directory_size = read_u32(bytes, eocd + 12).unwrap_or(0);
+        let directory_offset = read_u32(bytes, eocd + 16).unwrap_or(0);
+        if disk != 0 || directory_disk != 0 || disk_entries != entries {
+            return Err(unsupported(
+                "the document spans more than one ZIP disk; it was not parsed",
+            ));
+        }
+        let (entries, directory_size, directory_offset) =
+            if entries == u16::MAX || directory_size == u32::MAX || directory_offset == u32::MAX {
+                zip64_directory(bytes, eocd)?
+            } else {
+                let size = usize::try_from(directory_size)
+                    .map_err(|_| failed("the ZIP directory size does not fit this platform"))?;
+                let offset = usize::try_from(directory_offset)
+                    .map_err(|_| failed("the ZIP directory offset does not fit this platform"))?;
+                (usize::from(entries), size, offset)
+            };
+        if entries > MAX_PACKAGE_PARTS {
+            return Err(unsupported(format!(
+                "the document declares {entries} package parts; more than {MAX_PACKAGE_PARTS} \
+                 is refused"
+            )));
+        }
+        let directory_end = directory_offset
+            .checked_add(directory_size)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| failed("the ZIP central directory lies outside the file"))?;
+        let mut cursor = directory_offset;
+        let mut parsed = Vec::with_capacity(entries.min(256));
+        for _ in 0..entries {
+            if cursor.checked_add(46).is_none_or(|end| end > directory_end)
+                || read_u32(bytes, cursor) != Some(CENTRAL_SIGNATURE)
+            {
+                return Err(failed("the ZIP central directory is malformed"));
+            }
+            let flags = read_u16(bytes, cursor + 8).unwrap_or(0);
+            let method = read_u16(bytes, cursor + 10).unwrap_or(0);
+            let compressed = read_u32(bytes, cursor + 20).unwrap_or(0);
+            let uncompressed = read_u32(bytes, cursor + 24).unwrap_or(0);
+            let name_len = usize::from(read_u16(bytes, cursor + 28).unwrap_or(0));
+            let extra_len = usize::from(read_u16(bytes, cursor + 30).unwrap_or(0));
+            let comment_len = usize::from(read_u16(bytes, cursor + 32).unwrap_or(0));
+            let offset = read_u32(bytes, cursor + 42).unwrap_or(0);
+            if compressed == u32::MAX || uncompressed == u32::MAX || offset == u32::MAX {
+                return Err(unsupported(
+                    "a ZIP64 package entry is larger than 4 GiB; it was not parsed",
+                ));
+            }
+            let name_at = cursor + 46;
+            let raw_name = bytes
+                .get(name_at..name_at + name_len)
+                .ok_or_else(|| failed("a ZIP entry name is truncated"))?;
+            if raw_name.is_empty() {
+                return Err(failed("a ZIP entry has an empty name"));
+            }
+            let name = String::from_utf8_lossy(raw_name).into_owned();
+            cursor = name_at
+                .checked_add(name_len)
+                .and_then(|at| at.checked_add(extra_len))
+                .and_then(|at| at.checked_add(comment_len))
+                .filter(|end| *end <= directory_end)
+                .ok_or_else(|| failed("the ZIP central directory is truncated"))?;
+            parsed.push(Entry {
+                name,
+                raw_name: raw_name.to_vec(),
+                method,
+                flags,
+                compressed: usize::try_from(compressed)
+                    .map_err(|_| failed("a ZIP entry size does not fit this platform"))?,
+                uncompressed: usize::try_from(uncompressed)
+                    .map_err(|_| failed("a ZIP entry size does not fit this platform"))?,
+                offset: usize::try_from(offset)
+                    .map_err(|_| failed("a ZIP entry offset does not fit this platform"))?,
+            });
+        }
+        Ok(Self {
+            bytes,
+            entries: parsed,
+        })
+    }
+
+    /// Whether the package contains a part with exactly this name. Duplicate names follow the
+    /// ZIP convention: later entries shadow earlier ones.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.entries.iter().any(|entry| entry.name == name)
+    }
+
+    /// Every entry name in central-directory order, including duplicates.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| entry.name.as_str())
+    }
+
+    /// Read one part entirely into memory, bounded by [`MAX_PART_BYTES`] and `budget`, which is
+    /// the remaining total decompressed-byte allowance for this read. `Ok(None)` means the
+    /// package has no such part.
+    pub(crate) fn read(
+        &self,
+        name: &str,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        budget: &mut usize,
+    ) -> Result<Option<Vec<u8>>, Issue> {
+        let Some(entry) = self.entries.iter().rev().find(|entry| entry.name == name) else {
+            return Ok(None);
+        };
+        if entry.flags & 0x0001 != 0 {
+            return Err(unsupported(format!(
+                "the package part {name:?} is encrypted; it was not read"
+            )));
+        }
+        if !matches!(entry.method, 0 | 8) {
+            return Err(unsupported(format!(
+                "the package part {name:?} uses ZIP compression method {}; only stored and \
+                 deflate are read",
+                entry.method
+            )));
+        }
+        if entry.uncompressed > MAX_PART_BYTES {
+            return Err(unsupported(format!(
+                "the package part {name:?} would decompress beyond {} MiB; it was not read",
+                MAX_PART_BYTES / (1024 * 1024)
+            )));
+        }
+        if entry.uncompressed > *budget {
+            return Err(unsupported(
+                "the document exceeds the total decompressed-size budget; it was not fully read",
+            ));
+        }
+        if out_of_time(deadline) {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                "the document reader reached its deadline before reading every part",
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
+        }
+        let local = entry
+            .offset
+            .checked_add(30)
+            .filter(|at| *at <= self.bytes.len())
+            .ok_or_else(|| failed("a ZIP local header lies outside the file"))?;
+        if read_u32(self.bytes, entry.offset) != Some(LOCAL_SIGNATURE) {
+            return Err(failed("a ZIP local header is missing"));
+        }
+        let local_name_len = usize::from(read_u16(self.bytes, entry.offset + 26).unwrap_or(0));
+        let local_extra_len = usize::from(read_u16(self.bytes, entry.offset + 28).unwrap_or(0));
+        let name_end = local
+            .checked_add(local_name_len)
+            .ok_or_else(|| failed("a ZIP local header is truncated"))?;
+        let local_name = self
+            .bytes
+            .get(local..name_end)
+            .ok_or_else(|| failed("a ZIP local header name is truncated"))?;
+        if local_name != entry.raw_name.as_slice() {
+            return Err(failed(
+                "a ZIP entry's local name does not match its central-directory name",
+            ));
+        }
+        let data_at = name_end
+            .checked_add(local_extra_len)
+            .ok_or_else(|| failed("a ZIP local header is truncated"))?;
+        let data_end = data_at
+            .checked_add(entry.compressed)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| failed("a ZIP entry's compressed data is truncated"))?;
+        let compressed = &self.bytes[data_at..data_end];
+        let output = match entry.method {
+            0 => {
+                if entry.compressed != entry.uncompressed {
+                    return Err(failed(
+                        "a stored ZIP entry's sizes disagree; it was not read",
+                    ));
+                }
+                compressed.to_vec()
+            }
+            _ => {
+                let limit = u64::try_from(entry.uncompressed)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                let mut output = Vec::with_capacity(entry.uncompressed.min(64 * 1024));
+                let mut decoder = DeflateDecoder::new(compressed).take(limit);
+                decoder.read_to_end(&mut output).map_err(|error| {
+                    failed(format!("a package part could not be inflated: {error}"))
+                })?;
+                if output.len() > entry.uncompressed {
+                    return Err(failed(format!(
+                        "the package part {name:?} expands beyond its declared size; it was not read"
+                    )));
+                }
+                output
+            }
+        };
+        if output.len() != entry.uncompressed {
+            return Err(failed(format!(
+                "the package part {name:?} did not inflate to its declared size"
+            )));
+        }
+        *budget = budget.saturating_sub(output.len());
+        if cancel.is_cancelled() {
+            return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
+        }
+        if out_of_time(deadline) {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                "the document reader reached its deadline while reading a part",
+            ));
+        }
+        Ok(Some(output))
+    }
+}
+
+/// Find the end-of-central-directory signature, searching no further back than the largest
+/// possible comment. A trailing comment is allowed, but the record itself must fit.
+fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
+    if bytes.len() < 22 {
+        return Err(failed("the file is too small to be a ZIP package"));
+    }
+    let lowest = bytes.len().saturating_sub(MAX_EOCD_SEARCH);
+    let highest = bytes.len() - 22;
+    (lowest..=highest)
+        .rev()
+        .find(|at| read_u32(bytes, *at) == Some(EOCD_SIGNATURE))
+        .ok_or_else(|| failed("the document is not a ZIP package"))
+}
+
+/// Read the ZIP64 end-of-central-directory values when the classic record carries `0xFFFF`
+/// markers. Entry-level ZIP64 sizes stay unsupported because the package file is capped well
+/// below 4 GiB.
+fn zip64_directory(bytes: &[u8], eocd: usize) -> Result<(usize, usize, usize), Issue> {
+    let locator = eocd
+        .checked_sub(20)
+        .ok_or_else(|| failed("the ZIP64 directory locator is missing"))?;
+    if read_u32(bytes, locator) != Some(ZIP64_LOCATOR_SIGNATURE) {
+        return Err(failed("the ZIP64 directory locator is missing"));
+    }
+    if read_u32(bytes, locator + 4) != Some(0) {
+        return Err(unsupported("the ZIP64 directory names another disk"));
+    }
+    let record = read_u64(bytes, locator + 8)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .ok_or_else(|| failed("the ZIP64 directory offset is invalid"))?;
+    if read_u32(bytes, record) != Some(ZIP64_EOCD_SIGNATURE) {
+        return Err(failed("the ZIP64 end-of-directory record is missing"));
+    }
+    if read_u32(bytes, record + 16) != Some(0) || read_u32(bytes, record + 20) != Some(0) {
+        return Err(unsupported("the ZIP64 directory spans more than one disk"));
+    }
+    let entries = read_u64(bytes, record + 32)
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| failed("the ZIP64 entry count is invalid"))?;
+    let size = read_u64(bytes, record + 40)
+        .and_then(|size| usize::try_from(size).ok())
+        .ok_or_else(|| failed("the ZIP64 directory size is invalid"))?;
+    let offset = read_u64(bytes, record + 48)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .ok_or_else(|| failed("the ZIP64 directory offset is invalid"))?;
+    Ok((entries, size, offset))
+}
+
+fn out_of_time(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+fn failed(message: impl Into<String>) -> Issue {
+    Issue::new(IssueKind::Failed, message)
+}
+
+fn unsupported(message: impl Into<String>) -> Issue {
+    Issue::new(IssueKind::Unsupported, message)
+}
+
+fn slice_at(bytes: &[u8], at: usize, len: usize) -> Option<&[u8]> {
+    let end = at.checked_add(len)?;
+    bytes.get(at..end)
+}
+
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(slice_at(bytes, at, 2)?.try_into().ok()?))
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(slice_at(bytes, at, 4)?.try_into().ok()?))
+}
+
+fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(slice_at(bytes, at, 8)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write;
+
+    struct TestEntry<'a> {
+        name: &'a str,
+        compressed: Vec<u8>,
+        method: u16,
+        flags: u16,
+        declared: u32,
+    }
+
+    impl<'a> TestEntry<'a> {
+        fn stored(name: &'a str, data: &'a [u8]) -> Self {
+            Self {
+                name,
+                compressed: data.to_vec(),
+                method: 0,
+                flags: 0,
+                declared: data.len() as u32,
+            }
+        }
+
+        fn deflated(name: &'a str, data: &'a [u8]) -> Self {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(data).unwrap();
+            let compressed = encoder.finish().unwrap();
+            Self {
+                name,
+                compressed,
+                method: 8,
+                flags: 0,
+                declared: data.len() as u32,
+            }
+        }
+    }
+
+    fn build(entries: &[TestEntry<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for entry in entries {
+            let offset = out.len() as u32;
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&entry.flags.to_le_bytes());
+            out.extend_from_slice(&entry.method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(entry.compressed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&entry.declared.to_le_bytes());
+            out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(entry.name.as_bytes());
+            out.extend_from_slice(&entry.compressed);
+
+            central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&entry.flags.to_le_bytes());
+            central.extend_from_slice(&entry.method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(entry.compressed.len() as u32).to_le_bytes());
+            central.extend_from_slice(&entry.declared.to_le_bytes());
+            central.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(entry.name.as_bytes());
+        }
+        let directory_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        let directory_size = out.len() as u32 - directory_offset;
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&directory_size.to_le_bytes());
+        out.extend_from_slice(&directory_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn read_part(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>>, Issue> {
+        let package = Package::parse(bytes)?;
+        let mut budget = MAX_DECOMPRESSED_BYTES;
+        package.read(name, None, &Cancel::default(), &mut budget)
+    }
+
+    #[test]
+    fn a_stored_and_a_deflated_part_round_trip() {
+        let bytes = build(&[
+            TestEntry::stored("word/document.xml", b"<w:document/>"),
+            TestEntry::deflated("docProps/core.xml", b"<cp:coreProperties/>"),
+        ]);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+        assert_eq!(
+            read_part(&bytes, "docProps/core.xml").unwrap().unwrap(),
+            b"<cp:coreProperties/>"
+        );
+        assert_eq!(read_part(&bytes, "missing.xml").unwrap(), None);
+    }
+
+    #[test]
+    fn a_later_duplicate_name_shadows_an_earlier_one() {
+        let bytes = build(&[
+            TestEntry::stored("word/document.xml", b"first"),
+            TestEntry::stored("word/document.xml", b"second"),
+        ]);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"second"
+        );
+    }
+
+    #[test]
+    fn an_encrypted_entry_is_refused() {
+        let mut entry = TestEntry::stored("word/document.xml", b"secret");
+        entry.flags = 0x0001;
+        let error = read_part(&build(&[entry]), "word/document.xml").unwrap_err();
+        assert_eq!(error.kind, IssueKind::Unsupported);
+        assert!(error.message.contains("encrypted"), "{}", error.message);
+    }
+
+    #[test]
+    fn an_unknown_compression_method_is_refused() {
+        let mut entry = TestEntry::stored("word/document.xml", b"data");
+        entry.method = 12;
+        let error = read_part(&build(&[entry]), "word/document.xml").unwrap_err();
+        assert_eq!(error.kind, IssueKind::Unsupported);
+        assert!(
+            error.message.contains("compression method"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn an_entry_that_expands_past_its_declared_size_is_refused() {
+        let mut entry = TestEntry::deflated("word/document.xml", &[b'a'; 1024]);
+        entry.declared = 8;
+        let error = read_part(&build(&[entry]), "word/document.xml").unwrap_err();
+        assert_eq!(error.kind, IssueKind::Failed);
+        assert!(error.message.contains("declared size"), "{}", error.message);
+    }
+
+    #[test]
+    fn an_oversized_declared_part_is_refused_before_inflating() {
+        let mut entry = TestEntry::stored("word/document.xml", b"tiny");
+        entry.declared = (MAX_PART_BYTES + 1) as u32;
+        // The local header must still be readable; only the declared size is checked first.
+        let error = read_part(&build(&[entry]), "word/document.xml").unwrap_err();
+        assert_eq!(error.kind, IssueKind::Unsupported);
+        assert!(error.message.contains("MiB"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_part_that_exceeds_the_read_budget_is_refused() {
+        let bytes = build(&[TestEntry::stored("part.xml", b"0123456789")]);
+        let package = Package::parse(&bytes).unwrap();
+        let mut budget = 4;
+        let error = package
+            .read("part.xml", None, &Cancel::default(), &mut budget)
+            .unwrap_err();
+        assert_eq!(error.kind, IssueKind::Unsupported);
+        assert!(error.message.contains("budget"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_file_that_is_not_zip_is_a_failure() {
+        let error = Package::parse(b"not a zip").unwrap_err();
+        assert_eq!(error.kind, IssueKind::Failed);
+    }
+
+    #[test]
+    fn cancelled_and_expired_reads_stop() {
+        let bytes = build(&[TestEntry::stored("part.xml", b"data")]);
+        let package = Package::parse(&bytes).unwrap();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let mut budget = MAX_DECOMPRESSED_BYTES;
+        let error = package
+            .read("part.xml", None, &cancel, &mut budget)
+            .unwrap_err();
+        assert_eq!(error.kind, IssueKind::Cancelled);
+        let past = Instant::now().checked_sub(std::time::Duration::from_secs(1));
+        let error = package
+            .read("part.xml", past, &Cancel::default(), &mut budget)
+            .unwrap_err();
+        assert_eq!(error.kind, IssueKind::OverBudget);
+    }
+}
