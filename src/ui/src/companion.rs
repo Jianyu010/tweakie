@@ -184,11 +184,6 @@ impl AvatarMotionController {
         }
     }
 
-    /// The interpolated position the avatar window is actually showing, if it has been placed.
-    pub fn current(&self) -> Option<(f64, f64)> {
-        self.current
-    }
-
     /// Stops the current leg at `pos`: the displayed position becomes both the new current and
     /// target, so an in-flight walk settles here instead of continuing to a stale destination.
     pub fn settle_at(&mut self, pos: (f64, f64)) {
@@ -1794,10 +1789,10 @@ mod tests {
         let mut motion = AvatarMotionController::new();
         assert!(motion.set_target((300.0, 200.0), None));
         motion.set_target((900.0, 600.0), Some(DockEdge::Right));
+        let mut displayed = (0.0, 0.0);
         for _ in 0..5 {
-            motion.step(16);
+            displayed = motion.step(16).expect("walk is in flight").pos;
         }
-        let displayed = motion.current().expect("walk is in flight");
         assert!(
             displayed.0 < 900.0,
             "the cat had not reached its destination"
