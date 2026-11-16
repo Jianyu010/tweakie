@@ -55,9 +55,15 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   and Markdown outline, and DOCX/XLSX/PPTX structure (headings and paragraphs, sheet dimensions
   and a bounded grid preview, slide text and notes) parsed from the bounded ZIP package without
   running macros or evaluating formulas, with an injected live-position provider for save
-  state and page/sheet/slide/line. The live position adapters (#234–#236) remain in flight.
-  Windows is the only platform with live reader evidence; macOS shares the same seam
-  and is expected through AX, and Linux is compile/test only.
+  state and page/sheet/slide/line. The Office COM live-position adapter is implemented (#234):
+  it attaches only to an already-running Word/Excel/PowerPoint, selects the focused, active or
+  first open document, and reports path or unsaved display name, `Saved`, page/count,
+  sheet/count/selection/used range, slide/count/selection size under an STA thread with the
+  caller's deadline and cancellation; it never starts, saves, closes, activates or reads
+  document text. The WPS and Notepad adapters (#235–#236) remain in flight. Windows is the
+  only platform with live reader evidence; macOS shares the same seam and is expected through
+  AX, Office COM reports `Unsupported` there pending a separate AppleScript/accessibility
+  adapter, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: Implemented `ambient-rt` `AttentionWorkingSet` (model-free spatial +
   temporal multi-window attention scoring), upgraded `BehaviorEngine` (split-screen seam avoidance &
   ping-pong hold hysteresis) and `PresentationArbiter` (working-set highlight retention & cognitive

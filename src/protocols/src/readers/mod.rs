@@ -16,9 +16,10 @@ mod document;
 mod freshness;
 mod package;
 mod pdf;
+pub(crate) mod position;
 mod registry;
 mod report;
-mod url;
+pub(crate) mod url;
 mod video;
 mod webpage;
 

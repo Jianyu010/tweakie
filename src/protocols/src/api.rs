@@ -1,5 +1,8 @@
 //! The facade: everything other crates may use from `protocols`.
 
+pub use crate::adapters::office::{
+    OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE, OfficePositionProvider,
+};
 pub use crate::cdp::{
     BrowserOptions, CDP_TOOL, CdpEndpoint, CdpError, CdpPage, CdpTarget, ChromiumFamily,
     ControlledBrowser, MAX_LINKS, MAX_PAGE_TEXT_CHARS, MAX_VIEWPORT_TEXT_CHARS, MediaElement,
