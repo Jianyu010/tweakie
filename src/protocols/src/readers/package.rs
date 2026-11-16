@@ -611,11 +611,14 @@ fn first_non_zero(
         .get(*examined_to..limit)
         .unwrap_or_default()
         .iter()
-        .position(|byte| *byte != 0)
-        .map(|offset| *examined_to + offset);
-    *steps -= limit - *examined_to;
+        .position(|byte| *byte != 0);
+    // Charge only the bytes actually examined: through the first non-zero byte, or the whole
+    // allowed range when every byte is zero.
+    let examined = found.map_or(limit - *examined_to, |offset| offset + 1);
+    *steps -= examined;
     match found {
-        Some(position) => {
+        Some(offset) => {
+            let position = *examined_to + offset;
             *first = Some(position);
             *examined_to = position + 1;
             Ok(Some(position))
@@ -1150,6 +1153,24 @@ mod tests {
             read_part(&bytes, "word/document.xml").unwrap().unwrap(),
             b"<w:document/>"
         );
+    }
+
+    #[test]
+    fn a_zero_probe_charges_only_the_bytes_it_examines() {
+        let bytes = [0, 0, 7, 0, 0, 0];
+        let mut probes = HashMap::new();
+        let mut steps = 100;
+        assert_eq!(
+            first_non_zero(&bytes, 0, bytes.len(), &mut probes, &mut steps),
+            Ok(Some(2))
+        );
+        assert_eq!(steps, 97);
+        let mut steps = 100;
+        assert_eq!(
+            first_non_zero(&bytes, 0, bytes.len(), &mut probes, &mut steps),
+            Ok(Some(2))
+        );
+        assert_eq!(steps, 100);
     }
 
     #[test]
