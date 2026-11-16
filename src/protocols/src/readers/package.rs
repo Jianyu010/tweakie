@@ -286,17 +286,32 @@ impl<'a> Package<'a> {
 }
 
 /// Find the end-of-central-directory signature, searching no further back than the largest
-/// possible comment. A trailing comment is allowed, but the record itself must fit.
+/// possible comment. A candidate whose declared comment ends exactly at the end of the file is
+/// preferred, so the four signature bytes inside an archive comment or trailing data cannot be
+/// mistaken for the record; the latest candidate whose record at least fits is the fallback.
 fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
     if bytes.len() < 22 {
         return Err(failed("the file is too small to be a ZIP package"));
     }
     let lowest = bytes.len().saturating_sub(MAX_EOCD_SEARCH);
     let highest = bytes.len() - 22;
-    (lowest..=highest)
+    let mut fallback = None;
+    for at in (lowest..=highest)
         .rev()
-        .find(|at| read_u32(bytes, *at) == Some(EOCD_SIGNATURE))
-        .ok_or_else(|| failed("the document is not a ZIP package"))
+        .filter(|at| read_u32(bytes, *at) == Some(EOCD_SIGNATURE))
+    {
+        let comment_len = usize::from(read_u16(bytes, at + 20).unwrap_or(0));
+        let end = at
+            .checked_add(22)
+            .and_then(|end| end.checked_add(comment_len));
+        if end == Some(bytes.len()) {
+            return Ok(at);
+        }
+        if fallback.is_none() && end.is_some_and(|end| end <= bytes.len()) {
+            fallback = Some(at);
+        }
+    }
+    fallback.ok_or_else(|| failed("the document is not a ZIP package"))
 }
 
 /// Read the ZIP64 end-of-central-directory values when the classic record carries `0xFFFF`
@@ -458,6 +473,22 @@ mod tests {
         let package = Package::parse(bytes)?;
         let mut budget = MAX_DECOMPRESSED_BYTES;
         package.read(name, None, &Cancel::default(), &mut budget)
+    }
+
+    #[test]
+    fn an_eocd_signature_in_the_archive_comment_is_not_the_record() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let comment = b"note \x50\x4b\x05\x06 is not the record";
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(comment);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
     }
 
     #[test]
