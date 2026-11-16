@@ -15,10 +15,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    Cancel, PanelState, PostTail, Session, Tails, WindowFrame, attach_attention, system_proxy,
+    Cancel, InteractionKind, PanelState, PostTail, Session, Tails, WindowFrame, attach_attention,
+    system_proxy,
 };
 use contracts::{AttentionTail, ScreenRect};
-use driver::{DriverError, HotKeyId, OsDriver};
+use driver::{DriverError, HotKeyId, InputEvent, OsDriver};
 use media_manager::api::{ConversationStore, EvidenceCache, MediaManager};
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
 use recorder::api::Recorder;
@@ -31,7 +32,8 @@ use tauri::{
 
 use crate::companion::{
     AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE,
-    CompanionCoordinator, CompanionStep, HIGHLIGHT, normalize_to_screen_rect,
+    CompanionCoordinator, CompanionStep, HIGHLIGHT, is_cursor_over_avatar_body,
+    normalize_to_screen_rect,
 };
 use crate::settings::Settings;
 
@@ -693,7 +695,12 @@ pub fn sync_companion_overlays(app: &AppHandle) {
     }
 }
 
-fn apply_companion_step(app: &AppHandle, step: &CompanionStep, set_avatar_pos: bool) {
+fn apply_companion_step(
+    app: &AppHandle,
+    step: &CompanionStep,
+    set_avatar_pos: bool,
+    cursor_logical: Option<(f64, f64)>,
+) {
     if !step.enabled {
         sync_companion_overlays(app);
         return;
@@ -703,7 +710,9 @@ fn apply_companion_step(app: &AppHandle, step: &CompanionStep, set_avatar_pos: b
             let _ =
                 avatar.set_position(LogicalPosition::new(step.avatar_rect.x, step.avatar_rect.y));
         }
-        let _ = avatar.set_ignore_cursor_events(false);
+        let interactive =
+            cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect));
+        let _ = avatar.set_ignore_cursor_events(!interactive);
         if !avatar.is_visible().unwrap_or(false) {
             let _ = avatar.show();
         }
@@ -801,6 +810,26 @@ fn get_available_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
         .collect()
 }
 
+/// Resolves the cursor position in global logical coordinates across all displays.
+/// Uses `driver.display_bounds` when available and falls back to Tauri's global
+/// `app.cursor_position()` + `app.monitor_from_point` when a platform driver does not
+/// implement `display_bounds`, never mis-mapping another monitor onto `monitors.first()`.
+fn global_cursor_logical(app: &AppHandle, driver: &dyn OsDriver) -> Option<(f64, f64)> {
+    if let Ok(c) = driver.cursor()
+        && let Ok(b) = driver.display_bounds(c.display)
+    {
+        return Some((b.x + c.x * b.width, b.y + c.y * b.height));
+    }
+    let pos = app.cursor_position().ok()?;
+    let scale = app
+        .monitor_from_point(pos.x, pos.y)
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor().max(1.0))
+        .unwrap_or(1.0);
+    Some((pos.x / scale, pos.y / scale))
+}
+
 fn should_emit_avatar_view(prev: Option<&AvatarView>, next: &AvatarView) -> bool {
     let Some(prev) = prev else {
         return true;
@@ -814,15 +843,54 @@ fn should_emit_avatar_view(prev: Option<&AvatarView>, next: &AvatarView) -> bool
 }
 
 fn start_companion_loop(app: AppHandle) {
+    // Wire OS click and scroll events into AttentionWorkingSet for click-heat & hover-scroll
+    // attention scoring, plus subtle cat reactions.
+    let input_handle = app.clone();
+    let _input_watch = app
+        .state::<App>()
+        .driver
+        .watch_input(Arc::new(move |event| {
+            let (app_ref, kind) = match event {
+                InputEvent::Click { app, .. } => (app, InteractionKind::Click),
+                InputEvent::Scroll { app, .. } => (app, InteractionKind::HoverScroll),
+            };
+            let Some(app_id) = app_ref
+                .as_ref()
+                .and_then(|a| a.id.as_deref().or(a.name.as_deref()))
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let state = input_handle.state::<App>();
+            let mut companion = lock(&state.companion);
+            let prev_anim = companion.avatar_view().animation;
+            companion.record_interaction(now_ms(), app_id, kind);
+            let next_view = companion.avatar_view();
+            drop(companion);
+            if next_view.animation != prev_anim {
+                let _ = input_handle.emit_to(AVATAR, "avatar-state", &next_view);
+            }
+        }));
+
     std::thread::spawn(move || {
+        let _keep_watch = _input_watch;
         let mut motion = AvatarMotionController::new();
         let mut last_poll_ms: u64 = 0;
         let mut last_frame_ms: u64 = now_ms();
         let mut last_emitted_view: Option<AvatarView> = None;
+        let mut current_avatar_rect = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: AVATAR_SIZE.0,
+            height: AVATAR_SIZE.1,
+        };
+        let mut last_interactive: Option<bool> = None;
 
         loop {
             let gliding = motion.is_gliding();
-            let sleep_ms = if gliding { 16 } else { 220 };
+            // Poll at 60fps while gliding and ~16Hz (60ms) when stationary so transparent-pixel
+            // click-through hit-testing responds immediately as the cursor approaches the cat.
+            let sleep_ms = if gliding { 16 } else { 60 };
             std::thread::sleep(Duration::from_millis(sleep_ms));
 
             let now = now_ms();
@@ -833,8 +901,11 @@ fn start_companion_loop(app: AppHandle) {
             if !lock(&state.companion).is_enabled() {
                 motion.reset();
                 last_emitted_view = None;
+                last_interactive = None;
                 continue;
             }
+
+            let cursor_logical = global_cursor_logical(&app, state.driver.as_ref());
 
             // Poll OS window geometry every ~240ms when stationary (or every ~420ms while actively
             // gliding so expensive window-list queries do not stutter a mid-stride walk/run).
@@ -845,48 +916,18 @@ fn start_companion_loop(app: AppHandle) {
                 if monitors.is_empty() {
                     continue;
                 }
+                let cursor_pt = cursor_logical.unwrap_or((0.0, 0.0));
 
-                // 1. Read cursor position in global logical coordinates across all displays.
-                let cursor_logical = match state.driver.cursor() {
-                    Ok(c) => {
-                        let disp_bounds = state.driver.display_bounds(c.display).ok();
-                        if let Some(b) = disp_bounds {
-                            (b.x + c.x * b.width, b.y + c.y * b.height)
-                        } else if let Some(m) = monitors.first() {
-                            (
-                                m.full_rect.x + c.x * m.full_rect.width,
-                                m.full_rect.y + c.y * m.full_rect.height,
-                            )
-                        } else {
-                            (c.x, c.y)
-                        }
-                    }
-                    _ => (0.0, 0.0),
-                };
-
-                // 2. Build z_windows with exact global logical coordinates across all displays.
+                // Build z_windows with exact global logical coordinates across all displays.
                 let raw_windows = state.driver.visible_windows().unwrap_or_default();
                 let mut z_windows = Vec::new();
                 let mut focused_app = None;
                 let mut focused_win_info: Option<(String, ScreenRect)> = None;
 
                 for w in &raw_windows {
-                    let bounds = state.driver.display_bounds(w.display).unwrap_or_else(|_| {
-                        monitors
-                            .first()
-                            .map(|m| driver::Rect {
-                                x: m.full_rect.x,
-                                y: m.full_rect.y,
-                                width: m.full_rect.width,
-                                height: m.full_rect.height,
-                            })
-                            .unwrap_or(driver::Rect {
-                                x: 0.0,
-                                y: 0.0,
-                                width: 1920.0,
-                                height: 1080.0,
-                            })
-                    });
+                    let Ok(bounds) = state.driver.display_bounds(w.display) else {
+                        continue;
+                    };
                     let disp_rect = ScreenRect {
                         x: bounds.x,
                         y: bounds.y,
@@ -920,7 +961,7 @@ fn start_companion_loop(app: AppHandle) {
                     focused_app = fg.id.or(fg.name);
                 }
 
-                // 3. Determine active monitor:
+                // Determine active monitor:
                 // Prefer the monitor containing the focused window; if none, the monitor containing
                 // the cursor; else the primary monitor.
                 let active_monitor = if let Some((_, r)) = focused_win_info {
@@ -933,13 +974,13 @@ fn start_companion_loop(app: AppHandle) {
                         .or_else(|| {
                             monitors
                                 .iter()
-                                .find(|m| m.contains_point(cursor_logical.0, cursor_logical.1))
+                                .find(|m| m.contains_point(cursor_pt.0, cursor_pt.1))
                                 .copied()
                         })
                         .unwrap_or(monitors[0])
                 } else if let Some(m) = monitors
                     .iter()
-                    .find(|m| m.contains_point(cursor_logical.0, cursor_logical.1))
+                    .find(|m| m.contains_point(cursor_pt.0, cursor_pt.1))
                 {
                     *m
                 } else {
@@ -949,19 +990,25 @@ fn start_companion_loop(app: AppHandle) {
                 let step = lock(&state.companion).tick(
                     now,
                     active_monitor.work_rect,
-                    cursor_logical,
+                    cursor_pt,
                     &z_windows,
                     focused_app.as_deref(),
                     None,
                 );
 
+                current_avatar_rect = step.avatar_rect;
                 let next_target = (step.avatar_rect.x, step.avatar_rect.y);
                 let initial = motion.set_target(next_target, step.avatar_view.dock);
-                apply_companion_step(&app, &step, initial);
+                apply_companion_step(&app, &step, initial, cursor_logical);
+                last_interactive = Some(
+                    cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect)),
+                );
                 last_emitted_view = Some(step.avatar_view);
             }
 
             if let Some(frame) = motion.step(dt_ms) {
+                current_avatar_rect.x = frame.pos.0;
+                current_avatar_rect.y = frame.pos.1;
                 if frame.moved
                     && let Ok(avatar) = avatar_window(&app)
                 {
@@ -977,6 +1024,16 @@ fn start_companion_loop(app: AppHandle) {
                     let _ = app.emit_to(AVATAR, "avatar-state", &updated_view);
                     last_emitted_view = Some(updated_view);
                 }
+            }
+
+            // Keep transparent corners/borders 100% click-through; only the cat body captures clicks.
+            let interactive =
+                cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, current_avatar_rect));
+            if last_interactive != Some(interactive)
+                && let Ok(avatar) = avatar_window(&app)
+            {
+                let _ = avatar.set_ignore_cursor_events(!interactive);
+                last_interactive = Some(interactive);
             }
         }
     });
@@ -996,24 +1053,9 @@ pub fn hide_panel(app: &AppHandle) {
 fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
     let state = app.state::<App>();
     let monitors = get_available_monitors(app);
-    let (cursor_x, cursor_y) = match state.driver.cursor() {
-        Ok(c) => {
-            let disp_bounds = state.driver.display_bounds(c.display).ok();
-            if let Some(b) = disp_bounds {
-                (b.x + c.x * b.width, b.y + c.y * b.height)
-            } else if let Some(m) = monitors.first() {
-                (
-                    m.full_rect.x + c.x * m.full_rect.width,
-                    m.full_rect.y + c.y * m.full_rect.height,
-                )
-            } else {
-                (c.x, c.y)
-            }
-        }
-        _ => {
-            let _ = panel.center();
-            return;
-        }
+    let Some((cursor_x, cursor_y)) = global_cursor_logical(app, state.driver.as_ref()) else {
+        let _ = panel.center();
+        return;
     };
     let monitor = monitors
         .iter()
@@ -1024,9 +1066,17 @@ fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
         return;
     };
     let area = monitor.work_rect;
+    let scale = panel.scale_factor().unwrap_or(1.0).max(1.0);
+    let (panel_w, panel_h) = match panel.outer_size() {
+        Ok(sz) => (
+            (f64::from(sz.width) / scale).max(PANEL_WIDTH),
+            (f64::from(sz.height) / scale).max(60.0),
+        ),
+        Err(_) => (PANEL_WIDTH, 120.0),
+    };
     let (margin, offset) = (8.0, 16.0);
-    let right = area.x + area.width - PANEL_WIDTH - margin;
-    let bottom = area.y + area.height - 120.0 - margin;
+    let right = (area.x + area.width - panel_w - margin).max(area.x + margin);
+    let bottom = (area.y + area.height - panel_h - margin).max(area.y + margin);
     let x = (cursor_x + offset).min(right).max(area.x + margin);
     let y = (cursor_y + offset).min(bottom).max(area.y + margin);
     let _ = panel.set_position(LogicalPosition::new(x, y));

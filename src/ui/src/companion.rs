@@ -899,6 +899,18 @@ pub fn place_bubble_near_avatar(
     clamp_rect_to_display(candidates[0], display)
 }
 
+/// Returns `true` only when `cursor` lies over the cat's visible body ellipse inside the
+/// `72 × 72` avatar window so transparent corners/borders remain 100% click-through.
+pub fn is_cursor_over_avatar_body(cursor: (f64, f64), avatar_rect: ScreenRect) -> bool {
+    let cx = avatar_rect.x + avatar_rect.width * 0.5;
+    let cy = avatar_rect.y + avatar_rect.height * 0.54;
+    let rx = (avatar_rect.width * 0.34).max(1.0);
+    let ry = (avatar_rect.height * 0.36).max(1.0);
+    let dx = (cursor.0 - cx) / rx;
+    let dy = (cursor.1 - cy) / ry;
+    dx * dx + dy * dy <= 1.0
+}
+
 fn rects_intersect(a: ScreenRect, b: ScreenRect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
@@ -1104,5 +1116,17 @@ mod tests {
             saw_landing_walk,
             "cat must decelerate from running to walking before landing"
         );
+    }
+
+    #[test]
+    fn avatar_hit_test_excludes_transparent_corners_and_accepts_cat_body() {
+        let avatar = rect(100.0, 200.0, 72.0, 72.0);
+        // Center of the cat body is interactive.
+        assert!(is_cursor_over_avatar_body((136.0, 238.0), avatar));
+        // Transparent outer corners inside the 72x72 window must remain click-through.
+        assert!(!is_cursor_over_avatar_body((102.0, 202.0), avatar));
+        assert!(!is_cursor_over_avatar_body((170.0, 202.0), avatar));
+        assert!(!is_cursor_over_avatar_body((102.0, 270.0), avatar));
+        assert!(!is_cursor_over_avatar_body((170.0, 270.0), avatar));
     }
 }
