@@ -552,18 +552,21 @@ fn directory_trailer_matches(bytes: &[u8], mut at: usize, end: usize, steps: &mu
         let Some(rest) = bytes.get(at..end) else {
             return false;
         };
-        let zero_prefix = rest
+        // Scan no further than the remaining budget, so the probe itself is always charged.
+        let limit = rest.len().min(*steps);
+        let zero_prefix = rest[..limit]
             .iter()
             .position(|byte| *byte != 0)
-            .unwrap_or(rest.len());
-        let probe = zero_prefix + usize::from(zero_prefix < rest.len());
-        if probe > *steps {
-            return false;
-        }
-        *steps -= probe;
+            .unwrap_or(limit);
         if zero_prefix == rest.len() {
+            *steps -= rest.len();
             return true;
         }
+        if zero_prefix == limit {
+            *steps -= limit;
+            return false;
+        }
+        *steps -= zero_prefix + 1;
         if read_u32(bytes, at) != Some(DIGITAL_SIGNATURE) {
             return false;
         }
@@ -1029,6 +1032,30 @@ mod tests {
         }
         bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
+    fn a_zero_padded_directory_is_accepted() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let padding = vec![0u8; 100_000];
+        bytes.splice(eocd..eocd, padding.iter().copied());
+        let eocd = eocd + padding.len();
+        let size = u32::from_le_bytes([
+            bytes[eocd + 12],
+            bytes[eocd + 13],
+            bytes[eocd + 14],
+            bytes[eocd + 15],
+        ]) + padding.len() as u32;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
         assert_eq!(find_eocd(&bytes).unwrap(), eocd);
         assert_eq!(
             read_part(&bytes, "word/document.xml").unwrap().unwrap(),
