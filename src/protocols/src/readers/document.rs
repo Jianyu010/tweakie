@@ -301,8 +301,8 @@ impl Reader for DocumentReader {
             if live_unparsed {
                 report = report.issue(Issue::new(
                     IssueKind::Downgraded,
-                    "the document's extension is not one the reader parses; the format names \
-                     the running app and no content was read",
+                    "the document's extension is not one the reader parses; no content was \
+                     read",
                 ));
             }
             if position.is_none() {
