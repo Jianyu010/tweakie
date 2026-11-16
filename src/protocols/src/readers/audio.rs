@@ -34,7 +34,7 @@ use crate::readers::report::{
 use crate::readers::url::{file_url_path, is_http_url, url_ends_with_extension};
 use crate::readers::video::{
     MediaSessionProvider, SystemMediaSessions, VideoPositionSource, VideoState, VideoStateProvider,
-    fmt_clock, fmt_seconds, is_video_path, same_path,
+    fmt_clock, fmt_seconds, is_video_path, same_path, url_has_video_extension,
 };
 
 /// The reader and `provenance.tool` name.
@@ -774,11 +774,22 @@ fn detect(context: &ReaderContext) -> Option<AudioSource> {
     None
 }
 
-/// Whether the context can be a streaming app at all: no document path names a file source, and
-/// a focused app exists to match a session. `applies` and `read` share this rule so their claim
-/// decisions cannot drift.
+/// Whether the context can be a streaming app at all: no document path names a file source (a
+/// blank path is absent), no `http(s)` URL is a video the video reader owns, and a focused app
+/// exists to match a session. `applies` and `read` share this rule so their claim decisions
+/// cannot drift.
 fn streaming_eligible(context: &ReaderContext) -> bool {
-    context.document_path.is_none() && context.app.is_some()
+    let no_document = context
+        .document_path
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let no_video_url = !context
+        .url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|url| is_http_url(url) && url_has_video_extension(url));
+    no_document && no_video_url && context.app.is_some()
 }
 
 /// A streaming app with no file source: it has no locator, but the focused app's media session
@@ -1728,6 +1739,42 @@ mod tests {
         assert!(text.contains("position.title: Track"), "{text}");
         assert!(text.contains("streaming app with no local file"), "{text}");
         assert!(!text.contains("transcript."), "{text}");
+    }
+
+    #[test]
+    fn a_blank_document_path_does_not_block_a_stream() {
+        let sessions = MediaSessions {
+            current: Some(session("spotify.exe", "Track", 42.0, 300.0)),
+            sessions: Vec::new(),
+            issues: Vec::new(),
+        };
+        let reader = AudioReader::new().with_media_sessions(Arc::new(FixedSessions { sessions }));
+        let mut context = streaming_context("spotify.exe", "Spotify");
+        context.document_path = Some("   ".into());
+        assert!(reader.applies(&context));
+        let text = read(&reader, &context);
+        assert!(text.contains("streaming app with no local file"), "{text}");
+    }
+
+    #[test]
+    fn an_http_video_url_is_left_to_the_video_reader() {
+        let provider = Arc::new(CountingSessions {
+            sessions: MediaSessions {
+                current: Some(session("chrome.exe", "Clip", 12.0, 300.0)),
+                sessions: Vec::new(),
+                issues: Vec::new(),
+            },
+            calls: AtomicU64::new(0),
+        });
+        let reader = AudioReader::new().with_media_sessions(provider.clone());
+        let mut context = streaming_context("chrome.exe", "Google Chrome");
+        context.url = Some("https://cdn.test/clip.mp4".into());
+        assert!(!reader.applies(&context));
+        let failure = reader
+            .read(&context, Budget::default(), &Cancel::default())
+            .expect_err("a video URL is not an audio stream");
+        assert_eq!(failure.issue.kind, IssueKind::Unsupported);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

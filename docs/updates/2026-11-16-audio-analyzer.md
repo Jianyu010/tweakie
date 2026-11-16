@@ -30,8 +30,8 @@
   its `applies` probe bounds session enumeration to 500 ms; a successful snapshot is cached per
   normalized focused app for up to 2 s in `applies`, and a streaming read reuses it only within
   1 s, otherwise re-enumerating for current state and position. `applies` and `read` share the
-  eligibility rule, so a document path or a missing app never becomes a stream. Encrypted audio
-  is never transcribed.
+  eligibility rule, so a document path (blank counts as absent), a missing app or an `http(s)`
+  video URL never becomes a stream. Encrypted audio is never transcribed.
   `content.origin` is `file`, and `content.position_alignment` is `same-source`, `cross-source`
   or `unknown` under the video reader's rules. A local video is claimed only when both an engine
   and an extractor are injected, so an unconfigured capture does not add a second,

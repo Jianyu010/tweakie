@@ -756,7 +756,7 @@ pub(crate) fn is_video_path(path: &Path) -> bool {
         })
 }
 
-fn url_has_video_extension(url: &str) -> bool {
+pub(crate) fn url_has_video_extension(url: &str) -> bool {
     VIDEO_EXTENSIONS
         .iter()
         .any(|extension| url_ends_with_extension(url, extension))

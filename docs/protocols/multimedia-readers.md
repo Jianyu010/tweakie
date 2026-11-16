@@ -509,8 +509,9 @@ state/position/duration/title and a `Downgraded` note that content capture is lo
 deadline. A successful snapshot is cached per normalized focused app: `applies` may reuse it
 for 2 seconds, and a streaming read may reuse the `applies` snapshot only within 1 second;
 a later read re-enumerates, so its state and position are current. An app change always
-re-enumerates. `applies` and `read` share the same eligibility rule: a document path or a
-missing focused app never becomes a streaming source, even on an explicit read.
+re-enumerates. `applies` and `read` share the same eligibility rule: a document path (blank
+counts as absent) or a missing focused app never becomes a streaming source, even on an
+explicit read, and an `http(s)` URL with a video extension stays with the video reader.
 
 Transcription is an injected `TranscriptionPort`; this crate bundles no model, starts no
 process and never picks an engine silently. Without a port the block still carries the locator
