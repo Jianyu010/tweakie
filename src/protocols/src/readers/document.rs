@@ -185,6 +185,12 @@ impl Reader for DocumentReader {
             match (&state.url, &state.path) {
                 (Some(url), _) => {
                     source.locator = ReaderLocator::url(url.clone());
+                    // A web document outside the parsed set (macro-enabled or legacy) gets
+                    // the same real-extension label and no-content note as a local one.
+                    if url_document_format(url).is_none() {
+                        source.format_label = url_extension(url);
+                        live_unparsed = true;
+                    }
                 }
                 (None, Some(path)) => {
                     let path = path.clone();
@@ -634,6 +640,18 @@ fn url_document_format(url: &str) -> Option<DocumentFormat> {
     .into_iter()
     .find(|(extension, _)| url_ends_with_extension(url, extension))
     .map(|(_, format)| format)
+}
+
+fn url_extension(url: &str) -> Option<String> {
+    let path = url.trim().split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next()?;
+    let (_, extension) = name.rsplit_once('.')?;
+    (!extension.is_empty()
+        && extension.len() <= 12
+        && extension
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric()))
+    .then(|| extension.to_ascii_lowercase())
 }
 
 fn with_live_position(mut report: ReaderReport, position: &DocumentPosition) -> ReaderReport {
@@ -2503,6 +2521,26 @@ mod tests {
             !report.contains("the document has no saved file"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn a_web_hosted_unparsed_document_reports_its_real_extension() {
+        let provider = LiveOnlyProvider(Some(DocumentLiveState {
+            url: Some("https://example.sharepoint.com/sites/team/report.docm".into()),
+            display_name: Some("report.docm".into()),
+            saved: Some(true),
+            position: DocumentPosition {
+                page: Some(4),
+                ..DocumentPosition::default()
+            },
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &live_only_context());
+        assert_eq!(field(&report, "locator.type"), "url");
+        assert_eq!(field(&report, "position.format"), "docm");
+        assert_eq!(field(&report, "position.page"), "4");
+        assert!(report.contains("is not one the reader parses"), "{report}");
     }
 
     #[test]
