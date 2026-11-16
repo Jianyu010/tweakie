@@ -306,12 +306,18 @@ sensor never plays, pauses, stops, seeks, changes volume or focuses an app, and
 
 ## 5d. PDF reader
 
-`protocols::PdfReader` is the first concrete reader (#229). It resolves a locator in this order:
+`protocols::PdfReader` is the first concrete reader (#229). It resolves a locator from exactly
+two sources:
 
 1. the focused app's `document_path` when it names a `.pdf`;
-2. a `file://` PDF URL, or a public `http(s)` URL ending in `.pdf`;
-3. an existing PDF path in the window title, split on common title separators. A title that only
-   mentions "PDF" is not a path.
+2. a `file://` PDF URL, or a public `http(s)` URL ending in `.pdf`.
+
+A window title is never a locator. A PDF viewer can display the document's own `Info/Title`
+metadata in its title, so a malicious PDF can put any absolute local path there and make the
+reader open a different file or a network mount, however carefully the path is validated. Only
+the app-reported document path and an explicit URL are trusted; a title that only mentions "PDF"
+is likewise not a path. The reader keeps no list of trusted PDF openers, because an opener name
+cannot make attacker-controlled title text safe.
 
 A remote HTTP(S) PDF is returned as a URL locator and never downloaded. A missing or unreadable
 local file is still a file locator plus a `Failed` issue. A local file is parsed with `lopdf`:
@@ -332,23 +338,26 @@ one when they land (#227/#235). Without a provider the page is unknown: the bloc
 locator, page count, title/author and outline count, adds a note, and never guesses page 1. A
 provider page outside `1..=pages` is a note too. Because a provider-less report has no page text,
 `probe-cli` does not register the reader yet: it would replace the generic accessibility fallback
-that still supplies visible PDF text. It joins the registry with a live page provider. A title is
-not a trusted locator: only a known PDF opener's title is considered, only an absolute local path
-is accepted (no UNC or relative names), and the file is opened later in `read`, where a missing
-path is a locator plus an issue. `content.position_alignment` is `cross-source` when a live page
-hint is paired with text parsed from the saved file. The outline is counted by the reader with an
-entry cap, a depth cap and a visited set so a cyclic `/Next` chain cannot loop. The reader checks
-cancellation and the caller's deadline between steps, opens only a regular file, and has a
-read-only `SideEffect::ReadsUserState` manifest. A title-derived path must also be on a local
-volume: on Windows a mapped network drive is refused by drive type and on Unix the conventional
-network mount roots are refused, so a title cannot stall a capture on a share. The file-URL
-conversion rejects a leading `//` (a decoded `%2F` included) on Windows instead of treating it as
-a UNC path. `lopdf` cannot be interrupted inside one call; the 64 MiB file cap, a 4 MiB
-per-stream decompression bound during load (covering eager object and cross-reference streams)
-and the per-page bound keep that call bounded. Title and author metadata are capped, a live page
-hint on a remote URL is reported as unverified, and a deadline that expires after the parse
-returns the collected report with an `OverBudget` note instead of dropping it. Remote URLs and
-file parsing work on every platform; the live page providers are platform-specific.
+that still supplies visible PDF text. It joins the registry with a live page provider.
+`content.position_alignment` is `cross-source` when a live page hint is paired with text parsed
+from the saved file. The outline is counted by the reader with an entry cap, a depth cap and a
+visited set so a cyclic `/Next` chain cannot loop. The reader checks cancellation and the caller's
+deadline between steps, opens only a regular file, and has a read-only
+`SideEffect::ReadsUserState` manifest. A symlink is followed to its target, and the target must be
+a regular file: a link to a FIFO, device or directory is refused like the path itself. `lopdf`
+cannot be interrupted inside one call; the 64 MiB file cap, a 4 MiB per-stream decompression
+bound during load (covering eager object and cross-reference streams) and the per-page bound keep
+that call bounded. Title and author metadata are capped and found whether `/Info` is an indirect
+reference or an inline dictionary. A live page hint on a remote URL is reported as unverified.
+Once the context names a PDF, an expired deadline returns the locator and whatever was read with
+an `OverBudget` note rather than dropping the result; only a deadline or cancellation before the
+locator is resolved discards everything. The `file://` conversion strips a query or fragment,
+percent-decodes, accepts only an empty or `localhost` host, and refuses a UNC target on Windows.
+That decision is made on the parsed `Path` component prefix (`UNC`, `VerbatimUNC`, `DeviceNS`),
+not on string prefixes, so mixed separators (`/\`, `\/`) and an encoded `%5C%5C` are refused too;
+on Unix a leading `//` is normalised to `/` so the same URL cannot become a UNC path elsewhere.
+Remote URLs and file parsing work on every platform; the live page providers are
+platform-specific.
 
 ## 6. Out of scope for the boundary
 

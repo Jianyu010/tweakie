@@ -10,9 +10,11 @@
 //!
 //! The current page comes from an injected [`PageProvider`] (the Chrome CDP and WPS adapters
 //! provide one, #227/#235). Without a provider the page is unknown: the locator and file
-//! metadata are returned with a note, never a guessed page. The reader only opens the file named
-//! by the context or an absolute local path in a known PDF opener's window title; it never
-//! touches a live player, never navigates and never focuses an app.
+//! metadata are returned with a note, never a guessed page. The reader only opens the file the
+//! context reports as the document or an explicit `file://`/HTTP URL; it never derives a path
+//! from a window title, never touches a live player, never navigates and never focuses an app.
+//! (A viewer can show the PDF's own `Info/Title` in its window title, so a title is attacker
+//! controlled and must not decide which file is opened.)
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use common::Cancel;
 use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
 use lopdf::{Document, LoadOptions, Object};
 
-use crate::readers::context::{ReaderApp, ReaderContext};
+use crate::readers::context::ReaderContext;
 use crate::readers::registry::{Reader, ReaderFailure};
 use crate::readers::report::{
     ContentOrigin, PositionAlignment, ReaderKind, ReaderLocator, ReaderReport,
@@ -114,8 +116,8 @@ impl Reader for PdfReader {
         ReaderKind::Pdf
     }
 
-    /// Run only when the context names a PDF. This is a syntactic check: a title-derived
-    /// candidate is not probed on disk here, so `applies` cannot block on a share.
+    /// Run only when the context names a PDF. This is a syntactic check on the reported document
+    /// path and URL; nothing is probed on disk here, so `applies` cannot block on a share.
     fn applies(&self, context: &ReaderContext) -> bool {
         detect(context).is_some()
     }
@@ -163,8 +165,10 @@ impl Reader for PdfReader {
         if cancel.is_cancelled() {
             return Err(cancelled(started));
         }
+        // The locator is already known, so a late deadline no longer justifies dropping the
+        // result: return the locator with an `OverBudget` note instead.
         if out_of_time(deadline) {
-            return Err(over_budget(started));
+            return Ok(report.issue(over_budget_note()));
         }
 
         let Some(path) = source.path else {
@@ -184,7 +188,9 @@ impl Reader for PdfReader {
             )));
         };
 
-        let metadata = match std::fs::symlink_metadata(&path) {
+        // Follow a symlink to its target: a symlinked document is a normal way to open a PDF.
+        // The target, not the link, is what must be a regular file.
+        let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
                 return Ok(report
@@ -196,8 +202,8 @@ impl Reader for PdfReader {
                     )));
             }
         };
-        // A FIFO, device or symlink named `.pdf` could block `Document::load` or read an
-        // unbounded stream; only a regular file is opened.
+        // A FIFO or device named `.pdf` could block `Document::load` or read an unbounded
+        // stream, and a symlink can point at one; only a resolved regular file is opened.
         if !metadata.file_type().is_file() {
             return Ok(report
                 .origin(ContentOrigin::FileLocator)
@@ -222,7 +228,7 @@ impl Reader for PdfReader {
         }
 
         if out_of_time(deadline) {
-            return Err(over_budget(started));
+            return Ok(report.issue(over_budget_note()));
         }
         // `lopdf` cannot be interrupted inside one call. The 64 MiB file cap, the per-stream
         // decompression bound below (object and xref streams are decoded during load) and the
@@ -253,7 +259,7 @@ impl Reader for PdfReader {
             }
         };
         if out_of_time(deadline) {
-            return Err(over_budget(started));
+            return Ok(report.issue(over_budget_note()));
         }
         // `was_encrypted` is only set when `lopdf` could authenticate an empty password.
         // A password-protected file still loads as raw objects, so check the trailer too
@@ -389,11 +395,7 @@ impl Reader for PdfReader {
         // Everything usable has already been collected. A deadline that expires here is a note,
         // not a reason to throw the locator, page text and metadata away.
         if out_of_time(deadline) {
-            report = report.issue(Issue::new(
-                IssueKind::OverBudget,
-                "pdf_reader reached its deadline after the parse; the locator and the collected \
-                 text are returned",
-            ));
+            report = report.issue(over_budget_note());
         }
         Ok(report)
     }
@@ -534,6 +536,16 @@ fn over_budget(started: Instant) -> ReaderFailure {
     )
 }
 
+/// The deadline expired after the context already named a PDF. The locator, and any metadata or
+/// text read before the deadline, are still returned with this note.
+fn over_budget_note() -> Issue {
+    Issue::new(
+        IssueKind::OverBudget,
+        "pdf_reader reached its deadline; the locator and whatever was read before it are \
+         returned",
+    )
+}
+
 fn out_of_time(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
@@ -579,39 +591,11 @@ fn detect(context: &ReaderContext) -> Option<PdfSource> {
         }
     }
 
-    // A window title is attacker-controlled (a web page can set it), so only a known PDF
-    // opener's title is considered, and only an absolute local path is accepted. The path is
-    // not probed here; `read` reports a missing file as a locator plus an issue.
-    context
-        .app
-        .as_ref()
-        .filter(|app| is_pdf_opener(app))
-        .and_then(|app| app.window_title.as_deref())
-        .and_then(path_from_title)
-        .map(|path| file_source(path, Confidence::Medium))
-}
-
-/// Whether the focused app is a dedicated PDF viewer. Browsers are deliberately excluded: a web
-/// page can put any `.pdf` path in a tab title, and a browser PDF already reports its URL.
-fn is_pdf_opener(app: &ReaderApp) -> bool {
-    const OPENERS: [&str; 11] = [
-        "acrobat",
-        "acrord32",
-        "acrord64",
-        "foxit",
-        "sumatra",
-        "nitro",
-        "pdfxcview",
-        "wps",
-        "preview",
-        "okular",
-        "evince",
-    ];
-    let name = app.name.as_deref().unwrap_or_default().to_ascii_lowercase();
-    let id = app.id.as_deref().unwrap_or_default().to_ascii_lowercase();
-    OPENERS
-        .iter()
-        .any(|opener| name.contains(opener) || id.contains(opener))
+    // A window title is not a locator. A PDF viewer can display the document's own `Info/Title`
+    // metadata in its title, so a malicious PDF can put any absolute local path there and make
+    // the reader open a different file (or a network mount). Only the app-reported document path
+    // and an explicit file/HTTP URL are trusted.
+    None
 }
 
 fn file_source(path: PathBuf, confidence: Confidence) -> PdfSource {
@@ -621,57 +605,6 @@ fn file_source(path: PathBuf, confidence: Confidence) -> PdfSource {
         locator,
         path: Some(path),
     }
-}
-
-/// A PDF path from a window title. Only an absolute local path is accepted: a title segment
-/// such as a bare `paper.pdf` or a `\\host\share\paper.pdf` UNC path is not a locator, so a title
-/// can neither trigger a network access nor resolve against the daemon's working directory.
-fn path_from_title(title: &str) -> Option<PathBuf> {
-    let mut candidates = vec![title.trim()];
-    for separator in [" | ", " – ", " — ", " - "] {
-        candidates = candidates
-            .into_iter()
-            .flat_map(|candidate| candidate.split(separator))
-            .collect();
-    }
-    candidates.into_iter().find_map(|candidate| {
-        let candidate = candidate.trim().trim_matches('"').trim();
-        if candidate.is_empty() || candidate.starts_with("\\\\") || candidate.starts_with("//") {
-            return None;
-        }
-        let path = PathBuf::from(candidate);
-        (is_pdf_path(&path) && path.is_absolute() && is_local_title_path(&path)).then_some(path)
-    })
-}
-
-/// A title-derived path must not make the reader touch a network volume. On Windows a mapped
-/// drive is refused by its drive type (the check does not connect to the share); UNC paths were
-/// already rejected. On Unix the conventional network mount roots are refused. A
-/// `document_path` is not filtered this way: opening the document the app reports is the point.
-#[cfg(windows)]
-fn is_local_title_path(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-    use windows::core::PCWSTR;
-
-    const DRIVE_REMOTE: u32 = 4;
-    let Some(std::path::Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    let mut root: Vec<u16> = prefix.as_os_str().encode_wide().collect();
-    if !root.ends_with(&[u16::from(b'\\')]) {
-        root.push(u16::from(b'\\'));
-    }
-    root.push(0);
-    // SAFETY: `root` is NUL-terminated and lives for the call.
-    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) != DRIVE_REMOTE }
-}
-
-#[cfg(not(windows))]
-fn is_local_title_path(path: &Path) -> bool {
-    const NETWORK_ROOTS: [&str; 5] = ["/Volumes/", "/mnt/", "/media/", "/net/", "/run/media/"];
-    !NETWORK_ROOTS.iter().any(|root| path.starts_with(root))
 }
 
 fn is_pdf_path(path: &Path) -> bool {
@@ -706,20 +639,13 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
     };
     let path = percent_decode(&path)?;
     #[cfg(windows)]
-    let path = {
-        // `file:////server/...`, `file://localhost//server/...` and an encoded `%2F` must not
-        // become a UNC path: Windows accepts a leading `//` as a network location.
-        if path.starts_with("//") || path.starts_with(r"\\") {
-            return None;
-        }
-        if path.starts_with('/')
-            && path.as_bytes().get(2) == Some(&b':')
-            && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
-        {
-            path[1..].to_owned()
-        } else {
-            path
-        }
+    let path = if path.starts_with('/')
+        && path.as_bytes().get(2) == Some(&b':')
+        && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+    {
+        path[1..].to_owned()
+    } else {
+        path
     };
     #[cfg(not(windows))]
     let path = match path.strip_prefix("//") {
@@ -729,7 +655,31 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
         None => path,
     };
     let path = PathBuf::from(path);
+    if is_unc_path(&path) {
+        return None;
+    }
     (path.is_absolute() && !path.as_os_str().is_empty()).then_some(path)
+}
+
+/// Whether Windows parses the path as a UNC or device namespace location. A string prefix check
+/// is not enough: `\/`, `/\` and an encoded `%5C` are all UNC introducers to `Path`.
+#[cfg(windows)]
+fn is_unc_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+            )
+    )
+}
+
+#[cfg(not(windows))]
+fn is_unc_path(_: &Path) -> bool {
+    false
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -766,8 +716,12 @@ fn hex(byte: u8) -> Option<u8> {
 /// A value that is not a text string is treated as absent rather than guessed at.
 fn info_text(document: &Document, key: &[u8]) -> Option<(String, bool)> {
     let info = document.trailer.get(b"Info").ok()?;
-    let info_id = info.as_reference().ok()?;
-    let dictionary = document.get_dictionary(info_id).ok()?;
+    // The trailer usually holds an indirect reference, but an inline dictionary is legal too.
+    let dictionary = match info {
+        Object::Reference(id) => document.get_dictionary(*id).ok()?,
+        Object::Dictionary(dictionary) => dictionary,
+        _ => return None,
+    };
     let value = dictionary.get(key).ok()?;
     let text = lopdf::decode_text_string(value).ok()?;
     let text = text.trim();
@@ -1059,6 +1013,77 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_info_dictionary_is_read() {
+        let mut document = pdf_document(&["page"]);
+        document.trailer.set(
+            "Info",
+            dictionary! {
+                "Title" => Object::string_literal("Inline title"),
+                "Author" => Object::string_literal("Inline author"),
+            },
+        );
+        let pdf = temp_pdf("inline-info.pdf", document);
+        let text = text_of(&read(&PdfReader::new(), &context_for(&pdf.path)));
+        assert!(text.contains("position.title: Inline title"), "{text}");
+        assert!(text.contains("position.author: Inline author"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_pdf_is_followed_to_its_target() {
+        let pdf = pdf_with_pages(&["linked page"]);
+        let link = scratch_dir().join(format!("tweakie-pdf-{}-link.pdf", std::process::id()));
+        let _cleanup = TempPdf { path: link.clone() };
+        std::os::unix::fs::symlink(&pdf.path, &link).expect("a symlink");
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
+        let text = text_of(&read(&reader, &context_for(&link)));
+        assert!(text.contains("linked page"), "{text}");
+        assert!(!text.contains("not a regular file"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_non_file_is_not_opened() {
+        let directory = scratch_dir().join(format!("tweakie-pdf-{}-link-dir", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let link = scratch_dir().join(format!("tweakie-pdf-{}-dir-link.pdf", std::process::id()));
+        let _cleanup = TempPdf { path: link.clone() };
+        std::os::unix::fs::symlink(&directory, &link).expect("a symlink");
+        let text = text_of(&read(&PdfReader::new(), &context_for(&link)));
+        assert!(text.contains("not a regular file"), "{text}");
+        let _ = std::fs::remove_dir(&directory);
+    }
+
+    #[test]
+    fn a_late_deadline_keeps_the_locator_and_reports_over_budget() {
+        struct SlowPage;
+
+        impl PageProvider for SlowPage {
+            fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(Some(1))
+            }
+        }
+
+        let pdf = pdf_with_pages(&["first page"]);
+        let reader = PdfReader::with_page_provider(Arc::new(SlowPage));
+        let report = reader
+            .read(
+                &context_for(&pdf.path),
+                Budget {
+                    time: Some(std::time::Duration::from_millis(1)),
+                    ..Budget::default()
+                },
+                &Cancel::default(),
+            )
+            .expect("the locator is still a result");
+        let text = text_of(&report);
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("reached its deadline"), "{text}");
+        assert!(text.contains("pdf_reader reached its deadline"), "{text}");
+    }
+
+    #[test]
     fn a_missing_file_keeps_its_locator_and_reports_the_failure() {
         let path =
             std::env::temp_dir().join(format!("tweakie-missing-{}-paper.pdf", std::process::id()));
@@ -1138,25 +1163,31 @@ mod tests {
         assert!(text.contains("no extractable text"), "{text}");
     }
 
+    /// A viewer shows the PDF's own `Info/Title`, so a malicious file can put any path there.
+    /// A title must never become a locator, however plausible the path and the opener look.
     #[test]
-    fn an_existing_path_in_the_window_title_is_a_medium_confidence_locator() {
+    fn a_window_title_path_is_never_a_locator() {
         let pdf = pdf_with_pages(&["title page"]);
-        let title = format!("paper.pdf - {}", pdf.path.display());
-        let context = ReaderContext {
-            app: Some(crate::readers::context::ReaderApp {
-                id: Some("Acrobat.exe".into()),
-                name: Some("Acrobat".into()),
-                pid: Some(7),
-                window_title: Some(title),
-            }),
-            ..ReaderContext::default()
-        };
-        assert!(PdfReader::new().applies(&context));
-        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
-        let report = read(&reader, &context);
-        let text = text_of(&report);
-        assert!(text.contains("locator.confidence: medium"), "{text}");
-        assert!(text.contains("title page"), "{text}");
+        for (id, name) in [
+            ("Acrobat.exe", "Acrobat"),
+            ("chrome.exe", "Chrome"),
+            ("unknown.exe", "Other"),
+        ] {
+            let context = ReaderContext {
+                app: Some(crate::readers::context::ReaderApp {
+                    id: Some(id.into()),
+                    name: Some(name.into()),
+                    pid: Some(7),
+                    window_title: Some(format!("paper.pdf - {}", pdf.path.display())),
+                }),
+                ..ReaderContext::default()
+            };
+            assert!(!PdfReader::new().applies(&context), "{name}");
+            let failure = PdfReader::new()
+                .read(&context, Budget::default(), &Cancel::default())
+                .expect_err("no locator");
+            assert_eq!(failure.issue.kind, IssueKind::Unsupported, "{name}");
+        }
     }
 
     #[test]
@@ -1170,64 +1201,6 @@ mod tests {
             ..ReaderContext::default()
         };
         assert!(!PdfReader::new().applies(&context));
-    }
-
-    #[test]
-    fn a_browser_title_is_not_a_pdf_locator() {
-        let pdf = pdf_with_pages(&["title page"]);
-        let title = format!("paper.pdf - {}", pdf.path.display());
-        let context = ReaderContext {
-            app: Some(crate::readers::context::ReaderApp {
-                id: Some("chrome.exe".into()),
-                name: Some("Chrome".into()),
-                window_title: Some(title),
-                ..crate::readers::context::ReaderApp::default()
-            }),
-            ..ReaderContext::default()
-        };
-        assert!(!PdfReader::new().applies(&context));
-    }
-
-    #[test]
-    fn a_relative_or_unc_title_path_is_not_a_locator() {
-        for title in [
-            "paper.pdf - Acrobat".to_owned(),
-            "\\\\host\\share\\paper.pdf - Acrobat".to_owned(),
-        ] {
-            let context = ReaderContext {
-                app: Some(crate::readers::context::ReaderApp {
-                    id: Some("Acrobat.exe".into()),
-                    name: Some("Acrobat".into()),
-                    window_title: Some(title.clone()),
-                    ..crate::readers::context::ReaderApp::default()
-                }),
-                ..ReaderContext::default()
-            };
-            assert!(!PdfReader::new().applies(&context), "{title}");
-        }
-    }
-
-    #[test]
-    fn a_missing_title_path_is_still_a_locator_plus_an_issue() {
-        let path = scratch_dir().join(format!(
-            "tweakie-pdf-{}-missing-title.pdf",
-            std::process::id()
-        ));
-        let context = ReaderContext {
-            app: Some(crate::readers::context::ReaderApp {
-                id: Some("Acrobat.exe".into()),
-                name: Some("Acrobat".into()),
-                window_title: Some(format!("paper.pdf - {}", path.display())),
-                ..crate::readers::context::ReaderApp::default()
-            }),
-            ..ReaderContext::default()
-        };
-        assert!(PdfReader::new().applies(&context));
-        let report = read(&PdfReader::new(), &context);
-        let text = text_of(&report);
-        assert!(text.contains("locator.type: file"), "{text}");
-        assert!(text.contains("locator.confidence: medium"), "{text}");
-        assert!(text.contains("the PDF file could not be opened"), "{text}");
     }
 
     #[test]
@@ -1307,6 +1280,11 @@ mod tests {
             assert!(file_url_path("file:////server/share/a.pdf").is_none());
             assert!(file_url_path("file://localhost//server/share/a.pdf").is_none());
             assert!(file_url_path("file:///%2Fserver/share/a.pdf").is_none());
+            // Separators may arrive mixed or encoded; `Path` accepts any of them as a UNC
+            // introducer, so a string prefix check on `/` alone would miss these.
+            assert!(file_url_path("file:///\\server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///\\/server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///%5C%5Cserver/share/a.pdf").is_none());
         }
         #[cfg(not(windows))]
         {
@@ -1319,14 +1297,6 @@ mod tests {
                 Some(PathBuf::from("/server/share/a.pdf"))
             );
         }
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn a_title_path_on_a_network_mount_is_not_a_locator() {
-        assert!(path_from_title("/mnt/share/paper.pdf").is_none());
-        assert!(path_from_title("/Volumes/share/paper.pdf").is_none());
-        assert!(path_from_title("/home/user/paper.pdf").is_some());
     }
 
     #[test]
