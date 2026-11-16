@@ -1175,10 +1175,23 @@ function drawCatFrame(tSec) {
 }
 
 // Dual 60fps driver: uses requestAnimationFrame when active and a 16ms fallback timer so
-// macOS WKWebView never throttles the cat's animations on a non-activating window.
+// macOS WKWebView never throttles the cat's animations on a non-activating window, while
+// pausing cleanly (0 GPU/CPU cost) when hidden or disabled.
 let lastFrameMs = performance.now();
+let companionEnabled = true;
+/** @type {number | null} */
+let timerId = null;
+/** @type {number | null} */
+let rafId = null;
+
+function isPaused() {
+  return !companionEnabled || document.visibilityState === "hidden";
+}
 
 function tickFrame() {
+  if (isPaused()) {
+    return;
+  }
   const nowMs = performance.now();
   const elapsedMs = nowMs - lastFrameMs;
   if (elapsedMs < 8) {
@@ -1192,11 +1205,43 @@ function tickFrame() {
 }
 
 function rafLoop() {
+  if (isPaused()) {
+    rafId = null;
+    return;
+  }
   tickFrame();
-  requestAnimationFrame(rafLoop);
+  rafId = requestAnimationFrame(rafLoop);
 }
-requestAnimationFrame(rafLoop);
-setInterval(tickFrame, 16);
 
+function syncLoopState() {
+  if (isPaused()) {
+    if (timerId !== null) {
+      clearInterval(timerId);
+      timerId = null;
+    }
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    return;
+  }
+  lastFrameMs = performance.now();
+  if (timerId === null) {
+    timerId = setInterval(tickFrame, 16);
+  }
+  if (rafId === null) {
+    rafId = requestAnimationFrame(rafLoop);
+  }
+}
+
+document.addEventListener("visibilitychange", syncLoopState);
+listen("companion-changed", (/** @type {{ payload: boolean }} */ e) => {
+  companionEnabled = Boolean(e.payload);
+  syncLoopState();
+});
 listen("avatar-state", (/** @type {{ payload: AvatarView }} */ e) => renderState(e.payload));
-invoke("avatar_state").then(renderState);
+invoke("avatar_state").then((state) => {
+  renderState(state);
+  syncLoopState();
+});
+syncLoopState();

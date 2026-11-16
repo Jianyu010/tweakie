@@ -366,6 +366,12 @@ impl CompanionCoordinator {
         }
     }
 
+    /// Clears transient bubble and highlight overlays (e.g., when raising the Ask panel).
+    pub fn dismiss_transient(&mut self) {
+        self.bubble = None;
+        self.highlight = None;
+    }
+
     pub fn is_snoozed(&self, now_ms: u64) -> bool {
         self.snoozed_until_ms.is_some_and(|until| now_ms < until)
     }

@@ -654,6 +654,7 @@ fn highlight_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 }
 
 fn hide_transient_companion_overlays(app: &AppHandle) {
+    lock(&app.state::<App>().companion).dismiss_transient();
     if let Some(b) = app.get_webview_window(BUBBLE) {
         let _ = b.set_ignore_cursor_events(true);
         let _ = b.hide();
@@ -695,11 +696,29 @@ pub fn sync_companion_overlays(app: &AppHandle) {
     }
 }
 
+fn set_companion_window_pos(
+    window: &WebviewWindow,
+    x: f64,
+    y: f64,
+    monitor: Option<&MonitorInfo>,
+    used_physical: bool,
+) {
+    if used_physical && let Some(m) = monitor {
+        let px = (m.phys_rect.x + (x - m.full_rect.x) * m.scale).round() as i32;
+        let py = (m.phys_rect.y + (y - m.full_rect.y) * m.scale).round() as i32;
+        let _ = window.set_position(PhysicalPosition::new(px, py));
+    } else {
+        let _ = window.set_position(LogicalPosition::new(x, y));
+    }
+}
+
 fn apply_companion_step(
     app: &AppHandle,
     step: &CompanionStep,
     set_avatar_pos: bool,
     cursor_logical: Option<(f64, f64)>,
+    monitor: Option<&MonitorInfo>,
+    used_physical: bool,
 ) {
     if !step.enabled {
         sync_companion_overlays(app);
@@ -707,8 +726,13 @@ fn apply_companion_step(
     }
     if let Ok(avatar) = avatar_window(app) {
         if set_avatar_pos {
-            let _ =
-                avatar.set_position(LogicalPosition::new(step.avatar_rect.x, step.avatar_rect.y));
+            set_companion_window_pos(
+                &avatar,
+                step.avatar_rect.x,
+                step.avatar_rect.y,
+                monitor,
+                used_physical,
+            );
         }
         let interactive =
             cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect));
@@ -721,7 +745,7 @@ fn apply_companion_step(
     match step.bubble_rect {
         Some(rect) if step.bubble_view.visible => {
             if let Ok(bubble) = bubble_window(app) {
-                let _ = bubble.set_position(LogicalPosition::new(rect.x, rect.y));
+                set_companion_window_pos(&bubble, rect.x, rect.y, monitor, used_physical);
                 let _ = bubble.set_size(LogicalSize::new(rect.width, rect.height));
                 let _ = bubble.set_ignore_cursor_events(false);
                 let _ = app.emit_to(BUBBLE, "bubble-state", &step.bubble_view);
@@ -742,7 +766,7 @@ fn apply_companion_step(
     match step.highlight_rect {
         Some(rect) if step.highlight_view.visible => {
             if let Ok(hl) = highlight_window(app) {
-                let _ = hl.set_position(LogicalPosition::new(rect.x, rect.y));
+                set_companion_window_pos(&hl, rect.x, rect.y, monitor, used_physical);
                 let _ = hl.set_size(LogicalSize::new(rect.width, rect.height));
                 let _ = hl.set_ignore_cursor_events(true);
                 let _ = app.emit_to(HIGHLIGHT, "highlight-state", &step.highlight_view);
@@ -891,6 +915,19 @@ fn start_companion_loop(app: AppHandle) {
                 return;
             };
             let state = input_handle.state::<App>();
+            // Respect the user's allowlist before recording click/scroll heat into the working set.
+            let allowed = app_ref
+                .as_ref()
+                .and_then(|a| a.id.as_deref())
+                .is_some_and(|id| {
+                    lock(&state.settings)
+                        .allowed_apps
+                        .iter()
+                        .any(|entry| entry.id == id)
+                });
+            if !allowed {
+                return;
+            }
             let mut companion = lock(&state.companion);
             let prev_anim = companion.avatar_view().animation;
             companion.record_interaction(now_ms(), app_id, kind);
@@ -914,6 +951,8 @@ fn start_companion_loop(app: AppHandle) {
             height: AVATAR_SIZE.1,
         };
         let mut last_interactive: Option<bool> = None;
+        let mut last_active_monitor: Option<MonitorInfo> = None;
+        let mut last_used_physical = false;
 
         loop {
             let gliding = motion.is_gliding();
@@ -1020,9 +1059,19 @@ fn start_companion_loop(app: AppHandle) {
                 );
 
                 current_avatar_rect = step.avatar_rect;
+                let used_physical = cursor_info.is_some_and(|(_, _, phys)| phys);
+                last_active_monitor = Some(active_monitor);
+                last_used_physical = used_physical;
                 let next_target = (step.avatar_rect.x, step.avatar_rect.y);
                 let initial = motion.set_target(next_target, step.avatar_view.dock);
-                apply_companion_step(&app, &step, initial, cursor_logical);
+                apply_companion_step(
+                    &app,
+                    &step,
+                    initial,
+                    cursor_logical,
+                    Some(&active_monitor),
+                    used_physical,
+                );
                 last_interactive = Some(
                     cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect)),
                 );
@@ -1035,7 +1084,13 @@ fn start_companion_loop(app: AppHandle) {
                 if frame.moved
                     && let Ok(avatar) = avatar_window(&app)
                 {
-                    let _ = avatar.set_position(LogicalPosition::new(frame.pos.0, frame.pos.1));
+                    set_companion_window_pos(
+                        &avatar,
+                        frame.pos.0,
+                        frame.pos.1,
+                        last_active_monitor.as_ref(),
+                        last_used_physical,
+                    );
                 }
                 let updated_view = lock(&state.companion).sync_live_motion(
                     now,
