@@ -228,7 +228,7 @@ impl Reader for PdfReader {
                 )));
         }
 
-        let mut file = match std::fs::File::open(&path) {
+        let mut file = match open_pdf(&path) {
             Ok(file) => file,
             Err(error) => {
                 return Ok(report
@@ -432,22 +432,29 @@ impl Reader for PdfReader {
             return Err(cancelled(started));
         }
 
-        let (text_chars, scanned_pages) = scan_text_chars(&document, pages, cancel, deadline);
-        report = report.position("text_chars", text_chars.to_string());
-        if scanned_pages < pages {
+        let scan = scan_text_chars(&document, pages, cancel, deadline);
+        report = report.position("text_chars", scan.chars.to_string());
+        if scan.scanned < pages {
             report = report.position("text_chars_lower_bound", "true");
         }
-        // A document with no text at all is the scanned-PDF signal, but only an exhaustive scan
-        // can say that. A stopped scan names what was actually examined and keeps the lower-bound
-        // marker instead of contradicting it.
-        if page_extract_ok && page_chars == 0 && text_chars == 0 {
-            let note = if scanned_pages == pages {
+        if let Some((page, error)) = &scan.failed {
+            report = report.issue(Issue::new(
+                IssueKind::Failed,
+                format!("the text scan could not read page {page}: {error}"),
+            ));
+        }
+        // A document with no text at all is the scanned-PDF signal, but only an exhaustive,
+        // error-free scan can say that. A stopped scan names what was examined and keeps the
+        // lower-bound marker; a failed page is a read failure, not a scanned document.
+        if page_extract_ok && page_chars == 0 && scan.chars == 0 && scan.failed.is_none() {
+            let note = if scan.scanned == pages {
                 "the PDF has no extractable text; it may be scanned and OCR is out of scope"
                     .to_owned()
             } else {
                 format!(
-                    "no extractable text was found in the first {scanned_pages} of {pages} pages; \
-                     the scan stopped there"
+                    "no extractable text was found in the first {} of {pages} pages; the scan \
+                     stopped there",
+                    scan.scanned
                 )
             };
             report = report.issue(Issue::new(IssueKind::Downgraded, note));
@@ -464,31 +471,44 @@ impl Reader for PdfReader {
     }
 }
 
-/// The full-text character count over at most [`PDF_SCAN_PAGES`] pages. A page that cannot be
-/// decompressed or the caller's deadline stops the scan; the caller marks the count as a lower
-/// bound.
+/// What the bounded full-text scan saw. A page that cannot be read is kept apart from a scan
+/// that stopped at the page cap or the caller's deadline: the first is a failure to report, the
+/// others only make the count a lower bound.
+struct TextScan {
+    chars: usize,
+    scanned: u32,
+    failed: Option<(u32, String)>,
+}
+
+/// The full-text character count over at most [`PDF_SCAN_PAGES`] pages.
 fn scan_text_chars(
     document: &Document,
     pages: u32,
     cancel: &Cancel,
     deadline: Option<Instant>,
-) -> (usize, u32) {
+) -> TextScan {
     let limit = pages.min(PDF_SCAN_PAGES);
-    let mut chars = 0usize;
-    let mut scanned = 0u32;
+    let mut scan = TextScan {
+        chars: 0,
+        scanned: 0,
+        failed: None,
+    };
     for page in 1..=limit {
         if cancel.is_cancelled() || out_of_time(deadline) {
             break;
         }
         match document.extract_text_with_limit(&[page], MAX_PAGE_DECOMPRESSED_BYTES) {
             Ok(text) => {
-                chars = chars.saturating_add(visible_chars(&text));
-                scanned += 1;
+                scan.chars = scan.chars.saturating_add(visible_chars(&text));
+                scan.scanned += 1;
             }
-            Err(_) => break,
+            Err(error) => {
+                scan.failed = Some((page, error.to_string()));
+                break;
+            }
         }
     }
-    (chars, scanned)
+    scan
 }
 
 /// The outline count, bounded before any deeper work. A PDF without an `/Outlines` tree is
@@ -619,6 +639,31 @@ fn read_bounded(file: &mut std::fs::File, max: u64) -> std::io::Result<Vec<u8>> 
     let mut bytes = Vec::new();
     file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Open a candidate PDF for reading. On Unix the open is non-blocking so a FIFO swapped in after
+/// the pre-open metadata check returns immediately instead of waiting for a writer; the handle
+/// metadata check then refuses it. `O_NONBLOCK` does not change reads from a regular file, the
+/// only kind that is ever read.
+#[cfg(unix)]
+fn open_pdf(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    /// `O_NONBLOCK` on the Unix targets Tweakie builds for.
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: i32 = 0x0004;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_pdf(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 fn spent(started: Instant) -> Budget {
@@ -961,6 +1006,37 @@ mod tests {
         temp_pdf("outline.pdf", document)
     }
 
+    /// One page whose `/Parent` names itself, so resolving its resources fails with a reference
+    /// cycle and text extraction returns an error instead of an empty page.
+    fn pdf_with_unreadable_page() -> TempPdf {
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => page_id,
+                "Contents" => Object::Reference((9999, 0)),
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        temp_pdf("broken-stream.pdf", document)
+    }
+
     struct FixedPage(Option<u32>);
 
     impl PageProvider for FixedPage {
@@ -1128,6 +1204,35 @@ mod tests {
         let text = text_of(&read(&PdfReader::new(), &context_for(&link)));
         assert!(text.contains("not a regular file"), "{text}");
         let _ = std::fs::remove_dir(&directory);
+    }
+
+    #[test]
+    fn an_unreadable_page_is_a_failure_not_a_scanned_document() {
+        let pdf = pdf_with_unreadable_page();
+        let text = text_of(&read(&PdfReader::new(), &context_for(&pdf.path)));
+        assert!(
+            text.contains("the text scan could not read page 1"),
+            "{text}"
+        );
+        assert!(!text.contains("may be scanned"), "{text}");
+        assert!(!text.contains("no extractable text"), "{text}");
+        assert!(!text.contains("first 0 of 1 pages"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_fifo_does_not_block() {
+        let path = scratch_dir().join(format!("tweakie-pdf-{}-fifo", std::process::id()));
+        let _cleanup = TempPdf { path: path.clone() };
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        // A plain open would wait for a writer; the non-blocking open returns so the handle
+        // check can refuse the FIFO.
+        let file = open_pdf(&path).expect("a non-blocking open");
+        assert!(!file.metadata().expect("metadata").file_type().is_file());
     }
 
     #[test]

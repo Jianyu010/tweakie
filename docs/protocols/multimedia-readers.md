@@ -347,7 +347,10 @@ deadline between steps, opens only a regular file, and has a read-only
 a regular file: a link to a FIFO, device or directory is refused like the path itself. The path is
 checked before opening, then the opened handle is checked again and the bytes are read from that
 same bounded handle, so a file replaced between the two steps cannot become a device or exceed
-64 MiB. `lopdf` cannot be interrupted inside one call; the 64 MiB file cap, a 4 MiB per-stream decompression
+64 MiB; on Unix the open is non-blocking so a FIFO swapped in after the first check cannot stall
+the open while it waits for a writer. A page whose text extraction returns an error is a `Failed`
+issue naming the page, not evidence that the document is scanned; the scanned-PDF note requires
+an error-free scan. `lopdf` cannot be interrupted inside one call; the 64 MiB file cap, a 4 MiB per-stream decompression
 bound during load (covering eager object and cross-reference streams) and the per-page bound keep
 that call bounded. Title and author metadata are capped and found whether `/Info` is an indirect
 reference or an inline dictionary. A live page hint on a remote URL is reported as unverified.
