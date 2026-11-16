@@ -26,8 +26,8 @@ use recorder::api::Recorder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent, Wry,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, RunEvent,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 
 use crate::companion::{
@@ -772,6 +772,8 @@ fn apply_companion_step(
 struct MonitorInfo {
     full_rect: ScreenRect,
     work_rect: ScreenRect,
+    phys_rect: ScreenRect,
+    scale: f64,
 }
 
 impl MonitorInfo {
@@ -780,6 +782,13 @@ impl MonitorInfo {
             && x < self.full_rect.x + self.full_rect.width
             && y >= self.full_rect.y
             && y < self.full_rect.y + self.full_rect.height
+    }
+
+    fn contains_physical_point(&self, px: f64, py: f64) -> bool {
+        px >= self.phys_rect.x
+            && px < self.phys_rect.x + self.phys_rect.width
+            && py >= self.phys_rect.y
+            && py < self.phys_rect.y + self.phys_rect.height
     }
 }
 
@@ -805,29 +814,49 @@ fn get_available_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
                     width: f64::from(work.size.width) / s,
                     height: f64::from(work.size.height) / s,
                 },
+                phys_rect: ScreenRect {
+                    x: f64::from(pos.x),
+                    y: f64::from(pos.y),
+                    width: f64::from(size.width),
+                    height: f64::from(size.height),
+                },
+                scale: s,
             }
         })
         .collect()
 }
 
-/// Resolves the cursor position in global logical coordinates across all displays.
-/// Uses `driver.display_bounds` when available and falls back to Tauri's global
-/// `app.cursor_position()` + `app.monitor_from_point` when a platform driver does not
-/// implement `display_bounds`, never mis-mapping another monitor onto `monitors.first()`.
-fn global_cursor_logical(app: &AppHandle, driver: &dyn OsDriver) -> Option<(f64, f64)> {
+/// Resolves the cursor position in global logical coordinates and the matched monitor index.
+/// Uses `driver.display_bounds` when available and falls back to Tauri's physical
+/// `app.cursor_position()` matched against each monitor's non-overlapping physical bounds
+/// so mixed-DPI multi-monitor setups never mis-map onto the wrong display.
+fn global_cursor_and_monitor(
+    app: &AppHandle,
+    driver: &dyn OsDriver,
+    monitors: &[MonitorInfo],
+) -> Option<((f64, f64), Option<usize>, bool)> {
     if let Ok(c) = driver.cursor()
         && let Ok(b) = driver.display_bounds(c.display)
     {
-        return Some((b.x + c.x * b.width, b.y + c.y * b.height));
+        let pt = (b.x + c.x * b.width, b.y + c.y * b.height);
+        let idx = monitors.iter().position(|m| m.contains_point(pt.0, pt.1));
+        return Some((pt, idx, false));
     }
     let pos = app.cursor_position().ok()?;
-    let scale = app
-        .monitor_from_point(pos.x, pos.y)
-        .ok()
-        .flatten()
-        .map(|m| m.scale_factor().max(1.0))
-        .unwrap_or(1.0);
-    Some((pos.x / scale, pos.y / scale))
+    if let Some(idx) = monitors
+        .iter()
+        .position(|m| m.contains_physical_point(pos.x, pos.y))
+    {
+        let m = &monitors[idx];
+        let u = (pos.x - m.phys_rect.x) / m.phys_rect.width.max(1.0);
+        let v = (pos.y - m.phys_rect.y) / m.phys_rect.height.max(1.0);
+        let pt = (
+            m.full_rect.x + u * m.full_rect.width,
+            m.full_rect.y + v * m.full_rect.height,
+        );
+        return Some((pt, Some(idx), true));
+    }
+    Some(((pos.x, pos.y), None, true))
 }
 
 fn should_emit_avatar_view(prev: Option<&AvatarView>, next: &AvatarView) -> bool {
@@ -905,18 +934,20 @@ fn start_companion_loop(app: AppHandle) {
                 continue;
             }
 
-            let cursor_logical = global_cursor_logical(&app, state.driver.as_ref());
+            let monitors = get_available_monitors(&app);
+            let cursor_info = global_cursor_and_monitor(&app, state.driver.as_ref(), &monitors);
+            let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
 
             // Poll OS window geometry every ~240ms when stationary (or every ~420ms while actively
             // gliding so expensive window-list queries do not stutter a mid-stride walk/run).
             let poll_interval = if gliding { 420 } else { 240 };
             if now.saturating_sub(last_poll_ms) >= poll_interval || last_emitted_view.is_none() {
                 last_poll_ms = now;
-                let monitors = get_available_monitors(&app);
                 if monitors.is_empty() {
                     continue;
                 }
                 let cursor_pt = cursor_logical.unwrap_or((0.0, 0.0));
+                let cursor_mon_idx = cursor_info.and_then(|(_, idx, _)| idx);
 
                 // Build z_windows with exact global logical coordinates across all displays.
                 let raw_windows = state.driver.visible_windows().unwrap_or_default();
@@ -971,18 +1002,10 @@ fn start_companion_loop(app: AppHandle) {
                         .iter()
                         .find(|m| m.contains_point(cx, cy))
                         .copied()
-                        .or_else(|| {
-                            monitors
-                                .iter()
-                                .find(|m| m.contains_point(cursor_pt.0, cursor_pt.1))
-                                .copied()
-                        })
+                        .or_else(|| cursor_mon_idx.and_then(|i| monitors.get(i).copied()))
                         .unwrap_or(monitors[0])
-                } else if let Some(m) = monitors
-                    .iter()
-                    .find(|m| m.contains_point(cursor_pt.0, cursor_pt.1))
-                {
-                    *m
+                } else if let Some(m) = cursor_mon_idx.and_then(|i| monitors.get(i).copied()) {
+                    m
                 } else {
                     monitors[0]
                 };
@@ -1053,20 +1076,21 @@ pub fn hide_panel(app: &AppHandle) {
 fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
     let state = app.state::<App>();
     let monitors = get_available_monitors(app);
-    let Some((cursor_x, cursor_y)) = global_cursor_logical(app, state.driver.as_ref()) else {
+    let Some(((cursor_x, cursor_y), mon_idx, used_physical)) =
+        global_cursor_and_monitor(app, state.driver.as_ref(), &monitors)
+    else {
         let _ = panel.center();
         return;
     };
-    let monitor = monitors
-        .iter()
-        .find(|m| m.contains_point(cursor_x, cursor_y))
+    let monitor = mon_idx
+        .and_then(|i| monitors.get(i))
         .or_else(|| monitors.first());
     let Some(monitor) = monitor else {
         let _ = panel.center();
         return;
     };
     let area = monitor.work_rect;
-    let scale = panel.scale_factor().unwrap_or(1.0).max(1.0);
+    let scale = panel.scale_factor().unwrap_or(monitor.scale).max(1.0);
     let (panel_w, panel_h) = match panel.outer_size() {
         Ok(sz) => (
             (f64::from(sz.width) / scale).max(PANEL_WIDTH),
@@ -1079,7 +1103,13 @@ fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
     let bottom = (area.y + area.height - panel_h - margin).max(area.y + margin);
     let x = (cursor_x + offset).min(right).max(area.x + margin);
     let y = (cursor_y + offset).min(bottom).max(area.y + margin);
-    let _ = panel.set_position(LogicalPosition::new(x, y));
+    if used_physical {
+        let px = (monitor.phys_rect.x + (x - monitor.full_rect.x) * monitor.scale).round() as i32;
+        let py = (monitor.phys_rect.y + (y - monitor.full_rect.y) * monitor.scale).round() as i32;
+        let _ = panel.set_position(PhysicalPosition::new(px, py));
+    } else {
+        let _ = panel.set_position(LogicalPosition::new(x, y));
+    }
 }
 
 /// Shows Settings, building the window if needed. False when it could not be built.
