@@ -506,7 +506,9 @@ scope. A streaming app is recognized when the context has no file or audio-exten
 the focused app owns an OS media session; it yields a `none` locator, the session's
 state/position/duration/title and a `Downgraded` note that content capture is loopback. The
 `applies` probe bounds the session enumeration to 500 ms; the read itself uses the caller's
-deadline.
+deadline. A successful session snapshot is reused for 5 seconds by `applies` and a streaming
+read, so an ordinary capture does not enumerate SMTC every time and a streaming read does not
+enumerate twice.
 
 Transcription is an injected `TranscriptionPort`; this crate bundles no model, starts no
 process and never picks an engine silently. Without a port the block still carries the locator
@@ -514,8 +516,10 @@ and position plus an `Unsupported` note. A local video needs a separate injected
 `AudioExtractionPort`; the built-in `FfmpegAudio` runs `ffmpeg -i <file> -vn -ac 1 -ar 16000 -f
 wav -fs <32 MiB>` under the smaller of 30 seconds and the caller's remaining budget, kills it
 on cancellation, and removes the temporary WAV after the transcription attempt. It never
-removes a path equal to the source, so an extractor that returns the video itself cannot delete
-user media. A track above the 32 MiB cap, empty or not a regular file is rejected and removed,
+removes the source file: canonical-path identity decides, so an extractor returning the video
+itself, including a verbatim, symlinked, relative or differently-cased spelling, cannot delete
+user media; when identity cannot be proven the file is kept. A track above the 32 MiB cap,
+empty or not a regular file is rejected and removed,
 so an unusable intermediate does not accumulate. A missing ffmpeg is `Unsupported` and writes
 nothing. Encrypted media is detected and never transcribed. Engine segments are validated
 (finite, non-negative, ordered times; non-empty text), sorted and capped at 4000; over the cap,

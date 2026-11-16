@@ -17,8 +17,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Cancel, one_line};
@@ -67,6 +67,11 @@ pub const MAX_AUDIO_TRACK_BYTES: u64 = 32 * 1024 * 1024;
 /// only bounds the session enumeration, not the read itself.
 const SESSION_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How long one media-session snapshot is reused by `applies` and by a streaming read, so an
+/// ordinary capture does not enumerate SMTC every time and a streaming read does not enumerate
+/// twice.
+const SESSION_CACHE_TTL: Duration = Duration::from_secs(5);
+
 // `ts`/`mts` are deliberately absent: they are also TypeScript source extensions.
 const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "mp3", "m4a", "aac", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff", "caf", "amr",
@@ -106,9 +111,10 @@ pub trait TranscriptionPort: Send + Sync {
 }
 
 /// Extracts a local video's audio track into a temporary file for [`TranscriptionPort`]. The
-/// reader removes the returned file after the transcription attempt only when it is not the
-/// source path, so an extractor that points at the video itself can never make the reader
-/// delete the user's media. An implementation must write only to caller-owned managed storage
+/// reader removes the returned file after the transcription attempt only when canonical-path
+/// identity proves it is not the source, so an extractor that points at the video itself,
+/// even re-spelled, can never make the reader delete the user's media. When identity cannot be
+/// proven, the file is kept. An implementation must write only to caller-owned managed storage
 /// and observe `cancel` and `deadline`.
 pub trait AudioExtractionPort: Send + Sync {
     fn extract(
@@ -126,6 +132,9 @@ pub struct AudioReader {
     sessions: Arc<dyn MediaSessionProvider>,
     transcriber: Option<Arc<dyn TranscriptionPort>>,
     extractor: Option<Arc<dyn AudioExtractionPort>>,
+    /// The last successful session snapshot and when it was taken, shared by `applies` and a
+    /// streaming read within [`SESSION_CACHE_TTL`].
+    sessions_cache: Mutex<Option<(Instant, MediaSessions)>>,
 }
 
 impl AudioReader {
@@ -137,6 +146,7 @@ impl AudioReader {
             sessions: Arc::new(SystemMediaSessions),
             transcriber: None,
             extractor: None,
+            sessions_cache: Mutex::new(None),
         }
     }
 
@@ -162,6 +172,30 @@ impl AudioReader {
     pub fn with_audio_extractor(mut self, extractor: Arc<dyn AudioExtractionPort>) -> Self {
         self.extractor = Some(extractor);
         self
+    }
+
+    /// The session snapshot shared by `applies` and a streaming read. A successful snapshot is
+    /// reused for [`SESSION_CACHE_TTL`]; a failed enumeration is not cached.
+    fn session_snapshot(
+        &self,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<MediaSessions, Issue> {
+        let now = Instant::now();
+        let cached = match self.sessions_cache.lock() {
+            Ok(cache) => cache.as_ref().and_then(|(at, sessions)| {
+                (now.saturating_duration_since(*at) < SESSION_CACHE_TTL).then(|| sessions.clone())
+            }),
+            Err(_) => None,
+        };
+        if let Some(sessions) = cached {
+            return Ok(sessions);
+        }
+        let sessions = self.sessions.sessions(deadline, cancel)?;
+        if let Ok(mut cache) = self.sessions_cache.lock() {
+            *cache = Some((now, sessions.clone()));
+        }
+        Ok(sessions)
     }
 
     fn transcribe_source(
@@ -211,9 +245,9 @@ impl AudioReader {
         };
         let extracted = kind == AudioSourceKind::VideoFile;
         let result = transcriber.transcribe(&audio, deadline, cancel);
-        if extracted && audio.as_path() != path {
+        if extracted && !same_file(&audio, path) {
             // The extracted track is an intermediate; the transcript owns the content. Never
-            // remove the source itself: a caller-supplied extractor may return the video path.
+            // remove the source itself, even when the extractor re-spelled its path.
             let _ = std::fs::remove_file(&audio);
         }
         let transcript = result?;
@@ -273,8 +307,7 @@ impl Reader for AudioReader {
             return false;
         }
         let probe = Instant::now() + SESSION_DISCOVERY_TIMEOUT;
-        self.sessions
-            .sessions(Some(probe), &Cancel::default())
+        self.session_snapshot(Some(probe), &Cancel::default())
             .is_ok_and(|sessions| session_source(context, &sessions).is_some())
     }
 
@@ -296,7 +329,7 @@ impl Reader for AudioReader {
         let mut sessions_snapshot = None;
         let source = match detect(context) {
             Some(source) => source,
-            None => match self.sessions.sessions(deadline, cancel) {
+            None => match self.session_snapshot(deadline, cancel) {
                 Ok(sessions) => match session_source(context, &sessions) {
                     Some(source) => {
                         sessions_snapshot = Some(sessions);
@@ -654,6 +687,16 @@ fn check_track_inner(path: &Path) -> Result<(), Issue> {
 
 fn remove_track(path: &Path) {
     let _ = std::fs::remove_file(path);
+}
+
+/// Whether two paths name the same file. The check compares canonical paths, so a verbatim or
+/// differently-cased Windows prefix, a symlinked prefix and a relative spelling all compare
+/// equal. If identity cannot be proven, the caller must keep the file (fail safe).
+fn same_file(left: &Path, right: &Path) -> bool {
+    let (Ok(left), Ok(right)) = (std::fs::canonicalize(left), std::fs::canonicalize(right)) else {
+        return false;
+    };
+    left == right
 }
 
 // --- Sources ---------------------------------------------------------------------------------
@@ -1441,12 +1484,25 @@ mod tests {
         }
     }
 
-    /// A degenerate but documented shape: the extractor points the reader at the video itself.
+    /// A degenerate but documented shape: the extractor points the reader at the video itself,
+    /// re-spelled through a canonical path.
     struct SourceExtractor;
 
     impl AudioExtractionPort for SourceExtractor {
         fn extract(&self, video: &Path, _: Option<Instant>, _: &Cancel) -> Result<PathBuf, Issue> {
-            Ok(video.to_path_buf())
+            Ok(std::fs::canonicalize(video).unwrap_or_else(|_| video.to_path_buf()))
+        }
+    }
+
+    struct CountingSessions {
+        sessions: MediaSessions,
+        calls: AtomicU64,
+    }
+
+    impl MediaSessionProvider for CountingSessions {
+        fn sessions(&self, _: Option<Instant>, _: &Cancel) -> Result<MediaSessions, Issue> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.sessions.clone())
         }
     }
 
@@ -1623,6 +1679,29 @@ mod tests {
         let reader = AudioReader::new().with_media_sessions(Arc::new(NoSessions));
         let context = streaming_context("spotify.exe", "Spotify");
         assert!(!reader.applies(&context));
+    }
+
+    #[test]
+    fn applies_and_a_streaming_read_share_one_session_snapshot() {
+        let provider = Arc::new(CountingSessions {
+            sessions: MediaSessions {
+                current: Some(session("spotify.exe", "Track", 42.0, 300.0)),
+                sessions: Vec::new(),
+                issues: Vec::new(),
+            },
+            calls: AtomicU64::new(0),
+        });
+        let reader = AudioReader::new().with_media_sessions(provider.clone());
+        let context = streaming_context("spotify.exe", "Spotify");
+        assert!(reader.applies(&context));
+        assert!(reader.applies(&context));
+        let text = read(&reader, &context);
+        assert!(text.contains("streaming app with no local file"), "{text}");
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            1,
+            "the snapshot is reused instead of enumerating once per call"
+        );
     }
 
     #[test]

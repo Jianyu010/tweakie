@@ -13,8 +13,9 @@
   `FfmpegAudio` extracts a 16 kHz mono WAV under the smaller of 30 seconds and the caller's
   remaining budget, kills ffmpeg on cancel, and removes the temporary WAV after the transcription
   attempt. Extraction passes `-fs 33554432`, and an empty, non-regular or above-32-MiB track is
-  rejected and removed; a path equal to the source is never removed, so an extractor returning
-  the video cannot delete user media. A missing ffmpeg is `Unsupported` and writes nothing.
+  rejected and removed; canonical-path identity decides whether the returned file is the source,
+  so a re-spelled extractor path cannot delete user media, and an unprovable identity keeps the
+  file. A missing ffmpeg is `Unsupported` and writes nothing.
   Engine segments are validated and sorted; empty, non-finite, negative or backwards segments are
   skipped with a note. More than 4000 segments are cut to the ones nearest the position (the
   earliest when no position is known), so a late position still has a window. The window is ±30 s
@@ -24,7 +25,9 @@
   apps stay metadata-only: the reader never fetches or records them and loopback capture is out
   of scope. A streaming app with no file or audio-extension URL is recognized through the focused
   app's OS media session and yields a `none` locator, session metadata and a `Downgraded` note;
-  its `applies` probe bounds session enumeration to 500 ms. Encrypted audio is never transcribed.
+  its `applies` probe bounds session enumeration to 500 ms, and a successful snapshot is reused
+  for 5 seconds by `applies` and a streaming read so the capture hot path does not enumerate
+  SMTC per observation. Encrypted audio is never transcribed.
   `content.origin` is `file`, and `content.position_alignment` is `same-source`, `cross-source`
   or `unknown` under the video reader's rules. A local video is claimed only when both an engine
   and an extractor are injected, so an unconfigured capture does not add a second,
