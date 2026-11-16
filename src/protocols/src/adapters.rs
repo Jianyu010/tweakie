@@ -1,2 +1,7 @@
-//! Per-app live adapters (WPS, Office, Notepad) and their page/position providers. The PDF file
-//! reader lives in `readers/pdf.rs` (#229); the adapters are #234–#236.
+//! Per-app live adapters (Office, WPS, Notepad) and their position providers. The PDF file
+//! reader lives in `readers/pdf.rs` (#229); the live adapters are #234–#236.
+//!
+//! An adapter implements `readers::position::DocumentPositionProvider` and never imports the
+//! document-family reader that consumes it.
+
+pub(crate) mod office;

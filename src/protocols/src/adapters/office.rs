@@ -1,0 +1,863 @@
+//! Office COM live-position adapter (#234, part of #205).
+//!
+//! Attaches to an already-running `Word.Application`, `Excel.Application` or
+//! `PowerPoint.Application` through the Windows ROT (`GetActiveObject`) and reads only
+//! properties: the document's `FullName`, display name, `Saved` flag, the current
+//! page/sheet/slide, totals and selection metadata. It never starts an app, opens, saves,
+//! closes, activates or modifies a document, and never reads document text or cell contents.
+//!
+//! The reader consumes this adapter through [`DocumentPositionProvider`]; this module does not
+//! import the document-family reader. Reads run on a short-lived STA thread because Office
+//! automation objects are apartment-bound. The caller's deadline (capped at
+//! [`OFFICE_COM_TIMEOUT`]) and cancellation bound the wait; a worker that outlives a deadline is
+//! detached and a busy flag stops further workers until it finishes, so a wedged Office cannot
+//! grow threads without bound. Every failure becomes an [`Issue`], never a panic.
+//!
+//! The COM binding is Windows-only. Other platforms return `Unsupported` for a recognized
+//! Office app: macOS needs a separate AppleScript/accessibility adapter, which is out of scope
+//! for #234.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use common::Cancel;
+use contracts::{Issue, IssueKind};
+
+use crate::readers::ReaderContext;
+use crate::readers::position::{
+    DocumentFormat, DocumentLiveState, DocumentPosition, DocumentPositionProvider,
+};
+use crate::readers::url::{file_url_path, is_http_url};
+
+mod com;
+
+/// The opener property the saved flag comes from; rendered as `source.dirty_source`.
+pub const OFFICE_DIRTY_SOURCE: &str = "office-com.Saved";
+
+/// The longest a single live read may wait for Office, even without a caller deadline.
+pub const OFFICE_COM_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// The most open documents listed while choosing the active or focused one.
+#[cfg(any(windows, test))]
+const MAX_OPEN_DOCUMENTS: usize = 64;
+
+/// The live channel each position field came from.
+const POSITION_SOURCE: &str = "com";
+
+/// Which Office automation server owns the focused app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfficeApp {
+    Word,
+    Excel,
+    PowerPoint,
+}
+
+impl OfficeApp {
+    pub(crate) const fn format(self) -> DocumentFormat {
+        match self {
+            Self::Word => DocumentFormat::Docx,
+            Self::Excel => DocumentFormat::Xlsx,
+            Self::PowerPoint => DocumentFormat::Pptx,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Word => "Word",
+            Self::Excel => "Excel",
+            Self::PowerPoint => "PowerPoint",
+        }
+    }
+}
+
+/// The plain-data result of one COM read. COM objects never leave the worker thread.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OfficeSnapshot {
+    pub full_name: String,
+    pub name: String,
+    pub saved: Option<bool>,
+    pub page: Option<u32>,
+    pub pages: Option<u32>,
+    pub sheet: Option<String>,
+    pub sheets: Option<u32>,
+    pub slide: Option<u32>,
+    pub slides: Option<u32>,
+    pub selection: Option<String>,
+    pub used_range: Option<String>,
+    pub notes: Vec<Issue>,
+}
+
+impl OfficeSnapshot {
+    /// The provider state. A `FullName` that is not rooted means the document has never been
+    /// saved: it becomes a display name, never a fabricated path.
+    fn into_live_state(self) -> DocumentLiveState {
+        let rooted = is_rooted_windows_path(&self.full_name);
+        let path = rooted.then(|| PathBuf::from(&self.full_name));
+        let display_name = if !self.name.trim().is_empty() {
+            Some(self.name)
+        } else if let Some(path) = &path {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        } else if !self.full_name.trim().is_empty() {
+            Some(self.full_name)
+        } else {
+            None
+        };
+        let dirty_source = self.saved.map(|_| OFFICE_DIRTY_SOURCE.to_string());
+        DocumentLiveState {
+            position: DocumentPosition {
+                page: self.page,
+                pages: self.pages,
+                sheet: self.sheet,
+                sheets: self.sheets,
+                slide: self.slide,
+                slides: self.slides,
+                selection: self.selection,
+                used_range: self.used_range,
+                source: Some(POSITION_SOURCE.into()),
+                ..DocumentPosition::default()
+            },
+            saved: self.saved,
+            dirty_source,
+            path,
+            unsaved: !rooted,
+            display_name,
+            notes: self.notes,
+        }
+    }
+}
+
+/// The native reader. It returns `Ok(None)` when the app is not running or has no open
+/// document, and an [`Issue`] for a COM failure, a timeout or a cancellation.
+pub(crate) trait OfficeBackend: Send + Sync {
+    fn snapshot(
+        &self,
+        app: OfficeApp,
+        target: Option<&Path>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<OfficeSnapshot>, Issue>;
+}
+
+/// A read-only Office live-position provider for the document reader.
+pub struct OfficePositionProvider {
+    backend: Arc<dyn OfficeBackend>,
+    busy: Arc<AtomicBool>,
+}
+
+impl OfficePositionProvider {
+    pub fn new() -> Self {
+        Self {
+            backend: Arc::new(com::ComBackend),
+            busy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_backend(backend: Arc<dyn OfficeBackend>) -> Self {
+        Self {
+            backend,
+            busy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Run one bounded worker. The busy flag stays set until that worker returns, including
+    /// after a deadline or cancellation that abandons it.
+    fn run(
+        &self,
+        app: OfficeApp,
+        target: Option<PathBuf>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<OfficeSnapshot>, Issue> {
+        if cancel.is_cancelled() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                "the Office live read was cancelled",
+            ));
+        }
+        let now = Instant::now();
+        let limit = deadline
+            .map(|deadline| deadline.min(now + OFFICE_COM_TIMEOUT))
+            .unwrap_or(now + OFFICE_COM_TIMEOUT);
+        if limit <= now {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                "no time remains for an Office live read",
+            ));
+        }
+        let wait = limit.duration_since(now);
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return Err(Issue::new(
+                IssueKind::Downgraded,
+                "a previous Office live read is still waiting for the app; it was not retried",
+            ));
+        }
+        let backend = Arc::clone(&self.backend);
+        let busy = Arc::clone(&self.busy);
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("tweakie-office-com".into())
+            .spawn(move || {
+                let _reset = BusyReset(busy);
+                let _ = sender.send(backend.snapshot(
+                    app,
+                    target.as_deref(),
+                    Some(limit),
+                    &worker_cancel,
+                ));
+            });
+        if let Err(error) = spawned {
+            self.busy.store(false, Ordering::Release);
+            return Err(Issue::new(
+                IssueKind::Failed,
+                format!("the Office live read could not start a worker: {error}"),
+            ));
+        }
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Issue::new(
+                    IssueKind::Cancelled,
+                    "the Office live read was cancelled",
+                ));
+            }
+            let now = Instant::now();
+            if now >= limit {
+                return Err(Issue::new(
+                    IssueKind::OverBudget,
+                    format!(
+                        "the Office app did not answer within {} ms; the read was abandoned",
+                        wait.as_millis()
+                    ),
+                ));
+            }
+            match receiver.recv_timeout((limit - now).min(Duration::from_millis(25))) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Issue::new(
+                        IssueKind::Failed,
+                        "the Office live read stopped without a result",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn app_for(&self, context: &ReaderContext, format: DocumentFormat) -> Option<OfficeApp> {
+        office_app(context).filter(|app| app.format() == format)
+    }
+}
+
+impl Default for OfficePositionProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DocumentPositionProvider for OfficePositionProvider {
+    fn live_format(&self, context: &ReaderContext) -> Option<DocumentFormat> {
+        office_app(context).map(OfficeApp::format)
+    }
+
+    fn live_state(
+        &self,
+        context: &ReaderContext,
+        format: DocumentFormat,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<DocumentLiveState>, Issue> {
+        let Some(app) = self.app_for(context, format) else {
+            return Ok(None);
+        };
+        let target = target_path(context);
+        match self.run(app, target, deadline, cancel)? {
+            Some(snapshot) => Ok(Some(snapshot.into_live_state())),
+            None => Ok(None),
+        }
+    }
+}
+
+struct BusyReset(Arc<AtomicBool>);
+
+impl Drop for BusyReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The Office automation server behind the focused app, from its executable name, AppUserModelID
+/// or macOS bundle id. WPS and other suites are deliberately not claimed here.
+fn office_app(context: &ReaderContext) -> Option<OfficeApp> {
+    let id = context.app_id().unwrap_or_default().to_ascii_lowercase();
+    let executable = id.rsplit(['\\', '/']).next().unwrap_or(&id);
+    match executable {
+        "winword.exe" => return Some(OfficeApp::Word),
+        "excel.exe" => return Some(OfficeApp::Excel),
+        "powerpnt.exe" | "powerpoint.exe" => return Some(OfficeApp::PowerPoint),
+        _ => {}
+    }
+    if id.contains("microsoft.office.winword") || id == "com.microsoft.word" {
+        return Some(OfficeApp::Word);
+    }
+    if id.contains("microsoft.office.excel") || id == "com.microsoft.excel" {
+        return Some(OfficeApp::Excel);
+    }
+    if id.contains("microsoft.office.powerpnt")
+        || id.contains("microsoft.office.powerpoint")
+        || id == "com.microsoft.powerpoint"
+    {
+        return Some(OfficeApp::PowerPoint);
+    }
+    match context
+        .app_name()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "microsoft word" | "word" => Some(OfficeApp::Word),
+        "microsoft excel" | "excel" => Some(OfficeApp::Excel),
+        "microsoft powerpoint" | "powerpoint" => Some(OfficeApp::PowerPoint),
+        _ => None,
+    }
+}
+
+/// The focused document's path, when the context names one. A URL is not a path.
+fn target_path(context: &ReaderContext) -> Option<PathBuf> {
+    let raw = context
+        .document_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    if is_http_url(raw) {
+        return None;
+    }
+    file_url_path(raw).or_else(|| Some(PathBuf::from(raw)))
+}
+
+/// The open document to read, and the notes the choice produced.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub index: usize,
+    pub notes: Vec<Issue>,
+}
+
+/// Prefer the open document the focused window names; otherwise the active one; otherwise the
+/// first. A multi-document choice is always recorded as a note.
+#[cfg(any(windows, test))]
+pub(crate) fn select_document(
+    full_names: &[String],
+    active: Option<&str>,
+    target: Option<&Path>,
+    label: &str,
+) -> Option<Selection> {
+    if full_names.is_empty() {
+        return None;
+    }
+    let count = full_names.len();
+    let active_index =
+        active.and_then(|active| full_names.iter().position(|name| same_path(name, active)));
+    let target = target.map(|target| target.to_string_lossy().into_owned());
+    let mut notes = Vec::new();
+    let index = match target
+        .as_deref()
+        .and_then(|target| full_names.iter().position(|name| same_path(name, target)))
+    {
+        Some(index) => {
+            if count > 1 {
+                notes.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "{count} {label} documents are open; the one the focused window names was \
+                         read"
+                    ),
+                ));
+            }
+            index
+        }
+        None => {
+            if let Some(target) = &target
+                && full_names.iter().all(|name| !same_path(name, target))
+            {
+                notes.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "the focused document is not among the {count} open {label} document{}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                ));
+            }
+            match active_index {
+                Some(index) => {
+                    if count > 1 {
+                        notes.push(Issue::new(
+                            IssueKind::Downgraded,
+                            format!("{count} {label} documents are open; the active one was read"),
+                        ));
+                    }
+                    index
+                }
+                None => {
+                    if count > 1 {
+                        notes.push(Issue::new(
+                            IssueKind::Downgraded,
+                            format!(
+                                "{count} {label} documents are open; the first one was read \
+                                 because none was active"
+                            ),
+                        ));
+                    }
+                    notes.push(Issue::new(
+                        IssueKind::Downgraded,
+                        format!(
+                            "{label} did not report which document is active; the first one was \
+                             read"
+                        ),
+                    ));
+                    0
+                }
+            }
+        }
+    };
+    Some(Selection { index, notes })
+}
+
+/// How many documents of a collection to inspect, and the note when the app reports more.
+#[cfg(any(windows, test))]
+pub(crate) fn bounded_count(count: usize) -> (usize, Vec<Issue>) {
+    if count > MAX_OPEN_DOCUMENTS {
+        (
+            MAX_OPEN_DOCUMENTS,
+            vec![Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "{count} documents are open; only the first {MAX_OPEN_DOCUMENTS} were \
+                     inspected"
+                ),
+            )],
+        )
+    } else {
+        (count, Vec::new())
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn same_path(left: &str, right: &str) -> bool {
+    let left = left.replace('/', "\\");
+    let right = right.replace('/', "\\");
+    left.eq_ignore_ascii_case(&right)
+}
+
+/// A Windows rooted path: a drive-absolute `C:\`/`C:/` name or a UNC `\\server`/`//server`
+/// name. `Path::is_absolute` follows the host's rules, which would treat these as relative on
+/// the macOS test runner.
+fn is_rooted_windows_path(value: &str) -> bool {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    drive_absolute || value.starts_with("\\\\") || value.starts_with("//")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::readers::ReaderApp;
+
+    #[derive(Default)]
+    struct FakeBackend {
+        snapshot: Mutex<Option<OfficeSnapshot>>,
+        calls: AtomicUsize,
+        delay: Duration,
+    }
+
+    impl FakeBackend {
+        fn with(snapshot: OfficeSnapshot) -> Arc<Self> {
+            Arc::new(Self {
+                snapshot: Mutex::new(Some(snapshot)),
+                ..Self::default()
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl OfficeBackend for FakeBackend {
+        fn snapshot(
+            &self,
+            _: OfficeApp,
+            _: Option<&Path>,
+            deadline: Option<Instant>,
+            cancel: &Cancel,
+        ) -> Result<Option<OfficeSnapshot>, Issue> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            if cancel.is_cancelled() {
+                return Err(Issue::new(IssueKind::Cancelled, "cancelled in the worker"));
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(Issue::new(IssueKind::OverBudget, "deadline in the worker"));
+            }
+            Ok(self.snapshot.lock().unwrap().clone())
+        }
+    }
+
+    fn context(id: &str, path: Option<&str>) -> ReaderContext {
+        ReaderContext {
+            app: Some(ReaderApp {
+                id: Some(id.into()),
+                ..ReaderApp::default()
+            }),
+            document_path: path.map(str::to_owned),
+            ..ReaderContext::default()
+        }
+    }
+
+    fn word_snapshot() -> OfficeSnapshot {
+        OfficeSnapshot {
+            full_name: r"C:\Users\example\Report.docx".into(),
+            name: "Report.docx".into(),
+            saved: Some(true),
+            page: Some(3),
+            pages: Some(10),
+            selection: Some("range 5..20".into()),
+            ..OfficeSnapshot::default()
+        }
+    }
+
+    fn state(provider: &OfficePositionProvider, context: &ReaderContext) -> DocumentLiveState {
+        let format = office_app(context).expect("an Office app").format();
+        provider
+            .live_state(context, format, None, &Cancel::default())
+            .expect("the fake backend reads")
+            .expect("a live document")
+    }
+
+    #[test]
+    fn a_saved_document_yields_a_path_page_selection_and_saved_flag() {
+        let backend = FakeBackend::with(word_snapshot());
+        let provider = OfficePositionProvider::with_backend(backend);
+        let state = state(
+            &provider,
+            &context(
+                "C:/Program Files/Microsoft Office/root/Office16/WINWORD.EXE",
+                Some(r"C:\Users\example\Report.docx"),
+            ),
+        );
+        assert_eq!(
+            state.path.as_deref(),
+            Some(Path::new(r"C:\Users\example\Report.docx"))
+        );
+        assert_eq!(state.display_name.as_deref(), Some("Report.docx"));
+        assert!(!state.unsaved);
+        assert_eq!(state.saved, Some(true));
+        assert_eq!(state.dirty_source.as_deref(), Some(OFFICE_DIRTY_SOURCE));
+        assert_eq!(state.position.page, Some(3));
+        assert_eq!(state.position.pages, Some(10));
+        assert_eq!(state.position.selection.as_deref(), Some("range 5..20"));
+        assert_eq!(state.position.source.as_deref(), Some("com"));
+    }
+
+    #[test]
+    fn an_unsaved_document_keeps_its_display_name_and_has_no_path() {
+        let backend = FakeBackend::with(OfficeSnapshot {
+            full_name: "Book1".into(),
+            name: "Book1".into(),
+            saved: Some(false),
+            sheet: Some("Sheet1".into()),
+            sheets: Some(1),
+            ..OfficeSnapshot::default()
+        });
+        let provider = OfficePositionProvider::with_backend(backend);
+        let state = provider
+            .live_state(
+                &context("excel.exe", None),
+                DocumentFormat::Xlsx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.path, None);
+        assert!(state.unsaved);
+        assert_eq!(state.display_name.as_deref(), Some("Book1"));
+        assert_eq!(state.saved, Some(false));
+        assert_eq!(state.position.sheet.as_deref(), Some("Sheet1"));
+    }
+
+    #[test]
+    fn a_drive_relative_full_name_is_not_a_path() {
+        let backend = FakeBackend::with(OfficeSnapshot {
+            full_name: r"C:Book1".into(),
+            name: "Book1".into(),
+            ..OfficeSnapshot::default()
+        });
+        let provider = OfficePositionProvider::with_backend(backend);
+        let state = state(&provider, &context("excel.exe", None));
+        assert_eq!(state.path, None);
+        assert!(state.unsaved);
+        assert_eq!(state.display_name.as_deref(), Some("Book1"));
+    }
+
+    #[test]
+    fn a_format_mismatch_does_not_attach() {
+        let backend = FakeBackend::with(word_snapshot());
+        let provider =
+            OfficePositionProvider::with_backend(backend.clone() as Arc<dyn OfficeBackend>);
+        let result = provider
+            .live_state(
+                &context("winword.exe", Some(r"C:\Users\example\deck.pptx")),
+                DocumentFormat::Pptx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(backend.calls(), 0);
+    }
+
+    #[test]
+    fn a_non_office_app_does_not_attach() {
+        let backend = FakeBackend::with(word_snapshot());
+        let provider = OfficePositionProvider::with_backend(backend);
+        assert!(
+            provider
+                .live_state(
+                    &context("notepad.exe", None),
+                    DocumentFormat::Docx,
+                    None,
+                    &Cancel::default(),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(provider.live_format(&context("wps.exe", None)).is_none());
+    }
+
+    #[test]
+    fn office_apps_are_recognized_by_executable_aumid_and_bundle_id() {
+        assert_eq!(
+            office_app(&context(r"C:\Office\WINWORD.EXE", None)),
+            Some(OfficeApp::Word)
+        );
+        assert_eq!(
+            office_app(&context("Microsoft.Office.EXCEL.EXE.15", None)),
+            Some(OfficeApp::Excel)
+        );
+        assert_eq!(
+            office_app(&context("com.microsoft.powerpoint", None)),
+            Some(OfficeApp::PowerPoint)
+        );
+        assert_eq!(office_app(&context("wps.exe", None)), None);
+        assert_eq!(office_app(&context("notepad.exe", None)), None);
+    }
+
+    #[test]
+    fn the_live_format_is_syntactic_and_names_the_office_suite() {
+        let backend = FakeBackend::with(word_snapshot());
+        let provider = OfficePositionProvider::with_backend(backend);
+        assert_eq!(
+            provider.live_format(&context("winword.exe", None)),
+            Some(DocumentFormat::Docx)
+        );
+        assert_eq!(
+            provider.live_format(&context("powerpnt.exe", None)),
+            Some(DocumentFormat::Pptx)
+        );
+        assert_eq!(provider.live_format(&context("notepad.exe", None)), None);
+    }
+
+    #[test]
+    fn backend_failures_are_issues_not_panics() {
+        struct Failing;
+        impl OfficeBackend for Failing {
+            fn snapshot(
+                &self,
+                _: OfficeApp,
+                _: Option<&Path>,
+                _: Option<Instant>,
+                _: &Cancel,
+            ) -> Result<Option<OfficeSnapshot>, Issue> {
+                Err(Issue::new(IssueKind::Failed, "the app is busy"))
+            }
+        }
+        let provider = OfficePositionProvider::with_backend(Arc::new(Failing));
+        let issue = provider
+            .live_state(
+                &context("winword.exe", None),
+                DocumentFormat::Docx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Failed);
+        assert!(issue.message.contains("busy"));
+    }
+
+    #[test]
+    fn cancellation_before_the_worker_returns_cancelled() {
+        let backend = FakeBackend::with(word_snapshot());
+        let provider =
+            OfficePositionProvider::with_backend(backend.clone() as Arc<dyn OfficeBackend>);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let issue = provider
+            .live_state(
+                &context("winword.exe", None),
+                DocumentFormat::Docx,
+                None,
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Cancelled);
+        assert_eq!(backend.calls(), 0);
+    }
+
+    #[test]
+    fn a_hung_worker_is_abandoned_and_the_next_call_is_not_stacked() {
+        let backend = Arc::new(FakeBackend {
+            snapshot: Mutex::new(Some(word_snapshot())),
+            delay: Duration::from_millis(150),
+            ..FakeBackend::default()
+        });
+        let provider =
+            OfficePositionProvider::with_backend(backend.clone() as Arc<dyn OfficeBackend>);
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let issue = provider
+            .live_state(
+                &context("winword.exe", None),
+                DocumentFormat::Docx,
+                Some(deadline),
+                &Cancel::default(),
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::OverBudget);
+
+        // The abandoned worker still owns COM; a second call must not start another one.
+        let issue = provider
+            .live_state(
+                &context("winword.exe", None),
+                DocumentFormat::Docx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Downgraded);
+        assert_eq!(backend.calls(), 1);
+
+        // Once it finishes, the flag clears and the next read runs again.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            provider
+                .live_state(
+                    &context("winword.exe", None),
+                    DocumentFormat::Docx,
+                    None,
+                    &Cancel::default(),
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(backend.calls(), 2);
+    }
+
+    #[test]
+    fn the_focused_path_is_preferred_over_the_active_document() {
+        let names = vec![
+            r"C:\docs\one.docx".into(),
+            r"C:\docs\two.docx".into(),
+            r"C:\docs\three.docx".into(),
+        ];
+        let selected = select_document(
+            &names,
+            Some(&names[0]),
+            Some(Path::new(r"c:/docs/TWO.docx")),
+            "Word",
+        )
+        .unwrap();
+        assert_eq!(selected.index, 1);
+        assert_eq!(selected.notes.len(), 1);
+        assert!(
+            selected.notes[0]
+                .message
+                .contains("3 Word documents are open")
+        );
+    }
+
+    #[test]
+    fn without_a_focused_match_the_active_document_is_read() {
+        let names = vec![r"C:\docs\one.docx".into(), r"C:\docs\two.docx".into()];
+        let selected = select_document(
+            &names,
+            Some(&names[1]),
+            Some(Path::new(r"C:\docs\missing.docx")),
+            "Word",
+        )
+        .unwrap();
+        assert_eq!(selected.index, 1);
+        assert_eq!(selected.notes.len(), 2);
+        assert!(
+            selected.notes[0]
+                .message
+                .contains("not among the 2 open Word documents")
+        );
+        assert!(
+            selected.notes[1]
+                .message
+                .contains("the active one was read")
+        );
+    }
+
+    #[test]
+    fn without_an_active_document_the_first_is_read_and_noted() {
+        let names = vec![r"C:\docs\one.docx".into(), r"C:\docs\two.docx".into()];
+        let selected = select_document(&names, None, None, "Word").unwrap();
+        assert_eq!(selected.index, 0);
+        assert!(
+            selected
+                .notes
+                .iter()
+                .any(|note| note.message.contains("the first one was read"))
+        );
+    }
+
+    #[test]
+    fn a_huge_open_document_list_is_capped_and_noted() {
+        let (count, notes) = bounded_count(MAX_OPEN_DOCUMENTS + 5);
+        assert_eq!(count, MAX_OPEN_DOCUMENTS);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0]
+                .message
+                .contains(&format!("only the first {MAX_OPEN_DOCUMENTS}"))
+        );
+    }
+
+    #[test]
+    fn a_single_document_choice_has_no_note() {
+        let names = vec![r"C:\docs\one.docx".into()];
+        let selected = select_document(
+            &names,
+            Some(&names[0]),
+            Some(Path::new(r"C:\docs\one.docx")),
+            "Word",
+        )
+        .unwrap();
+        assert_eq!(selected.index, 0);
+        assert!(selected.notes.is_empty());
+    }
+}

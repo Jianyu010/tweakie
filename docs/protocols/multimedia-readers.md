@@ -3,8 +3,9 @@
 [Documentation updates](../UPDATES.md) · [Pending entries](../updates/README.md)
 
 **Status: implemented boundary (issue #224, part of #205). The PDF, web page, video, audio and
-document-family readers are implemented; the live position adapters (#234–#236) are in-flight
-child issues; the capability statuses below say what is actually verified.**
+document-family readers are implemented, as is the Office COM live-position adapter (#234); the
+WPS and Notepad adapters (#235–#236) remain in-flight child issues; the capability statuses
+below say what is actually verified.**
 
 Stream 1 reads the long content a user is looking at: PDF, web page, video, audio, and the
 document family (TXT/MD/DOCX/XLSX/PPTX). The reader boundary is deliberately locator-first: a
@@ -577,28 +578,51 @@ URL is a locator only — the reader does not download it. Non-package formats a
 the bounded bytes without a parser library, and a malformed package or missing required part is
 a locator plus a `Failed` issue rather than content.
 
-The live position belongs to the running editor, not the file. The reader accepts an injected
-`DocumentPositionProvider` (the Office COM, WPS and Notepad adapters of #234–#236 implement it)
-and never imports those adapters. A provider report is merged as `page`, `sheet`, `slide`,
-`line`, `column` and `position_source`; its saved flag sets `source.saved`, and a false flag
-makes the file content `stale`. File content is never reported `live`. Without a position the
-block carries a `Downgraded` note that the live position is unknown, and
+The live position belongs to the running editor, not the file. The seam is
+`readers::position::DocumentPositionProvider`, which lives apart from this reader so an adapter
+implements it without importing the document-family module. A provider report is merged as
+`page`, `pages`, `sheet`, `sheets`, `slide`, `slides`, `line`, `column`, `selection`,
+`used_range` and `position_source`; its saved flag sets `source.saved`, and a false flag makes
+the file content `stale`. File content is never reported `live`. A provider's `live_format` is
+a cheap syntactic check of the focused app: when the context names no path or URL but the app is
+a known editor, the reader asks for the live state and takes an unsaved locator from the
+provider's display name. `DocumentLiveState.unsaved` distinguishes "never saved" from "the
+provider did not report identity"; a rooted `path` may name the file, and `notes` carry
+non-fatal findings such as several open documents. The reader never fabricates a path.
+Without a position the block carries a `Downgraded` note that the live position is unknown, and
 `content.position_alignment` is `unknown`; with a position it is `cross-source`, because the
-file bytes and the editor's cursor are not proof of the same state. `probe-cli` registers the
-reader without a provider, so it parses the saved file and reports the unknown-position note.
+file bytes and the editor's cursor are not proof of the same state.
+
+The Office COM adapter (#234) is `adapters::office::OfficePositionProvider`; `probe-cli`
+registers it with the document reader. It attaches only through `GetActiveObject` to an
+already-running Word, Excel or PowerPoint, reads `FullName`/display name/`Saved`, Word's current
+page and page count, Excel's active sheet, sheet count, selection and used range, and
+PowerPoint's current slide, slide count and selection size. It never starts, opens, saves,
+closes, activates or modifies a document and never reads text or cell contents. The focused
+path is preferred among several open documents, then the active one, then the first; each
+multi-document choice is a note. A non-rooted `FullName` is unsaved and becomes an `unsaved`
+locator with the display name. Reads run on a short-lived STA thread; the caller's deadline
+(capped at 2 s) and cancellation bound the wait, a timed-out worker is detached, and a busy flag
+prevents a second worker until it finishes. COM failures, timeouts and cancellation are
+`Issue`s, never panics. macOS Office is `Unsupported` until a separate AppleScript/accessibility
+adapter exists, and Linux is unsupported.
+
 Hermetic tests cover all five formats, the outline/window caps, encoding fallbacks, the package
-bounds and refusals, macro/formula notes, remote locators, provider save/position merging, and
-cancellation/deadline handling. No live editor position is claimed until the adapters of
-#234–#236 land; macOS compiles and tests the same file paths.
+bounds and refusals, macro/formula notes, remote locators, provider save/position merging,
+live-only unsaved locators, Office snapshot/path/multi-document selection, timeout and
+cancellation, and the reader's deadline handling. The COM binding itself is compiled on Windows
+and exercised only against a running app by a manual probe; CI's synthetic files cannot start
+Office by design. macOS compiles and tests the same cross-platform paths with `Unsupported` for
+the live COM channel.
 
 ## 6. Out of scope for the boundary
 
-The COM, UIA and AX adapters
-(#234–#236), OCR fallback, browser extensions, platform video adapters (Bilibili, YouTube),
-concrete transcription engines and models (the port is the boundary), loopback audio capture,
-meeting-app integrations, and platform-specific Feishu-class
-integrations are separate child issues. The boundary and manifest must not claim their
-capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
+The WPS and Notepad adapters and the
+macOS Office accessibility/AppleScript surface (#235–#236 and a follow-up), OCR fallback,
+browser extensions, platform video adapters (Bilibili, YouTube), concrete transcription engines
+and models (the port is the boundary), loopback audio capture, meeting-app integrations, and
+platform-specific Feishu-class integrations are separate child issues. The boundary and manifest
+must not claim their capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
 is not a per-app adapter and does not replace any of the specific readers above. The CDP
 channel (#227) is a transport and typed probe surface; the PDF and web page readers can consume
 it through an injected page provider, but the Probe does not discover or attach to a browser

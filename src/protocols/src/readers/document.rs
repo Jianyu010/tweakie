@@ -28,6 +28,13 @@ use crate::readers::context::ReaderContext;
 use crate::readers::freshness::freshness_for;
 use crate::readers::package::{MAX_DECOMPRESSED_BYTES, MAX_PACKAGE_BYTES, Package};
 use crate::readers::registry::{Reader, ReaderFailure};
+
+// The live-position seam lives apart from this reader so an adapter can implement it without
+// importing the document-family module. Re-exported here because this is where the reader's
+// public types were first named.
+pub use crate::readers::position::{
+    DocumentFormat, DocumentLiveState, DocumentPosition, DocumentPositionProvider,
+};
 use crate::readers::report::{
     ContentOrigin, PositionAlignment, ReaderKind, ReaderLocator, ReaderReport,
 };
@@ -62,93 +69,6 @@ pub const MAX_DOCUMENT_BYTES: u64 = MAX_PACKAGE_BYTES;
 pub struct DocumentHeading {
     pub level: u8,
     pub title: String,
-}
-
-/// A position the running editor reports. Every field is optional because the channel differs
-/// by app: Word knows a page, Excel a sheet and selection, PowerPoint a slide, Notepad a caret
-/// line/column.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DocumentPosition {
-    pub page: Option<u32>,
-    pub sheet: Option<String>,
-    pub slide: Option<u32>,
-    pub line: Option<u32>,
-    pub column: Option<u32>,
-    /// The live channel that supplied the position (`com`, `uia`, …), when the provider knows.
-    pub source: Option<String>,
-}
-
-impl DocumentPosition {
-    /// Whether the provider supplied any position at all.
-    pub fn is_empty(&self) -> bool {
-        self.page.is_none()
-            && self.sheet.is_none()
-            && self.slide.is_none()
-            && self.line.is_none()
-            && self.column.is_none()
-    }
-}
-
-/// What a live adapter can report about an open document. `saved` is the opener's own dirty
-/// flag: `Some(true)` means the file matches the buffer, `Some(false)` means unsaved changes,
-/// `None` means the adapter cannot tell. This reader never turns that into `live` content.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DocumentLiveState {
-    pub position: DocumentPosition,
-    pub saved: Option<bool>,
-    /// Where `saved` came from, such as `office-com.Saved`; rendered as `source.dirty_source`.
-    pub dirty_source: Option<String>,
-}
-
-/// A read-only live-position channel for an open document. Implementations are the Office COM
-/// (#234), WPS (#235) and Notepad UIA (#236) adapters. They must not open, focus, save or
-/// change a document, and must observe the caller's deadline and cancellation.
-pub trait DocumentPositionProvider: Send + Sync {
-    fn live_state(
-        &self,
-        context: &ReaderContext,
-        format: DocumentFormat,
-        deadline: Option<Instant>,
-        cancel: &Cancel,
-    ) -> Result<Option<DocumentLiveState>, Issue>;
-}
-
-/// The document formats this reader parses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocumentFormat {
-    Text,
-    Markdown,
-    Docx,
-    Xlsx,
-    Pptx,
-}
-
-impl DocumentFormat {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "txt",
-            Self::Markdown => "markdown",
-            Self::Docx => "docx",
-            Self::Xlsx => "xlsx",
-            Self::Pptx => "pptx",
-        }
-    }
-
-    fn from_path(path: &Path) -> Option<Self> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        match extension.as_str() {
-            "txt" | "text" => Some(Self::Text),
-            "md" | "markdown" | "mdown" | "mkd" => Some(Self::Markdown),
-            "docx" => Some(Self::Docx),
-            "xlsx" => Some(Self::Xlsx),
-            "pptx" => Some(Self::Pptx),
-            _ => None,
-        }
-    }
-
-    const fn is_package(self) -> bool {
-        matches!(self, Self::Docx | Self::Xlsx | Self::Pptx)
-    }
 }
 
 /// Reads a TXT/Markdown/Word/Excel/PowerPoint document's locator, structure and a bounded text
@@ -201,10 +121,11 @@ impl Reader for DocumentReader {
         ReaderKind::Document
     }
 
-    /// Run only when the context names a supported document. This is a syntactic check on the
-    /// reported path or URL; nothing is probed on disk here.
+    /// Run when the context names a supported document, or when an injected provider
+    /// syntactically recognizes the focused app as one holding a live document (an unsaved one
+    /// has no path or URL). Nothing is probed on disk or through a live channel here.
     fn applies(&self, context: &ReaderContext) -> bool {
-        detect(context).is_some()
+        detect(context, self.provider.as_deref()).is_some()
     }
 
     fn read(
@@ -221,7 +142,7 @@ impl Reader for DocumentReader {
         if out_of_time(deadline) {
             return Err(over_budget(started));
         }
-        let Some(source) = detect(context) else {
+        let Some(mut source) = detect(context, self.provider.as_deref()) else {
             return Err(ReaderFailure::spent(
                 Issue::new(
                     IssueKind::Unsupported,
@@ -230,26 +151,76 @@ impl Reader for DocumentReader {
                 spent(started),
             ));
         };
-        let mut report = ReaderReport::new(ReaderKind::Document, source.locator.clone())
-            .origin(ContentOrigin::None)
-            .confidence(Confidence::Medium)
-            .position("format", source.format.as_str());
-        if let Some(selection) = &context.selection {
-            report = report.attention("selection", selection);
-        }
 
         // The live state is independent of the file parse: a viewer can know where the user is
-        // even when the saved file is missing or unreadable.
-        let live = match &self.provider {
+        // even when the saved file is missing or unreadable. Ask once, before building the
+        // report, because a live-only document takes its locator from this state.
+        let mut live_issue = None;
+        let mut live = match &self.provider {
             Some(provider) => match provider.live_state(context, source.format, deadline, cancel) {
                 Ok(state) => state,
                 Err(issue) => {
-                    report = report.issue(issue);
+                    if source.live_only {
+                        return Err(ReaderFailure::spent(issue, spent(started)));
+                    }
+                    live_issue = Some(issue);
                     None
                 }
             },
             None => None,
         };
+        let mut live_unsaved = false;
+        if source.live_only {
+            let Some(state) = live.take() else {
+                return Err(ReaderFailure::spent(
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "the focused app reports no live document; there is no saved file to read",
+                    ),
+                    spent(started),
+                ));
+            };
+            match &state.path {
+                Some(path) => {
+                    source.locator = ReaderLocator::file(path.to_string_lossy().into_owned());
+                }
+                None => {
+                    live_unsaved = true;
+                    let name = state
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("untitled document");
+                    source.locator = ReaderLocator::unsaved(name);
+                }
+            }
+            live = Some(state);
+        } else if let Some(state) = &live
+            && !state_matches_source(&source, state)
+        {
+            live_issue = Some(Issue::new(
+                IssueKind::Downgraded,
+                "the running app's active document does not match the focused document; its live \
+                 position was not merged",
+            ));
+            live = None;
+        }
+
+        let mut report = ReaderReport::new(ReaderKind::Document, source.locator.clone())
+            .origin(ContentOrigin::None)
+            .confidence(if source.live_only && live_unsaved {
+                Confidence::Low
+            } else {
+                Confidence::Medium
+            })
+            .position("format", source.format.as_str());
+        if let Some(issue) = live_issue {
+            report = report.issue(issue);
+        }
+        if let Some(selection) = &context.selection {
+            report = report.attention("selection", selection);
+        }
         let saved = live.as_ref().and_then(|state| state.saved);
         let dirty_source = live
             .as_ref()
@@ -258,6 +229,11 @@ impl Reader for DocumentReader {
         report = report
             .source_state(saved, dirty_source)
             .freshness(freshness_for(saved, false, source.path.is_some()));
+        if let Some(state) = &live {
+            for note in &state.notes {
+                report = report.issue(note.clone());
+            }
+        }
         let position = live
             .as_ref()
             .map(|state| state.position.clone())
@@ -270,6 +246,23 @@ impl Reader for DocumentReader {
         }
         if out_of_time(deadline) {
             return Ok(report.issue(over_budget_note()));
+        }
+
+        if source.live_only {
+            report = report.origin(ContentOrigin::None).issue(Issue::new(
+                IssueKind::Downgraded,
+                if live_unsaved {
+                    "the document has no saved file; only its display name and live position \
+                     are reported"
+                } else {
+                    "the document was located through the running app; its content was not read \
+                     in this live-only read"
+                },
+            ));
+            if position.is_none() {
+                report = report.issue(live_position_unknown_note());
+            }
+            return Ok(report);
         }
 
         let Some(path) = source.path else {
@@ -468,14 +461,19 @@ impl Reader for DocumentReader {
     }
 }
 
-/// A document named by the context, and whether it is a local file or a remote locator.
+/// A document named by the context, and whether it is a local file, a remote locator or only a
+/// live document the provider recognizes (an unsaved one has no path or URL to detect).
 struct DocumentSource {
     locator: ReaderLocator,
     path: Option<PathBuf>,
     format: DocumentFormat,
+    live_only: bool,
 }
 
-fn detect(context: &ReaderContext) -> Option<DocumentSource> {
+fn detect(
+    context: &ReaderContext,
+    provider: Option<&dyn DocumentPositionProvider>,
+) -> Option<DocumentSource> {
     if let Some(path) = context
         .document_path
         .as_deref()
@@ -493,6 +491,7 @@ fn detect(context: &ReaderContext) -> Option<DocumentSource> {
                 locator: ReaderLocator::url(url),
                 path: None,
                 format,
+                live_only: false,
             });
         }
         if let Some(path) = file_url_path(url) {
@@ -500,8 +499,16 @@ fn detect(context: &ReaderContext) -> Option<DocumentSource> {
             return Some(file_source(path, format));
         }
     }
-    // A window title is not a locator: an editor can show the document's own title in it.
-    None
+    // An unsaved document has no path or URL. The provider's syntactic app check is the only
+    // way the reader can know the focused app is an editor with a live document; its state then
+    // supplies the display name, never a fabricated path.
+    let format = provider?.live_format(context)?;
+    Some(DocumentSource {
+        locator: ReaderLocator::unsaved("untitled"),
+        path: None,
+        format,
+        live_only: true,
+    })
 }
 
 fn file_source(path: PathBuf, format: DocumentFormat) -> DocumentSource {
@@ -510,6 +517,35 @@ fn file_source(path: PathBuf, format: DocumentFormat) -> DocumentSource {
         locator,
         path: Some(path),
         format,
+        live_only: false,
+    }
+}
+
+/// Whether a provider's state describes the document the context named. A provider that cannot
+/// prove identity must not have its position merged into another file's report.
+fn state_matches_source(source: &DocumentSource, state: &DocumentLiveState) -> bool {
+    match (&source.path, &state.path) {
+        (Some(context), Some(live)) => same_document_path(context, live),
+        // A live-only source has no path to compare. A file source whose app reports no path is
+        // a different document only when the app says it is unsaved; a provider that simply
+        // does not report identity keeps the state it read.
+        (None, _) => true,
+        (Some(_), None) => !state.unsaved,
+    }
+}
+
+fn same_document_path(left: &Path, right: &Path) -> bool {
+    // Windows paths are case-insensitive and accept either separator; other hosts compare the
+    // paths as they are.
+    #[cfg(windows)]
+    {
+        let left = left.to_string_lossy().replace('/', "\\");
+        let right = right.to_string_lossy().replace('/', "\\");
+        left.eq_ignore_ascii_case(&right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
     }
 }
 
@@ -532,17 +568,32 @@ fn with_live_position(mut report: ReaderReport, position: &DocumentPosition) -> 
     if let Some(page) = position.page {
         report = report.position("page", page.to_string());
     }
+    if let Some(pages) = position.pages {
+        report = report.position("pages", pages.to_string());
+    }
     if let Some(sheet) = &position.sheet {
         report = report.position("sheet", sheet.clone());
     }
+    if let Some(sheets) = position.sheets {
+        report = report.position("sheets", sheets.to_string());
+    }
     if let Some(slide) = position.slide {
         report = report.position("slide", slide.to_string());
+    }
+    if let Some(slides) = position.slides {
+        report = report.position("slides", slides.to_string());
     }
     if let Some(line) = position.line {
         report = report.position("line", line.to_string());
     }
     if let Some(column) = position.column {
         report = report.position("column", column.to_string());
+    }
+    if let Some(selection) = &position.selection {
+        report = report.position("selection", selection.clone());
+    }
+    if let Some(used_range) = &position.used_range {
+        report = report.position("used_range", used_range.clone());
     }
     if let Some(source) = &position.source {
         report = report.position("position_source", source.clone());
@@ -2061,6 +2112,7 @@ fn core_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::readers::ReaderApp;
     use contracts::Budget;
     use std::io::Write;
     use std::path::PathBuf;
@@ -2218,6 +2270,116 @@ mod tests {
         }
     }
 
+    struct LiveOnlyProvider(Option<DocumentLiveState>);
+
+    impl DocumentPositionProvider for LiveOnlyProvider {
+        fn live_format(&self, _: &ReaderContext) -> Option<DocumentFormat> {
+            Some(DocumentFormat::Docx)
+        }
+
+        fn live_state(
+            &self,
+            _: &ReaderContext,
+            _: DocumentFormat,
+            _: Option<Instant>,
+            _: &Cancel,
+        ) -> Result<Option<DocumentLiveState>, Issue> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn live_only_context() -> ReaderContext {
+        ReaderContext {
+            app: Some(ReaderApp {
+                id: Some("winword.exe".into()),
+                ..ReaderApp::default()
+            }),
+            ..ReaderContext::default()
+        }
+    }
+
+    #[test]
+    fn an_unsaved_live_document_reports_an_unsaved_locator_and_no_path() {
+        let provider = LiveOnlyProvider(Some(DocumentLiveState {
+            position: DocumentPosition {
+                page: Some(2),
+                pages: Some(7),
+                selection: Some("range 1..4".into()),
+                source: Some("com".into()),
+                ..DocumentPosition::default()
+            },
+            saved: Some(false),
+            dirty_source: Some("office-com.Saved".into()),
+            unsaved: true,
+            display_name: Some("Document1".into()),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let context = live_only_context();
+        assert!(reader.applies(&context));
+        let report = read(&reader, &context);
+        assert_eq!(field(&report, "locator.type"), "unsaved");
+        assert_eq!(field(&report, "locator.value"), "Document1");
+        assert_eq!(field(&report, "locator.confidence"), "low");
+        assert_eq!(field(&report, "position.page"), "2");
+        assert_eq!(field(&report, "position.pages"), "7");
+        assert_eq!(field(&report, "position.selection"), "range 1..4");
+        assert_eq!(field(&report, "source.saved"), "false");
+        assert_eq!(field(&report, "source.dirty_source"), "office-com.Saved");
+        assert_eq!(field(&report, "content.origin"), "none");
+        assert_eq!(field(&report, "content.chars"), "0");
+        assert!(
+            report.contains("the document has no saved file"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_live_only_read_without_a_live_document_is_unsupported() {
+        let reader = DocumentReader::with_position_provider(Arc::new(LiveOnlyProvider(None)));
+        let error = reader
+            .read(&live_only_context(), Budget::default(), &Cancel::default())
+            .expect_err("there is no document to report");
+        assert_eq!(error.issue.kind, IssueKind::Unsupported);
+    }
+
+    #[test]
+    fn a_live_only_document_with_a_path_uses_a_file_locator() {
+        let provider = LiveOnlyProvider(Some(DocumentLiveState {
+            path: Some(PathBuf::from(r"C:\docs\report.docx")),
+            display_name: Some("report.docx".into()),
+            saved: Some(true),
+            dirty_source: Some("office-com.Saved".into()),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &live_only_context());
+        assert_eq!(field(&report, "locator.type"), "file");
+        assert_eq!(field(&report, "locator.value"), r"C:\docs\report.docx");
+        assert!(
+            report.contains("its content was not read in this live-only read"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn an_unsaved_state_for_a_file_source_is_not_merged() {
+        let doc = temp_doc("plain.txt", b"text");
+        let provider = FixedProvider(Some(DocumentLiveState {
+            saved: Some(false),
+            unsaved: true,
+            display_name: Some("Document1".into()),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &context_for(&doc.path));
+        assert!(
+            report.contains("does not match the focused document"),
+            "{report}"
+        );
+        assert_eq!(field(&report, "source.saved"), "unknown");
+    }
+
     #[test]
     fn a_text_document_reports_content_format_and_line_count() {
         let doc = temp_doc("notes.txt", b"one\ntwo\nthree");
@@ -2341,6 +2503,7 @@ mod tests {
             },
             saved: Some(true),
             dirty_source: Some("office-com.Saved".into()),
+            ..DocumentLiveState::default()
         }));
         let reader = DocumentReader::with_position_provider(Arc::new(provider));
         let report = read(&reader, &context_for(&doc.path));
@@ -2370,6 +2533,7 @@ mod tests {
             },
             saved: Some(false),
             dirty_source: Some("title-marker".into()),
+            ..DocumentLiveState::default()
         }));
         let reader = DocumentReader::with_position_provider(Arc::new(provider));
         let report = read(&reader, &context_for(&doc.path));

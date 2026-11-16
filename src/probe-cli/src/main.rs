@@ -37,7 +37,8 @@ use probe::api::{
     MediaRead, ProbeDaemon, ProbeService, capture_readers_from, extract_context,
 };
 use protocols::api::{
-    AccessibleTextReader, AudioReader, DocumentReader, ReaderRegistry, VideoReader, WebPageReader,
+    AccessibleTextReader, AudioReader, DocumentReader, OfficePositionProvider, ReaderRegistry,
+    VideoReader, WebPageReader,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -334,11 +335,14 @@ fn daemon(args: Vec<String>) -> ExitCode {
         Arc::new(WebPageReader::new()),
         Arc::new(VideoReader::new()),
         Arc::new(AudioReader::new()),
-        // The document reader (#233) parses the saved file without a live position provider; an
-        // open editor's page/sheet/slide/caret position joins when a caller injects one
-        // (#234–#236). The generic reader stays last: it runs only when no specific reader
-        // produced evidence (#240).
-        Arc::new(DocumentReader::new()),
+        // The document reader (#233) parses the saved file and asks the Office COM adapter
+        // (#234) for the running editor's page/sheet/slide and saved state. The adapter is
+        // read-only and returns no state when Office is not the focused app; WPS (#235) and
+        // Notepad (#236) join the same seam. The generic reader stays last: it runs only when
+        // no specific reader produced evidence (#240).
+        Arc::new(DocumentReader::with_position_provider(Arc::new(
+            OfficePositionProvider::new(),
+        ))),
         Arc::new(AccessibleTextReader::new(driver.clone())),
     ]);
     let service = DaemonService {

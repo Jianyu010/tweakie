@@ -719,7 +719,7 @@
             "position": "L2",
             "saved_state": "L1"
           },
-          "notes": "Page/pages and Saved on a synthetic DOCX; an unsaved edit is reported stale. Read-only."
+          "notes": "Page/pages, selection range and Saved on a synthetic DOCX; an unsaved edit is reported stale. Never reads document text."
         },
         {
           "app": "excel.exe",
@@ -731,7 +731,7 @@
             "position": "L2",
             "saved_state": "L1"
           },
-          "notes": "Sheet/sheets, selection and Saved on a synthetic XLSX. Read-only."
+          "notes": "Active sheet/sheets, selection/used range and Saved on a synthetic XLSX. Never reads cell contents."
         },
         {
           "app": "powerpnt.exe",
@@ -743,7 +743,7 @@
             "position": "L2",
             "saved_state": "L1"
           },
-          "notes": "Current slide/slide count and Saved on a synthetic PPTX. Read-only."
+          "notes": "Current slide/slide count, selection size and Saved on a synthetic PPTX. Never reads slide text."
         },
         {
           "app": "notepad.exe",
