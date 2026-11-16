@@ -393,7 +393,7 @@ impl Reader for DocumentReader {
         let scan = match if source.format.is_package() {
             scan_package(&bytes, source.format, deadline, cancel)
         } else {
-            Ok(scan_text(&bytes, source.format))
+            scan_text(&bytes, source.format, deadline, cancel)
         } {
             Ok(scan) => scan,
             Err(issue) if issue.kind == IssueKind::Cancelled => {
@@ -685,6 +685,9 @@ const MAX_RELATIONSHIPS: usize = 10_000;
 /// The largest relationship target kept.
 const MAX_RELATIONSHIP_TARGET_CHARS: usize = 512;
 
+/// The most slides one presentation may list and the reader will read.
+const MAX_DOCUMENT_SLIDES: usize = 10_000;
+
 /// What one format scan collected.
 #[derive(Default)]
 struct DocumentScan {
@@ -761,11 +764,26 @@ fn line_count(text: &str) -> usize {
     newlines + usize::from(!text.ends_with('\n'))
 }
 
-fn scan_text(bytes: &[u8], format: DocumentFormat) -> DocumentScan {
+fn scan_text(
+    bytes: &[u8],
+    format: DocumentFormat,
+    deadline: Option<Instant>,
+    cancel: &Cancel,
+) -> Result<DocumentScan, Issue> {
+    check_text_budget(deadline, cancel)?;
     let decoded = decode_text(bytes);
+    check_text_budget(deadline, cancel)?;
     let full_chars = decoded.text.chars().count();
     let mut content = String::with_capacity(full_chars.min(MAX_COUNTED_CONTENT_CHARS));
-    for character in decoded.text.chars().take(MAX_COUNTED_CONTENT_CHARS) {
+    for (index, character) in decoded
+        .text
+        .chars()
+        .take(MAX_COUNTED_CONTENT_CHARS)
+        .enumerate()
+    {
+        if index % 16_384 == 0 {
+            check_text_budget(deadline, cancel)?;
+        }
         content.push(character);
     }
     let mut scan = DocumentScan {
@@ -778,7 +796,7 @@ fn scan_text(bytes: &[u8], format: DocumentFormat) -> DocumentScan {
         .push(("line_count".into(), line_count(&decoded.text).to_string()));
     scan.positions.push(("encoding".into(), decoded.encoding));
     if format == DocumentFormat::Markdown {
-        scan.outline = markdown_outline(&decoded.text);
+        scan.outline = markdown_outline(&decoded.text, deadline, cancel)?;
         scan.title = scan
             .outline
             .entries
@@ -786,30 +804,92 @@ fn scan_text(bytes: &[u8], format: DocumentFormat) -> DocumentScan {
             .find(|heading| heading.level == 1)
             .map(|heading| heading.title.clone());
     }
-    scan
+    Ok(scan)
+}
+
+fn check_text_budget(deadline: Option<Instant>, cancel: &Cancel) -> Result<(), Issue> {
+    if cancel.is_cancelled() {
+        return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
+    }
+    if out_of_time(deadline) {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            "the document reader reached its deadline while reading the text",
+        ));
+    }
+    Ok(())
+}
+
+/// Cancellation and an exhausted deadline end the read; every other failure of an optional
+/// part is a note, so one malformed notes/relationship/shared-strings part does not discard the
+/// content that was already read.
+fn is_terminal(issue: &Issue) -> bool {
+    matches!(issue.kind, IssueKind::Cancelled | IssueKind::OverBudget)
+}
+
+fn tolerate<T>(result: Result<T, Issue>, notes: &mut Vec<Issue>, fallback: T) -> Result<T, Issue> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(issue) if is_terminal(&issue) => Err(issue),
+        Err(issue) => {
+            notes.push(Issue::new(IssueKind::Downgraded, issue.message));
+            Ok(fallback)
+        }
+    }
 }
 
 /// ATX headings (`# …`) and setext headings (a line underlined by `===` or `---`), capped at
-/// [`DOCUMENT_OUTLINE_ENTRIES`]. A line longer than the heading cap is not treated as a heading.
-fn markdown_outline(text: &str) -> Outline {
+/// [`DOCUMENT_OUTLINE_ENTRIES`]. Fenced code blocks are skipped, a `#` run with no following
+/// whitespace is a tag, not a heading, and only a whitespace-preceded closing sequence is
+/// removed. A line longer than the heading cap is not treated as a heading.
+fn markdown_outline(
+    text: &str,
+    deadline: Option<Instant>,
+    cancel: &Cancel,
+) -> Result<Outline, Issue> {
     let mut outline = Outline::default();
+    let mut fence: Option<&str> = None;
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
+        check_text_budget(deadline, cancel)?;
         if line.len() > MAX_HEADING_LINE_CHARS {
             continue;
         }
         let trimmed = line.trim_start();
+        if let Some(open) = fence {
+            if trimmed.starts_with(open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_marker(trimmed) {
+            fence = Some(open);
+            continue;
+        }
         if let Some((level, title)) = atx_heading(trimmed) {
             outline.push(level, title);
         } else if setext_level(trimmed).is_none()
             && let Some(next) = lines.peek()
+            && fence_marker(next.trim_start()).is_none()
             && let Some(level) = setext_level(next)
             && !trimmed.trim().is_empty()
         {
             outline.push(level, trimmed.trim());
         }
     }
-    outline
+    Ok(outline)
+}
+
+/// A code-fence opening line (` ``` ` or `~~~`, at least three), returned as the marker that
+/// closes it.
+fn fence_marker(line: &str) -> Option<&'static str> {
+    if line.starts_with("```") {
+        Some("```")
+    } else if line.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
+    }
 }
 
 fn atx_heading(line: &str) -> Option<(u8, &str)> {
@@ -818,7 +898,18 @@ fn atx_heading(line: &str) -> Option<(u8, &str)> {
         return None;
     }
     let rest = &line[level..];
-    let title = rest.trim_start().trim_end_matches('#').trim_end();
+    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let mut title = rest.trim_end();
+    let closing = title.len() - title.trim_end_matches('#').len();
+    if closing > 0 {
+        let before = &title[..title.len() - closing];
+        if before.trim_end().is_empty() || before.ends_with([' ', '\t']) {
+            title = before.trim_end();
+        }
+    }
+    let title = title.trim_start();
     (!title.is_empty()).then_some((level as u8, title))
 }
 
@@ -975,7 +1066,8 @@ fn scan_docx(
                     if let Some(value) = attr_local(&element, &reader, b"val")
                         && let Ok(value) = value.parse::<u8>()
                     {
-                        level = Some(value.min(8) + 1);
+                        // 0–8 are heading levels 1–9; 9 is body text and ends the heading.
+                        level = (value <= 8).then_some(value + 1);
                     }
                 }
                 _ => {}
@@ -994,7 +1086,8 @@ fn scan_docx(
                     if let Some(value) = attr_local(&element, &reader, b"val")
                         && let Ok(value) = value.parse::<u8>()
                     {
-                        level = Some(value.min(8) + 1);
+                        // 0–8 are heading levels 1–9; 9 is body text and ends the heading.
+                        level = (value <= 8).then_some(value + 1);
                     }
                 }
                 b"tab" if in_paragraph > 0 => {
@@ -1067,14 +1160,18 @@ fn scan_xlsx(
             "the package has no xl/workbook.xml; it is not an Excel workbook",
         ));
     };
-    let relationships = relationships(package, "xl/workbook.xml", deadline, cancel, budget)?;
+    let mut optional_notes: Vec<Issue> = Vec::new();
+    let relationships = tolerate(
+        relationships(package, "xl/workbook.xml", deadline, cancel, budget),
+        &mut optional_notes,
+        HashMap::new(),
+    )?;
     let mut sheets: Vec<WorkbookSheet> = Vec::new();
+    let mut sheet_total = 0usize;
     let mut reader = XmlReader::from_reader(workbook.as_slice());
     reader.config_mut().trim_text(false);
     loop {
-        if cancel.is_cancelled() {
-            return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
-        }
+        check_text_budget(deadline, cancel)?;
         let event = reader.read_event().map_err(|error| {
             Issue::new(
                 IssueKind::Failed,
@@ -1084,6 +1181,10 @@ fn scan_xlsx(
         match event {
             Event::Start(element) | Event::Empty(element) => {
                 if local_name(element.name().as_ref()) == b"sheet" {
+                    sheet_total += 1;
+                    if sheets.len() >= DOCUMENT_SHEETS {
+                        continue;
+                    }
                     let name = attr_local(&element, &reader, b"name")
                         .map(|name| common::one_line(&name, MAX_SHEET_CHARS))
                         .unwrap_or_default();
@@ -1103,7 +1204,7 @@ fn scan_xlsx(
             _ => {}
         }
     }
-    if sheets.is_empty() {
+    if sheet_total == 0 {
         return Err(Issue::new(
             IssueKind::Failed,
             "the workbook lists no sheets",
@@ -1111,16 +1212,23 @@ fn scan_xlsx(
     }
     let shared = if package.has("xl/sharedStrings.xml") {
         match read_part(package, "xl/sharedStrings.xml", deadline, cancel, budget)? {
-            Some(bytes) => parse_shared_strings(&bytes, cancel)?,
+            Some(bytes) => tolerate(
+                parse_shared_strings(&bytes, deadline, cancel),
+                &mut optional_notes,
+                Vec::new(),
+            )?,
             None => Vec::new(),
         }
     } else {
         Vec::new()
     };
-    let mut scan = DocumentScan::default();
+    let mut scan = DocumentScan {
+        notes: optional_notes,
+        ..DocumentScan::default()
+    };
     scan.positions
-        .push(("sheet_count".into(), sheets.len().to_string()));
-    if sheets.len() > DOCUMENT_SHEETS {
+        .push(("sheet_count".into(), sheet_total.to_string()));
+    if sheet_total > DOCUMENT_SHEETS {
         scan.notes.push(Issue::new(
             IssueKind::Downgraded,
             format!(
@@ -1132,6 +1240,7 @@ fn scan_xlsx(
             .push(("sheet_truncated".into(), "true".into()));
     }
     let mut formula_seen = false;
+    let mut unreadable_sheets = 0usize;
     for (index, sheet) in sheets.iter().take(DOCUMENT_SHEETS).enumerate() {
         let number = index + 1;
         if !sheet.name.is_empty() {
@@ -1147,20 +1256,20 @@ fn scan_xlsx(
         }
         let part = sheet_part(sheet, &relationships, number);
         if !part.starts_with("xl/") || !part.ends_with(".xml") {
-            scan.notes.push(Issue::new(
-                IssueKind::Downgraded,
-                format!("sheet {number} names a worksheet part outside xl/; it was not read"),
-            ));
+            unreadable_sheets += 1;
             continue;
         }
         let Some(bytes) = read_part(package, &part, deadline, cancel, budget)? else {
-            scan.notes.push(Issue::new(
-                IssueKind::Downgraded,
-                format!("sheet {number} names a missing worksheet part; it was not read"),
-            ));
+            unreadable_sheets += 1;
             continue;
         };
-        let sheet_scan = scan_sheet(&bytes, number <= DOCUMENT_PREVIEW_SHEETS, &shared, cancel)?;
+        let sheet_scan = scan_sheet(
+            &bytes,
+            number <= DOCUMENT_PREVIEW_SHEETS,
+            &shared,
+            deadline,
+            cancel,
+        )?;
         formula_seen |= sheet_scan.formula_seen;
         if let Some(dimension) = &sheet_scan.dimension {
             scan.positions
@@ -1186,6 +1295,12 @@ fn scan_xlsx(
             );
             append_counted(&mut scan.content, &mut scan.content_total, "\n");
         }
+    }
+    if unreadable_sheets > 0 {
+        scan.notes.push(Issue::new(
+            IssueKind::Downgraded,
+            format!("worksheet parts missing or outside xl/ were not read: {unreadable_sheets}"),
+        ));
     }
     if formula_seen {
         scan.notes.push(Issue::new(
@@ -1232,6 +1347,7 @@ fn scan_sheet(
     bytes: &[u8],
     preview: bool,
     shared: &[String],
+    deadline: Option<Instant>,
     cancel: &Cancel,
 ) -> Result<SheetScan, Issue> {
     let mut scan = SheetScan::default();
@@ -1247,9 +1363,7 @@ fn scan_sheet(
     let mut max_row = 0u32;
     let mut max_column = 0u32;
     loop {
-        if cancel.is_cancelled() {
-            return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
-        }
+        check_text_budget(deadline, cancel)?;
         let event = reader.read_event().map_err(|error| {
             Issue::new(
                 IssueKind::Failed,
@@ -1394,7 +1508,11 @@ fn parse_cell_ref(reference: &str) -> Option<(u32, u32)> {
     (seen_column && row > 0).then_some((row, column))
 }
 
-fn parse_shared_strings(bytes: &[u8], cancel: &Cancel) -> Result<Vec<String>, Issue> {
+fn parse_shared_strings(
+    bytes: &[u8],
+    deadline: Option<Instant>,
+    cancel: &Cancel,
+) -> Result<Vec<String>, Issue> {
     let mut strings = Vec::new();
     let mut reader = XmlReader::from_reader(bytes);
     reader.config_mut().trim_text(false);
@@ -1402,9 +1520,7 @@ fn parse_shared_strings(bytes: &[u8], cancel: &Cancel) -> Result<Vec<String>, Is
     let mut in_text = 0i32;
     let mut current = String::new();
     loop {
-        if cancel.is_cancelled() {
-            return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
-        }
+        check_text_budget(deadline, cancel)?;
         let event = reader.read_event().map_err(|error| {
             Issue::new(
                 IssueKind::Failed,
@@ -1468,15 +1584,19 @@ fn scan_pptx(
     budget: &mut usize,
 ) -> Result<DocumentScan, Issue> {
     let presentation = read_part(package, "ppt/presentation.xml", deadline, cancel, budget)?;
-    let relationships = relationships(package, "ppt/presentation.xml", deadline, cancel, budget)?;
+    let mut optional_notes: Vec<Issue> = Vec::new();
+    let relationships = tolerate(
+        relationships(package, "ppt/presentation.xml", deadline, cancel, budget),
+        &mut optional_notes,
+        HashMap::new(),
+    )?;
     let mut slide_parts: Vec<String> = Vec::new();
+    let mut slide_total = 0usize;
     if let Some(bytes) = presentation {
         let mut reader = XmlReader::from_reader(bytes.as_slice());
         reader.config_mut().trim_text(false);
         loop {
-            if cancel.is_cancelled() {
-                return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
-            }
+            check_text_budget(deadline, cancel)?;
             let event = reader.read_event().map_err(|error| {
                 Issue::new(
                     IssueKind::Failed,
@@ -1487,6 +1607,10 @@ fn scan_pptx(
                 Event::Start(element) | Event::Empty(element)
                     if local_name(element.name().as_ref()) == b"sldId" =>
                 {
+                    slide_total += 1;
+                    if slide_parts.len() >= MAX_DOCUMENT_SLIDES {
+                        continue;
+                    }
                     if let Some(relation) = attr_relationship_id(&element, &reader) {
                         if let Some(part) = relationships.get(&relation) {
                             slide_parts.push(part.clone());
@@ -1514,9 +1638,14 @@ fn scan_pptx(
             })
             .collect();
         slides.sort_by_key(|(number, _)| *number);
-        slide_parts = slides.into_iter().map(|(_, name)| name).collect();
+        slide_total = slides.len();
+        slide_parts = slides
+            .into_iter()
+            .take(MAX_DOCUMENT_SLIDES)
+            .map(|(_, name)| name)
+            .collect();
     }
-    if slide_parts.is_empty() {
+    if slide_total == 0 {
         return Err(Issue::new(
             IssueKind::Failed,
             "the package lists no slides; it is not a PowerPoint presentation",
@@ -1524,8 +1653,22 @@ fn scan_pptx(
     }
     let mut scan = DocumentScan::default();
     scan.positions
-        .push(("slide_count".into(), slide_parts.len().to_string()));
+        .push(("slide_count".into(), slide_total.to_string()));
+    if slide_total > slide_parts.len() {
+        scan.content_lower_bound = true;
+        scan.positions
+            .push(("slide_truncated".into(), "true".into()));
+        scan.notes.push(Issue::new(
+            IssueKind::Downgraded,
+            format!(
+                "the presentation has {slide_total} slides; only the first \
+                 {MAX_DOCUMENT_SLIDES} were read"
+            ),
+        ));
+    }
     let mut parsed = 0usize;
+    let mut skipped = 0usize;
+    let mut unreadable_notes = 0usize;
     for (index, part) in slide_parts.iter().enumerate() {
         let number = index + 1;
         if scan.content_total >= MAX_COUNTED_CONTENT_CHARS {
@@ -1533,24 +1676,30 @@ fn scan_pptx(
             break;
         }
         if part.is_empty() || !part.starts_with("ppt/slides/") || !part.ends_with(".xml") {
-            scan.notes.push(Issue::new(
-                IssueKind::Downgraded,
-                format!("slide {number} has no readable slide part; it was skipped"),
-            ));
+            skipped += 1;
             continue;
         }
-        if cancel.is_cancelled() {
-            return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
-        }
+        check_text_budget(deadline, cancel)?;
         let Some(bytes) = read_part(package, part, deadline, cancel, budget)? else {
-            scan.notes.push(Issue::new(
-                IssueKind::Downgraded,
-                format!("slide {number} names a missing part; it was skipped"),
-            ));
+            skipped += 1;
             continue;
         };
-        let body = drawing_text(&bytes, cancel)?;
-        let notes = slide_notes(package, part, deadline, cancel, budget)?;
+        let body = match drawing_text(&bytes, deadline, cancel) {
+            Ok(body) => body,
+            Err(issue) if is_terminal(&issue) => return Err(issue),
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let notes = match slide_notes(package, part, deadline, cancel, budget) {
+            Ok(notes) => notes,
+            Err(issue) if is_terminal(&issue) => return Err(issue),
+            Err(_) => {
+                unreadable_notes += 1;
+                String::new()
+            }
+        };
         append_counted(
             &mut scan.content,
             &mut scan.content_total,
@@ -1567,6 +1716,23 @@ fn scan_pptx(
         }
         parsed += 1;
     }
+    scan.notes.extend(optional_notes);
+    if skipped > 0 {
+        scan.content_lower_bound = true;
+        scan.notes.push(Issue::new(
+            IssueKind::Downgraded,
+            format!("slide parts that were missing or unreadable were skipped: {skipped}"),
+        ));
+    }
+    if unreadable_notes > 0 {
+        scan.notes.push(Issue::new(
+            IssueKind::Downgraded,
+            format!(
+                "speaker-note parts that could not be read: {unreadable_notes}; slide text was \
+                 still read"
+            ),
+        ));
+    }
     if parsed < slide_parts.len() {
         scan.content_lower_bound = true;
     }
@@ -1576,16 +1742,14 @@ fn scan_pptx(
 }
 
 /// Collect DrawingML paragraph text: text runs and line breaks, one line per paragraph.
-fn drawing_text(bytes: &[u8], cancel: &Cancel) -> Result<String, Issue> {
+fn drawing_text(bytes: &[u8], deadline: Option<Instant>, cancel: &Cancel) -> Result<String, Issue> {
     let mut scanner = DrawingText::default();
     let mut reader = XmlReader::from_reader(bytes);
     reader.config_mut().trim_text(false);
     let mut in_text = 0i32;
     let mut in_paragraph = 0i32;
     loop {
-        if cancel.is_cancelled() {
-            return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
-        }
+        check_text_budget(deadline, cancel)?;
         let event = reader.read_event().map_err(|error| {
             Issue::new(
                 IssueKind::Failed,
@@ -1635,12 +1799,14 @@ fn drawing_text(bytes: &[u8], cancel: &Cancel) -> Result<String, Issue> {
 #[derive(Default)]
 struct DrawingText {
     text: String,
+    chars: usize,
 }
 
 impl DrawingText {
     fn push(&mut self, character: char) {
-        if self.text.chars().count() < MAX_COUNTED_CONTENT_CHARS {
+        if self.chars < MAX_COUNTED_CONTENT_CHARS {
             self.text.push(character);
+            self.chars += 1;
         }
     }
 
@@ -1672,7 +1838,7 @@ fn slide_notes(
     let Some(bytes) = read_part(package, note_part, deadline, cancel, budget)? else {
         return Ok(String::new());
     };
-    drawing_text(&bytes, cancel)
+    drawing_text(&bytes, deadline, cancel)
 }
 
 // --- XML helpers -----------------------------------------------------------------------------
@@ -1713,15 +1879,13 @@ fn attr_local(element: &BytesStart<'_>, reader: &XmlReader<&[u8]>, key: &[u8]) -
 }
 
 /// The `r:id` attribute. Its local name is also `id` (sldId carries both `id` and `r:id`), so a
-/// prefixed attribute is required.
+/// prefixed attribute is required; `ends_with(":id")` accepts the standard `r:id` without a
+/// length floor and still rejects the bare `id`.
 fn attr_relationship_id(element: &BytesStart<'_>, reader: &XmlReader<&[u8]>) -> Option<String> {
     element
         .attributes()
         .flatten()
-        .find(|attribute| {
-            let key = attribute.key.as_ref();
-            key.len() > 4 && key.ends_with(b":id")
-        })
+        .find(|attribute| attribute.key.as_ref().ends_with(b":id"))
         .and_then(|attribute| {
             attribute
                 .decode_and_unescape_value(reader.decoder())
@@ -1749,9 +1913,7 @@ fn relationships(
     let mut reader = XmlReader::from_reader(bytes.as_slice());
     reader.config_mut().trim_text(false);
     loop {
-        if cancel.is_cancelled() {
-            return Err(Issue::new(IssueKind::Cancelled, "the read was cancelled"));
-        }
+        check_text_budget(deadline, cancel)?;
         let event = reader.read_event().map_err(|error| {
             Issue::new(
                 IssueKind::Failed,
@@ -1836,12 +1998,8 @@ fn core_metadata(
     let mut author = None;
     let mut capture: Option<(bool, String)> = None;
     loop {
-        if cancel.is_cancelled() {
-            return (
-                None,
-                None,
-                Some(Issue::new(IssueKind::Cancelled, "the read was cancelled")),
-            );
+        if let Err(issue) = check_text_budget(deadline, cancel) {
+            return (None, None, Some(issue));
         }
         let event = match reader.read_event() {
             Ok(event) => event,
@@ -2401,6 +2559,121 @@ mod tests {
         assert!(body.contains("Speaker note"), "{report}");
         assert!(body.contains("== Slide 2 =="), "{report}");
         assert!(body.contains("Second"), "{report}");
+    }
+
+    #[test]
+    fn an_xlsx_uses_the_workbook_relationship_target_as_the_sheet_part() {
+        let workbook = br#"<workbook><sheets><sheet name="Data" r:id="rId1"/></sheets></workbook>"#;
+        let rels = br#"<Relationships><Relationship Id="rId1" Target="worksheets/data1.xml"/></Relationships>"#;
+        let sheet = br#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>from relationship</t></is></c></row></sheetData></worksheet>"#;
+        let bytes = package(&[
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/data1.xml", sheet),
+        ]);
+        let doc = temp_doc("renamed.xlsx", &bytes);
+        let report = read(&DocumentReader::new(), &context_for(&doc.path));
+        assert!(content(&report).contains("from relationship"), "{report}");
+        assert!(!report.contains("missing or outside xl/"), "{report}");
+    }
+
+    #[test]
+    fn a_pptx_slide_order_comes_from_the_presentation_relationships() {
+        let presentation = br#"<p:presentation xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="257" r:id="rId2"/><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        let rels = br#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>"#;
+        let slide1 = br#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let slide2 = br#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let bytes = package(&[
+            ("ppt/presentation.xml", presentation),
+            ("ppt/_rels/presentation.xml.rels", rels),
+            ("ppt/slides/slide1.xml", slide1),
+            ("ppt/slides/slide2.xml", slide2),
+        ]);
+        let doc = temp_doc("reordered.pptx", &bytes);
+        let report = read(&DocumentReader::new(), &context_for(&doc.path));
+        let body = content(&report);
+        let first = body.find("== Slide 1 ==").expect("slide one");
+        let second = body.find("== Slide 2 ==").expect("slide two");
+        assert!(body[first..second].contains("Two"), "{report}");
+        assert!(body[second..].contains("One"), "{report}");
+    }
+
+    #[test]
+    fn a_docx_outline_level_nine_is_body_text_not_a_heading() {
+        let document = br#"<w:document><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Head</w:t></w:r></w:p><w:p><w:pPr><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>"#;
+        let bytes = package(&[("word/document.xml", document)]);
+        let doc = temp_doc("levels.docx", &bytes);
+        let report = read(&DocumentReader::new(), &context_for(&doc.path));
+        assert_eq!(field(&report, "position.outline_entries"), "1");
+        assert_eq!(field(&report, "position.outline.1"), "h1 Head");
+        assert!(content(&report).contains("Body"), "{report}");
+    }
+
+    #[test]
+    fn a_markdown_outline_skips_fences_and_hashtags() {
+        let text = "# Real\n#tag\n```sh\n# comment\n```\n## Closing ###\n### C#\n";
+        let doc = temp_doc("notes.md", text.as_bytes());
+        let report = read(&DocumentReader::new(), &context_for(&doc.path));
+        assert_eq!(field(&report, "position.title"), "Real");
+        assert_eq!(field(&report, "position.outline_entries"), "3");
+        assert_eq!(field(&report, "position.outline.1"), "h1 Real");
+        assert_eq!(field(&report, "position.outline.2"), "h2 Closing");
+        assert_eq!(field(&report, "position.outline.3"), "h3 C#");
+    }
+
+    #[test]
+    fn a_malformed_notes_part_keeps_the_slide_text() {
+        let presentation = br#"<p:presentation xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        let rels = br#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>"#;
+        let slide = br#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Body text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let slide_rels = br#"<Relationships><Relationship Id="rId1" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#;
+        let notes = br#"<p:notes><p:cSld><a:p><a:t>broken</bad>"#;
+        let bytes = package(&[
+            ("ppt/presentation.xml", presentation),
+            ("ppt/_rels/presentation.xml.rels", rels),
+            ("ppt/slides/slide1.xml", slide),
+            ("ppt/slides/_rels/slide1.xml.rels", slide_rels),
+            ("ppt/notesSlides/notesSlide1.xml", notes),
+        ]);
+        let doc = temp_doc("broken-notes.pptx", &bytes);
+        let report = read(&DocumentReader::new(), &context_for(&doc.path));
+        assert!(content(&report).contains("Body text"), "{report}");
+        assert!(
+            report.contains("speaker-note parts that could not be read"),
+            "{report}"
+        );
+        assert_eq!(field(&report, "content.origin"), "file");
+    }
+
+    #[test]
+    fn a_malformed_shared_strings_part_keeps_the_sheet_preview() {
+        let workbook = br#"<workbook><sheets><sheet name="Data" r:id="rId1"/></sheets></workbook>"#;
+        let rels = br#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let sheet = br#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Inline</t></is></c></row></sheetData></worksheet>"#;
+        let shared = br#"<sst><si><t>x</t></bad></sst>"#;
+        let bytes = package(&[
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/sharedStrings.xml", shared),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ]);
+        let doc = temp_doc("broken-strings.xlsx", &bytes);
+        let report = read(&DocumentReader::new(), &context_for(&doc.path));
+        assert!(content(&report).contains("Inline"), "{report}");
+        assert!(
+            report.contains("shared strings could not be parsed"),
+            "{report}"
+        );
+        assert_eq!(field(&report, "content.origin"), "file");
+    }
+
+    #[test]
+    fn drawing_text_counts_what_it_keeps_instead_of_rescanning() {
+        let long = "x".repeat(MAX_COUNTED_CONTENT_CHARS + 32);
+        let mut text = DrawingText::default();
+        text.push_str(&long);
+        assert_eq!(text.chars, MAX_COUNTED_CONTENT_CHARS);
+        assert_eq!(text.finish().chars().count(), MAX_COUNTED_CONTENT_CHARS);
     }
 
     #[test]
