@@ -541,18 +541,27 @@ fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
 /// Whether the bytes after the declared entries but inside the declared directory are recognised
 /// trailing records: the central-directory digital signature (`PK\x05\x05`) and zero padding.
 /// `Package::parse` accepts these after the entries, so the end-of-directory check must too. An
-/// embedded end-of-directory record and comment is not a recognised trailer. Every byte of the
-/// examined region is charged to `steps`, so a crafted end far beyond the walked directory cannot
-/// make repeated trailer checks super-linear.
+/// embedded end-of-directory record and comment is not a recognised trailer. Every byte actually
+/// examined is charged to `steps`, and the probe stops at the first non-zero byte, so a crafted
+/// end far beyond the walked directory cannot make repeated trailer checks super-linear.
 fn directory_trailer_matches(bytes: &[u8], mut at: usize, end: usize, steps: &mut usize) -> bool {
     while at < end {
-        let rest = bytes.get(at..end).unwrap_or_default();
-        if rest.len() > *steps {
+        if *steps == 0 {
             return false;
         }
-        let zero_padding = rest.iter().all(|byte| *byte == 0);
-        *steps -= rest.len();
-        if zero_padding {
+        let Some(rest) = bytes.get(at..end) else {
+            return false;
+        };
+        let zero_prefix = rest
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(rest.len());
+        let probe = zero_prefix + usize::from(zero_prefix < rest.len());
+        if probe > *steps {
+            return false;
+        }
+        *steps -= probe;
+        if zero_prefix == rest.len() {
             return true;
         }
         if read_u32(bytes, at) != Some(DIGITAL_SIGNATURE) {
@@ -940,6 +949,53 @@ mod tests {
         bytes.extend_from_slice(&comment);
         assert_eq!(find_eocd(&bytes).unwrap(), eocd);
         assert_eq!(read_part(&bytes, "a").unwrap().unwrap(), b"x");
+    }
+
+    #[test]
+    fn forged_trailers_do_not_starve_a_legitimate_trailer() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
+        let trailer = [0x50, 0x4b, 0x05, 0x05, 0x04, 0x00, b's', b'i', b'g', b'n'];
+        bytes.splice(eocd..eocd, trailer.iter().copied());
+        let eocd = eocd + trailer.len();
+        let size = u32::from_le_bytes([
+            bytes[eocd + 12],
+            bytes[eocd + 13],
+            bytes[eocd + 14],
+            bytes[eocd + 15],
+        ]) + trailer.len() as u32;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+        let records = 2_900usize;
+        let mut comment = Vec::with_capacity(records * 22);
+        for index in 0..records {
+            let fake_at = eocd + 22 + index * 22;
+            let fake_size = fake_at as u32 - directory;
+            let fake_comment = (bytes.len() + records * 22 - fake_at - 22) as u16;
+            comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&1u16.to_le_bytes());
+            comment.extend_from_slice(&1u16.to_le_bytes());
+            comment.extend_from_slice(&fake_size.to_le_bytes());
+            comment.extend_from_slice(&directory.to_le_bytes());
+            comment.extend_from_slice(&fake_comment.to_le_bytes());
+        }
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
     }
 
     #[test]
