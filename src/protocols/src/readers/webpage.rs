@@ -49,6 +49,10 @@ const MAX_EXTRACTED_TEXT_CHARS: usize = 128 * 1024;
 const MAX_HTML_NODES: usize = 100_000;
 const MAX_HTML_DEPTH: usize = 256;
 const MAX_ATTRIBUTES: usize = 64;
+/// Across the whole document, not per element: repeated short attributes (`<i a b c ...>`) would
+/// otherwise hold millions of pairs in a 5 MiB page and allocate far more than the node cap
+/// suggests. Past the budget, attributes are dropped and the extraction is marked truncated.
+const MAX_DOCUMENT_ATTRIBUTES: usize = 8_192;
 
 /// A page snapshot from a content channel that can see the tab (the controlled Chromium channel
 /// in #227). Implementations must be read-only and must not navigate the user's browser.
@@ -582,14 +586,23 @@ const NOISE_TAGS: &[&str] = &[
     "script", "style", "noscript", "nav", "header", "footer", "aside", "form", "button", "input",
     "select", "textarea", "iframe", "svg", "template", "canvas", "object", "embed", "head",
 ];
+/// Whole class/id tokens (a trailing `-` means "token prefix"). Full names keep words such as
+/// "cookie" in `class="cookie-recipe"` from marking a whole article as chrome.
 const NOISE_HINTS: &[&str] = &[
     "advert",
+    "advertisement",
     "promo",
     "sponsor",
     "sidebar",
-    "cookie",
+    "cookie-banner",
+    "cookie-consent",
+    "cookie-notice",
+    "cookie-policy",
+    "cookie-bar",
     "banner",
     "newsletter",
+    "newsletter-signup",
+    "newsletter-form",
     "social-share",
     "share-",
     "breadcrumb",
@@ -656,10 +669,31 @@ impl Element {
         if NOISE_TAGS.contains(&self.tag.as_str()) {
             return true;
         }
-        let mut hints = self.attr("class").unwrap_or_default().to_ascii_lowercase();
-        hints.push(' ');
-        hints.push_str(&self.attr("id").unwrap_or_default().to_ascii_lowercase());
-        NOISE_HINTS.iter().any(|hint| hints.contains(hint))
+        // The page's own article is never noise by a class hint: "cookie-recipe" and
+        // "newsletter-post" are content, and dropping the candidate loses the whole page.
+        if self.is_candidate() {
+            return false;
+        }
+        // A hint is a whole class/id token (or a prefix when it ends with `-`), not a substring
+        // inside an unrelated word. A generated class such as "cookie-banner__content" is not
+        // matched, but the tag and text-weight rules still keep that chrome out of the candidate.
+        let class = self.attr("class").unwrap_or_default();
+        let id = self.attr("id").unwrap_or_default();
+        class
+            .split_whitespace()
+            .chain(id.split_whitespace())
+            .any(|token| {
+                NOISE_HINTS.iter().any(|hint| {
+                    if let Some(prefix) = hint.strip_suffix('-') {
+                        token
+                            .get(..prefix.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                            && token.len() > prefix.len()
+                    } else {
+                        token.eq_ignore_ascii_case(hint)
+                    }
+                })
+            })
     }
 
     fn is_candidate(&self) -> bool {
@@ -710,6 +744,7 @@ fn parse_html(html: &str) -> (Vec<Node>, String, bool) {
     let mut stack: Vec<Element> = Vec::new();
     let mut title = String::new();
     let mut nodes = 0usize;
+    let mut attributes = 0usize;
     let mut overflow = false;
     let mut index = 0usize;
     while index < html.len() {
@@ -761,7 +796,12 @@ fn parse_html(html: &str) -> (Vec<Node>, String, bool) {
             }
             continue;
         }
-        let (name, attrs, self_closing) = parse_open_tag(tag_body);
+        let remaining = MAX_DOCUMENT_ATTRIBUTES.saturating_sub(attributes);
+        let (name, attrs, self_closing) = parse_open_tag(tag_body, remaining.min(MAX_ATTRIBUTES));
+        attributes += attrs.len();
+        if attributes >= MAX_DOCUMENT_ATTRIBUTES {
+            overflow = true;
+        }
         if name.is_empty() {
             continue;
         }
@@ -859,7 +899,7 @@ fn tag_name(body: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn parse_open_tag(body: &str) -> (String, Vec<(String, String)>, bool) {
+fn parse_open_tag(body: &str, max_attributes: usize) -> (String, Vec<(String, String)>, bool) {
     let body = body.trim_end();
     let self_closing = body.ends_with('/');
     let body = body.trim_end_matches('/').trim_end();
@@ -868,7 +908,7 @@ fn parse_open_tag(body: &str) -> (String, Vec<(String, String)>, bool) {
     let rest = &body[name.len()..];
     let bytes = rest.as_bytes();
     let mut index = 0usize;
-    while index < rest.len() && attrs.len() < MAX_ATTRIBUTES {
+    while index < rest.len() && attrs.len() < max_attributes {
         while index < rest.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
@@ -930,7 +970,18 @@ fn find_close(html: &str, from: usize, tag: &str) -> Option<usize> {
         let position = search + found;
         let after = &html.as_bytes()[position + 2..];
         if after.len() >= tag.len() && after[..tag.len()].eq_ignore_ascii_case(tag.as_bytes()) {
-            return Some(position);
+            // `</scriptx>` is a different end tag, not the close of an open `<script>`; only a
+            // delimiter (or EOF) after the name closes it. Otherwise its body would be parsed
+            // as page text.
+            let closes = html
+                .as_bytes()
+                .get(position + 2 + tag.len())
+                .is_none_or(|byte| {
+                    matches!(byte, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+                });
+            if closes {
+                return Some(position);
+            }
         }
         search = position + 2;
     }
@@ -1580,7 +1631,7 @@ mod tests {
 
     #[test]
     fn a_stray_slash_in_a_tag_is_skipped() {
-        let (name, attrs, self_closing) = parse_open_tag("div a/b");
+        let (name, attrs, self_closing) = parse_open_tag("div a/b", MAX_ATTRIBUTES);
         assert_eq!(name, "div");
         assert!(
             attrs
@@ -1588,7 +1639,7 @@ mod tests {
                 .any(|(key, value)| key == "a" && value.is_empty())
         );
         assert!(!self_closing);
-        let (_, attrs, _) = parse_open_tag("div class=\"a\"/data-x=\"1\"");
+        let (_, attrs, _) = parse_open_tag("div class=\"a\"/data-x=\"1\"", MAX_ATTRIBUTES);
         assert!(
             attrs
                 .iter()
@@ -1599,6 +1650,62 @@ mod tests {
                 .iter()
                 .any(|(key, value)| key == "data-x" && value == "1")
         );
+    }
+
+    #[test]
+    fn a_hint_word_inside_a_class_does_not_drop_the_article() {
+        let extracted =
+            extract_html(r#"<article class="cookie-recipe"><p>recipe text</p></article>"#);
+        assert!(
+            extracted.text.contains("recipe text"),
+            "{:?}",
+            extracted.text
+        );
+        let extracted =
+            extract_html(r#"<article class="newsletter-post"><p>archive post</p></article>"#);
+        assert!(
+            extracted.text.contains("archive post"),
+            "{:?}",
+            extracted.text
+        );
+    }
+
+    #[test]
+    fn a_whole_hint_token_is_still_noise() {
+        let extracted = extract_html(
+            r#"<article><p>article text</p><div class="cookie-banner"><p>accept cookies</p></div></article>"#,
+        );
+        assert!(
+            extracted.text.contains("article text"),
+            "{:?}",
+            extracted.text
+        );
+        assert!(
+            !extracted.text.contains("accept cookies"),
+            "{:?}",
+            extracted.text
+        );
+    }
+
+    #[test]
+    fn the_document_attribute_budget_is_enforced() {
+        let tag = "<i a b c d e f g h i j k l m n o p q r s t u v w x y z>";
+        let html = format!("<article><p>body text</p>{}</article>", tag.repeat(1_000));
+        let extracted = extract_html(&html);
+        assert!(extracted.text.contains("body text"), "{:?}", extracted.text);
+        assert!(extracted.truncated);
+    }
+
+    #[test]
+    fn a_close_tag_prefix_does_not_close_a_raw_element() {
+        assert_eq!(find_close("</scriptx><p>", 0, "script"), None);
+        assert_eq!(find_close("</script >", 0, "script"), Some(0));
+        assert_eq!(find_close("</script/>", 0, "script"), Some(0));
+        let extracted = extract_html(
+            r#"<article><p>visible</p><script>var html = "</scriptx>"; secret()</script><p>after</p></article>"#,
+        );
+        assert!(!extracted.text.contains("secret"), "{:?}", extracted.text);
+        assert!(extracted.text.contains("after"), "{:?}", extracted.text);
     }
 
     #[test]
