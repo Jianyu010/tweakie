@@ -40,7 +40,6 @@ const MAX_EOCD_SEARCH: usize = 22 + u16::MAX as usize;
 #[derive(Debug)]
 struct Entry {
     name: String,
-    raw_name: Vec<u8>,
     method: u16,
     flags: u16,
     compressed: usize,
@@ -128,7 +127,11 @@ impl<'a> Package<'a> {
             if raw_name.is_empty() {
                 return Err(failed("a ZIP entry has an empty name"));
             }
-            let name = String::from_utf8_lossy(raw_name).into_owned();
+            // OOXML part names are ASCII/UTF-8; a lossy conversion would expand each invalid
+            // byte to three and let crafted names allocate more than the package cap.
+            let name = std::str::from_utf8(raw_name)
+                .map_err(|_| failed("a ZIP entry name is not UTF-8"))?
+                .to_owned();
             cursor = name_at
                 .checked_add(name_len)
                 .and_then(|at| at.checked_add(extra_len))
@@ -137,7 +140,6 @@ impl<'a> Package<'a> {
                 .ok_or_else(|| failed("the ZIP central directory is truncated"))?;
             parsed.push(Entry {
                 name,
-                raw_name: raw_name.to_vec(),
                 method,
                 flags,
                 compressed: usize::try_from(compressed)
@@ -227,7 +229,7 @@ impl<'a> Package<'a> {
             .bytes
             .get(local..name_end)
             .ok_or_else(|| failed("a ZIP local header name is truncated"))?;
-        if local_name != entry.raw_name.as_slice() {
+        if local_name != entry.name.as_bytes() {
             return Err(failed(
                 "a ZIP entry's local name does not match its central-directory name",
             ));
@@ -286,9 +288,10 @@ impl<'a> Package<'a> {
 }
 
 /// Find the end-of-central-directory signature, searching no further back than the largest
-/// possible comment. A candidate whose declared comment ends exactly at the end of the file is
-/// preferred, so the four signature bytes inside an archive comment or trailing data cannot be
-/// mistaken for the record; the latest candidate whose record at least fits is the fallback.
+/// possible comment. A candidate must describe a central directory that ends at the record
+/// itself, so a full record planted in the archive comment or trailing data is skipped. The
+/// highest candidate whose declared comment ends exactly at the end of the file wins; otherwise
+/// the highest candidate whose record at least fits is the fallback.
 fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
     if bytes.len() < 22 {
         return Err(failed("the file is too small to be a ZIP package"));
@@ -300,6 +303,9 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
         .rev()
         .filter(|at| read_u32(bytes, *at) == Some(EOCD_SIGNATURE))
     {
+        if !eocd_directory_matches(bytes, at) {
+            continue;
+        }
         let comment_len = usize::from(read_u16(bytes, at + 20).unwrap_or(0));
         let end = at
             .checked_add(22)
@@ -312,6 +318,23 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
         }
     }
     fallback.ok_or_else(|| failed("the document is not a ZIP package"))
+}
+
+/// Whether the record at `at` describes a central directory that ends exactly at the record.
+/// A forged record inside a comment cannot satisfy this without also carrying a central
+/// directory immediately before it.
+fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
+    let entries = read_u16(bytes, at + 10).unwrap_or(0);
+    let size = read_u32(bytes, at + 12).unwrap_or(0);
+    let offset = read_u32(bytes, at + 16).unwrap_or(0);
+    if entries == u16::MAX || size == u32::MAX || offset == u32::MAX {
+        return zip64_directory(bytes, at).is_ok();
+    }
+    let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size)) else {
+        return false;
+    };
+    offset.checked_add(size) == Some(at)
+        && (entries == 0 || read_u32(bytes, offset) == Some(CENTRAL_SIGNATURE))
 }
 
 /// Read the ZIP64 end-of-central-directory values when the classic record carries `0xFFFF`
@@ -476,15 +499,32 @@ mod tests {
     }
 
     #[test]
+    fn a_non_utf8_entry_name_is_refused() {
+        let mut bytes = build(&[TestEntry::stored("x", b"data")]);
+        for byte in &mut bytes {
+            if *byte == b'x' {
+                *byte = 0xFF;
+            }
+        }
+        let issue = Package::parse(&bytes).expect_err("a non-UTF-8 name is refused");
+        assert_eq!(issue.kind, IssueKind::Failed);
+        assert!(issue.message.contains("not UTF-8"), "{issue:?}");
+    }
+
+    #[test]
     fn an_eocd_signature_in_the_archive_comment_is_not_the_record() {
         let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
         let eocd = bytes
             .windows(4)
             .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
             .expect("the end-of-directory record");
-        let comment = b"note \x50\x4b\x05\x06 is not the record";
+        let mut comment = b"note ".to_vec();
+        // A complete 22-byte EOCD record planted in the comment, still ending at EOF.
+        comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        comment.extend_from_slice(&[0u8; 16]);
+        comment.extend_from_slice(&0u16.to_le_bytes());
         bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(comment);
+        bytes.extend_from_slice(&comment);
         assert_eq!(
             read_part(&bytes, "word/document.xml").unwrap().unwrap(),
             b"<w:document/>"
