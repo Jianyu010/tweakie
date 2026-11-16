@@ -20,7 +20,7 @@ use driver::{
     CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback,
     HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
     PermissionStatus, Platform, Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy,
-    UiNode, UiTreeRequest, WatchId,
+    UiNode, UiTreeRequest, VisibleWindow, WatchId,
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
@@ -245,6 +245,88 @@ impl OsDriver for MacDriver {
         screen::displays()
     }
 
+    fn display_bounds(&self, display: DisplayId) -> Result<driver::Rect> {
+        screen::display_bounds(display)
+    }
+
+    fn visible_windows(&self) -> Result<Vec<VisibleWindow>> {
+        let (frontmost, regular_apps) = autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let frontmost = workspace.frontmostApplication().map(|app| {
+                (
+                    app.processIdentifier(),
+                    app.bundleIdentifier().map(|s| s.to_string()),
+                )
+            });
+            let apps = workspace.runningApplications();
+            let own = std::process::id() as i32;
+            let mut regular = std::collections::HashMap::new();
+            for index in 0..apps.count() {
+                // SAFETY: `index` is below `apps.count()`.
+                let app = unsafe { apps.objectAtIndex_unchecked(index) };
+                let pid = app.processIdentifier();
+                if pid == own
+                    || !matches!(
+                        app.activationPolicy(),
+                        NSApplicationActivationPolicy::Regular
+                    )
+                {
+                    continue;
+                }
+                if let Some(id) = app.bundleIdentifier().map(|s| s.to_string()) {
+                    regular.insert(pid, id);
+                }
+            }
+            if let Some((pid, Some(ref id))) = frontmost
+                && pid != own
+            {
+                regular.entry(pid).or_insert_with(|| id.clone());
+            }
+            (frontmost, regular)
+        });
+        let frontmost_pid = frontmost.as_ref().map(|(pid, _)| *pid);
+        if let Ok(list) = screen::visible_windows(&self.policy, frontmost_pid, &regular_apps)
+            && !list.is_empty()
+        {
+            return Ok(list);
+        }
+        // Fallback when CGWindowList found nothing but Accessibility is granted: return the
+        // frontmost window's geometry so single-window docking still works.
+        if ax::trusted()
+            && let Some((pid, bundle_id)) = frontmost
+            && pid != std::process::id() as i32
+            && let Ok(Some(window)) = ax::focused_window(&ax::application(pid))
+            && let Some((_, cg_rect)) = ax::window_cg_rect(&window)
+        {
+            let app_check = FocusedApp {
+                id: bundle_id.clone(),
+                pid: u32::try_from(pid).ok(),
+                ..Default::default()
+            };
+            let allowed = !self.policy.is_excluded(&app_check);
+            let (display, rect) = screen::normalize_rect(
+                cg_rect.origin.x,
+                cg_rect.origin.y,
+                cg_rect.size.width,
+                cg_rect.size.height,
+            );
+            let title = if allowed {
+                ax::title(&window).ok().flatten()
+            } else {
+                None
+            };
+            return Ok(vec![VisibleWindow {
+                window_id: pid.max(0) as u64,
+                app: allowed.then_some(bundle_id).flatten(),
+                title,
+                display,
+                rect,
+                focused: true,
+            }]);
+        }
+        Ok(Vec::new())
+    }
+
     // AX tree of the frontmost window. Accessibility must be granted, the app must have a stable
     // identity, and the driver's default-deny policy must allow it before any element is read
     // (#240). The walk is bounded by depth and node count and never changes the user's state.
@@ -376,6 +458,24 @@ mod tests {
         let perms = MacDriver::new().permissions();
         for p in [Permission::Accessibility, Permission::ScreenCapture] {
             assert!(perms.iter().any(|s| s.permission == p));
+        }
+    }
+
+    #[test]
+    fn visible_windows_returns_normalized_layer_zero_windows() {
+        let windows = MacDriver::new()
+            .visible_windows()
+            .expect("visible_windows succeeds without Screen Recording permission");
+        for w in &windows {
+            assert!(w.window_id > 0);
+            assert!((0.0..=1.0).contains(&w.rect.x));
+            assert!((0.0..=1.0).contains(&w.rect.y));
+            assert!(w.rect.width > 0.0 && w.rect.width <= 1.0);
+            assert!(w.rect.height > 0.0 && w.rect.height <= 1.0);
+            assert!(
+                w.app.is_none(),
+                "default empty CapturePolicy must redact app identity"
+            );
         }
     }
 

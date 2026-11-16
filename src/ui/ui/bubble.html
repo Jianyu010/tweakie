@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tweakie Note</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    html, body {
+      width: 280px;
+      height: 120px;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: transparent;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    #card {
+      width: 100%;
+      height: 100%;
+      padding: 10px 12px 8px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 6px;
+      position: relative;
+    }
+    .vibrant #card {
+      background: transparent;
+      border: 0;
+    }
+    .top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .badge {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    #text {
+      font-size: 12.5px;
+      line-height: 1.38;
+      color: var(--fg);
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      flex: 1;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+    button {
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--muted);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    button:hover {
+      color: var(--fg);
+      background: var(--hover);
+    }
+    button.primary {
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 500;
+    }
+    button.icon-close {
+      border: 0;
+      padding: 1px 5px;
+      font-size: 13px;
+      line-height: 1;
+    }
+  </style>
+</head>
+<body>
+  <div id="card">
+    <div class="top">
+      <span id="persona" class="badge">Tweakie</span>
+      <button id="dismiss-btn" class="icon-close" title="Dismiss">×</button>
+    </div>
+    <div id="text"></div>
+    <div class="actions">
+      <button id="snooze-btn" title="Mute bubbles for 5 minutes">Snooze 5m</button>
+      <button id="expand-btn" class="primary" title="Open in Ask Tweakie">Expand</button>
+    </div>
+  </div>
+  <script src="bubble.js"></script>
+</body>
+</html>

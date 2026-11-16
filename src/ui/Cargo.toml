@@ -15,6 +15,7 @@ driver.workspace = true
 protocols.workspace = true
 model-call.workspace = true
 contracts.workspace = true
+rules.workspace = true
 recorder.workspace = true
 ambient-rt.workspace = true
 media-manager.workspace = true

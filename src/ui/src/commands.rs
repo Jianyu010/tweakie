@@ -11,6 +11,7 @@ use model_call::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 
+use crate::companion::{AvatarView, BubbleAction, BubbleView, HighlightView};
 use crate::settings::{
     AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, looks_like_path,
     normalize_path_id,
@@ -439,6 +440,7 @@ pub struct SettingsState {
     hotkey: HotKeyPreset,
     hotkeys: Vec<Choice>,
     hotkey_note: Option<String>,
+    companion_enabled: bool,
     record_activity: bool,
     /// False where the driver cannot pause recording; Settings then hides the switch.
     record_supported: bool,
@@ -496,6 +498,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             })
             .collect(),
         hotkey_note: lock(&state.hotkey_note).clone(),
+        companion_enabled: settings.companion_enabled,
         record_activity: settings.record_activity && state.can_record(),
         record_supported: state.can_record(),
         stale_apps: stale_apps(&settings.allowed_apps),
@@ -651,6 +654,45 @@ pub fn set_record_activity(
     enabled: bool,
 ) -> Result<(), String> {
     state.set_recording(&app, enabled)
+}
+
+#[tauri::command]
+pub fn set_companion_enabled(
+    app: AppHandle,
+    state: State<'_, App>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.set_companion(&app, enabled)
+}
+
+#[tauri::command]
+pub fn avatar_state(state: State<'_, App>) -> AvatarView {
+    lock(&state.companion).avatar_view()
+}
+
+#[tauri::command]
+pub fn bubble_state(state: State<'_, App>) -> BubbleView {
+    lock(&state.companion).bubble_view(crate::now_ms())
+}
+
+#[tauri::command]
+pub fn highlight_state(state: State<'_, App>) -> HighlightView {
+    lock(&state.companion).highlight_view()
+}
+
+#[tauri::command]
+pub fn companion_avatar_click(app: AppHandle) {
+    crate::ask_with_prefill(app, None);
+}
+
+#[tauri::command]
+pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: BubbleAction) {
+    let now = crate::now_ms();
+    let expanded_text = lock(&state.companion).handle_bubble_action(now, action);
+    crate::sync_companion_overlays(&app);
+    if let Some(text) = expanded_text {
+        crate::ask_with_prefill(app, Some(text));
+    }
 }
 
 /// One row of the Settings app picker (#164).
@@ -818,6 +860,7 @@ mod tests {
             hotkey: HotKeyPreset::CtrlOptT,
             hotkeys: Vec::new(),
             hotkey_note: None,
+            companion_enabled: true,
             record_activity: false,
             record_supported: false,
             allowed_apps: vec![named("com.apple.mail", "Mail")],

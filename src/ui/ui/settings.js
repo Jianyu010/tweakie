@@ -16,7 +16,7 @@ const { listen } = TAURI.event;
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
- *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
+ *   hotkeyNote: string | null, companionEnabled: boolean, recordActivity: boolean, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string }} SettingsState
  */
@@ -24,6 +24,7 @@ const { listen } = TAURI.event;
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
 const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
+const companionEnabled = /** @type {HTMLInputElement} */ ($("companion-enabled"));
 const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
 /** @type {AllowedApp[]} */
 let allowedApps = [];
@@ -126,6 +127,7 @@ async function refresh() {
   const s = await invoke("settings_state");
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
+  companionEnabled.checked = s.companionEnabled;
   recordActivity.checked = s.recordActivity;
   if (!savingAllowedApps) {
     allowedApps = s.allowedApps;
@@ -312,6 +314,11 @@ agentSelect.onchange = async () => {
   if (agentSelect.value === "claude-code") checkClaudeCode();
 };
 
+companionEnabled.onchange = async () => {
+  await invoke("set_companion_enabled", { enabled: companionEnabled.checked }).catch(alert);
+  refresh();
+};
+
 recordActivity.onchange = async () => {
   await invoke("set_record_activity", { enabled: recordActivity.checked }).catch(alert);
   refresh();
@@ -392,8 +399,9 @@ for (const input of [baseUrl, modelInput]) {
 
 $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
-// The tray toggles recording too; keep the switch in step with it.
+// The tray toggles recording and companion too; keep the switches in step with it.
 listen("recording-changed", () => refresh());
+listen("companion-changed", () => refresh());
 
 refresh().then(() => {
   if (agentSelect.value === "claude-code") checkClaudeCode();

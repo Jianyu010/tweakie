@@ -1,6 +1,6 @@
 # Desktop Companion UI Shell & Model-Free Multi-Window Attention Runtime
 
-- Status: Proposed (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198))
+- Status: Implemented (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198))
 - Date: 2026-11-11
 - Plan: [2026-11-11-desktop-companion-ui-shell.md](../plans/2026-11-11-desktop-companion-ui-shell.md)
 - Related: [2026-10-22-layered-architecture.md](2026-10-22-layered-architecture.md), [invariants-and-privacy.md](../protocols/invariants-and-privacy.md)
@@ -62,8 +62,8 @@ flowchart TD
     end
 
     subgraph L5["L5 UI Shell: src/ui (Three Non-Activating Surfaces + Raised Chatbox)"]
-        Disp["Companion Coordinator & DPI Mapper (companion.rs)"]
-        W_Avatar["WebviewWindow: avatar (48x48, Non-Activating, Inline SVG State Machine)"]
+        Disp["Companion Coordinator & Locomotion Controller (companion.rs)"]
+        W_Avatar["WebviewWindow: avatar (72x72, Non-Activating, 60fps 2.5D/Live2D Rigged Cat)"]
         W_Bubble["WebviewWindow: bubble (280x120 On-Demand, TTL Bar, Dismiss / Snooze 5m / Expand)"]
         W_Highlight["WebviewWindow: highlight (On-Demand Bounded Rect, 100% Click-Through)"]
         W_Panel["WebviewWindow: panel (Raised Chatbox, Pre-UI Freeze Capture)"]
@@ -142,15 +142,21 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> Idle: Companion enabled
-    Idle --> Moving: AvatarMove command
-    Moving --> Idle: Move settled (transition end)
-    Idle --> Typing: TypingStart / typing accompaniment
+    Idle --> Grooming: Periodic fur-cleaning cycle while still
+    Grooming --> Idle: Fur cleaning finished
+    Idle --> Napping: Undisturbed >= 26s or snoozed
+    Napping --> Idle: User interaction / movement wakes cat
+    Idle --> Walking: AvatarMove (< 150pt or landing braking)
+    Idle --> Running: AvatarMove (>= 150pt bounding stride)
+    Running --> Walking: Arrival deceleration (< 52pt)
+    Walking --> Idle: Move settled (arrived at dock)
+    Idle --> Typing: Scroll / typing accompaniment (paw patting)
     Typing --> Idle: Typing quiet window elapsed
-    Idle --> Curious: AvatarAnimate("curious" | "glance")
+    Idle --> Curious: Focus switch / hover ("curious" | "glance")
     Curious --> Idle: duration_ms elapsed
     Idle --> Alert: AvatarAnimate("alert")
     Alert --> Idle: duration_ms elapsed
-    Idle --> Nod: AvatarAnimate("nod")
+    Idle --> Nod: Click / AvatarAnimate("nod")
     Nod --> Idle: duration_ms elapsed
 ```
 
@@ -207,7 +213,7 @@ All windows with $\text{AttentionScore}(w, t) \ge \theta$ form the active **`Att
 
 | Window Label | Dimensions (Logical) | Lifecycle | Mouse Events (`ignore_cursor_events`) | Focus Behavior |
 |---|---|---|---|---|
-| `avatar` | `48 × 48` | Persistent while `companion_enabled == true` | `false` on avatar body (`true` when hidden) | Non-activating (`focused(false)`) |
+| `avatar` | `72 × 72` | Persistent while `companion_enabled == true` | `false` on avatar body (`true` when hidden) | Non-activating (`focused(false)`) |
 | `bubble` | `280 × 120` | On-demand (`visible(false)` when idle; 0 GPU cost) | `false` while visible; `true` when hidden | Non-activating (`focused(false)`) |
 | `highlight` | Bounded to `target: ScreenRect` + margin | On-demand (`visible(false)` when idle; 0 GPU cost) | Always `true` (100% OS click-through) | Non-activating (`focused(false)`) |
 | `panel` | `460 × 120..640` | Raised on hotkey, tray, avatar click, or bubble expand | Normal interactive window | Takes focus on explicit raise |

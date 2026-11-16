@@ -81,9 +81,8 @@ pub fn title(window: &AXUIElement) -> Result<Option<String>> {
     Ok(string(window, "AXTitle")?.filter(|t| !t.is_empty()))
 }
 
-/// The display the window is on, from its AX position and size. Unlike the cursor, this stays
-/// right when the user switches windows from the keyboard.
-pub fn window_display(window: &AXUIElement) -> Option<u64> {
+/// The display the window is on and its global CGRect in points, from its AX position and size.
+pub fn window_cg_rect(window: &AXUIElement) -> Option<(u64, CGRect)> {
     let position = attribute(window, "AXPosition")
         .ok()??
         .downcast::<AXValue>()
@@ -120,7 +119,13 @@ pub fn window_display(window: &AXUIElement) -> Option<u64> {
     let mut count = 0u32;
     // SAFETY: both out-pointers are valid for one element.
     let err = unsafe { CGGetDisplaysWithRect(rect, 1, &mut display, &mut count) };
-    (err == CGError::Success && count > 0).then(|| u64::from(display))
+    (err == CGError::Success && count > 0).then(|| (u64::from(display), rect))
+}
+
+/// The display the window is on, from its AX position and size. Unlike the cursor, this stays
+/// right when the user switches windows from the keyboard.
+pub fn window_display(window: &AXUIElement) -> Option<u64> {
+    window_cg_rect(window).map(|(display, _)| display)
 }
 
 /// AXDocument is a file URL string on document-based apps' windows.
