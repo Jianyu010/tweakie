@@ -460,7 +460,10 @@ link-local or single-label host is refused before any request, with trailing roo
 normalized first), then it is one anonymous `GET` with the web reader's timeout, redirect policy
 and 5 MiB cap, bounded to 1 MiB. A refused track is a note and the sidecar is still tried. Local
 VTT/SRT bytes are decoded as UTF-8 then Windows-1252 (never lossy UTF-8 and never through the
-HTML `<meta charset>` prologue scan), and a BOM is stripped before parsing. VTT and SRT cues are parsed without a
+HTML `<meta charset>` prologue scan), and a BOM is stripped before parsing. When the local byte cap
+cut the file and the cut lands inside a multi-byte sequence, that incomplete tail is truncation,
+not another encoding: the valid UTF-8 prefix is kept instead of decoding the whole buffer as
+Windows-1252. VTT and SRT cues are parsed without a
 browser; a malformed timestamp or a cue that ends before it starts is skipped, and cue text is
 capped per cue. The window is ±30 s around the position
 (anchor 0 when the position is unknown, with `anchor_source: none`), in time order, at most 40

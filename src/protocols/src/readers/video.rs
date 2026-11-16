@@ -223,7 +223,7 @@ impl VideoReader {
                     channel: "sidecar",
                     from_track: false,
                     local: true,
-                    text: decode_captions(&body),
+                    text: decode_captions(&body, truncated),
                     truncated,
                 })
             }
@@ -260,7 +260,7 @@ impl VideoReader {
                         channel: "track",
                         from_track: true,
                         local: true,
-                        text: decode_captions(&body),
+                        text: decode_captions(&body, truncated),
                         truncated,
                     });
                 }
@@ -1449,10 +1449,16 @@ fn lexical_path(path: &Path) -> PathBuf {
 
 /// Local caption decoding: UTF-8, then Windows-1252. This deliberately skips the web reader's
 /// `<meta charset>` prologue scan: a subtitle line that merely mentions `charset=` is content,
-/// not a declaration, and must not change how the rest of the file is decoded.
-fn decode_captions(bytes: &[u8]) -> String {
+/// not a declaration, and must not change how the rest of the file is decoded. When the byte cap
+/// cut the file, an incomplete multi-byte sequence at the end is truncation rather than evidence
+/// of another encoding: decoding the whole buffer as Windows-1252 would garble the valid UTF-8
+/// prefix (which is the only content the reader returns for that caption).
+fn decode_captions(bytes: &[u8], truncated: bool) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
+        Err(error) if truncated && error.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+        }
         Err(_) => WINDOWS_1252.decode(bytes).0.into_owned(),
     }
 }
@@ -2185,6 +2191,26 @@ mod tests {
         let text = read(&reader, &context(Some(&video), None));
         assert!(text.contains("café"), "{text}");
         let _ = std::fs::remove_file(&sidecar);
+    }
+
+    #[test]
+    fn a_capped_utf8_caption_cut_mid_character_keeps_its_valid_prefix() {
+        let mut cut = "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n中文"
+            .as_bytes()
+            .to_vec();
+        // Drop the last byte of the three-byte 文 so the cap lands inside a sequence.
+        cut.pop();
+        let text = decode_captions(&cut, true);
+        assert!(text.contains("中"), "{text}");
+        assert!(!text.contains('ä'), "{text}");
+    }
+
+    #[test]
+    fn an_untruncated_windows_1252_tail_stays_windows_1252() {
+        // `é` in Windows-1252 is also a UTF-8 lead byte; without truncation this is an
+        // encoding mismatch, not a cut.
+        let text = decode_captions(b"caf\xe9", false);
+        assert_eq!(text, "café");
     }
 
     #[test]

@@ -19,7 +19,8 @@
   refused before a request) and is one anonymous GET with an 8-second timeout, the web reader's
   redirect policy, a 5 MiB fetch cap and a 1 MiB caption cap. Local caption bytes are decoded as
   UTF-8 then Windows-1252, not lossy UTF-8 and without the HTML charset prologue scan (a cue that
-  mentions `charset=` is content, not a declaration). `ts`/`mts` are not treated as video
+  mentions `charset=` is content, not a declaration); a capped read that ends inside a multi-byte
+  sequence keeps its valid UTF-8 prefix instead of falling back to Windows-1252 for the whole file. `ts`/`mts` are not treated as video
   extensions because they also name TypeScript sources. VTT/SRT parsing skips malformed and backwards cues, caps cue text, and
   builds a ±30 s window in time order capped at 40 cues and 8 KiB; clipping is
   `content.truncated`. The block records caption source/channel/kind, cue and window counts, anchor
@@ -35,7 +36,8 @@
   a CDP media-state or keyframe provider. Hermetic tests cover local VTT/SRT and language
   variants, window and cue caps, seek reset, focused-app-only SMTC, exact-title matching,
   private-host and out-of-directory track refusal, page/file tracks, refused-track fallback, every
-  position source, a trusted stored 0, Windows-1252 captions, an expired keyframe deadline, DRM,
+  position source, a trusted stored 0, Windows-1252 captions, a capped UTF-8 caption cut mid-character,
+  an expired keyframe deadline, DRM,
   an audio element, keyframe success/failure/absence, cancellation, malformed cues and untrusted
   registry evidence. No live video evidence is claimed;
   macOS compiles the same local-file, caption and ffmpeg paths, with no SMTC fallback there.
