@@ -39,10 +39,13 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   `Unsupported`, and macOS compiles the same mechanism without a live run. The read-only
   media-session sensor is implemented (#228): Windows SMTC app/title/artist/album, playback
   state, timeline and a position labelled `smtc` or `smtc-extrapolated` with its estimate
-  detail; macOS and Linux return `Unsupported` rather than scraping player UI. The concrete
-  readers that consume it remain in flight (#229–#233), as do the other live adapters
-  (#234–#236). Windows is the only platform with live reader evidence; macOS shares the
-  same seam and is expected through AX, and Linux is compile/test only.
+  detail; macOS and Linux return `Unsupported` rather than scraping player UI. The PDF reader
+  is implemented (#229): it returns file or remote-URL locators, parses a local file for page
+  count, metadata, outline count and a bounded current-page window, never downloads a remote
+  PDF, refuses encrypted files, and accepts an injected `PageProvider` for the current page.
+  The other concrete readers (#230–#233) and the live page providers (#234–#236) remain in
+  flight. Windows is the only platform with live reader evidence; macOS shares the same seam
+  and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).
 - **Stream 3 (#207, #193) — closed 2026-11-13**: `media-manager` unified storage — SQLite WAL

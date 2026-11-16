@@ -5,12 +5,14 @@
 //! states which content kinds, openers, access channels and fields have evidence, so the
 //! connector can explain what it can support before a reader exists for that combination.
 //! [`context`] is the read-only focused-app snapshot a reader may see, and [`registry`] composes
-//! the independent readers without introducing a second protocol tree.
+//! the independent readers without introducing a second protocol tree. [`pdf`] is the first
+//! concrete reader (#229).
 
 mod accessible;
 mod capabilities;
 mod context;
 mod freshness;
+mod pdf;
 mod registry;
 mod report;
 
@@ -21,6 +23,10 @@ pub use capabilities::{
 };
 pub use context::{ReaderApp, ReaderContext, read_context as read_reader_context};
 pub use freshness::{DIRTY_MARKERS, LiveHandle, LiveState, dirty_marker, freshness_for};
+pub use pdf::{
+    MAX_PDF_BYTES, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES, PDF_TOOL, PageProvider,
+    PdfReader,
+};
 pub use registry::{
     CapabilityView, Reader, ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderFailure,
     ReaderRegistry,

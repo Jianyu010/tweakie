@@ -317,9 +317,12 @@ fn daemon(args: Vec<String>) -> ExitCode {
     recorder.set_allowed_apps(config.allowed.clone());
     recorder.start();
     let manager = MediaManager::new(media_base()).with_ephemeral_budget(MEDIA_CAP_BYTES);
-    // The generic accessible-text reader is the registry fallback (#240): it runs after the
-    // dedicated adapters and only when none of them produced evidence. Dedicated readers
-    // register here as their child issues land (#229–#236).
+    // Dedicated readers register here as their child issues land (#229–#236) and gain a live
+    // provider. The PDF reader (#229) is implemented and exported, but a provider-less instance
+    // is not registered yet: it would produce locator-only evidence and replace the generic
+    // accessible-text fallback that still supplies the visible PDF text. It joins the registry
+    // when a CDP/WPS page provider lands (#227/#235). The generic reader stays last: it runs
+    // only when no specific reader produced evidence (#240).
     let readers = ReaderRegistry::new(vec![Arc::new(AccessibleTextReader::new(driver.clone()))]);
     let service = DaemonService {
         recorder,

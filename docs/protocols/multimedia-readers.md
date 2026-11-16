@@ -304,6 +304,69 @@ returns `Unsupported` there rather than scraping a player's UI; Linux is unsuppo
 sensor never plays, pauses, stops, seeks, changes volume or focuses an app, and
 `media_session_manifest()` declares `SideEffect::ReadsUserState`.
 
+## 5d. PDF reader
+
+`protocols::PdfReader` is the first concrete reader (#229). It resolves a locator from exactly
+two sources:
+
+1. the focused app's `document_path` when it names a `.pdf`;
+2. a `file://` PDF URL, or a public `http(s)` URL ending in `.pdf`.
+
+A window title is never a locator. A PDF viewer can display the document's own `Info/Title`
+metadata in its title, so a malicious PDF can put any absolute local path there and make the
+reader open a different file or a network mount, however carefully the path is validated. Only
+the app-reported document path and an explicit URL are trusted; a title that only mentions "PDF"
+is likewise not a path. The reader keeps no list of trusted PDF openers, because an opener name
+cannot make attacker-controlled title text safe.
+
+A remote HTTP(S) PDF is returned as a URL locator and never downloaded. A missing or unreadable
+local file is still a file locator plus a `Failed` issue. A local file is parsed with `lopdf`:
+
+- page count and `Title`/`Author` metadata; a missing outline is normal and only a malformed
+  outline becomes a note;
+- at most [`PDF_OUTLINE_ENTRIES`] outline entries are counted, and a longer outline is noted;
+- only the current page is inlined, capped at [`PDF_PAGE_CHARS`] (16 KiB);
+- the full-text character count scans at most [`PDF_SCAN_PAGES`] pages and is marked
+  `text_chars_lower_bound` when the scan stopped early; whitespace-only extraction counts as no
+  text;
+- files over [`MAX_PDF_BYTES`] are not opened, and each page's decompressed stream is bounded;
+- encrypted PDFs are refused (`Unsupported`) instead of guessed at or retried with passwords;
+- an image-only page yields no text and a `Downgraded` note naming OCR as out of scope.
+
+The current page comes from an injected `PageProvider`; the Chrome CDP and WPS adapters implement
+one when they land (#227/#235). Without a provider the page is unknown: the block keeps the
+locator, page count, title/author and outline count, adds a note, and never guesses page 1. A
+provider page outside `1..=pages` is a note too. Because a provider-less report has no page text,
+`probe-cli` does not register the reader yet: it would replace the generic accessibility fallback
+that still supplies visible PDF text. It joins the registry with a live page provider.
+`content.position_alignment` is `cross-source` when a live page hint is paired with text parsed
+from the saved file. The outline is counted by the reader with an entry cap, a depth cap and a
+visited set so a cyclic `/Next` chain cannot loop. The reader checks cancellation and the caller's
+deadline between steps, opens only a regular file, and has a read-only
+`SideEffect::ReadsUserState` manifest. A symlink is followed to its target, and the target must be
+a regular file: a link to a FIFO, device or directory is refused like the path itself. The path is
+checked before opening, then the opened handle is checked again and the bytes are read from that
+same bounded handle, so a file replaced between the two steps cannot become a device or exceed
+64 MiB; on Unix the open is non-blocking so a FIFO swapped in after the first check cannot stall
+the open while it waits for a writer. A page whose text extraction returns an error is a `Failed`
+issue naming the page, not evidence that the document is scanned; the scanned-PDF note requires
+an error-free scan, and a scan that examined no page (the deadline expired first) makes no claim
+about the document beyond the `OverBudget` note. `lopdf` cannot be interrupted inside one call; the 64 MiB file cap, a 4 MiB per-stream decompression
+bound during load (covering eager object and cross-reference streams) and the per-page bound keep
+that call bounded. Title and author metadata are capped and found whether `/Info` is an indirect
+reference or an inline dictionary. A live page hint on a remote URL is reported as unverified.
+Once the context names a PDF, an expired deadline returns the locator and whatever was read with
+an `OverBudget` note rather than dropping the result; only a deadline or cancellation before the
+locator is resolved discards everything. The `file://` conversion strips a query or fragment,
+percent-decodes, accepts only an empty or `localhost` host, and refuses a UNC target on Windows.
+That decision is made on the parsed `Path` component prefix (`UNC`, `VerbatimUNC`, `DeviceNS`, and
+the catch-all `Verbatim`, which names the device namespace; `VerbatimDisk` stays a local drive),
+not on string prefixes, so mixed separators (`/\`, `\/`), an encoded `%5C%5C` and
+`\\?\GLOBALROOT\...` are refused too;
+on Unix a leading `//` is normalised to `/` so the same URL cannot become a UNC path elsewhere.
+Remote URLs and file parsing work on every platform; the live page providers are
+platform-specific.
+
 ## 6. Out of scope for the boundary
 
 Actual PDF/web/video/audio/document readers (#229–#233), the COM, UIA and AX adapters
@@ -311,5 +374,5 @@ Actual PDF/web/video/audio/document readers (#229–#233), the COM, UIA and AX a
 integrations are separate child issues. The boundary and manifest must not claim their
 capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
 is not a per-app adapter and does not replace any of the specific readers above. The CDP
-channel (#227) is a transport and typed probe surface, not a reader: no reader is registered
-with it yet.
+channel (#227) is a transport and typed probe surface; the PDF reader can consume it through an
+injected page provider, but the Probe does not discover or attach to a browser debug port.
