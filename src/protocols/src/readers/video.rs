@@ -137,7 +137,7 @@ pub trait KeyframeProvider: Send + Sync {
 
 /// The production media-session source: the #228 SMTC sensor (Windows) or its `Unsupported`
 /// note (macOS/Linux).
-struct SystemMediaSessions;
+pub(crate) struct SystemMediaSessions;
 
 impl MediaSessionProvider for SystemMediaSessions {
     fn sessions(&self, deadline: Option<Instant>, cancel: &Cancel) -> Result<MediaSessions, Issue> {
@@ -746,7 +746,7 @@ fn file_source(path: PathBuf) -> VideoSource {
     }
 }
 
-fn is_video_path(path: &Path) -> bool {
+pub(crate) fn is_video_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -756,7 +756,7 @@ fn is_video_path(path: &Path) -> bool {
         })
 }
 
-fn url_has_video_extension(url: &str) -> bool {
+pub(crate) fn url_has_video_extension(url: &str) -> bool {
     VIDEO_EXTENSIONS
         .iter()
         .any(|extension| url_ends_with_extension(url, extension))
@@ -1389,7 +1389,7 @@ fn caption_alignment(
     }
 }
 
-fn same_path(src: &str, path: &Path) -> bool {
+pub(crate) fn same_path(src: &str, path: &Path) -> bool {
     let Some(known) = file_url_path(src) else {
         return false;
     };
@@ -1481,7 +1481,7 @@ fn optional(value: String) -> Option<String> {
 
 // --- Helpers ---------------------------------------------------------------------------------
 
-fn fmt_seconds(seconds: f64) -> String {
+pub(crate) fn fmt_seconds(seconds: f64) -> String {
     if seconds.is_finite() {
         format!("{seconds:.3}")
     } else {
@@ -1489,7 +1489,7 @@ fn fmt_seconds(seconds: f64) -> String {
     }
 }
 
-fn fmt_clock(seconds: f64) -> String {
+pub(crate) fn fmt_clock(seconds: f64) -> String {
     let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
     let millis = total_ms % 1000;
     let total_seconds = total_ms / 1000;

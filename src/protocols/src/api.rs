@@ -15,19 +15,22 @@ pub use crate::media::{
     media_sessions_with_timeout,
 };
 pub use crate::readers::{
-    AccessMode, AccessibleTextReader, CAPABILITY_SCHEMA, CAPTION_WINDOW_CHARS, CAPTION_WINDOW_CUES,
+    AUDIO_EXTRACTION_TIMEOUT, AUDIO_TOOL, AccessMode, AccessibleTextReader, AudioExtractionPort,
+    AudioReader, CAPABILITY_SCHEMA, CAPTION_WINDOW_CHARS, CAPTION_WINDOW_CUES,
     CAPTION_WINDOW_SECONDS, CapabilityLevel, CapabilityManifest, CapabilityView, ContentCapability,
-    ContentOrigin, DIRTY_MARKERS, FfmpegKeyframes, Freshness, KEYFRAME_TIMEOUT, KeyframeProvider,
-    LiveHandle, LivePageProvider, LiveState, LocatorKind, MAX_CAPTION_CUES, MAX_CAPTION_FILE_BYTES,
-    MAX_INLINE_CONTENT_CHARS, MAX_KEYFRAME_BYTES, MAX_PDF_BYTES, ManifestPlatform,
+    ContentOrigin, DIRTY_MARKERS, FfmpegAudio, FfmpegKeyframes, Freshness, KEYFRAME_TIMEOUT,
+    KeyframeProvider, LiveHandle, LivePageProvider, LiveState, LocatorKind, MAX_AUDIO_TRACK_BYTES,
+    MAX_CAPTION_CUES, MAX_CAPTION_FILE_BYTES, MAX_INLINE_CONTENT_CHARS, MAX_KEYFRAME_BYTES,
+    MAX_PDF_BYTES, MAX_TRANSCRIPT_SEGMENT_CHARS, MAX_TRANSCRIPT_SEGMENTS, ManifestPlatform,
     MediaSessionProvider, OpenerCapability, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES,
     PDF_TOOL, PageProvider, PdfReader, PlatformSupport, PositionAlignment, READER_BLOCK_SCHEMA,
     Reader, ReaderApp, ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderContext,
     ReaderFailure, ReaderField, ReaderKind, ReaderLocator, ReaderRegistry, ReaderReport,
-    SCREEN_TEXT_TOOL, STALE_NOTE, SupportStatus, VIDEO_TOOL, VideoPositionSource, VideoReader,
-    VideoState, VideoStateProvider, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL,
-    WEBPAGE_VIEWPORT_CHARS, WebPageReader, capability_manifest, dirty_marker, freshness_for,
-    read_reader_context,
+    SCREEN_TEXT_TOOL, STALE_NOTE, SupportStatus, TRANSCRIPT_WINDOW_CHARS,
+    TRANSCRIPT_WINDOW_SECONDS, TRANSCRIPT_WINDOW_SEGMENTS, Transcript, TranscriptSegment,
+    TranscriptionPort, VIDEO_TOOL, VideoPositionSource, VideoReader, VideoState,
+    VideoStateProvider, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL, WEBPAGE_VIEWPORT_CHARS,
+    WebPageReader, capability_manifest, dirty_marker, freshness_for, read_reader_context,
 };
 pub use crate::sensors::{capture_context, capture_context_traced};
 pub use crate::ui_tree::ui_tree_evidence;

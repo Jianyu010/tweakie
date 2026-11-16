@@ -36,7 +36,9 @@ use probe::api::{
     HighCost, MAX_MEDIA_CHUNK_BYTES, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort,
     MediaRead, ProbeDaemon, ProbeService, capture_readers_from, extract_context,
 };
-use protocols::api::{AccessibleTextReader, ReaderRegistry, VideoReader, WebPageReader};
+use protocols::api::{
+    AccessibleTextReader, AudioReader, ReaderRegistry, VideoReader, WebPageReader,
+};
 use recorder::api::Recorder;
 use rules::DebounceRules;
 
@@ -331,6 +333,7 @@ fn daemon(args: Vec<String>) -> ExitCode {
     let readers = ReaderRegistry::new(vec![
         Arc::new(WebPageReader::new()),
         Arc::new(VideoReader::new()),
+        Arc::new(AudioReader::new()),
         Arc::new(AccessibleTextReader::new(driver.clone())),
     ]);
     let service = DaemonService {
