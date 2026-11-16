@@ -14,8 +14,9 @@
   remaining budget, kills ffmpeg on cancel, and removes the temporary WAV after the transcription
   attempt. Extraction passes `-fs 33554432`, and an empty, non-regular or above-32-MiB track is
   rejected and removed; canonical-path identity decides whether the returned file is the source,
-  so a re-spelled extractor path cannot delete user media, and an unprovable identity keeps the
-  file. A missing ffmpeg is `Unsupported` and writes nothing.
+  so a re-spelled extractor path cannot delete user media, and removal requires a proven
+  difference, so an unprovable identity keeps the file. A missing ffmpeg is `Unsupported` and
+  writes nothing.
   Engine segments are validated and sorted; empty, non-finite, negative or backwards segments are
   skipped with a note. More than 4000 segments are cut to the ones nearest the position (the
   earliest when no position is known), so a late position still has a window. The window is ±30 s
@@ -25,9 +26,10 @@
   apps stay metadata-only: the reader never fetches or records them and loopback capture is out
   of scope. A streaming app with no file or audio-extension URL is recognized through the focused
   app's OS media session and yields a `none` locator, session metadata and a `Downgraded` note;
-  its `applies` probe bounds session enumeration to 500 ms, and a successful snapshot is reused
-  for 5 seconds by `applies` and a streaming read so the capture hot path does not enumerate
-  SMTC per observation. Encrypted audio is never transcribed.
+  its `applies` probe bounds session enumeration to 500 ms; a successful snapshot is cached per
+  normalized focused app for up to 2 s in `applies`, and a streaming read reuses it only within
+  1 s, otherwise re-enumerating for current state and position. Encrypted audio is never
+  transcribed.
   `content.origin` is `file`, and `content.position_alignment` is `same-source`, `cross-source`
   or `unknown` under the video reader's rules. A local video is claimed only when both an engine
   and an extractor are injected, so an unconfigured capture does not add a second,

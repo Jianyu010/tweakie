@@ -67,10 +67,13 @@ pub const MAX_AUDIO_TRACK_BYTES: u64 = 32 * 1024 * 1024;
 /// only bounds the session enumeration, not the read itself.
 const SESSION_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How long one media-session snapshot is reused by `applies` and by a streaming read, so an
-/// ordinary capture does not enumerate SMTC every time and a streaming read does not enumerate
-/// twice.
-const SESSION_CACHE_TTL: Duration = Duration::from_secs(5);
+/// How long `applies` reuses a media-session snapshot for the same focused app, so an ordinary
+/// capture does not enumerate SMTC every observation.
+const SESSION_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// How long a streaming read may reuse the snapshot `applies` just took for the same app. A
+/// later read re-enumerates, so its state and position are current.
+const SESSION_PAIR_TTL: Duration = Duration::from_secs(1);
 
 // `ts`/`mts` are deliberately absent: they are also TypeScript source extensions.
 const AUDIO_EXTENSIONS: &[&str] = &[
@@ -132,9 +135,17 @@ pub struct AudioReader {
     sessions: Arc<dyn MediaSessionProvider>,
     transcriber: Option<Arc<dyn TranscriptionPort>>,
     extractor: Option<Arc<dyn AudioExtractionPort>>,
-    /// The last successful session snapshot and when it was taken, shared by `applies` and a
-    /// streaming read within [`SESSION_CACHE_TTL`].
-    sessions_cache: Mutex<Option<(Instant, MediaSessions)>>,
+    /// The last successful session snapshot, keyed by the focused app, shared by `applies` and
+    /// the streaming read that follows it.
+    sessions_cache: Mutex<Option<SessionCache>>,
+}
+
+/// One cached session enumeration. The app key prevents a snapshot taken for one focused app
+/// from deciding another app's applicability or supplying its position.
+struct SessionCache {
+    at: Instant,
+    app: String,
+    sessions: MediaSessions,
 }
 
 impl AudioReader {
@@ -175,16 +186,21 @@ impl AudioReader {
     }
 
     /// The session snapshot shared by `applies` and a streaming read. A successful snapshot is
-    /// reused for [`SESSION_CACHE_TTL`]; a failed enumeration is not cached.
+    /// reused only for the same focused app and only while it is younger than `max_age`; a
+    /// failed enumeration is not cached.
     fn session_snapshot(
         &self,
+        context: &ReaderContext,
+        max_age: Duration,
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<MediaSessions, Issue> {
+        let key = session_key(context);
         let now = Instant::now();
         let cached = match self.sessions_cache.lock() {
-            Ok(cache) => cache.as_ref().and_then(|(at, sessions)| {
-                (now.saturating_duration_since(*at) < SESSION_CACHE_TTL).then(|| sessions.clone())
+            Ok(cache) => cache.as_ref().and_then(|entry| {
+                (entry.app == key && now.saturating_duration_since(entry.at) < max_age)
+                    .then(|| entry.sessions.clone())
             }),
             Err(_) => None,
         };
@@ -193,7 +209,11 @@ impl AudioReader {
         }
         let sessions = self.sessions.sessions(deadline, cancel)?;
         if let Ok(mut cache) = self.sessions_cache.lock() {
-            *cache = Some((now, sessions.clone()));
+            *cache = Some(SessionCache {
+                at: now,
+                app: key,
+                sessions: sessions.clone(),
+            });
         }
         Ok(sessions)
     }
@@ -245,9 +265,9 @@ impl AudioReader {
         };
         let extracted = kind == AudioSourceKind::VideoFile;
         let result = transcriber.transcribe(&audio, deadline, cancel);
-        if extracted && !same_file(&audio, path) {
-            // The extracted track is an intermediate; the transcript owns the content. Never
-            // remove the source itself, even when the extractor re-spelled its path.
+        if extracted && proven_distinct(&audio, path) {
+            // The extracted track is an intermediate; the transcript owns the content. Remove
+            // it only when identity proves it is not the source, even a re-spelled source.
             let _ = std::fs::remove_file(&audio);
         }
         let transcript = result?;
@@ -303,11 +323,11 @@ impl Reader for AudioReader {
                 AudioSourceKind::Streaming => unreachable!("detect never returns a stream"),
             };
         }
-        if context.document_path.is_some() {
+        if context.document_path.is_some() || context.app.is_none() {
             return false;
         }
         let probe = Instant::now() + SESSION_DISCOVERY_TIMEOUT;
-        self.session_snapshot(Some(probe), &Cancel::default())
+        self.session_snapshot(context, SESSION_CACHE_TTL, Some(probe), &Cancel::default())
             .is_ok_and(|sessions| session_source(context, &sessions).is_some())
     }
 
@@ -329,7 +349,7 @@ impl Reader for AudioReader {
         let mut sessions_snapshot = None;
         let source = match detect(context) {
             Some(source) => source,
-            None => match self.session_snapshot(deadline, cancel) {
+            None => match self.session_snapshot(context, SESSION_PAIR_TTL, deadline, cancel) {
                 Ok(sessions) => match session_source(context, &sessions) {
                     Some(source) => {
                         sessions_snapshot = Some(sessions);
@@ -689,14 +709,17 @@ fn remove_track(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Whether two paths name the same file. The check compares canonical paths, so a verbatim or
-/// differently-cased Windows prefix, a symlinked prefix and a relative spelling all compare
-/// equal. If identity cannot be proven, the caller must keep the file (fail safe).
-fn same_file(left: &Path, right: &Path) -> bool {
-    let (Ok(left), Ok(right)) = (std::fs::canonicalize(left), std::fs::canonicalize(right)) else {
-        return false;
-    };
-    left == right
+/// Whether two paths name the same file. `None` means identity could not be proven.
+fn same_file(left: &Path, right: &Path) -> Option<bool> {
+    let left = std::fs::canonicalize(left).ok()?;
+    let right = std::fs::canonicalize(right).ok()?;
+    Some(left == right)
+}
+
+/// Whether removal is safe: only a proven difference counts. An unprovable identity keeps the
+/// file, so a canonicalization failure can never delete the source.
+fn proven_distinct(left: &Path, right: &Path) -> bool {
+    same_file(left, right) == Some(false)
 }
 
 // --- Sources ---------------------------------------------------------------------------------
@@ -1007,6 +1030,16 @@ fn app_matches(context: &ReaderContext, session: &MediaSession) -> bool {
         .any(|candidate| {
             !candidate.is_empty() && (session.contains(&candidate) || candidate.contains(&session))
         })
+}
+
+/// The cache key for a focused app: its normalized id, else its normalized name. An empty id
+/// and name still produce one key, so an unidentified app never reuses another app's snapshot.
+fn session_key(context: &ReaderContext) -> String {
+    context.app.as_ref().map_or_else(String::new, |app| {
+        let id = app.id.as_deref().unwrap_or("").trim();
+        let name = app.name.as_deref().unwrap_or("").trim();
+        normalize(if id.is_empty() { name } else { id })
+    })
 }
 
 fn normalize(value: &str) -> String {
@@ -1702,6 +1735,46 @@ mod tests {
             1,
             "the snapshot is reused instead of enumerating once per call"
         );
+    }
+
+    #[test]
+    fn the_session_cache_is_keyed_by_the_focused_app() {
+        let provider = Arc::new(CountingSessions {
+            sessions: MediaSessions {
+                current: Some(session("spotify.exe", "Track", 42.0, 300.0)),
+                sessions: Vec::new(),
+                issues: Vec::new(),
+            },
+            calls: AtomicU64::new(0),
+        });
+        let reader = AudioReader::new().with_media_sessions(provider.clone());
+        assert!(!reader.applies(&streaming_context("notepad.exe", "Notepad")));
+        assert!(reader.applies(&streaming_context("spotify.exe", "Spotify")));
+        assert!(reader.applies(&streaming_context("spotify.exe", "Spotify")));
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            2,
+            "an app change re-enumerates; the same app reuses its snapshot"
+        );
+    }
+
+    #[test]
+    fn an_unprovable_file_identity_keeps_the_track() {
+        let missing = scratch_path("unprovable.wav");
+        assert_eq!(same_file(&missing, &missing), None);
+        assert!(
+            !proven_distinct(&missing, &missing),
+            "an unprovable identity must never authorize removal"
+        );
+
+        let left = scratch_path("identity-left.wav");
+        let right = scratch_path("identity-right.wav");
+        write(&left, "RIFF");
+        write(&right, "RIFF");
+        assert_eq!(same_file(&left, &left), Some(true));
+        assert_eq!(same_file(&left, &right), Some(false));
+        assert!(proven_distinct(&left, &right));
+        assert!(!proven_distinct(&left, &left));
     }
 
     #[test]

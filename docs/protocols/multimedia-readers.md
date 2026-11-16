@@ -506,9 +506,10 @@ scope. A streaming app is recognized when the context has no file or audio-exten
 the focused app owns an OS media session; it yields a `none` locator, the session's
 state/position/duration/title and a `Downgraded` note that content capture is loopback. The
 `applies` probe bounds the session enumeration to 500 ms; the read itself uses the caller's
-deadline. A successful session snapshot is reused for 5 seconds by `applies` and a streaming
-read, so an ordinary capture does not enumerate SMTC every time and a streaming read does not
-enumerate twice.
+deadline. A successful snapshot is cached per normalized focused app: `applies` may reuse it
+for 2 seconds, and a streaming read may reuse the `applies` snapshot only within 1 second;
+a later read re-enumerates, so its state and position are current. An app change always
+re-enumerates.
 
 Transcription is an injected `TranscriptionPort`; this crate bundles no model, starts no
 process and never picks an engine silently. Without a port the block still carries the locator
