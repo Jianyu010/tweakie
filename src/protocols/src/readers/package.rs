@@ -7,6 +7,7 @@
 //! size and the total decompressed bytes per read. Encrypted entries and compression methods
 //! other than stored/deflate are refused rather than guessed at.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::time::Instant;
 
@@ -38,8 +39,10 @@ const MAX_EOCD_SEARCH: usize = 22 + u16::MAX as usize;
 
 /// The most central-directory headers examined across every signature candidate, so a crafted
 /// window full of plausible records cannot turn the search into super-linear work. Signature
-/// bytes in a comment are unlimited, so the candidate count itself is not capped.
-const MAX_EOCD_WALK_STEPS: usize = 1_000_000;
+/// bytes in a comment are unlimited, so the candidate count itself is not capped; a directory
+/// chain is walked once and reused by every candidate that names the same offset, so records
+/// forged in a comment cost one chain, not one walk each.
+const MAX_EOCD_WALK_STEPS: usize = 4_000_000;
 
 /// One central-directory entry. Sizes are the declared values; `read` still caps the bytes it
 /// actually produces.
@@ -299,10 +302,10 @@ impl<'a> Package<'a> {
 /// Find the end-of-central-directory signature, searching no further back than the largest
 /// possible comment. Every signature position in that window is checked cheaply; only a record
 /// whose declared directory could end at the record is walked. Candidates whose declared comment
-/// ends exactly at the end of the file are walked first, in ascending position order, so the real
-/// record — always below anything inside its own comment — is walked before forged records can
-/// consume the walk budget. Otherwise the highest candidate whose record at least fits is the
-/// fallback.
+/// ends exactly at the end of the file are walked first, highest position first, so a forged
+/// record planted before the real one cannot win. Directory walks are cached by offset, so a
+/// comment full of forged records that name the real directory costs one walk, not one each.
+/// Otherwise the highest candidate whose record at least fits is the fallback.
 fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
     if bytes.len() < 22 {
         return Err(failed("the file is too small to be a ZIP package"));
@@ -315,7 +318,7 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
         if read_u32(bytes, at) != Some(EOCD_SIGNATURE) {
             continue;
         }
-        let Some((offset, size, entries, end)) = eocd_declared_directory(bytes, at) else {
+        let Some((offset, entries, end)) = eocd_declared_directory(bytes, at) else {
             continue;
         };
         let comment_len = usize::from(read_u16(bytes, at + 20).unwrap_or(0));
@@ -327,31 +330,22 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
             continue;
         };
         if record_end == bytes.len() {
-            at_end.push((at, offset, size, entries, end));
+            at_end.push((at, offset, entries, end));
         } else {
-            fitting.push((at, offset, size, entries, end));
+            fitting.push((at, offset, entries, end));
         }
     }
-    // Walking a directory is bounded; the count is not, because a comment may legally hold any
-    // number of signature bytes and none of those should make a valid package unreadable. The
-    // real record is always lower than a forged one in its own comment, so walking candidates
-    // from the lowest position stops forged records from starving it of budget.
+    let mut chains = HashMap::new();
     let mut steps = MAX_EOCD_WALK_STEPS;
-    for (at, offset, size, entries, end) in at_end.into_iter().rev() {
-        if directory_walk_matches(bytes, offset, size, entries, end, &mut steps) {
+    for (at, offset, entries, end) in at_end {
+        if eocd_candidate_matches(bytes, offset, entries, end, &mut chains, &mut steps) {
             return Ok(at);
-        }
-        if steps == 0 {
-            break;
         }
     }
     let mut fallback = None;
-    for (at, offset, size, entries, end) in fitting {
-        if directory_walk_matches(bytes, offset, size, entries, end, &mut steps) {
+    for (at, offset, entries, end) in fitting {
+        if eocd_candidate_matches(bytes, offset, entries, end, &mut chains, &mut steps) {
             fallback = Some(at);
-            break;
-        }
-        if steps == 0 {
             break;
         }
     }
@@ -364,16 +358,24 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
 /// point at the real directory with a longer declared size. An OOXML package always has entries.
 #[cfg(test)]
 fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
-    let Some((offset, size, entries, end)) = eocd_declared_directory(bytes, at) else {
+    let Some((offset, entries, end)) = eocd_declared_directory(bytes, at) else {
         return false;
     };
     let mut steps = MAX_EOCD_WALK_STEPS;
-    directory_walk_matches(bytes, offset, size, entries, end, &mut steps)
+    let ends = directory_chain(bytes, offset, &mut steps);
+    let Some(walk_end) = entries
+        .checked_sub(1)
+        .and_then(|index| ends.get(index))
+        .copied()
+    else {
+        return false;
+    };
+    walk_end == end || (walk_end < end && directory_trailer_matches(bytes, walk_end, end))
 }
 
 /// The cheap structural checks around a candidate record: return the declared directory
-/// `(offset, size, entries, end)` when it is non-empty and ends at the record itself.
-fn eocd_declared_directory(bytes: &[u8], at: usize) -> Option<(usize, usize, usize, usize)> {
+/// `(offset, entries, end)` when it is non-empty and ends at the record itself.
+fn eocd_declared_directory(bytes: &[u8], at: usize) -> Option<(usize, usize, usize)> {
     let entries = read_u16(bytes, at + 10)?;
     let size = read_u32(bytes, at + 12)?;
     let offset = read_u32(bytes, at + 16)?;
@@ -383,12 +385,12 @@ fn eocd_declared_directory(bytes: &[u8], at: usize) -> Option<(usize, usize, usi
             .and_then(|locator| read_u64(bytes, locator + 8))
             .and_then(|offset| usize::try_from(offset).ok())?;
         let (entries, size, offset) = zip64_directory(bytes, at).ok()?;
-        if entries == 0 {
+        if entries == 0 || entries > MAX_PACKAGE_PARTS || offset.checked_add(size)? != record {
             return None;
         }
-        return Some((offset, size, entries, record));
+        return Some((offset, entries, record));
     }
-    if entries == 0 {
+    if entries == 0 || usize::from(entries) > MAX_PACKAGE_PARTS {
         return None;
     }
     let offset = usize::try_from(offset).ok()?;
@@ -397,37 +399,43 @@ fn eocd_declared_directory(bytes: &[u8], at: usize) -> Option<(usize, usize, usi
     if end != at || offset >= at {
         return None;
     }
-    Some((offset, size, usize::from(entries), at))
+    Some((offset, usize::from(entries), at))
 }
 
-/// Walk `entries` central-directory headers starting at `offset`, require each to sit inside
-/// `size` bytes, and require the walk to end exactly at `end`. `steps` bounds the total headers
-/// examined across every candidate, so a crafted window full of plausible records cannot make
-/// the search quadratic.
-fn directory_walk_matches(
+/// Whether a candidate's declared directory is a prefix of the chain walked from its offset.
+fn eocd_candidate_matches(
     bytes: &[u8],
     offset: usize,
-    size: usize,
     entries: usize,
     end: usize,
+    chains: &mut HashMap<usize, Vec<usize>>,
     steps: &mut usize,
 ) -> bool {
-    let Some(directory_end) = offset.checked_add(size) else {
+    let ends = chains
+        .entry(offset)
+        .or_insert_with(|| directory_chain(bytes, offset, &mut *steps));
+    let Some(walk_end) = entries
+        .checked_sub(1)
+        .and_then(|index| ends.get(index))
+        .copied()
+    else {
         return false;
     };
-    if directory_end != end {
-        return false;
-    }
+    walk_end == end || (walk_end < end && directory_trailer_matches(bytes, walk_end, end))
+}
+
+/// Walk central-directory headers from `offset` and record the position after each one. The walk
+/// stops at the first header that is malformed or outside the file, or at the part cap. `steps`
+/// bounds the headers examined across every offset, so a crafted window cannot make the search
+/// super-linear.
+fn directory_chain(bytes: &[u8], offset: usize, steps: &mut usize) -> Vec<usize> {
+    let mut ends = Vec::new();
     let mut cursor = offset;
-    for _ in 0..entries {
-        if *steps == 0 {
-            return false;
-        }
-        *steps -= 1;
-        if cursor.checked_add(46).is_none_or(|at| at > end)
+    while ends.len() < MAX_PACKAGE_PARTS && *steps > 0 {
+        if cursor.checked_add(46).is_none_or(|at| at > bytes.len())
             || read_u32(bytes, cursor) != Some(CENTRAL_SIGNATURE)
         {
-            return false;
+            break;
         }
         let name_len = usize::from(read_u16(bytes, cursor + 28).unwrap_or(0));
         let extra_len = usize::from(read_u16(bytes, cursor + 30).unwrap_or(0));
@@ -437,13 +445,15 @@ fn directory_walk_matches(
             .and_then(|at| at.checked_add(name_len))
             .and_then(|at| at.checked_add(extra_len))
             .and_then(|at| at.checked_add(comment_len))
-            .filter(|next| *next <= end)
+            .filter(|next| *next <= bytes.len())
         else {
-            return false;
+            break;
         };
+        *steps -= 1;
+        ends.push(next);
         cursor = next;
     }
-    cursor == end || directory_trailer_matches(bytes, cursor, end)
+    ends
 }
 
 /// Whether the bytes after the declared entries but inside the declared directory are recognised
@@ -747,6 +757,53 @@ mod tests {
         assert_eq!(
             read_part(&bytes, "word/document.xml").unwrap().unwrap(),
             b"x"
+        );
+    }
+
+    #[test]
+    fn an_earlier_complete_eocd_does_not_win_over_the_real_one() {
+        let real = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let real_eocd = real
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let directory = u32::from_le_bytes([
+            real[real_eocd + 16],
+            real[real_eocd + 17],
+            real[real_eocd + 18],
+            real[real_eocd + 19],
+        ]) as usize;
+        // A complete fake directory and EOCD before the real package; ZIP readers take the last
+        // record, so the real record must win even though the fake one fully validates.
+        let mut bytes = real[directory..real_eocd].to_vec();
+        let fake_at = bytes.len();
+        bytes.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&(fake_at as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        let prefix = bytes.len() as u32;
+        let mut local_and_directory = real[..real_eocd].to_vec();
+        let local_offset = u32::from_le_bytes([
+            local_and_directory[directory + 42],
+            local_and_directory[directory + 43],
+            local_and_directory[directory + 44],
+            local_and_directory[directory + 45],
+        ]);
+        local_and_directory[directory + 42..directory + 46]
+            .copy_from_slice(&(local_offset + prefix).to_le_bytes());
+        bytes.extend_from_slice(&local_and_directory);
+        let real_at = bytes.len();
+        let mut record = real[real_eocd..].to_vec();
+        record[16..20].copy_from_slice(&(directory as u32 + prefix).to_le_bytes());
+        bytes.extend_from_slice(&record);
+        assert_eq!(find_eocd(&bytes).unwrap(), real_at);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
         );
     }
 
