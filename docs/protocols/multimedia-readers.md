@@ -390,22 +390,32 @@ proxy; the initial URL is the page the user is viewing and is fetched as given. 
 immediately while the request timeout still ends the worker. The body is decoded by its declared
 charset, its `<meta charset>`, UTF-8, then Windows-1252. A small readability-style extractor
 prefers an `article`/`main`/role=main container, drops navigation, footers, scripts and styles,
-and emits clean text; an unclosed script or style consumes to EOF and is dropped. The inline body
-is [`WEBPAGE_BODY_CHARS`] (64 KiB), links are capped at [`WEBPAGE_LINKS`] with 4 KiB reserved for
-the link section, and viewport text is capped at [`WEBPAGE_VIEWPORT_CHARS`] (2 KiB). Parsing is
-bounded by node, depth and attribute caps, and decoded entities are resolved without a script
-engine; byte slices at the HTML-prologue and entity bounds are clamped to character boundaries.
+and emits clean text; an unclosed script or style consumes to EOF and is dropped, while a void
+element such as `<embed>` is skipped before that rule so it cannot end the page early. The inline
+body is [`WEBPAGE_BODY_CHARS`] (64 KiB), links are capped at [`WEBPAGE_LINKS`] with 4 KiB reserved
+for the link section, and a capped link list is marked `content.truncated` instead of being
+presented as the whole page; viewport text is capped at [`WEBPAGE_VIEWPORT_CHARS`] (2 KiB).
+Parsing is bounded by node, depth and attribute caps, and decoded entities are resolved without a
+script engine; byte slices at the HTML-prologue and entity bounds are clamped to character
+boundaries.
+
+A local `file://` document is checked before opening, and the opened handle is checked again
+(non-blocking on Unix) so a path swapped for a FIFO or device between the two checks is refused
+rather than read without a bound.
 
 Degradation is explicit. An HTTP 401/403/429 is a locator plus a `Downgraded` issue; another
 non-success status is `Failed`. A body that is not HTML is not extracted. A login, captcha or
-anti-bot wall is detected (a password field or challenge marker, or a short page asking to sign in)
-and becomes a locator plus an issue with no content, never an empty success. Tweakie never
-bypasses the wall, uses the user's cookies or drives the user's browser. A `.pdf` URL belongs to
-the PDF reader instead. The reader checks cancellation and the caller's deadline, and declares
-`SideEffect::ReadsUserState`; `probe-cli` registers it without a live provider. The registry keeps
-the locator-only report but still runs the generic accessibility fallback when no specific reader
-produced content, so a login wall, a JS-only page or a failed fetch does not lose the visible
-text the fallback can read.
+anti-bot wall is detected by a wall marker anywhere, or by a password/CAPTCHA field or a sign-in
+phrase only when the page has little text (an ordinary article may embed such a form); it becomes
+a locator plus an issue with no content, never an empty success. The same wall and empty-content
+rules apply to a live snapshot. Tweakie never bypasses the wall, uses the user's cookies or drives
+the user's browser. A `.pdf` URL belongs to the PDF reader instead. The reader checks cancellation
+and the caller's deadline, and declares `SideEffect::ReadsUserState`; `probe-cli` registers it
+without a live provider. The registry keeps the locator-only report but still runs the generic
+accessibility fallback when no specific reader produced content, so a login wall, a JS-only page
+or a failed fetch does not lose the visible text the fallback can read; the block's `---`
+separator is matched as a whole line so a metadata value ending in dashes cannot be mistaken for
+content.
 
 ## 6. Out of scope for the boundary
 

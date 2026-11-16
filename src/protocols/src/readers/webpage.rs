@@ -477,16 +477,21 @@ fn live_report(context: &ReaderContext, snapshot: PageSnapshot) -> ReaderReport 
     }
     let body = clean_text(&snapshot.text);
     let body_chars = visible_chars(&body);
-    let links: Vec<Link> = snapshot
-        .links
-        .iter()
-        .take(WEBPAGE_LINKS)
-        .map(|link| Link {
-            text: clip_chars(link.text.trim(), MAX_LINK_TEXT_CHARS),
-            href: clip_chars(link.href.trim(), MAX_LINK_HREF_CHARS),
-        })
-        .filter(|link| !link.text.is_empty() && !link.href.is_empty())
-        .collect();
+    let viewport_text = snapshot.viewport_text.trim();
+    let mut links = Vec::new();
+    let mut links_seen = 0usize;
+    for link in &snapshot.links {
+        let text = clip_chars(link.text.trim(), MAX_LINK_TEXT_CHARS);
+        let href = clip_chars(link.href.trim(), MAX_LINK_HREF_CHARS);
+        if text.is_empty() || href.is_empty() {
+            continue;
+        }
+        links_seen += 1;
+        if links.len() < WEBPAGE_LINKS {
+            links.push(Link { text, href });
+        }
+    }
+    let links_clipped = links_seen > WEBPAGE_LINKS;
     report = report
         .position("body_chars", body_chars.to_string())
         .position("links", links.len().to_string())
@@ -504,18 +509,45 @@ fn live_report(context: &ReaderContext, snapshot: PageSnapshot) -> ReaderReport 
     {
         report = report.attention("selection", selection);
     }
-    let (content, clipped) = build_content(&body, &links, Some(&snapshot.viewport_text));
+    // A live snapshot is subject to the same wall rule as a fetch: a login, consent or CAPTCHA
+    // page is a locator plus an issue, never a content-bearing success.
+    if looks_like_challenge(&body, body_chars)
+        || (!viewport_text.is_empty() && looks_like_challenge(viewport_text, body_chars))
+    {
+        return report.issue(Issue::new(
+            IssueKind::Downgraded,
+            "the live page looks like a login, consent or anti-bot wall; Tweakie does not read \
+             cookies or browser profiles",
+        ));
+    }
+    if body_chars == 0 && viewport_text.is_empty() && links.is_empty() {
+        return report.issue(Issue::new(
+            IssueKind::Downgraded,
+            "the live page has no readable text; it may need JavaScript or a login",
+        ));
+    }
+    let (content, clipped) = build_content(&body, &links, Some(viewport_text));
     report
         .content_window(content, MAX_INLINE_CONTENT_CHARS)
-        .content_already_truncated(snapshot.truncated || clipped)
+        .content_already_truncated(snapshot.truncated || clipped || links_clipped)
 }
 
 // --- Challenge detection ---------------------------------------------------------------------
 
-/// Markers that only a login or anti-bot wall emits. The soft markers are accepted only when the
-/// page has little text, so an article about login screens is not mistaken for one.
+/// Markers that only a login or anti-bot wall emits.
+///
+/// `HARD` markers are the wall itself and count wherever they appear. `WIDGET` markers (a
+/// password field or a CAPTCHA) are also used by ordinary articles for a comment or newsletter
+/// form, so they count only when the page has little text, as do the `SOFT` phrases. Without
+/// that guard, a readable article with a reCAPTCHA-protected footer form loses its clean text to
+/// a false wall verdict.
 fn looks_like_challenge(html: &str, text_chars: usize) -> bool {
-    const STRONG: &[&str] = &[
+    const HARD: &[&str] = &[
+        "cf-challenge",
+        "checking your browser before accessing",
+        "verify you are human",
+    ];
+    const WIDGET: &[&str] = &[
         "type=\"password\"",
         "type='password'",
         "type=password",
@@ -523,9 +555,6 @@ fn looks_like_challenge(html: &str, text_chars: usize) -> bool {
         "h-captcha",
         "hcaptcha",
         "recaptcha/api",
-        "cf-challenge",
-        "checking your browser before accessing",
-        "verify you are human",
     ];
     const SOFT: &[&str] = &[
         "sign in to continue",
@@ -535,8 +564,10 @@ fn looks_like_challenge(html: &str, text_chars: usize) -> bool {
         "access denied",
     ];
     let lower = html.to_ascii_lowercase();
-    STRONG.iter().any(|marker| lower.contains(marker))
-        || (text_chars < 1_200 && SOFT.iter().any(|marker| lower.contains(marker)))
+    HARD.iter().any(|marker| lower.contains(marker))
+        || (text_chars < 1_200
+            && (WIDGET.iter().any(|marker| lower.contains(marker))
+                || SOFT.iter().any(|marker| lower.contains(marker))))
 }
 
 // --- HTML extraction -------------------------------------------------------------------------
@@ -657,14 +688,14 @@ fn extract_html(html: &str) -> Extracted {
     render(children, &mut sink);
     let text = clean_text(&sink.text);
     let mut links = Vec::new();
-    collect_links(children, &mut links);
+    let links_clipped = collect_links(children, &mut links);
     let title = clean_inline(&decode_entities(&title));
     Extracted {
         title: (!title.is_empty()).then(|| clip_chars(&title, MAX_TITLE_CHARS)),
         text,
         text_chars: sink.chars,
         links,
-        truncated: overflow || sink.truncated,
+        truncated: overflow || sink.truncated || links_clipped,
     }
 }
 
@@ -735,16 +766,23 @@ fn parse_html(html: &str) -> (Vec<Node>, String, bool) {
             }
             continue;
         }
+        // A void element has no closing tag, and `embed` is both void and raw. Skip it before the
+        // raw branch, which consumes to EOF when it finds no close tag; otherwise one `<embed>`
+        // silently discards the rest of the page.
+        if VOID_TAGS.contains(&name.as_str()) {
+            continue;
+        }
         if RAW_TAGS.contains(&name.as_str()) {
             // A script or style consumes to EOF when its close tag is missing, as in HTML; it
             // must not be parsed as page text, and a body cut at the byte cap often ends here.
+            // A self-closing `/` on a non-void raw element is ignored, as in HTML.
             index = match find_close(html, index, &name) {
                 Some(close) => after_tag(html, close),
                 None => html.len(),
             };
             continue;
         }
-        if VOID_TAGS.contains(&name.as_str()) || self_closing {
+        if self_closing {
             continue;
         }
         if nodes >= MAX_HTML_NODES {
@@ -909,10 +947,15 @@ fn text_weight(element: &Element) -> usize {
         .sum()
 }
 
-fn collect_links(nodes: &[Node], out: &mut Vec<Link>) {
-    if out.len() >= WEBPAGE_LINKS {
-        return;
-    }
+/// Collect at most [`WEBPAGE_LINKS`] links. Returns whether more links were dropped, so the
+/// caller can report the truncation instead of presenting a capped list as the whole page.
+fn collect_links(nodes: &[Node], out: &mut Vec<Link>) -> bool {
+    let mut clipped = false;
+    collect_links_into(nodes, out, &mut clipped);
+    clipped
+}
+
+fn collect_links_into(nodes: &[Node], out: &mut Vec<Link>, clipped: &mut bool) {
     for node in nodes {
         if let Node::Element(element) = node {
             if element.is_noise() {
@@ -930,14 +973,18 @@ fn collect_links(nodes: &[Node], out: &mut Vec<Link>) {
                     render(&element.children, &mut sink);
                     let text = clean_inline(&sink.text);
                     if !text.is_empty() {
-                        out.push(Link {
-                            text: clip_chars(&text, MAX_LINK_TEXT_CHARS),
-                            href: clip_chars(href, MAX_LINK_HREF_CHARS),
-                        });
+                        if out.len() < WEBPAGE_LINKS {
+                            out.push(Link {
+                                text: clip_chars(&text, MAX_LINK_TEXT_CHARS),
+                                href: clip_chars(href, MAX_LINK_HREF_CHARS),
+                            });
+                        } else {
+                            *clipped = true;
+                        }
                     }
                 }
             }
-            collect_links(&element.children, out);
+            collect_links_into(&element.children, out, clipped);
         }
     }
 }
@@ -1436,13 +1483,35 @@ mod tests {
     }
 
     #[test]
-    fn a_soft_challenge_marker_only_matters_on_a_short_page() {
+    fn challenge_markers_on_a_long_page_need_the_wall_itself() {
         assert!(looks_like_challenge("<p>Login required</p>", 20));
         assert!(!looks_like_challenge(
             &format!("<p>Login required</p>{}", "article ".repeat(300)),
             2_000
         ));
-        assert!(looks_like_challenge("<input type=\"password\">", 5_000));
+        // A comment or newsletter form with a password or CAPTCHA field is common on ordinary
+        // articles; it only counts as a wall when the page itself has little text.
+        assert!(!looks_like_challenge("<input type=\"password\">", 5_000));
+        assert!(looks_like_challenge("<input type=\"password\">", 40));
+        assert!(looks_like_challenge("<div class=\"cf-challenge\">", 5_000));
+    }
+
+    #[test]
+    fn a_void_embed_does_not_end_the_page() {
+        let extracted =
+            extract_html("<article><p>before</p><embed src=\"movie\"><p>after</p></article>");
+        assert!(extracted.text.contains("before"), "{:?}", extracted.text);
+        assert!(extracted.text.contains("after"), "{:?}", extracted.text);
+    }
+
+    #[test]
+    fn a_link_cap_is_reported_as_truncation() {
+        let anchors: String = (0..25)
+            .map(|index| format!("<a href=\"https://example.test/{index}\">link {index}</a>"))
+            .collect();
+        let extracted = extract_html(&format!("<article>{anchors}</article>"));
+        assert_eq!(extracted.links.len(), WEBPAGE_LINKS);
+        assert!(extracted.truncated);
     }
 
     #[test]
@@ -1473,6 +1542,74 @@ mod tests {
         let _ = extract_html("<article><p>open <b>unclosed <a href='x'>link</article></p>");
         let extracted = extract_html("<body><p>text");
         assert!(extracted.text.contains("text"), "{:?}", extracted.text);
+    }
+
+    fn live_snapshot(
+        text: &str,
+        viewport_text: &str,
+        links: Vec<crate::cdp::PageLink>,
+    ) -> PageSnapshot {
+        PageSnapshot {
+            url: "https://example.test/private".into(),
+            title: "Sign in".into(),
+            selection: None,
+            scroll_pct: 0.0,
+            viewport: Viewport {
+                width: 1280.0,
+                height: 720.0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+            },
+            text: text.into(),
+            viewport_text: viewport_text.into(),
+            text_chars: visible_chars(text),
+            truncated: false,
+            links,
+        }
+    }
+
+    #[test]
+    fn a_live_wall_is_a_locator_plus_an_issue() {
+        let reader = WebPageReader::with_live_page(Arc::new(FixedSnapshot(Some(live_snapshot(
+            "Sign in to continue",
+            "",
+            Vec::new(),
+        )))));
+        let text = text_of(&read(&reader, &context("https://example.test/private")));
+        assert!(text.contains("https://example.test/private"), "{text}");
+        assert!(text.contains("anti-bot wall"), "{text}");
+        assert!(!text.contains("Sign in to continue"), "{text}");
+        assert!(text.contains("content.chars: 0"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_live_snapshot_is_not_an_empty_success() {
+        let reader = WebPageReader::with_live_page(Arc::new(FixedSnapshot(Some(live_snapshot(
+            "",
+            "",
+            Vec::new(),
+        )))));
+        let text = text_of(&read(&reader, &context("https://example.test/empty")));
+        assert!(text.contains("no readable text"), "{text}");
+        assert!(text.contains("content.chars: 0"), "{text}");
+    }
+
+    #[test]
+    fn a_live_link_cap_is_reported_as_truncation() {
+        let links = (0..25)
+            .map(|index| crate::cdp::PageLink {
+                text: format!("link-{index}"),
+                href: format!("https://example.test/{index}"),
+            })
+            .collect();
+        let reader = WebPageReader::with_live_page(Arc::new(FixedSnapshot(Some(live_snapshot(
+            "body text",
+            "",
+            links,
+        )))));
+        let text = text_of(&read(&reader, &context("https://example.test/article")));
+        assert!(text.contains("position.links: 20"), "{text}");
+        assert!(text.contains("content.truncated: true"), "{text}");
     }
 
     #[test]

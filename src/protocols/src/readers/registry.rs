@@ -32,11 +32,17 @@ pub struct ReaderFailure {
 }
 
 /// Whether an evidence item carries a non-empty content window below the reader block's `---`.
+///
+/// The separator is a whole line. A metadata value such as `position.title: Notes ---` must not
+/// be mistaken for it: metadata lines are `field: value` one-liners, so only a bare `---` line
+/// opens the content window.
 fn has_content(evidence: &Evidence) -> bool {
     match &evidence.content {
-        EvidenceContent::Text(text) => text
-            .split_once("---\n")
-            .is_some_and(|(_, content)| !content.trim().is_empty()),
+        EvidenceContent::Text(text) => {
+            let mut lines = text.lines().skip_while(|line| line.trim_end() != "---");
+            lines.next();
+            lines.any(|line| !line.trim().is_empty())
+        }
         _ => false,
     }
 }
@@ -783,6 +789,24 @@ mod tests {
             other => panic!("expected text evidence, got {other:?}"),
         };
         assert!(fallback_text.contains("body"), "{fallback_text}");
+    }
+
+    #[test]
+    fn a_metadata_value_ending_in_dashes_is_not_a_content_window() {
+        let report = ReaderReport::new(
+            ReaderKind::WebPage,
+            crate::readers::report::ReaderLocator::url("https://example.test/private"),
+        )
+        .position("title", "Notes ---")
+        .issue(Issue::new(
+            IssueKind::Downgraded,
+            "the page needs a login; no content was read",
+        ));
+        let evidence = report.into_evidence(
+            EvidenceHandle("reader-0-webpage_reader".into()),
+            Duration::ZERO,
+        );
+        assert!(!has_content(&evidence));
     }
 
     #[test]

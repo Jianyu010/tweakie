@@ -17,7 +17,13 @@
   mid-character), an unclosed script/style is dropped to EOF, redirects to loopback/private/
   link-local/single-label hosts are stopped, the blocking `send()` runs on a worker polled
   against `Cancel`, and a locator-only specific report no longer suppresses the generic
-  accessibility fallback. Hermetic tests cover article extraction, login walls, refused and
+  accessibility fallback. Second review round: a void `<embed>` is skipped before the raw-tag
+  rule so it cannot discard the rest of the page, password/CAPTCHA markers count only on a page
+  with little text (a wall marker still counts anywhere), the live snapshot path applies the
+  same wall and empty-content rules, a capped link list is flagged as truncated, the fallback's
+  content check matches the `---` separator as a whole line, and a local file is opened
+  non-blocking on Unix with the handle re-checked before an unbounded read. Hermetic tests cover
+  article extraction, login walls, refused and
   non-HTML responses, fetch failure, local files, live snapshots and caps, fallback, cancellation
   (including in-flight), redirect refusal, entity decoding, malformed HTML and the untrusted
   registry evidence. No live web evidence is claimed, and the capability manifest keeps its

@@ -170,12 +170,27 @@ pub fn read_local(path: &Path, cancel: &Cancel) -> Result<FetchedPage, Issue> {
             "the HTML locator is not a regular file; it was not opened",
         ));
     }
-    let file = File::open(path).map_err(|error| {
+    let file = open_local(path).map_err(|error| {
         Issue::new(
             IssueKind::Failed,
             format!("the HTML file could not be opened: {error}"),
         )
     })?;
+    // The path can change type between the metadata check and the open. The opened handle is
+    // checked again, so a FIFO or device swapped in is refused instead of being read unbounded.
+    let held = file.metadata().map_err(|error| {
+        Issue::new(
+            IssueKind::Failed,
+            format!("the HTML file could not be inspected after opening: {error}"),
+        )
+    })?;
+    if !held.file_type().is_file() {
+        return Err(Issue::new(
+            IssueKind::Unsupported,
+            "the HTML locator changed while it was being opened, so it is not a regular file; \
+             it was not read",
+        ));
+    }
     let (body, truncated) = read_capped(file, cancel)?;
     Ok(FetchedPage {
         status: 200,
@@ -183,6 +198,31 @@ pub fn read_local(path: &Path, cancel: &Cancel) -> Result<FetchedPage, Issue> {
         body,
         truncated,
     })
+}
+
+/// Open a local file for reading. On Unix the open is non-blocking so a FIFO swapped in after
+/// the pre-open type check returns immediately instead of waiting for a writer; the handle
+/// metadata check then refuses it. `O_NONBLOCK` does not change reads from a regular file, the
+/// only kind that is ever read.
+#[cfg(unix)]
+fn open_local(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    /// `O_NONBLOCK` on the Unix targets Tweakie builds for.
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: i32 = 0x0004;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_local(path: &Path) -> std::io::Result<File> {
+    File::open(path)
 }
 
 /// Decode a body with the declared charset, a `<meta charset>` fallback, UTF-8, then
@@ -425,6 +465,21 @@ mod tests {
         let issue = read_local(&directory, &Cancel::default()).expect_err("not a file");
         assert_eq!(issue.kind, IssueKind::Unsupported);
         let _ = std::fs::remove_dir(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_fifo_does_not_block() {
+        let path = scratch_dir().join(format!("tweakie-web-{}-fifo.html", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let issue = read_local(&path, &Cancel::default()).expect_err("a FIFO is not a file");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(issue.kind, IssueKind::Unsupported);
     }
 
     #[test]
