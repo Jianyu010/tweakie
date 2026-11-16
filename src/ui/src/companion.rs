@@ -9,8 +9,8 @@
 //! suppression live here as deterministic, off-screen-testable functions (Invariant 1).
 
 use ambient_rt::api::{
-    AnalysisResult, AttentionWorkingSet, BehaviorEngine, GeometrySnapshot, InteractionKind,
-    PresentationArbiter, WindowFrame,
+    AnalysisResult, AttentionWorkingSet, BehaviorEngine, GeometrySnapshot, HighlightRequest,
+    InteractionKind, PresentationArbiter, WindowFrame,
 };
 use contracts::{DockEdge, OutputGrade, PresentationCommand, ScreenRect};
 use driver::Rect;
@@ -54,10 +54,63 @@ pub enum BubbleAction {
     Expand,
 }
 
+/// Optional read-only highlight payload submitted to [`CompanionCoordinator::submit_analysis`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionHighlightInput {
+    pub target: ScreenRect,
+    pub label: Option<String>,
+    pub ttl_ms: Option<u64>,
+}
+
+/// Analysis payload accepted from UI/runtime callers to drive `PresentationArbiter` surfaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionAnalysisInput {
+    pub scene: Option<String>,
+    pub grade: OutputGrade,
+    pub text: Option<String>,
+    pub persona: Option<String>,
+    pub animation: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub ttl_ms: Option<u64>,
+    pub highlight: Option<CompanionHighlightInput>,
+    pub escalation: Option<OutputGrade>,
+}
+
+impl CompanionAnalysisInput {
+    /// Converts the IPC/runtime input into an [`AnalysisResult`] and optional [`OutputGrade`] escalation.
+    pub fn into_analysis(self, default_scene: &str) -> (AnalysisResult, Option<OutputGrade>) {
+        let scene = self
+            .scene
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_scene);
+        let mut result = AnalysisResult::of(scene, self.grade);
+        result.text = self.text;
+        result.persona = self.persona;
+        result.animation = self.animation;
+        if let Some(ms) = self.duration_ms {
+            result.duration_ms = ms;
+        }
+        if let Some(ms) = self.ttl_ms {
+            result.ttl_ms = ms;
+        }
+        result.highlight = self.highlight.map(|h| HighlightRequest {
+            target: h.target,
+            label: h.label,
+            ttl_ms: h.ttl_ms.unwrap_or(result.ttl_ms),
+        });
+        (result, self.escalation)
+    }
+}
+
 /// Snapshot sent to `avatar.html` on state changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AvatarView {
+    pub enabled: bool,
     pub animation: String,
     pub dock: Option<DockEdge>,
     pub snoozed: bool,
@@ -70,6 +123,7 @@ pub struct AvatarView {
 impl Default for AvatarView {
     fn default() -> Self {
         Self {
+            enabled: true,
             animation: "idle".into(),
             dock: None,
             snoozed: false,
@@ -317,6 +371,8 @@ pub struct CompanionCoordinator {
     animation_until_ms: Option<u64>,
     idle_since_ms: u64,
     last_focused_scene: Option<String>,
+    last_windows: Vec<WindowFrame>,
+    highlight_anchor: Option<(String, ScreenRect, ScreenRect)>,
     bubble: Option<ActiveBubble>,
     highlight: Option<ActiveHighlightView>,
     snoozed_until_ms: Option<u64>,
@@ -340,10 +396,15 @@ impl CompanionCoordinator {
             engine: BehaviorEngine::new(initial_origin, AVATAR_SIZE, DebounceRules::default()),
             arbiter: PresentationArbiter::new(PersonaRules::default()),
             working_set: AttentionWorkingSet::default(),
-            avatar_view: AvatarView::default(),
+            avatar_view: AvatarView {
+                enabled,
+                ..AvatarView::default()
+            },
             animation_until_ms: None,
             idle_since_ms: 0,
             last_focused_scene: None,
+            last_windows: Vec::new(),
+            highlight_anchor: None,
             bubble: None,
             highlight: None,
             snoozed_until_ms: None,
@@ -355,11 +416,29 @@ impl CompanionCoordinator {
         self.enabled
     }
 
+    pub fn active_scene(&self) -> String {
+        self.last_focused_scene
+            .clone()
+            .unwrap_or_else(|| "companion".into())
+    }
+
+    pub fn set_display(&mut self, display: ScreenRect) {
+        if display.width > 0.0 && display.height > 0.0 {
+            self.last_display = display;
+        }
+    }
+
+    pub fn dismiss_chatbox(&mut self) {
+        let _ = self.arbiter.dismiss_chatbox();
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        self.avatar_view.enabled = enabled;
         if !enabled {
             self.bubble = None;
             self.highlight = None;
+            self.highlight_anchor = None;
             self.animation_until_ms = None;
             self.avatar_view.animation = "idle".into();
             self.avatar_view.speed = 0;
@@ -370,6 +449,7 @@ impl CompanionCoordinator {
     pub fn dismiss_transient(&mut self) {
         self.bubble = None;
         self.highlight = None;
+        self.highlight_anchor = None;
     }
 
     pub fn is_snoozed(&self, now_ms: u64) -> bool {
@@ -572,6 +652,17 @@ impl CompanionCoordinator {
         }
 
         // 3. Build GeometrySnapshot with focused window and co-planar working-set obstacles.
+        self.last_windows = z_windows.to_vec();
+        let resolved_tracked = tracked_highlight.or_else(|| {
+            let (scene, orig_win, orig_target) = self.highlight_anchor.as_ref()?;
+            let w = z_windows.iter().find(|w| w.app == *scene)?;
+            Some(ScreenRect {
+                x: orig_target.x + (w.rect.x - orig_win.x),
+                y: orig_target.y + (w.rect.y - orig_win.y),
+                width: orig_target.width,
+                height: orig_target.height,
+            })
+        });
         let geo = GeometrySnapshot {
             cursor,
             display,
@@ -584,7 +675,7 @@ impl CompanionCoordinator {
 
         // 4. Run BehaviorEngine and PresentationArbiter upkeep.
         cmds.extend(self.engine.tick(now_ms, &geo));
-        cmds.extend(self.arbiter.tick(now_ms, tracked_highlight).commands);
+        cmds.extend(self.arbiter.tick(now_ms, resolved_tracked).commands);
 
         let step = self.apply_commands_from(now_ms, prev_avatar, cmds);
         // When no transient animation is active, let the cat naturally transition between sitting,
@@ -615,8 +706,26 @@ impl CompanionCoordinator {
         if self.is_snoozed(now_ms) && escalation.is_none() && result.grade == OutputGrade::Bubble {
             result.grade = OutputGrade::Animation;
         }
+        if self.last_focused_scene.is_none() || escalation == Some(OutputGrade::RaisedChatbox) {
+            self.last_focused_scene = Some(result.scene.clone());
+            let _ = self.arbiter.scene_changed(&result.scene);
+        }
+        let submitted_scene = result.scene.clone();
+        let submitted_hl = result.highlight.as_ref().map(|h| h.target);
         let prev_avatar = self.engine.avatar();
         let out = self.arbiter.submit(now_ms, result, escalation);
+        if out
+            .commands
+            .iter()
+            .any(|c| matches!(c, PresentationCommand::ShowHighlight(_)))
+            && let Some(target) = submitted_hl
+        {
+            self.highlight_anchor = self
+                .last_windows
+                .iter()
+                .find(|w| w.app == submitted_scene)
+                .map(|w| (submitted_scene, w.rect, target));
+        }
         self.apply_commands_from(now_ms, prev_avatar, out.commands)
     }
 
@@ -628,6 +737,7 @@ impl CompanionCoordinator {
         match action {
             BubbleAction::Dismiss => {
                 self.highlight = None;
+                self.highlight_anchor = None;
                 None
             }
             BubbleAction::Snooze => {
@@ -637,10 +747,12 @@ impl CompanionCoordinator {
                     self.avatar_view.animation = "napping".into();
                 }
                 self.highlight = None;
+                self.highlight_anchor = None;
                 None
             }
             BubbleAction::Expand => {
                 self.highlight = None;
+                self.highlight_anchor = None;
                 taken.map(|b| b.text)
             }
         }
@@ -712,10 +824,12 @@ impl CompanionCoordinator {
                 }
                 PresentationCommand::ClearHighlight => {
                     self.highlight = None;
+                    self.highlight_anchor = None;
                 }
                 PresentationCommand::RaiseChatbox(r) => {
                     self.bubble = None;
                     self.highlight = None;
+                    self.highlight_anchor = None;
                     raise_chatbox = Some(r.question);
                 }
                 PresentationCommand::DismissChatbox => {
@@ -1134,5 +1248,84 @@ mod tests {
         assert!(!is_cursor_over_avatar_body((170.0, 202.0), avatar));
         assert!(!is_cursor_over_avatar_body((102.0, 270.0), avatar));
         assert!(!is_cursor_over_avatar_body((170.0, 270.0), avatar));
+    }
+
+    #[test]
+    fn avatar_view_reports_initial_and_toggled_enabled_state() {
+        let mut coord = CompanionCoordinator::new(false);
+        assert!(!coord.avatar_view().enabled);
+        coord.set_enabled(true);
+        assert!(coord.avatar_view().enabled);
+        coord.set_enabled(false);
+        assert!(!coord.avatar_view().enabled);
+    }
+
+    #[test]
+    fn tracked_highlight_follows_window_movement_across_ticks() {
+        let mut coord = CompanionCoordinator::new(true);
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let windows_t0 = vec![WindowFrame {
+            rect: rect(100.0, 100.0, 800.0, 600.0),
+            app: "IDE".into(),
+        }];
+        coord.tick(
+            1_000,
+            display,
+            (200.0, 200.0),
+            &windows_t0,
+            Some("IDE"),
+            None,
+        );
+
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Check highlight".into());
+        res.highlight = Some(HighlightRequest {
+            target: rect(200.0, 250.0, 180.0, 28.0),
+            label: None,
+            ttl_ms: 5_000,
+        });
+        let step0 = coord.submit_analysis(1_000, res, None);
+        let initial_hl = step0.highlight_rect.expect("highlight rect");
+
+        // Move the IDE window by (+45, +30) without passing an explicit tracked_highlight.
+        let windows_t1 = vec![WindowFrame {
+            rect: rect(145.0, 130.0, 800.0, 600.0),
+            app: "IDE".into(),
+        }];
+        let step1 = coord.tick(
+            1_500,
+            display,
+            (200.0, 200.0),
+            &windows_t1,
+            Some("IDE"),
+            None,
+        );
+        let moved_hl = step1.highlight_rect.expect("moved highlight rect");
+        assert!((moved_hl.x - (initial_hl.x + 45.0)).abs() < 1e-6);
+        assert!((moved_hl.y - (initial_hl.y + 30.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn analysis_input_converts_and_escalates_to_raised_chatbox() {
+        let mut coord = CompanionCoordinator::new(true);
+        let input = CompanionAnalysisInput {
+            scene: None,
+            grade: OutputGrade::Bubble,
+            text: Some("Explain this warning".into()),
+            persona: None,
+            animation: Some("curious".into()),
+            duration_ms: Some(500),
+            ttl_ms: Some(4_000),
+            highlight: None,
+            escalation: Some(OutputGrade::RaisedChatbox),
+        };
+        let default_scene = coord.active_scene();
+        let (result, escalation) = input.into_analysis(&default_scene);
+        let step = coord.submit_analysis(2_000, result, escalation);
+        assert_eq!(
+            step.raise_chatbox,
+            Some(Some("Explain this warning".to_string()))
+        );
+        coord.dismiss_chatbox();
     }
 }

@@ -3,15 +3,17 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use ambient_rt::api::{Cancel, HuntInput, Lane, PanelState, fallback, hunt};
-use contracts::{Issue, IssueKind};
+use ambient_rt::api::{AnalysisResult, Cancel, HuntInput, Lane, PanelState, fallback, hunt};
+use contracts::{Issue, IssueKind, OutputGrade};
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 
-use crate::companion::{AvatarView, BubbleAction, BubbleView, HighlightView};
+use crate::companion::{
+    AvatarView, BubbleAction, BubbleView, CompanionAnalysisInput, HighlightView,
+};
 use crate::settings::{
     AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, looks_like_path,
     normalize_path_id,
@@ -272,6 +274,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             }
             emit_panel(&handle);
             log_smoke(&state);
+            crate::notify_companion_turn_finished(&handle, &conversation);
         }
         drop(change);
     });
@@ -688,11 +691,28 @@ pub fn companion_avatar_click(app: AppHandle) {
 #[tauri::command]
 pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: BubbleAction) {
     let now = crate::now_ms();
-    let expanded_text = lock(&state.companion).handle_bubble_action(now, action);
+    let (expanded_text, scene) = {
+        let mut companion = lock(&state.companion);
+        let expanded = companion.handle_bubble_action(now, action);
+        (expanded, companion.active_scene())
+    };
     crate::sync_companion_overlays(&app);
     if let Some(text) = expanded_text {
-        crate::ask_with_prefill(app, Some(text));
+        let mut result = AnalysisResult::of(&scene, OutputGrade::RaisedChatbox);
+        result.text = Some(text);
+        crate::submit_companion_analysis(&app, result, Some(OutputGrade::RaisedChatbox));
     }
+}
+
+#[tauri::command]
+pub fn companion_submit_analysis(
+    app: AppHandle,
+    state: State<'_, App>,
+    input: CompanionAnalysisInput,
+) {
+    let default_scene = lock(&state.companion).active_scene();
+    let (result, escalation) = input.into_analysis(&default_scene);
+    crate::submit_companion_analysis(&app, result, escalation);
 }
 
 /// One row of the Settings app picker (#164).

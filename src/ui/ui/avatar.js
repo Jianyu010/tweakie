@@ -12,6 +12,7 @@ const { listen } = TAURI.event;
 
 /**
  * @typedef {{
+ *   enabled?: boolean,
  *   animation: string,
  *   dock: string | null,
  *   snoozed: boolean,
@@ -99,6 +100,10 @@ function damp(current, target, lambda, dt) {
 
 /** @param {AvatarView} state */
 function renderState(state) {
+  if (typeof state.enabled === "boolean") {
+    companionEnabled = state.enabled;
+    syncLoopState();
+  }
   const prevAnim = serverAnim;
   serverAnim = state.animation || "idle";
   serverSnoozed = Boolean(state.snoozed);
@@ -1178,7 +1183,7 @@ function drawCatFrame(tSec) {
 // macOS WKWebView never throttles the cat's animations on a non-activating window, while
 // pausing cleanly (0 GPU/CPU cost) when hidden or disabled.
 let lastFrameMs = performance.now();
-let companionEnabled = true;
+let companionEnabled = false;
 /** @type {number | null} */
 let timerId = null;
 /** @type {number | null} */

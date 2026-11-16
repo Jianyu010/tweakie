@@ -25,6 +25,7 @@ tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-ap
 
 [target.'cfg(target_os = "macos")'.dependencies]
 driver-macos.workspace = true
+objc2 = "0.6"
 objc2-app-kit = "0.3"
 window-vibrancy = "0.6"
 

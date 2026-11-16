@@ -4719,6 +4719,7 @@ dependencies = [
  "driver-windows",
  "media-manager",
  "model-call",
+ "objc2",
  "objc2-app-kit",
  "protocols",
  "recorder",

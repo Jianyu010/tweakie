@@ -15,12 +15,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    Cancel, InteractionKind, PanelState, PostTail, Session, Tails, WindowFrame, attach_attention,
-    system_proxy,
+    AnalysisResult, Cancel, InteractionKind, PanelState, PostTail, Session, Tails, WindowFrame,
+    attach_attention, system_proxy,
 };
-use contracts::{AttentionTail, ScreenRect};
+use contracts::{AttentionTail, OutputGrade, ScreenRect};
 use driver::{DriverError, HotKeyId, InputEvent, OsDriver};
-use media_manager::api::{ConversationStore, EvidenceCache, MediaManager};
+use media_manager::api::{Conversation, ConversationStore, EvidenceCache, MediaManager};
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
 use recorder::api::Recorder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -578,8 +578,77 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
     let _ = panel.set_focus();
 }
 
-/// Configures a companion overlay window so mouse clicks and `show()` never steal keyboard
-/// focus, interrupt IME composition, or activate Tweakie ahead of pre-UI context capture.
+/// Registers a zero-ivar Objective-C subclass of `base_cls` named `name` that refuses key/main
+/// window status and prevents AppKit activation on mouse clicks.
+#[cfg(target_os = "macos")]
+fn register_non_activating_subclass(
+    name: &std::ffi::CStr,
+    base_cls: &objc2::runtime::AnyClass,
+) -> &'static objc2::runtime::AnyClass {
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+    use objc2::sel;
+
+    extern "C-unwind" fn return_no(_this: &AnyObject, _sel: Sel) -> Bool {
+        Bool::NO
+    }
+    extern "C-unwind" fn return_yes(_this: &AnyObject, _sel: Sel) -> Bool {
+        Bool::YES
+    }
+
+    if let Some(existing) = AnyClass::get(name) {
+        return existing;
+    }
+    let mut builder =
+        ClassBuilder::new(name, base_cls).expect("register non-activating NSWindow subclass");
+    // SAFETY: `canBecomeKeyWindow`, `canBecomeMainWindow`, and `_preventsActivation`
+    // accept `(id, SEL)` and return Objective-C `BOOL`.
+    unsafe {
+        builder.add_method(
+            sel!(canBecomeKeyWindow),
+            return_no as extern "C-unwind" fn(_, _) -> _,
+        );
+        builder.add_method(
+            sel!(canBecomeMainWindow),
+            return_no as extern "C-unwind" fn(_, _) -> _,
+        );
+        builder.add_method(
+            sel!(_preventsActivation),
+            return_yes as extern "C-unwind" fn(_, _) -> _,
+        );
+    }
+    builder.register()
+}
+
+/// Dynamically subclasses Tauri's `NSWindow` once on macOS so `canBecomeKeyWindow` and
+/// `canBecomeMainWindow` return `NO` (and `_preventsActivation` returns `YES`), guaranteeing
+/// clicks on `avatar`/`bubble` never activate Tweakie ahead of pre-UI freeze capture.
+#[cfg(target_os = "macos")]
+fn install_non_activating_panel_class(ns_win: &objc2_app_kit::NSWindow) {
+    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol};
+    use objc2::{msg_send, sel};
+
+    static NON_ACTIVATING_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    // SAFETY: `NSWindow` is an Objective-C object whose layout matches `AnyObject`.
+    let obj: &AnyObject = unsafe { &*(std::ptr::from_ref(ns_win).cast::<AnyObject>()) };
+    let base_cls = obj.class();
+    let sub_cls = *NON_ACTIVATING_CLASS
+        .get_or_init(|| register_non_activating_subclass(c"TweakieNonActivatingWindow", base_cls));
+    if obj.class() != sub_cls && sub_cls.superclass() == Some(base_cls) {
+        // SAFETY: `sub_cls` is a zero-ivar subclass of `base_cls` (identical instance size)
+        // and runs on the main thread during initial window setup before `show()`.
+        unsafe {
+            let _ = AnyObject::set_class(obj, sub_cls);
+        }
+    }
+    if ns_win.respondsToSelector(sel!(_setPreventsActivation:)) {
+        // SAFETY: guarded by `respondsToSelector:`; takes one `BOOL` argument and returns `void`.
+        let _: () = unsafe { msg_send![ns_win, _setPreventsActivation: Bool::YES] };
+    }
+}
+
+/// Configures a companion overlay window on the main thread during initial build so mouse clicks
+/// and `show()` never steal keyboard focus, interrupt IME composition, or activate Tweakie ahead
+/// of pre-UI context capture.
 fn make_non_activating(window: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     if let Ok(ptr) = window.ns_window() {
@@ -588,6 +657,7 @@ fn make_non_activating(window: &WebviewWindow) {
         };
         // SAFETY: `ns_window()` returns a valid `NSWindow` pointer owned by Tauri on the main thread.
         let ns_win: &NSWindow = unsafe { &*(ptr.cast::<NSWindow>()) };
+        install_non_activating_panel_class(ns_win);
         let mask = ns_win.styleMask() | NSWindowStyleMask::NonactivatingPanel;
         ns_win.setStyleMask(mask);
         ns_win.setHidesOnDeactivate(false);
@@ -603,17 +673,27 @@ fn make_non_activating(window: &WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST,
+            GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         };
         let hwnd = HWND(hwnd.0);
         // SAFETY: `hwnd` is a live window handle owned by Tauri; setting non-activating extended
-        // styles is documented for `GWL_EXSTYLE`.
+        // styles and flushing them via `SetWindowPos(SWP_FRAMECHANGED)` is standard Win32 usage.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let desired = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
             if (ex & desired) != desired {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | desired);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
         }
     }
@@ -786,7 +866,6 @@ fn apply_companion_step(
         let _ = avatar.set_ignore_cursor_events(!interactive);
         if !avatar.is_visible().unwrap_or(false) {
             let _ = avatar.show();
-            make_non_activating(&avatar);
         }
         let _ = app.emit_to(AVATAR, "avatar-state", &step.avatar_view);
     }
@@ -799,7 +878,6 @@ fn apply_companion_step(
                 let _ = app.emit_to(BUBBLE, "bubble-state", &step.bubble_view);
                 if !bubble.is_visible().unwrap_or(false) {
                     let _ = bubble.show();
-                    make_non_activating(&bubble);
                 }
             }
         }
@@ -821,7 +899,6 @@ fn apply_companion_step(
                 let _ = app.emit_to(HIGHLIGHT, "highlight-state", &step.highlight_view);
                 if !hl.is_visible().unwrap_or(false) {
                     let _ = hl.show();
-                    make_non_activating(&hl);
                 }
             }
         }
@@ -840,6 +917,78 @@ fn apply_companion_step(
     if step.dismiss_chatbox {
         hide_panel(app);
     }
+}
+
+pub fn submit_companion_analysis(
+    app: &AppHandle,
+    result: AnalysisResult,
+    escalation: Option<OutputGrade>,
+) {
+    let state = app.state::<App>();
+    let monitors = get_available_monitors(app);
+    let cursor_info = global_cursor_and_monitor(app, state.driver.as_ref(), &monitors);
+    let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
+    let active_monitor = cursor_info
+        .and_then(|(_, idx, _)| idx.and_then(|i| monitors.get(i).copied()))
+        .or_else(|| monitors.first().copied());
+    let used_physical = cursor_info.is_some_and(|(_, _, phys)| phys);
+    let step = {
+        let mut companion = lock(&state.companion);
+        if let Some(m) = active_monitor {
+            companion.set_display(m.work_rect);
+        }
+        companion.submit_analysis(now_ms(), result, escalation)
+    };
+    apply_companion_step(
+        app,
+        &step,
+        false,
+        cursor_logical,
+        active_monitor.as_ref(),
+        used_physical,
+    );
+}
+
+pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversation) {
+    let state = app.state::<App>();
+    let (enabled, scene) = {
+        let c = lock(&state.companion);
+        (c.is_enabled(), c.active_scene())
+    };
+    if !enabled {
+        return;
+    }
+    let panel_visible = app
+        .get_webview_window(PANEL)
+        .and_then(|p| p.is_visible().ok())
+        .unwrap_or(false);
+    if panel_visible {
+        let mut result = AnalysisResult::of(&scene, OutputGrade::Animation);
+        result.animation = Some("nod".into());
+        result.duration_ms = 900;
+        submit_companion_analysis(app, result, None);
+        return;
+    }
+    let Some(summary) = conversation
+        .turns
+        .last()
+        .and_then(|t| t.answer.lines().map(str::trim).find(|l| !l.is_empty()))
+        .map(|line| {
+            let mut s: String = line.chars().take(140).collect();
+            if line.chars().count() > 140 {
+                s.push('…');
+            }
+            s
+        })
+    else {
+        return;
+    };
+    let mut result = AnalysisResult::of(&scene, OutputGrade::Bubble);
+    result.text = Some(summary);
+    result.animation = Some("curious".into());
+    result.duration_ms = 1_200;
+    result.ttl_ms = 8_000;
+    submit_companion_analysis(app, result, None);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -937,7 +1086,8 @@ fn should_emit_avatar_view(prev: Option<&AvatarView>, next: &AvatarView) -> bool
     let Some(prev) = prev else {
         return true;
     };
-    prev.animation != next.animation
+    prev.enabled != next.enabled
+        || prev.animation != next.animation
         || prev.dock != next.dock
         || prev.snoozed != next.snoozed
         || prev.facing != next.facing
@@ -1172,6 +1322,7 @@ pub fn hide_panel(app: &AppHandle) {
     state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
+    lock(&state.companion).dismiss_chatbox();
     if let Some(panel) = app.get_webview_window(PANEL) {
         let _ = panel.hide();
     }
@@ -1368,6 +1519,7 @@ fn main() {
             commands::highlight_state,
             commands::companion_avatar_click,
             commands::companion_bubble_action,
+            commands::companion_submit_analysis,
             commands::set_allowed_apps,
             commands::running_apps,
             commands::request_permission,
@@ -1432,11 +1584,13 @@ fn main() {
             if let Some(note) = state.register_hotkey(handle) {
                 eprintln!("tweakie: {note}");
             }
-            // Create the panel and companion windows up front so showing them is immediate.
+            // Create the panel and companion windows up front on the main thread so showing them
+            // is immediate and non-activating styles apply before any `show()`.
             panel_window(handle)?;
-            let _ = avatar_window(handle);
-            let _ = bubble_window(handle);
-            let _ = highlight_window(handle);
+            avatar_window(handle)?;
+            bubble_window(handle)?;
+            highlight_window(handle)?;
+            let _ = handle.emit("companion-changed", companion_enabled);
             start_companion_loop(handle.clone());
 
             // Step 1 of the experience: connect an agent.
@@ -1489,5 +1643,17 @@ mod tests {
         assert!(inside_rect((359.9, 169.9), origin, size));
         assert!(!inside_rect((-100.1, 50.0), origin, size));
         assert!(!inside_rect((-100.0, 170.0), origin, size));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn non_activating_subclass_registers_with_valid_method_encodings() {
+        use objc2::ClassType;
+        use objc2_app_kit::NSWindow;
+
+        let base = NSWindow::class();
+        let sub = super::register_non_activating_subclass(c"TweakieNonActivatingWindowTest", base);
+        assert_eq!(sub.superclass(), Some(base));
+        assert_eq!(sub.instance_size(), base.instance_size());
     }
 }
