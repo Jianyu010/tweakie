@@ -1412,6 +1412,10 @@ fn start_companion_loop(app: AppHandle) {
         // The current walk leg in physical pixels plus the global logical endpoints it maps:
         // interpolating there keeps a cross-display walk continuous on mixed-DPI desktops.
         let mut walk_leg: Option<WalkLeg> = None;
+        // The motion controller's own last frame position. A rebuilt leg projects from this
+        // point, so the first frame after a retarget maps to `WalkLeg::start` (the drawn spot)
+        // instead of snapping to one end of the new leg.
+        let mut frame_pos: Option<(f64, f64)> = None;
         let mut last_target: Option<(f64, f64)> = None;
         let mut chatbox_was_open = false;
 
@@ -1581,19 +1585,21 @@ fn start_companion_loop(app: AppHandle) {
                         from: next_target,
                         to: next_target,
                     });
+                    frame_pos = Some(next_target);
                 } else if !same_target {
                     // A new leg: interpolate from where the cat is drawn, on the display it is
-                    // drawn on, to the new destination on the active display.
+                    // drawn on, to the new destination on the active display. Its parameter
+                    // space starts at the controller's own last frame position, so the first
+                    // frame after the retarget projects to `start` rather than outside the leg.
                     let from_monitor = frame_monitor
                         .or_else(|| {
                             monitor_holding(&monitors, *lock(&state.displayed_monitor), drawn)
                         })
                         .unwrap_or(active_monitor);
-                    let start_logical = (drawn.x, drawn.y);
                     walk_leg = Some(WalkLeg {
-                        start: physical_point(&from_monitor, start_logical.0, start_logical.1),
+                        start: physical_point(&from_monitor, drawn.x, drawn.y),
                         end: physical_point(&active_monitor, next_target.0, next_target.1),
-                        from: start_logical,
+                        from: frame_pos.unwrap_or(next_target),
                         to: next_target,
                     });
                 }
@@ -1620,6 +1626,7 @@ fn start_companion_loop(app: AppHandle) {
             }
 
             if let Some(frame) = motion.step(dt_ms) {
+                frame_pos = Some(frame.pos);
                 let mut drawn = frame.pos;
                 let mut moved = false;
                 if frame.moved
@@ -2131,6 +2138,26 @@ mod tests {
         // The drawn physical point maps back to the display's logical space, so hit-testing and
         // the chatbox anchor follow the drawn cat rather than the motion frame's raw point.
         assert_eq!(logical_point(&hidpi, 2400.0, 750.0), to);
+
+        // A leg rebuilt mid-crossing starts its parameter space at the controller's last frame
+        // position (1700) while its physical start is the drawn spot (logical 1400 on the 4K
+        // display). Its first frame must continue from `start`, not snap to an end.
+        let drawn = (1400.0, 500.0);
+        let rebuilt = WalkLeg {
+            start: physical_point(&hidpi, drawn.0, drawn.1),
+            end: physical_point(&primary, 1600.0, 500.0),
+            from: (1700.0, 500.0),
+            to: (1600.0, 500.0),
+        };
+        assert_eq!(
+            rebuilt.physical_at((1700.0, 500.0)),
+            physical_point(&hidpi, drawn.0, drawn.1)
+        );
+        let first = rebuilt.physical_at((1690.0, 500.0));
+        assert!(
+            (first.0 - rebuilt.start.0).abs() > 0.0 && (first.0 - rebuilt.start.0).abs() < 60.0,
+            "the first frame should continue from the drawn point, got {first:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]

@@ -23,7 +23,8 @@
   logical rects overlap on mixed-DPI desktops, the active monitor comes from the focused window's
   display, and the cat's monitor from where it was placed, not from an ambiguous point. A walk
   that crosses displays is interpolated in physical pixels along its leg, so the mixed-DPI scale
-  change cannot teleport the cat at the boundary; the drawn physical point is mapped back to the
+  change cannot teleport the cat at the boundary, even when the target is rebuilt mid-walk; the
+  drawn physical point is mapped back to the
   display's logical space, so hit-testing, the chatbox anchor and the settle-at-drawn-frame path
   all follow the cat as drawn. A cached placement from a display that was unplugged or rescaled
   is ignored, and a cat spot on no connected display falls through to the cursor's display

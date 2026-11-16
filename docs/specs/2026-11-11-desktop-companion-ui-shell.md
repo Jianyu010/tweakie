@@ -276,7 +276,8 @@ The same behavior on Windows uses two driver methods that macOS already implemen
   `GetDpiForMonitor` scale, i.e. the global logical points Tauri window positions use, including
   mixed-DPI setups. Because those per-monitor logical rects can overlap, a display is identified
   by its driver bounds or physical rect, never by a bare point, and a walk that crosses displays
-  is interpolated in physical pixels so its scale cannot change mid-leg; the drawn physical point
+  is interpolated in physical pixels so its scale cannot change mid-leg, and a leg rebuilt
+  mid-walk continues from the drawn point; the drawn physical point
   is mapped back to that display's logical space for hit-testing, the chatbox anchor and the
   settle-at-drawn-frame path. A placement cached from a display that is no longer connected (or
   whose scale changed) is ignored, and a cat spot on no connected display falls back to the
