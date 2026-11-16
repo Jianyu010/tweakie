@@ -35,6 +35,23 @@ pub fn abort_task(state: &App) {
     }
 }
 
+/// Clears the cat's conversation animation when the submit task ends, whatever the outcome. A
+/// failed provider call, a stopped hunt, a policy revocation or an aborted task never reach
+/// `notify_companion_turn_finished`; without this the frozen chatbox keeps the cat in `typing`.
+struct ChatActivityGuard {
+    handle: AppHandle,
+}
+
+impl Drop for ChatActivityGuard {
+    fn drop(&mut self) {
+        let state = self.handle.state::<App>();
+        // A newer submit sets `busy` before aborting this one, so only an idle session clears.
+        if !lock(&state.session).is_busy() {
+            lock(&state.companion).set_chat_activity(None);
+        }
+    }
+}
+
 /// Debug builds under `TWEAKIE_SMOKE_QUESTION`: log the panel state once an answer ends.
 fn log_smoke(state: &App) {
     if cfg!(debug_assertions) && std::env::var_os("TWEAKIE_SMOKE_QUESTION").is_some() {
@@ -101,6 +118,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let state = handle.state::<App>();
+        let _chat_activity = ChatActivityGuard {
+            handle: handle.clone(),
+        };
         // The hunt reads the packet captured before any Tweakie UI appeared, never the screen
         // again (invariant 6), so it runs on a blocking worker beside the grace (#4). The copies
         // happen here, off the command thread: the packet and clip carry screen frames.
@@ -288,6 +308,9 @@ pub fn cancel(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
     abort_task(&state);
     lock(&state.session).cancel();
+    // The aborted task's guard may observe `busy` before `cancel` clears it, so stop the typing
+    // animation here as well.
+    lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
 }
 
@@ -388,6 +411,7 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     } else {
         lock(&state.session).resume_read_only(past);
     }
+    lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
     Ok(())
 }

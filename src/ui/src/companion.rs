@@ -184,6 +184,20 @@ impl AvatarMotionController {
         }
     }
 
+    /// The interpolated position the avatar window is actually showing, if it has been placed.
+    pub fn current(&self) -> Option<(f64, f64)> {
+        self.current
+    }
+
+    /// Stops the current leg at `pos`: the displayed position becomes both the new current and
+    /// target, so an in-flight walk settles here instead of continuing to a stale destination.
+    pub fn settle_at(&mut self, pos: (f64, f64)) {
+        self.current = Some(pos);
+        self.target = Some(pos);
+        self.velocity = (0.0, 0.0);
+        self.leg_total_dist = 0.0;
+    }
+
     /// Updates the target logical position and dock edge. Returns `true` if this was the initial
     /// placement (so the window should be positioned immediately without walking from `(0, 0)`).
     pub fn set_target(&mut self, target: (f64, f64), dock: Option<DockEdge>) -> bool {
@@ -505,6 +519,14 @@ impl CompanionCoordinator {
         }
     }
 
+    /// Updates the side the chatbox moved to without changing whether it is open. Used when the
+    /// cat reaches a display edge and the card flips, so the frozen tick faces the new side.
+    pub fn set_chatbox_side(&mut self, side: ChatboxSide) {
+        if self.chatbox_open {
+            self.chatbox_side = Some(side);
+        }
+    }
+
     /// Sets the cat's conversation state animation (`typing` while waiting, etc.).
     pub fn set_chat_activity(&mut self, activity: Option<&str>) {
         if !self.chatbox_open {
@@ -530,6 +552,12 @@ impl CompanionCoordinator {
     /// The avatar's current logical rect, used to anchor the companion chatbox.
     pub fn avatar_rect(&self) -> ScreenRect {
         self.engine.avatar()
+    }
+
+    /// Moves the engine's avatar to `rect` and drops its cached dock/emission targets, so the
+    /// frozen chatbox tick uses the position the user can actually see.
+    pub fn place_avatar_at(&mut self, rect: ScreenRect) {
+        self.engine.place_at(rect);
     }
 
     /// A short happy reaction when the user opens the chatbox by clicking the cat.
@@ -600,6 +628,12 @@ impl CompanionCoordinator {
         facing: i8,
         speed: u32,
     ) -> AvatarView {
+        // The frozen chatbox tick owns the pose: the cat faces the card and shows the conversation
+        // animation. A settling motion frame must not overwrite either with a stale walk facing.
+        if self.chatbox_open {
+            self.avatar_view.speed = 0;
+            return self.avatar_view.clone();
+        }
         self.avatar_view.facing = facing;
         self.avatar_view.speed = speed;
         match gait {
@@ -1697,5 +1731,54 @@ mod tests {
         // Closing ends the conversation animation; ordinary idle upkeep resumes.
         coord.set_chatbox(None);
         assert_eq!(coord.avatar_view().animation, "idle");
+    }
+
+    #[test]
+    fn a_chatbox_flip_turns_the_cat_to_the_new_side() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut coord = CompanionCoordinator::new(true);
+        coord.set_chatbox(Some(ChatboxSide::Right));
+        let right = coord.tick(1_000, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(right.avatar_view.facing, 1);
+
+        coord.set_chatbox_side(ChatboxSide::Left);
+        let left = coord.tick(1_100, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(left.avatar_view.facing, -1);
+
+        // A settling motion frame must not turn the frozen cat or replace typing with walking.
+        coord.set_chat_activity(Some("typing"));
+        let typing = coord.tick(1_200, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(typing.avatar_view.animation, "typing");
+        let out = coord.sync_live_motion(1_300, Some("walking"), 1, 240);
+        assert_eq!(out.facing, -1);
+        assert_eq!(out.animation, "typing");
+        assert_eq!(out.speed, 0);
+
+        // Once closed, the side setter does not reopen the chatbox.
+        coord.set_chatbox(None);
+        coord.set_chatbox_side(ChatboxSide::Right);
+        assert!(!coord.is_chatbox_open());
+    }
+
+    #[test]
+    fn settling_stops_an_in_flight_walk_at_the_displayed_position() {
+        let mut motion = AvatarMotionController::new();
+        assert!(motion.set_target((300.0, 200.0), None));
+        motion.set_target((900.0, 600.0), Some(DockEdge::Right));
+        for _ in 0..5 {
+            motion.step(16);
+        }
+        let displayed = motion.current().expect("walk is in flight");
+        assert!(
+            displayed.0 < 900.0,
+            "the cat had not reached its destination"
+        );
+
+        motion.settle_at(displayed);
+        let frame = motion.step(16).expect("a settled frame");
+        assert_eq!(frame.pos, displayed);
+        assert!(!frame.moved);
+        assert_eq!(frame.speed, 0);
+        assert!(!motion.is_gliding());
     }
 }

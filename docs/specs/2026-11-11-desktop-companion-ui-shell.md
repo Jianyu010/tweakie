@@ -240,21 +240,27 @@ All windows with $\text{AttentionScore}(w, t) \ge \theta$ form the active **`Att
 The raised chatbox is the cat's conversation surface. It is anchored to the cat, not to the
 cursor, and the window has no drag region of its own.
 
-- **Placement and follow:** on open, the first side with room is chosen (right, left, above,
-  below) at a 10 pt gap; the side is kept while it fits, so the panel does not flip while the
-  user types. It re-anchors on every avatar motion frame and when `resize_panel` changes the
-  height. A speech tail points back at the cat; the card uses the warm cream/brown palette, the
-  mini cat face, and a short scale/fade-in that `prefers-reduced-motion` disables.
+- **Placement and follow:** on open, the monitor holding the avatar's displayed position and the
+  first side with room (right, left, above, below) are chosen at a 10 pt gap; the side is kept
+  while it fits, so the panel does not flip while the user types. The chatbox anchors to the
+  position the avatar window is actually showing, re-anchors at most about every 32 ms while the
+  cat glides (skipping unchanged positions) and immediately when `resize_panel` changes the
+  height. A side flip also turns the cat toward the new side. A speech tail points back at the
+  cat; the card uses the warm cream/brown palette, the mini cat face, and a short scale/fade-in
+  that `prefers-reduced-motion` disables.
 - **Settled cat:** while the chatbox is open, locomotion, cursor avoidance and re-docking are
   frozen for the mechanical tick, and the cat faces the panel. A walk already in flight settles
-  at its current point, so the panel cannot be chased across the screen.
+  at the drawn frame: the engine moves there and the motion leg is zeroed, so the panel cannot be
+  chased across the screen. Settling motion frames cannot overwrite the chatbox pose.
 - **Summon semantics:** when the companion toggle is off, opening the chatbox temporarily shows
   the cat (`summoned`, never persisted); closing the chatbox hides it again. A snoozed cat wakes.
-  Turning the companion off while the chatbox is open closes the chatbox.
+  Summoning uses the monitor the cat is on, not the cursor's, so a hotkey on another display does
+  not teleport it. Turning the companion off while the chatbox is open closes the chatbox.
 - **Conversation state:** the cat shows `typing` while an answer is pending and `nod` when it
-  arrives; each raise from closed still starts a new conversation. History and new-conversation
-  stay in the chatbox; settings, companion and quit stay in the tray; there is no right-click
-  menu.
+  arrives; every terminal path (success, failure, cancellation, a stopped hunt or a policy
+  revocation) ends the typing animation. Each raise from closed still starts a new conversation.
+  History and new-conversation stay in the chatbox; settings, companion and quit stay in the
+  tray; there is no right-click menu.
 
 The same behavior on Windows uses two driver methods that macOS already implemented:
 
