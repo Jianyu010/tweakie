@@ -7,6 +7,7 @@
 //! size and the total decompressed bytes per read. Encrypted entries and compression methods
 //! other than stored/deflate are refused rather than guessed at.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::Instant;
 
@@ -31,9 +32,17 @@ const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
 const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
 const ZIP64_EOCD_SIGNATURE: u32 = 0x0606_4b50;
 const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
+const DIGITAL_SIGNATURE: u32 = 0x0505_4b50;
 
 /// An end-of-central-directory record is 22 bytes plus a comment of at most 65 535 bytes.
 const MAX_EOCD_SEARCH: usize = 22 + u16::MAX as usize;
+
+/// The most work units spent resolving signature candidates: one per central-directory header,
+/// plus one per byte of a trailer examined. Signature bytes in a comment are unlimited, so the
+/// candidate count itself is not capped; all candidates are resolved in one ascending sweep over
+/// their directory chains, so records forged into a comment — including records naming suffixes
+/// of the real directory — cost the bytes walked once, not candidates times bytes.
+const MAX_EOCD_WALK_STEPS: usize = 4_000_000;
 
 /// One central-directory entry. Sizes are the declared values; `read` still caps the bytes it
 /// actually produces.
@@ -290,58 +299,290 @@ impl<'a> Package<'a> {
     }
 }
 
+/// One end-of-directory candidate whose cheap checks passed.
+#[derive(Debug)]
+struct EocdCandidate {
+    at: usize,
+    offset: usize,
+    entries: usize,
+    end: usize,
+}
+
 /// Find the end-of-central-directory signature, searching no further back than the largest
-/// possible comment. A candidate must describe a central directory that ends at the record
-/// itself, so a full record planted in the archive comment or trailing data is skipped. The
-/// highest candidate whose declared comment ends exactly at the end of the file wins; otherwise
-/// the highest candidate whose record at least fits is the fallback.
+/// possible comment. Every signature position in that window is checked cheaply, and a candidate
+/// is accepted only when walking its declared directory from its declared offset reaches its
+/// declared end after exactly its declared entry count. Candidates whose declared comment ends
+/// exactly at the end of the file are preferred, highest position first, matching how ZIP readers
+/// scan backward, so a forged record planted before the real one cannot win.
+///
+/// All candidate offsets are resolved in one ascending sweep over their directory chains, so the
+/// work for records forged into a comment — including records naming suffixes of the real
+/// directory — stays proportional to the bytes walked, not candidates times bytes. A candidate
+/// that declares more parts than the reader accepts is remembered separately: if nothing
+/// validates, it is returned so `Package::parse` can report the documented `Unsupported` instead
+/// of a parse failure.
 fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
     if bytes.len() < 22 {
         return Err(failed("the file is too small to be a ZIP package"));
     }
     let lowest = bytes.len().saturating_sub(MAX_EOCD_SEARCH);
     let highest = bytes.len() - 22;
-    let mut fallback = None;
-    for at in (lowest..=highest)
-        .rev()
-        .filter(|at| read_u32(bytes, *at) == Some(EOCD_SIGNATURE))
-    {
-        if !eocd_directory_matches(bytes, at) {
+    let mut at_end = Vec::new();
+    let mut fitting = Vec::new();
+    let mut over_cap_at_end = None;
+    let mut over_cap_fitting = None;
+    for at in (lowest..=highest).rev() {
+        if read_u32(bytes, at) != Some(EOCD_SIGNATURE) {
             continue;
         }
+        let Some((offset, entries, end)) = eocd_declared_directory(bytes, at) else {
+            continue;
+        };
         let comment_len = usize::from(read_u16(bytes, at + 20).unwrap_or(0));
-        let end = at
+        let Some(record_end) = at
             .checked_add(22)
-            .and_then(|end| end.checked_add(comment_len));
-        if end == Some(bytes.len()) {
-            return Ok(at);
+            .and_then(|record_end| record_end.checked_add(comment_len))
+            .filter(|record_end| *record_end <= bytes.len())
+        else {
+            continue;
+        };
+        let ends_at_eof = record_end == bytes.len();
+        if entries > MAX_PACKAGE_PARTS {
+            let slot = if ends_at_eof {
+                &mut over_cap_at_end
+            } else {
+                &mut over_cap_fitting
+            };
+            slot.get_or_insert(at);
+            continue;
         }
-        if fallback.is_none() && end.is_some_and(|end| end <= bytes.len()) {
-            fallback = Some(at);
+        let candidate = EocdCandidate {
+            at,
+            offset,
+            entries,
+            end,
+        };
+        if ends_at_eof {
+            at_end.push(candidate);
+        } else {
+            fitting.push(candidate);
         }
     }
-    fallback.ok_or_else(|| failed("the document is not a ZIP package"))
+    let at_end_len = at_end.len();
+    let mut candidates = at_end;
+    candidates.extend(fitting);
+    let matched = resolve_candidates(bytes, &candidates);
+    if let Some(candidate) = candidates
+        .iter()
+        .take(at_end_len)
+        .zip(&matched)
+        .find(|(_, matched)| **matched)
+        .map(|(candidate, _)| candidate)
+    {
+        return Ok(candidate.at);
+    }
+    if let Some(candidate) = candidates
+        .iter()
+        .skip(at_end_len)
+        .zip(&matched[at_end_len..])
+        .find(|(_, matched)| **matched)
+        .map(|(candidate, _)| candidate)
+    {
+        return Ok(candidate.at);
+    }
+    if let Some(at) = over_cap_at_end.or(over_cap_fitting) {
+        return Ok(at);
+    }
+    Err(failed("the document is not a ZIP package"))
 }
 
-/// Whether the record at `at` describes a non-empty central directory that ends exactly at the
-/// record. A forged record inside a comment cannot satisfy this: an empty record is refused, and
-/// a record that points at itself fails `offset < at`. An OOXML package always has entries.
-fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
-    let entries = read_u16(bytes, at + 10).unwrap_or(0);
-    let size = read_u32(bytes, at + 12).unwrap_or(0);
-    let offset = read_u32(bytes, at + 16).unwrap_or(0);
+/// The cheap structural checks around a candidate record: return the declared directory
+/// `(offset, entries, end)` when it is non-empty and ends at the record itself.
+fn eocd_declared_directory(bytes: &[u8], at: usize) -> Option<(usize, usize, usize)> {
+    let entries = read_u16(bytes, at + 10)?;
+    let size = read_u32(bytes, at + 12)?;
+    let offset = read_u32(bytes, at + 16)?;
     if entries == u16::MAX || size == u32::MAX || offset == u32::MAX {
-        return zip64_directory(bytes, at).is_ok_and(|(entries, _, _)| entries > 0);
+        let record = at
+            .checked_sub(20)
+            .and_then(|locator| read_u64(bytes, locator + 8))
+            .and_then(|offset| usize::try_from(offset).ok())?;
+        let (entries, size, offset) = zip64_directory(bytes, at).ok()?;
+        if entries == 0 || offset.checked_add(size)? != record {
+            return None;
+        }
+        return Some((offset, entries, record));
     }
     if entries == 0 {
-        return false;
+        return None;
     }
-    let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size)) else {
+    let offset = usize::try_from(offset).ok()?;
+    let size = usize::try_from(size).ok()?;
+    let end = offset.checked_add(size)?;
+    if end != at || offset >= at {
+        return None;
+    }
+    Some((offset, usize::from(entries), at))
+}
+
+/// Resolve every candidate against the directory chains, marking the ones whose declared entry
+/// count lands exactly on their declared end (or a recognised trailer). Offsets are visited in
+/// ascending order and every header position is walked at most once: a chain walked from its
+/// lowest candidate offset resolves every candidate that starts later in the same chain, so
+/// forged suffix offsets cost no extra walks.
+fn resolve_candidates(bytes: &[u8], candidates: &[EocdCandidate]) -> Vec<bool> {
+    let mut matched = vec![false; candidates.len()];
+    let mut by_offset: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        by_offset.entry(candidate.offset).or_default().push(index);
+    }
+    let mut offsets: Vec<usize> = by_offset.keys().copied().collect();
+    offsets.sort_unstable();
+    let mut resolved = HashSet::new();
+    let mut steps = MAX_EOCD_WALK_STEPS;
+    for offset in offsets {
+        if resolved.contains(&offset) {
+            continue;
+        }
+        resolve_chain(
+            bytes,
+            offset,
+            candidates,
+            &by_offset,
+            &mut matched,
+            &mut resolved,
+            &mut steps,
+        );
+    }
+    matched
+}
+
+/// Walk the directory chain from `start`, scheduling each candidate that starts at a header
+/// position for the position after its declared entry count. The walk stops at the first
+/// malformed or out-of-file header, when the work budget is spent, or at the end of the file.
+fn resolve_chain(
+    bytes: &[u8],
+    start: usize,
+    candidates: &[EocdCandidate],
+    by_offset: &HashMap<usize, Vec<usize>>,
+    matched: &mut [bool],
+    resolved: &mut HashSet<usize>,
+    steps: &mut usize,
+) {
+    let mut pending: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut cursor = start;
+    let mut index = 0usize;
+    loop {
+        if let Some(list) = by_offset.get(&cursor) {
+            resolved.insert(cursor);
+            for &candidate in list {
+                if let Some(target) = index
+                    .checked_add(candidates[candidate].entries)
+                    .and_then(|target| target.checked_sub(1))
+                {
+                    pending.entry(target).or_default().push(candidate);
+                }
+            }
+        }
+        if *steps == 0 {
+            return;
+        }
+        if cursor.checked_add(46).is_none_or(|at| at > bytes.len())
+            || read_u32(bytes, cursor) != Some(CENTRAL_SIGNATURE)
+        {
+            return;
+        }
+        let name_len = usize::from(read_u16(bytes, cursor + 28).unwrap_or(0));
+        let extra_len = usize::from(read_u16(bytes, cursor + 30).unwrap_or(0));
+        let comment_len = usize::from(read_u16(bytes, cursor + 32).unwrap_or(0));
+        let Some(next) = cursor
+            .checked_add(46)
+            .and_then(|at| at.checked_add(name_len))
+            .and_then(|at| at.checked_add(extra_len))
+            .and_then(|at| at.checked_add(comment_len))
+            .filter(|next| *next <= bytes.len())
+        else {
+            return;
+        };
+        *steps -= 1;
+        if let Some(list) = pending.remove(&index) {
+            for candidate in list {
+                let end = candidates[candidate].end;
+                matched[candidate] = next == end
+                    || (next < end && directory_trailer_matches(bytes, next, end, steps));
+            }
+        }
+        cursor = next;
+        index += 1;
+        if cursor >= bytes.len() {
+            return;
+        }
+    }
+}
+
+/// Whether the record at `at` describes a non-empty central directory that fills exactly the
+/// bytes before it. An empty record is refused, and the declared entry count must equal a full
+/// walk of the headers from `offset` to `at`, so a forged record planted in a comment cannot
+/// point at the real directory with a longer declared size. An OOXML package always has entries.
+#[cfg(test)]
+fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
+    let Some((offset, entries, end)) = eocd_declared_directory(bytes, at) else {
         return false;
     };
-    offset < at
-        && offset.checked_add(size) == Some(at)
-        && read_u32(bytes, offset) == Some(CENTRAL_SIGNATURE)
+    let candidate = EocdCandidate {
+        at,
+        offset,
+        entries,
+        end,
+    };
+    resolve_candidates(bytes, &[candidate])[0]
+}
+
+/// Whether the bytes after the declared entries but inside the declared directory are recognised
+/// trailing records: the central-directory digital signature (`PK\x05\x05`) and zero padding.
+/// `Package::parse` accepts these after the entries, so the end-of-directory check must too. An
+/// embedded end-of-directory record and comment is not a recognised trailer. Every byte actually
+/// examined is charged to `steps`, and the probe stops at the first non-zero byte, so a crafted
+/// end far beyond the walked directory cannot make repeated trailer checks super-linear.
+fn directory_trailer_matches(bytes: &[u8], mut at: usize, end: usize, steps: &mut usize) -> bool {
+    while at < end {
+        if *steps == 0 {
+            return false;
+        }
+        let Some(rest) = bytes.get(at..end) else {
+            return false;
+        };
+        // Scan no further than the remaining budget, so the probe itself is always charged.
+        let limit = rest.len().min(*steps);
+        let zero_prefix = rest[..limit]
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(limit);
+        if zero_prefix == rest.len() {
+            *steps -= rest.len();
+            return true;
+        }
+        if zero_prefix == limit {
+            *steps -= limit;
+            return false;
+        }
+        *steps -= zero_prefix + 1;
+        if read_u32(bytes, at) != Some(DIGITAL_SIGNATURE) {
+            return false;
+        }
+        let Some(size) = read_u16(bytes, at + 4).map(usize::from) else {
+            return false;
+        };
+        let Some(next) = at
+            .checked_add(6)
+            .and_then(|next| next.checked_add(size))
+            .filter(|next| *next <= end)
+        else {
+            return false;
+        };
+        at = next;
+    }
+    at == end
 }
 
 /// Read the ZIP64 end-of-central-directory values when the classic record carries `0xFFFF`
@@ -528,17 +769,359 @@ mod tests {
             .windows(4)
             .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
             .expect("the end-of-directory record");
+        let entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]);
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
         let mut comment = b"note ".to_vec();
-        // A complete 22-byte EOCD record planted in the comment, ending at EOF and pointing its
-        // zero-length directory at itself.
+        // A complete 22-byte EOCD record planted in the comment, ending at EOF and pointing at
+        // the real directory with a size that reaches the planted record.
         let fake_at = bytes.len() + comment.len();
+        let fake_size = fake_at as u32 - directory;
         comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
-        comment.extend_from_slice(&[0u8; 8]);
-        comment.extend_from_slice(&0u32.to_le_bytes());
-        comment.extend_from_slice(&(fake_at as u32).to_le_bytes());
+        comment.extend_from_slice(&0u16.to_le_bytes());
+        comment.extend_from_slice(&0u16.to_le_bytes());
+        comment.extend_from_slice(&entries.to_le_bytes());
+        comment.extend_from_slice(&entries.to_le_bytes());
+        comment.extend_from_slice(&fake_size.to_le_bytes());
+        comment.extend_from_slice(&directory.to_le_bytes());
         comment.extend_from_slice(&0u16.to_le_bytes());
         bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert!(!eocd_directory_matches(&bytes, fake_at));
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
+    fn a_comment_full_of_eocd_signatures_does_not_hide_the_record() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let mut comment = Vec::new();
+        for _ in 0..100 {
+            comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        }
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
+    fn forged_records_in_the_comment_cannot_starve_the_real_record() {
+        let entries = (0..400)
+            .map(|_| TestEntry::stored("word/document.xml", b"x"))
+            .collect::<Vec<_>>();
+        let mut bytes = build(&entries);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
+        let records = 2_900usize;
+        let mut comment = Vec::with_capacity(records * 22);
+        for index in 0..records {
+            // Every forged record ends at EOF and declares the real directory with a size that
+            // reaches its own position, so all of its cheap checks pass.
+            let fake_at = eocd + 22 + index * 22;
+            let fake_size = fake_at as u32 - directory;
+            let fake_comment = (bytes.len() + records * 22 - fake_at - 22) as u16;
+            comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&400u16.to_le_bytes());
+            comment.extend_from_slice(&400u16.to_le_bytes());
+            comment.extend_from_slice(&fake_size.to_le_bytes());
+            comment.extend_from_slice(&directory.to_le_bytes());
+            comment.extend_from_slice(&fake_comment.to_le_bytes());
+        }
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn an_earlier_complete_eocd_does_not_win_over_the_real_one() {
+        let real = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let real_eocd = real
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let directory = u32::from_le_bytes([
+            real[real_eocd + 16],
+            real[real_eocd + 17],
+            real[real_eocd + 18],
+            real[real_eocd + 19],
+        ]) as usize;
+        // A complete fake directory and EOCD before the real package; ZIP readers take the last
+        // record, so the real record must win even though the fake one fully validates.
+        let mut bytes = real[directory..real_eocd].to_vec();
+        let fake_at = bytes.len();
+        bytes.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&(fake_at as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        let prefix = bytes.len() as u32;
+        let mut local_and_directory = real[..real_eocd].to_vec();
+        let local_offset = u32::from_le_bytes([
+            local_and_directory[directory + 42],
+            local_and_directory[directory + 43],
+            local_and_directory[directory + 44],
+            local_and_directory[directory + 45],
+        ]);
+        local_and_directory[directory + 42..directory + 46]
+            .copy_from_slice(&(local_offset + prefix).to_le_bytes());
+        bytes.extend_from_slice(&local_and_directory);
+        let real_at = bytes.len();
+        let mut record = real[real_eocd..].to_vec();
+        record[16..20].copy_from_slice(&(directory as u32 + prefix).to_le_bytes());
+        bytes.extend_from_slice(&record);
+        // Give the fake record a comment that reaches EOF, so it is an at-EOF candidate too and
+        // only the highest-first order can keep it from winning.
+        let comment_len = (bytes.len() - fake_at - 22) as u16;
+        bytes[fake_at + 20..fake_at + 22].copy_from_slice(&comment_len.to_le_bytes());
+        assert_eq!(find_eocd(&bytes).unwrap(), real_at);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
+    fn forged_comment_records_with_distinct_offsets_do_not_hide_the_record() {
+        let entries = (0..10_000)
+            .map(|_| TestEntry::stored("a", b"x"))
+            .collect::<Vec<_>>();
+        let mut bytes = build(&entries);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
+        // Each forged record points at a different suffix of the real directory and asks for all
+        // remaining headers, so per-offset caching alone would walk every suffix.
+        let header = 46 + "a".len() as u32;
+        let records = 2_900usize;
+        let mut comment = Vec::with_capacity(records * 22);
+        for index in 0..records {
+            let suffix = index % 10_000;
+            let offset = directory + suffix as u32 * header;
+            let fake_at = eocd + 22 + index * 22;
+            let fake_size = fake_at as u32 - offset;
+            let fake_comment = (bytes.len() + records * 22 - fake_at - 22) as u16;
+            comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&(10_000 - suffix as u16).to_le_bytes());
+            comment.extend_from_slice(&(10_000 - suffix as u16).to_le_bytes());
+            comment.extend_from_slice(&fake_size.to_le_bytes());
+            comment.extend_from_slice(&offset.to_le_bytes());
+            comment.extend_from_slice(&fake_comment.to_le_bytes());
+        }
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(read_part(&bytes, "a").unwrap().unwrap(), b"x");
+    }
+
+    #[test]
+    fn forged_trailers_do_not_starve_a_legitimate_trailer() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
+        let trailer = [0x50, 0x4b, 0x05, 0x05, 0x04, 0x00, b's', b'i', b'g', b'n'];
+        bytes.splice(eocd..eocd, trailer.iter().copied());
+        let eocd = eocd + trailer.len();
+        let size = u32::from_le_bytes([
+            bytes[eocd + 12],
+            bytes[eocd + 13],
+            bytes[eocd + 14],
+            bytes[eocd + 15],
+        ]) + trailer.len() as u32;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+        let records = 2_900usize;
+        let mut comment = Vec::with_capacity(records * 22);
+        for index in 0..records {
+            let fake_at = eocd + 22 + index * 22;
+            let fake_size = fake_at as u32 - directory;
+            let fake_comment = (bytes.len() + records * 22 - fake_at - 22) as u16;
+            comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&1u16.to_le_bytes());
+            comment.extend_from_slice(&1u16.to_le_bytes());
+            comment.extend_from_slice(&fake_size.to_le_bytes());
+            comment.extend_from_slice(&directory.to_le_bytes());
+            comment.extend_from_slice(&fake_comment.to_le_bytes());
+        }
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
+    fn forged_trailers_do_not_hide_the_real_record() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]);
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
+        let records = 2_900usize;
+        let mut comment = Vec::with_capacity(records * 22);
+        for index in 0..records {
+            let fake_at = eocd + 22 + index * 22;
+            let fake_size = fake_at as u32 - directory;
+            let fake_comment = (bytes.len() + records * 22 - fake_at - 22) as u16;
+            comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&entries.to_le_bytes());
+            comment.extend_from_slice(&entries.to_le_bytes());
+            comment.extend_from_slice(&fake_size.to_le_bytes());
+            comment.extend_from_slice(&directory.to_le_bytes());
+            comment.extend_from_slice(&fake_comment.to_le_bytes());
+        }
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
+    fn a_zero_padded_directory_is_accepted() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let padding = vec![0u8; 100_000];
+        bytes.splice(eocd..eocd, padding.iter().copied());
+        let eocd = eocd + padding.len();
+        let size = u32::from_le_bytes([
+            bytes[eocd + 12],
+            bytes[eocd + 13],
+            bytes[eocd + 14],
+            bytes[eocd + 15],
+        ]) + padding.len() as u32;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
+    fn a_package_over_the_part_cap_is_unsupported() {
+        let entries = (0..=MAX_PACKAGE_PARTS)
+            .map(|_| TestEntry::stored("word/document.xml", b"x"))
+            .collect::<Vec<_>>();
+        let error = Package::parse(&build(&entries)).unwrap_err();
+        assert_eq!(error.kind, IssueKind::Unsupported);
+        assert!(error.message.contains("package parts"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_zip64_package_over_the_part_cap_is_unsupported() {
+        let entries = 70_000u64;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        bytes.extend_from_slice(&44u64.to_le_bytes());
+        bytes.extend_from_slice(&45u16.to_le_bytes());
+        bytes.extend_from_slice(&45u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&entries.to_le_bytes());
+        bytes.extend_from_slice(&entries.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        let error = Package::parse(&bytes).unwrap_err();
+        assert_eq!(error.kind, IssueKind::Unsupported, "{}", error.message);
+        assert!(error.message.contains("package parts"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_central_directory_digital_signature_after_the_entries_is_accepted() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let trailer = [0x50, 0x4b, 0x05, 0x05, 0x04, 0x00, b's', b'i', b'g', b'n'];
+        bytes.splice(eocd..eocd, trailer.iter().copied());
+        let eocd = eocd + trailer.len();
+        let size = u32::from_le_bytes([
+            bytes[eocd + 12],
+            bytes[eocd + 13],
+            bytes[eocd + 14],
+            bytes[eocd + 15],
+        ]) + trailer.len() as u32;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
         assert_eq!(
             read_part(&bytes, "word/document.xml").unwrap().unwrap(),
             b"<w:document/>"
