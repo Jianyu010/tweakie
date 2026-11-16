@@ -5,6 +5,9 @@ pub use crate::cdp::{
     ControlledBrowser, MAX_LINKS, MAX_PAGE_TEXT_CHARS, MAX_VIEWPORT_TEXT_CHARS, MediaElement,
     MediaState, PageLink, PageSnapshot, PdfPosition, TextTrack, Viewport, cdp_manifest,
 };
+pub use crate::fetchers::{
+    FetchedPage, HttpFetcher, MAX_WEB_BYTES, WebFetcher, decode_body, read_local,
+};
 pub use crate::media::{
     DEFAULT_TIMEOUT as MEDIA_SESSION_DEFAULT_TIMEOUT, MAX_EXTRAPOLATION, MAX_SESSION_TEXT_CHARS,
     MAX_SESSIONS, MEDIA_SESSION_TOOL, MediaPosition, MediaPositionSource, MediaSession,
@@ -14,12 +17,13 @@ pub use crate::media::{
 pub use crate::readers::{
     AccessMode, AccessibleTextReader, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest,
     CapabilityView, ContentCapability, ContentOrigin, DIRTY_MARKERS, Freshness, LiveHandle,
-    LiveState, LocatorKind, MAX_INLINE_CONTENT_CHARS, MAX_PDF_BYTES, ManifestPlatform,
-    OpenerCapability, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES, PDF_TOOL, PageProvider,
-    PdfReader, PlatformSupport, PositionAlignment, READER_BLOCK_SCHEMA, Reader, ReaderApp,
-    ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderContext, ReaderFailure,
-    ReaderField, ReaderKind, ReaderLocator, ReaderRegistry, ReaderReport, SCREEN_TEXT_TOOL,
-    STALE_NOTE, SupportStatus, capability_manifest, dirty_marker, freshness_for,
+    LivePageProvider, LiveState, LocatorKind, MAX_INLINE_CONTENT_CHARS, MAX_PDF_BYTES,
+    ManifestPlatform, OpenerCapability, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES,
+    PDF_TOOL, PageProvider, PdfReader, PlatformSupport, PositionAlignment, READER_BLOCK_SCHEMA,
+    Reader, ReaderApp, ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderContext,
+    ReaderFailure, ReaderField, ReaderKind, ReaderLocator, ReaderRegistry, ReaderReport,
+    SCREEN_TEXT_TOOL, STALE_NOTE, SupportStatus, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL,
+    WEBPAGE_VIEWPORT_CHARS, WebPageReader, capability_manifest, dirty_marker, freshness_for,
     read_reader_context,
 };
 pub use crate::sensors::{capture_context, capture_context_traced};

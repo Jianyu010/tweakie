@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use common::Cancel;
 use contracts::{
-    Budget, Evidence, EvidenceHandle, Issue, IssueKind, SideEffect, Tier, ToolManifest,
+    Budget, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind, SideEffect, Tier,
+    ToolManifest,
 };
 
 use crate::readers::capabilities::{ContentCapability, ManifestPlatform, capability_manifest};
@@ -28,6 +29,22 @@ use crate::readers::report::{ReaderKind, ReaderReport};
 pub struct ReaderFailure {
     pub issue: Issue,
     pub spent: Budget,
+}
+
+/// Whether an evidence item carries a non-empty content window below the reader block's `---`.
+///
+/// The separator is a whole line. A metadata value such as `position.title: Notes ---` must not
+/// be mistaken for it: metadata lines are `field: value` one-liners, so only a bare `---` line
+/// opens the content window.
+fn has_content(evidence: &Evidence) -> bool {
+    match &evidence.content {
+        EvidenceContent::Text(text) => {
+            let mut lines = text.lines().skip_while(|line| line.trim_end() != "---");
+            lines.next();
+            lines.any(|line| !line.trim().is_empty())
+        }
+        _ => false,
+    }
 }
 
 impl ReaderFailure {
@@ -356,12 +373,16 @@ impl ReaderRegistry {
                 {
                     break;
                 }
-                if !out.evidence.is_empty() {
+                // A locator-only specific report is still useful evidence, but it is not a
+                // replacement for the visible text the fallback can read (a login wall, a JS-only
+                // page or a failed fetch all return that shape). The fallback runs in that case
+                // and the specific report stays in the capture.
+                if out.evidence.iter().any(has_content) {
                     for candidate in candidates.iter().filter(|candidate| candidate.fallback) {
                         out.issues.push(Issue::new(
                             IssueKind::Downgraded,
                             format!(
-                                "{} skipped: a specific reader produced evidence",
+                                "{} skipped: a specific reader produced content",
                                 candidate.manifest.name
                             ),
                         ));
@@ -510,6 +531,7 @@ mod tests {
         Ok,
         File,
         Live,
+        LocatorOnly,
         Fail,
         Panic,
         CancelInternally,
@@ -605,6 +627,14 @@ mod tests {
                 )
                 .origin(crate::readers::report::ContentOrigin::AppLive)
                 .content_window("live text", 1024)),
+                Behaviour::LocatorOnly => Ok(ReaderReport::new(
+                    self.kind,
+                    crate::readers::report::ReaderLocator::url("https://example.test/private"),
+                )
+                .issue(Issue::new(
+                    IssueKind::Downgraded,
+                    "the page needs a login; no content was read",
+                ))),
                 Behaviour::Fail => Err(Issue::new(IssueKind::Failed, "fake failure").into()),
                 Behaviour::Panic => panic!("the fake reader panicked"),
                 Behaviour::CancelInternally => Err(Issue::new(
@@ -737,6 +767,46 @@ mod tests {
         assert_eq!(captured.evidence.len(), 1);
         assert!(captured.issues.is_empty(), "{:?}", captured.issues);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_locator_only_specific_report_does_not_suppress_the_fallback() {
+        let specific = Arc::new(FakeReader {
+            behaviour: Behaviour::LocatorOnly,
+            ..FakeReader::new("webpage_reader", ReaderKind::WebPage)
+        });
+        let fallback = Arc::new(FakeReader {
+            fallback: true,
+            ..FakeReader::new("screen_text_reader", ReaderKind::ScreenText)
+        });
+        let fallback_calls = fallback.calls.clone();
+        let registry = ReaderRegistry::new(vec![specific, fallback]);
+        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        assert_eq!(captured.evidence.len(), 2, "{:?}", captured.issues);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        let fallback_text = match &captured.evidence[1].content {
+            EvidenceContent::Text(text) => text,
+            other => panic!("expected text evidence, got {other:?}"),
+        };
+        assert!(fallback_text.contains("body"), "{fallback_text}");
+    }
+
+    #[test]
+    fn a_metadata_value_ending_in_dashes_is_not_a_content_window() {
+        let report = ReaderReport::new(
+            ReaderKind::WebPage,
+            crate::readers::report::ReaderLocator::url("https://example.test/private"),
+        )
+        .position("title", "Notes ---")
+        .issue(Issue::new(
+            IssueKind::Downgraded,
+            "the page needs a login; no content was read",
+        ));
+        let evidence = report.into_evidence(
+            EvidenceHandle("reader-0-webpage_reader".into()),
+            Duration::ZERO,
+        );
+        assert!(!has_content(&evidence));
     }
 
     #[test]

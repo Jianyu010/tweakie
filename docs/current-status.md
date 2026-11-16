@@ -43,8 +43,11 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   is implemented (#229): it returns file or remote-URL locators, parses a local file for page
   count, metadata, outline count and a bounded current-page window, never downloads a remote
   PDF, refuses encrypted files, and accepts an injected `PageProvider` for the current page.
-  The other concrete readers (#230–#233) and the live page providers (#234–#236) remain in
-  flight. Windows is the only platform with live reader evidence; macOS shares the same seam
+  The web page reader is implemented (#230): it returns a URL locator, reads a public page with
+  a bounded anonymous fetch or a local HTML file, extracts clean article text and links, and
+  accepts an injected `LivePageProvider` for selection, scroll and viewport text; a login or
+  anti-bot wall degrades to a locator plus an issue. The remaining concrete readers (#231–#233)
+  and the live page providers (#234–#236) remain in flight. Windows is the only platform with live reader evidence; macOS shares the same seam
   and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
   `PresentationArbiter` (ambient presence vs raised chatbox).

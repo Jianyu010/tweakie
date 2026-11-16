@@ -15,6 +15,8 @@ mod freshness;
 mod pdf;
 mod registry;
 mod report;
+mod url;
+mod webpage;
 
 pub use accessible::{AccessibleTextReader, SCREEN_TEXT_TOOL};
 pub use capabilities::{
@@ -34,4 +36,8 @@ pub use registry::{
 pub use report::{
     ContentOrigin, Freshness, LocatorKind, MAX_INLINE_CONTENT_CHARS, PositionAlignment,
     READER_BLOCK_SCHEMA, ReaderField, ReaderKind, ReaderLocator, ReaderReport, STALE_NOTE,
+};
+pub use webpage::{
+    LivePageProvider, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL, WEBPAGE_VIEWPORT_CHARS,
+    WebPageReader,
 };

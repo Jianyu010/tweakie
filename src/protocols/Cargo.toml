@@ -11,10 +11,20 @@ base64 = "0.22"
 common.workspace = true
 contracts.workspace = true
 driver.workspace = true
+encoding_rs = "0.8"
 lopdf = { version = "0.47", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
+
+# TLS: the platform stack where there is one (Schannel, Security.framework; no C toolchain
+# needed for cross-target checks), rustls on Linux so CI needs no OpenSSL headers.
+[target.'cfg(target_os = "linux")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
 
 # Windows-only crates. The module is `#![cfg(windows)]`-gated, so the workspace still builds on
 # macOS and Linux.
