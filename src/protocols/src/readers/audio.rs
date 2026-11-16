@@ -775,21 +775,31 @@ fn detect(context: &ReaderContext) -> Option<AudioSource> {
 }
 
 /// Whether the context can be a streaming app at all: no document path names a file source (a
-/// blank path is absent), no `http(s)` URL is a video the video reader owns, and a focused app
-/// exists to match a session. `applies` and `read` share this rule so their claim decisions
-/// cannot drift.
+/// blank path is absent), the URL is not one another reader owns, and a focused app exists to
+/// match a session. A video or PDF URL belongs to the video or PDF reader; a `file:` URL that
+/// reaches here names no audio or video file (`detect` claims those first), so its own reader
+/// owns it. A plain `http(s)` page URL stays eligible, because a page can be playing audio.
+/// `applies` and `read` share this rule so their claim decisions cannot drift.
 fn streaming_eligible(context: &ReaderContext) -> bool {
     let no_document = context
         .document_path
         .as_deref()
         .map(str::trim)
         .is_none_or(str::is_empty);
-    let no_video_url = !context
-        .url
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|url| is_http_url(url) && url_has_video_extension(url));
-    no_document && no_video_url && context.app.is_some()
+    let url_owned_elsewhere = context.url.as_deref().map(str::trim).is_some_and(|url| {
+        if is_http_url(url) {
+            url_has_video_extension(url) || url_ends_with_extension(url, "pdf")
+        } else {
+            url_is_file(url)
+        }
+    });
+    no_document && !url_owned_elsewhere && context.app.is_some()
+}
+
+/// Whether `url` uses a `file:` scheme, whatever its host or path.
+fn url_is_file(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
 }
 
 /// A streaming app with no file source: it has no locator, but the focused app's media session
@@ -1775,6 +1785,29 @@ mod tests {
             .expect_err("a video URL is not an audio stream");
         assert_eq!(failure.issue.kind, IssueKind::Unsupported);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_document_url_is_left_to_its_own_reader() {
+        for url in ["file:///tmp/paper.pdf", "https://host/paper.pdf"] {
+            let provider = Arc::new(CountingSessions {
+                sessions: MediaSessions {
+                    current: Some(session("chrome.exe", "Music", 12.0, 300.0)),
+                    sessions: Vec::new(),
+                    issues: Vec::new(),
+                },
+                calls: AtomicU64::new(0),
+            });
+            let reader = AudioReader::new().with_media_sessions(provider.clone());
+            let mut context = streaming_context("chrome.exe", "Google Chrome");
+            context.url = Some(url.into());
+            assert!(!reader.applies(&context), "{url}");
+            let failure = reader
+                .read(&context, Budget::default(), &Cancel::default())
+                .expect_err("a document URL is not an audio stream");
+            assert_eq!(failure.issue.kind, IssueKind::Unsupported, "{url}");
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0, "{url}");
+        }
     }
 
     #[test]
