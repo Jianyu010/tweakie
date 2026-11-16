@@ -425,12 +425,16 @@ pub fn clear_history(state: State<'_, App>) -> Result<(), String> {
 #[tauri::command]
 pub fn resize_panel(app: AppHandle, state: State<'_, App>, height: f64) {
     let height = height.clamp(60.0, 640.0);
+    let previous = lock(&state.chatbox_size).1;
     *lock(&state.chatbox_size) = (PANEL_WIDTH, height);
     if let Some(panel) = app.get_webview_window(PANEL) {
         let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, height));
     }
-    // A taller chatbox grows away from the cat, so its anchor corner moved.
-    crate::reanchor_chatbox(&app, true);
+    // A taller chatbox grows away from the cat, so its anchor corner moved. The panel re-measures
+    // on every streamed render; only an actual height change needs the forced re-anchor.
+    if (previous - height).abs() >= 0.5 {
+        crate::reanchor_chatbox(&app, true);
+    }
 }
 
 #[tauri::command]

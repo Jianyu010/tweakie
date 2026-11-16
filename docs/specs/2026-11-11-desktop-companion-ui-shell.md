@@ -251,7 +251,9 @@ cursor, and the window has no drag region of its own.
 - **Settled cat:** while the chatbox is open, locomotion, cursor avoidance and re-docking are
   frozen for the mechanical tick, and the cat faces the panel. A walk already in flight settles
   at the drawn frame: the engine moves there and the motion leg is zeroed, so the panel cannot be
-  chased across the screen. Settling motion frames cannot overwrite the chatbox pose.
+  chased across the screen. Settling motion frames cannot overwrite the chatbox pose, and the
+  focused window's monitor does not clamp the settled cat, so focus on another display cannot
+  carry the cat and the open chatbox there.
 - **Summon semantics:** when the companion toggle is off, opening the chatbox temporarily shows
   the cat (`summoned`, never persisted); closing the chatbox hides it again. A snoozed cat wakes.
   Summoning uses the monitor the cat is on, not the cursor's, so a hotkey on another display does

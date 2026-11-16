@@ -782,7 +782,11 @@ impl CompanionCoordinator {
             }
             let prev_avatar = self.engine.avatar();
             let cmds = self.arbiter.tick(now_ms, tracked_highlight).commands;
-            let step = self.apply_commands_from(now_ms, prev_avatar, cmds);
+            let mut step = self.apply_commands_from(now_ms, prev_avatar, cmds);
+            // `display` is the focused window's monitor here, which may be another screen; the
+            // snapshot clamps the cat against it. The settled cat must stay on the display it was
+            // placed on, or the clamp would glide it (and its open chatbox) across monitors.
+            step.avatar_rect = self.engine.avatar();
             return CompanionStep {
                 avatar_view: self.avatar_view.clone(),
                 ..step
@@ -1758,6 +1762,31 @@ mod tests {
         coord.set_chatbox(None);
         coord.set_chatbox_side(ChatboxSide::Right);
         assert!(!coord.is_chatbox_open());
+    }
+
+    #[test]
+    fn the_frozen_chatbox_keeps_the_cat_on_the_display_it_settled_on() {
+        let left = rect(0.0, 0.0, 1920.0, 1080.0);
+        let right = rect(1920.0, 0.0, 1920.0, 1080.0);
+        let mut coord = CompanionCoordinator::new(true);
+        let size = (coord.avatar_rect().width, coord.avatar_rect().height);
+        let settled = rect(1800.0, 300.0, size.0, size.1);
+        coord.place_avatar_at(settled);
+        coord.set_chatbox(Some(ChatboxSide::Left));
+
+        // Focus moves to a window on the other display, so the tick reports that monitor.
+        let step = coord.tick(1_000, right, (3_000.0, 500.0), &[], None, None);
+        assert_eq!(
+            (step.avatar_rect.x, step.avatar_rect.y),
+            (settled.x, settled.y),
+            "the settled cat must not be clamped onto the focused window's display"
+        );
+        assert!(step.avatar_rect.x + step.avatar_rect.width <= left.x + left.width);
+
+        // The same tick without the chatbox may follow the reference display normally.
+        coord.set_chatbox(None);
+        let free = coord.tick(1_100, right, (3_000.0, 500.0), &[], None, None);
+        assert!(free.avatar_rect.x >= right.x);
     }
 
     #[test]

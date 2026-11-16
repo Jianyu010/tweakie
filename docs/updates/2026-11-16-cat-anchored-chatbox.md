@@ -13,10 +13,12 @@
   `prefers-reduced-motion` disables, and a calmer avatar frame rate under reduced motion.
 
   Review hardening: the summon and first placement use the monitor holding the cat rather than the
-  cursor; an in-flight walk settles at the drawn frame instead of the engine's stale destination; a
-  forced side flip turns the cat too; re-anchoring is throttled to ~32 ms and skips unchanged
-  positions; every terminal answer path ends `typing`; and Windows placement uses the per-monitor
-  physical mapping so mixed-DPI targets land correctly.
+  cursor; an in-flight walk settles at the drawn frame instead of the engine's stale destination;
+  the frozen cat stays on the display it settled on even when focus moves to a window on another
+  monitor; a forced side flip turns the cat too; re-anchoring is throttled to ~32 ms, skips
+  unchanged positions and only forces on an actual height change; every terminal answer path ends
+  `typing`; and Windows placement uses the per-monitor physical mapping so mixed-DPI targets land
+  correctly.
 
   The same behavior runs on Windows now that `OsDriver::display_bounds` (monitor bounds divided by
   the per-monitor DPI scale, in Tauri's logical points) and `OsDriver::visible_windows`

@@ -1411,6 +1411,21 @@ fn start_companion_loop(app: AppHandle) {
                 } else {
                     monitors[0]
                 };
+                // With the chatbox open the cat is frozen where it settled: use the display the
+                // cat is shown on, not the focused window's, or clamping and placement would
+                // carry the cat and its input surface to another monitor.
+                let active_monitor = if chatbox_open {
+                    let displayed = *lock(&state.displayed_avatar);
+                    let cx = displayed.x + displayed.width * 0.5;
+                    let cy = displayed.y + displayed.height * 0.5;
+                    monitors
+                        .iter()
+                        .find(|m| m.contains_point(cx, cy))
+                        .copied()
+                        .unwrap_or(active_monitor)
+                } else {
+                    active_monitor
+                };
 
                 let step = lock(&state.companion).tick(
                     now,
