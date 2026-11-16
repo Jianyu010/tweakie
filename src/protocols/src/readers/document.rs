@@ -185,11 +185,14 @@ impl Reader for DocumentReader {
             match (&state.url, &state.path) {
                 (Some(url), _) => {
                     source.locator = ReaderLocator::url(url.clone());
-                    // A web document outside the parsed set (macro-enabled or legacy) gets
-                    // the same real-extension label and no-content note as a local one.
-                    if url_document_format(url).is_none() {
-                        source.format_label = url_extension(url);
-                        live_unparsed = true;
+                    match url_document_format(url) {
+                        Some(format) => source.format = format,
+                        // A web document outside the parsed set (macro-enabled or legacy)
+                        // gets the same real-extension label as a local one.
+                        None => {
+                            source.format_label = url_extension(url);
+                            live_unparsed = true;
+                        }
                     }
                 }
                 (None, Some(path)) => {
@@ -2541,6 +2544,19 @@ mod tests {
         assert_eq!(field(&report, "position.format"), "docm");
         assert_eq!(field(&report, "position.page"), "4");
         assert!(report.contains("is not one the reader parses"), "{report}");
+    }
+
+    #[test]
+    fn a_live_url_names_its_own_parsed_format_over_the_app_format() {
+        let provider = LiveOnlyProvider(Some(DocumentLiveState {
+            url: Some("https://example.com/notes.txt".into()),
+            display_name: Some("notes.txt".into()),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &live_only_context());
+        assert_eq!(field(&report, "locator.type"), "url");
+        assert_eq!(field(&report, "position.format"), "txt");
     }
 
     #[test]
