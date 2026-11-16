@@ -230,7 +230,9 @@ fn open_local(path: &Path) -> std::io::Result<File> {
 pub fn decode_body(body: &[u8], content_type: Option<&str>) -> String {
     let declared = content_type
         .and_then(header_charset)
-        .filter(|label| !is_latin1(label));
+        .filter(|label| !is_latin1(label))
+        // A header label encoding_rs does not know must not shadow a valid `<meta charset>`.
+        .filter(|label| Encoding::for_label(label.as_bytes()).is_some());
     let label = declared.or_else(|| meta_charset(body));
     if let Some(label) = label
         && let Some(encoding) = Encoding::for_label(label.as_bytes())
@@ -492,6 +494,18 @@ mod tests {
         );
         let (gbk, _, _) = encoding_rs::GBK.encode(text);
         assert_eq!(decode_body(&gbk, Some("text/html; charset=gbk")), text);
+    }
+
+    #[test]
+    fn an_unknown_header_charset_does_not_shadow_meta() {
+        let mut body = b"<html><head><meta charset=\"gbk\"></head><body>".to_vec();
+        let (gbk, _, _) = encoding_rs::GBK.encode("中文");
+        body.extend_from_slice(&gbk);
+        body.extend_from_slice(b"</body></html>");
+        assert_eq!(
+            decode_body(&body, Some("text/html; charset=definitely-unknown")),
+            "<html><head><meta charset=\"gbk\"></head><body>中文</body></html>"
+        );
     }
 
     #[test]

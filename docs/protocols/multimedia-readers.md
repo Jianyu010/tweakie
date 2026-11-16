@@ -393,10 +393,12 @@ prefers an `article`/`main`/role=main container, drops navigation, footers, scri
 and emits clean text; an unclosed script or style consumes to EOF and is dropped, while a void
 element such as `<embed>` is skipped before that rule so it cannot end the page early. `<br>` and
 `<hr>` keep their line break, and attribute parsing always advances on malformed input. A raw
-element closes only on a real end tag (`</scriptx>` does not end a script). A local `file://`
+element closes only on a real end tag (`</scriptx>` does not end a script), while a literal `<` in
+prose stays text and an unterminated tag marks the extraction truncated. A local `file://`
 document is trusted by its HTML extension rather than re-sniffed by its first 1024 bytes. Class
 and id noise hints match whole tokens (a candidate article is never dropped by a hint), and the
-attribute budget is document-wide rather than per element. The inline
+attribute budget is document-wide rather than per element. A header charset label that
+`encoding_rs` does not know falls through to the `<meta charset>` instead of shadowing it. The inline
 body is [`WEBPAGE_BODY_CHARS`] (64 KiB), links are capped at [`WEBPAGE_LINKS`] with 4 KiB reserved
 for the link section, and a capped link list is marked `content.truncated` instead of being
 presented as the whole page; viewport text is capped at [`WEBPAGE_VIEWPORT_CHARS`] (2 KiB).

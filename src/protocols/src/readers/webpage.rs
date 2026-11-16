@@ -684,11 +684,12 @@ impl Element {
             .chain(id.split_whitespace())
             .any(|token| {
                 NOISE_HINTS.iter().any(|hint| {
-                    if let Some(prefix) = hint.strip_suffix('-') {
+                    if hint.ends_with('-') {
+                        // Keep the separator: `share-` matches `share-buttons`, not `shared`.
                         token
-                            .get(..prefix.len())
-                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-                            && token.len() > prefix.len()
+                            .get(..hint.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(hint))
+                            && token.len() > hint.len()
                     } else {
                         token.eq_ignore_ascii_case(hint)
                     }
@@ -775,14 +776,38 @@ fn parse_html(html: &str) -> (Vec<Node>, String, bool) {
             index = next;
             continue;
         };
+        // A `<` starts a tag only when a tag can follow it. A literal `<` in prose (`a < b`) is
+        // kept as text instead of dropping the span up to the next `>` or the rest of the page.
+        if !after_lt
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'/' | b'!' | b'?'))
+        {
+            if nodes < MAX_HTML_NODES {
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(Node::Text("<".into())),
+                    None => roots.push(Node::Text("<".into())),
+                }
+                nodes += 1;
+            } else {
+                overflow = true;
+            }
+            index += 1;
+            continue;
+        }
         if after_lt.starts_with('!') || after_lt.starts_with('?') {
-            index = rest
-                .find('>')
-                .map(|found| index + found + 1)
-                .unwrap_or(html.len());
+            index = match rest.find('>') {
+                Some(found) => index + found + 1,
+                None => {
+                    overflow = true;
+                    html.len()
+                }
+            };
             continue;
         }
         let Some(end) = find_tag_end(html, index + 1) else {
+            // An unterminated tag consumes the rest of the input; mark the report truncated.
+            overflow = true;
             break;
         };
         let tag_body = &html[index + 1..end];
@@ -1685,6 +1710,43 @@ mod tests {
             "{:?}",
             extracted.text
         );
+    }
+
+    #[test]
+    fn a_prefix_hint_requires_its_separator() {
+        let extracted = extract_html(
+            r#"<article><p>article text</p><div class="shared"><p>shared text</p></div><div class="shareholder-info"><p>holder text</p></div><div class="share-buttons"><p>share chrome</p></div></article>"#,
+        );
+        assert!(
+            extracted.text.contains("shared text"),
+            "{:?}",
+            extracted.text
+        );
+        assert!(
+            extracted.text.contains("holder text"),
+            "{:?}",
+            extracted.text
+        );
+        assert!(
+            !extracted.text.contains("share chrome"),
+            "{:?}",
+            extracted.text
+        );
+    }
+
+    #[test]
+    fn a_literal_less_than_stays_in_the_text() {
+        let extracted = extract_html("<article><p>a < b and 5 > 2</p><p>after</p></article>");
+        assert!(extracted.text.contains("a < b"), "{:?}", extracted.text);
+        assert!(extracted.text.contains("after"), "{:?}", extracted.text);
+        let extracted = extract_html("<article><p>text < unclosed");
+        assert!(
+            extracted.text.contains("text < unclosed"),
+            "{:?}",
+            extracted.text
+        );
+        let extracted = extract_html("<article><p>text <div attr=\"x");
+        assert!(extracted.truncated);
     }
 
     #[test]

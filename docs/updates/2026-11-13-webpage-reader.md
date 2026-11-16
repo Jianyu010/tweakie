@@ -28,8 +28,11 @@
   extension rather than re-sniffed by its first 1024 bytes, and the candidate weight is computed
   once per candidate. Fourth review round: class/id noise hints match whole tokens (a candidate
   article is never noise by a hint), the attribute budget is document-wide (8192 pairs), and a
-  raw element closes only on a real end tag, so `</scriptx>` stays inside the script. Hermetic
-  tests cover
+  raw element closes only on a real end tag, so `</scriptx>` stays inside the script. Fifth review
+  round: a literal `<` in prose stays text (and an unterminated tag marks the extraction
+  truncated), a prefixed noise hint keeps its `-` separator (`share-` does not match `shared`),
+  and a header charset that `encoding_rs` does not know no longer shadows a valid
+  `<meta charset>`. Hermetic tests cover
   article extraction, login walls, refused and
   non-HTML responses, fetch failure, local files, live snapshots and caps, fallback, cancellation
   (including in-flight), redirect refusal, entity decoding, malformed HTML and the untrusted
