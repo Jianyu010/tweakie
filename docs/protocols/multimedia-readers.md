@@ -585,10 +585,11 @@ implements it without importing the document-family module. A provider report is
 `used_range` and `position_source`; its saved flag sets `source.saved`, and a false flag makes
 the file content `stale`. File content is never reported `live`. A provider's `live_format` is
 a cheap syntactic check of the focused app: when the context names no path or URL but the app is
-a known editor, the reader asks for the live state and takes an unsaved locator from the
-provider's display name. `DocumentLiveState.unsaved` distinguishes "never saved" from "the
-provider did not report identity"; a rooted `path` may name the file, and `notes` carry
-non-fatal findings such as several open documents. The reader never fabricates a path.
+a known editor, the reader asks for the live state and uses a `url` or rooted `path` when the
+state reports one. Only `DocumentLiveState.unsaved` produces an `unsaved` locator with the
+display name; a provider that reports neither a location nor `unsaved` yields a `none` locator
+and a neutral note, so a provider's missing identity is never called "never saved". `notes`
+carry non-fatal findings such as several open documents. The reader never fabricates a path.
 Without a position the block carries a `Downgraded` note that the live position is unknown, and
 `content.position_alignment` is `unknown`; with a position it is `cross-source`, because the
 file bytes and the editor's cursor are not proof of the same state.
@@ -605,7 +606,10 @@ locator with the display name, unless it is an `http(s)` web location: an online
 SharePoint/OneDrive document is saved but has no local path, so it is reported as a `url`
 locator with the display name and no fabricated path. A current page beyond the reported page
 count, or a selection that is not a cell range, is withheld with a note rather than reported
-as evidence. Reads run on a short-lived STA thread; the caller's deadline
+as evidence. Word's page count uses `ComputeStatistics`, which can force repagination on a
+large or dirty document; the 2 s bound and the per-app guard keep a slow count from stalling
+another app's live position and turn a timeout into a note. Reads run on a short-lived STA
+thread; the caller's deadline
 (capped at 2 s) and cancellation bound the wait, a timed-out worker is detached, and a per-app
 busy flag prevents a second worker for that app until it finishes without gating the others. COM failures, timeouts and cancellation are
 `Issue`s, never panics. macOS Office is `Unsupported` until a separate AppleScript/accessibility

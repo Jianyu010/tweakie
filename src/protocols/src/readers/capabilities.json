@@ -719,7 +719,7 @@
             "position": "L2",
             "saved_state": "L1"
           },
-          "notes": "Page/pages, selection range and Saved on a synthetic DOCX; an unsaved edit is reported stale. Never reads document text."
+          "notes": "Page/pages, selection range and Saved on a synthetic DOCX; an unsaved edit is reported stale. Never reads document text. The adapter's snapshot/path mapping is unit-tested with a fake backend; CI does not start Office."
         },
         {
           "app": "excel.exe",
@@ -731,7 +731,7 @@
             "position": "L2",
             "saved_state": "L1"
           },
-          "notes": "Active sheet/sheets, selection/used range and Saved on a synthetic XLSX. Never reads cell contents."
+          "notes": "Active sheet/sheets, selection/used range and Saved on a synthetic XLSX. Never reads cell contents. The adapter's snapshot/path mapping is unit-tested with a fake backend; CI does not start Office."
         },
         {
           "app": "powerpnt.exe",
@@ -743,7 +743,7 @@
             "position": "L2",
             "saved_state": "L1"
           },
-          "notes": "Current slide/slide count, selection size and Saved on a synthetic PPTX. Never reads slide text."
+          "notes": "Current slide/slide count, selection size and Saved on a synthetic PPTX. Never reads slide text. The adapter's snapshot/path mapping is unit-tested with a fake backend; CI does not start Office."
         },
         {
           "app": "notepad.exe",

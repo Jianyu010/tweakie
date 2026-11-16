@@ -170,6 +170,7 @@ impl Reader for DocumentReader {
             None => None,
         };
         let mut live_unsaved = false;
+        let mut live_unidentified = false;
         if source.live_only {
             let Some(state) = live.take() else {
                 return Err(ReaderFailure::spent(
@@ -187,7 +188,9 @@ impl Reader for DocumentReader {
                 (None, Some(path)) => {
                     source.locator = ReaderLocator::file(path.to_string_lossy().into_owned());
                 }
-                (None, None) => {
+                // No path and no URL: only `unsaved` says the document has no saved copy. A
+                // provider that reports neither identity nor `unsaved` simply did not locate it.
+                (None, None) if state.unsaved => {
                     live_unsaved = true;
                     let name = state
                         .display_name
@@ -196,6 +199,10 @@ impl Reader for DocumentReader {
                         .filter(|name| !name.is_empty())
                         .unwrap_or("untitled document");
                     source.locator = ReaderLocator::unsaved(name);
+                }
+                (None, None) => {
+                    live_unidentified = true;
+                    source.locator = ReaderLocator::none();
                 }
             }
             live = Some(state);
@@ -257,6 +264,9 @@ impl Reader for DocumentReader {
                 if live_unsaved {
                     "the document has no saved file; only its display name and live position \
                      are reported"
+                } else if live_unidentified {
+                    "the running app did not report the document's location; only its live \
+                     position is reported"
                 } else {
                     "the document was located through the running app; its content was not read \
                      in this live-only read"
@@ -2382,6 +2392,28 @@ mod tests {
             "https://example.sharepoint.com/report.docx"
         );
         assert_eq!(field(&report, "source.saved"), "true");
+        assert!(
+            !report.contains("the document has no saved file"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_live_document_without_identity_is_not_called_unsaved() {
+        let provider = LiveOnlyProvider(Some(DocumentLiveState {
+            saved: Some(true),
+            dirty_source: Some("office-com.Saved".into()),
+            display_name: Some("notes.txt".into()),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &live_only_context());
+        assert_eq!(field(&report, "locator.type"), "none");
+        assert_eq!(field(&report, "source.saved"), "true");
+        assert!(
+            report.contains("did not report the document's location"),
+            "{report}"
+        );
         assert!(
             !report.contains("the document has no saved file"),
             "{report}"
