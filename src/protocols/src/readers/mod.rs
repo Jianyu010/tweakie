@@ -44,8 +44,9 @@ pub use document::{
 pub use freshness::{DIRTY_MARKERS, LiveHandle, LiveState, dirty_marker, freshness_for};
 pub use pdf::{
     MAX_PDF_BYTES, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES, PDF_TOOL, PageProvider,
-    PdfReader,
+    PdfReader, ViewedPage,
 };
+pub use position::LivePositionProviders;
 pub use registry::{
     CapabilityView, Reader, ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderFailure,
     ReaderRegistry,

@@ -1,0 +1,450 @@
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::*;
+use crate::readers::{PageProvider, ViewedPage};
+use contracts::IssueKind;
+
+#[derive(Default)]
+struct FakeBackend {
+    snapshot: Mutex<Option<WpsSnapshot>>,
+    calls: AtomicUsize,
+    delay: Duration,
+}
+
+impl FakeBackend {
+    fn with(snapshot: WpsSnapshot) -> Arc<Self> {
+        Arc::new(Self {
+            snapshot: Mutex::new(Some(snapshot)),
+            ..Self::default()
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl WpsBackend for FakeBackend {
+    fn snapshot(
+        &self,
+        _: WpsApp,
+        _: Option<&Path>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<WpsSnapshot>, Issue> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        if cancel.is_cancelled() {
+            return Err(Issue::new(IssueKind::Cancelled, "cancelled in the worker"));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Issue::new(IssueKind::OverBudget, "deadline in the worker"));
+        }
+        Ok(self.snapshot.lock().unwrap().clone())
+    }
+}
+
+#[derive(Default)]
+struct FakePdf {
+    applies: bool,
+    path: Option<PathBuf>,
+    page: Option<ViewedPage>,
+    calls: AtomicUsize,
+}
+
+impl WpsPdfBackend for FakePdf {
+    fn applies(&self, _: u32) -> bool {
+        self.applies
+    }
+
+    fn document_path(
+        &self,
+        _: u32,
+        _: Option<Instant>,
+        _: &Cancel,
+    ) -> Result<Option<PathBuf>, Issue> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.path.clone())
+    }
+
+    fn viewed_page(
+        &self,
+        _: u32,
+        _: Option<Instant>,
+        _: &Cancel,
+    ) -> Result<Option<ViewedPage>, Issue> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.page)
+    }
+}
+
+fn context(id: &str, path: Option<&str>) -> ReaderContext {
+    ReaderContext {
+        app: Some(crate::readers::ReaderApp {
+            id: Some(id.into()),
+            pid: Some(42),
+            ..crate::readers::ReaderApp::default()
+        }),
+        document_path: path.map(str::to_owned),
+        platform: Platform::Windows,
+        ..ReaderContext::default()
+    }
+}
+
+fn state(provider: &WpsPositionProvider, context: &ReaderContext) -> DocumentLiveState {
+    let format = wps_app(context).expect("a WPS app").format();
+    provider
+        .live_state(context, format, None, &Cancel::default())
+        .expect("the fake backend reads")
+        .expect("a live document")
+}
+
+fn writer_snapshot() -> WpsSnapshot {
+    WpsSnapshot {
+        full_name: r"C:\Users\example\Report.docx".into(),
+        name: "Report.docx".into(),
+        saved: Some(true),
+        page: Some(3),
+        pages: Some(10),
+        selection: Some("range 5..20, length 15".into()),
+        ..WpsSnapshot::default()
+    }
+}
+
+#[test]
+fn a_saved_writer_document_yields_path_page_and_saved_flag() {
+    let backend = FakeBackend::with(writer_snapshot());
+    let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));
+    let state = state(
+        &provider,
+        &context(r"C:\Program Files\WPS Office\wps.exe", None),
+    );
+    assert_eq!(
+        state.path.as_deref(),
+        Some(Path::new(r"C:\Users\example\Report.docx"))
+    );
+    assert_eq!(state.display_name.as_deref(), Some("Report.docx"));
+    assert!(!state.unsaved);
+    assert_eq!(state.saved, Some(true));
+    assert_eq!(state.dirty_source.as_deref(), Some(WPS_DIRTY_SOURCE));
+    assert_eq!(state.position.page, Some(3));
+    assert_eq!(state.position.pages, Some(10));
+    assert_eq!(
+        state.position.selection.as_deref(),
+        Some("range 5..20, length 15")
+    );
+    assert_eq!(state.position.source.as_deref(), Some("com"));
+}
+
+#[test]
+fn an_unsaved_document_has_a_display_name_and_no_path() {
+    let backend = FakeBackend::with(WpsSnapshot {
+        full_name: String::new(),
+        path_hint: String::new(),
+        name: "Document1".into(),
+        saved: Some(false),
+        sheet: Some("Sheet1".into()),
+        sheets: Some(1),
+        ..WpsSnapshot::default()
+    });
+    let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));
+    let state = provider
+        .live_state(
+            &context(r"C:\WPS\et.exe", None),
+            DocumentFormat::Xlsx,
+            None,
+            &Cancel::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.path, None);
+    assert!(state.unsaved);
+    assert_eq!(state.display_name.as_deref(), Some("Document1"));
+    assert_eq!(state.saved, Some(false));
+    assert_eq!(state.position.sheet.as_deref(), Some("Sheet1"));
+}
+
+#[test]
+fn an_unsaved_name_is_never_turned_into_a_path() {
+    let backend = FakeBackend::with(WpsSnapshot {
+        full_name: "Document1".into(),
+        name: "Document1".into(),
+        ..WpsSnapshot::default()
+    });
+    let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));
+    let state = state(&provider, &context("wps.exe", None));
+    assert_eq!(state.path, None);
+    assert!(state.unsaved);
+    assert_eq!(state.display_name.as_deref(), Some("Document1"));
+}
+
+#[test]
+fn an_empty_full_name_with_a_rooted_path_hint_forms_the_path() {
+    let backend = FakeBackend::with(WpsSnapshot {
+        full_name: String::new(),
+        path_hint: r"C:\Users\example".into(),
+        name: "Report.docx".into(),
+        saved: Some(true),
+        ..WpsSnapshot::default()
+    });
+    let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));
+    let state = state(&provider, &context("wps.exe", None));
+    assert_eq!(
+        state.path.as_deref(),
+        Some(Path::new(r"C:\Users\example\Report.docx"))
+    );
+    assert!(!state.unsaved);
+}
+
+#[test]
+fn a_web_hosted_document_is_saved_with_a_url_and_no_path() {
+    let backend = FakeBackend::with(WpsSnapshot {
+        full_name: "https://example.sharepoint.com/sites/team/Report.docx".into(),
+        name: "Report.docx".into(),
+        saved: Some(true),
+        ..WpsSnapshot::default()
+    });
+    let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));
+    let state = state(&provider, &context("wps.exe", None));
+    assert_eq!(state.path, None);
+    assert!(!state.unsaved);
+    assert_eq!(
+        state.url.as_deref(),
+        Some("https://example.sharepoint.com/sites/team/Report.docx")
+    );
+}
+
+#[test]
+fn a_format_mismatch_does_not_attach() {
+    let backend = FakeBackend::with(writer_snapshot());
+    let fake = backend.clone() as Arc<dyn WpsBackend>;
+    let provider = WpsPositionProvider::with_backends(fake, Arc::new(FakePdf::default()));
+    let result = provider
+        .live_state(
+            &context("wps.exe", None),
+            DocumentFormat::Pptx,
+            None,
+            &Cancel::default(),
+        )
+        .unwrap();
+    assert!(result.is_none());
+    assert_eq!(backend.calls(), 0);
+}
+
+#[test]
+fn a_non_wps_app_and_a_pdf_context_do_not_attach_as_a_document() {
+    let backend = FakeBackend::with(writer_snapshot());
+    let provider = WpsPositionProvider::with_backends(backend, Arc::new(FakePdf::default()));
+    assert!(
+        provider
+            .live_state(
+                &context("winword.exe", None),
+                DocumentFormat::Docx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        provider
+            .live_state(
+                &context("wps.exe", Some(r"C:\docs\paper.pdf")),
+                DocumentFormat::Docx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(provider.live_format(&context("wps.exe", None)).is_some());
+    assert!(
+        provider
+            .live_format(&context("notepad.exe", None))
+            .is_none()
+    );
+}
+
+#[test]
+fn wps_apps_are_recognized_by_executable_and_name() {
+    assert_eq!(
+        wps_app(&context(r"C:\WPS\wps.exe", None)),
+        Some(WpsApp::Writer)
+    );
+    assert_eq!(wps_app(&context("et.exe", None)), Some(WpsApp::Spreadsheet));
+    assert_eq!(
+        wps_app(&context("wpp.exe", None)),
+        Some(WpsApp::Presentation)
+    );
+    let mut named = context("other.exe", None);
+    named.app.as_mut().unwrap().name = Some("WPS Spreadsheet".into());
+    assert_eq!(wps_app(&named), Some(WpsApp::Spreadsheet));
+    assert_eq!(wps_app(&context("wpspdf.exe", None)), None);
+}
+
+#[test]
+fn a_pdf_context_on_another_platform_does_not_apply() {
+    let mut context = context("wpspdf.exe", None);
+    context.platform = Platform::MacOs;
+    assert!(wps_pdf_pid(&context).is_none());
+    assert!(wps_app(&context).is_none());
+}
+
+#[test]
+fn cancellation_before_the_worker_returns_cancelled() {
+    let backend = FakeBackend::with(writer_snapshot());
+    let fake = backend.clone() as Arc<dyn WpsBackend>;
+    let provider = WpsPositionProvider::with_backends(fake, Arc::new(FakePdf::default()));
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let issue = provider
+        .live_state(
+            &context("wps.exe", None),
+            DocumentFormat::Docx,
+            None,
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Cancelled);
+    assert_eq!(backend.calls(), 0);
+}
+
+#[test]
+fn a_hung_worker_is_abandoned_and_the_next_call_is_not_stacked() {
+    let backend = Arc::new(FakeBackend {
+        snapshot: Mutex::new(Some(writer_snapshot())),
+        delay: Duration::from_millis(150),
+        ..FakeBackend::default()
+    });
+    let fake = backend.clone() as Arc<dyn WpsBackend>;
+    let provider = WpsPositionProvider::with_backends(fake, Arc::new(FakePdf::default()));
+    let deadline = Instant::now() + Duration::from_millis(30);
+    let issue = provider
+        .live_state(
+            &context("wps.exe", None),
+            DocumentFormat::Docx,
+            Some(deadline),
+            &Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::OverBudget);
+
+    let issue = provider
+        .live_state(
+            &context("wps.exe", None),
+            DocumentFormat::Docx,
+            None,
+            &Cancel::default(),
+        )
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Downgraded);
+    assert_eq!(backend.calls(), 1);
+
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        provider
+            .live_state(
+                &context("wps.exe", None),
+                DocumentFormat::Docx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(backend.calls(), 2);
+}
+
+#[test]
+fn a_wedged_writer_worker_does_not_block_spreadsheet() {
+    let backend = Arc::new(FakeBackend {
+        snapshot: Mutex::new(Some(writer_snapshot())),
+        delay: Duration::from_millis(150),
+        ..FakeBackend::default()
+    });
+    let fake = backend.clone() as Arc<dyn WpsBackend>;
+    let provider = WpsPositionProvider::with_backends(fake, Arc::new(FakePdf::default()));
+    let deadline = Instant::now() + Duration::from_millis(30);
+    assert_eq!(
+        provider
+            .live_state(
+                &context("wps.exe", None),
+                DocumentFormat::Docx,
+                Some(deadline),
+                &Cancel::default()
+            )
+            .unwrap_err()
+            .kind,
+        IssueKind::OverBudget
+    );
+    assert!(
+        provider
+            .live_state(
+                &context("et.exe", None),
+                DocumentFormat::Xlsx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(backend.calls(), 2);
+}
+
+#[test]
+fn the_pdf_seam_uses_the_wps_backends() {
+    let pdf = Arc::new(FakePdf {
+        applies: true,
+        path: Some(PathBuf::from(r"C:\docs\paper.pdf")),
+        page: Some(ViewedPage {
+            page: 3,
+            pages: Some(10),
+        }),
+        ..FakePdf::default()
+    });
+    let provider = WpsPositionProvider::with_backends(
+        Arc::new(FakeBackend::default()),
+        pdf.clone() as Arc<dyn WpsPdfBackend>,
+    );
+    let context = context("wps.exe", None);
+    assert!(provider.applies(&context));
+    assert_eq!(
+        provider
+            .document_path(&context, &Cancel::default())
+            .unwrap()
+            .as_deref(),
+        Some(Path::new(r"C:\docs\paper.pdf"))
+    );
+    assert_eq!(
+        provider.viewed_page(&context, &Cancel::default()).unwrap(),
+        Some(ViewedPage {
+            page: 3,
+            pages: Some(10)
+        })
+    );
+    assert_eq!(pdf.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_pdf_seam_does_not_apply_outside_a_wps_pdf_process() {
+    let pdf = Arc::new(FakePdf {
+        applies: false,
+        ..FakePdf::default()
+    });
+    let provider = WpsPositionProvider::with_backends(
+        Arc::new(FakeBackend::default()),
+        pdf as Arc<dyn WpsPdfBackend>,
+    );
+    assert!(!provider.applies(&context("wps.exe", None)));
+    assert!(!provider.applies(&context("winword.exe", None)));
+    assert!(
+        provider
+            .document_path(&context("winword.exe", None), &Cancel::default())
+            .unwrap()
+            .is_none()
+    );
+}

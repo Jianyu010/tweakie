@@ -156,7 +156,7 @@
             "saved_state": "L1",
             "pdf_page": "L2"
           },
-          "notes": "Read-only adapter: PDF path from the process command line and current page from the PDF window UIA label. Writer/Spreadsheet/Presentation metadata through COM is listed under the document kind. It never starts, saves, closes or reads document text. Unsaved documents use locator.type=unsaved."
+          "notes": "Implemented read-only adapter (#235): PDF path from the process command line and current/total from the PDF window UIA label, with a Downgraded issue when the tree lacks the label. Writer/Spreadsheet/Presentation metadata through COM is listed under the document kind. It never starts, saves, closes or reads document text. Unsaved documents use locator.type=unsaved. UIA trees of other WPS versions are unverified; CI does not start WPS."
         },
         {
           "app": "SumatraPDF.exe|FoxitReader.exe|NitroPDF.exe|PDF24.exe",
@@ -707,7 +707,7 @@
             "sheet_selection": "L2",
             "slide_position": "L2"
           },
-          "notes": "Writer/Spreadsheet/Presentation metadata and current position only; never reads document text. A live unsaved presentation merged as stale/cross-source."
+          "notes": "Implemented read-only adapter (#235) via KWPS/KET/KWPP: FullName/Path/Name, Saved and Writer page/page count/selection, Spreadsheet sheet count/selection/used range, and Presentation slide count/slide/selection size. Never reads document text or cell contents; an empty Path is unsaved and is never leaked as a path. Snapshot and path mapping are unit-tested with a fake backend; CI does not start WPS, so live versions remain unverified."
         },
         {
           "app": "winword.exe",

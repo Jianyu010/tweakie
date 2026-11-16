@@ -60,10 +60,14 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   first open document, and reports path or unsaved display name, `Saved`, page/count,
   sheet/count/selection/used range, slide/count/selection size under an STA thread with the
   caller's deadline and cancellation; it never starts, saves, closes, activates or reads
-  document text. The WPS and Notepad adapters (#235–#236) remain in flight. Windows is the
-  only platform with live reader evidence; macOS shares the same seam and is expected through
-  AX, Office COM reports `Unsupported` there pending a separate AppleScript/accessibility
-  adapter, and Linux is compile/test only.
+  document text. The WPS adapter (#235) reads the same Writer/Spreadsheet/Presentation
+  metadata through the `KWPS`/`KET`/`KWPP` ProgIDs (with `Path` empty never leaked as a path) and
+  adds a PDF page seam: the path comes from the WPS process command line and the current/total
+  from the PDF window's UIA label, with an issue instead of a guessed page for a different tree.
+  The PDF reader is now registered with that provider. The Notepad adapter (#236) remains in
+  flight. Windows is the only platform with live reader evidence; macOS shares the same seam and
+  is expected through AX, Office COM and WPS report `Unsupported` there pending separate
+  adapters, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: Implemented `ambient-rt` `AttentionWorkingSet` (model-free spatial +
   temporal multi-window attention scoring), upgraded `BehaviorEngine` (split-screen seam avoidance &
   ping-pong hold hysteresis) and `PresentationArbiter` (working-set highlight retention & cognitive

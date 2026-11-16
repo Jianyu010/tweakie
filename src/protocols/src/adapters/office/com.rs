@@ -20,32 +20,19 @@ mod binding {
 
     use common::Cancel;
     use contracts::{Issue, IssueKind};
-    use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
-        DISPATCH_PROPERTYGET, DISPPARAMS, IDispatch,
-    };
-    use windows::Win32::System::Ole::GetActiveObject;
-    use windows::Win32::System::Variant::{
-        VARIANT, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_EMPTY, VT_I2, VT_I4, VT_NULL, VariantClear,
-    };
-    use windows::core::{GUID, IUnknown, Interface, PCWSTR};
+    use windows::core::GUID;
+
+    use crate::adapters::dispatch::{self, Object, Session};
 
     use super::super::{
-        OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, same_path, select_document,
+        OfficeApp, OfficeBackend, OfficeSnapshot, bounded_count, counted, same_path,
+        select_document,
     };
-
-    /// `IID_NULL` is not exported by the generated bindings; IDispatch uses it for the
-    /// property/method interface when late binding.
-    const IID_NULL: GUID = GUID::zeroed();
 
     /// The CLSIDs of the three running automation servers.
     const WORD_CLSID: GUID = GUID::from_u128(0x000209FF_0000_0000_C000_000000000046);
     const EXCEL_CLSID: GUID = GUID::from_u128(0x00024500_0000_0000_C000_000000000046);
     const POWERPOINT_CLSID: GUID = GUID::from_u128(0x91493441_5A91_11CF_8700_00AA0060263B);
-
-    // A closed app is the normal "no live position" case, not a failure.
-    const MK_E_UNAVAILABLE: i32 = 0x8004_01E3u32 as i32;
-    const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
 
     // Word's read-only enum arguments.
     const WD_ACTIVE_END_PAGE_NUMBER: i32 = 3;
@@ -64,7 +51,7 @@ mod binding {
             deadline: Option<Instant>,
             cancel: &Cancel,
         ) -> Result<Option<OfficeSnapshot>, Issue> {
-            let _session = Session::enter()?;
+            let _session = Session::enter("Office")?;
             let Some(application) = attach(app)? else {
                 return Ok(None);
             };
@@ -113,30 +100,6 @@ mod binding {
         }
     }
 
-    struct Session;
-
-    impl Session {
-        fn enter() -> Result<Self, Issue> {
-            // Office automation objects are apartment-bound; the worker thread owns this STA
-            // until it returns to the provider.
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-                .ok()
-                .map_err(|error| {
-                    Issue::new(
-                        IssueKind::Failed,
-                        format!("Office COM could not initialize an STA apartment: {error}"),
-                    )
-                })?;
-            Ok(Self)
-        }
-    }
-
-    impl Drop for Session {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-
     /// Attach to an already-running server. `None` means the app is not running: the provider
     /// reports no live state and the reader keeps its saved-file path.
     fn attach(app: OfficeApp) -> Result<Option<Object>, Issue> {
@@ -145,207 +108,7 @@ mod binding {
             OfficeApp::Excel => &EXCEL_CLSID,
             OfficeApp::PowerPoint => &POWERPOINT_CLSID,
         };
-        let mut running: Option<IUnknown> = None;
-        match unsafe { GetActiveObject(clsid, None, &mut running) } {
-            Ok(()) => {}
-            Err(error) if is_not_running(&error) => return Ok(None),
-            Err(error) => {
-                return Err(Issue::new(
-                    IssueKind::Failed,
-                    format!(
-                        "{} COM could not attach to the running app (HRESULT {:#010x})",
-                        app.label(),
-                        error.code().0 as u32
-                    ),
-                ));
-            }
-        }
-        let running = running.ok_or_else(|| {
-            Issue::new(
-                IssueKind::Failed,
-                format!("{} COM returned no running instance", app.label()),
-            )
-        })?;
-        let dispatch: IDispatch = running.cast().map_err(|error| {
-            Issue::new(
-                IssueKind::Failed,
-                format!(
-                    "{} COM did not expose IDispatch (HRESULT {:#010x})",
-                    app.label(),
-                    error.code().0 as u32
-                ),
-            )
-        })?;
-        Ok(Some(Object(dispatch)))
-    }
-
-    fn is_not_running(error: &windows::core::Error) -> bool {
-        matches!(error.code().0, MK_E_UNAVAILABLE | REGDB_E_CLASSNOTREG)
-    }
-
-    /// A value read from one IDispatch call. COM objects are cloned (AddRef) before the result
-    /// variant is cleared.
-    enum Value {
-        Empty,
-        Int(i32),
-        Bool(bool),
-        Text(String),
-        Object(Object),
-    }
-
-    /// One automation object. It lives and dies on the worker's STA thread.
-    struct Object(IDispatch);
-
-    impl Object {
-        fn object(&self, name: &str) -> Result<Self, Issue> {
-            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
-                Value::Object(object) => Ok(object),
-                _ => Err(type_issue(name, "an object")),
-            }
-        }
-
-        fn text(&self, name: &str) -> Result<String, Issue> {
-            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
-                Value::Text(text) => Ok(text),
-                _ => Err(type_issue(name, "text")),
-            }
-        }
-
-        fn integer(&self, name: &str) -> Result<i32, Issue> {
-            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
-                Value::Int(value) => Ok(value),
-                _ => Err(type_issue(name, "an integer")),
-            }
-        }
-
-        fn boolean(&self, name: &str) -> Result<bool, Issue> {
-            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
-                Value::Bool(value) => Ok(value),
-                _ => Err(type_issue(name, "a boolean")),
-            }
-        }
-
-        fn call_object(&self, name: &str, arg: i32) -> Result<Self, Issue> {
-            let mut args = [integer_argument(arg)];
-            match self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &mut args)? {
-                Value::Object(object) => Ok(object),
-                _ => Err(type_issue(name, "an object")),
-            }
-        }
-
-        fn call_integer(&self, name: &str, arg: i32) -> Result<i32, Issue> {
-            let mut args = [integer_argument(arg)];
-            match self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &mut args)? {
-                Value::Int(value) => Ok(value),
-                _ => Err(type_issue(name, "an integer")),
-            }
-        }
-
-        fn invoke(
-            &self,
-            name: &str,
-            flags: DISPATCH_FLAGS,
-            args: &mut [VARIANT],
-        ) -> Result<Value, Issue> {
-            let mut dispid = 0;
-            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            let pointer = PCWSTR(wide.as_ptr());
-            unsafe { self.0.GetIDsOfNames(&IID_NULL, &pointer, 1, 0, &mut dispid) }.map_err(
-                |error| {
-                    Issue::new(
-                        IssueKind::Failed,
-                        format!(
-                            "Office has no property named {name} (HRESULT {:#010x})",
-                            error.code().0 as u32
-                        ),
-                    )
-                },
-            )?;
-            let params = DISPPARAMS {
-                rgvarg: args.as_mut_ptr(),
-                rgdispidNamedArgs: std::ptr::null_mut(),
-                cArgs: args.len() as u32,
-                cNamedArgs: 0,
-            };
-            let mut result = ManagedVariant::default();
-            let outcome = unsafe {
-                self.0.Invoke(
-                    dispid,
-                    &IID_NULL,
-                    0,
-                    flags,
-                    &params,
-                    Some(&mut result.0),
-                    None,
-                    None,
-                )
-            };
-            // Integer arguments own nothing, but clearing is still the correct contract.
-            for arg in args {
-                unsafe {
-                    let _ = VariantClear(arg);
-                }
-            }
-            outcome.map_err(|error| {
-                Issue::new(
-                    IssueKind::Failed,
-                    format!(
-                        "Office could not read {name} (HRESULT {:#010x})",
-                        error.code().0 as u32
-                    ),
-                )
-            })?;
-            take_value(&result)
-        }
-    }
-
-    #[derive(Default)]
-    struct ManagedVariant(VARIANT);
-
-    impl Drop for ManagedVariant {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = VariantClear(&mut self.0);
-            }
-        }
-    }
-
-    fn integer_argument(value: i32) -> VARIANT {
-        let mut variant = VARIANT::default();
-        unsafe {
-            let inner = &mut *variant.Anonymous.Anonymous;
-            inner.vt = VT_I4;
-            inner.Anonymous.lVal = value;
-        }
-        variant
-    }
-
-    fn take_value(value: &ManagedVariant) -> Result<Value, Issue> {
-        unsafe {
-            let variant = &value.0.Anonymous.Anonymous;
-            match variant.vt {
-                VT_EMPTY | VT_NULL => Ok(Value::Empty),
-                VT_BOOL => Ok(Value::Bool(variant.Anonymous.boolVal.0 != 0)),
-                VT_I4 => Ok(Value::Int(variant.Anonymous.lVal)),
-                VT_I2 => Ok(Value::Int(variant.Anonymous.iVal as i32)),
-                VT_BSTR => Ok(Value::Text(variant.Anonymous.bstrVal.to_string())),
-                VT_DISPATCH => match (*variant.Anonymous.pdispVal).clone() {
-                    Some(object) => Ok(Value::Object(Object(object))),
-                    None => Ok(Value::Empty),
-                },
-                other => Err(Issue::new(
-                    IssueKind::Failed,
-                    format!("Office returned an unsupported value type {}", other.0),
-                )),
-            }
-        }
-    }
-
-    fn type_issue(name: &str, expected: &str) -> Issue {
-        Issue::new(
-            IssueKind::Failed,
-            format!("Office reported {name} as something other than {expected}"),
-        )
+        dispatch::attach_clsid(clsid, app.label())
     }
 
     struct DocumentEntry {
@@ -657,28 +420,8 @@ mod binding {
         }
     }
 
-    fn counted(count: i32, noun: &str) -> String {
-        if count == 1 {
-            format!("1 {noun}")
-        } else {
-            format!("{count} {noun}s")
-        }
-    }
-
     fn check(deadline: Option<Instant>, cancel: &Cancel) -> Result<(), Issue> {
-        if cancel.is_cancelled() {
-            return Err(Issue::new(
-                IssueKind::Cancelled,
-                "the Office live read was cancelled",
-            ));
-        }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(Issue::new(
-                IssueKind::OverBudget,
-                "the Office live read ran out of time",
-            ));
-        }
-        Ok(())
+        dispatch::check(deadline, cancel, "Office")
     }
 }
 

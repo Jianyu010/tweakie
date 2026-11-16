@@ -124,6 +124,56 @@ pub struct DocumentLiveState {
 /// A read-only live-position channel for an open document. Implementations are the Office COM
 /// (#234), WPS (#235) and Notepad UIA (#236) adapters. They must not open, focus, save or
 /// change a document, and must observe the caller's deadline and cancellation.
+/// Several live channels behind one seam. Each provider claims the apps it recognizes; the set
+/// asks them in order and returns the first state. A provider error is kept while later
+/// providers still get their chance, so an unrelated adapter cannot turn another app's failure
+/// into a successful empty read.
+pub struct LivePositionProviders {
+    providers: Vec<std::sync::Arc<dyn DocumentPositionProvider>>,
+}
+
+impl LivePositionProviders {
+    pub fn new(providers: Vec<std::sync::Arc<dyn DocumentPositionProvider>>) -> Self {
+        Self { providers }
+    }
+}
+
+impl DocumentPositionProvider for LivePositionProviders {
+    fn live_format(&self, context: &ReaderContext) -> Option<DocumentFormat> {
+        self.providers
+            .iter()
+            .find_map(|provider| provider.live_format(context))
+    }
+
+    fn live_state(
+        &self,
+        context: &ReaderContext,
+        format: DocumentFormat,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<DocumentLiveState>, Issue> {
+        let mut first_error = None;
+        for provider in &self.providers {
+            match provider.live_state(context, format, deadline, cancel) {
+                Ok(Some(state)) => return Ok(Some(state)),
+                Ok(None) => {}
+                Err(error)
+                    if cancel.is_cancelled() || error.kind == contracts::IssueKind::OverBudget =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+}
+
 pub trait DocumentPositionProvider: Send + Sync {
     /// The format of a live document the context cannot name, such as an unsaved one. This is a
     /// cheap check of the focused app, never a live call: the reader uses it only to decide
@@ -143,7 +193,117 @@ pub trait DocumentPositionProvider: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use contracts::IssueKind;
+
     use super::*;
+
+    struct Fixed {
+        format: Option<DocumentFormat>,
+        state: Option<DocumentLiveState>,
+        error: Option<Issue>,
+    }
+
+    impl DocumentPositionProvider for Fixed {
+        fn live_format(&self, _: &ReaderContext) -> Option<DocumentFormat> {
+            self.format
+        }
+
+        fn live_state(
+            &self,
+            _: &ReaderContext,
+            _: DocumentFormat,
+            _: Option<Instant>,
+            _: &Cancel,
+        ) -> Result<Option<DocumentLiveState>, Issue> {
+            match (&self.error, self.state.clone()) {
+                (Some(error), _) => Err(error.clone()),
+                (None, state) => Ok(state),
+            }
+        }
+    }
+
+    fn live(page: u32) -> DocumentLiveState {
+        DocumentLiveState {
+            position: DocumentPosition {
+                page: Some(page),
+                ..DocumentPosition::default()
+            },
+            ..DocumentLiveState::default()
+        }
+    }
+
+    #[test]
+    fn the_first_provider_with_a_state_wins() {
+        let set = LivePositionProviders::new(vec![
+            Arc::new(Fixed {
+                format: None,
+                state: None,
+                error: None,
+            }),
+            Arc::new(Fixed {
+                format: Some(DocumentFormat::Docx),
+                state: Some(live(4)),
+                error: None,
+            }),
+        ]);
+        let context = ReaderContext::default();
+        assert_eq!(set.live_format(&context), Some(DocumentFormat::Docx));
+        assert_eq!(
+            set.live_state(&context, DocumentFormat::Docx, None, &Cancel::default())
+                .unwrap()
+                .unwrap()
+                .position
+                .page,
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn one_provider_error_does_not_hide_another_apps_state() {
+        let set = LivePositionProviders::new(vec![
+            Arc::new(Fixed {
+                format: Some(DocumentFormat::Docx),
+                state: None,
+                error: Some(Issue::new(IssueKind::Failed, "Office failed")),
+            }),
+            Arc::new(Fixed {
+                format: Some(DocumentFormat::Xlsx),
+                state: Some(live(2)),
+                error: None,
+            }),
+        ]);
+        let state = set
+            .live_state(
+                &ReaderContext::default(),
+                DocumentFormat::Xlsx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.position.page, Some(2));
+    }
+
+    #[test]
+    fn the_first_error_is_reported_when_no_provider_has_a_state() {
+        let set = LivePositionProviders::new(vec![Arc::new(Fixed {
+            format: Some(DocumentFormat::Docx),
+            state: None,
+            error: Some(Issue::new(IssueKind::Failed, "the app is busy")),
+        })]);
+        let issue = set
+            .live_state(
+                &ReaderContext::default(),
+                DocumentFormat::Docx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap_err();
+        assert_eq!(issue.kind, IssueKind::Failed);
+        assert!(issue.message.contains("busy"));
+    }
 
     #[test]
     fn a_selection_alone_is_a_position() {

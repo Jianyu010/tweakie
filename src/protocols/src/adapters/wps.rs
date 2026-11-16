@@ -1,0 +1,380 @@
+//! WPS Office live-position adapter (#235, part of #205).
+//!
+//! Attaches to an already-running WPS Writer, Spreadsheet or Presentation through its COM
+//! automation server (`KWPS.Application`, `KET.Application`, `KWPP.Application`) and reads only
+//! properties: the document's `FullName`/`Path`/`Name`, the `Saved` flag, the current
+//! page/sheet/slide, totals and selection metadata. The WPS PDF view is not a COM server: its
+//! file comes from the process command line (the `/prometheus /pdf "<path>"` form) and its
+//! current page/total from the PDF window's UI Automation label.
+//!
+//! The adapters are read-only. They never start WPS, open, save, close, activate or modify a
+//! document, and never read document text or cell contents. The document-family reader consumes
+//! [`DocumentPositionProvider`]; the PDF reader consumes [`PageProvider`]. This module imports
+//! neither reader.
+//!
+//! Every read runs on a short-lived worker, bounded by the caller's deadline (capped at
+//! [`WPS_TIMEOUT`]) and cancellation. A worker that outlives a deadline is detached, and one
+//! in-flight guard per app stops a second worker from stacking behind a wedged app. Every failure
+//! becomes an [`Issue`], never a panic. The COM and process bindings are Windows-only; macOS and
+//! Linux WPS are out of scope.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use common::Cancel;
+use contracts::Issue;
+use driver::{OsDriver, Platform};
+
+use crate::readers::ReaderContext;
+use crate::readers::position::{
+    DocumentFormat, DocumentLiveState, DocumentPosition, DocumentPositionProvider,
+};
+use crate::readers::{PageProvider, ViewedPage};
+
+#[cfg(windows)]
+use super::live::{bounded_count, counted, same_path, select_document};
+use super::live::{document_identity, fresh_guards, run_bounded, target_path};
+
+mod com;
+mod pdf;
+
+/// The opener property the saved flag comes from; rendered as `source.dirty_source`.
+pub const WPS_DIRTY_SOURCE: &str = "wps-com.Saved";
+
+/// The longest a single live read may wait for WPS, even without a caller deadline.
+pub const WPS_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// The live channel each COM position field came from.
+const POSITION_SOURCE: &str = "com";
+
+/// Which WPS automation server owns the focused app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WpsApp {
+    Writer,
+    Spreadsheet,
+    Presentation,
+}
+
+impl WpsApp {
+    pub(crate) const fn format(self) -> DocumentFormat {
+        match self {
+            Self::Writer => DocumentFormat::Docx,
+            Self::Spreadsheet => DocumentFormat::Xlsx,
+            Self::Presentation => DocumentFormat::Pptx,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Writer => "WPS Writer",
+            Self::Spreadsheet => "WPS Spreadsheet",
+            Self::Presentation => "WPS Presentation",
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) const fn progid(self) -> &'static str {
+        match self {
+            Self::Writer => "KWPS.Application",
+            Self::Spreadsheet => "KET.Application",
+            Self::Presentation => "KWPP.Application",
+        }
+    }
+
+    /// The app's slot in the provider's per-app in-flight guards.
+    const fn index(self) -> usize {
+        match self {
+            Self::Writer => 0,
+            Self::Spreadsheet => 1,
+            Self::Presentation => 2,
+        }
+    }
+}
+
+/// The PDF worker's slot after the three document apps.
+const PDF_GUARD: usize = 3;
+
+/// The plain-data result of one COM read. COM objects never leave the worker thread.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WpsSnapshot {
+    pub full_name: String,
+    /// The editor's `Path` property. It is empty for a never-saved document and is never turned
+    /// into a locator on its own.
+    pub path_hint: String,
+    pub name: String,
+    pub saved: Option<bool>,
+    pub page: Option<u32>,
+    pub pages: Option<u32>,
+    pub sheet: Option<String>,
+    pub sheets: Option<u32>,
+    pub slide: Option<u32>,
+    pub slides: Option<u32>,
+    pub selection: Option<String>,
+    pub used_range: Option<String>,
+    pub notes: Vec<Issue>,
+}
+
+impl WpsSnapshot {
+    /// The provider state. An empty or non-rooted `FullName` means the document has never been
+    /// saved, unless it is a web location; either way the display name is the only locator.
+    fn into_live_state(self) -> DocumentLiveState {
+        let identity = document_identity(&self.full_name, &self.path_hint, &self.name);
+        let dirty_source = self.saved.map(|_| WPS_DIRTY_SOURCE.to_string());
+        DocumentLiveState {
+            position: DocumentPosition {
+                page: self.page,
+                pages: self.pages,
+                sheet: self.sheet,
+                sheets: self.sheets,
+                slide: self.slide,
+                slides: self.slides,
+                selection: self.selection,
+                used_range: self.used_range,
+                source: Some(POSITION_SOURCE.into()),
+                ..DocumentPosition::default()
+            },
+            saved: self.saved,
+            dirty_source,
+            path: identity.path,
+            url: identity.url,
+            unsaved: identity.unsaved,
+            display_name: identity.display_name,
+            notes: self.notes,
+        }
+    }
+}
+
+/// The native document reader. `Ok(None)` means WPS is not running or has no open document.
+pub(crate) trait WpsBackend: Send + Sync {
+    fn snapshot(
+        &self,
+        app: WpsApp,
+        target: Option<&Path>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<WpsSnapshot>, Issue>;
+}
+
+/// The native PDF view reader: the command-line path and the UIA page label.
+pub(crate) trait WpsPdfBackend: Send + Sync {
+    /// Whether the process command line shows the WPS PDF view. Cheap and read-only; used by
+    /// `PdfReader::applies` before any page read.
+    fn applies(&self, pid: u32) -> bool;
+
+    fn document_path(
+        &self,
+        pid: u32,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<PathBuf>, Issue>;
+
+    fn viewed_page(
+        &self,
+        pid: u32,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<ViewedPage>, Issue>;
+}
+
+/// A read-only WPS live-position provider for the document and PDF readers.
+pub struct WpsPositionProvider {
+    backend: Arc<dyn WpsBackend>,
+    pdf: Arc<dyn WpsPdfBackend>,
+    /// One in-flight guard per WPS app plus one for the PDF view: a wedged Writer must not stop
+    /// Spreadsheet, Presentation or PDF reads.
+    busy: [Arc<AtomicBool>; 4],
+}
+
+impl WpsPositionProvider {
+    pub fn new(driver: Arc<dyn OsDriver>) -> Self {
+        Self {
+            backend: Arc::new(com::ComBackend),
+            pdf: Arc::new(pdf::PdfBackend::new(driver)),
+            busy: fresh_guards(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_backends(backend: Arc<dyn WpsBackend>, pdf: Arc<dyn WpsPdfBackend>) -> Self {
+        Self {
+            backend,
+            pdf,
+            busy: fresh_guards(),
+        }
+    }
+
+    fn run(
+        &self,
+        app: WpsApp,
+        target: Option<PathBuf>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<WpsSnapshot>, Issue> {
+        let busy = Arc::clone(&self.busy[app.index()]);
+        let backend = Arc::clone(&self.backend);
+        run_bounded(
+            busy,
+            app.label(),
+            WPS_TIMEOUT,
+            deadline,
+            cancel,
+            "tweakie-wps-com",
+            move |limit, worker_cancel| {
+                backend.snapshot(app, target.as_deref(), limit, &worker_cancel)
+            },
+        )
+    }
+
+    fn run_pdf<T, F>(&self, deadline: Option<Instant>, cancel: &Cancel, work: F) -> Result<T, Issue>
+    where
+        T: Send + 'static,
+        F: FnOnce(Option<Instant>, Cancel) -> Result<T, Issue> + Send + 'static,
+    {
+        let busy = Arc::clone(&self.busy[PDF_GUARD]);
+        run_bounded(
+            busy,
+            "WPS PDF",
+            WPS_TIMEOUT,
+            deadline,
+            cancel,
+            "tweakie-wps-pdf",
+            work,
+        )
+    }
+
+    fn app_for(&self, context: &ReaderContext, format: DocumentFormat) -> Option<WpsApp> {
+        wps_app(context).filter(|app| app.format() == format)
+    }
+}
+
+impl Default for WpsPositionProvider {
+    /// A provider without a platform driver. Only the PDF view needs one; a document app read
+    /// still works, and the PDF path stays out of reach until the caller passes a real driver.
+    fn default() -> Self {
+        Self::new(Arc::new(driver::UnsupportedDriver))
+    }
+}
+
+impl DocumentPositionProvider for WpsPositionProvider {
+    fn live_format(&self, context: &ReaderContext) -> Option<DocumentFormat> {
+        wps_app(context).map(WpsApp::format)
+    }
+
+    fn live_state(
+        &self,
+        context: &ReaderContext,
+        format: DocumentFormat,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<DocumentLiveState>, Issue> {
+        let Some(app) = self.app_for(context, format) else {
+            return Ok(None);
+        };
+        let target = target_path(context);
+        match self.run(app, target, deadline, cancel)? {
+            Some(snapshot) => Ok(Some(snapshot.into_live_state())),
+            None => Ok(None),
+        }
+    }
+}
+
+impl PageProvider for WpsPositionProvider {
+    fn applies(&self, context: &ReaderContext) -> bool {
+        wps_pdf_pid(context).is_some_and(|pid| self.pdf.applies(pid))
+    }
+
+    fn current_page(&self, context: &ReaderContext, cancel: &Cancel) -> Result<Option<u32>, Issue> {
+        Ok(self.viewed_page(context, cancel)?.map(|viewed| viewed.page))
+    }
+
+    fn document_path(
+        &self,
+        context: &ReaderContext,
+        cancel: &Cancel,
+    ) -> Result<Option<PathBuf>, Issue> {
+        let Some(pid) = wps_pdf_pid(context) else {
+            return Ok(None);
+        };
+        let pdf = Arc::clone(&self.pdf);
+        self.run_pdf(None, cancel, move |deadline, cancel| {
+            pdf.document_path(pid, deadline, &cancel)
+        })
+    }
+
+    fn viewed_page(
+        &self,
+        context: &ReaderContext,
+        cancel: &Cancel,
+    ) -> Result<Option<ViewedPage>, Issue> {
+        let Some(pid) = wps_pdf_pid(context) else {
+            return Ok(None);
+        };
+        let pdf = Arc::clone(&self.pdf);
+        self.run_pdf(None, cancel, move |deadline, cancel| {
+            pdf.viewed_page(pid, deadline, &cancel)
+        })
+    }
+}
+
+/// The WPS document app behind the focused window. WPS is a Windows-only adapter; a PDF context
+/// is not a writer document even when the same `wps.exe` process serves both.
+pub(crate) fn wps_app(context: &ReaderContext) -> Option<WpsApp> {
+    if context.platform != Platform::Windows || looks_like_pdf_context(context) {
+        return None;
+    }
+    let id = context.app_id().unwrap_or_default().to_ascii_lowercase();
+    let executable = id.rsplit(['\\', '/']).next().unwrap_or(&id);
+    match executable {
+        "wps.exe" => return Some(WpsApp::Writer),
+        "et.exe" => return Some(WpsApp::Spreadsheet),
+        "wpp.exe" => return Some(WpsApp::Presentation),
+        _ => {}
+    }
+    match context
+        .app_name()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "wps writer" | "wps 文字" | "wps文字" => Some(WpsApp::Writer),
+        "wps spreadsheet" | "wps 表格" | "wps表格" => Some(WpsApp::Spreadsheet),
+        "wps presentation" | "wps 演示" | "wps演示" => Some(WpsApp::Presentation),
+        _ => None,
+    }
+}
+
+/// The process behind a focused WPS PDF view, when the context names one. The command line
+/// decides whether it really is a PDF view; this is only the cheap app check.
+fn wps_pdf_pid(context: &ReaderContext) -> Option<u32> {
+    if context.platform != Platform::Windows {
+        return None;
+    }
+    let id = context.app_id().unwrap_or_default().to_ascii_lowercase();
+    let executable = id.rsplit(['\\', '/']).next().unwrap_or(&id);
+    if !matches!(executable, "wps.exe" | "wpspdf.exe") {
+        return None;
+    }
+    context.app.as_ref().and_then(|app| app.pid)
+}
+
+/// Whether the context itself already says PDF. `wps.exe` serves both Writer and the PDF view;
+/// the window title is used only to avoid claiming a Writer app, never as a locator.
+fn looks_like_pdf_context(context: &ReaderContext) -> bool {
+    let path = context.document_path.as_deref().unwrap_or_default();
+    let url = context.url.as_deref().unwrap_or_default();
+    let title = context
+        .app
+        .as_ref()
+        .and_then(|app| app.window_title.as_deref())
+        .unwrap_or_default();
+    let name = context.app_name().unwrap_or_default();
+    [path, url, title, name].iter().any(|value| {
+        let lower = value.to_ascii_lowercase();
+        lower.contains(".pdf") || lower.contains(" pdf")
+    })
+}
+
+#[cfg(test)]
+mod tests;
