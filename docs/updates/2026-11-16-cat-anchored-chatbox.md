@@ -15,10 +15,14 @@
   Review hardening: the summon and first placement use the monitor holding the cat rather than the
   cursor; an in-flight walk settles at the drawn frame instead of the engine's stale destination;
   the frozen cat stays on the display it settled on even when focus moves to a window on another
-  monitor; a forced side flip turns the cat too; re-anchoring is throttled to ~32 ms, skips
-  unchanged positions and only forces on an actual height change; every terminal answer path ends
-  `typing`; and Windows placement uses the per-monitor physical mapping so mixed-DPI targets land
-  correctly.
+  monitor; a summoned cat's window is placed at the anchored spot immediately; a forced side flip
+  turns the cat too; re-anchoring is throttled to ~32 ms, skips unchanged positions and only
+  forces on an actual height change; the open side is chosen for a compact card rather than the
+  previous answer's height; every terminal answer path ends `typing`; and Windows placement uses
+  the per-monitor physical mapping so mixed-DPI targets land correctly. Because per-monitor
+  logical rects overlap on mixed-DPI desktops, the active monitor comes from the focused window's
+  display, and the cat's monitor from where it was placed, not from an ambiguous point; motion
+  frames keep the display they are still on until they enter the next one.
 
   The same behavior runs on Windows now that `OsDriver::display_bounds` (monitor bounds divided by
   the per-monitor DPI scale, in Tauri's logical points) and `OsDriver::visible_windows`

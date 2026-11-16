@@ -241,8 +241,12 @@ The raised chatbox is the cat's conversation surface. It is anchored to the cat,
 cursor, and the window has no drag region of its own.
 
 - **Placement and follow:** on open, the monitor holding the avatar's displayed position and the
-  first side with room (right, left, above, below) are chosen at a 10 pt gap; the side is kept
-  while it fits, so the panel does not flip while the user types. The chatbox anchors to the
+  first side with room (right, left, above, below) are chosen at a 10 pt gap; the first
+  conversation is sized compact for that choice, and the side is kept while it fits, so the panel
+  does not flip while the user types. The monitor the cat was placed on resolves mixed-DPI
+  overlap: each monitor's logical rect is divided by its own scale, so a point alone can fall in
+  two monitors, and the focused window's display id (not its center point) selects the active
+  monitor. The chatbox anchors to the
   position the avatar window is actually showing, re-anchors at most about every 32 ms while the
   cat glides (skipping unchanged positions) and immediately when `resize_panel` changes the
   height. A side flip also turns the cat toward the new side. A speech tail points back at the
@@ -255,9 +259,11 @@ cursor, and the window has no drag region of its own.
   focused window's monitor does not clamp the settled cat, so focus on another display cannot
   carry the cat and the open chatbox there.
 - **Summon semantics:** when the companion toggle is off, opening the chatbox temporarily shows
-  the cat (`summoned`, never persisted); closing the chatbox hides it again. A snoozed cat wakes.
-  Summoning uses the monitor the cat is on, not the cursor's, so a hotkey on another display does
-  not teleport it. Turning the companion off while the chatbox is open closes the chatbox.
+  the cat (`summoned`, never persisted) and places its window at the anchored spot immediately,
+  even though the motion controller was reset; closing the chatbox hides it again. A snoozed cat
+  wakes. Summoning uses the monitor the cat is on, not the cursor's, so a hotkey on another
+  display does not teleport it. Turning the companion off while the chatbox is open closes the
+  chatbox.
 - **Conversation state:** the cat shows `typing` while an answer is pending and `nod` when it
   arrives; every terminal path (success, failure, cancellation, a stopped hunt or a policy
   revocation) ends the typing animation. Each raise from closed still starts a new conversation.

@@ -19,7 +19,7 @@ use ambient_rt::api::{
     attach_attention, system_proxy,
 };
 use contracts::{AttentionTail, OutputGrade, ScreenRect};
-use driver::{DriverError, HotKeyId, InputEvent, OsDriver};
+use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
 use media_manager::api::{Conversation, ConversationStore, EvidenceCache, MediaManager};
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
 use recorder::api::Recorder;
@@ -41,6 +41,8 @@ use serde::Serialize;
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
 const PANEL_WIDTH: f64 = 460.0;
+/// The height of a card with a fresh, short conversation; the side is chosen from this on open.
+const PANEL_COMPACT_HEIGHT: f64 = 120.0;
 /// Minimum gap between chatbox re-anchors while the cat glides or the transcript streams.
 const CHATBOX_FOLLOW_MIN_MS: u64 = 32;
 const TRAY: &str = "tweakie";
@@ -113,6 +115,9 @@ pub struct App {
     /// The avatar position the window is actually showing (the motion controller's in-between
     /// frame), not the engine's destination. The chatbox anchors to this while the cat walks.
     displayed_avatar: Mutex<ScreenRect>,
+    /// The monitor `displayed_avatar` belongs to. Mixed-DPI logical rects can overlap, so the
+    /// area a point falls in is ambiguous; the monitor the cat was actually placed on is not.
+    displayed_monitor: Mutex<Option<MonitorInfo>>,
     /// Last successful chatbox anchoring, used to throttle streaming resizes and motion frames.
     chatbox_anchor: Mutex<Option<ChatboxAnchor>>,
 }
@@ -573,6 +578,10 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
         Err(e) => return eprintln!("tweakie: could not create the panel: {e}"),
     };
     let state = app.state::<App>();
+    // A new conversation starts compact. Choosing the side from the previous answer's height
+    // could keep the card above or below the cat when beside it would fit the card that is
+    // actually shown.
+    *lock(&state.chatbox_size) = (PANEL_WIDTH, PANEL_COMPACT_HEIGHT);
     let size = *lock(&state.chatbox_size);
     let monitors = get_available_monitors(app);
     // The chatbox belongs to the cat, not the pointer: choose the monitor holding the position
@@ -580,9 +589,7 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
     // cat's spot is on no connected display (e.g. it was unplugged), so a hotkey pressed on one
     // screen cannot teleport a cat living on another.
     let displayed = *lock(&state.displayed_avatar);
-    let cx = displayed.x + displayed.width * 0.5;
-    let cy = displayed.y + displayed.height * 0.5;
-    let avatar_monitor = monitors.iter().find(|m| m.contains_point(cx, cy)).copied();
+    let avatar_monitor = monitor_holding(&monitors, *lock(&state.displayed_monitor), displayed);
     let cursor_monitor = global_cursor_and_monitor(app, state.driver.as_ref(), &monitors)
         .and_then(|(_, idx, _)| idx)
         .and_then(|i| monitors.get(i).copied());
@@ -618,6 +625,9 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
     *lock(&state.chatbox_side) = Some(side);
     *lock(&state.chatbox_summoned) = summoned;
     *lock(&state.displayed_avatar) = avatar;
+    *lock(&state.displayed_monitor) = avatar_monitor
+        .filter(|m| m.contains_rect(avatar))
+        .or(anchor_monitor);
     commands::emit_panel(app);
     let _ = app.emit_to(
         PANEL,
@@ -629,6 +639,7 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
     );
     // Position before showing, so a reused panel never flashes at its previous spot.
     reanchor_chatbox(app, true);
+    let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, size.1));
     let _ = panel.show();
     let _ = panel.set_focus();
 }
@@ -660,17 +671,11 @@ fn reanchor_chatbox(app: &AppHandle, force: bool) {
             return;
         }
     }
-    let cx = avatar.x + avatar.width * 0.5;
-    let cy = avatar.y + avatar.height * 0.5;
     let monitors = get_available_monitors(app);
-    let Some(monitor) = monitors
-        .iter()
-        .find(|m| m.contains_point(cx, cy))
-        .or_else(|| monitors.first())
-        .copied()
-    else {
+    let Some(monitor) = monitor_holding(&monitors, *lock(&state.displayed_monitor), avatar) else {
         return;
     };
+    *lock(&state.displayed_monitor) = Some(monitor);
     let display = monitor.work_rect;
     let rect = if chatbox_side_fits(avatar, size, display, side) {
         place_chatbox_on_side(avatar, size, display, side)
@@ -1188,6 +1193,55 @@ fn get_available_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
         .collect()
 }
 
+/// The Tauri monitor for a driver display, matched by the driver's per-display logical bounds.
+/// A global logical point cannot do this on a mixed-DPI desktop: each monitor's origin is divided
+/// by its own scale, so a high-DPI display beside a low-DPI one overlaps the latter's rect.
+fn monitor_for_display(
+    driver: &dyn OsDriver,
+    monitors: &[MonitorInfo],
+    display: DisplayId,
+) -> Option<usize> {
+    let bounds = driver.display_bounds(display).ok()?;
+    monitor_for_bounds(
+        monitors,
+        ScreenRect {
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+        },
+    )
+}
+
+/// The monitor whose logical rect matches a driver display's bounds.
+fn monitor_for_bounds(monitors: &[MonitorInfo], bounds: ScreenRect) -> Option<usize> {
+    monitors.iter().position(|m| {
+        (m.full_rect.x - bounds.x).abs() < 1.0
+            && (m.full_rect.y - bounds.y).abs() < 1.0
+            && (m.full_rect.width - bounds.width).abs() < 1.0
+            && (m.full_rect.height - bounds.height).abs() < 1.0
+    })
+}
+
+/// The monitor showing `rect`: the one it was placed on when that still holds it, otherwise the
+/// first monitor whose (possibly overlapping) logical rect contains its center.
+fn monitor_holding(
+    monitors: &[MonitorInfo],
+    placed_on: Option<MonitorInfo>,
+    rect: ScreenRect,
+) -> Option<MonitorInfo> {
+    if let Some(m) = placed_on.filter(|m| m.contains_rect(rect)) {
+        return Some(m);
+    }
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    monitors
+        .iter()
+        .find(|m| m.contains_point(cx, cy))
+        .or_else(|| monitors.first())
+        .copied()
+}
+
 /// Resolves the cursor position in global logical coordinates and the matched monitor index.
 /// Uses `driver.display_bounds` when available and falls back to Tauri's physical
 /// `app.cursor_position()` matched against each monitor's non-overlapping physical bounds
@@ -1201,7 +1255,7 @@ fn global_cursor_and_monitor(
         && let Ok(b) = driver.display_bounds(c.display)
     {
         let pt = (b.x + c.x * b.width, b.y + c.y * b.height);
-        let idx = monitors.iter().position(|m| m.contains_point(pt.0, pt.1));
+        let idx = monitor_for_display(driver, monitors, c.display);
         return Some((pt, idx, false));
     }
     let pos = app.cursor_position().ok()?;
@@ -1292,6 +1346,7 @@ fn start_companion_loop(app: AppHandle) {
         let mut last_interactive: Option<bool> = None;
         let mut last_active_monitor: Option<MonitorInfo> = None;
         let mut last_used_physical = false;
+        let mut frame_monitor: Option<MonitorInfo> = None;
         let mut chatbox_was_open = false;
 
         loop {
@@ -1317,6 +1372,10 @@ fn start_companion_loop(app: AppHandle) {
                 last_interactive = None;
                 continue;
             }
+            let monitors = get_available_monitors(&app);
+            let cursor_info = global_cursor_and_monitor(&app, state.driver.as_ref(), &monitors);
+            let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
+
             // With the chatbox open the cat settles where it is *drawn*, not at the walk target the
             // engine had already chosen: an in-flight leg stops here instead of carrying the cat
             // (and the card) to the stale destination.
@@ -1329,16 +1388,32 @@ fn start_companion_loop(app: AppHandle) {
                         width: AVATAR_SIZE.0,
                         height: AVATAR_SIZE.1,
                     })
-                    .unwrap_or_else(|| lock(&state.companion).avatar_rect());
+                    // The controller was reset while the companion was hidden: the place the
+                    // window is showing is the one the chatbox was anchored to.
+                    .unwrap_or_else(|| *lock(&state.displayed_avatar));
                 lock(&state.companion).place_avatar_at(displayed);
                 motion.settle_at((displayed.x, displayed.y));
                 *lock(&state.displayed_avatar) = displayed;
+                let monitor =
+                    monitor_holding(&monitors, *lock(&state.displayed_monitor), displayed);
+                *lock(&state.displayed_monitor) = monitor;
+                // Nothing will glide a hidden window here: the settle above makes the next target
+                // change a no-op, so show and place the cat now or it appears where its hidden
+                // window was left while the chatbox sits at the settled spot.
+                if let Ok(avatar) = avatar_window(&app) {
+                    set_companion_window_pos(
+                        &avatar,
+                        displayed.x,
+                        displayed.y,
+                        monitor.as_ref(),
+                        cursor_info.is_some_and(|(_, _, phys)| phys),
+                    );
+                    let _ = avatar.show();
+                }
+                current_avatar_rect = displayed;
+                frame_monitor = monitor;
             }
             chatbox_was_open = chatbox_open;
-
-            let monitors = get_available_monitors(&app);
-            let cursor_info = global_cursor_and_monitor(&app, state.driver.as_ref(), &monitors);
-            let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
 
             // Poll OS window geometry every ~240ms when stationary (or every ~420ms while actively
             // gliding so expensive window-list queries do not stutter a mid-stride walk/run).
@@ -1356,6 +1431,7 @@ fn start_companion_loop(app: AppHandle) {
                 let mut z_windows = Vec::new();
                 let mut focused_app = None;
                 let mut focused_win_info: Option<(String, ScreenRect)> = None;
+                let mut focused_monitor_idx: Option<usize> = None;
 
                 for w in &raw_windows {
                     let Ok(bounds) = state.driver.display_bounds(w.display) else {
@@ -1375,6 +1451,7 @@ fn start_companion_loop(app: AppHandle) {
                     if w.focused && focused_app.is_none() {
                         focused_app = Some(app_id.clone());
                         focused_win_info = Some((app_id.clone(), global_win_rect));
+                        focused_monitor_idx = monitor_for_bounds(&monitors, disp_rect);
                     }
                     z_windows.push(WindowFrame {
                         rect: global_win_rect,
@@ -1394,34 +1471,26 @@ fn start_companion_loop(app: AppHandle) {
                     focused_app = fg.id.or(fg.name);
                 }
 
-                // Determine active monitor:
-                // Prefer the monitor containing the focused window; if none, the monitor containing
-                // the cursor; else the primary monitor.
-                let active_monitor = if let Some((_, r)) = focused_win_info {
-                    let cx = r.x + r.width * 0.5;
-                    let cy = r.y + r.height * 0.5;
-                    monitors
-                        .iter()
-                        .find(|m| m.contains_point(cx, cy))
-                        .copied()
-                        .or_else(|| cursor_mon_idx.and_then(|i| monitors.get(i).copied()))
-                        .unwrap_or(monitors[0])
-                } else if let Some(m) = cursor_mon_idx.and_then(|i| monitors.get(i).copied()) {
-                    m
-                } else {
-                    monitors[0]
-                };
+                // Determine active monitor: the focused window's own display (resolved from the
+                // driver's display, since mixed-DPI logical rects can overlap); else the monitor
+                // containing its center; else the cursor's; else the primary monitor.
+                let active_monitor = focused_monitor_idx
+                    .and_then(|i| monitors.get(i).copied())
+                    .or_else(|| {
+                        focused_win_info.and_then(|(_, r)| {
+                            let cx = r.x + r.width * 0.5;
+                            let cy = r.y + r.height * 0.5;
+                            monitors.iter().find(|m| m.contains_point(cx, cy)).copied()
+                        })
+                    })
+                    .or_else(|| cursor_mon_idx.and_then(|i| monitors.get(i).copied()))
+                    .unwrap_or(monitors[0]);
                 // With the chatbox open the cat is frozen where it settled: use the display the
                 // cat is shown on, not the focused window's, or clamping and placement would
                 // carry the cat and its input surface to another monitor.
                 let active_monitor = if chatbox_open {
                     let displayed = *lock(&state.displayed_avatar);
-                    let cx = displayed.x + displayed.width * 0.5;
-                    let cy = displayed.y + displayed.height * 0.5;
-                    monitors
-                        .iter()
-                        .find(|m| m.contains_point(cx, cy))
-                        .copied()
+                    monitor_holding(&monitors, *lock(&state.displayed_monitor), displayed)
                         .unwrap_or(active_monitor)
                 } else {
                     active_monitor
@@ -1452,6 +1521,8 @@ fn start_companion_loop(app: AppHandle) {
                 );
                 if initial {
                     *lock(&state.displayed_avatar) = step.avatar_rect;
+                    *lock(&state.displayed_monitor) = Some(active_monitor);
+                    frame_monitor = Some(active_monitor);
                 }
                 last_interactive = Some(
                     cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect)),
@@ -1473,11 +1544,22 @@ fn start_companion_loop(app: AppHandle) {
                 if frame.moved
                     && let Ok(avatar) = avatar_window(&app)
                 {
+                    // An interpolated frame is still on the display it left until it actually
+                    // enters another one. Mapping it with the destination monitor would convert
+                    // the whole walk in the wrong scale and jump the window at the start.
+                    let cx = frame.pos.0 + AVATAR_SIZE.0 * 0.5;
+                    let cy = frame.pos.1 + AVATAR_SIZE.1 * 0.5;
+                    let monitor = frame_monitor
+                        .filter(|m| m.contains_point(cx, cy))
+                        .or_else(|| monitors.iter().find(|m| m.contains_point(cx, cy)).copied())
+                        .or(last_active_monitor);
+                    frame_monitor = monitor;
+                    *lock(&state.displayed_monitor) = monitor;
                     set_companion_window_pos(
                         &avatar,
                         frame.pos.0,
                         frame.pos.1,
-                        last_active_monitor.as_ref(),
+                        monitor.as_ref(),
                         last_used_physical,
                     );
                     // The chatbox is attached to the cat: follow the interpolated position.
@@ -1729,9 +1811,10 @@ fn main() {
                 companion_item: OnceLock::new(),
                 companion: Mutex::new(companion),
                 chatbox_side: Mutex::new(None),
-                chatbox_size: Mutex::new((PANEL_WIDTH, 120.0)),
+                chatbox_size: Mutex::new((PANEL_WIDTH, PANEL_COMPACT_HEIGHT)),
                 chatbox_summoned: Mutex::new(false),
                 displayed_avatar: Mutex::new(displayed_avatar),
+                displayed_monitor: Mutex::new(None),
                 chatbox_anchor: Mutex::new(None),
             });
 
@@ -1803,6 +1886,64 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn monitor(full: ScreenRect, phys: ScreenRect, scale: f64) -> MonitorInfo {
+        MonitorInfo {
+            full_rect: full,
+            work_rect: full,
+            phys_rect: phys,
+            scale,
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_logical_rects_are_disambiguated_by_display_and_placement() {
+        // A 1920-wide display at 100% and a 4K display at 150% to its right: the second's
+        // logical rect starts at 1920 / 1.5 = 1280, overlapping the first's 1280..1920.
+        let primary = monitor(
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            1.0,
+        );
+        let hidpi = monitor(
+            rect(1280.0, 0.0, 2560.0, 1440.0),
+            rect(1920.0, 0.0, 3840.0, 2160.0),
+            1.5,
+        );
+        let monitors = [primary, hidpi];
+
+        // The driver's per-display bounds identify each display even where points overlap.
+        assert_eq!(monitor_for_bounds(&monitors, primary.full_rect), Some(0));
+        assert_eq!(monitor_for_bounds(&monitors, hidpi.full_rect), Some(1));
+
+        // A point in the overlap is ambiguous; the monitor the cat was placed on wins.
+        let cat = rect(1400.0, 200.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        assert_eq!(
+            monitor_holding(&monitors, Some(hidpi), cat).map(|m| m.scale),
+            Some(1.5)
+        );
+        assert_eq!(
+            monitor_holding(&monitors, None, cat).map(|m| m.scale),
+            Some(1.0)
+        );
+
+        // A cat that left the monitor it was placed on falls back to its new position.
+        let moved = rect(100.0, 100.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        assert_eq!(
+            monitor_holding(&monitors, Some(hidpi), moved).map(|m| m.scale),
+            Some(1.0)
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
