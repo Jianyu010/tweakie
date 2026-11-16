@@ -262,18 +262,17 @@ impl Reader for DocumentReader {
             report = report.origin(ContentOrigin::None).issue(Issue::new(
                 IssueKind::Downgraded,
                 if live_unsaved {
-                    "the document has no saved file; only its display name and live position \
-                     are reported"
+                    "the document has no saved file; only live metadata is reported"
                 } else if live_unidentified {
-                    "the running app did not report the document's location; only its live \
-                     position is reported"
+                    "the running app did not report the document's location; only live metadata \
+                     is reported"
                 } else {
                     "the document was located through the running app; its content was not read \
                      in this live-only read"
                 },
             ));
             if position.is_none() {
-                report = report.issue(live_position_unknown_note());
+                report = report.issue(live_only_position_unknown_note());
             }
             return Ok(report);
         }
@@ -649,6 +648,14 @@ fn live_position_unknown_note() -> Issue {
     Issue::new(
         IssueKind::Downgraded,
         "the live document position is unknown; the saved file was read",
+    )
+}
+
+/// A live-only read has no saved file, so the file-only wording would be false.
+fn live_only_position_unknown_note() -> Issue {
+    Issue::new(
+        IssueKind::Downgraded,
+        "the live document position is unknown; no document content was read",
     )
 }
 
@@ -2414,6 +2421,8 @@ mod tests {
             report.contains("did not report the document's location"),
             "{report}"
         );
+        assert!(report.contains("no document content was read"), "{report}");
+        assert!(!report.contains("the saved file was read"), "{report}");
         assert!(
             !report.contains("the document has no saved file"),
             "{report}"

@@ -626,11 +626,13 @@ the live COM channel.
 ## 6. Out of scope for the boundary
 
 The WPS and Notepad adapters and the
-macOS Office accessibility/AppleScript surface (#235–#236 and a follow-up), OCR fallback,
-browser extensions, platform video adapters (Bilibili, YouTube), concrete transcription engines
-and models (the port is the boundary), loopback audio capture, meeting-app integrations, and
-platform-specific Feishu-class integrations are separate child issues. The boundary and manifest
-must not claim their capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
+macOS Office accessibility/AppleScript surface (#235–#236 and a follow-up), macro-enabled OOXML
+mirrors (`.docm`/`.xlsm`/`.pptm`) and legacy `.doc`/`.xls`/`.ppt` formats (the document reader
+only applies to the formats in #233's scope, so those files do not reach the live-position
+adapter), OCR fallback, browser extensions, platform video adapters (Bilibili, YouTube),
+concrete transcription engines and models (the port is the boundary), loopback audio capture,
+meeting-app integrations, and platform-specific Feishu-class integrations are separate child
+issues. The boundary and manifest must not claim their capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
 is not a per-app adapter and does not replace any of the specific readers above. The CDP
 channel (#227) is a transport and typed probe surface; the PDF and web page readers can consume
 it through an injected page provider, but the Probe does not discover or attach to a browser
