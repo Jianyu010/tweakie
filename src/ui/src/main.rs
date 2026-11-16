@@ -578,11 +578,54 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
     let _ = panel.set_focus();
 }
 
+/// Configures a companion overlay window so mouse clicks and `show()` never steal keyboard
+/// focus, interrupt IME composition, or activate Tweakie ahead of pre-UI context capture.
+fn make_non_activating(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    if let Ok(ptr) = window.ns_window() {
+        use objc2_app_kit::{
+            NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+        };
+        // SAFETY: `ns_window()` returns a valid `NSWindow` pointer owned by Tauri on the main thread.
+        let ns_win: &NSWindow = unsafe { &*(ptr.cast::<NSWindow>()) };
+        let mask = ns_win.styleMask() | NSWindowStyleMask::NonactivatingPanel;
+        ns_win.setStyleMask(mask);
+        ns_win.setHidesOnDeactivate(false);
+        ns_win.setLevel(NSFloatingWindowLevel);
+        ns_win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+    }
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST,
+        };
+        let hwnd = HWND(hwnd.0);
+        // SAFETY: `hwnd` is a live window handle owned by Tauri; setting non-activating extended
+        // styles is documented for `GWL_EXSTYLE`.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let desired = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
+            if (ex & desired) != desired {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | desired);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = window;
+}
+
 fn avatar_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(w) = app.get_webview_window(AVATAR) {
         return Ok(w);
     }
-    WebviewWindowBuilder::new(app, AVATAR, WebviewUrl::App("avatar.html".into()))
+    let window = WebviewWindowBuilder::new(app, AVATAR, WebviewUrl::App("avatar.html".into()))
         .title("Tweakie Companion")
         .inner_size(AVATAR_SIZE.0, AVATAR_SIZE.1)
         .decorations(false)
@@ -594,7 +637,9 @@ fn avatar_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .visible(false)
         .transparent(true)
         .shadow(false)
-        .build()
+        .build()?;
+    make_non_activating(&window);
+    Ok(window)
 }
 
 fn bubble_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
@@ -626,6 +671,7 @@ fn bubble_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     ) {
         eprintln!("tweakie: no bubble vibrancy: {e}");
     }
+    make_non_activating(&window);
     let _ = window.set_ignore_cursor_events(true);
     Ok(window)
 }
@@ -648,6 +694,7 @@ fn highlight_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             .transparent(true)
             .shadow(false)
             .build()?;
+    make_non_activating(&window);
     // 100% OS click-through at all times (Invariant 2).
     let _ = window.set_ignore_cursor_events(true);
     Ok(window)
@@ -739,6 +786,7 @@ fn apply_companion_step(
         let _ = avatar.set_ignore_cursor_events(!interactive);
         if !avatar.is_visible().unwrap_or(false) {
             let _ = avatar.show();
+            make_non_activating(&avatar);
         }
         let _ = app.emit_to(AVATAR, "avatar-state", &step.avatar_view);
     }
@@ -751,6 +799,7 @@ fn apply_companion_step(
                 let _ = app.emit_to(BUBBLE, "bubble-state", &step.bubble_view);
                 if !bubble.is_visible().unwrap_or(false) {
                     let _ = bubble.show();
+                    make_non_activating(&bubble);
                 }
             }
         }
@@ -772,6 +821,7 @@ fn apply_companion_step(
                 let _ = app.emit_to(HIGHLIGHT, "highlight-state", &step.highlight_view);
                 if !hl.is_visible().unwrap_or(false) {
                     let _ = hl.show();
+                    make_non_activating(&hl);
                 }
             }
         }
@@ -880,7 +930,7 @@ fn global_cursor_and_monitor(
         );
         return Some((pt, Some(idx), true));
     }
-    Some(((pos.x, pos.y), None, true))
+    None
 }
 
 fn should_emit_avatar_view(prev: Option<&AvatarView>, next: &AvatarView) -> bool {

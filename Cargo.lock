@@ -4719,6 +4719,7 @@ dependencies = [
  "driver-windows",
  "media-manager",
  "model-call",
+ "objc2-app-kit",
  "protocols",
  "recorder",
  "rules",
@@ -4727,6 +4728,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "window-vibrancy",
+ "windows",
 ]
 
 [[package]]
