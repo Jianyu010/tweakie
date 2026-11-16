@@ -35,6 +35,10 @@ const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
 /// An end-of-central-directory record is 22 bytes plus a comment of at most 65 535 bytes.
 const MAX_EOCD_SEARCH: usize = 22 + u16::MAX as usize;
 
+/// The most end-of-directory signature candidates validated, so a crafted scan cannot turn the
+/// directory walk into super-linear work.
+const MAX_EOCD_CANDIDATES: usize = 64;
+
 /// One central-directory entry. Sizes are the declared values; `read` still caps the bytes it
 /// actually produces.
 #[derive(Debug)]
@@ -305,6 +309,7 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
     for at in (lowest..=highest)
         .rev()
         .filter(|at| read_u32(bytes, *at) == Some(EOCD_SIGNATURE))
+        .take(MAX_EOCD_CANDIDATES)
     {
         if !eocd_directory_matches(bytes, at) {
             continue;
@@ -323,15 +328,26 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
     fallback.ok_or_else(|| failed("the document is not a ZIP package"))
 }
 
-/// Whether the record at `at` describes a non-empty central directory that ends exactly at the
-/// record. A forged record inside a comment cannot satisfy this: an empty record is refused, and
-/// a record that points at itself fails `offset < at`. An OOXML package always has entries.
+/// Whether the record at `at` describes a non-empty central directory that fills exactly the
+/// bytes before it. An empty record is refused, and the declared entry count must equal a full
+/// walk of the headers from `offset` to `at`, so a forged record planted in a comment cannot
+/// point at the real directory with a longer declared size. An OOXML package always has entries.
 fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
     let entries = read_u16(bytes, at + 10).unwrap_or(0);
     let size = read_u32(bytes, at + 12).unwrap_or(0);
     let offset = read_u32(bytes, at + 16).unwrap_or(0);
     if entries == u16::MAX || size == u32::MAX || offset == u32::MAX {
-        return zip64_directory(bytes, at).is_ok_and(|(entries, _, _)| entries > 0);
+        let record = at
+            .checked_sub(20)
+            .and_then(|locator| read_u64(bytes, locator + 8))
+            .and_then(|offset| usize::try_from(offset).ok());
+        let Ok((entries, size, offset)) = zip64_directory(bytes, at) else {
+            return false;
+        };
+        return entries > 0
+            && record.is_some_and(|record| {
+                directory_walk_matches(bytes, offset, size, entries, record)
+            });
     }
     if entries == 0 {
         return false;
@@ -339,9 +355,46 @@ fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
     let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size)) else {
         return false;
     };
-    offset < at
-        && offset.checked_add(size) == Some(at)
-        && read_u32(bytes, offset) == Some(CENTRAL_SIGNATURE)
+    offset < at && directory_walk_matches(bytes, offset, size, usize::from(entries), at)
+}
+
+/// Walk `entries` central-directory headers starting at `offset`, require each to sit inside
+/// `size` bytes, and require the walk to end exactly at `end`.
+fn directory_walk_matches(
+    bytes: &[u8],
+    offset: usize,
+    size: usize,
+    entries: usize,
+    end: usize,
+) -> bool {
+    let Some(directory_end) = offset.checked_add(size) else {
+        return false;
+    };
+    if directory_end != end {
+        return false;
+    }
+    let mut cursor = offset;
+    for _ in 0..entries {
+        if cursor.checked_add(46).is_none_or(|at| at > end)
+            || read_u32(bytes, cursor) != Some(CENTRAL_SIGNATURE)
+        {
+            return false;
+        }
+        let name_len = usize::from(read_u16(bytes, cursor + 28).unwrap_or(0));
+        let extra_len = usize::from(read_u16(bytes, cursor + 30).unwrap_or(0));
+        let comment_len = usize::from(read_u16(bytes, cursor + 32).unwrap_or(0));
+        let Some(next) = cursor
+            .checked_add(46)
+            .and_then(|at| at.checked_add(name_len))
+            .and_then(|at| at.checked_add(extra_len))
+            .and_then(|at| at.checked_add(comment_len))
+            .filter(|next| *next <= end)
+        else {
+            return false;
+        };
+        cursor = next;
+    }
+    cursor == end
 }
 
 /// Read the ZIP64 end-of-central-directory values when the classic record carries `0xFFFF`
@@ -528,14 +581,25 @@ mod tests {
             .windows(4)
             .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
             .expect("the end-of-directory record");
+        let entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]);
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
         let mut comment = b"note ".to_vec();
-        // A complete 22-byte EOCD record planted in the comment, ending at EOF and pointing its
-        // zero-length directory at itself.
+        // A complete 22-byte EOCD record planted in the comment, ending at EOF and pointing at
+        // the real directory with a size that reaches the planted record.
         let fake_at = bytes.len() + comment.len();
+        let fake_size = fake_at as u32 - directory;
         comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
-        comment.extend_from_slice(&[0u8; 8]);
-        comment.extend_from_slice(&0u32.to_le_bytes());
-        comment.extend_from_slice(&(fake_at as u32).to_le_bytes());
+        comment.extend_from_slice(&0u16.to_le_bytes());
+        comment.extend_from_slice(&0u16.to_le_bytes());
+        comment.extend_from_slice(&entries.to_le_bytes());
+        comment.extend_from_slice(&entries.to_le_bytes());
+        comment.extend_from_slice(&fake_size.to_le_bytes());
+        comment.extend_from_slice(&directory.to_le_bytes());
         comment.extend_from_slice(&0u16.to_le_bytes());
         bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&comment);
