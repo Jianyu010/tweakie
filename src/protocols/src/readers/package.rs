@@ -128,16 +128,19 @@ impl<'a> Package<'a> {
                 return Err(failed("a ZIP entry has an empty name"));
             }
             // OOXML part names are ASCII/UTF-8; a lossy conversion would expand each invalid
-            // byte to three and let crafted names allocate more than the package cap.
-            let name = std::str::from_utf8(raw_name)
-                .map_err(|_| failed("a ZIP entry name is not UTF-8"))?
-                .to_owned();
+            // byte to three and let crafted names allocate more than the package cap. A name in
+            // a legacy code page belongs to an entry the reader never asks for, so it is skipped
+            // rather than failing the whole package.
+            let name = std::str::from_utf8(raw_name).ok().map(str::to_owned);
             cursor = name_at
                 .checked_add(name_len)
                 .and_then(|at| at.checked_add(extra_len))
                 .and_then(|at| at.checked_add(comment_len))
                 .filter(|end| *end <= directory_end)
                 .ok_or_else(|| failed("the ZIP central directory is truncated"))?;
+            let Some(name) = name else {
+                continue;
+            };
             parsed.push(Entry {
                 name,
                 method,
@@ -320,21 +323,25 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
     fallback.ok_or_else(|| failed("the document is not a ZIP package"))
 }
 
-/// Whether the record at `at` describes a central directory that ends exactly at the record.
-/// A forged record inside a comment cannot satisfy this without also carrying a central
-/// directory immediately before it.
+/// Whether the record at `at` describes a non-empty central directory that ends exactly at the
+/// record. A forged record inside a comment cannot satisfy this: an empty record is refused, and
+/// a record that points at itself fails `offset < at`. An OOXML package always has entries.
 fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
     let entries = read_u16(bytes, at + 10).unwrap_or(0);
     let size = read_u32(bytes, at + 12).unwrap_or(0);
     let offset = read_u32(bytes, at + 16).unwrap_or(0);
     if entries == u16::MAX || size == u32::MAX || offset == u32::MAX {
-        return zip64_directory(bytes, at).is_ok();
+        return zip64_directory(bytes, at).is_ok_and(|(entries, _, _)| entries > 0);
+    }
+    if entries == 0 {
+        return false;
     }
     let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size)) else {
         return false;
     };
-    offset.checked_add(size) == Some(at)
-        && (entries == 0 || read_u32(bytes, offset) == Some(CENTRAL_SIGNATURE))
+    offset < at
+        && offset.checked_add(size) == Some(at)
+        && read_u32(bytes, offset) == Some(CENTRAL_SIGNATURE)
 }
 
 /// Read the ZIP64 end-of-central-directory values when the classic record carries `0xFFFF`
@@ -499,16 +506,19 @@ mod tests {
     }
 
     #[test]
-    fn a_non_utf8_entry_name_is_refused() {
-        let mut bytes = build(&[TestEntry::stored("x", b"data")]);
+    fn a_non_utf8_entry_name_is_skipped_without_failing_the_package() {
+        let mut bytes = build(&[
+            TestEntry::stored("good.xml", b"data"),
+            TestEntry::stored("z", b"data"),
+        ]);
         for byte in &mut bytes {
-            if *byte == b'x' {
+            if *byte == b'z' {
                 *byte = 0xFF;
             }
         }
-        let issue = Package::parse(&bytes).expect_err("a non-UTF-8 name is refused");
-        assert_eq!(issue.kind, IssueKind::Failed);
-        assert!(issue.message.contains("not UTF-8"), "{issue:?}");
+        let package = Package::parse(&bytes).expect("a legacy-coded entry is skipped");
+        assert!(package.has("good.xml"));
+        assert_eq!(package.names().collect::<Vec<_>>(), vec!["good.xml"]);
     }
 
     #[test]
@@ -519,9 +529,13 @@ mod tests {
             .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
             .expect("the end-of-directory record");
         let mut comment = b"note ".to_vec();
-        // A complete 22-byte EOCD record planted in the comment, still ending at EOF.
+        // A complete 22-byte EOCD record planted in the comment, ending at EOF and pointing its
+        // zero-length directory at itself.
+        let fake_at = bytes.len() + comment.len();
         comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
-        comment.extend_from_slice(&[0u8; 16]);
+        comment.extend_from_slice(&[0u8; 8]);
+        comment.extend_from_slice(&0u32.to_le_bytes());
+        comment.extend_from_slice(&(fake_at as u32).to_le_bytes());
         comment.extend_from_slice(&0u16.to_le_bytes());
         bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&comment);
