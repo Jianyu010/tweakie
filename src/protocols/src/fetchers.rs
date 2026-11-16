@@ -118,7 +118,7 @@ impl WebFetcher for HttpFetcher {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let (body, truncated) = read_capped(response, cancel)?;
+        let (body, truncated) = read_capped(response, MAX_WEB_BYTES, cancel)?;
         Ok(FetchedPage {
             status,
             content_type,
@@ -128,9 +128,13 @@ impl WebFetcher for HttpFetcher {
     }
 }
 
-fn read_capped(source: impl Read, cancel: &Cancel) -> Result<(Vec<u8>, bool), Issue> {
+fn read_capped(
+    source: impl Read,
+    max_bytes: u64,
+    cancel: &Cancel,
+) -> Result<(Vec<u8>, bool), Issue> {
     let mut body = Vec::new();
-    let mut reader = source.take(MAX_WEB_BYTES + 1);
+    let mut reader = source.take(max_bytes + 1);
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         if cancel.is_cancelled() {
@@ -147,51 +151,60 @@ fn read_capped(source: impl Read, cancel: &Cancel) -> Result<(Vec<u8>, bool), Is
         }
         body.extend_from_slice(&chunk[..read]);
     }
-    let truncated = body.len() as u64 > MAX_WEB_BYTES;
-    body.truncate(MAX_WEB_BYTES as usize);
+    let truncated = body.len() as u64 > max_bytes;
+    body.truncate(max_bytes as usize);
     Ok((body, truncated))
 }
 
-/// A local HTML file, read with the same cap and cancellation contract as a fetch. Only a
-/// regular file is opened; a device, FIFO or symlink is an `Unsupported` issue.
-pub fn read_local(path: &Path, cancel: &Cancel) -> Result<FetchedPage, Issue> {
+/// Read a local regular file with the same type checks, non-blocking open and cancellation
+/// contract as [`read_local`], for a non-HTML bounded text file (a caption sidecar). `subject`
+/// names the file in an issue so a failure says what could not be read.
+pub(crate) fn read_text_file(
+    path: &Path,
+    max_bytes: u64,
+    subject: &str,
+    cancel: &Cancel,
+) -> Result<(Vec<u8>, bool), Issue> {
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         Issue::new(
             IssueKind::Failed,
-            format!("the HTML file could not be opened: {error}"),
+            format!("{subject} could not be opened: {error}"),
         )
     })?;
     if !metadata.file_type().is_file() {
         return Err(Issue::new(
             IssueKind::Unsupported,
-            "the HTML locator is not a regular file; it was not opened",
+            format!("{subject} is not a regular file; it was not opened"),
         ));
     }
     let file = open_local(path).map_err(|error| {
         Issue::new(
             IssueKind::Failed,
-            format!("the HTML file could not be opened: {error}"),
+            format!("{subject} could not be opened: {error}"),
         )
     })?;
-    // The path can change type between the metadata check and the open. The opened handle is
-    // checked again, so a FIFO or device swapped in is refused instead of being read unbounded.
     let held = file.metadata().map_err(|error| {
         Issue::new(
             IssueKind::Failed,
-            format!("the HTML file could not be inspected after opening: {error}"),
+            format!("{subject} could not be inspected after opening: {error}"),
         )
     })?;
     if !held.file_type().is_file() {
         return Err(Issue::new(
             IssueKind::Unsupported,
-            "the HTML locator changed while it was being opened, so it is not a regular file; \
-             it was not read",
+            format!("{subject} changed while it was being opened, so it is not a regular file"),
         ));
     }
-    let (body, truncated) = read_capped(file, cancel)?;
+    read_capped(file, max_bytes, cancel)
+}
+
+/// A local HTML file, read with the same cap and cancellation contract as a fetch. Only a
+/// regular file is opened; a device, FIFO or symlink is an `Unsupported` issue.
+pub fn read_local(path: &Path, cancel: &Cancel) -> Result<FetchedPage, Issue> {
+    let (body, truncated) = read_text_file(path, MAX_WEB_BYTES, "the HTML file", cancel)?;
     Ok(FetchedPage {
         status: 200,
         content_type: None,
@@ -278,17 +291,35 @@ fn is_latin1(label: &str) -> bool {
     )
 }
 
+/// Whether a URL that came from page content (a caption track) is a public destination. Unlike a
+/// redirect check, this validates the initial URL too: the user is not looking at this address.
+pub(crate) fn is_public_http_url(value: &str) -> bool {
+    reqwest::Url::parse(value)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && is_public_url(&url))
+}
+
 /// Whether a redirect target is a public destination. A literal loopback/private/link-local IP,
 /// `localhost`, a `.local`/`.internal` name or a single-label intranet name is refused. The
 /// initial URL is exempt: the user is already looking at it.
 fn is_public_redirect(url: &reqwest::Url) -> bool {
+    is_public_url(url)
+}
+
+fn is_public_url(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
+    // A trailing root dot is the same destination (`localhost.` resolves like `localhost`), so
+    // strip every trailing dot before classifying the host. Otherwise `localhost.`,
+    // `127.0.0.1.` and `router.local.` would all look like ordinary public names.
+    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return is_public_ip(ip);
     }
-    let host = host.to_ascii_lowercase();
     !(host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
@@ -308,6 +339,11 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 || ip.octets()[0] == 0)
         }
         IpAddr::V6(ip) => {
+            // An IPv4-mapped address reaches the same service as the IPv4 address; judge it as
+            // one instead of treating `::ffff:127.0.0.1` as an ordinary global IPv6 address.
+            if let Some(ip) = ip.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(ip));
+            }
             let segments = ip.segments();
             !(ip.is_loopback()
                 || ip.is_unspecified()
@@ -350,6 +386,33 @@ mod tests {
             .join("webpage-reader-tests");
         std::fs::create_dir_all(&directory).expect("the test scratch directory");
         directory
+    }
+
+    #[test]
+    fn only_public_initial_urls_are_accepted_for_page_content() {
+        for private in [
+            "http://127.0.0.1:9/a.vtt",
+            "http://[::1]/a.vtt",
+            "http://[::ffff:127.0.0.1]/a.vtt",
+            "http://169.254.169.254/latest",
+            "http://10.0.0.1/a.vtt",
+            "http://localhost/a.vtt",
+            "http://localhost./a.vtt",
+            "http://localhost../a.vtt",
+            "http://127.0.0.1./a.vtt",
+            "http://router.local./a.vtt",
+            "http://intranet./a.vtt",
+            "file:///tmp/a.vtt",
+        ] {
+            assert!(!is_public_http_url(private), "{private}");
+        }
+        for public in [
+            "https://example.com/a.vtt",
+            "https://example.com./a.vtt",
+            "http://example.com:8080/a.vtt?x=1",
+        ] {
+            assert!(is_public_http_url(public), "{public}");
+        }
     }
 
     /// A one-request loopback server; returns its URL and the serving thread.

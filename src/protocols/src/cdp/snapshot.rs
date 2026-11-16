@@ -70,6 +70,9 @@ pub struct MediaState {
     pub muted: bool,
     pub volume: Option<f64>,
     pub playback_rate: Option<f64>,
+    /// The element has encrypted media extensions attached. Detection only: Tweakie never parses
+    /// protected content.
+    pub encrypted: bool,
     pub tracks: Vec<TextTrack>,
 }
 
@@ -86,6 +89,9 @@ pub struct TextTrack {
     pub label: String,
     pub language: String,
     pub mode: String,
+    /// The `<track>` element's resolved URL, when Chrome exposes one. An added `TextTrack` with
+    /// no element has no source, so this is empty rather than guessed.
+    pub src: String,
 }
 
 /// Chrome's built-in PDF viewer page selector.
@@ -144,12 +150,28 @@ pub(crate) fn media_expression() -> String {
           const v = document.querySelector('video') || document.querySelector('audio');
           if (!v) return null;
           const finite = (n) => Number.isFinite(n) ? n : null;
-          const tracks = [...(v.textTracks || [])].slice(0, {max_tracks}).map(t => ({{
-            kind: (t.kind || '').slice(0, 40),
-            label: (t.label || '').slice(0, 200),
-            language: (t.language || '').slice(0, 40),
-            mode: (t.mode || '').slice(0, 20)
-          }}));
+          // `TextTrack` has no `src`; the `<track>` element does. Chrome links the two with
+          // `element.track`, so match by identity instead of by index: a track added through
+          // `addTextTrack` (common for MSE players) has no element and therefore no source.
+          const trackElements = [...(v.querySelectorAll ? v.querySelectorAll('track') : [])];
+          const tracks = [...(v.textTracks || [])].slice(0, {max_tracks}).map((t) => {{
+            const element = trackElements.find((candidate) => candidate.track === t);
+            let src = '';
+            try {{
+              src = element && element.src
+                ? new URL(element.src, location.href).href.slice(0, {max_href})
+                : '';
+            }} catch (e) {{
+              src = '';
+            }}
+            return {{
+              kind: (t.kind || '').slice(0, 40),
+              label: (t.label || '').slice(0, 200),
+              language: (t.language || '').slice(0, 40),
+              mode: (t.mode || '').slice(0, 20),
+              src
+            }};
+          }});
           const sources = [...(v.querySelectorAll ? v.querySelectorAll('source') : [])]
             .slice(0, {max_sources}).map(s => (s.src || '').slice(0, {max_href}));
           return {{
@@ -164,6 +186,7 @@ pub(crate) fn media_expression() -> String {
             muted: !!v.muted,
             volume: finite(v.volume),
             playback_rate: finite(v.playbackRate),
+            encrypted: !!(v.mediaKeys),
             tracks
           }};
         }})()"#,
@@ -311,6 +334,7 @@ impl MediaState {
                             label: text(track.get("label"), 200),
                             language: text(track.get("language"), 40),
                             mode: text(track.get("mode"), 20),
+                            src: text(track.get("src"), MAX_LINK_HREF_CHARS),
                         })
                     })
                     .collect::<Vec<_>>()
@@ -365,6 +389,10 @@ impl MediaState {
                 .get("playback_rate")
                 .and_then(Value::as_f64)
                 .filter(|value| value.is_finite() && *value > 0.0),
+            encrypted: object
+                .get("encrypted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             tracks,
         }))
     }
@@ -495,6 +523,13 @@ mod tests {
     }
 
     #[test]
+    fn the_media_expression_matches_tracks_by_identity() {
+        let expression = media_expression();
+        assert!(expression.contains("candidate.track === t"), "{expression}");
+        assert!(!expression.contains("trackElements[i]"), "{expression}");
+    }
+
+    #[test]
     fn media_state_parses_video_and_absent_media() {
         assert_eq!(MediaState::from_value(&Value::Null).unwrap(), None);
         let state = MediaState::from_value(&json!({
@@ -509,8 +544,10 @@ mod tests {
             "muted": true,
             "volume": 2.0,
             "playback_rate": 1.25,
+            "encrypted": true,
             "tracks": [
-                {"kind": "captions", "label": "English", "language": "en", "mode": "showing"}
+                {"kind": "captions", "label": "English", "language": "en", "mode": "showing",
+                 "src": "https://example.com/v.en.vtt"}
             ]
         }))
         .unwrap()
@@ -520,6 +557,22 @@ mod tests {
         assert_eq!(state.volume, Some(1.0));
         assert_eq!(state.sources.len(), 1);
         assert_eq!(state.tracks[0].mode, "showing");
+        assert_eq!(state.tracks[0].src, "https://example.com/v.en.vtt");
+        assert!(state.encrypted);
+    }
+
+    #[test]
+    fn a_track_without_a_source_and_media_without_eme_parse_as_absent() {
+        let state = MediaState::from_value(&json!({
+            "element": "video",
+            "tracks": [
+                {"kind": "captions", "label": "Added", "language": "", "mode": "hidden"}
+            ]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(state.tracks[0].src, "");
+        assert!(!state.encrypted);
     }
 
     #[test]
