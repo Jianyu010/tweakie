@@ -5,7 +5,7 @@
 //! URL name. A malformed escape, a non-`file` scheme or a non-local host is `None`, never a
 //! guess.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Whether `url` uses `http://` or `https://`.
 pub(crate) fn is_http_url(url: &str) -> bool {
@@ -43,20 +43,13 @@ pub(crate) fn file_url_path(url: &str) -> Option<PathBuf> {
     };
     let path = percent_decode(&path)?;
     #[cfg(windows)]
-    let path = {
-        // `file:////server/...`, `file://localhost//server/...` and an encoded `%2F` must not
-        // become a UNC path: Windows accepts a leading `//` as a network location.
-        if path.starts_with("//") || path.starts_with(r"\\") {
-            return None;
-        }
-        if path.starts_with('/')
-            && path.as_bytes().get(2) == Some(&b':')
-            && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
-        {
-            path[1..].to_owned()
-        } else {
-            path
-        }
+    let path = if path.starts_with('/')
+        && path.as_bytes().get(2) == Some(&b':')
+        && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+    {
+        path[1..].to_owned()
+    } else {
+        path
     };
     #[cfg(not(windows))]
     let path = match path.strip_prefix("//") {
@@ -66,7 +59,39 @@ pub(crate) fn file_url_path(url: &str) -> Option<PathBuf> {
         None => path,
     };
     let path = PathBuf::from(path);
+    // `file:////server/...`, `file://localhost//server/...`, `\/`/`/\` and an encoded `%5C` are
+    // all UNC or device-namespace paths once `Path` parses them; a string prefix check misses
+    // them, so ask the Windows parser.
+    if is_unc_path(&path) {
+        return None;
+    }
     (path.is_absolute() && !path.as_os_str().is_empty()).then_some(path)
+}
+
+/// Whether Windows parses the path as a UNC, device-namespace or catch-all verbatim location. A
+/// string prefix check is not enough: `\/`, `/\` and an encoded `%5C` are all UNC introducers to
+/// `Path`. `VerbatimDisk` (`\\?\C:`) is a legitimate local drive and stays allowed; `Verbatim`
+/// (`\\?\GLOBALROOT\...`) points into the device namespace and is refused.
+#[cfg(windows)]
+fn is_unc_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+                    | Prefix::DeviceNS(..)
+                    | Prefix::Verbatim(..)
+            )
+    )
+}
+
+#[cfg(not(windows))]
+fn is_unc_path(_: &Path) -> bool {
+    false
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -153,6 +178,13 @@ mod tests {
             assert!(file_url_path("file:////server/share/a.pdf").is_none());
             assert!(file_url_path("file://localhost//server/share/a.pdf").is_none());
             assert!(file_url_path("file:///%2Fserver/share/a.pdf").is_none());
+            // A single literal backslash after the scheme, an encoded `\\`, and the device
+            // namespace are UNC/device introducers to `Path` even though the string does not
+            // start with `//`.
+            assert!(file_url_path("file:///\\server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///\\/server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///%5C%5Cserver/share/a.pdf").is_none());
+            assert!(file_url_path("file:///%5C%3F%5CGLOBALROOT%5CDevice%5Cx.pdf").is_none());
         }
         #[cfg(not(windows))]
         {

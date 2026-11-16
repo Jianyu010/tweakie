@@ -10,20 +10,23 @@
 //!
 //! The current page comes from an injected [`PageProvider`] (the Chrome CDP and WPS adapters
 //! provide one, #227/#235). Without a provider the page is unknown: the locator and file
-//! metadata are returned with a note, never a guessed page. The reader only opens the file named
-//! by the context or an absolute local path in a known PDF opener's window title; it never
-//! touches a live player, never navigates and never focuses an app.
+//! metadata are returned with a note, never a guessed page. The reader only opens the file the
+//! context reports as the document or an explicit `file://`/HTTP URL; it never derives a path
+//! from a window title, never touches a live player, never navigates and never focuses an app.
+//! (A viewer can show the PDF's own `Info/Title` in its window title, so a title is attacker
+//! controlled and must not decide which file is opened.)
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use common::Cancel;
 use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
-use lopdf::{Document, Object};
+use lopdf::{Document, LoadOptions, Object};
 
-use crate::readers::context::{ReaderApp, ReaderContext};
+use crate::readers::context::ReaderContext;
 use crate::readers::registry::{Reader, ReaderFailure};
 use crate::readers::report::{
     ContentOrigin, PositionAlignment, ReaderKind, ReaderLocator, ReaderReport,
@@ -49,6 +52,13 @@ pub const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound one page's decompressed content stream. `lopdf` would otherwise inflate a crafted stream
 /// without limit.
 const MAX_PAGE_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+/// The bound on any one stream while `lopdf` loads the document. Object and cross-reference
+/// streams are decompressed eagerly during load, so the page cap alone does not cover them.
+const MAX_STREAM_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+/// The largest document title or author placed in the evidence block.
+const MAX_METADATA_CHARS: usize = 1024;
 
 /// A current-page hint from a viewer that can see the document. Implementations should be
 /// read-only and should not open, focus or navigate the app. A provider error is a note on the
@@ -108,8 +118,8 @@ impl Reader for PdfReader {
         ReaderKind::Pdf
     }
 
-    /// Run only when the context names a PDF. This is a syntactic check: a title-derived
-    /// candidate is not probed on disk here, so `applies` cannot block on a share.
+    /// Run only when the context names a PDF. This is a syntactic check on the reported document
+    /// path and URL; nothing is probed on disk here, so `applies` cannot block on a share.
     fn applies(&self, context: &ReaderContext) -> bool {
         detect(context).is_some()
     }
@@ -157,18 +167,34 @@ impl Reader for PdfReader {
         if cancel.is_cancelled() {
             return Err(cancelled(started));
         }
+        // The locator is already known, so a late deadline no longer justifies dropping the
+        // result: return the locator with an `OverBudget` note instead.
         if out_of_time(deadline) {
-            return Err(over_budget(started));
+            return Ok(report.issue(over_budget_note()));
         }
 
         let Some(path) = source.path else {
+            // A live viewer can know the current page even when the file is remote. The hint
+            // cannot be checked against a page count without downloading, so it is reported as
+            // an unverified position rather than discarded.
+            if let Some(page) = page_hint {
+                report = report.position("page", page.to_string()).issue(Issue::new(
+                    IssueKind::Downgraded,
+                    "the page hint comes from a live viewer; the remote PDF is not downloaded, so \
+                     the hint is unverified and page text/count are unknown",
+                ));
+            }
             return Ok(report.issue(Issue::new(
                 IssueKind::Downgraded,
                 "remote PDF URLs are returned as a locator; Tweakie does not download them",
             )));
         };
 
-        let metadata = match std::fs::symlink_metadata(&path) {
+        // Refuse a FIFO, device or directory before opening it: opening some of them can block,
+        // and a symlink is followed so its target (not the link) is checked. `File::open` below
+        // is followed by a second type check on the handle itself, so a swap between this
+        // metadata call and the open cannot turn the read into something else.
+        let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
                 return Ok(report
@@ -180,8 +206,6 @@ impl Reader for PdfReader {
                     )));
             }
         };
-        // A FIFO, device or symlink named `.pdf` could block `Document::load` or read an
-        // unbounded stream; only a regular file is opened.
         if !metadata.file_type().is_file() {
             return Ok(report
                 .origin(ContentOrigin::FileLocator)
@@ -205,25 +229,101 @@ impl Reader for PdfReader {
                 )));
         }
 
-        if out_of_time(deadline) {
-            return Err(over_budget(started));
-        }
-        // `lopdf` cannot be interrupted inside one call; the 64 MiB file cap and the per-page
-        // decompression cap bound it. The deadline is checked between every step instead.
-        let document = match Document::load(&path) {
-            Ok(document) => document,
+        let mut file = match open_pdf(&path) {
+            Ok(file) => file,
             Err(error) => {
                 return Ok(report
                     .origin(ContentOrigin::FileLocator)
                     .confidence(Confidence::Low)
                     .issue(Issue::new(
                         IssueKind::Failed,
-                        format!("the PDF could not be parsed: {error}"),
+                        format!("the PDF file could not be opened: {error}"),
                     )));
             }
         };
+        // Check the handle that will be parsed, not just the path: a replacement between the
+        // metadata call and the open is caught here.
+        let held = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return Ok(report
+                    .origin(ContentOrigin::FileLocator)
+                    .confidence(Confidence::Low)
+                    .issue(Issue::new(
+                        IssueKind::Failed,
+                        format!("the PDF file could not be inspected: {error}"),
+                    )));
+            }
+        };
+        if !held.file_type().is_file() || held.len() > MAX_PDF_BYTES {
+            return Ok(report
+                .origin(ContentOrigin::FileLocator)
+                .confidence(Confidence::Low)
+                .issue(Issue::new(
+                    IssueKind::Unsupported,
+                    "the PDF changed while it was being opened, so it is no longer a bounded \
+                     regular file; it was not parsed",
+                )));
+        }
         if out_of_time(deadline) {
-            return Err(over_budget(started));
+            return Ok(report.issue(over_budget_note()));
+        }
+        // Read from the handle that was just checked, bounded at `MAX_PDF_BYTES` plus one byte:
+        // a file that grows after its metadata was read is still refused instead of parsed.
+        let bytes = match read_bounded(&mut file, MAX_PDF_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Ok(report
+                    .origin(ContentOrigin::FileLocator)
+                    .confidence(Confidence::Low)
+                    .issue(Issue::new(
+                        IssueKind::Failed,
+                        format!("the PDF file could not be read: {error}"),
+                    )));
+            }
+        };
+        if bytes.len() as u64 > MAX_PDF_BYTES {
+            return Ok(report
+                .origin(ContentOrigin::FileLocator)
+                .confidence(Confidence::Low)
+                .issue(Issue::new(
+                    IssueKind::Unsupported,
+                    format!(
+                        "the PDF is larger than {} MiB; it was not parsed",
+                        MAX_PDF_BYTES / (1024 * 1024)
+                    ),
+                )));
+        }
+        // `lopdf` cannot be interrupted inside one call. The 64 MiB file cap, the per-stream
+        // decompression bound below (object and xref streams are decoded during load) and the
+        // per-page bound after it keep a small compressed file from inflating without limit.
+        let load_options = LoadOptions::with_max_decompressed_size(MAX_STREAM_DECOMPRESSED_BYTES);
+        let document = match Document::load_mem_with_options(&bytes, load_options) {
+            Ok(document) => document,
+            Err(error) => {
+                let (kind, note) = match error {
+                    lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                        ..
+                    }) => (
+                        IssueKind::Unsupported,
+                        format!(
+                            "a PDF stream would decompress beyond {} MiB; the file was not parsed",
+                            MAX_STREAM_DECOMPRESSED_BYTES / (1024 * 1024)
+                        ),
+                    ),
+                    error => (
+                        IssueKind::Failed,
+                        format!("the PDF could not be parsed: {error}"),
+                    ),
+                };
+                return Ok(report
+                    .origin(ContentOrigin::FileLocator)
+                    .confidence(Confidence::Low)
+                    .issue(Issue::new(kind, note)));
+            }
+        };
+        if out_of_time(deadline) {
+            return Ok(report.issue(over_budget_note()));
         }
         // `was_encrypted` is only set when `lopdf` could authenticate an empty password.
         // A password-protected file still loads as raw objects, so check the trailer too
@@ -241,11 +341,22 @@ impl Reader for PdfReader {
         report = report.origin(ContentOrigin::File);
         let pages = document.get_pages().len() as u32;
         report = report.position("pages", pages.to_string());
-        if let Some(title) = info_text(&document, b"Title") {
+        let mut metadata_truncated = false;
+        if let Some((title, truncated)) = info_text(&document, b"Title") {
             report = report.position("title", title);
+            metadata_truncated |= truncated;
         }
-        if let Some(author) = info_text(&document, b"Author") {
+        if let Some((author, truncated)) = info_text(&document, b"Author") {
             report = report.position("author", author);
+            metadata_truncated |= truncated;
+        }
+        if metadata_truncated {
+            report = report.issue(Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "the PDF title/author metadata was capped at {MAX_METADATA_CHARS} characters"
+                ),
+            ));
         }
         // Count the outline ourselves instead of materializing `get_toc`: the count is capped
         // before traversal continues, and a `Next` cycle or an over-deep tree stops with a note.
@@ -322,61 +433,95 @@ impl Reader for PdfReader {
             return Err(cancelled(started));
         }
 
-        let (text_chars, scanned_pages) = scan_text_chars(&document, pages, cancel, deadline);
-        report = report.position("text_chars", text_chars.to_string());
-        if scanned_pages < pages {
+        let scan = scan_text_chars(&document, pages, cancel, deadline);
+        report = report.position("text_chars", scan.chars.to_string());
+        if scan.scanned < pages {
             report = report.position("text_chars_lower_bound", "true");
         }
-        // A document with no text at all is the scanned-PDF signal, but only an exhaustive scan
-        // can say that. A stopped scan names what was actually examined and keeps the lower-bound
-        // marker instead of contradicting it.
-        if page_extract_ok && page_chars == 0 && text_chars == 0 {
-            let note = if scanned_pages == pages {
-                "the PDF has no extractable text; it may be scanned and OCR is out of scope"
-                    .to_owned()
-            } else {
-                format!(
-                    "no extractable text was found in the first {scanned_pages} of {pages} pages; \
-                     the scan stopped there"
-                )
-            };
+        if let Some((page, error)) = &scan.failed {
+            report = report.issue(Issue::new(
+                IssueKind::Failed,
+                format!("the text scan could not read page {page}: {error}"),
+            ));
+        }
+        if let Some(note) = scanned_note(page_extract_ok, page_chars, &scan, pages) {
             report = report.issue(Issue::new(IssueKind::Downgraded, note));
         }
         if cancel.is_cancelled() {
             return Err(cancelled(started));
         }
+        // Everything usable has already been collected. A deadline that expires here is a note,
+        // not a reason to throw the locator, page text and metadata away.
         if out_of_time(deadline) {
-            return Err(over_budget(started));
+            report = report.issue(over_budget_note());
         }
         Ok(report)
     }
 }
 
-/// The full-text character count over at most [`PDF_SCAN_PAGES`] pages. A page that cannot be
-/// decompressed or the caller's deadline stops the scan; the caller marks the count as a lower
-/// bound.
+/// What the bounded full-text scan saw. A page that cannot be read is kept apart from a scan
+/// that stopped at the page cap or the caller's deadline: the first is a failure to report, the
+/// others only make the count a lower bound.
+struct TextScan {
+    chars: usize,
+    scanned: u32,
+    failed: Option<(u32, String)>,
+}
+
+/// The note about a scan that found no text, if it is safe to say anything. A failed page is a
+/// read failure and a scan that examined no page at all (the deadline expired first) is not a
+/// statement about the document; in both cases the failure or `OverBudget` note already explains
+/// it. Only an exhaustive scan can call the document scanned.
+fn scanned_note(
+    page_extract_ok: bool,
+    page_chars: usize,
+    scan: &TextScan,
+    pages: u32,
+) -> Option<String> {
+    if !page_extract_ok || page_chars > 0 || scan.chars > 0 || scan.failed.is_some() {
+        return None;
+    }
+    match scan.scanned {
+        scanned if scanned == pages => Some(
+            "the PDF has no extractable text; it may be scanned and OCR is out of scope".into(),
+        ),
+        0 => None,
+        scanned => Some(format!(
+            "no extractable text was found in the first {scanned} of {pages} pages; the scan \
+             stopped there"
+        )),
+    }
+}
+
+/// The full-text character count over at most [`PDF_SCAN_PAGES`] pages.
 fn scan_text_chars(
     document: &Document,
     pages: u32,
     cancel: &Cancel,
     deadline: Option<Instant>,
-) -> (usize, u32) {
+) -> TextScan {
     let limit = pages.min(PDF_SCAN_PAGES);
-    let mut chars = 0usize;
-    let mut scanned = 0u32;
+    let mut scan = TextScan {
+        chars: 0,
+        scanned: 0,
+        failed: None,
+    };
     for page in 1..=limit {
         if cancel.is_cancelled() || out_of_time(deadline) {
             break;
         }
         match document.extract_text_with_limit(&[page], MAX_PAGE_DECOMPRESSED_BYTES) {
             Ok(text) => {
-                chars = chars.saturating_add(visible_chars(&text));
-                scanned += 1;
+                scan.chars = scan.chars.saturating_add(visible_chars(&text));
+                scan.scanned += 1;
             }
-            Err(_) => break,
+            Err(error) => {
+                scan.failed = Some((page, error.to_string()));
+                break;
+            }
         }
     }
-    (chars, scanned)
+    scan
 }
 
 /// The outline count, bounded before any deeper work. A PDF without an `/Outlines` tree is
@@ -487,8 +632,51 @@ fn over_budget(started: Instant) -> ReaderFailure {
     )
 }
 
+/// The deadline expired after the context already named a PDF. The locator, and any metadata or
+/// text read before the deadline, are still returned with this note.
+fn over_budget_note() -> Issue {
+    Issue::new(
+        IssueKind::OverBudget,
+        "pdf_reader reached its deadline; the locator and whatever was read before it are \
+         returned",
+    )
+}
+
 fn out_of_time(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Read at most `max` bytes plus one from an already opened file. The caller rejects a length
+/// above `max`, so a file that grows after its metadata was checked cannot exceed the bound.
+fn read_bounded(file: &mut std::fs::File, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Open a candidate PDF for reading. On Unix the open is non-blocking so a FIFO swapped in after
+/// the pre-open metadata check returns immediately instead of waiting for a writer; the handle
+/// metadata check then refuses it. `O_NONBLOCK` does not change reads from a regular file, the
+/// only kind that is ever read.
+#[cfg(unix)]
+fn open_pdf(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    /// `O_NONBLOCK` on the Unix targets Tweakie builds for.
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: i32 = 0x0004;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_pdf(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 fn spent(started: Instant) -> Budget {
@@ -532,39 +720,11 @@ fn detect(context: &ReaderContext) -> Option<PdfSource> {
         }
     }
 
-    // A window title is attacker-controlled (a web page can set it), so only a known PDF
-    // opener's title is considered, and only an absolute local path is accepted. The path is
-    // not probed here; `read` reports a missing file as a locator plus an issue.
-    context
-        .app
-        .as_ref()
-        .filter(|app| is_pdf_opener(app))
-        .and_then(|app| app.window_title.as_deref())
-        .and_then(path_from_title)
-        .map(|path| file_source(path, Confidence::Medium))
-}
-
-/// Whether the focused app is a dedicated PDF viewer. Browsers are deliberately excluded: a web
-/// page can put any `.pdf` path in a tab title, and a browser PDF already reports its URL.
-fn is_pdf_opener(app: &ReaderApp) -> bool {
-    const OPENERS: [&str; 11] = [
-        "acrobat",
-        "acrord32",
-        "acrord64",
-        "foxit",
-        "sumatra",
-        "nitro",
-        "pdfxcview",
-        "wps",
-        "preview",
-        "okular",
-        "evince",
-    ];
-    let name = app.name.as_deref().unwrap_or_default().to_ascii_lowercase();
-    let id = app.id.as_deref().unwrap_or_default().to_ascii_lowercase();
-    OPENERS
-        .iter()
-        .any(|opener| name.contains(opener) || id.contains(opener))
+    // A window title is not a locator. A PDF viewer can display the document's own `Info/Title`
+    // metadata in its title, so a malicious PDF can put any absolute local path there and make
+    // the reader open a different file (or a network mount). Only the app-reported document path
+    // and an explicit file/HTTP URL are trusted.
+    None
 }
 
 fn file_source(path: PathBuf, confidence: Confidence) -> PdfSource {
@@ -576,43 +736,35 @@ fn file_source(path: PathBuf, confidence: Confidence) -> PdfSource {
     }
 }
 
-/// A PDF path from a window title. Only an absolute local path is accepted: a title segment
-/// such as a bare `paper.pdf` or a `\\host\share\paper.pdf` UNC path is not a locator, so a title
-/// can neither trigger a network access nor resolve against the daemon's working directory.
-fn path_from_title(title: &str) -> Option<PathBuf> {
-    let mut candidates = vec![title.trim()];
-    for separator in [" | ", " – ", " — ", " - "] {
-        candidates = candidates
-            .into_iter()
-            .flat_map(|candidate| candidate.split(separator))
-            .collect();
-    }
-    candidates.into_iter().find_map(|candidate| {
-        let candidate = candidate.trim().trim_matches('"').trim();
-        if candidate.is_empty() || candidate.starts_with("\\\\") || candidate.starts_with("//") {
-            return None;
-        }
-        let path = PathBuf::from(candidate);
-        (is_pdf_path(&path) && path.is_absolute()).then_some(path)
-    })
-}
-
 fn is_pdf_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
-/// One document-information string, sanitized later by the report. A value that is not a text
-/// string is treated as absent rather than guessed at.
-fn info_text(document: &Document, key: &[u8]) -> Option<String> {
+/// One document-information string, sanitized later by the report, and whether it was capped.
+/// A value that is not a text string is treated as absent rather than guessed at.
+fn info_text(document: &Document, key: &[u8]) -> Option<(String, bool)> {
     let info = document.trailer.get(b"Info").ok()?;
-    let info_id = info.as_reference().ok()?;
-    let dictionary = document.get_dictionary(info_id).ok()?;
+    // The trailer usually holds an indirect reference, but an inline dictionary is legal too.
+    let dictionary = match info {
+        Object::Reference(id) => document.get_dictionary(*id).ok()?,
+        Object::Dictionary(dictionary) => dictionary,
+        _ => return None,
+    };
     let value = dictionary.get(key).ok()?;
     let text = lopdf::decode_text_string(value).ok()?;
     let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    if text.is_empty() {
+        return None;
+    }
+    let truncated = text.chars().count() > MAX_METADATA_CHARS;
+    let text = if truncated {
+        text.chars().take(MAX_METADATA_CHARS).collect()
+    } else {
+        text.to_owned()
+    };
+    Some((text, truncated))
 }
 
 #[cfg(test)]
@@ -763,6 +915,37 @@ mod tests {
         temp_pdf("outline.pdf", document)
     }
 
+    /// One page whose `/Parent` names itself, so resolving its resources fails with a reference
+    /// cycle and text extraction returns an error instead of an empty page.
+    fn pdf_with_unreadable_page() -> TempPdf {
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => page_id,
+                "Contents" => Object::Reference((9999, 0)),
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        temp_pdf("broken-stream.pdf", document)
+    }
+
     struct FixedPage(Option<u32>);
 
     impl PageProvider for FixedPage {
@@ -847,6 +1030,206 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_pdf_keeps_an_unverified_page_hint() {
+        let context = ReaderContext {
+            url: Some("https://example.test/paper.pdf".into()),
+            ..ReaderContext::default()
+        };
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(3))));
+        let text = text_of(&read(&reader, &context));
+        assert!(text.contains("locator.type: url"), "{text}");
+        assert!(text.contains("position.page: 3"), "{text}");
+        assert!(text.contains("the hint is unverified"), "{text}");
+        assert!(text.contains("does not download"), "{text}");
+    }
+
+    #[test]
+    fn oversized_document_metadata_is_capped() {
+        let mut document = pdf_document(&["page"]);
+        let info_id = document
+            .trailer
+            .get(b"Info")
+            .expect("an info dictionary")
+            .as_reference()
+            .expect("an info reference");
+        document
+            .get_dictionary_mut(info_id)
+            .expect("the info dictionary")
+            .set(
+                "Title",
+                Object::string_literal("x".repeat(MAX_METADATA_CHARS + 500)),
+            );
+        let pdf = temp_pdf("long-title.pdf", document);
+        let text = text_of(&read(&PdfReader::new(), &context_for(&pdf.path)));
+        let title = text
+            .lines()
+            .find(|line| line.starts_with("position.title: "))
+            .expect("a title line");
+        assert!(title.ends_with('…'), "{title}");
+        assert!(
+            title.chars().count() <= "position.title: ".len() + MAX_METADATA_CHARS,
+            "{title}"
+        );
+        assert!(text.contains("capped at 1024 characters"), "{text}");
+    }
+
+    #[test]
+    fn an_inline_info_dictionary_is_read() {
+        let mut document = pdf_document(&["page"]);
+        document.trailer.set(
+            "Info",
+            dictionary! {
+                "Title" => Object::string_literal("Inline title"),
+                "Author" => Object::string_literal("Inline author"),
+            },
+        );
+        let pdf = temp_pdf("inline-info.pdf", document);
+        let text = text_of(&read(&PdfReader::new(), &context_for(&pdf.path)));
+        assert!(text.contains("position.title: Inline title"), "{text}");
+        assert!(text.contains("position.author: Inline author"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_pdf_is_followed_to_its_target() {
+        let pdf = pdf_with_pages(&["linked page"]);
+        let link = scratch_dir().join(format!("tweakie-pdf-{}-link.pdf", std::process::id()));
+        let _cleanup = TempPdf { path: link.clone() };
+        std::os::unix::fs::symlink(&pdf.path, &link).expect("a symlink");
+        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
+        let text = text_of(&read(&reader, &context_for(&link)));
+        assert!(text.contains("linked page"), "{text}");
+        assert!(!text.contains("not a regular file"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_non_file_is_not_opened() {
+        let directory = scratch_dir().join(format!("tweakie-pdf-{}-link-dir", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let link = scratch_dir().join(format!("tweakie-pdf-{}-dir-link.pdf", std::process::id()));
+        let _cleanup = TempPdf { path: link.clone() };
+        std::os::unix::fs::symlink(&directory, &link).expect("a symlink");
+        let text = text_of(&read(&PdfReader::new(), &context_for(&link)));
+        assert!(text.contains("not a regular file"), "{text}");
+        let _ = std::fs::remove_dir(&directory);
+    }
+
+    #[test]
+    fn a_scan_that_examined_no_page_claims_nothing() {
+        let none = TextScan {
+            chars: 0,
+            scanned: 0,
+            failed: None,
+        };
+        assert_eq!(scanned_note(true, 0, &none, 5), None);
+
+        let partial = TextScan {
+            chars: 0,
+            scanned: 3,
+            failed: None,
+        };
+        assert!(
+            scanned_note(true, 0, &partial, 5)
+                .expect("a note")
+                .contains("first 3 of 5 pages")
+        );
+
+        let whole = TextScan {
+            chars: 0,
+            scanned: 5,
+            failed: None,
+        };
+        assert!(
+            scanned_note(true, 0, &whole, 5)
+                .expect("a note")
+                .contains("may be scanned")
+        );
+
+        let failed = TextScan {
+            chars: 0,
+            scanned: 2,
+            failed: Some((3, "boom".into())),
+        };
+        assert_eq!(scanned_note(true, 0, &failed, 5), None);
+
+        let with_text = TextScan {
+            chars: 5,
+            scanned: 1,
+            failed: None,
+        };
+        assert_eq!(scanned_note(true, 0, &with_text, 5), None);
+    }
+
+    #[test]
+    fn an_unreadable_page_is_a_failure_not_a_scanned_document() {
+        let pdf = pdf_with_unreadable_page();
+        let text = text_of(&read(&PdfReader::new(), &context_for(&pdf.path)));
+        assert!(
+            text.contains("the text scan could not read page 1"),
+            "{text}"
+        );
+        assert!(!text.contains("may be scanned"), "{text}");
+        assert!(!text.contains("no extractable text"), "{text}");
+        assert!(!text.contains("first 0 of 1 pages"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_fifo_does_not_block() {
+        let path = scratch_dir().join(format!("tweakie-pdf-{}-fifo", std::process::id()));
+        let _cleanup = TempPdf { path: path.clone() };
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        // A plain open would wait for a writer; the non-blocking open returns so the handle
+        // check can refuse the FIFO.
+        let file = open_pdf(&path).expect("a non-blocking open");
+        assert!(!file.metadata().expect("metadata").file_type().is_file());
+    }
+
+    #[test]
+    fn a_bounded_read_never_exceeds_the_cap() {
+        let path = scratch_dir().join(format!("tweakie-pdf-{}-bounded.bin", std::process::id()));
+        std::fs::write(&path, [0u8; 16]).expect("a file");
+        let _cleanup = TempPdf { path: path.clone() };
+        let mut file = std::fs::File::open(&path).expect("the file");
+        // One byte over the cap is enough for the caller to detect that it grew.
+        assert_eq!(read_bounded(&mut file, 8).expect("a read").len(), 9);
+    }
+
+    #[test]
+    fn a_late_deadline_keeps_the_locator_and_reports_over_budget() {
+        struct SlowPage;
+
+        impl PageProvider for SlowPage {
+            fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(Some(1))
+            }
+        }
+
+        let pdf = pdf_with_pages(&["first page"]);
+        let reader = PdfReader::with_page_provider(Arc::new(SlowPage));
+        let report = reader
+            .read(
+                &context_for(&pdf.path),
+                Budget {
+                    time: Some(std::time::Duration::from_millis(1)),
+                    ..Budget::default()
+                },
+                &Cancel::default(),
+            )
+            .expect("the locator is still a result");
+        let text = text_of(&report);
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("reached its deadline"), "{text}");
+        assert!(text.contains("pdf_reader reached its deadline"), "{text}");
+    }
+
+    #[test]
     fn a_missing_file_keeps_its_locator_and_reports_the_failure() {
         let path =
             std::env::temp_dir().join(format!("tweakie-missing-{}-paper.pdf", std::process::id()));
@@ -926,25 +1309,31 @@ mod tests {
         assert!(text.contains("no extractable text"), "{text}");
     }
 
+    /// A viewer shows the PDF's own `Info/Title`, so a malicious file can put any path there.
+    /// A title must never become a locator, however plausible the path and the opener look.
     #[test]
-    fn an_existing_path_in_the_window_title_is_a_medium_confidence_locator() {
+    fn a_window_title_path_is_never_a_locator() {
         let pdf = pdf_with_pages(&["title page"]);
-        let title = format!("paper.pdf - {}", pdf.path.display());
-        let context = ReaderContext {
-            app: Some(crate::readers::context::ReaderApp {
-                id: Some("Acrobat.exe".into()),
-                name: Some("Acrobat".into()),
-                pid: Some(7),
-                window_title: Some(title),
-            }),
-            ..ReaderContext::default()
-        };
-        assert!(PdfReader::new().applies(&context));
-        let reader = PdfReader::with_page_provider(Arc::new(FixedPage(Some(1))));
-        let report = read(&reader, &context);
-        let text = text_of(&report);
-        assert!(text.contains("locator.confidence: medium"), "{text}");
-        assert!(text.contains("title page"), "{text}");
+        for (id, name) in [
+            ("Acrobat.exe", "Acrobat"),
+            ("chrome.exe", "Chrome"),
+            ("unknown.exe", "Other"),
+        ] {
+            let context = ReaderContext {
+                app: Some(crate::readers::context::ReaderApp {
+                    id: Some(id.into()),
+                    name: Some(name.into()),
+                    pid: Some(7),
+                    window_title: Some(format!("paper.pdf - {}", pdf.path.display())),
+                }),
+                ..ReaderContext::default()
+            };
+            assert!(!PdfReader::new().applies(&context), "{name}");
+            let failure = PdfReader::new()
+                .read(&context, Budget::default(), &Cancel::default())
+                .expect_err("no locator");
+            assert_eq!(failure.issue.kind, IssueKind::Unsupported, "{name}");
+        }
     }
 
     #[test]
@@ -958,64 +1347,6 @@ mod tests {
             ..ReaderContext::default()
         };
         assert!(!PdfReader::new().applies(&context));
-    }
-
-    #[test]
-    fn a_browser_title_is_not_a_pdf_locator() {
-        let pdf = pdf_with_pages(&["title page"]);
-        let title = format!("paper.pdf - {}", pdf.path.display());
-        let context = ReaderContext {
-            app: Some(crate::readers::context::ReaderApp {
-                id: Some("chrome.exe".into()),
-                name: Some("Chrome".into()),
-                window_title: Some(title),
-                ..crate::readers::context::ReaderApp::default()
-            }),
-            ..ReaderContext::default()
-        };
-        assert!(!PdfReader::new().applies(&context));
-    }
-
-    #[test]
-    fn a_relative_or_unc_title_path_is_not_a_locator() {
-        for title in [
-            "paper.pdf - Acrobat".to_owned(),
-            "\\\\host\\share\\paper.pdf - Acrobat".to_owned(),
-        ] {
-            let context = ReaderContext {
-                app: Some(crate::readers::context::ReaderApp {
-                    id: Some("Acrobat.exe".into()),
-                    name: Some("Acrobat".into()),
-                    window_title: Some(title.clone()),
-                    ..crate::readers::context::ReaderApp::default()
-                }),
-                ..ReaderContext::default()
-            };
-            assert!(!PdfReader::new().applies(&context), "{title}");
-        }
-    }
-
-    #[test]
-    fn a_missing_title_path_is_still_a_locator_plus_an_issue() {
-        let path = scratch_dir().join(format!(
-            "tweakie-pdf-{}-missing-title.pdf",
-            std::process::id()
-        ));
-        let context = ReaderContext {
-            app: Some(crate::readers::context::ReaderApp {
-                id: Some("Acrobat.exe".into()),
-                name: Some("Acrobat".into()),
-                window_title: Some(format!("paper.pdf - {}", path.display())),
-                ..crate::readers::context::ReaderApp::default()
-            }),
-            ..ReaderContext::default()
-        };
-        assert!(PdfReader::new().applies(&context));
-        let report = read(&PdfReader::new(), &context);
-        let text = text_of(&report);
-        assert!(text.contains("locator.type: file"), "{text}");
-        assert!(text.contains("locator.confidence: medium"), "{text}");
-        assert!(text.contains("the PDF file could not be opened"), "{text}");
     }
 
     #[test]
@@ -1086,6 +1417,34 @@ mod tests {
             "{}",
             text_of(&report)
         );
+    }
+
+    #[test]
+    fn a_double_slash_file_url_cannot_become_a_unc_path() {
+        #[cfg(windows)]
+        {
+            assert!(file_url_path("file:////server/share/a.pdf").is_none());
+            assert!(file_url_path("file://localhost//server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///%2Fserver/share/a.pdf").is_none());
+            // Separators may arrive mixed or encoded; `Path` accepts any of them as a UNC
+            // introducer, so a string prefix check on `/` alone would miss these.
+            assert!(file_url_path("file:///\\server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///\\/server/share/a.pdf").is_none());
+            assert!(file_url_path("file:///%5C%5Cserver/share/a.pdf").is_none());
+            // `\\?\GLOBALROOT\...` is a verbatim device-namespace path, not a local drive.
+            assert!(file_url_path("file:///%5C%3F%5CGLOBALROOT%5CDevice%5Cx.pdf").is_none());
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                file_url_path("file:////server/share/a.pdf"),
+                Some(PathBuf::from("/server/share/a.pdf"))
+            );
+            assert_eq!(
+                file_url_path("file://localhost//server/share/a.pdf"),
+                Some(PathBuf::from("/server/share/a.pdf"))
+            );
+        }
     }
 
     #[test]
