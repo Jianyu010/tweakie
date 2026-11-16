@@ -17,6 +17,7 @@
 //! controlled and must not decide which file is opened.)
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -188,8 +189,10 @@ impl Reader for PdfReader {
             )));
         };
 
-        // Follow a symlink to its target: a symlinked document is a normal way to open a PDF.
-        // The target, not the link, is what must be a regular file.
+        // Refuse a FIFO, device or directory before opening it: opening some of them can block,
+        // and a symlink is followed so its target (not the link) is checked. `File::open` below
+        // is followed by a second type check on the handle itself, so a swap between this
+        // metadata call and the open cannot turn the read into something else.
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -202,8 +205,6 @@ impl Reader for PdfReader {
                     )));
             }
         };
-        // A FIFO or device named `.pdf` could block `Document::load` or read an unbounded
-        // stream, and a symlink can point at one; only a resolved regular file is opened.
         if !metadata.file_type().is_file() {
             return Ok(report
                 .origin(ContentOrigin::FileLocator)
@@ -227,14 +228,76 @@ impl Reader for PdfReader {
                 )));
         }
 
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                return Ok(report
+                    .origin(ContentOrigin::FileLocator)
+                    .confidence(Confidence::Low)
+                    .issue(Issue::new(
+                        IssueKind::Failed,
+                        format!("the PDF file could not be opened: {error}"),
+                    )));
+            }
+        };
+        // Check the handle that will be parsed, not just the path: a replacement between the
+        // metadata call and the open is caught here.
+        let held = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return Ok(report
+                    .origin(ContentOrigin::FileLocator)
+                    .confidence(Confidence::Low)
+                    .issue(Issue::new(
+                        IssueKind::Failed,
+                        format!("the PDF file could not be inspected: {error}"),
+                    )));
+            }
+        };
+        if !held.file_type().is_file() || held.len() > MAX_PDF_BYTES {
+            return Ok(report
+                .origin(ContentOrigin::FileLocator)
+                .confidence(Confidence::Low)
+                .issue(Issue::new(
+                    IssueKind::Unsupported,
+                    "the PDF changed while it was being opened, so it is no longer a bounded \
+                     regular file; it was not parsed",
+                )));
+        }
         if out_of_time(deadline) {
             return Ok(report.issue(over_budget_note()));
+        }
+        // Read from the handle that was just checked, bounded at `MAX_PDF_BYTES` plus one byte:
+        // a file that grows after its metadata was read is still refused instead of parsed.
+        let bytes = match read_bounded(&mut file, MAX_PDF_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Ok(report
+                    .origin(ContentOrigin::FileLocator)
+                    .confidence(Confidence::Low)
+                    .issue(Issue::new(
+                        IssueKind::Failed,
+                        format!("the PDF file could not be read: {error}"),
+                    )));
+            }
+        };
+        if bytes.len() as u64 > MAX_PDF_BYTES {
+            return Ok(report
+                .origin(ContentOrigin::FileLocator)
+                .confidence(Confidence::Low)
+                .issue(Issue::new(
+                    IssueKind::Unsupported,
+                    format!(
+                        "the PDF is larger than {} MiB; it was not parsed",
+                        MAX_PDF_BYTES / (1024 * 1024)
+                    ),
+                )));
         }
         // `lopdf` cannot be interrupted inside one call. The 64 MiB file cap, the per-stream
         // decompression bound below (object and xref streams are decoded during load) and the
         // per-page bound after it keep a small compressed file from inflating without limit.
         let load_options = LoadOptions::with_max_decompressed_size(MAX_STREAM_DECOMPRESSED_BYTES);
-        let document = match Document::load_with_options(&path, load_options) {
+        let document = match Document::load_mem_with_options(&bytes, load_options) {
             Ok(document) => document,
             Err(error) => {
                 let (kind, note) = match error {
@@ -550,6 +613,14 @@ fn out_of_time(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
+/// Read at most `max` bytes plus one from an already opened file. The caller rejects a length
+/// above `max`, so a file that grows after its metadata was checked cannot exceed the bound.
+fn read_bounded(file: &mut std::fs::File, max: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn spent(started: Instant) -> Budget {
     Budget {
         time: Some(started.elapsed()),
@@ -661,8 +732,10 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
     (path.is_absolute() && !path.as_os_str().is_empty()).then_some(path)
 }
 
-/// Whether Windows parses the path as a UNC or device namespace location. A string prefix check
-/// is not enough: `\/`, `/\` and an encoded `%5C` are all UNC introducers to `Path`.
+/// Whether Windows parses the path as a UNC, device-namespace or catch-all verbatim location. A
+/// string prefix check is not enough: `\/`, `/\` and an encoded `%5C` are all UNC introducers to
+/// `Path`. `VerbatimDisk` (`\\?\C:`) is a legitimate local drive and stays allowed; `Verbatim`
+/// (`\\?\GLOBALROOT\...`) points into the device namespace and is refused.
 #[cfg(windows)]
 fn is_unc_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
@@ -672,7 +745,10 @@ fn is_unc_path(path: &Path) -> bool {
         Some(Component::Prefix(prefix))
             if matches!(
                 prefix.kind(),
-                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+                    | Prefix::DeviceNS(..)
+                    | Prefix::Verbatim(..)
             )
     )
 }
@@ -1055,6 +1131,16 @@ mod tests {
     }
 
     #[test]
+    fn a_bounded_read_never_exceeds_the_cap() {
+        let path = scratch_dir().join(format!("tweakie-pdf-{}-bounded.bin", std::process::id()));
+        std::fs::write(&path, [0u8; 16]).expect("a file");
+        let _cleanup = TempPdf { path: path.clone() };
+        let mut file = std::fs::File::open(&path).expect("the file");
+        // One byte over the cap is enough for the caller to detect that it grew.
+        assert_eq!(read_bounded(&mut file, 8).expect("a read").len(), 9);
+    }
+
+    #[test]
     fn a_late_deadline_keeps_the_locator_and_reports_over_budget() {
         struct SlowPage;
 
@@ -1285,6 +1371,8 @@ mod tests {
             assert!(file_url_path("file:///\\server/share/a.pdf").is_none());
             assert!(file_url_path("file:///\\/server/share/a.pdf").is_none());
             assert!(file_url_path("file:///%5C%5Cserver/share/a.pdf").is_none());
+            // `\\?\GLOBALROOT\...` is a verbatim device-namespace path, not a local drive.
+            assert!(file_url_path("file:///%5C%3F%5CGLOBALROOT%5CDevice%5Cx.pdf").is_none());
         }
         #[cfg(not(windows))]
         {

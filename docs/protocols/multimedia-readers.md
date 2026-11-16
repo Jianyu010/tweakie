@@ -344,8 +344,10 @@ from the saved file. The outline is counted by the reader with an entry cap, a d
 visited set so a cyclic `/Next` chain cannot loop. The reader checks cancellation and the caller's
 deadline between steps, opens only a regular file, and has a read-only
 `SideEffect::ReadsUserState` manifest. A symlink is followed to its target, and the target must be
-a regular file: a link to a FIFO, device or directory is refused like the path itself. `lopdf`
-cannot be interrupted inside one call; the 64 MiB file cap, a 4 MiB per-stream decompression
+a regular file: a link to a FIFO, device or directory is refused like the path itself. The path is
+checked before opening, then the opened handle is checked again and the bytes are read from that
+same bounded handle, so a file replaced between the two steps cannot become a device or exceed
+64 MiB. `lopdf` cannot be interrupted inside one call; the 64 MiB file cap, a 4 MiB per-stream decompression
 bound during load (covering eager object and cross-reference streams) and the per-page bound keep
 that call bounded. Title and author metadata are capped and found whether `/Info` is an indirect
 reference or an inline dictionary. A live page hint on a remote URL is reported as unverified.
@@ -353,8 +355,10 @@ Once the context names a PDF, an expired deadline returns the locator and whatev
 an `OverBudget` note rather than dropping the result; only a deadline or cancellation before the
 locator is resolved discards everything. The `file://` conversion strips a query or fragment,
 percent-decodes, accepts only an empty or `localhost` host, and refuses a UNC target on Windows.
-That decision is made on the parsed `Path` component prefix (`UNC`, `VerbatimUNC`, `DeviceNS`),
-not on string prefixes, so mixed separators (`/\`, `\/`) and an encoded `%5C%5C` are refused too;
+That decision is made on the parsed `Path` component prefix (`UNC`, `VerbatimUNC`, `DeviceNS`, and
+the catch-all `Verbatim`, which names the device namespace; `VerbatimDisk` stays a local drive),
+not on string prefixes, so mixed separators (`/\`, `\/`), an encoded `%5C%5C` and
+`\\?\GLOBALROOT\...` are refused too;
 on Unix a leading `//` is normalised to `/` so the same URL cannot become a UNC path elsewhere.
 Remote URLs and file parsing work on every platform; the live page providers are
 platform-specific.

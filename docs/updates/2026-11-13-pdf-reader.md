@@ -25,6 +25,10 @@
   report with an `OverBudget` note instead of dropping it, and a symlink is followed to its target,
   which must still be a regular file. The `file://` conversion rejects a non-`localhost` host and
   detects a UNC target from the parsed `Path` prefix (`UNC`, `VerbatimUNC`, `DeviceNS`) rather than
-  string prefixes, so mixed separators and an encoded `%5C%5C` are refused. No live PDF viewer
+  string prefixes, so mixed separators and an encoded `%5C%5C` are refused; the catch-all
+  `Verbatim` prefix is refused as well, which keeps `\\?\GLOBALROOT\...` out while
+  `\\?\C:\...` stays a local drive. The path is checked before opening and the opened handle is
+  checked again, and the bytes are read from that same handle under a 64 MiB cap, so a file
+  replaced between the checks cannot become a device or grow past the bound. No live PDF viewer
   evidence is claimed, and the capability manifest keeps its existing statuses. Refs #205 and
   #229.
