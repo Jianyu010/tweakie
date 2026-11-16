@@ -10,8 +10,9 @@
 //! import the document-family reader. Reads run on a short-lived STA thread because Office
 //! automation objects are apartment-bound. The caller's deadline (capped at
 //! [`OFFICE_COM_TIMEOUT`]) and cancellation bound the wait; a worker that outlives a deadline is
-//! detached and a busy flag stops further workers until it finishes, so a wedged Office cannot
-//! grow threads without bound. Every failure becomes an [`Issue`], never a panic.
+//! detached and a per-app busy flag stops a second worker for the same app until it finishes, so
+//! a wedged Office cannot grow threads without bound and does not gate the other two apps.
+//! Every failure becomes an [`Issue`], never a panic.
 //!
 //! The COM binding is Windows-only. Other platforms return `Unsupported` for a recognized
 //! Office app: macOS needs a separate AppleScript/accessibility adapter, which is out of scope
@@ -69,6 +70,15 @@ impl OfficeApp {
             Self::Word => "Word",
             Self::Excel => "Excel",
             Self::PowerPoint => "PowerPoint",
+        }
+    }
+
+    /// The app's slot in the provider's per-app in-flight guards.
+    const fn index(self) -> usize {
+        match self {
+            Self::Word => 0,
+            Self::Excel => 1,
+            Self::PowerPoint => 2,
         }
     }
 }
@@ -149,14 +159,16 @@ pub(crate) trait OfficeBackend: Send + Sync {
 /// A read-only Office live-position provider for the document reader.
 pub struct OfficePositionProvider {
     backend: Arc<dyn OfficeBackend>,
-    busy: Arc<AtomicBool>,
+    /// One in-flight guard per Office app: a wedged Word worker must not stop Excel or
+    /// PowerPoint reads.
+    busy: [Arc<AtomicBool>; 3],
 }
 
 impl OfficePositionProvider {
     pub fn new() -> Self {
         Self {
             backend: Arc::new(com::ComBackend),
-            busy: Arc::new(AtomicBool::new(false)),
+            busy: fresh_guards(),
         }
     }
 
@@ -164,7 +176,7 @@ impl OfficePositionProvider {
     fn with_backend(backend: Arc<dyn OfficeBackend>) -> Self {
         Self {
             backend,
-            busy: Arc::new(AtomicBool::new(false)),
+            busy: fresh_guards(),
         }
     }
 
@@ -194,20 +206,24 @@ impl OfficePositionProvider {
             ));
         }
         let wait = limit.duration_since(now);
-        if self.busy.swap(true, Ordering::AcqRel) {
+        let busy = Arc::clone(&self.busy[app.index()]);
+        if busy.swap(true, Ordering::AcqRel) {
             return Err(Issue::new(
                 IssueKind::Downgraded,
-                "a previous Office live read is still waiting for the app; it was not retried",
+                format!(
+                    "a previous {} live read is still waiting for the app; it was not retried",
+                    app.label()
+                ),
             ));
         }
         let backend = Arc::clone(&self.backend);
-        let busy = Arc::clone(&self.busy);
+        let worker_busy = Arc::clone(&busy);
         let worker_cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("tweakie-office-com".into())
             .spawn(move || {
-                let _reset = BusyReset(busy);
+                let _reset = BusyReset(worker_busy);
                 let _ = sender.send(backend.snapshot(
                     app,
                     target.as_deref(),
@@ -216,7 +232,7 @@ impl OfficePositionProvider {
                 ));
             });
         if let Err(error) = spawned {
-            self.busy.store(false, Ordering::Release);
+            busy.store(false, Ordering::Release);
             return Err(Issue::new(
                 IssueKind::Failed,
                 format!("the Office live read could not start a worker: {error}"),
@@ -284,6 +300,10 @@ impl DocumentPositionProvider for OfficePositionProvider {
             None => Ok(None),
         }
     }
+}
+
+fn fresh_guards() -> [Arc<AtomicBool>; 3] {
+    std::array::from_fn(|_| Arc::new(AtomicBool::new(false)))
 }
 
 struct BusyReset(Arc<AtomicBool>);
@@ -797,6 +817,42 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        assert_eq!(backend.calls(), 2);
+    }
+
+    #[test]
+    fn a_wedged_word_worker_does_not_block_excel() {
+        let backend = Arc::new(FakeBackend {
+            snapshot: Mutex::new(Some(word_snapshot())),
+            delay: Duration::from_millis(150),
+            ..FakeBackend::default()
+        });
+        let provider =
+            OfficePositionProvider::with_backend(backend.clone() as Arc<dyn OfficeBackend>);
+        let word = context("winword.exe", None);
+        let deadline = Instant::now() + Duration::from_millis(30);
+        assert_eq!(
+            provider
+                .live_state(
+                    &word,
+                    DocumentFormat::Docx,
+                    Some(deadline),
+                    &Cancel::default()
+                )
+                .unwrap_err()
+                .kind,
+            IssueKind::OverBudget
+        );
+        // Word's worker still owns its guard; a different app must not be gated by it.
+        let state = provider
+            .live_state(
+                &context("excel.exe", None),
+                DocumentFormat::Xlsx,
+                None,
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert!(state.is_some());
         assert_eq!(backend.calls(), 2);
     }
 

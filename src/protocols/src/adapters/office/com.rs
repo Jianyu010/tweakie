@@ -498,7 +498,11 @@ mod binding {
                             snapshot.page = page;
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => notes.push(Issue::new(
+                        IssueKind::Downgraded,
+                        "Word's current view does not report a page; the page number was not \
+                         merged",
+                    )),
                     Err(_) => failed = true,
                 }
             }

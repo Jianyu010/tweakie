@@ -16,8 +16,8 @@
   the one named by the focused window, then the active one, then the first, and records the
   choice as a note; it inspects at most 64 documents. Reads run on a short-lived STA thread;
   the caller's deadline (capped at 2 s) and cancellation bound the wait, a timed-out worker is
-  detached, and a busy flag prevents a second worker until it finishes, so a wedged Office
-  cannot grow threads. COM failures, timeouts and cancellation become `Issue`s, never panics.
+  detached, and a per-app busy flag prevents a second worker for the same app until it finishes
+  without gating the other two, so a wedged Office cannot grow threads. COM failures, timeouts and cancellation become `Issue`s, never panics.
   macOS Office returns `Unsupported` pending a separate AppleScript/accessibility adapter; the
   WPS and Notepad adapters remain #235–#236. `DocumentPositionProvider` now lives in
   `readers::position` so an adapter implements it without importing the document-family reader,

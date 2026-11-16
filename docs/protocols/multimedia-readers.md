@@ -606,8 +606,8 @@ SharePoint/OneDrive document is saved but has no local path, so it is reported a
 locator with the display name and no fabricated path. A current page beyond the reported page
 count, or a selection that is not a cell range, is withheld with a note rather than reported
 as evidence. Reads run on a short-lived STA thread; the caller's deadline
-(capped at 2 s) and cancellation bound the wait, a timed-out worker is detached, and a busy flag
-prevents a second worker until it finishes. COM failures, timeouts and cancellation are
+(capped at 2 s) and cancellation bound the wait, a timed-out worker is detached, and a per-app
+busy flag prevents a second worker for that app until it finishes without gating the others. COM failures, timeouts and cancellation are
 `Issue`s, never panics. macOS Office is `Unsupported` until a separate AppleScript/accessibility
 adapter exists, and Linux is unsupported.
 
