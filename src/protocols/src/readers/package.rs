@@ -431,60 +431,60 @@ fn eocd_declared_directory(bytes: &[u8], at: usize) -> Option<(usize, usize, usi
 /// lowest candidate offset resolves every candidate that starts later in the same chain, so
 /// forged suffix offsets cost no extra walks.
 fn resolve_candidates(bytes: &[u8], candidates: &[EocdCandidate]) -> Vec<bool> {
-    let mut matched = vec![false; candidates.len()];
     let mut by_offset: HashMap<usize, Vec<usize>> = HashMap::new();
     for (index, candidate) in candidates.iter().enumerate() {
         by_offset.entry(candidate.offset).or_default().push(index);
     }
     let mut offsets: Vec<usize> = by_offset.keys().copied().collect();
     offsets.sort_unstable();
-    let mut resolved = HashSet::new();
-    let mut steps = MAX_EOCD_WALK_STEPS;
+    let mut resolution = Resolution {
+        candidates,
+        by_offset,
+        matched: vec![false; candidates.len()],
+        resolved: HashSet::new(),
+        probes: HashMap::new(),
+        steps: MAX_EOCD_WALK_STEPS,
+    };
     for offset in offsets {
-        if resolved.contains(&offset) {
+        if resolution.resolved.contains(&offset) {
             continue;
         }
-        resolve_chain(
-            bytes,
-            offset,
-            candidates,
-            &by_offset,
-            &mut matched,
-            &mut resolved,
-            &mut steps,
-        );
+        resolve_chain(bytes, offset, &mut resolution);
     }
-    matched
+    resolution.matched
+}
+
+/// Mutable state shared across the one ascending sweep that resolves every candidate.
+struct Resolution<'a> {
+    candidates: &'a [EocdCandidate],
+    by_offset: HashMap<usize, Vec<usize>>,
+    matched: Vec<bool>,
+    resolved: HashSet<usize>,
+    probes: ZeroProbes,
+    steps: usize,
 }
 
 /// Walk the directory chain from `start`, scheduling each candidate that starts at a header
 /// position for the position after its declared entry count. The walk stops at the first
 /// malformed or out-of-file header, when the work budget is spent, or at the end of the file.
-fn resolve_chain(
-    bytes: &[u8],
-    start: usize,
-    candidates: &[EocdCandidate],
-    by_offset: &HashMap<usize, Vec<usize>>,
-    matched: &mut [bool],
-    resolved: &mut HashSet<usize>,
-    steps: &mut usize,
-) {
+fn resolve_chain(bytes: &[u8], start: usize, resolution: &mut Resolution<'_>) {
     let mut pending: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut cursor = start;
     let mut index = 0usize;
     loop {
-        if let Some(list) = by_offset.get(&cursor) {
-            resolved.insert(cursor);
-            for &candidate in list {
+        if resolution.by_offset.contains_key(&cursor) {
+            resolution.resolved.insert(cursor);
+            for &candidate in &resolution.by_offset[&cursor] {
+                let entries = resolution.candidates[candidate].entries;
                 if let Some(target) = index
-                    .checked_add(candidates[candidate].entries)
+                    .checked_add(entries)
                     .and_then(|target| target.checked_sub(1))
                 {
                     pending.entry(target).or_default().push(candidate);
                 }
             }
         }
-        if *steps == 0 {
+        if resolution.steps == 0 {
             return;
         }
         if cursor.checked_add(46).is_none_or(|at| at > bytes.len())
@@ -504,12 +504,19 @@ fn resolve_chain(
         else {
             return;
         };
-        *steps -= 1;
+        resolution.steps -= 1;
         if let Some(list) = pending.remove(&index) {
             for candidate in list {
-                let end = candidates[candidate].end;
-                matched[candidate] = next == end
-                    || (next < end && directory_trailer_matches(bytes, next, end, steps));
+                let end = resolution.candidates[candidate].end;
+                resolution.matched[candidate] = next == end
+                    || (next < end
+                        && directory_trailer_matches(
+                            bytes,
+                            next,
+                            end,
+                            &mut resolution.probes,
+                            &mut resolution.steps,
+                        ));
             }
         }
         cursor = next;
@@ -538,35 +545,29 @@ fn eocd_directory_matches(bytes: &[u8], at: usize) -> bool {
     resolve_candidates(bytes, &[candidate])[0]
 }
 
+/// Results of zero-padding probes, keyed by their start position: `(examined_to, first_non_zero)`.
+/// Every candidate whose directory walk ends at the same position shares one scan.
+type ZeroProbes = HashMap<usize, (usize, Option<usize>)>;
+
 /// Whether the bytes after the declared entries but inside the declared directory are recognised
 /// trailing records: the central-directory digital signature (`PK\x05\x05`) and zero padding.
 /// `Package::parse` accepts these after the entries, so the end-of-directory check must too. An
-/// embedded end-of-directory record and comment is not a recognised trailer. Every byte actually
-/// examined is charged to `steps`, and the probe stops at the first non-zero byte, so a crafted
-/// end far beyond the walked directory cannot make repeated trailer checks super-linear.
-fn directory_trailer_matches(bytes: &[u8], mut at: usize, end: usize, steps: &mut usize) -> bool {
+/// embedded end-of-directory record and comment is not a recognised trailer. Probe results are
+/// cached by start position and every examined byte is charged to `steps`, so forged records
+/// sharing the real directory's walk end cost one probe rather than one scan each.
+fn directory_trailer_matches(
+    bytes: &[u8],
+    mut at: usize,
+    end: usize,
+    probes: &mut ZeroProbes,
+    steps: &mut usize,
+) -> bool {
     while at < end {
-        if *steps == 0 {
-            return false;
+        match first_non_zero(bytes, at, end, probes, steps) {
+            Ok(None) => return true,
+            Ok(Some(position)) if position == at => {}
+            Ok(Some(_)) | Err(()) => return false,
         }
-        let Some(rest) = bytes.get(at..end) else {
-            return false;
-        };
-        // Scan no further than the remaining budget, so the probe itself is always charged.
-        let limit = rest.len().min(*steps);
-        let zero_prefix = rest[..limit]
-            .iter()
-            .position(|byte| *byte != 0)
-            .unwrap_or(limit);
-        if zero_prefix == rest.len() {
-            *steps -= rest.len();
-            return true;
-        }
-        if zero_prefix == limit {
-            *steps -= limit;
-            return false;
-        }
-        *steps -= zero_prefix + 1;
         if read_u32(bytes, at) != Some(DIGITAL_SIGNATURE) {
             return false;
         }
@@ -583,6 +584,50 @@ fn directory_trailer_matches(bytes: &[u8], mut at: usize, end: usize, steps: &mu
         at = next;
     }
     at == end
+}
+
+/// Find the first non-zero byte in `bytes[at..end]`, extending the cached probe for `at` by at
+/// most the remaining budget. Returns `Ok(None)` when the whole range is zero, `Err(())` when the
+/// budget ran out before the range was examined. Every newly examined byte is charged to `steps`.
+fn first_non_zero(
+    bytes: &[u8],
+    at: usize,
+    end: usize,
+    probes: &mut ZeroProbes,
+    steps: &mut usize,
+) -> Result<Option<usize>, ()> {
+    let (examined_to, first) = probes.entry(at).or_insert((at, None));
+    if let Some(position) = *first {
+        return Ok((position < end).then_some(position));
+    }
+    if *examined_to >= end {
+        return Ok(None);
+    }
+    if *steps == 0 {
+        return Err(());
+    }
+    let limit = end.min(examined_to.saturating_add(*steps));
+    let found = bytes
+        .get(*examined_to..limit)
+        .unwrap_or_default()
+        .iter()
+        .position(|byte| *byte != 0);
+    // Charge only the bytes actually examined: through the first non-zero byte, or the whole
+    // allowed range when every byte is zero.
+    let examined = found.map_or(limit - *examined_to, |offset| offset + 1);
+    *steps -= examined;
+    match found {
+        Some(offset) => {
+            let position = *examined_to + offset;
+            *first = Some(position);
+            *examined_to = position + 1;
+            Ok(Some(position))
+        }
+        None => {
+            *examined_to = limit;
+            if limit == end { Ok(None) } else { Err(()) }
+        }
+    }
 }
 
 /// Read the ZIP64 end-of-central-directory values when the classic record carries `0xFFFF`
@@ -1002,6 +1047,53 @@ mod tests {
     }
 
     #[test]
+    fn forged_records_do_not_starve_a_zero_padded_trailer() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
+        let padding = vec![0u8; 100_000];
+        bytes.splice(eocd..eocd, padding.iter().copied());
+        let eocd = eocd + padding.len();
+        let size = u32::from_le_bytes([
+            bytes[eocd + 12],
+            bytes[eocd + 13],
+            bytes[eocd + 14],
+            bytes[eocd + 15],
+        ]) + padding.len() as u32;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+        let records = 2_900usize;
+        let mut comment = Vec::with_capacity(records * 22);
+        for index in 0..records {
+            let fake_at = eocd + 22 + index * 22;
+            let fake_size = fake_at as u32 - directory;
+            let fake_comment = (bytes.len() + records * 22 - fake_at - 22) as u16;
+            comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&1u16.to_le_bytes());
+            comment.extend_from_slice(&1u16.to_le_bytes());
+            comment.extend_from_slice(&fake_size.to_le_bytes());
+            comment.extend_from_slice(&directory.to_le_bytes());
+            comment.extend_from_slice(&fake_comment.to_le_bytes());
+        }
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
     fn forged_trailers_do_not_hide_the_real_record() {
         let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
         let eocd = bytes
@@ -1061,6 +1153,24 @@ mod tests {
             read_part(&bytes, "word/document.xml").unwrap().unwrap(),
             b"<w:document/>"
         );
+    }
+
+    #[test]
+    fn a_zero_probe_charges_only_the_bytes_it_examines() {
+        let bytes = [0, 0, 7, 0, 0, 0];
+        let mut probes = HashMap::new();
+        let mut steps = 100;
+        assert_eq!(
+            first_non_zero(&bytes, 0, bytes.len(), &mut probes, &mut steps),
+            Ok(Some(2))
+        );
+        assert_eq!(steps, 97);
+        let mut steps = 100;
+        assert_eq!(
+            first_non_zero(&bytes, 0, bytes.len(), &mut probes, &mut steps),
+            Ok(Some(2))
+        );
+        assert_eq!(steps, 100);
     }
 
     #[test]
