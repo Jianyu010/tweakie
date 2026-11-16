@@ -34,4 +34,7 @@ pub use crate::worker_router::{
     TaskExecutor, TaskFailure, TaskId, TaskOutcome, TaskReport, TaskSpec, WorkerConfig,
     WorkerRouter,
 };
+pub use crate::working_set::{
+    AttentionWorkingSet, InteractionKind, WorkingSetConfig, WorkingWindow, unoccluded_area,
+};
 pub use common::Cancel;

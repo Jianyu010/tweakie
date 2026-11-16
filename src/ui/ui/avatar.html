@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tweakie Companion</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    html, body {
+      width: 72px;
+      height: 72px;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: transparent !important;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+
+    #avatar-btn {
+      width: 72px;
+      height: 72px;
+      margin: 0;
+      padding: 0;
+      border: none;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      position: relative;
+      outline: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #cat-canvas {
+      width: 72px;
+      height: 72px;
+      display: block;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <button
+    id="avatar-btn"
+    data-anim="idle"
+    data-snoozed="false"
+    data-facing="-1"
+    title="Ask Tweakie"
+  >
+    <canvas id="cat-canvas" width="144" height="144" aria-hidden="true"></canvas>
+  </button>
+  <script src="avatar.js"></script>
+</body>
+</html>

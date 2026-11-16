@@ -4719,13 +4719,17 @@ dependencies = [
  "driver-windows",
  "media-manager",
  "model-call",
+ "objc2",
+ "objc2-app-kit",
  "protocols",
  "recorder",
+ "rules",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "window-vibrancy",
+ "windows",
 ]
 
 [[package]]

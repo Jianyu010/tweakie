@@ -1,0 +1,1331 @@
+//! Desktop Companion UI Shell Coordinator (RFC #198, issue #206).
+//!
+//! Pure state and geometry coordinator bridging L4 (`BehaviorEngine`, `PresentationArbiter`,
+//! `AttentionWorkingSet`) and the 3 non-activating Tauri companion surfaces (`avatar`, `bubble`,
+//! `highlight`) plus the interactive `panel` (`RaisedChatbox`).
+//!
+//! All coordinate math, DPI logical/physical conversion, multi-monitor `work_area` clamping,
+//! 4-way adaptive bubble placement, highlight bounding-box calculation, and 5-minute snooze
+//! suppression live here as deterministic, off-screen-testable functions (Invariant 1).
+
+use ambient_rt::api::{
+    AnalysisResult, AttentionWorkingSet, BehaviorEngine, GeometrySnapshot, HighlightRequest,
+    InteractionKind, PresentationArbiter, WindowFrame,
+};
+use contracts::{DockEdge, OutputGrade, PresentationCommand, ScreenRect};
+use driver::Rect;
+use rules::{DebounceRules, PersonaRules};
+use serde::{Deserialize, Serialize};
+
+pub const AVATAR: &str = "avatar";
+pub const BUBBLE: &str = "bubble";
+pub const HIGHLIGHT: &str = "highlight";
+
+pub const AVATAR_SIZE: (f64, f64) = (72.0, 72.0);
+pub const BUBBLE_SIZE: (f64, f64) = (280.0, 120.0);
+pub const BUBBLE_GAP: f64 = 10.0;
+pub const HIGHLIGHT_MARGIN: f64 = 8.0;
+pub const HIGHLIGHT_LABEL_HEIGHT: f64 = 24.0;
+/// Default snooze duration when the user clicks "Snooze" on a bubble: 5 minutes (300,000 ms).
+pub const SNOOZE_DURATION_MS: u64 = 300_000;
+/// Distance threshold (in logical points) above which the cat runs/bounds instead of walking.
+pub const RUN_DISTANCE_THRESHOLD: f64 = 150.0;
+/// Duration of the `"walking"` / `"running"` state on a coordinator step before live motion settles.
+const MOVE_ANIMATION_MS: u64 = 650;
+/// Duration of the `"curious"` glance animation on focus switch.
+const FOCUS_GLANCE_MS: u64 = 1_200;
+/// Duration of the subtle reaction when the user interacts (clicks/scrolls).
+const INTERACTION_PULSE_MS: u64 = 900;
+/// Undisturbed idle duration before the cat curls up to nap.
+const NAP_IDLE_AFTER_MS: u64 = 26_000;
+/// Period of the idle fur-cleaning (grooming) cycle while awake and still.
+const GROOM_CYCLE_PERIOD_MS: u64 = 14_000;
+/// Idle offset within each period when the cat starts cleaning its fur.
+const GROOM_CYCLE_START_MS: u64 = 7_500;
+/// Duration of one fur-cleaning session within the idle cycle.
+const GROOM_DURATION_MS: u64 = 4_200;
+
+/// User actions emitted from the `bubble` surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BubbleAction {
+    Dismiss,
+    Snooze,
+    Expand,
+}
+
+/// Optional read-only highlight payload submitted to [`CompanionCoordinator::submit_analysis`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionHighlightInput {
+    pub target: ScreenRect,
+    pub label: Option<String>,
+    pub ttl_ms: Option<u64>,
+}
+
+/// Analysis payload accepted from UI/runtime callers to drive `PresentationArbiter` surfaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionAnalysisInput {
+    pub scene: Option<String>,
+    pub grade: OutputGrade,
+    pub text: Option<String>,
+    pub persona: Option<String>,
+    pub animation: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub ttl_ms: Option<u64>,
+    pub highlight: Option<CompanionHighlightInput>,
+    pub escalation: Option<OutputGrade>,
+}
+
+impl CompanionAnalysisInput {
+    /// Converts the IPC/runtime input into an [`AnalysisResult`] and optional [`OutputGrade`] escalation.
+    pub fn into_analysis(self, default_scene: &str) -> (AnalysisResult, Option<OutputGrade>) {
+        let scene = self
+            .scene
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_scene);
+        let mut result = AnalysisResult::of(scene, self.grade);
+        result.text = self.text;
+        result.persona = self.persona;
+        result.animation = self.animation;
+        if let Some(ms) = self.duration_ms {
+            result.duration_ms = ms;
+        }
+        if let Some(ms) = self.ttl_ms {
+            result.ttl_ms = ms;
+        }
+        result.highlight = self.highlight.map(|h| HighlightRequest {
+            target: h.target,
+            label: h.label,
+            ttl_ms: h.ttl_ms.unwrap_or(result.ttl_ms),
+        });
+        (result, self.escalation)
+    }
+}
+
+/// Snapshot sent to `avatar.html` on state changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarView {
+    pub enabled: bool,
+    pub animation: String,
+    pub dock: Option<DockEdge>,
+    pub snoozed: bool,
+    /// Horizontal facing direction: `1` = facing right, `-1` = facing left.
+    pub facing: i8,
+    /// Instantaneous movement speed in logical points/sec (`0` when stationary).
+    pub speed: u32,
+}
+
+impl Default for AvatarView {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            animation: "idle".into(),
+            dock: None,
+            snoozed: false,
+            facing: -1,
+            speed: 0,
+        }
+    }
+}
+
+/// One interpolated locomotion frame produced by [`AvatarMotionController`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AvatarMotionFrame {
+    pub pos: (f64, f64),
+    pub moved: bool,
+    pub gait: Option<&'static str>,
+    pub facing: i8,
+    pub speed: u32,
+}
+
+/// Continuous velocity-profiled locomotion controller for the desktop cat companion.
+///
+/// Replaces naive exponential snapping with smooth acceleration, steady walking/running cruise
+/// speed, and soft arrival deceleration so the cat never teleports on frame 1 and its walk/run
+/// leg stride matches actual movement across the desktop.
+#[derive(Debug, Clone, Default)]
+pub struct AvatarMotionController {
+    current: Option<(f64, f64)>,
+    target: Option<(f64, f64)>,
+    velocity: (f64, f64),
+    leg_total_dist: f64,
+    facing: i8,
+}
+
+impl AvatarMotionController {
+    pub fn new() -> Self {
+        Self {
+            current: None,
+            target: None,
+            velocity: (0.0, 0.0),
+            leg_total_dist: 0.0,
+            facing: -1,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.current = None;
+        self.target = None;
+        self.velocity = (0.0, 0.0);
+        self.leg_total_dist = 0.0;
+    }
+
+    pub fn is_gliding(&self) -> bool {
+        match (self.current, self.target) {
+            (Some((cx, cy)), Some((tx, ty))) => {
+                (tx - cx).hypot(ty - cy) > 0.5 || self.velocity.0.hypot(self.velocity.1) > 5.0
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates the target logical position and dock edge. Returns `true` if this was the initial
+    /// placement (so the window should be positioned immediately without walking from `(0, 0)`).
+    pub fn set_target(&mut self, target: (f64, f64), dock: Option<DockEdge>) -> bool {
+        let Some((cx, cy)) = self.current else {
+            self.current = Some(target);
+            self.target = Some(target);
+            self.velocity = (0.0, 0.0);
+            self.leg_total_dist = 0.0;
+            self.facing = default_facing_for_dock(dock, self.facing);
+            return true;
+        };
+        let target_changed = self
+            .target
+            .is_none_or(|(tx, ty)| (target.0 - tx).hypot(target.1 - ty) > 0.5);
+        if target_changed {
+            let dx = target.0 - cx;
+            let dy = target.1 - cy;
+            let dist = dx.hypot(dy);
+            self.target = Some(target);
+            self.leg_total_dist = dist.max(self.leg_total_dist * 0.5);
+            if dx.abs() > 2.0 {
+                self.facing = if dx < 0.0 { -1 } else { 1 };
+            } else {
+                self.facing = default_facing_for_dock(dock, self.facing);
+            }
+        }
+        false
+    }
+
+    /// Advances the cat's position by `dt_ms` milliseconds along a smooth acceleration -> cruise
+    /// -> arrival deceleration curve.
+    pub fn step(&mut self, dt_ms: u64) -> Option<AvatarMotionFrame> {
+        let ((cx, cy), (tx, ty)) = (self.current?, self.target?);
+        let dx = tx - cx;
+        let dy = ty - cy;
+        let dist = dx.hypot(dy);
+        if dist <= 0.5 {
+            let moved = (tx - cx).abs() > f64::EPSILON || (ty - cy).abs() > f64::EPSILON;
+            self.current = Some((tx, ty));
+            self.velocity = (0.0, 0.0);
+            self.leg_total_dist = 0.0;
+            return Some(AvatarMotionFrame {
+                pos: (tx, ty),
+                moved,
+                gait: None,
+                facing: self.facing,
+                speed: 0,
+            });
+        }
+
+        let dt = (dt_ms as f64 / 1000.0).clamp(0.004, 0.050);
+        if dx.abs() > 1.5 {
+            self.facing = if dx < 0.0 { -1 } else { 1 };
+        }
+
+        // Choose natural walk vs run cruise speed based on total stride distance.
+        let cruise_speed = if self.leg_total_dist >= RUN_DISTANCE_THRESHOLD {
+            (self.leg_total_dist * 1.15).clamp(400.0, 680.0)
+        } else {
+            (self.leg_total_dist * 2.2).clamp(170.0, 275.0)
+        };
+
+        // Smooth square-root braking inside the last 52 logical points so arrival is gentle.
+        let brake_radius = 52.0;
+        let desired_speed = if dist < brake_radius {
+            (cruise_speed * (dist / brake_radius).sqrt()).max(48.0)
+        } else {
+            cruise_speed
+        };
+
+        let ux = dx / dist;
+        let uy = dy / dist;
+        let target_vx = ux * desired_speed;
+        let target_vy = uy * desired_speed;
+
+        // Smooth acceleration response (~65ms time constant) so frame 1 never teleports.
+        let blend = 1.0 - (-dt * 15.0).exp();
+        let vx = self.velocity.0 + (target_vx - self.velocity.0) * blend;
+        let vy = self.velocity.1 + (target_vy - self.velocity.1) * blend;
+        let step_len = vx.hypot(vy) * dt;
+
+        let (nx, ny, next_vel, speed, gait) = if step_len >= dist {
+            (tx, ty, (0.0, 0.0), 0, None)
+        } else {
+            let nx = cx + vx * dt;
+            let ny = cy + vy * dt;
+            let spd = vx.hypot(vy);
+            let gait = if spd >= 290.0 && dist > 30.0 {
+                Some("running")
+            } else {
+                Some("walking")
+            };
+            (nx, ny, (vx, vy), spd.round() as u32, gait)
+        };
+
+        let moved = (nx - cx).hypot(ny - cy) >= 0.2 || (nx == tx && ny == ty);
+        self.current = Some((nx, ny));
+        self.velocity = next_vel;
+        if gait.is_none() {
+            self.leg_total_dist = 0.0;
+        }
+        Some(AvatarMotionFrame {
+            pos: (nx, ny),
+            moved,
+            gait,
+            facing: self.facing,
+            speed,
+        })
+    }
+}
+
+fn default_facing_for_dock(dock: Option<DockEdge>, fallback: i8) -> i8 {
+    match dock {
+        Some(DockEdge::Right) => -1,
+        Some(DockEdge::Left) => 1,
+        _ => {
+            if fallback == 0 {
+                -1
+            } else {
+                fallback
+            }
+        }
+    }
+}
+
+/// Snapshot sent to `bubble.html` when a bubble is shown or updated.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BubbleView {
+    pub visible: bool,
+    pub text: String,
+    pub persona: Option<String>,
+    pub ttl_ms: u64,
+    pub remaining_ms: u64,
+}
+
+/// Snapshot sent to `highlight.html` when a read-only highlight is shown or cleared.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightView {
+    pub visible: bool,
+    pub label: Option<String>,
+    pub ttl_ms: u64,
+}
+
+/// Resulting window geometries and view updates after one coordinator cycle or command batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompanionStep {
+    pub enabled: bool,
+    pub avatar_rect: ScreenRect,
+    pub avatar_view: AvatarView,
+    pub bubble_rect: Option<ScreenRect>,
+    pub bubble_view: BubbleView,
+    pub highlight_rect: Option<ScreenRect>,
+    pub highlight_view: HighlightView,
+    /// `Some(prefill)` when `RaiseChatbox` was emitted in this step.
+    pub raise_chatbox: Option<Option<String>>,
+    /// `true` when `DismissChatbox` was emitted in this step.
+    pub dismiss_chatbox: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveBubble {
+    text: String,
+    persona: Option<String>,
+    ttl_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveHighlightView {
+    target: ScreenRect,
+    label: Option<String>,
+    ttl_ms: u64,
+}
+
+/// Pure Rust state coordinator for the Desktop Companion UI Shell.
+#[derive(Debug, Clone)]
+pub struct CompanionCoordinator {
+    enabled: bool,
+    engine: BehaviorEngine,
+    arbiter: PresentationArbiter,
+    working_set: AttentionWorkingSet,
+    avatar_view: AvatarView,
+    animation_until_ms: Option<u64>,
+    idle_since_ms: u64,
+    last_focused_scene: Option<String>,
+    last_windows: Vec<WindowFrame>,
+    highlight_anchor: Option<(String, ScreenRect, ScreenRect)>,
+    bubble: Option<ActiveBubble>,
+    highlight: Option<ActiveHighlightView>,
+    snoozed_until_ms: Option<u64>,
+    last_display: ScreenRect,
+}
+
+impl CompanionCoordinator {
+    pub fn new(enabled: bool) -> Self {
+        let default_display = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let initial_origin = (
+            default_display.x + default_display.width - AVATAR_SIZE.0 - 24.0,
+            default_display.y + default_display.height - AVATAR_SIZE.1 - 48.0,
+        );
+        Self {
+            enabled,
+            engine: BehaviorEngine::new(initial_origin, AVATAR_SIZE, DebounceRules::default()),
+            arbiter: PresentationArbiter::new(PersonaRules::default()),
+            working_set: AttentionWorkingSet::default(),
+            avatar_view: AvatarView {
+                enabled,
+                ..AvatarView::default()
+            },
+            animation_until_ms: None,
+            idle_since_ms: 0,
+            last_focused_scene: None,
+            last_windows: Vec::new(),
+            highlight_anchor: None,
+            bubble: None,
+            highlight: None,
+            snoozed_until_ms: None,
+            last_display: default_display,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn active_scene(&self) -> String {
+        self.last_focused_scene
+            .clone()
+            .unwrap_or_else(|| "companion".into())
+    }
+
+    pub fn set_display(&mut self, display: ScreenRect) {
+        if display.width > 0.0 && display.height > 0.0 {
+            self.last_display = display;
+        }
+    }
+
+    pub fn dismiss_chatbox(&mut self) {
+        let _ = self.arbiter.dismiss_chatbox();
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.avatar_view.enabled = enabled;
+        if !enabled {
+            self.bubble = None;
+            self.highlight = None;
+            self.highlight_anchor = None;
+            self.animation_until_ms = None;
+            self.avatar_view.animation = "idle".into();
+            self.avatar_view.speed = 0;
+        }
+    }
+
+    /// Clears transient bubble and highlight overlays (e.g., when raising the Ask panel).
+    pub fn dismiss_transient(&mut self) {
+        self.bubble = None;
+        self.highlight = None;
+        self.highlight_anchor = None;
+    }
+
+    pub fn is_snoozed(&self, now_ms: u64) -> bool {
+        self.snoozed_until_ms.is_some_and(|until| now_ms < until)
+    }
+
+    pub fn avatar_view(&self) -> AvatarView {
+        self.avatar_view.clone()
+    }
+
+    /// Synchronizes live 60fps locomotion telemetry (`gait`, `facing`, `speed`) from
+    /// [`AvatarMotionController`] into `avatar_view`.
+    pub fn sync_live_motion(
+        &mut self,
+        now_ms: u64,
+        gait: Option<&str>,
+        facing: i8,
+        speed: u32,
+    ) -> AvatarView {
+        self.avatar_view.facing = facing;
+        self.avatar_view.speed = speed;
+        match gait {
+            Some(g) => {
+                self.idle_since_ms = now_ms;
+                if matches!(
+                    self.avatar_view.animation.as_str(),
+                    "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+                ) {
+                    self.avatar_view.animation = g.into();
+                }
+            }
+            None => {
+                if matches!(
+                    self.avatar_view.animation.as_str(),
+                    "walking" | "running" | "moving"
+                ) {
+                    self.animation_until_ms = None;
+                    self.idle_since_ms = now_ms;
+                    self.avatar_view.animation = self.resting_animation(now_ms).into();
+                }
+            }
+        }
+        self.avatar_view.clone()
+    }
+
+    fn resting_animation(&self, now_ms: u64) -> &'static str {
+        if self.is_snoozed(now_ms) {
+            return "napping";
+        }
+        let idle_elapsed = now_ms.saturating_sub(self.idle_since_ms);
+        if idle_elapsed >= NAP_IDLE_AFTER_MS {
+            "napping"
+        } else {
+            let phase = idle_elapsed % GROOM_CYCLE_PERIOD_MS;
+            if (GROOM_CYCLE_START_MS..GROOM_CYCLE_START_MS + GROOM_DURATION_MS).contains(&phase) {
+                "grooming"
+            } else {
+                "idle"
+            }
+        }
+    }
+
+    pub fn bubble_view(&self, now_ms: u64) -> BubbleView {
+        match &self.bubble {
+            Some(b) if now_ms < b.expires_at_ms => BubbleView {
+                visible: true,
+                text: b.text.clone(),
+                persona: b.persona.clone(),
+                ttl_ms: b.ttl_ms,
+                remaining_ms: b.expires_at_ms.saturating_sub(now_ms),
+            },
+            _ => BubbleView::default(),
+        }
+    }
+
+    pub fn highlight_view(&self) -> HighlightView {
+        match &self.highlight {
+            Some(h) => HighlightView {
+                visible: true,
+                label: h.label.clone(),
+                ttl_ms: h.ttl_ms,
+            },
+            None => HighlightView::default(),
+        }
+    }
+
+    /// Records a user input interaction (`Focus`, `Click`, `HoverScroll`, `CursorDwell`) for
+    /// multi-window working-set scoring and triggers a subtle companion reaction on active input.
+    pub fn record_interaction(&mut self, now_ms: u64, app: &str, kind: InteractionKind) {
+        self.working_set.record_event(now_ms, app, kind);
+        if self.enabled
+            && matches!(
+                self.avatar_view.animation.as_str(),
+                "idle" | "grooming" | "napping"
+            )
+            && matches!(kind, InteractionKind::Click | InteractionKind::HoverScroll)
+        {
+            self.idle_since_ms = now_ms;
+            self.avatar_view.animation = match kind {
+                InteractionKind::Click => "nod".into(),
+                _ => "typing".into(),
+            };
+            self.animation_until_ms = Some(now_ms.saturating_add(INTERACTION_PULSE_MS));
+        }
+    }
+
+    /// Runs one mechanical and presentation upkeep cycle at `now_ms`.
+    pub fn tick(
+        &mut self,
+        now_ms: u64,
+        display: ScreenRect,
+        cursor: (f64, f64),
+        z_windows: &[WindowFrame],
+        focused_app: Option<&str>,
+        tracked_highlight: Option<ScreenRect>,
+    ) -> CompanionStep {
+        self.last_display = display;
+        if self.idle_since_ms == 0 {
+            self.idle_since_ms = now_ms;
+        }
+        let prev_avatar = self.engine.avatar();
+
+        // Expire snooze and transient animation states.
+        if self.snoozed_until_ms.is_some_and(|until| now_ms >= until) {
+            self.snoozed_until_ms = None;
+        }
+        self.avatar_view.snoozed = self.is_snoozed(now_ms);
+        if self.animation_until_ms.is_some_and(|until| now_ms >= until) {
+            self.animation_until_ms = None;
+            self.idle_since_ms = now_ms;
+            self.avatar_view.speed = 0;
+            self.avatar_view.animation = self.resting_animation(now_ms).into();
+        }
+        // Expire bubble on TTL.
+        if self
+            .bubble
+            .as_ref()
+            .is_some_and(|b| now_ms >= b.expires_at_ms)
+        {
+            self.bubble = None;
+        }
+
+        if !self.enabled {
+            return self.snapshot(now_ms, None, false);
+        }
+
+        // Resolve the focused window and effective focused app ID first so AttentionWorkingSet
+        // and GeometrySnapshot always agree on which window holds focus.
+        let focused_window = z_windows
+            .iter()
+            .find(|w| {
+                focused_app
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|f| f == w.app)
+            })
+            .or_else(|| z_windows.first())
+            .cloned();
+        let effective_focused = focused_window
+            .as_ref()
+            .map(|w| w.app.clone())
+            .or_else(|| focused_app.filter(|s| !s.is_empty()).map(String::from));
+
+        // 1. Update multi-window AttentionWorkingSet.
+        let active = self.working_set.update(
+            now_ms,
+            z_windows,
+            effective_focused.as_deref(),
+            Some(cursor),
+        );
+        let ws_scenes: Vec<String> = active
+            .iter()
+            .filter(|w| !w.app.is_empty())
+            .map(|w| w.app.clone())
+            .collect();
+        let ping_pong = self.working_set.is_ping_pong_active(now_ms);
+        self.arbiter.set_working_set_scenes(ws_scenes);
+        self.arbiter.set_cognitive_flow(ping_pong);
+
+        // 2. Notify arbiter if the focused scene changed (retaining highlights on co-present
+        //    working-set windows automatically) and trigger a brief "curious" glance animation.
+        let mut cmds = Vec::new();
+        if let Some(scene) = effective_focused.as_deref().filter(|s| !s.is_empty()) {
+            let scene_switched = self
+                .last_focused_scene
+                .as_deref()
+                .is_some_and(|prev| prev != scene);
+            self.last_focused_scene = Some(scene.to_string());
+            cmds.extend(self.arbiter.scene_changed(scene).commands);
+            if scene_switched
+                && !ping_pong
+                && matches!(
+                    self.avatar_view.animation.as_str(),
+                    "idle" | "grooming" | "napping"
+                )
+            {
+                self.idle_since_ms = now_ms;
+                self.avatar_view.animation = "curious".into();
+                self.animation_until_ms = Some(now_ms.saturating_add(FOCUS_GLANCE_MS));
+            }
+        }
+
+        // 3. Build GeometrySnapshot with focused window and co-planar working-set obstacles.
+        self.last_windows = z_windows.to_vec();
+        let resolved_tracked = tracked_highlight.or_else(|| {
+            let (scene, orig_win, orig_target) = self.highlight_anchor.as_ref()?;
+            let w = z_windows.iter().find(|w| w.app == *scene)?;
+            Some(ScreenRect {
+                x: orig_target.x + (w.rect.x - orig_win.x),
+                y: orig_target.y + (w.rect.y - orig_win.y),
+                width: orig_target.width,
+                height: orig_target.height,
+            })
+        });
+        let geo = GeometrySnapshot {
+            cursor,
+            display,
+            focused_window,
+            text_bodies: Vec::new(),
+            carets: Vec::new(),
+            working_set_windows: self.working_set.secondary_window_rects(),
+            ping_pong_active: ping_pong,
+        };
+
+        // 4. Run BehaviorEngine and PresentationArbiter upkeep.
+        cmds.extend(self.engine.tick(now_ms, &geo));
+        cmds.extend(self.arbiter.tick(now_ms, resolved_tracked).commands);
+
+        let step = self.apply_commands_from(now_ms, prev_avatar, cmds);
+        // When no transient animation is active, let the cat naturally transition between sitting,
+        // cleaning its fur ("grooming"), and napping ("napping").
+        if self.animation_until_ms.is_none()
+            && matches!(
+                self.avatar_view.animation.as_str(),
+                "idle" | "grooming" | "napping"
+            )
+        {
+            self.avatar_view.animation = self.resting_animation(now_ms).into();
+            return CompanionStep {
+                avatar_view: self.avatar_view.clone(),
+                ..step
+            };
+        }
+        step
+    }
+
+    /// Submits an [`AnalysisResult`] through [`PresentationArbiter`] and applies the resulting
+    /// commands. While snoozed, non-escalated `Bubble` results downgrade to `Animation`.
+    pub fn submit_analysis(
+        &mut self,
+        now_ms: u64,
+        mut result: AnalysisResult,
+        escalation: Option<OutputGrade>,
+    ) -> CompanionStep {
+        if self.is_snoozed(now_ms) && escalation.is_none() && result.grade == OutputGrade::Bubble {
+            result.grade = OutputGrade::Animation;
+        }
+        if self.last_focused_scene.is_none() || escalation == Some(OutputGrade::RaisedChatbox) {
+            self.last_focused_scene = Some(result.scene.clone());
+            let _ = self.arbiter.scene_changed(&result.scene);
+        }
+        let submitted_scene = result.scene.clone();
+        let submitted_hl = result.highlight.as_ref().map(|h| h.target);
+        let prev_avatar = self.engine.avatar();
+        let out = self.arbiter.submit(now_ms, result, escalation);
+        if out
+            .commands
+            .iter()
+            .any(|c| matches!(c, PresentationCommand::ShowHighlight(_)))
+            && let Some(target) = submitted_hl
+        {
+            self.highlight_anchor = self
+                .last_windows
+                .iter()
+                .find(|w| w.app == submitted_scene)
+                .map(|w| (submitted_scene, w.rect, target));
+        }
+        self.apply_commands_from(now_ms, prev_avatar, out.commands)
+    }
+
+    /// Handles a user action on the `bubble` window (`Dismiss`, `Snooze`, `Expand`).
+    /// Returns the bubble's text when `Expand` is chosen so the caller can prefill/attach it
+    /// to the raised `panel` after pre-UI context freeze capture.
+    pub fn handle_bubble_action(&mut self, now_ms: u64, action: BubbleAction) -> Option<String> {
+        let taken = self.bubble.take();
+        match action {
+            BubbleAction::Dismiss => {
+                self.highlight = None;
+                self.highlight_anchor = None;
+                None
+            }
+            BubbleAction::Snooze => {
+                self.snoozed_until_ms = Some(now_ms.saturating_add(SNOOZE_DURATION_MS));
+                self.avatar_view.snoozed = true;
+                if self.animation_until_ms.is_none() {
+                    self.avatar_view.animation = "napping".into();
+                }
+                self.highlight = None;
+                self.highlight_anchor = None;
+                None
+            }
+            BubbleAction::Expand => {
+                self.highlight = None;
+                self.highlight_anchor = None;
+                taken.map(|b| b.text)
+            }
+        }
+    }
+
+    fn apply_commands_from(
+        &mut self,
+        now_ms: u64,
+        prev_avatar: ScreenRect,
+        commands: Vec<PresentationCommand>,
+    ) -> CompanionStep {
+        let mut raise_chatbox = None;
+        let mut dismiss_chatbox = false;
+        for cmd in commands {
+            match cmd {
+                PresentationCommand::AvatarMove(m) => {
+                    self.avatar_view.dock = m.dock;
+                    self.idle_since_ms = now_ms;
+                    let dx = m.to.x - prev_avatar.x;
+                    let dy = m.to.y - prev_avatar.y;
+                    let dist = dx.hypot(dy);
+                    if dx.abs() > 2.0 {
+                        self.avatar_view.facing = if dx < 0.0 { -1 } else { 1 };
+                    } else {
+                        self.avatar_view.facing =
+                            default_facing_for_dock(m.dock, self.avatar_view.facing);
+                    }
+                    let gait = if dist >= RUN_DISTANCE_THRESHOLD {
+                        "running"
+                    } else {
+                        "walking"
+                    };
+                    self.avatar_view.speed = if dist >= RUN_DISTANCE_THRESHOLD {
+                        480
+                    } else {
+                        220
+                    };
+                    // Do not overwrite an explicit higher-priority expression with locomotion.
+                    if matches!(
+                        self.avatar_view.animation.as_str(),
+                        "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+                    ) {
+                        self.avatar_view.animation = gait.into();
+                        self.animation_until_ms = Some(now_ms.saturating_add(MOVE_ANIMATION_MS));
+                    }
+                }
+                PresentationCommand::AvatarAnimate(a) => {
+                    self.idle_since_ms = now_ms;
+                    self.avatar_view.animation = normalize_animation_name(&a.animation);
+                    self.animation_until_ms = Some(now_ms.saturating_add(a.duration_ms.max(300)));
+                }
+                PresentationCommand::ShowBubble(b) => {
+                    if !self.is_snoozed(now_ms) {
+                        let ttl_ms = b.ttl_ms.max(1_000);
+                        self.bubble = Some(ActiveBubble {
+                            text: b.text,
+                            persona: b.persona,
+                            ttl_ms,
+                            expires_at_ms: now_ms.saturating_add(ttl_ms),
+                        });
+                    }
+                }
+                PresentationCommand::ShowHighlight(h) => {
+                    self.highlight = Some(ActiveHighlightView {
+                        target: h.target,
+                        label: h.label,
+                        ttl_ms: h.ttl_ms,
+                    });
+                }
+                PresentationCommand::ClearHighlight => {
+                    self.highlight = None;
+                    self.highlight_anchor = None;
+                }
+                PresentationCommand::RaiseChatbox(r) => {
+                    self.bubble = None;
+                    self.highlight = None;
+                    self.highlight_anchor = None;
+                    raise_chatbox = Some(r.question);
+                }
+                PresentationCommand::DismissChatbox => {
+                    dismiss_chatbox = true;
+                }
+            }
+        }
+        self.snapshot(now_ms, raise_chatbox, dismiss_chatbox)
+    }
+
+    fn snapshot(
+        &self,
+        now_ms: u64,
+        raise_chatbox: Option<Option<String>>,
+        dismiss_chatbox: bool,
+    ) -> CompanionStep {
+        let avatar_rect = clamp_rect_to_display(self.engine.avatar(), self.last_display);
+        let obstacles = self.working_set.secondary_window_rects();
+        let bubble_view = self.bubble_view(now_ms);
+        let bubble_rect = bubble_view.visible.then(|| {
+            place_bubble_near_avatar(
+                avatar_rect,
+                BUBBLE_SIZE,
+                self.avatar_view.dock,
+                self.last_display,
+                &obstacles,
+            )
+        });
+        let highlight_view = self.highlight_view();
+        let highlight_rect = self
+            .highlight
+            .as_ref()
+            .map(|h| highlight_window_rect(h.target, h.label.is_some(), self.last_display));
+        CompanionStep {
+            enabled: self.enabled,
+            avatar_rect,
+            avatar_view: self.avatar_view.clone(),
+            bubble_rect,
+            bubble_view,
+            highlight_rect,
+            highlight_view,
+            raise_chatbox,
+            dismiss_chatbox,
+        }
+    }
+}
+
+fn normalize_animation_name(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "running" | "run" | "sprint" => "running",
+        "walking" | "walk" | "moving" | "move" => "walking",
+        "grooming" | "groom" | "clean" => "grooming",
+        "napping" | "nap" | "sleep" | "sleeping" => "napping",
+        "typing" | "type" => "typing",
+        "curious" | "glance" | "look" => "curious",
+        "alert" | "warn" | "surprise" => "alert",
+        "nod" | "agree" => "nod",
+        _ => "curious",
+    }
+    .into()
+}
+
+/// Converts a normalized `0.0..=1.0` [`driver::Rect`] on `display` into a logical [`ScreenRect`].
+pub fn normalize_to_screen_rect(norm: Rect, display: ScreenRect) -> ScreenRect {
+    ScreenRect {
+        x: display.x + norm.x.clamp(0.0, 1.0) * display.width,
+        y: display.y + norm.y.clamp(0.0, 1.0) * display.height,
+        width: (norm.width.clamp(0.0, 1.0) * display.width).max(0.0),
+        height: (norm.height.clamp(0.0, 1.0) * display.height).max(0.0),
+    }
+}
+
+/// Converts a logical [`ScreenRect`]'s origin into physical pixel coordinates `(x, y)` for Tauri.
+#[allow(dead_code)]
+pub fn logical_to_physical_pos(rect: ScreenRect, scale: f64) -> (i32, i32) {
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    ((rect.x * s).round() as i32, (rect.y * s).round() as i32)
+}
+
+/// Converts a logical [`ScreenRect`]'s size into physical pixel dimensions `(width, height)`.
+#[allow(dead_code)]
+pub fn logical_to_physical_size(rect: ScreenRect, scale: f64) -> (u32, u32) {
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    (
+        (rect.width * s).round().max(1.0) as u32,
+        (rect.height * s).round().max(1.0) as u32,
+    )
+}
+
+/// Clamps `rect` so it stays completely inside `display`.
+pub fn clamp_rect_to_display(rect: ScreenRect, display: ScreenRect) -> ScreenRect {
+    let max_x = (display.x + display.width - rect.width).max(display.x);
+    let max_y = (display.y + display.height - rect.height).max(display.y);
+    ScreenRect {
+        x: rect.x.clamp(display.x, max_x),
+        y: rect.y.clamp(display.y, max_y),
+        width: rect.width.min(display.width),
+        height: rect.height.min(display.height),
+    }
+}
+
+/// Computes the bounded window rect for the read-only `highlight` overlay around `target`,
+/// clamped to `display`.
+pub fn highlight_window_rect(
+    target: ScreenRect,
+    has_label: bool,
+    display: ScreenRect,
+) -> ScreenRect {
+    let label_pad = if has_label {
+        HIGHLIGHT_LABEL_HEIGHT
+    } else {
+        0.0
+    };
+    let expanded = ScreenRect {
+        x: target.x - HIGHLIGHT_MARGIN,
+        y: target.y - HIGHLIGHT_MARGIN - label_pad,
+        width: target.width + HIGHLIGHT_MARGIN * 2.0,
+        height: target.height + HIGHLIGHT_MARGIN * 2.0 + label_pad,
+    };
+    clamp_rect_to_display(expanded, display)
+}
+
+/// Places the `bubble` window on one of the 4 sides around `avatar`, preferring the side that
+/// stays inside `display` without overlapping `avatar` or `obstacles`.
+pub fn place_bubble_near_avatar(
+    avatar: ScreenRect,
+    bubble_size: (f64, f64),
+    dock: Option<DockEdge>,
+    display: ScreenRect,
+    obstacles: &[ScreenRect],
+) -> ScreenRect {
+    let (bw, bh) = bubble_size;
+    let acx = avatar.x + avatar.width * 0.5;
+    let acy = avatar.y + avatar.height * 0.5;
+
+    let left = ScreenRect {
+        x: avatar.x - BUBBLE_GAP - bw,
+        y: acy - bh * 0.5,
+        width: bw,
+        height: bh,
+    };
+    let right = ScreenRect {
+        x: avatar.x + avatar.width + BUBBLE_GAP,
+        y: acy - bh * 0.5,
+        width: bw,
+        height: bh,
+    };
+    let top = ScreenRect {
+        x: acx - bw * 0.5,
+        y: avatar.y - BUBBLE_GAP - bh,
+        width: bw,
+        height: bh,
+    };
+    let bottom = ScreenRect {
+        x: acx - bw * 0.5,
+        y: avatar.y + avatar.height + BUBBLE_GAP,
+        width: bw,
+        height: bh,
+    };
+
+    // Order candidates based on which edge the avatar is docked to so the bubble naturally
+    // opens away from the screen edge or into free space.
+    let candidates = match dock {
+        Some(DockEdge::Right) => [left, top, bottom, right],
+        Some(DockEdge::Left) => [right, top, bottom, left],
+        Some(DockEdge::Bottom) => [top, left, right, bottom],
+        Some(DockEdge::Top) => [bottom, left, right, top],
+        None => [left, right, top, bottom],
+    };
+
+    for cand in candidates {
+        let clamped = clamp_rect_to_display(cand, display);
+        if !rects_intersect(clamped, avatar)
+            && !obstacles.iter().any(|o| rects_intersect(clamped, *o))
+        {
+            return clamped;
+        }
+    }
+
+    // Fallback: pick a clamped candidate that does not overlap the avatar itself.
+    for cand in candidates {
+        let clamped = clamp_rect_to_display(cand, display);
+        if !rects_intersect(clamped, avatar) {
+            return clamped;
+        }
+    }
+    clamp_rect_to_display(candidates[0], display)
+}
+
+/// Returns `true` only when `cursor` lies over the cat's visible body ellipse inside the
+/// `72 × 72` avatar window so transparent corners/borders remain 100% click-through.
+pub fn is_cursor_over_avatar_body(cursor: (f64, f64), avatar_rect: ScreenRect) -> bool {
+    let cx = avatar_rect.x + avatar_rect.width * 0.5;
+    let cy = avatar_rect.y + avatar_rect.height * 0.54;
+    let rx = (avatar_rect.width * 0.34).max(1.0);
+    let ry = (avatar_rect.height * 0.36).max(1.0);
+    let dx = (cursor.0 - cx) / rx;
+    let dy = (cursor.1 - cy) / ry;
+    dx * dx + dy * dy <= 1.0
+}
+
+fn rects_intersect(a: ScreenRect, b: ScreenRect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ambient_rt::api::HighlightRequest;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn dpi_and_normalized_rect_conversions_are_exact() {
+        let display = rect(-1440.0, 25.0, 1440.0, 875.0);
+        let norm = Rect {
+            x: 0.5,
+            y: 0.2,
+            width: 0.25,
+            height: 0.4,
+        };
+        let logical = normalize_to_screen_rect(norm, display);
+        assert_eq!(logical, rect(-720.0, 200.0, 360.0, 350.0));
+        assert_eq!(logical_to_physical_pos(logical, 2.0), (-1440, 400));
+        assert_eq!(logical_to_physical_size(logical, 2.0), (720, 700));
+    }
+
+    #[test]
+    fn bubble_placement_flips_away_from_display_edges_and_working_set_obstacles() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        // Avatar is flush with the right edge of the display -> bubble must flip to the left.
+        let avatar_right = rect(1860.0, 400.0, 48.0, 48.0);
+        let placed = place_bubble_near_avatar(
+            avatar_right,
+            BUBBLE_SIZE,
+            Some(DockEdge::Right),
+            display,
+            &[],
+        );
+        assert!(placed.x + placed.width <= avatar_right.x);
+        assert!(!rects_intersect(placed, avatar_right));
+
+        // If an obstacle occupies the left side at the avatar's row, bubble flips to top/bottom.
+        let left_obstacle = rect(1500.0, 395.0, 355.0, 58.0);
+        let placed_avoiding = place_bubble_near_avatar(
+            avatar_right,
+            BUBBLE_SIZE,
+            Some(DockEdge::Right),
+            display,
+            &[left_obstacle],
+        );
+        assert!(!rects_intersect(placed_avoiding, avatar_right));
+        assert!(!rects_intersect(placed_avoiding, left_obstacle));
+    }
+
+    #[test]
+    fn snooze_suppresses_bubbles_for_five_minutes_then_recovers() {
+        let mut coord = CompanionCoordinator::new(true);
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let windows = vec![WindowFrame {
+            rect: rect(100.0, 100.0, 800.0, 600.0),
+            app: "IDE".into(),
+        }];
+        coord.tick(1_000, display, (200.0, 200.0), &windows, Some("IDE"), None);
+
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Check line 42".into());
+        res.animation = Some("curious".into());
+        let step = coord.submit_analysis(1_000, res.clone(), None);
+        assert!(step.bubble_view.visible);
+        assert_eq!(step.bubble_view.text, "Check line 42");
+
+        // User clicks Snooze -> bubble hides and snooze is active for 300,000 ms.
+        assert_eq!(
+            coord.handle_bubble_action(1_500, BubbleAction::Snooze),
+            None
+        );
+        assert!(coord.is_snoozed(1_500));
+        assert!(!coord.bubble_view(1_500).visible);
+
+        // At t = 100_000 ms (still inside 5-min snooze), a new Bubble downgrades to Animation.
+        let suppressed = coord.submit_analysis(100_000, res.clone(), None);
+        assert!(!suppressed.bubble_view.visible);
+        assert_eq!(suppressed.avatar_view.animation, "curious");
+
+        // At t = 302_000 ms (past 5-min snooze), bubbles show again.
+        coord.tick(
+            302_000,
+            display,
+            (200.0, 200.0),
+            &windows,
+            Some("IDE"),
+            None,
+        );
+        assert!(!coord.is_snoozed(302_000));
+        let recovered = coord.submit_analysis(302_000, res, None);
+        assert!(recovered.bubble_view.visible);
+    }
+
+    #[test]
+    fn expand_action_clears_overlays_and_returns_bubble_text_for_prefill() {
+        let mut coord = CompanionCoordinator::new(true);
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let windows = vec![WindowFrame {
+            rect: rect(100.0, 100.0, 800.0, 600.0),
+            app: "IDE".into(),
+        }];
+        coord.tick(1_000, display, (200.0, 200.0), &windows, Some("IDE"), None);
+
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Null check missing on user_id".into());
+        res.highlight = Some(HighlightRequest {
+            target: rect(200.0, 250.0, 180.0, 28.0),
+            label: Some("user_id".into()),
+            ttl_ms: 5_000,
+        });
+        let step = coord.submit_analysis(1_000, res, None);
+        assert!(step.bubble_view.visible);
+        assert!(step.highlight_view.visible);
+        assert!(step.highlight_rect.is_some());
+
+        let expanded = coord.handle_bubble_action(1_200, BubbleAction::Expand);
+        assert_eq!(expanded.as_deref(), Some("Null check missing on user_id"));
+        assert!(!coord.bubble_view(1_200).visible);
+        assert!(!coord.highlight_view().visible);
+    }
+
+    #[test]
+    fn idle_cat_cycles_through_grooming_and_napping_and_wakes_on_activity() {
+        let mut coord = CompanionCoordinator::new(true);
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let windows = vec![WindowFrame {
+            rect: rect(100.0, 100.0, 800.0, 600.0),
+            app: "IDE".into(),
+        }];
+
+        // Initial tick moves the cat to dock; let move animation expire at t = 2_000.
+        coord.tick(1_000, display, (200.0, 200.0), &windows, Some("IDE"), None);
+        let settled = coord.tick(2_000, display, (200.0, 200.0), &windows, Some("IDE"), None);
+        assert_eq!(settled.avatar_view.animation, "idle");
+
+        // After ~8.5s of stillness (2_000 + 8_500 = 10_500), the cat cleans its fur ("grooming").
+        let grooming = coord.tick(10_500, display, (200.0, 200.0), &windows, Some("IDE"), None);
+        assert_eq!(grooming.avatar_view.animation, "grooming");
+
+        // After >= 26s of undisturbed stillness (2_000 + 27_000 = 29_000), the cat curls up ("napping").
+        let napping = coord.tick(29_000, display, (200.0, 200.0), &windows, Some("IDE"), None);
+        assert_eq!(napping.avatar_view.animation, "napping");
+
+        // Active user click wakes the cat up with a happy nod.
+        coord.record_interaction(29_500, "IDE", InteractionKind::Click);
+        assert_eq!(coord.avatar_view().animation, "nod");
+    }
+
+    #[test]
+    fn motion_controller_accelerates_smoothly_selects_walk_or_run_and_lands_cleanly() {
+        let mut ctrl = AvatarMotionController::new();
+        // First placement snaps directly without walking from (0, 0).
+        assert!(ctrl.set_target((800.0, 500.0), Some(DockEdge::Right)));
+        assert!(!ctrl.is_gliding());
+
+        // Short move (80pt left) -> walks left without teleporting on frame 1.
+        assert!(!ctrl.set_target((720.0, 500.0), Some(DockEdge::Right)));
+        assert!(ctrl.is_gliding());
+        let first = ctrl.step(16).expect("motion frame");
+        assert_eq!(first.facing, -1);
+        assert_eq!(first.gait, Some("walking"));
+        // Frame 1 moves a gentle sub-4pt step, never a 28% teleport.
+        assert!((800.0 - first.pos.0) < 6.0);
+
+        for _ in 0..120 {
+            ctrl.step(16);
+        }
+        let landed = ctrl.step(16).expect("landed frame");
+        assert_eq!(landed.pos, (720.0, 500.0));
+        assert_eq!(landed.gait, None);
+        assert_eq!(landed.speed, 0);
+
+        // Long move (500pt right) -> accelerates into "running", then decelerates into "walking", then lands.
+        ctrl.set_target((1220.0, 500.0), Some(DockEdge::Left));
+        let mut saw_running = false;
+        let mut saw_landing_walk = false;
+        for _ in 0..200 {
+            let f = ctrl.step(16).expect("frame");
+            assert_eq!(f.facing, 1);
+            if f.gait == Some("running") {
+                saw_running = true;
+            } else if saw_running && f.gait == Some("walking") {
+                saw_landing_walk = true;
+            }
+            if f.gait.is_none() {
+                break;
+            }
+        }
+        assert!(saw_running, "long move must enter running gait");
+        assert!(
+            saw_landing_walk,
+            "cat must decelerate from running to walking before landing"
+        );
+    }
+
+    #[test]
+    fn avatar_hit_test_excludes_transparent_corners_and_accepts_cat_body() {
+        let avatar = rect(100.0, 200.0, 72.0, 72.0);
+        // Center of the cat body is interactive.
+        assert!(is_cursor_over_avatar_body((136.0, 238.0), avatar));
+        // Transparent outer corners inside the 72x72 window must remain click-through.
+        assert!(!is_cursor_over_avatar_body((102.0, 202.0), avatar));
+        assert!(!is_cursor_over_avatar_body((170.0, 202.0), avatar));
+        assert!(!is_cursor_over_avatar_body((102.0, 270.0), avatar));
+        assert!(!is_cursor_over_avatar_body((170.0, 270.0), avatar));
+    }
+
+    #[test]
+    fn avatar_view_reports_initial_and_toggled_enabled_state() {
+        let mut coord = CompanionCoordinator::new(false);
+        assert!(!coord.avatar_view().enabled);
+        coord.set_enabled(true);
+        assert!(coord.avatar_view().enabled);
+        coord.set_enabled(false);
+        assert!(!coord.avatar_view().enabled);
+    }
+
+    #[test]
+    fn tracked_highlight_follows_window_movement_across_ticks() {
+        let mut coord = CompanionCoordinator::new(true);
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let windows_t0 = vec![WindowFrame {
+            rect: rect(100.0, 100.0, 800.0, 600.0),
+            app: "IDE".into(),
+        }];
+        coord.tick(
+            1_000,
+            display,
+            (200.0, 200.0),
+            &windows_t0,
+            Some("IDE"),
+            None,
+        );
+
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Check highlight".into());
+        res.highlight = Some(HighlightRequest {
+            target: rect(200.0, 250.0, 180.0, 28.0),
+            label: None,
+            ttl_ms: 5_000,
+        });
+        let step0 = coord.submit_analysis(1_000, res, None);
+        let initial_hl = step0.highlight_rect.expect("highlight rect");
+
+        // Move the IDE window by (+45, +30) without passing an explicit tracked_highlight.
+        let windows_t1 = vec![WindowFrame {
+            rect: rect(145.0, 130.0, 800.0, 600.0),
+            app: "IDE".into(),
+        }];
+        let step1 = coord.tick(
+            1_500,
+            display,
+            (200.0, 200.0),
+            &windows_t1,
+            Some("IDE"),
+            None,
+        );
+        let moved_hl = step1.highlight_rect.expect("moved highlight rect");
+        assert!((moved_hl.x - (initial_hl.x + 45.0)).abs() < 1e-6);
+        assert!((moved_hl.y - (initial_hl.y + 30.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn analysis_input_converts_and_escalates_to_raised_chatbox() {
+        let mut coord = CompanionCoordinator::new(true);
+        let input = CompanionAnalysisInput {
+            scene: None,
+            grade: OutputGrade::Bubble,
+            text: Some("Explain this warning".into()),
+            persona: None,
+            animation: Some("curious".into()),
+            duration_ms: Some(500),
+            ttl_ms: Some(4_000),
+            highlight: None,
+            escalation: Some(OutputGrade::RaisedChatbox),
+        };
+        let default_scene = coord.active_scene();
+        let (result, escalation) = input.into_analysis(&default_scene);
+        let step = coord.submit_analysis(2_000, result, escalation);
+        assert_eq!(
+            step.raise_chatbox,
+            Some(Some("Explain this warning".to_string()))
+        );
+        coord.dismiss_chatbox();
+    }
+}

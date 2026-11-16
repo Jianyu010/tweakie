@@ -7,27 +7,34 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod companion;
 mod settings;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    Cancel, PanelState, PostTail, Session, Tails, attach_attention, system_proxy,
+    AnalysisResult, Cancel, InteractionKind, PanelState, PostTail, Session, Tails, WindowFrame,
+    attach_attention, system_proxy,
 };
-use contracts::AttentionTail;
-use driver::{DriverError, HotKeyId, OsDriver};
-use media_manager::api::{ConversationStore, EvidenceCache, MediaManager};
+use contracts::{AttentionTail, OutputGrade, ScreenRect};
+use driver::{DriverError, HotKeyId, InputEvent, OsDriver};
+use media_manager::api::{Conversation, ConversationStore, EvidenceCache, MediaManager};
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
 use recorder::api::Recorder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent, Wry,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, RunEvent,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 
+use crate::companion::{
+    AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE,
+    CompanionCoordinator, CompanionStep, HIGHLIGHT, is_cursor_over_avatar_body,
+    normalize_to_screen_rect,
+};
 use crate::settings::Settings;
 
 pub const PANEL: &str = "panel";
@@ -92,6 +99,15 @@ pub struct App {
     pub hotkey_note: Mutex<Option<String>>,
     ask_item: OnceLock<MenuItem<Wry>>,
     record_item: OnceLock<CheckMenuItem<Wry>>,
+    companion_item: OnceLock<CheckMenuItem<Wry>>,
+    pub companion: Mutex<CompanionCoordinator>,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Locks a mutex, ignoring poisoning: state stays usable after a panicked command.
@@ -280,6 +296,33 @@ impl App {
         Ok(())
     }
 
+    /// Turns the non-activating Desktop Companion on or off, saves the setting, and syncs the
+    /// tray menu, Settings page, and companion windows.
+    pub fn set_companion(&self, app: &AppHandle, on: bool) -> Result<(), String> {
+        let before = {
+            let mut settings = lock(&self.settings);
+            let before = settings.companion_enabled;
+            settings.companion_enabled = on;
+            before
+        };
+        if let Err(e) = self.save_settings() {
+            lock(&self.settings).companion_enabled = before;
+            self.sync_companion(app, before);
+            return Err(e);
+        }
+        lock(&self.companion).set_enabled(on);
+        self.sync_companion(app, on);
+        sync_companion_overlays(app);
+        Ok(())
+    }
+
+    fn sync_companion(&self, app: &AppHandle, on: bool) {
+        let _ = app.emit("companion-changed", on);
+        if let Some(item) = self.companion_item.get() {
+            let _ = item.set_checked(on);
+        }
+    }
+
     /// Brings the recorder and the tray in line with the setting. The work runs off the calling
     /// (often main) thread, since stopping waits for a capture in flight. Each run holds
     /// `recorder_control` and reads the setting under it, and every toggle starts a run after
@@ -391,9 +434,16 @@ impl App {
 /// Hotkey and tray entry point. The hotkey toggles: pressing it again dismisses the panel. A
 /// panel that is still answering, or that the user clicked away from, is brought back instead.
 pub fn ask(app: AppHandle) {
+    ask_with_prefill(app, None);
+}
+
+/// Opens the Ask panel with an optional pre-filled question/conclusion (e.g. expanded from a
+/// companion bubble), capturing the user's context and attention freeze *before* raising the UI.
+pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<App>();
-        if let Some(panel) = app.get_webview_window(PANEL)
+        if prefill.is_none()
+            && let Some(panel) = app.get_webview_window(PANEL)
             && panel.is_visible().unwrap_or(false)
         {
             let busy = lock(&state.session).is_busy();
@@ -405,6 +455,9 @@ pub fn ask(app: AppHandle) {
             }
             return;
         }
+        // Invariant 5 & 6: hide transient companion bubble/highlight before taking the context
+        // snapshot, and capture before raising `panel`.
+        hide_transient_companion_overlays(&app);
         // A new ask starts a new conversation: no tail from the previous one carries over.
         let policy_revision = state.driver.capture_policy_revision();
         state.cancel_tails();
@@ -433,14 +486,14 @@ pub fn ask(app: AppHandle) {
         if state.driver.capture_policy_revision() != policy_revision {
             lock(&state.session).clear_for_policy_change();
             drop(change);
-            show_panel(&app);
+            show_panel_with_prefill(&app, prefill);
             return;
         }
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
         lock(&state.session).reset_with_clip(context, clip.unwrap_or_default());
         drop(change);
-        show_panel(&app);
+        show_panel_with_prefill(&app, prefill);
     });
 }
 
@@ -513,16 +566,755 @@ fn inside_rect(cursor: (f64, f64), origin: (i32, i32), size: (u32, u32)) -> bool
     x >= left && x < left + f64::from(size.0) && y >= top && y < top + f64::from(size.1)
 }
 
-fn show_panel(app: &AppHandle) {
+fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
     let panel = match panel_window(app) {
         Ok(p) => p,
         Err(e) => return eprintln!("tweakie: could not create the panel: {e}"),
     };
     commands::emit_panel(app);
-    let _ = app.emit_to(PANEL, "panel-opened", ());
+    let _ = app.emit_to(PANEL, "panel-opened", prefill);
     position_near_cursor(app, &panel);
     let _ = panel.show();
     let _ = panel.set_focus();
+}
+
+/// Registers a zero-ivar Objective-C subclass of `base_cls` named `name` that refuses key/main
+/// window status and prevents AppKit activation on mouse clicks.
+#[cfg(target_os = "macos")]
+fn register_non_activating_subclass(
+    name: &std::ffi::CStr,
+    base_cls: &objc2::runtime::AnyClass,
+) -> &'static objc2::runtime::AnyClass {
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+    use objc2::sel;
+
+    extern "C-unwind" fn return_no(_this: &AnyObject, _sel: Sel) -> Bool {
+        Bool::NO
+    }
+    extern "C-unwind" fn return_yes(_this: &AnyObject, _sel: Sel) -> Bool {
+        Bool::YES
+    }
+
+    if let Some(existing) = AnyClass::get(name) {
+        return existing;
+    }
+    let mut builder =
+        ClassBuilder::new(name, base_cls).expect("register non-activating NSWindow subclass");
+    // SAFETY: `canBecomeKeyWindow`, `canBecomeMainWindow`, and `_preventsActivation`
+    // accept `(id, SEL)` and return Objective-C `BOOL`.
+    unsafe {
+        builder.add_method(
+            sel!(canBecomeKeyWindow),
+            return_no as extern "C-unwind" fn(_, _) -> _,
+        );
+        builder.add_method(
+            sel!(canBecomeMainWindow),
+            return_no as extern "C-unwind" fn(_, _) -> _,
+        );
+        builder.add_method(
+            sel!(_preventsActivation),
+            return_yes as extern "C-unwind" fn(_, _) -> _,
+        );
+    }
+    builder.register()
+}
+
+/// Dynamically subclasses Tauri's `NSWindow` once on macOS so `canBecomeKeyWindow` and
+/// `canBecomeMainWindow` return `NO` (and `_preventsActivation` returns `YES`), guaranteeing
+/// clicks on `avatar`/`bubble` never activate Tweakie ahead of pre-UI freeze capture.
+#[cfg(target_os = "macos")]
+fn install_non_activating_panel_class(ns_win: &objc2_app_kit::NSWindow) {
+    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol};
+    use objc2::{msg_send, sel};
+
+    static NON_ACTIVATING_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    // SAFETY: `NSWindow` is an Objective-C object whose layout matches `AnyObject`.
+    let obj: &AnyObject = unsafe { &*(std::ptr::from_ref(ns_win).cast::<AnyObject>()) };
+    let base_cls = obj.class();
+    let sub_cls = *NON_ACTIVATING_CLASS
+        .get_or_init(|| register_non_activating_subclass(c"TweakieNonActivatingWindow", base_cls));
+    if obj.class() != sub_cls && sub_cls.superclass() == Some(base_cls) {
+        // SAFETY: `sub_cls` is a zero-ivar subclass of `base_cls` (identical instance size)
+        // and runs on the main thread during initial window setup before `show()`.
+        unsafe {
+            let _ = AnyObject::set_class(obj, sub_cls);
+        }
+    }
+    if ns_win.respondsToSelector(sel!(_setPreventsActivation:)) {
+        // SAFETY: guarded by `respondsToSelector:`; takes one `BOOL` argument and returns `void`.
+        let _: () = unsafe { msg_send![ns_win, _setPreventsActivation: Bool::YES] };
+    }
+}
+
+/// Configures a companion overlay window on the main thread during initial build so mouse clicks
+/// and `show()` never steal keyboard focus, interrupt IME composition, or activate Tweakie ahead
+/// of pre-UI context capture.
+fn make_non_activating(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    if let Ok(ptr) = window.ns_window() {
+        use objc2_app_kit::{
+            NSFloatingWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+        };
+        // SAFETY: `ns_window()` returns a valid `NSWindow` pointer owned by Tauri on the main thread.
+        let ns_win: &NSWindow = unsafe { &*(ptr.cast::<NSWindow>()) };
+        install_non_activating_panel_class(ns_win);
+        let mask = ns_win.styleMask() | NSWindowStyleMask::NonactivatingPanel;
+        ns_win.setStyleMask(mask);
+        ns_win.setHidesOnDeactivate(false);
+        ns_win.setLevel(NSFloatingWindowLevel);
+        ns_win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+    }
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        };
+        let hwnd = HWND(hwnd.0);
+        // SAFETY: `hwnd` is a live window handle owned by Tauri; setting non-activating extended
+        // styles and flushing them via `SetWindowPos(SWP_FRAMECHANGED)` is standard Win32 usage.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let desired = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
+            if (ex & desired) != desired {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | desired);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = window;
+}
+
+fn avatar_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(w) = app.get_webview_window(AVATAR) {
+        return Ok(w);
+    }
+    let window = WebviewWindowBuilder::new(app, AVATAR, WebviewUrl::App("avatar.html".into()))
+        .title("Tweakie Companion")
+        .inner_size(AVATAR_SIZE.0, AVATAR_SIZE.1)
+        .decorations(false)
+        .resizable(false)
+        .focused(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .visible(false)
+        .transparent(true)
+        .shadow(false)
+        .build()?;
+    make_non_activating(&window);
+    Ok(window)
+}
+
+fn bubble_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(w) = app.get_webview_window(BUBBLE) {
+        return Ok(w);
+    }
+    let builder = WebviewWindowBuilder::new(app, BUBBLE, WebviewUrl::App("bubble.html".into()))
+        .title("Tweakie Note")
+        .inner_size(BUBBLE_SIZE.0, BUBBLE_SIZE.1)
+        .decorations(false)
+        .resizable(false)
+        .focused(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .visible(false)
+        .transparent(cfg!(target_os = "macos"))
+        .shadow(true);
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.initialization_script("document.documentElement.classList.add('vibrant')");
+    let window = builder.build()?;
+    #[cfg(target_os = "macos")]
+    if let Err(e) = window_vibrancy::apply_vibrancy(
+        &window,
+        window_vibrancy::NSVisualEffectMaterial::Popover,
+        Some(window_vibrancy::NSVisualEffectState::Active),
+        Some(10.0),
+    ) {
+        eprintln!("tweakie: no bubble vibrancy: {e}");
+    }
+    make_non_activating(&window);
+    let _ = window.set_ignore_cursor_events(true);
+    Ok(window)
+}
+
+fn highlight_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(w) = app.get_webview_window(HIGHLIGHT) {
+        return Ok(w);
+    }
+    let window =
+        WebviewWindowBuilder::new(app, HIGHLIGHT, WebviewUrl::App("highlight.html".into()))
+            .title("Tweakie Highlight")
+            .inner_size(120.0, 48.0)
+            .decorations(false)
+            .resizable(false)
+            .focused(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible_on_all_workspaces(true)
+            .visible(false)
+            .transparent(true)
+            .shadow(false)
+            .build()?;
+    make_non_activating(&window);
+    // 100% OS click-through at all times (Invariant 2).
+    let _ = window.set_ignore_cursor_events(true);
+    Ok(window)
+}
+
+fn hide_transient_companion_overlays(app: &AppHandle) {
+    lock(&app.state::<App>().companion).dismiss_transient();
+    if let Some(b) = app.get_webview_window(BUBBLE) {
+        let _ = b.set_ignore_cursor_events(true);
+        let _ = b.hide();
+    }
+    if let Some(h) = app.get_webview_window(HIGHLIGHT) {
+        let _ = h.set_ignore_cursor_events(true);
+        let _ = h.hide();
+    }
+}
+
+pub fn sync_companion_overlays(app: &AppHandle) {
+    let state = app.state::<App>();
+    let enabled = lock(&state.companion).is_enabled();
+    if !enabled {
+        if let Some(a) = app.get_webview_window(AVATAR) {
+            let _ = a.set_ignore_cursor_events(true);
+            let _ = a.hide();
+        }
+        hide_transient_companion_overlays(app);
+        return;
+    }
+    let now = now_ms();
+    let (avatar_view, bubble_view, highlight_view) = {
+        let c = lock(&state.companion);
+        (c.avatar_view(), c.bubble_view(now), c.highlight_view())
+    };
+    let _ = app.emit_to(AVATAR, "avatar-state", &avatar_view);
+    if !bubble_view.visible
+        && let Some(b) = app.get_webview_window(BUBBLE)
+    {
+        let _ = b.set_ignore_cursor_events(true);
+        let _ = b.hide();
+    }
+    if !highlight_view.visible
+        && let Some(h) = app.get_webview_window(HIGHLIGHT)
+    {
+        let _ = h.set_ignore_cursor_events(true);
+        let _ = h.hide();
+    }
+}
+
+fn set_companion_window_pos(
+    window: &WebviewWindow,
+    x: f64,
+    y: f64,
+    monitor: Option<&MonitorInfo>,
+    used_physical: bool,
+) {
+    if used_physical && let Some(m) = monitor {
+        let px = (m.phys_rect.x + (x - m.full_rect.x) * m.scale).round() as i32;
+        let py = (m.phys_rect.y + (y - m.full_rect.y) * m.scale).round() as i32;
+        let _ = window.set_position(PhysicalPosition::new(px, py));
+    } else {
+        let _ = window.set_position(LogicalPosition::new(x, y));
+    }
+}
+
+fn apply_companion_step(
+    app: &AppHandle,
+    step: &CompanionStep,
+    set_avatar_pos: bool,
+    cursor_logical: Option<(f64, f64)>,
+    monitor: Option<&MonitorInfo>,
+    used_physical: bool,
+) {
+    if !step.enabled {
+        sync_companion_overlays(app);
+        return;
+    }
+    if let Ok(avatar) = avatar_window(app) {
+        if set_avatar_pos {
+            set_companion_window_pos(
+                &avatar,
+                step.avatar_rect.x,
+                step.avatar_rect.y,
+                monitor,
+                used_physical,
+            );
+        }
+        let interactive =
+            cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect));
+        let _ = avatar.set_ignore_cursor_events(!interactive);
+        if !avatar.is_visible().unwrap_or(false) {
+            let _ = avatar.show();
+        }
+        let _ = app.emit_to(AVATAR, "avatar-state", &step.avatar_view);
+    }
+    match step.bubble_rect {
+        Some(rect) if step.bubble_view.visible => {
+            if let Ok(bubble) = bubble_window(app) {
+                set_companion_window_pos(&bubble, rect.x, rect.y, monitor, used_physical);
+                let _ = bubble.set_size(LogicalSize::new(rect.width, rect.height));
+                let _ = bubble.set_ignore_cursor_events(false);
+                let _ = app.emit_to(BUBBLE, "bubble-state", &step.bubble_view);
+                if !bubble.is_visible().unwrap_or(false) {
+                    let _ = bubble.show();
+                }
+            }
+        }
+        _ => {
+            if let Some(bubble) = app.get_webview_window(BUBBLE)
+                && bubble.is_visible().unwrap_or(false)
+            {
+                let _ = bubble.set_ignore_cursor_events(true);
+                let _ = bubble.hide();
+            }
+        }
+    }
+    match step.highlight_rect {
+        Some(rect) if step.highlight_view.visible => {
+            if let Ok(hl) = highlight_window(app) {
+                set_companion_window_pos(&hl, rect.x, rect.y, monitor, used_physical);
+                let _ = hl.set_size(LogicalSize::new(rect.width, rect.height));
+                let _ = hl.set_ignore_cursor_events(true);
+                let _ = app.emit_to(HIGHLIGHT, "highlight-state", &step.highlight_view);
+                if !hl.is_visible().unwrap_or(false) {
+                    let _ = hl.show();
+                }
+            }
+        }
+        _ => {
+            if let Some(hl) = app.get_webview_window(HIGHLIGHT)
+                && hl.is_visible().unwrap_or(false)
+            {
+                let _ = hl.set_ignore_cursor_events(true);
+                let _ = hl.hide();
+            }
+        }
+    }
+    if let Some(prefill) = &step.raise_chatbox {
+        ask_with_prefill(app.clone(), prefill.clone());
+    }
+    if step.dismiss_chatbox {
+        hide_panel(app);
+    }
+}
+
+pub fn submit_companion_analysis(
+    app: &AppHandle,
+    result: AnalysisResult,
+    escalation: Option<OutputGrade>,
+) {
+    let state = app.state::<App>();
+    let monitors = get_available_monitors(app);
+    let cursor_info = global_cursor_and_monitor(app, state.driver.as_ref(), &monitors);
+    let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
+    let active_monitor = cursor_info
+        .and_then(|(_, idx, _)| idx.and_then(|i| monitors.get(i).copied()))
+        .or_else(|| monitors.first().copied());
+    let used_physical = cursor_info.is_some_and(|(_, _, phys)| phys);
+    let step = {
+        let mut companion = lock(&state.companion);
+        if let Some(m) = active_monitor {
+            companion.set_display(m.work_rect);
+        }
+        companion.submit_analysis(now_ms(), result, escalation)
+    };
+    apply_companion_step(
+        app,
+        &step,
+        false,
+        cursor_logical,
+        active_monitor.as_ref(),
+        used_physical,
+    );
+}
+
+pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversation) {
+    let state = app.state::<App>();
+    let (enabled, scene) = {
+        let c = lock(&state.companion);
+        (c.is_enabled(), c.active_scene())
+    };
+    if !enabled {
+        return;
+    }
+    let panel_visible = app
+        .get_webview_window(PANEL)
+        .and_then(|p| p.is_visible().ok())
+        .unwrap_or(false);
+    if panel_visible {
+        let mut result = AnalysisResult::of(&scene, OutputGrade::Animation);
+        result.animation = Some("nod".into());
+        result.duration_ms = 900;
+        submit_companion_analysis(app, result, None);
+        return;
+    }
+    let Some(summary) = conversation
+        .turns
+        .last()
+        .and_then(|t| t.answer.lines().map(str::trim).find(|l| !l.is_empty()))
+        .map(|line| {
+            let mut s: String = line.chars().take(140).collect();
+            if line.chars().count() > 140 {
+                s.push('…');
+            }
+            s
+        })
+    else {
+        return;
+    };
+    let mut result = AnalysisResult::of(&scene, OutputGrade::Bubble);
+    result.text = Some(summary);
+    result.animation = Some("curious".into());
+    result.duration_ms = 1_200;
+    result.ttl_ms = 8_000;
+    submit_companion_analysis(app, result, None);
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MonitorInfo {
+    full_rect: ScreenRect,
+    work_rect: ScreenRect,
+    phys_rect: ScreenRect,
+    scale: f64,
+}
+
+impl MonitorInfo {
+    fn contains_point(&self, x: f64, y: f64) -> bool {
+        x >= self.full_rect.x
+            && x < self.full_rect.x + self.full_rect.width
+            && y >= self.full_rect.y
+            && y < self.full_rect.y + self.full_rect.height
+    }
+
+    fn contains_physical_point(&self, px: f64, py: f64) -> bool {
+        px >= self.phys_rect.x
+            && px < self.phys_rect.x + self.phys_rect.width
+            && py >= self.phys_rect.y
+            && py < self.phys_rect.y + self.phys_rect.height
+    }
+}
+
+fn get_available_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
+    app.available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let s = m.scale_factor().max(1.0);
+            let pos = m.position();
+            let size = m.size();
+            let work = m.work_area();
+            MonitorInfo {
+                full_rect: ScreenRect {
+                    x: f64::from(pos.x) / s,
+                    y: f64::from(pos.y) / s,
+                    width: f64::from(size.width) / s,
+                    height: f64::from(size.height) / s,
+                },
+                work_rect: ScreenRect {
+                    x: f64::from(work.position.x) / s,
+                    y: f64::from(work.position.y) / s,
+                    width: f64::from(work.size.width) / s,
+                    height: f64::from(work.size.height) / s,
+                },
+                phys_rect: ScreenRect {
+                    x: f64::from(pos.x),
+                    y: f64::from(pos.y),
+                    width: f64::from(size.width),
+                    height: f64::from(size.height),
+                },
+                scale: s,
+            }
+        })
+        .collect()
+}
+
+/// Resolves the cursor position in global logical coordinates and the matched monitor index.
+/// Uses `driver.display_bounds` when available and falls back to Tauri's physical
+/// `app.cursor_position()` matched against each monitor's non-overlapping physical bounds
+/// so mixed-DPI multi-monitor setups never mis-map onto the wrong display.
+fn global_cursor_and_monitor(
+    app: &AppHandle,
+    driver: &dyn OsDriver,
+    monitors: &[MonitorInfo],
+) -> Option<((f64, f64), Option<usize>, bool)> {
+    if let Ok(c) = driver.cursor()
+        && let Ok(b) = driver.display_bounds(c.display)
+    {
+        let pt = (b.x + c.x * b.width, b.y + c.y * b.height);
+        let idx = monitors.iter().position(|m| m.contains_point(pt.0, pt.1));
+        return Some((pt, idx, false));
+    }
+    let pos = app.cursor_position().ok()?;
+    if let Some(idx) = monitors
+        .iter()
+        .position(|m| m.contains_physical_point(pos.x, pos.y))
+    {
+        let m = &monitors[idx];
+        let u = (pos.x - m.phys_rect.x) / m.phys_rect.width.max(1.0);
+        let v = (pos.y - m.phys_rect.y) / m.phys_rect.height.max(1.0);
+        let pt = (
+            m.full_rect.x + u * m.full_rect.width,
+            m.full_rect.y + v * m.full_rect.height,
+        );
+        return Some((pt, Some(idx), true));
+    }
+    None
+}
+
+fn should_emit_avatar_view(prev: Option<&AvatarView>, next: &AvatarView) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    prev.enabled != next.enabled
+        || prev.animation != next.animation
+        || prev.dock != next.dock
+        || prev.snoozed != next.snoozed
+        || prev.facing != next.facing
+        || (prev.speed == 0) != (next.speed == 0)
+        || prev.speed.abs_diff(next.speed) >= 35
+}
+
+fn start_companion_loop(app: AppHandle) {
+    // Wire OS click and scroll events into AttentionWorkingSet for click-heat & hover-scroll
+    // attention scoring, plus subtle cat reactions.
+    let input_handle = app.clone();
+    let _input_watch = app
+        .state::<App>()
+        .driver
+        .watch_input(Arc::new(move |event| {
+            let (app_ref, kind) = match event {
+                InputEvent::Click { app, .. } => (app, InteractionKind::Click),
+                InputEvent::Scroll { app, .. } => (app, InteractionKind::HoverScroll),
+            };
+            let Some(app_id) = app_ref
+                .as_ref()
+                .and_then(|a| a.id.as_deref().or(a.name.as_deref()))
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let state = input_handle.state::<App>();
+            // Respect the user's allowlist before recording click/scroll heat into the working set.
+            let allowed = app_ref
+                .as_ref()
+                .and_then(|a| a.id.as_deref())
+                .is_some_and(|id| {
+                    lock(&state.settings)
+                        .allowed_apps
+                        .iter()
+                        .any(|entry| entry.id == id)
+                });
+            if !allowed {
+                return;
+            }
+            let mut companion = lock(&state.companion);
+            let prev_anim = companion.avatar_view().animation;
+            companion.record_interaction(now_ms(), app_id, kind);
+            let next_view = companion.avatar_view();
+            drop(companion);
+            if next_view.animation != prev_anim {
+                let _ = input_handle.emit_to(AVATAR, "avatar-state", &next_view);
+            }
+        }));
+
+    std::thread::spawn(move || {
+        let _keep_watch = _input_watch;
+        let mut motion = AvatarMotionController::new();
+        let mut last_poll_ms: u64 = 0;
+        let mut last_frame_ms: u64 = now_ms();
+        let mut last_emitted_view: Option<AvatarView> = None;
+        let mut current_avatar_rect = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: AVATAR_SIZE.0,
+            height: AVATAR_SIZE.1,
+        };
+        let mut last_interactive: Option<bool> = None;
+        let mut last_active_monitor: Option<MonitorInfo> = None;
+        let mut last_used_physical = false;
+
+        loop {
+            let gliding = motion.is_gliding();
+            // Poll at 60fps while gliding and ~16Hz (60ms) when stationary so transparent-pixel
+            // click-through hit-testing responds immediately as the cursor approaches the cat.
+            let sleep_ms = if gliding { 16 } else { 60 };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+
+            let now = now_ms();
+            let dt_ms = now.saturating_sub(last_frame_ms).clamp(8, 60);
+            last_frame_ms = now;
+
+            let state = app.state::<App>();
+            if !lock(&state.companion).is_enabled() {
+                motion.reset();
+                last_emitted_view = None;
+                last_interactive = None;
+                continue;
+            }
+
+            let monitors = get_available_monitors(&app);
+            let cursor_info = global_cursor_and_monitor(&app, state.driver.as_ref(), &monitors);
+            let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
+
+            // Poll OS window geometry every ~240ms when stationary (or every ~420ms while actively
+            // gliding so expensive window-list queries do not stutter a mid-stride walk/run).
+            let poll_interval = if gliding { 420 } else { 240 };
+            if now.saturating_sub(last_poll_ms) >= poll_interval || last_emitted_view.is_none() {
+                last_poll_ms = now;
+                if monitors.is_empty() {
+                    continue;
+                }
+                let cursor_pt = cursor_logical.unwrap_or((0.0, 0.0));
+                let cursor_mon_idx = cursor_info.and_then(|(_, idx, _)| idx);
+
+                // Build z_windows with exact global logical coordinates across all displays.
+                let raw_windows = state.driver.visible_windows().unwrap_or_default();
+                let mut z_windows = Vec::new();
+                let mut focused_app = None;
+                let mut focused_win_info: Option<(String, ScreenRect)> = None;
+
+                for w in &raw_windows {
+                    let Ok(bounds) = state.driver.display_bounds(w.display) else {
+                        continue;
+                    };
+                    let disp_rect = ScreenRect {
+                        x: bounds.x,
+                        y: bounds.y,
+                        width: bounds.width,
+                        height: bounds.height,
+                    };
+                    let global_win_rect = normalize_to_screen_rect(w.rect, disp_rect);
+                    let app_id = w
+                        .app
+                        .clone()
+                        .unwrap_or_else(|| format!("win-{}", w.window_id));
+                    if w.focused && focused_app.is_none() {
+                        focused_app = Some(app_id.clone());
+                        focused_win_info = Some((app_id.clone(), global_win_rect));
+                    }
+                    z_windows.push(WindowFrame {
+                        rect: global_win_rect,
+                        app: app_id,
+                    });
+                }
+
+                if focused_app.is_none()
+                    && let Some(first) = z_windows.first()
+                {
+                    focused_app = Some(first.app.clone());
+                    focused_win_info = Some((first.app.clone(), first.rect));
+                }
+                if focused_app.is_none()
+                    && let Ok(fg) = state.driver.focused_app()
+                {
+                    focused_app = fg.id.or(fg.name);
+                }
+
+                // Determine active monitor:
+                // Prefer the monitor containing the focused window; if none, the monitor containing
+                // the cursor; else the primary monitor.
+                let active_monitor = if let Some((_, r)) = focused_win_info {
+                    let cx = r.x + r.width * 0.5;
+                    let cy = r.y + r.height * 0.5;
+                    monitors
+                        .iter()
+                        .find(|m| m.contains_point(cx, cy))
+                        .copied()
+                        .or_else(|| cursor_mon_idx.and_then(|i| monitors.get(i).copied()))
+                        .unwrap_or(monitors[0])
+                } else if let Some(m) = cursor_mon_idx.and_then(|i| monitors.get(i).copied()) {
+                    m
+                } else {
+                    monitors[0]
+                };
+
+                let step = lock(&state.companion).tick(
+                    now,
+                    active_monitor.work_rect,
+                    cursor_pt,
+                    &z_windows,
+                    focused_app.as_deref(),
+                    None,
+                );
+
+                current_avatar_rect = step.avatar_rect;
+                let used_physical = cursor_info.is_some_and(|(_, _, phys)| phys);
+                last_active_monitor = Some(active_monitor);
+                last_used_physical = used_physical;
+                let next_target = (step.avatar_rect.x, step.avatar_rect.y);
+                let initial = motion.set_target(next_target, step.avatar_view.dock);
+                apply_companion_step(
+                    &app,
+                    &step,
+                    initial,
+                    cursor_logical,
+                    Some(&active_monitor),
+                    used_physical,
+                );
+                last_interactive = Some(
+                    cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect)),
+                );
+                last_emitted_view = Some(step.avatar_view);
+            }
+
+            if let Some(frame) = motion.step(dt_ms) {
+                current_avatar_rect.x = frame.pos.0;
+                current_avatar_rect.y = frame.pos.1;
+                if frame.moved
+                    && let Ok(avatar) = avatar_window(&app)
+                {
+                    set_companion_window_pos(
+                        &avatar,
+                        frame.pos.0,
+                        frame.pos.1,
+                        last_active_monitor.as_ref(),
+                        last_used_physical,
+                    );
+                }
+                let updated_view = lock(&state.companion).sync_live_motion(
+                    now,
+                    frame.gait,
+                    frame.facing,
+                    frame.speed,
+                );
+                if should_emit_avatar_view(last_emitted_view.as_ref(), &updated_view) {
+                    let _ = app.emit_to(AVATAR, "avatar-state", &updated_view);
+                    last_emitted_view = Some(updated_view);
+                }
+            }
+
+            // Keep transparent corners/borders 100% click-through; only the cat body captures clicks.
+            let interactive =
+                cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, current_avatar_rect));
+            if last_interactive != Some(interactive)
+                && let Ok(avatar) = avatar_window(&app)
+            {
+                let _ = avatar.set_ignore_cursor_events(!interactive);
+                last_interactive = Some(interactive);
+            }
+        }
+    });
 }
 
 pub fn hide_panel(app: &AppHandle) {
@@ -530,6 +1322,7 @@ pub fn hide_panel(app: &AppHandle) {
     state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
+    lock(&state.companion).dismiss_chatbox();
     if let Some(panel) = app.get_webview_window(PANEL) {
         let _ = panel.hide();
     }
@@ -537,24 +1330,42 @@ pub fn hide_panel(app: &AppHandle) {
 
 /// Puts the panel below and right of the cursor, kept inside the monitor's work area.
 fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
-    let Ok(cursor) = app.cursor_position() else {
+    let state = app.state::<App>();
+    let monitors = get_available_monitors(app);
+    let Some(((cursor_x, cursor_y), mon_idx, used_physical)) =
+        global_cursor_and_monitor(app, state.driver.as_ref(), &monitors)
+    else {
         let _ = panel.center();
         return;
     };
-    let Some(monitor) = app.monitor_from_point(cursor.x, cursor.y).ok().flatten() else {
+    let monitor = mon_idx
+        .and_then(|i| monitors.get(i))
+        .or_else(|| monitors.first());
+    let Some(monitor) = monitor else {
         let _ = panel.center();
         return;
     };
-    let scale = monitor.scale_factor();
-    let area = monitor.work_area();
-    let size = panel.outer_size().unwrap_or_default();
-    let (margin, offset) = (8.0 * scale, 16.0 * scale);
-    let (left, top) = (f64::from(area.position.x), f64::from(area.position.y));
-    let right = left + f64::from(area.size.width) - f64::from(size.width) - margin;
-    let bottom = top + f64::from(area.size.height) - f64::from(size.height) - margin;
-    let x = (cursor.x + offset).min(right).max(left + margin);
-    let y = (cursor.y + offset).min(bottom).max(top + margin);
-    let _ = panel.set_position(PhysicalPosition::new(x, y));
+    let area = monitor.work_rect;
+    let scale = panel.scale_factor().unwrap_or(monitor.scale).max(1.0);
+    let (panel_w, panel_h) = match panel.outer_size() {
+        Ok(sz) => (
+            (f64::from(sz.width) / scale).max(PANEL_WIDTH),
+            (f64::from(sz.height) / scale).max(60.0),
+        ),
+        Err(_) => (PANEL_WIDTH, 120.0),
+    };
+    let (margin, offset) = (8.0, 16.0);
+    let right = (area.x + area.width - panel_w - margin).max(area.x + margin);
+    let bottom = (area.y + area.height - panel_h - margin).max(area.y + margin);
+    let x = (cursor_x + offset).min(right).max(area.x + margin);
+    let y = (cursor_y + offset).min(bottom).max(area.y + margin);
+    if used_physical {
+        let px = (monitor.phys_rect.x + (x - monitor.full_rect.x) * monitor.scale).round() as i32;
+        let py = (monitor.phys_rect.y + (y - monitor.full_rect.y) * monitor.scale).round() as i32;
+        let _ = panel.set_position(PhysicalPosition::new(px, py));
+    } else {
+        let _ = panel.set_position(LogicalPosition::new(x, y));
+    }
 }
 
 /// Shows Settings, building the window if needed. False when it could not be built.
@@ -597,6 +1408,14 @@ pub fn open_settings(app: &AppHandle) -> bool {
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<App>();
     let ask_item = MenuItem::with_id(app, "ask", "Ask Tweakie", true, None::<&str>)?;
+    let companion_item = CheckMenuItem::with_id(
+        app,
+        "companion",
+        "Show Desktop Companion",
+        true,
+        lock(&state.settings).companion_enabled,
+        None::<&str>,
+    )?;
     let record_item = CheckMenuItem::with_id(
         app,
         "record",
@@ -608,7 +1427,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Tweakie", true, None::<&str>)?;
-    let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&ask_item];
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&ask_item, &companion_item];
     // Only where the driver can pause recording: elsewhere it would record nothing.
     if state.can_record() {
         items.push(&record_item);
@@ -620,6 +1439,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     ]);
     let menu = Menu::with_items(app, &items)?;
     let _ = state.ask_item.set(ask_item);
+    let _ = state.companion_item.set(companion_item);
     let _ = state.record_item.set(record_item);
 
     TrayIconBuilder::with_id(TRAY)
@@ -631,6 +1451,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "ask" => ask(app.clone()),
+            "companion" => {
+                let state = app.state::<App>();
+                let on = !lock(&state.settings).companion_enabled;
+                if let Err(e) = state.set_companion(app, on) {
+                    eprintln!("tweakie: {e}");
+                }
+            }
             "record" => {
                 let state = app.state::<App>();
                 let (on, first) = {
@@ -686,6 +1513,13 @@ fn main() {
             commands::claude_code_status,
             commands::set_hotkey,
             commands::set_record_activity,
+            commands::set_companion_enabled,
+            commands::avatar_state,
+            commands::bubble_state,
+            commands::highlight_state,
+            commands::companion_avatar_click,
+            commands::companion_bubble_action,
+            commands::companion_submit_analysis,
             commands::set_allowed_apps,
             commands::running_apps,
             commands::request_permission,
@@ -702,6 +1536,7 @@ fn main() {
             let media_base = data_dir.join("Tweakie");
             let settings = Settings::load(&settings_path);
             let first_launch = settings.agent.is_none();
+            let companion_enabled = settings.companion_enabled;
             app.manage(App {
                 driver,
                 settings_path,
@@ -726,6 +1561,8 @@ fn main() {
                 hotkey_note: Mutex::new(None),
                 ask_item: OnceLock::new(),
                 record_item: OnceLock::new(),
+                companion_item: OnceLock::new(),
+                companion: Mutex::new(CompanionCoordinator::new(companion_enabled)),
             });
 
             let handle = app.handle();
@@ -747,8 +1584,14 @@ fn main() {
             if let Some(note) = state.register_hotkey(handle) {
                 eprintln!("tweakie: {note}");
             }
-            // Create the panel up front so the first ask only has to show it.
+            // Create the panel and companion windows up front on the main thread so showing them
+            // is immediate and non-activating styles apply before any `show()`.
             panel_window(handle)?;
+            avatar_window(handle)?;
+            bubble_window(handle)?;
+            highlight_window(handle)?;
+            let _ = handle.emit("companion-changed", companion_enabled);
+            start_companion_loop(handle.clone());
 
             // Step 1 of the experience: connect an agent.
             if first_launch || lock(&state.provider).is_none() {
@@ -800,5 +1643,17 @@ mod tests {
         assert!(inside_rect((359.9, 169.9), origin, size));
         assert!(!inside_rect((-100.1, 50.0), origin, size));
         assert!(!inside_rect((-100.0, 170.0), origin, size));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn non_activating_subclass_registers_with_valid_method_encodings() {
+        use objc2::ClassType;
+        use objc2_app_kit::NSWindow;
+
+        let base = NSWindow::class();
+        let sub = super::register_non_activating_subclass(c"TweakieNonActivatingWindowTest", base);
+        assert_eq!(sub.superclass(), Some(base));
+        assert_eq!(sub.instance_size(), base.instance_size());
     }
 }

@@ -49,8 +49,12 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   anti-bot wall degrades to a locator plus an issue. The remaining concrete readers (#231–#233)
   and the live page providers (#234–#236) remain in flight. Windows is the only platform with live reader evidence; macOS shares the same seam
   and is expected through AX, and Linux is compile/test only.
-- **Stream 2 (#206, #195)**: `ambient-rt` `BehaviorEngine` (mechanical movement/avoidance) and
-  `PresentationArbiter` (ambient presence vs raised chatbox).
+- **Stream 2 (#206, #195)**: Implemented `ambient-rt` `AttentionWorkingSet` (model-free spatial +
+  temporal multi-window attention scoring), upgraded `BehaviorEngine` (split-screen seam avoidance &
+  ping-pong hold hysteresis) and `PresentationArbiter` (working-set highlight retention & cognitive
+  flow bubble deferral), and built the Desktop Companion UI Shell in `src/ui` (`avatar` with 60fps
+  2.5D/Live2D rigged cat & velocity-profiled locomotion, `bubble`, `highlight`, and pre-UI context
+  freeze transition to `panel`).
 - **Stream 3 (#207, #193) — closed 2026-11-13**: `media-manager` unified storage — SQLite WAL
   history and metadata landed and accepted ([ADR-0007](adr/0007-media-manager-sqlite-store.md), owner-accepted
   2026-11-13) with FTS5 search, verified legacy import, and erasure; memory ring (`LeaseId`/TTL)

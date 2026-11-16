@@ -65,18 +65,22 @@ pub struct ArbiterOutput {
 }
 
 /// Decides what may appear on the Persistence surfaces. Holds the current scene identity, the
-/// Persona bubble quota for the work session, and the active highlight.
+/// Persona bubble quota for the work session, the active highlight, and any multi-window
+/// `AttentionWorkingSet` scenes + cognitive flow state.
 #[derive(Debug, Clone)]
 pub struct PresentationArbiter {
     persona_rules: PersonaRules,
     persona_bubbles_used: u32,
     scene: Option<String>,
+    working_set_scenes: Vec<String>,
+    cognitive_flow_active: bool,
     highlight: Option<ActiveHighlight>,
     chatbox_raised: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct ActiveHighlight {
+    scene: String,
     target: ScreenRect,
     label: Option<String>,
     expires_at_ms: u64,
@@ -88,21 +92,45 @@ impl PresentationArbiter {
             persona_rules,
             persona_bubbles_used: 0,
             scene: None,
+            working_set_scenes: Vec::new(),
+            cognitive_flow_active: false,
             highlight: None,
             chatbox_raised: false,
         }
     }
 
-    /// The scene changed: adopt it and immediately clear the highlight — the overlay must
-    /// never linger over another scene. Re-announcing the current scene is a no-op, so a
-    /// caller that reports the scene on every evaluation does not wipe the highlight's
-    /// follow/TTL lifecycle. Returns `ClearHighlight` when one was showing.
+    /// Updates the set of co-present scenes/windows in the active `AttentionWorkingSet`.
+    /// When focus switches between two scenes that both belong to `working_set_scenes`, an
+    /// active highlight on the reference window is retained instead of cleared.
+    pub fn set_working_set_scenes(&mut self, scenes: Vec<String>) {
+        self.working_set_scenes = scenes;
+    }
+
+    /// Marks whether the user is in a high-frequency cognitive flow state (rapid ping-pong
+    /// switching or active typing burst), during which non-urgent bubbles downgrade to
+    /// animation without spending persona quota.
+    pub fn set_cognitive_flow(&mut self, active: bool) {
+        self.cognitive_flow_active = active;
+    }
+
+    /// The scene changed: adopt it and clear the highlight unless both the highlighted scene
+    /// and the newly focused scene remain co-present in `working_set_scenes`. Re-announcing
+    /// the current scene is a no-op, so a caller that reports the scene on every evaluation
+    /// does not wipe the highlight's follow/TTL lifecycle. Returns `ClearHighlight` when one
+    /// was cleared.
     pub fn scene_changed(&mut self, scene: impl Into<String>) -> ArbiterOutput {
         let scene = scene.into();
         if self.scene.as_deref() == Some(scene.as_str()) {
             return ArbiterOutput::default();
         }
-        self.scene = Some(scene);
+        self.scene = Some(scene.clone());
+        let retain = self.highlight.as_ref().is_some_and(|hl| {
+            self.working_set_scenes.iter().any(|s| s == &hl.scene)
+                && self.working_set_scenes.iter().any(|s| s == &scene)
+        });
+        if retain {
+            return ArbiterOutput::default();
+        }
         match self.highlight.take() {
             Some(_) => ArbiterOutput {
                 commands: vec![PresentationCommand::ClearHighlight],
@@ -122,8 +150,10 @@ impl PresentationArbiter {
         escalation: Option<OutputGrade>,
     ) -> ArbiterOutput {
         let mut out = ArbiterOutput::default();
+        let in_working_set = self.working_set_scenes.iter().any(|s| s == &result.scene);
         if let Some(current) = &self.scene
             && *current != result.scene
+            && !in_working_set
         {
             out.issues.push(Issue::new(
                 IssueKind::Expired,
@@ -134,7 +164,9 @@ impl PresentationArbiter {
             ));
             return out;
         }
-        self.scene = Some(result.scene.clone());
+        if self.scene.is_none() {
+            self.scene = Some(result.scene.clone());
+        }
         let grade = escalation
             .map(|e| e.max(result.grade))
             .unwrap_or(result.grade);
@@ -149,7 +181,23 @@ impl PresentationArbiter {
                         }));
                 }
             }
-            OutputGrade::Bubble => self.show_bubble(&result, &mut out),
+            OutputGrade::Bubble => {
+                if self.cognitive_flow_active && escalation.is_none() {
+                    out.issues.push(Issue::new(
+                        IssueKind::OverBudget,
+                        "cognitive flow active; bubble downgraded to animation",
+                    ));
+                    if let Some(animation) = &result.animation {
+                        out.commands
+                            .push(PresentationCommand::AvatarAnimate(AvatarAnimate {
+                                animation: animation.clone(),
+                                duration_ms: result.duration_ms,
+                            }));
+                    }
+                } else {
+                    self.show_bubble(&result, &mut out);
+                }
+            }
             OutputGrade::RaisedChatbox => {
                 out.commands
                     .push(PresentationCommand::RaiseChatbox(RaiseChatbox {
@@ -162,6 +210,7 @@ impl PresentationArbiter {
             && let Some(hl) = result.highlight
         {
             self.highlight = Some(ActiveHighlight {
+                scene: result.scene,
                 target: hl.target,
                 label: hl.label.clone(),
                 expires_at_ms: now_ms.saturating_add(hl.ttl_ms),
@@ -193,6 +242,7 @@ impl PresentationArbiter {
         {
             let expires_at_ms = hl.expires_at_ms;
             self.highlight = Some(ActiveHighlight {
+                scene: hl.scene,
                 target: rect,
                 label: hl.label.clone(),
                 expires_at_ms,
@@ -536,5 +586,46 @@ mod tests {
         let out = arbiter.submit(1_000, bubble("scene-a", Some("muse"), "real comment"), None);
         assert!(has_bubble(&out));
         assert!(out.issues.is_empty());
+    }
+
+    #[test]
+    fn working_set_retains_highlight_across_co_present_window_switches() {
+        let mut arbiter = PresentationArbiter::new(PersonaRules::default());
+        arbiter.set_working_set_scenes(vec!["IDE".into(), "Docs".into()]);
+        arbiter.scene_changed("Docs");
+        let result = AnalysisResult {
+            grade: OutputGrade::Animation,
+            highlight: Some(highlight_request()),
+            ..AnalysisResult::of("Docs", OutputGrade::Animation)
+        };
+        arbiter.submit(0, result, None);
+        // Switching focus to co-present IDE in the working set retains the Docs highlight!
+        let out = arbiter.scene_changed("IDE");
+        assert!(
+            out.commands.is_empty(),
+            "highlight on co-present working-set window must not be cleared: {out:?}"
+        );
+        // Switching to an unrelated window outside the working set clears it immediately.
+        let out = arbiter.scene_changed("ChatApp");
+        assert_eq!(out.commands, vec![PresentationCommand::ClearHighlight]);
+    }
+
+    #[test]
+    fn cognitive_flow_downgrades_bubble_to_animation_without_spending_quota() {
+        let mut arbiter = PresentationArbiter::new(PersonaRules::default());
+        arbiter.scene_changed("scene-a");
+        arbiter.set_cognitive_flow(true);
+        let first = arbiter.submit(0, bubble("scene-a", Some("muse"), "wait"), None);
+        assert!(!has_bubble(&first));
+        assert!(
+            first
+                .commands
+                .iter()
+                .any(|c| matches!(c, PresentationCommand::AvatarAnimate(_)))
+        );
+        // Once cognitive flow ends, the persona quota is still unspent.
+        arbiter.set_cognitive_flow(false);
+        let second = arbiter.submit(1_000, bubble("scene-a", Some("muse"), "now ready"), None);
+        assert!(has_bubble(&second));
     }
 }

@@ -158,9 +158,9 @@ $("history-btn").onclick = () => {
 };
 
 listen("panel-state", (/** @type {{ payload: PanelState }} */ e) => render(e.payload));
-listen("panel-opened", () => {
+listen("panel-opened", (/** @type {{ payload: string | null }} */ e) => {
   showingHistory = false;
-  input.value = "";
+  input.value = typeof e.payload === "string" ? e.payload : "";
   input.focus();
 });
 // Debug builds' scripted check (TWEAKIE_SMOKE_QUESTION): type the question like a user would.

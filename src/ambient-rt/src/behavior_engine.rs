@@ -11,10 +11,15 @@
 use contracts::{AvatarMove, DockEdge, PresentationCommand, ScreenRect};
 use rules::DebounceRules;
 
+use crate::working_set::{AttentionWorkingSet, substantially_overlaps};
+
 /// How far around the cursor point counts as "the cursor is here" when dodging.
 const CURSOR_HALF: f64 = 8.0;
 /// Breathing room kept between the avatar and any obstacle.
 const MARGIN: f64 = 4.0;
+/// Minimum displacement (in logical points) required to emit a new move when already clear of
+/// obstacles on the same dock edge, suppressing sub-pixel and DPI-rounding jitter.
+const POSITION_DEADZONE: f64 = 2.5;
 /// How many push-out steps one avoidance pass takes, bounding the loop by construction.
 const AVOID_PASSES: usize = 8;
 
@@ -41,6 +46,11 @@ pub struct GeometrySnapshot {
     pub text_bodies: Vec<ScreenRect>,
     /// Selection/caret rects.
     pub carets: Vec<ScreenRect>,
+    /// Secondary windows in the user's `AttentionWorkingSet` (split-screen or reference windows)
+    /// whose viewports and inner seams must not be covered by the avatar.
+    pub working_set_windows: Vec<ScreenRect>,
+    /// Whether rapid focus switching ("ping-pong") across working-set windows is active.
+    pub ping_pong_active: bool,
 }
 
 impl Default for GeometrySnapshot {
@@ -57,6 +67,8 @@ impl Default for GeometrySnapshot {
             focused_window: None,
             text_bodies: Vec::new(),
             carets: Vec::new(),
+            working_set_windows: Vec::new(),
+            ping_pong_active: false,
         }
     }
 }
@@ -112,14 +124,59 @@ impl BehaviorEngine {
         self.docked.as_ref().map(|(_, edge)| *edge)
     }
 
+    /// One mechanical cycle enriched with an active [`AttentionWorkingSet`]: populates secondary
+    /// working-set window obstacles and ping-pong hold state before running [`Self::tick`].
+    pub fn tick_with_working_set(
+        &mut self,
+        now_ms: u64,
+        geo: &GeometrySnapshot,
+        working_set: &AttentionWorkingSet,
+    ) -> Vec<PresentationCommand> {
+        let mut enriched = geo.clone();
+        if enriched.working_set_windows.is_empty() {
+            enriched.working_set_windows = working_set.secondary_window_rects();
+        }
+        enriched.ping_pong_active |= working_set.is_ping_pong_active(now_ms);
+        self.tick(now_ms, &enriched)
+    }
+
     /// One mechanical cycle. `now_ms` comes from the caller's clock; the return is pure data
     /// for the UI layer. Empty when nothing changed or a debounce window is still open.
     pub fn tick(&mut self, now_ms: u64, geo: &GeometrySnapshot) -> Vec<PresentationCommand> {
+        let coplanar_ws = coplanar_working_set_windows(geo);
+        let obs = obstacles_with_ws(geo, &coplanar_ws);
+        // Ping-Pong Hold: when the user is rapidly alternating focus between windows in the
+        // AttentionWorkingSet and the avatar has already settled on a safe spot that does not
+        // intrude into any co-planar working-set window or intersect any content obstacle (cursor,
+        // text body, caret), hold position instead of thrashing across windows on every Cmd+Tab.
+        let content_obs = content_obstacles(geo);
+        if geo.ping_pong_active
+            && self.docked.is_some()
+            && within_display(self.avatar, &geo.display)
+            && !content_obs
+                .iter()
+                .any(|o| intersects(expand(o, MARGIN), self.avatar))
+            && !coplanar_ws.iter().any(|w| intersects(*w, self.avatar))
+        {
+            return Vec::new();
+        }
+
         let (mut target, dock) = match &geo.focused_window {
             Some(window) => {
                 let edge = match &self.docked {
-                    Some((app, edge)) if *app == window.app => *edge,
-                    _ => self.nearest_edge(&window.rect),
+                    Some((app, edge))
+                        if *app == window.app
+                            && !edge_overlaps_working_set(
+                                &window.rect,
+                                *edge,
+                                &self.avatar,
+                                &geo.display,
+                                &coplanar_ws,
+                            ) =>
+                    {
+                        *edge
+                    }
+                    _ => self.nearest_edge_for(&window.rect, &geo.display, &coplanar_ws),
                 };
                 (
                     dock_target(&window.rect, edge, &self.avatar),
@@ -134,7 +191,22 @@ impl BehaviorEngine {
         // The final clamp is a no-op unless avoidance fell back to an off-screen push (an
         // obstacle spanning the whole display edge).
         target = clamp_to_display(target, &geo.display);
-        target = clamp_to_display(avoid(target, &obstacles(geo), &geo.display), &geo.display);
+        if let (Some(window), Some((_, edge))) = (&geo.focused_window, &dock) {
+            target = avoid_along_dock_edge(target, &window.rect, *edge, &obs, &geo.display);
+        }
+        target = clamp_to_display(avoid(target, &obs, &geo.display), &geo.display);
+        let disp = (target.x - self.avatar.x).hypot(target.y - self.avatar.y);
+        let clear_now = within_display(self.avatar, &geo.display)
+            && !obs
+                .iter()
+                .any(|o| intersects(expand(o, MARGIN), self.avatar));
+        if disp < POSITION_DEADZONE
+            && clear_now
+            && dock.as_ref().map(|(_, e)| *e) == self.docked.as_ref().map(|(_, e)| *e)
+        {
+            self.docked = dock;
+            return Vec::new();
+        }
         if target == self.avatar && dock == self.docked {
             return Vec::new();
         }
@@ -161,7 +233,12 @@ impl BehaviorEngine {
         vec![command]
     }
 
-    fn nearest_edge(&self, window: &ScreenRect) -> DockEdge {
+    fn nearest_edge_for(
+        &self,
+        window: &ScreenRect,
+        display: &ScreenRect,
+        working_set_windows: &[ScreenRect],
+    ) -> DockEdge {
         let cx = self.avatar.x + self.avatar.width / 2.0;
         let cy = self.avatar.y + self.avatar.height / 2.0;
         let candidates = [
@@ -170,6 +247,24 @@ impl BehaviorEngine {
             ((cy - window.y).abs(), DockEdge::Top),
             ((cy - (window.y + window.height)).abs(), DockEdge::Bottom),
         ];
+        // Prefer the nearest edge whose dock target does not intrude into a secondary window in
+        // the user's AttentionWorkingSet (e.g. the shared inner seam of a split-screen layout).
+        if !working_set_windows.is_empty()
+            && let Some((_, edge)) = candidates
+                .iter()
+                .filter(|(_, edge)| {
+                    !edge_overlaps_working_set(
+                        window,
+                        *edge,
+                        &self.avatar,
+                        display,
+                        working_set_windows,
+                    )
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        {
+            return *edge;
+        }
         candidates
             .iter()
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -178,7 +273,29 @@ impl BehaviorEngine {
     }
 }
 
-fn obstacles(geo: &GeometrySnapshot) -> Vec<ScreenRect> {
+fn edge_overlaps_working_set(
+    window: &ScreenRect,
+    edge: DockEdge,
+    avatar: &ScreenRect,
+    display: &ScreenRect,
+    working_set_windows: &[ScreenRect],
+) -> bool {
+    let candidate = clamp_to_display(dock_target(window, edge, avatar), display);
+    working_set_windows
+        .iter()
+        .any(|w| intersects(expand(w, MARGIN), candidate))
+}
+
+fn coplanar_working_set_windows(geo: &GeometrySnapshot) -> Vec<ScreenRect> {
+    let focused_rect = geo.focused_window.as_ref().map(|w| w.rect);
+    geo.working_set_windows
+        .iter()
+        .copied()
+        .filter(|w| focused_rect.is_none_or(|f| !substantially_overlaps(f, *w)))
+        .collect()
+}
+
+fn content_obstacles(geo: &GeometrySnapshot) -> Vec<ScreenRect> {
     let mut rects = Vec::with_capacity(geo.text_bodies.len() + geo.carets.len() + 1);
     rects.push(ScreenRect {
         x: geo.cursor.0 - CURSOR_HALF,
@@ -189,6 +306,71 @@ fn obstacles(geo: &GeometrySnapshot) -> Vec<ScreenRect> {
     rects.extend(geo.text_bodies.iter().copied());
     rects.extend(geo.carets.iter().copied());
     rects
+}
+
+fn obstacles_with_ws(geo: &GeometrySnapshot, coplanar_ws: &[ScreenRect]) -> Vec<ScreenRect> {
+    let mut rects = content_obstacles(geo);
+    rects.extend(coplanar_ws.iter().copied());
+    rects
+}
+
+/// When docked to a window edge, prefers sliding the avatar along that docked edge to resolve
+/// obstacle overlaps (such as the cursor approaching the avatar). Because a slid position remains
+/// a valid riding coordinate on the same dock edge, the avatar stays where it slid to on future
+/// ticks instead of snapping back when the cursor leaves.
+fn avoid_along_dock_edge(
+    mut rect: ScreenRect,
+    window: &ScreenRect,
+    edge: DockEdge,
+    obstacles: &[ScreenRect],
+    display: &ScreenRect,
+) -> ScreenRect {
+    for _ in 0..AVOID_PASSES {
+        let Some(obs) = obstacles
+            .iter()
+            .find(|o| intersects(expand(o, MARGIN), rect))
+            .copied()
+        else {
+            break;
+        };
+        let candidates: [ScreenRect; 2] = match edge {
+            DockEdge::Left | DockEdge::Right => {
+                let lo = window.y.max(display.y);
+                let hi = (window.y + window.height - rect.height)
+                    .min(display.y + display.height - rect.height)
+                    .max(lo);
+                let up_y = (obs.y - MARGIN - rect.height).clamp(lo, hi);
+                let down_y = (obs.y + obs.height + MARGIN).clamp(lo, hi);
+                [
+                    ScreenRect { y: up_y, ..rect },
+                    ScreenRect { y: down_y, ..rect },
+                ]
+            }
+            DockEdge::Top | DockEdge::Bottom => {
+                let lo = window.x.max(display.x);
+                let hi = (window.x + window.width - rect.width)
+                    .min(display.x + display.width - rect.width)
+                    .max(lo);
+                let left_x = (obs.x - MARGIN - rect.width).clamp(lo, hi);
+                let right_x = (obs.x + obs.width + MARGIN).clamp(lo, hi);
+                [
+                    ScreenRect { x: left_x, ..rect },
+                    ScreenRect { x: right_x, ..rect },
+                ]
+            }
+        };
+        let best = candidates
+            .into_iter()
+            .filter(|c| within_display(*c, display) && !intersects(expand(&obs, MARGIN), *c))
+            .min_by(|a, b| {
+                ((a.x - rect.x).hypot(a.y - rect.y)).total_cmp(&(b.x - rect.x).hypot(b.y - rect.y))
+            });
+        let Some(chosen) = best else {
+            break;
+        };
+        rect = chosen;
+    }
+    rect
 }
 
 /// The avatar's rect when docked to `edge`: just outside the window, riding the window's
@@ -585,5 +767,197 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_screen_rejects_inner_seam_and_docks_to_outer_perimeter() {
+        // Left window: [0..960], Right window: [960..1920].
+        // Avatar starts at x=900 (closest to Left window's Right edge at x=960, which is the
+        // shared inner seam overlapping the Right window). Because the Right window is in the
+        // AttentionWorkingSet, the engine must reject DockEdge::Right and dock to an outer
+        // perimeter edge without overlapping the Right window.
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let left_win = rect(0.0, 40.0, 960.0, 1000.0);
+        let right_win = rect(960.0, 40.0, 960.0, 1000.0);
+        let mut engine = engine_at(900.0, 60.0);
+        let geo = GeometrySnapshot {
+            display,
+            cursor: (200.0, 500.0),
+            focused_window: Some(WindowFrame {
+                rect: left_win,
+                app: "IDE".into(),
+            }),
+            working_set_windows: vec![right_win],
+            ..GeometrySnapshot::default()
+        };
+        let commands = engine.tick(1_000, &geo);
+        let m = match &commands[0] {
+            PresentationCommand::AvatarMove(m) => m,
+            other => panic!("expected AvatarMove, got {other:?}"),
+        };
+        assert_ne!(
+            m.dock,
+            Some(DockEdge::Right),
+            "must not dock to the inner split-screen seam"
+        );
+        assert!(
+            !intersects(expand(&right_win, MARGIN), m.to),
+            "avatar must not overlap secondary working-set window"
+        );
+    }
+
+    #[test]
+    fn ping_pong_hold_prevents_avatar_thrashing_on_rapid_focus_switches() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let left_win = rect(40.0, 40.0, 880.0, 1000.0);
+        let right_win = rect(960.0, 40.0, 920.0, 1000.0);
+        let mut ws = AttentionWorkingSet::default();
+        let mut engine = engine_at(10.0, 200.0);
+
+        // Initial settle on Left window's outer left edge.
+        let z1 = vec![
+            WindowFrame {
+                rect: left_win,
+                app: "IDE".into(),
+            },
+            WindowFrame {
+                rect: right_win,
+                app: "Browser".into(),
+            },
+        ];
+        ws.update(1_000, &z1, Some("IDE"), None);
+        let g1 = GeometrySnapshot {
+            display,
+            cursor: (300.0, 300.0),
+            focused_window: Some(z1[0].clone()),
+            ..GeometrySnapshot::default()
+        };
+        assert_eq!(engine.tick_with_working_set(1_000, &g1, &ws).len(), 1);
+        let settled_rect = engine.avatar();
+
+        // Switch 1: IDE -> Browser at t=1_600, then Switch 2: Browser -> IDE at t=2_100,
+        // then Switch 3: IDE -> Browser at t=2_600 (ping-pong active!).
+        let z2 = vec![
+            WindowFrame {
+                rect: right_win,
+                app: "Browser".into(),
+            },
+            WindowFrame {
+                rect: left_win,
+                app: "IDE".into(),
+            },
+        ];
+        ws.update(1_600, &z2, Some("Browser"), None);
+        ws.update(2_100, &z1, Some("IDE"), None);
+        assert!(ws.is_ping_pong_active(2_100));
+
+        // Even past the 250ms debounce window, rapid focus switching holds the avatar steady!
+        let g2 = GeometrySnapshot {
+            display,
+            cursor: (1200.0, 300.0),
+            focused_window: Some(z2[0].clone()),
+            ..GeometrySnapshot::default()
+        };
+        ws.update(2_600, &z2, Some("Browser"), None);
+        let cmds = engine.tick_with_working_set(2_600, &g2, &ws);
+        assert!(
+            cmds.is_empty(),
+            "ping-pong hold must suppress cross-window jumping: {cmds:?}"
+        );
+        assert_eq!(engine.avatar(), settled_rect);
+    }
+
+    #[test]
+    fn stacked_background_window_never_ejects_or_oscillates_docked_avatar() {
+        // Reproduces real-world desktop stacking: a smaller focused window (800x600) floats in
+        // front of a maximized background window (1920x1080). Even though the background window
+        // has high unoccluded area and enters the AttentionWorkingSet, it is stacked behind the
+        // focused window (not side-by-side) and must never eject or oscillate the docked avatar.
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let front_win = rect(400.0, 200.0, 800.0, 600.0);
+        let bg_maximized = rect(0.0, 0.0, 1920.0, 1080.0);
+        let z_windows = vec![
+            WindowFrame {
+                rect: front_win,
+                app: "Terminal".into(),
+            },
+            WindowFrame {
+                rect: bg_maximized,
+                app: "Browser".into(),
+            },
+        ];
+        let mut ws = AttentionWorkingSet::default();
+        ws.update(1_000, &z_windows, Some("Terminal"), Some((600.0, 400.0)));
+        assert!(ws.contains_app("Browser"));
+        assert!(
+            ws.secondary_window_rects().is_empty(),
+            "stacked background window behind focused window must not be a 2D ejector obstacle"
+        );
+
+        let mut engine = engine_at(1250.0, 450.0);
+        let geo = GeometrySnapshot {
+            display,
+            cursor: (600.0, 400.0),
+            focused_window: Some(z_windows[0].clone()),
+            working_set_windows: vec![bg_maximized],
+            ..GeometrySnapshot::default()
+        };
+        let cmds1 = engine.tick(1_000, &geo);
+        assert_eq!(cmds1.len(), 1);
+        let docked_pos = engine.avatar();
+        assert_eq!(engine.docked(), Some(DockEdge::Right));
+        assert_eq!(docked_pos.x, front_win.x + front_win.width);
+
+        // Across subsequent ticks, the avatar stays 100% stationary with zero oscillation.
+        for t in [1_500, 2_000, 2_500, 3_000] {
+            let cmds = engine.tick(t, &geo);
+            assert!(
+                cmds.is_empty(),
+                "avatar must remain completely stationary on stacked windows at t={t}: {cmds:?}"
+            );
+            assert_eq!(engine.avatar(), docked_pos);
+        }
+    }
+
+    #[test]
+    fn cursor_dodge_slides_along_docked_edge_without_snapback() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let win = rect(200.0, 100.0, 800.0, 600.0);
+        let mut engine = engine_at(1050.0, 350.0);
+
+        // 1. Dock to the right edge at x = 1000.
+        let g1 = GeometrySnapshot {
+            display,
+            cursor: (400.0, 400.0),
+            focused_window: Some(WindowFrame {
+                rect: win,
+                app: "Editor".into(),
+            }),
+            ..GeometrySnapshot::default()
+        };
+        assert_eq!(engine.tick(1_000, &g1).len(), 1);
+        let initial = engine.avatar();
+        assert_eq!(initial.x, 1000.0);
+
+        // 2. Cursor moves onto the docked avatar -> avatar slides vertically along the right edge.
+        let g2 = GeometrySnapshot {
+            cursor: (initial.x + 8.0, initial.y + 8.0),
+            ..g1.clone()
+        };
+        assert_eq!(engine.tick(1_500, &g2).len(), 1);
+        let slid = engine.avatar();
+        assert_eq!(
+            slid.x, 1000.0,
+            "avatar should slide along the right edge, keeping x = 1000"
+        );
+        assert_ne!(slid.y, initial.y);
+
+        // 3. Cursor leaves -> avatar stays where it slid, without snapping back!
+        let cmds3 = engine.tick(2_000, &g1);
+        assert!(
+            cmds3.is_empty(),
+            "avatar must stay at its slid edge position without snapping back: {cmds3:?}"
+        );
+        assert_eq!(engine.avatar(), slid);
     }
 }

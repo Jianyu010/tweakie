@@ -132,6 +132,21 @@ pub trait OsDriver: Send + Sync {
         Err(DriverError::unsupported("displays", self.platform()))
     }
 
+    /// Bounds of `display` in global screen logical points (origin top-left of primary display).
+    fn display_bounds(&self, display: DisplayId) -> Result<Rect> {
+        let _ = display;
+        Err(DriverError::unsupported("display_bounds", self.platform()))
+    }
+
+    /// Visible top-level application windows in front-to-back Z-order, for model-free geometry
+    /// and occlusion scoring (`AttentionWorkingSet`). Tweakie's own windows are never listed.
+    /// When an app is excluded by [`CapturePolicy`], its `app` and `title` are redacted to
+    /// `None` while `rect` is kept so the window still acts as a geometric obstacle/occluder
+    /// without leaking identity.
+    fn visible_windows(&self) -> Result<Vec<VisibleWindow>> {
+        Err(DriverError::unsupported("visible_windows", self.platform()))
+    }
+
     // ---- UI tree -----------------------------------------------------------------------
 
     /// Accessibility tree of the focused window (AX on macOS, UI Automation on Windows). A
@@ -363,6 +378,25 @@ pub struct RunningApp {
     pub label: String,
     /// Visible windows it owns, where the driver counts them; `None` where it does not.
     pub windows: Option<usize>,
+}
+
+/// One visible top-level window in front-to-back Z-order, with bounds normalized to `display`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleWindow {
+    /// Opaque window identifier used only for local, model-free geometry docking continuity when
+    /// `app` is redacted by [`CapturePolicy`]. Never sent to a model.
+    pub window_id: u64,
+    /// Stable app id when allowed by [`CapturePolicy`]; `None` when the window belongs to an
+    /// excluded or unidentified app.
+    pub app: Option<String>,
+    /// Window title when allowed by [`CapturePolicy`]; `None` when excluded or untitled.
+    pub title: Option<String>,
+    /// Display that contains the window.
+    pub display: DisplayId,
+    /// Window bounds as fractions (0..=1) of `display`, origin top-left.
+    pub rect: Rect,
+    /// Whether this window belongs to the currently focused application and is its front window.
+    pub focused: bool,
 }
 
 /// The default-deny policy for every model-bound capture (#177).

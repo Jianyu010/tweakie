@@ -4,22 +4,27 @@
 //! Everything here uses CoreGraphics and ScreenCaptureKit, not NSScreen/NSEvent, so it runs on
 //! any thread. ScreenCaptureKit answers on its own queue; we block on a channel for the reply.
 
+use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use block2::RcBlock;
 use driver::{
-    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, Permission, Result,
-    Screenshot, ScreenshotRequest,
+    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, Permission, Rect, Result,
+    Screenshot, ScreenshotRequest, VisibleWindow,
 };
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_core_foundation::{CFDictionary, CFMutableData, CFNumber, CFRetained, CFString};
+use objc2_core_foundation::{
+    CFArray, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType,
+};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGEvent,
     CGGetActiveDisplayList, CGGetDisplaysWithPoint, CGImage, CGMainDisplayID,
-    CGPreflightScreenCaptureAccess,
+    CGPreflightScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowName,
+    kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_image_io::{CGImageDestination, kCGImageDestinationLossyCompressionQuality};
@@ -63,6 +68,183 @@ pub fn normalize(x: f64, y: f64) -> (DisplayId, f64, f64) {
     )
 }
 
+/// Normalizes a global rect in points `(x, y, width, height)` against its display's bounds.
+pub fn normalize_rect(x: f64, y: f64, width: f64, height: f64) -> (DisplayId, Rect) {
+    let cx = x + width * 0.5;
+    let cy = y + height * 0.5;
+    let display = display_at(cx, cy);
+    let bounds = CGDisplayBounds(display);
+    let rect = normalize_rect_against_bounds(
+        (x, y, width, height),
+        (
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.size.width,
+            bounds.size.height,
+        ),
+    );
+    (DisplayId(display.into()), rect)
+}
+
+/// Pure arithmetic to normalize a global rect against display bounds, clamped to `0.0..=1.0`.
+pub fn normalize_rect_against_bounds(
+    window: (f64, f64, f64, f64),
+    bounds: (f64, f64, f64, f64),
+) -> Rect {
+    let (wx, wy, ww, wh) = window;
+    let (bx, by, bw, bh) = bounds;
+    if bw <= 0.0 || bh <= 0.0 {
+        return Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    }
+    let left = ((wx - bx) / bw).clamp(0.0, 1.0);
+    let top = ((wy - by) / bh).clamp(0.0, 1.0);
+    let right = ((wx + ww - bx) / bw).clamp(left, 1.0);
+    let bottom = ((wy + wh - by) / bh).clamp(top, 1.0);
+    Rect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    }
+}
+
+/// Lists visible layer-0 regular application windows in front-to-back Z-order via CoreGraphics
+/// `CGWindowListCopyWindowInfo`. Requires no Screen Recording permission, excludes desktop
+/// wallpaper/system overlays and Tweakie's own windows, and redacts `app`/`title` to `None`
+/// for apps not allowed by [`CapturePolicy`] while preserving a stable numeric `window_id` for
+/// local, model-free geometry docking.
+pub fn visible_windows(
+    policy: &CapturePolicy,
+    frontmost_pid: Option<i32>,
+    regular_apps: &HashMap<i32, String>,
+) -> Result<Vec<VisibleWindow>> {
+    autoreleasepool(|_| {
+        let options =
+            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        let Some(raw_list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+            return Err(os(
+                "visible_windows",
+                "CGWindowListCopyWindowInfo returned null",
+            ));
+        };
+        // SAFETY: CGWindowListCopyWindowInfo returns a CFArray of CFDictionary<CFString, CFType>.
+        let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { raw_list.cast_unchecked() };
+        let own_pid = std::process::id() as i32;
+        let mut frontmost_marked = false;
+        let mut out = Vec::new();
+
+        for dict in list.iter() {
+            // SAFETY: reading immutable CoreGraphics dictionary keys.
+            let layer = dict_i64(&dict, unsafe { kCGWindowLayer }).unwrap_or(-1);
+            if layer != 0 {
+                continue;
+            }
+            let alpha = dict_f64(&dict, unsafe { kCGWindowAlpha }).unwrap_or(1.0);
+            if alpha <= 0.05 {
+                continue;
+            }
+            let Some(pid) =
+                dict_i64(&dict, unsafe { kCGWindowOwnerPID }).and_then(|p| i32::try_from(p).ok())
+            else {
+                continue;
+            };
+            if pid == own_pid {
+                continue;
+            }
+            // Only include windows owned by Regular foreground applications (or the frontmost app)
+            // so background agents, input methods, Dock, ControlCenter, and system overlays
+            // never pollute the geometry working set.
+            let Some(bundle_id) = regular_apps.get(&pid) else {
+                continue;
+            };
+            let Some((x, y, width, height)) = dict_bounds(&dict) else {
+                continue;
+            };
+            // Ignore tiny utility popovers, tooltips, or 1x1 helper windows.
+            if width < 160.0 || height < 120.0 {
+                continue;
+            }
+            let window_id = dict_i64(&dict, unsafe { kCGWindowNumber })
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(pid as u64);
+            let (display, rect) = normalize_rect(x, y, width, height);
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            // Exclude Finder's full-screen desktop background window if it ever appears at layer 0
+            // while Finder is not the focused app.
+            if bundle_id == "com.apple.finder"
+                && Some(pid) != frontmost_pid
+                && rect.width >= 0.98
+                && rect.height >= 0.95
+            {
+                continue;
+            }
+
+            let app_check = FocusedApp {
+                id: (!bundle_id.trim().is_empty()).then(|| bundle_id.clone()),
+                pid: u32::try_from(pid).ok(),
+                ..Default::default()
+            };
+            let allowed = !policy.is_excluded(&app_check);
+            let focused = if Some(pid) == frontmost_pid && !frontmost_marked {
+                frontmost_marked = true;
+                true
+            } else {
+                false
+            };
+            let title = if allowed {
+                // SAFETY: reading immutable CoreGraphics dictionary key.
+                dict_string(&dict, unsafe { kCGWindowName }).filter(|t| !t.trim().is_empty())
+            } else {
+                None
+            };
+            out.push(VisibleWindow {
+                window_id,
+                app: allowed
+                    .then(|| bundle_id.clone())
+                    .filter(|s| !s.trim().is_empty()),
+                title,
+                display,
+                rect,
+                focused,
+            });
+        }
+        Ok(out)
+    })
+}
+
+fn dict_i64(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64> {
+    dict.get(key)?.downcast_ref::<CFNumber>()?.as_i64()
+}
+
+fn dict_f64(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<f64> {
+    dict.get(key)?.downcast_ref::<CFNumber>()?.as_f64()
+}
+
+fn dict_string(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<String> {
+    dict.get(key)?
+        .downcast_ref::<CFString>()
+        .map(|s| s.to_string())
+}
+
+fn dict_bounds(dict: &CFDictionary<CFString, CFType>) -> Option<(f64, f64, f64, f64)> {
+    // SAFETY: kCGWindowBounds is a CFDictionary mapping "X", "Y", "Width", "Height" to CFNumbers.
+    let raw = dict.get(unsafe { kCGWindowBounds })?;
+    let bounds: &CFDictionary = raw.downcast_ref::<CFDictionary>()?;
+    let bounds: &CFDictionary<CFString, CFType> = unsafe { bounds.cast_unchecked() };
+    let x = dict_f64(bounds, &CFString::from_static_str("X"))?;
+    let y = dict_f64(bounds, &CFString::from_static_str("Y"))?;
+    let w = dict_f64(bounds, &CFString::from_static_str("Width"))?;
+    let h = dict_f64(bounds, &CFString::from_static_str("Height"))?;
+    Some((x, y, w, h))
+}
+
 /// Every active display. The Recorder captures the one under the cursor at 2 fps and the others
 /// at one frame every 2 s (ADR-0003).
 pub fn displays() -> Result<Vec<DisplayId>> {
@@ -83,6 +265,19 @@ pub fn displays() -> Result<Vec<DisplayId>> {
     }
     ids.truncate(count as usize);
     Ok(ids.into_iter().map(|id| DisplayId(u64::from(id))).collect())
+}
+
+/// Returns the global logical bounds of `display` in points (origin top-left of primary display).
+pub fn display_bounds(display: DisplayId) -> Result<Rect> {
+    let id = CGDirectDisplayID::try_from(display.0)
+        .map_err(|_| os("display_bounds", "unknown display"))?;
+    let bounds = CGDisplayBounds(id);
+    Ok(Rect {
+        x: bounds.origin.x,
+        y: bounds.origin.y,
+        width: bounds.size.width,
+        height: bounds.size.height,
+    })
 }
 
 fn display_at(x: f64, y: f64) -> CGDirectDisplayID {
@@ -312,14 +507,38 @@ fn os(operation: &'static str, message: &str) -> DriverError {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, screenshot};
-    use driver::{CapturePolicy, ScreenshotRequest};
+    use super::{fit, normalize_rect_against_bounds, screenshot};
+    use driver::{CapturePolicy, Rect, ScreenshotRequest};
 
     #[test]
     fn fit_scales_the_long_edge_down_only() {
         assert_eq!(fit(2940.0, 1912.0, 1568), (1568, 1020));
         assert_eq!(fit(1000.0, 3000.0, 1568), (523, 1568));
         assert_eq!(fit(800.0, 600.0, 1568), (800, 600));
+    }
+
+    #[test]
+    fn normalize_rect_clamps_to_display_bounds() {
+        let bounds = (0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            normalize_rect_against_bounds((0.0, 0.0, 960.0, 1080.0), bounds),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 1.0,
+            }
+        );
+        // Window overhanging off-screen to the left and bottom is clamped cleanly.
+        assert_eq!(
+            normalize_rect_against_bounds((-480.0, 540.0, 960.0, 1080.0), bounds),
+            Rect {
+                x: 0.0,
+                y: 0.5,
+                width: 0.25,
+                height: 0.5,
+            }
+        );
     }
 
     /// Requires Screen Recording and a TextEdit window. Writes the allowed-only frame for the
