@@ -178,6 +178,9 @@ impl Reader for WebPageReader {
             return Err(over_budget(started));
         }
 
+        // `detect` already accepted a local path by its HTML extension, so the prologue sniff
+        // only applies to a fetched response.
+        let local = matches!(&source.target, WebTarget::Local(_));
         let (channel, fetched) = match source.target {
             WebTarget::Remote(url) => {
                 let timeout = fetch_timeout(budget, started);
@@ -207,7 +210,7 @@ impl Reader for WebPageReader {
             )));
         }
         let html = decode_body(&page.body, page.content_type.as_deref());
-        if !looks_like_html(&html, page.content_type.as_deref()) {
+        if !local && !looks_like_html(&html, page.content_type.as_deref()) {
             return Ok(report.issue(Issue::new(
                 IssueKind::Unsupported,
                 "the URL did not return an HTML document",
@@ -677,8 +680,11 @@ fn extract_html(html: &str) -> Extracted {
     collect_elements(&roots, &mut elements);
     let candidate = elements
         .iter()
-        .filter(|element| element.is_candidate() && text_weight(element) > 0)
-        .max_by_key(|element| text_weight(element));
+        .filter(|element| element.is_candidate())
+        .map(|element| (text_weight(element), element))
+        .filter(|(weight, _)| *weight > 0)
+        .max_by_key(|(weight, _)| *weight)
+        .map(|(_, element)| element);
     let body = elements.iter().find(|element| element.tag == "body");
     let children: &[Node] = match candidate.or(body) {
         Some(element) => &element.children,
@@ -763,6 +769,18 @@ fn parse_html(html: &str) -> (Vec<Node>, String, bool) {
             if let Some(close) = find_close(html, index, "title") {
                 title = html[index..close].to_owned();
                 index = after_tag(html, close);
+            }
+            continue;
+        }
+        // `br` and `hr` are void but still separate the text around them. Keep the break as a
+        // text node so rendering does not join the neighbouring words into one token.
+        if matches!(name.as_str(), "br" | "hr") {
+            if nodes < MAX_HTML_NODES {
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(Node::Text("\n".into())),
+                    None => roots.push(Node::Text("\n".into())),
+                }
+                nodes += 1;
             }
             continue;
         }
@@ -856,6 +874,12 @@ fn parse_open_tag(body: &str) -> (String, Vec<(String, String)>, bool) {
         }
         if index >= rest.len() {
             break;
+        }
+        // A stray separator cannot start an attribute name. Skip it so the loop always makes
+        // progress on malformed input such as `<div a/b>` instead of spinning on the same byte.
+        if bytes[index] == b'/' {
+            index += 1;
+            continue;
         }
         let start = index;
         while index < rest.len()
@@ -1348,6 +1372,23 @@ mod tests {
     }
 
     #[test]
+    fn a_local_html_fragment_is_not_re_sniffed() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("webpage-reader-tests");
+        std::fs::create_dir_all(&directory).expect("the test scratch directory");
+        let path = directory.join(format!("fragment-{}.html", std::process::id()));
+        std::fs::write(&path, "<div>fragment only</div>").expect("a local HTML fragment");
+        let url = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
+        let text = text_of(&read(&WebPageReader::new(), &context(&url)));
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("fragment only"), "{text}");
+        assert!(!text.contains("did not return an HTML document"), "{text}");
+    }
+
+    #[test]
     fn a_controlled_snapshot_adds_selection_scroll_and_viewport_text() {
         let links = (0..25)
             .map(|index| crate::cdp::PageLink {
@@ -1535,6 +1576,39 @@ mod tests {
         assert!(!extracted.text.contains("secret"), "{:?}", extracted.text);
         let extracted = extract_html("<article><p>visible</p><style>.secret { color: red }");
         assert!(!extracted.text.contains("secret"), "{:?}", extracted.text);
+    }
+
+    #[test]
+    fn a_stray_slash_in_a_tag_is_skipped() {
+        let (name, attrs, self_closing) = parse_open_tag("div a/b");
+        assert_eq!(name, "div");
+        assert!(
+            attrs
+                .iter()
+                .any(|(key, value)| key == "a" && value.is_empty())
+        );
+        assert!(!self_closing);
+        let (_, attrs, _) = parse_open_tag("div class=\"a\"/data-x=\"1\"");
+        assert!(
+            attrs
+                .iter()
+                .any(|(key, value)| key == "class" && value == "a")
+        );
+        assert!(
+            attrs
+                .iter()
+                .any(|(key, value)| key == "data-x" && value == "1")
+        );
+    }
+
+    #[test]
+    fn a_br_separates_the_text_around_it() {
+        let extracted = extract_html("<article><p>Hello<br>World</p></article>");
+        assert!(
+            extracted.text.contains("Hello\nWorld"),
+            "{:?}",
+            extracted.text
+        );
     }
 
     #[test]

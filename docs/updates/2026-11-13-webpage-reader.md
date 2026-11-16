@@ -22,7 +22,11 @@
   with little text (a wall marker still counts anywhere), the live snapshot path applies the
   same wall and empty-content rules, a capped link list is flagged as truncated, the fallback's
   content check matches the `---` separator as a whole line, and a local file is opened
-  non-blocking on Unix with the handle re-checked before an unbounded read. Hermetic tests cover
+  non-blocking on Unix with the handle re-checked before an unbounded read. Third review round:
+  attribute parsing always advances on a stray `/` (no hang on `<div a/b>`), `<br>`/`<hr>` keep
+  the line break instead of joining the words around them, a local HTML file is trusted by its
+  extension rather than re-sniffed by its first 1024 bytes, and the candidate weight is computed
+  once per candidate. Hermetic tests cover
   article extraction, login walls, refused and
   non-HTML responses, fetch failure, local files, live snapshots and caps, fallback, cancellation
   (including in-flight), redirect refusal, entity decoding, malformed HTML and the untrusted

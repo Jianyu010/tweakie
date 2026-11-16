@@ -391,7 +391,10 @@ immediately while the request timeout still ends the worker. The body is decoded
 charset, its `<meta charset>`, UTF-8, then Windows-1252. A small readability-style extractor
 prefers an `article`/`main`/role=main container, drops navigation, footers, scripts and styles,
 and emits clean text; an unclosed script or style consumes to EOF and is dropped, while a void
-element such as `<embed>` is skipped before that rule so it cannot end the page early. The inline
+element such as `<embed>` is skipped before that rule so it cannot end the page early. `<br>` and
+`<hr>` keep their line break, and attribute parsing always advances on malformed input. A local
+`file://` document is trusted by its HTML extension rather than re-sniffed by its first 1024
+bytes. The inline
 body is [`WEBPAGE_BODY_CHARS`] (64 KiB), links are capped at [`WEBPAGE_LINKS`] with 4 KiB reserved
 for the link section, and a capped link list is marked `content.truncated` instead of being
 presented as the whole page; viewport text is capped at [`WEBPAGE_VIEWPORT_CHARS`] (2 KiB).
