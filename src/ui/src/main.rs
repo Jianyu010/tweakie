@@ -122,6 +122,34 @@ pub struct App {
     chatbox_anchor: Mutex<Option<ChatboxAnchor>>,
 }
 
+/// One walk leg, interpolated in physical pixels between its endpoints; `from`/`to` are the
+/// global logical endpoints the physical positions were mapped from.
+#[derive(Clone, Copy)]
+struct WalkLeg {
+    start: (f64, f64),
+    end: (f64, f64),
+    from: (f64, f64),
+    to: (f64, f64),
+}
+
+impl WalkLeg {
+    /// The physical position of a logical frame point projected onto this leg. Physical pixels
+    /// are continuous across displays, so a mixed-DPI boundary cannot change the scale mid-walk.
+    fn physical_at(&self, pos: (f64, f64)) -> (f64, f64) {
+        let (vx, vy) = (self.to.0 - self.from.0, self.to.1 - self.from.1);
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 0.25 {
+            (((pos.0 - self.from.0) * vx + (pos.1 - self.from.1) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (
+            self.start.0 + (self.end.0 - self.start.0) * t,
+            self.start.1 + (self.end.1 - self.start.1) * t,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ChatboxAnchor {
     x: f64,
@@ -599,7 +627,7 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
     let now = now_ms();
     // The chatbox lives beside the cat. A hidden cat is summoned together with it (temporarily,
     // without changing the tray setting); a snoozed one wakes up.
-    let (side, summoned, avatar) = {
+    let (side, summoned) = {
         let mut companion = lock(&state.companion);
         let display = anchor_monitor
             .map(|m| m.work_rect)
@@ -617,17 +645,19 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
         } else {
             companion.avatar_rect()
         };
+        // Publish the anchor before opening the chatbox: the companion loop settles the cat at
+        // `displayed_avatar` as soon as it sees the transition, and must not read the old spot.
+        *lock(&state.displayed_avatar) = avatar;
+        *lock(&state.displayed_monitor) = avatar_monitor
+            .filter(|m| m.contains_rect(avatar))
+            .or(anchor_monitor);
         let (_, side) = place_chatbox_near_avatar(avatar, size, display);
         companion.set_chatbox(Some(side));
         companion.react_to_open(now);
-        (side, summoned, avatar)
+        (side, summoned)
     };
     *lock(&state.chatbox_side) = Some(side);
     *lock(&state.chatbox_summoned) = summoned;
-    *lock(&state.displayed_avatar) = avatar;
-    *lock(&state.displayed_monitor) = avatar_monitor
-        .filter(|m| m.contains_rect(avatar))
-        .or(anchor_monitor);
     commands::emit_panel(app);
     let _ = app.emit_to(
         PANEL,
@@ -942,6 +972,14 @@ pub fn sync_companion_overlays(app: &AppHandle) {
     }
 }
 
+/// Physical pixel position of a global logical point on `monitor`.
+fn physical_point(monitor: &MonitorInfo, x: f64, y: f64) -> (f64, f64) {
+    (
+        monitor.phys_rect.x + (x - monitor.full_rect.x) * monitor.scale,
+        monitor.phys_rect.y + (y - monitor.full_rect.y) * monitor.scale,
+    )
+}
+
 fn set_companion_window_pos(
     window: &WebviewWindow,
     x: f64,
@@ -956,9 +994,8 @@ fn set_companion_window_pos(
     // logical path (and the cursor fallback still wins where that mapping is authoritative).
     let use_physical = monitor.is_some() && (used_physical || cfg!(windows));
     if use_physical && let Some(m) = monitor {
-        let px = (m.phys_rect.x + (x - m.full_rect.x) * m.scale).round() as i32;
-        let py = (m.phys_rect.y + (y - m.full_rect.y) * m.scale).round() as i32;
-        let _ = window.set_position(PhysicalPosition::new(px, py));
+        let (px, py) = physical_point(m, x, y);
+        let _ = window.set_position(PhysicalPosition::new(px.round() as i32, py.round() as i32));
     } else {
         let _ = window.set_position(LogicalPosition::new(x, y));
     }
@@ -1347,6 +1384,10 @@ fn start_companion_loop(app: AppHandle) {
         let mut last_active_monitor: Option<MonitorInfo> = None;
         let mut last_used_physical = false;
         let mut frame_monitor: Option<MonitorInfo> = None;
+        // The current walk leg in physical pixels plus the global logical endpoints it maps:
+        // interpolating there keeps a cross-display walk continuous on mixed-DPI desktops.
+        let mut walk_leg: Option<WalkLeg> = None;
+        let mut last_target: Option<(f64, f64)> = None;
         let mut chatbox_was_open = false;
 
         loop {
@@ -1510,7 +1551,31 @@ fn start_companion_loop(app: AppHandle) {
                 last_active_monitor = Some(active_monitor);
                 last_used_physical = used_physical;
                 let next_target = (step.avatar_rect.x, step.avatar_rect.y);
+                let same_target = last_target
+                    .is_some_and(|(x, y)| (x - next_target.0).hypot(y - next_target.1) <= 0.5);
+                let drawn = motion.current();
                 let initial = motion.set_target(next_target, step.avatar_view.dock);
+                if initial {
+                    let phys = physical_point(&active_monitor, next_target.0, next_target.1);
+                    walk_leg = Some(WalkLeg {
+                        start: phys,
+                        end: phys,
+                        from: next_target,
+                        to: next_target,
+                    });
+                } else if !same_target {
+                    // A new leg: interpolate from where the cat is drawn, on the display it is
+                    // drawn on, to the new destination on the active display.
+                    let from_monitor = frame_monitor.unwrap_or(active_monitor);
+                    let start_logical = drawn.unwrap_or(next_target);
+                    walk_leg = Some(WalkLeg {
+                        start: physical_point(&from_monitor, start_logical.0, start_logical.1),
+                        end: physical_point(&active_monitor, next_target.0, next_target.1),
+                        from: start_logical,
+                        to: next_target,
+                    });
+                }
+                last_target = Some(next_target);
                 apply_companion_step(
                     &app,
                     &step,
@@ -1544,24 +1609,53 @@ fn start_companion_loop(app: AppHandle) {
                 if frame.moved
                     && let Ok(avatar) = avatar_window(&app)
                 {
-                    // An interpolated frame is still on the display it left until it actually
-                    // enters another one. Mapping it with the destination monitor would convert
-                    // the whole walk in the wrong scale and jump the window at the start.
-                    let cx = frame.pos.0 + AVATAR_SIZE.0 * 0.5;
-                    let cy = frame.pos.1 + AVATAR_SIZE.1 * 0.5;
-                    let monitor = frame_monitor
-                        .filter(|m| m.contains_point(cx, cy))
-                        .or_else(|| monitors.iter().find(|m| m.contains_point(cx, cy)).copied())
-                        .or(last_active_monitor);
+                    // A logical walk crosses a mixed-DPI desktop through a space whose monitors
+                    // each use their own origin and scale, so converting each frame with the
+                    // display it happens to be over teleports at the boundary. On Windows, where
+                    // the explicit physical mapping is authoritative, interpolate the whole leg
+                    // in physical pixels instead: the motion stays continuous across displays.
+                    let monitor = if cfg!(windows) {
+                        let leg = walk_leg.unwrap_or_else(|| {
+                            let p = frame_monitor
+                                .or(last_active_monitor)
+                                .map(|m| physical_point(&m, frame.pos.0, frame.pos.1))
+                                .unwrap_or(frame.pos);
+                            WalkLeg {
+                                start: p,
+                                end: p,
+                                from: frame.pos,
+                                to: frame.pos,
+                            }
+                        });
+                        let (px, py) = leg.physical_at(frame.pos);
+                        let _ = avatar.set_position(PhysicalPosition::new(
+                            px.round() as i32,
+                            py.round() as i32,
+                        ));
+                        // Physical rects do not overlap: this is the display the cat is on.
+                        monitors
+                            .iter()
+                            .find(|m| m.contains_physical_point(px, py))
+                            .copied()
+                            .or(last_active_monitor)
+                    } else {
+                        let cx = frame.pos.0 + AVATAR_SIZE.0 * 0.5;
+                        let cy = frame.pos.1 + AVATAR_SIZE.1 * 0.5;
+                        let monitor = frame_monitor
+                            .filter(|m| m.contains_point(cx, cy))
+                            .or_else(|| monitors.iter().find(|m| m.contains_point(cx, cy)).copied())
+                            .or(last_active_monitor);
+                        set_companion_window_pos(
+                            &avatar,
+                            frame.pos.0,
+                            frame.pos.1,
+                            monitor.as_ref(),
+                            last_used_physical,
+                        );
+                        monitor
+                    };
                     frame_monitor = monitor;
                     *lock(&state.displayed_monitor) = monitor;
-                    set_companion_window_pos(
-                        &avatar,
-                        frame.pos.0,
-                        frame.pos.1,
-                        monitor.as_ref(),
-                        last_used_physical,
-                    );
                     // The chatbox is attached to the cat: follow the interpolated position.
                     reanchor_chatbox(&app, false);
                 }
@@ -1943,6 +2037,48 @@ mod tests {
             monitor_holding(&monitors, Some(hidpi), moved).map(|m| m.scale),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn a_walk_crossing_mixed_dpi_moves_continuously_in_physical_pixels() {
+        // The same 100% + 150% pair as above: the second display's logical rect starts at 1280.
+        let primary = monitor(
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            1.0,
+        );
+        let hidpi = monitor(
+            rect(1280.0, 0.0, 2560.0, 1440.0),
+            rect(1920.0, 0.0, 3840.0, 2160.0),
+            1.5,
+        );
+        // From a logical point on the primary (physical 1800) into the overlap on the 4K display
+        // (logical 1600 -> physical 1920 + (1600 - 1280) * 1.5 = 2400).
+        let from = (1800.0, 500.0);
+        let to = (1600.0, 500.0);
+        let leg = WalkLeg {
+            start: physical_point(&primary, from.0, from.1),
+            end: physical_point(&hidpi, to.0, to.1),
+            from,
+            to,
+        };
+        assert_eq!(leg.start, (1800.0, 500.0));
+        assert_eq!(leg.end, (2400.0, 750.0));
+
+        // Sampling the 4K display with its own mapping at the boundary would jump from 1920 back
+        // inside the primary; interpolating the leg never moves backwards.
+        let mut previous = leg.physical_at(from).0;
+        for step in 1..=20 {
+            let t = f64::from(step) / 20.0;
+            let pos = (from.0 + (to.0 - from.0) * t, from.1);
+            let x = leg.physical_at(pos).0;
+            assert!(
+                x >= previous && x - previous <= 40.0,
+                "physical x jumped from {previous} to {x} at step {step}"
+            );
+            previous = x;
+        }
+        assert_eq!(leg.physical_at(to), (2400.0, 750.0));
     }
 
     #[cfg(target_os = "macos")]

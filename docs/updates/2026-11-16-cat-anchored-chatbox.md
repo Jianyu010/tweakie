@@ -21,8 +21,11 @@
   previous answer's height; every terminal answer path ends `typing`; and Windows placement uses
   the per-monitor physical mapping so mixed-DPI targets land correctly. Because per-monitor
   logical rects overlap on mixed-DPI desktops, the active monitor comes from the focused window's
-  display, and the cat's monitor from where it was placed, not from an ambiguous point; motion
-  frames keep the display they are still on until they enter the next one.
+  display, and the cat's monitor from where it was placed, not from an ambiguous point. A walk
+  that crosses displays is interpolated in physical pixels along its leg, so the mixed-DPI scale
+  change cannot teleport the cat at the boundary. The chatbox anchor is published before the
+  chatbox opens, so the settling loop never reads the previous spot, and a finished turn only
+  clears the cat's typing state while no newer run owns it.
 
   The same behavior runs on Windows now that `OsDriver::display_bounds` (monitor bounds divided by
   the per-monitor DPI scale, in Tauri's logical points) and `OsDriver::visible_windows`

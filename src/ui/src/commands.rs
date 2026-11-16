@@ -46,7 +46,10 @@ impl Drop for ChatActivityGuard {
     fn drop(&mut self) {
         let state = self.handle.state::<App>();
         // A newer submit sets `busy` before aborting this one, so only an idle session clears.
-        if !lock(&state.session).is_busy() {
+        // Hold the session lock across the check and the clear: `begin` cannot slip in between
+        // them, and a newer run sets `typing` only after `begin`, so it can never be cleared here.
+        let session = lock(&state.session);
+        if !session.is_busy() {
             lock(&state.companion).set_chat_activity(None);
         }
     }
