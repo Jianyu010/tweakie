@@ -19,7 +19,7 @@ use ambient_rt::api::{
     attach_attention, system_proxy,
 };
 use contracts::{AttentionTail, OutputGrade, ScreenRect};
-use driver::{DriverError, HotKeyId, InputEvent, OsDriver};
+use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
 use media_manager::api::{Conversation, ConversationStore, EvidenceCache, MediaManager};
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
 use recorder::api::Recorder;
@@ -27,19 +27,24 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, RunEvent,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry,
 };
 
 use crate::companion::{
-    AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE,
-    CompanionCoordinator, CompanionStep, HIGHLIGHT, is_cursor_over_avatar_body,
-    normalize_to_screen_rect,
+    AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE, ChatboxSide,
+    CompanionCoordinator, CompanionStep, HIGHLIGHT, chatbox_side_fits, is_cursor_over_avatar_body,
+    normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
 use crate::settings::Settings;
+use serde::Serialize;
 
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
 const PANEL_WIDTH: f64 = 460.0;
+/// The height of a card with a fresh, short conversation; the side is chosen from this on open.
+const PANEL_COMPACT_HEIGHT: f64 = 120.0;
+/// Minimum gap between chatbox re-anchors while the cat glides or the transcript streams.
+const CHATBOX_FOLLOW_MIN_MS: u64 = 32;
 const TRAY: &str = "tweakie";
 /// How far back an ask reads the recent-activity buffer: all of it (the event track's extent).
 const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
@@ -101,6 +106,56 @@ pub struct App {
     record_item: OnceLock<CheckMenuItem<Wry>>,
     companion_item: OnceLock<CheckMenuItem<Wry>>,
     pub companion: Mutex<CompanionCoordinator>,
+    /// The side the open cat-anchored chatbox is on; `None` while it is closed.
+    pub chatbox_side: Mutex<Option<ChatboxSide>>,
+    /// The chatbox's logical size, kept in sync by `resize_panel`.
+    pub chatbox_size: Mutex<(f64, f64)>,
+    /// True when this chatbox summoned a hidden cat; closing it restores the hidden state.
+    pub chatbox_summoned: Mutex<bool>,
+    /// The avatar position the window is actually showing (the motion controller's in-between
+    /// frame), not the engine's destination. The chatbox anchors to this while the cat walks.
+    displayed_avatar: Mutex<ScreenRect>,
+    /// The monitor `displayed_avatar` belongs to. Mixed-DPI logical rects can overlap, so the
+    /// area a point falls in is ambiguous; the monitor the cat was actually placed on is not.
+    displayed_monitor: Mutex<Option<MonitorInfo>>,
+    /// Last successful chatbox anchoring, used to throttle streaming resizes and motion frames.
+    chatbox_anchor: Mutex<Option<ChatboxAnchor>>,
+}
+
+/// One walk leg, interpolated in physical pixels between its endpoints; `from`/`to` are the
+/// global logical endpoints the physical positions were mapped from.
+#[derive(Clone, Copy)]
+struct WalkLeg {
+    start: (f64, f64),
+    end: (f64, f64),
+    from: (f64, f64),
+    to: (f64, f64),
+}
+
+impl WalkLeg {
+    /// The physical position of a logical frame point projected onto this leg. Physical pixels
+    /// are continuous across displays, so a mixed-DPI boundary cannot change the scale mid-walk.
+    fn physical_at(&self, pos: (f64, f64)) -> (f64, f64) {
+        let (vx, vy) = (self.to.0 - self.from.0, self.to.1 - self.from.1);
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 0.25 {
+            (((pos.0 - self.from.0) * vx + (pos.1 - self.from.1) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (
+            self.start.0 + (self.end.0 - self.start.0) * t,
+            self.start.1 + (self.end.1 - self.start.1) * t,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChatboxAnchor {
+    x: f64,
+    y: f64,
+    size: (f64, f64),
+    at_ms: u64,
 }
 
 pub fn now_ms() -> u64 {
@@ -312,6 +367,14 @@ impl App {
         }
         lock(&self.companion).set_enabled(on);
         self.sync_companion(app, on);
+        // Hiding the cat closes a chatbox anchored to it; the next hotkey summons both again.
+        if !on
+            && app
+                .get_webview_window(PANEL)
+                .is_some_and(|p| p.is_visible().unwrap_or(false))
+        {
+            hide_panel(app);
+        }
         sync_companion_overlays(app);
         Ok(())
     }
@@ -510,10 +573,10 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
         .visible(false)
-        // Frosted, rounded panel like the Swift NSPanel. Other platforms keep an opaque page for
-        // now (Mica/Acrylic need a fallback where they are unavailable).
-        .transparent(cfg!(target_os = "macos"))
-        .shadow(true);
+        // The chatbox is a rounded card with a speech tail; the margins are transparent on every
+        // platform. macOS also gets the NSPanel-style vibrancy below.
+        .transparent(true)
+        .shadow(cfg!(not(windows)));
     #[cfg(target_os = "macos")]
     let builder =
         builder.initialization_script("document.documentElement.classList.add('vibrant')");
@@ -527,43 +590,14 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     ) {
         eprintln!("tweakie: no vibrancy: {e}");
     }
-    let handle = app.clone();
-    let panel = window.clone();
-    window.on_window_event(move |event| {
-        // Clicking anywhere outside the panel dismisses it, like Spotlight, unless an answer is
-        // still coming: then it stays on screen until the user closes it. A click inside can
-        // still move focus off the webview (the native drag loop does), so only dismiss when
-        // the cursor actually left the panel.
-        if let WindowEvent::Focused(false) = event
-            && !cursor_over_window(&panel)
-            && !lock(&handle.state::<App>().session).is_busy()
-        {
-            hide_panel(&handle);
-        }
-    });
     Ok(window)
 }
 
-/// Whether the cursor is inside the window's outer rect, in physical pixels.
-fn cursor_over_window(window: &WebviewWindow) -> bool {
-    match (
-        window.cursor_position(),
-        window.outer_position(),
-        window.outer_size(),
-    ) {
-        (Ok(cursor), Ok(position), Ok(size)) => inside_rect(
-            (cursor.x, cursor.y),
-            (position.x, position.y),
-            (size.width, size.height),
-        ),
-        _ => false,
-    }
-}
-
-fn inside_rect(cursor: (f64, f64), origin: (i32, i32), size: (u32, u32)) -> bool {
-    let (x, y) = cursor;
-    let (left, top) = (f64::from(origin.0), f64::from(origin.1));
-    x >= left && x < left + f64::from(size.0) && y >= top && y < top + f64::from(size.1)
+/// Payload for `panel-opened`: the prefilled question and the side of the cat the panel is on.
+#[derive(Clone, Serialize)]
+struct PanelOpened {
+    prefill: Option<String>,
+    side: &'static str,
 }
 
 fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
@@ -571,11 +605,128 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
         Ok(p) => p,
         Err(e) => return eprintln!("tweakie: could not create the panel: {e}"),
     };
+    let state = app.state::<App>();
+    // A new conversation starts compact. Choosing the side from the previous answer's height
+    // could keep the card above or below the cat when beside it would fit the card that is
+    // actually shown.
+    *lock(&state.chatbox_size) = (PANEL_WIDTH, PANEL_COMPACT_HEIGHT);
+    let size = *lock(&state.chatbox_size);
+    let monitors = get_available_monitors(app);
+    // The chatbox belongs to the cat, not the pointer: choose the monitor holding the position
+    // the avatar window is actually showing. The cursor's monitor is only a fallback when the
+    // cat's spot is on no connected display (e.g. it was unplugged), so a hotkey pressed on one
+    // screen cannot teleport a cat living on another.
+    let displayed = *lock(&state.displayed_avatar);
+    let avatar_monitor = monitor_holding(&monitors, *lock(&state.displayed_monitor), displayed);
+    let cursor_monitor = global_cursor_and_monitor(app, state.driver.as_ref(), &monitors)
+        .and_then(|(_, idx, _)| idx)
+        .and_then(|i| monitors.get(i).copied());
+    let anchor_monitor = avatar_monitor
+        .or(cursor_monitor)
+        .or_else(|| monitors.first().copied());
+    let now = now_ms();
+    // The chatbox lives beside the cat. A hidden cat is summoned together with it (temporarily,
+    // without changing the tray setting); a snoozed one wakes up.
+    let (side, summoned) = {
+        let mut companion = lock(&state.companion);
+        let display = anchor_monitor
+            .map(|m| m.work_rect)
+            .unwrap_or_else(|| companion.display());
+        let summoned = !companion.is_enabled();
+        if summoned {
+            companion.summon(display, now);
+        } else {
+            companion.wake(display, now);
+        }
+        // Keep the visible spot when it is still fully on its display. Otherwise `summon`/`wake`
+        // moved the engine back inside `display`, so anchor to where it will be drawn.
+        let avatar = if avatar_monitor.is_some_and(|m| m.contains_rect(displayed)) {
+            displayed
+        } else {
+            companion.avatar_rect()
+        };
+        // Publish the anchor before opening the chatbox: the companion loop settles the cat at
+        // `displayed_avatar` as soon as it sees the transition, and must not read the old spot.
+        *lock(&state.displayed_avatar) = avatar;
+        *lock(&state.displayed_monitor) = avatar_monitor
+            .filter(|m| m.contains_rect(avatar))
+            .or(anchor_monitor);
+        let (_, side) = place_chatbox_near_avatar(avatar, size, display);
+        companion.set_chatbox(Some(side));
+        companion.react_to_open(now);
+        (side, summoned)
+    };
+    *lock(&state.chatbox_side) = Some(side);
+    *lock(&state.chatbox_summoned) = summoned;
     commands::emit_panel(app);
-    let _ = app.emit_to(PANEL, "panel-opened", prefill);
-    position_near_cursor(app, &panel);
+    let _ = app.emit_to(
+        PANEL,
+        "panel-opened",
+        PanelOpened {
+            prefill,
+            side: side.as_str(),
+        },
+    );
+    // Position before showing, so a reused panel never flashes at its previous spot.
+    reanchor_chatbox(app, true);
+    let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, size.1));
     let _ = panel.show();
     let _ = panel.set_focus();
+}
+
+/// Keeps the open chatbox beside the cat with the side chosen at open. The loop calls this as
+/// the cat moves and `resize_panel` calls it when the transcript changes height.
+fn reanchor_chatbox(app: &AppHandle, force: bool) {
+    let state = app.state::<App>();
+    let Some(side) = *lock(&state.chatbox_side) else {
+        return;
+    };
+    let Some(panel) = app.get_webview_window(PANEL) else {
+        return;
+    };
+    if !force && !panel.is_visible().unwrap_or(false) {
+        return;
+    }
+    let avatar = *lock(&state.displayed_avatar);
+    let size = *lock(&state.chatbox_size);
+    // Motion frames and streamed transcript renders both call this. Skip when the cat has not
+    // actually moved, and never re-anchor more than once per ~32ms while it glides.
+    if !force {
+        let now = now_ms();
+        let last = lock(&state.chatbox_anchor);
+        if let Some(prev) = *last
+            && (now.saturating_sub(prev.at_ms) < CHATBOX_FOLLOW_MIN_MS
+                || ((avatar.x - prev.x).hypot(avatar.y - prev.y) < 1.0 && prev.size == size))
+        {
+            return;
+        }
+    }
+    let monitors = get_available_monitors(app);
+    let Some(monitor) = monitor_holding(&monitors, *lock(&state.displayed_monitor), avatar)
+        .or_else(|| monitors.first().copied())
+    else {
+        return;
+    };
+    *lock(&state.displayed_monitor) = Some(monitor);
+    let display = monitor.work_rect;
+    let rect = if chatbox_side_fits(avatar, size, display, side) {
+        place_chatbox_on_side(avatar, size, display, side)
+    } else {
+        // The cat reached an edge: flip once, then stay on the new side. The companion must face
+        // the same side, or the frozen tick keeps looking at the old one.
+        let (rect, next) = place_chatbox_near_avatar(avatar, size, display);
+        lock(&state.companion).set_chatbox_side(next);
+        *lock(&state.chatbox_side) = Some(next);
+        let _ = app.emit_to(PANEL, "panel-side", next.as_str());
+        rect
+    };
+    set_companion_window_pos(&panel, rect.x, rect.y, Some(&monitor), false);
+    *lock(&state.chatbox_anchor) = Some(ChatboxAnchor {
+        x: avatar.x,
+        y: avatar.y,
+        size,
+        at_ms: now_ms(),
+    });
 }
 
 /// Registers a zero-ivar Objective-C subclass of `base_cls` named `name` that refuses key/main
@@ -794,7 +945,7 @@ fn hide_transient_companion_overlays(app: &AppHandle) {
 
 pub fn sync_companion_overlays(app: &AppHandle) {
     let state = app.state::<App>();
-    let enabled = lock(&state.companion).is_enabled();
+    let enabled = lock(&state.companion).is_active();
     if !enabled {
         if let Some(a) = app.get_webview_window(AVATAR) {
             let _ = a.set_ignore_cursor_events(true);
@@ -823,6 +974,30 @@ pub fn sync_companion_overlays(app: &AppHandle) {
     }
 }
 
+/// Physical pixel position of a global logical point on `monitor`.
+fn physical_point(monitor: &MonitorInfo, x: f64, y: f64) -> (f64, f64) {
+    (
+        monitor.phys_rect.x + (x - monitor.full_rect.x) * monitor.scale,
+        monitor.phys_rect.y + (y - monitor.full_rect.y) * monitor.scale,
+    )
+}
+
+/// Global logical position of a physical pixel point on `monitor`.
+fn logical_point(monitor: &MonitorInfo, px: f64, py: f64) -> (f64, f64) {
+    (
+        monitor.full_rect.x + (px - monitor.phys_rect.x) / monitor.scale,
+        monitor.full_rect.y + (py - monitor.phys_rect.y) / monitor.scale,
+    )
+}
+
+/// Whether two snapshots describe the same physical display.
+fn same_physical_monitor(a: &MonitorInfo, b: &MonitorInfo) -> bool {
+    (a.phys_rect.x - b.phys_rect.x).abs() < 1.0
+        && (a.phys_rect.y - b.phys_rect.y).abs() < 1.0
+        && (a.phys_rect.width - b.phys_rect.width).abs() < 1.0
+        && (a.phys_rect.height - b.phys_rect.height).abs() < 1.0
+}
+
 fn set_companion_window_pos(
     window: &WebviewWindow,
     x: f64,
@@ -830,10 +1005,15 @@ fn set_companion_window_pos(
     monitor: Option<&MonitorInfo>,
     used_physical: bool,
 ) {
-    if used_physical && let Some(m) = monitor {
-        let px = (m.phys_rect.x + (x - m.full_rect.x) * m.scale).round() as i32;
-        let py = (m.phys_rect.y + (y - m.full_rect.y) * m.scale).round() as i32;
-        let _ = window.set_position(PhysicalPosition::new(px, py));
+    // Every Windows driver path now yields global logical coordinates divided by each monitor's
+    // own scale, while Tauri's `LogicalPosition` converts through the window's current monitor.
+    // When the target is on a different-DPI display that ratio is wrong, so use the explicit
+    // per-monitor physical mapping whenever the target monitor is known. macOS keeps its
+    // logical path (and the cursor fallback still wins where that mapping is authoritative).
+    let use_physical = monitor.is_some() && (used_physical || cfg!(windows));
+    if use_physical && let Some(m) = monitor {
+        let (px, py) = physical_point(m, x, y);
+        let _ = window.set_position(PhysicalPosition::new(px.round() as i32, py.round() as i32));
     } else {
         let _ = window.set_position(LogicalPosition::new(x, y));
     }
@@ -919,6 +1099,17 @@ fn apply_companion_step(
     }
 }
 
+/// The cat shows that an answer is being prepared while the chatbox is open.
+pub fn notify_companion_thinking(app: &AppHandle) {
+    let state = app.state::<App>();
+    let view = {
+        let mut companion = lock(&state.companion);
+        companion.set_chat_activity(Some("typing"));
+        companion.avatar_view()
+    };
+    let _ = app.emit_to(AVATAR, "avatar-state", &view);
+}
+
 pub fn submit_companion_analysis(
     app: &AppHandle,
     result: AnalysisResult,
@@ -953,11 +1144,12 @@ pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversati
     let state = app.state::<App>();
     let (enabled, scene) = {
         let c = lock(&state.companion);
-        (c.is_enabled(), c.active_scene())
+        (c.is_active(), c.active_scene())
     };
     if !enabled {
         return;
     }
+    lock(&state.companion).set_chat_activity(None);
     let panel_visible = app
         .get_webview_window(PANEL)
         .and_then(|p| p.is_visible().ok())
@@ -1007,6 +1199,13 @@ impl MonitorInfo {
             && y < self.full_rect.y + self.full_rect.height
     }
 
+    fn contains_rect(&self, rect: ScreenRect) -> bool {
+        rect.x >= self.full_rect.x
+            && rect.y >= self.full_rect.y
+            && rect.x + rect.width <= self.full_rect.x + self.full_rect.width
+            && rect.y + rect.height <= self.full_rect.y + self.full_rect.height
+    }
+
     fn contains_physical_point(&self, px: f64, py: f64) -> bool {
         px >= self.phys_rect.x
             && px < self.phys_rect.x + self.phys_rect.width
@@ -1049,6 +1248,62 @@ fn get_available_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
         .collect()
 }
 
+/// The Tauri monitor for a driver display, matched by the driver's per-display logical bounds.
+/// A global logical point cannot do this on a mixed-DPI desktop: each monitor's origin is divided
+/// by its own scale, so a high-DPI display beside a low-DPI one overlaps the latter's rect.
+fn monitor_for_display(
+    driver: &dyn OsDriver,
+    monitors: &[MonitorInfo],
+    display: DisplayId,
+) -> Option<usize> {
+    let bounds = driver.display_bounds(display).ok()?;
+    monitor_for_bounds(
+        monitors,
+        ScreenRect {
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+        },
+    )
+}
+
+/// The monitor whose logical rect matches a driver display's bounds.
+fn monitor_for_bounds(monitors: &[MonitorInfo], bounds: ScreenRect) -> Option<usize> {
+    monitors.iter().position(|m| {
+        (m.full_rect.x - bounds.x).abs() < 1.0
+            && (m.full_rect.y - bounds.y).abs() < 1.0
+            && (m.full_rect.width - bounds.width).abs() < 1.0
+            && (m.full_rect.height - bounds.height).abs() < 1.0
+    })
+}
+
+/// The monitor showing `rect`: the current monitor matching where it was placed when that still
+/// holds it, otherwise the first monitor whose (possibly overlapping) logical rect contains its
+/// center. Returns `None` when no connected monitor holds the rect, so callers can fall back to
+/// the cursor's display. The snapshots in `monitors` win, so a cached placement from a display
+/// that was unplugged or rescaled cannot be used.
+fn monitor_holding(
+    monitors: &[MonitorInfo],
+    placed_on: Option<MonitorInfo>,
+    rect: ScreenRect,
+) -> Option<MonitorInfo> {
+    if let Some(m) = placed_on
+        .and_then(|p| {
+            monitors
+                .iter()
+                .find(|m| same_physical_monitor(m, &p))
+                .copied()
+        })
+        .filter(|m| m.contains_rect(rect))
+    {
+        return Some(m);
+    }
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    monitors.iter().find(|m| m.contains_point(cx, cy)).copied()
+}
+
 /// Resolves the cursor position in global logical coordinates and the matched monitor index.
 /// Uses `driver.display_bounds` when available and falls back to Tauri's physical
 /// `app.cursor_position()` matched against each monitor's non-overlapping physical bounds
@@ -1062,7 +1317,7 @@ fn global_cursor_and_monitor(
         && let Ok(b) = driver.display_bounds(c.display)
     {
         let pt = (b.x + c.x * b.width, b.y + c.y * b.height);
-        let idx = monitors.iter().position(|m| m.contains_point(pt.0, pt.1));
+        let idx = monitor_for_display(driver, monitors, c.display);
         return Some((pt, idx, false));
     }
     let pos = app.cursor_position().ok()?;
@@ -1153,6 +1408,16 @@ fn start_companion_loop(app: AppHandle) {
         let mut last_interactive: Option<bool> = None;
         let mut last_active_monitor: Option<MonitorInfo> = None;
         let mut last_used_physical = false;
+        let mut frame_monitor: Option<MonitorInfo> = None;
+        // The current walk leg in physical pixels plus the global logical endpoints it maps:
+        // interpolating there keeps a cross-display walk continuous on mixed-DPI desktops.
+        let mut walk_leg: Option<WalkLeg> = None;
+        // The motion controller's own last frame position. A rebuilt leg projects from this
+        // point, so the first frame after a retarget maps to `WalkLeg::start` (the drawn spot)
+        // instead of snapping to one end of the new leg.
+        let mut frame_pos: Option<(f64, f64)> = None;
+        let mut last_target: Option<(f64, f64)> = None;
+        let mut chatbox_was_open = false;
 
         loop {
             let gliding = motion.is_gliding();
@@ -1166,16 +1431,52 @@ fn start_companion_loop(app: AppHandle) {
             last_frame_ms = now;
 
             let state = app.state::<App>();
-            if !lock(&state.companion).is_enabled() {
+            let (active, chatbox_open) = {
+                let companion = lock(&state.companion);
+                (companion.is_active(), companion.is_chatbox_open())
+            };
+            if !active {
                 motion.reset();
+                chatbox_was_open = false;
                 last_emitted_view = None;
                 last_interactive = None;
                 continue;
             }
-
             let monitors = get_available_monitors(&app);
             let cursor_info = global_cursor_and_monitor(&app, state.driver.as_ref(), &monitors);
             let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
+
+            // With the chatbox open the cat settles where it is *drawn*, not at the walk target the
+            // engine had already chosen: an in-flight leg stops here instead of carrying the cat
+            // (and the card) to the stale destination.
+            if chatbox_open && !chatbox_was_open {
+                // Settle at the position the window is actually drawn at: every motion frame
+                // records it (mapped back from physical pixels on Windows), and a hidden cat's
+                // spot is the one the chatbox was anchored to.
+                let displayed = *lock(&state.displayed_avatar);
+                lock(&state.companion).place_avatar_at(displayed);
+                motion.settle_at((displayed.x, displayed.y));
+                *lock(&state.displayed_avatar) = displayed;
+                let monitor =
+                    monitor_holding(&monitors, *lock(&state.displayed_monitor), displayed);
+                *lock(&state.displayed_monitor) = monitor;
+                // Nothing will glide a hidden window here: the settle above makes the next target
+                // change a no-op, so show and place the cat now or it appears where its hidden
+                // window was left while the chatbox sits at the settled spot.
+                if let Ok(avatar) = avatar_window(&app) {
+                    set_companion_window_pos(
+                        &avatar,
+                        displayed.x,
+                        displayed.y,
+                        monitor.as_ref(),
+                        cursor_info.is_some_and(|(_, _, phys)| phys),
+                    );
+                    let _ = avatar.show();
+                }
+                current_avatar_rect = displayed;
+                frame_monitor = monitor;
+            }
+            chatbox_was_open = chatbox_open;
 
             // Poll OS window geometry every ~240ms when stationary (or every ~420ms while actively
             // gliding so expensive window-list queries do not stutter a mid-stride walk/run).
@@ -1193,6 +1494,7 @@ fn start_companion_loop(app: AppHandle) {
                 let mut z_windows = Vec::new();
                 let mut focused_app = None;
                 let mut focused_win_info: Option<(String, ScreenRect)> = None;
+                let mut focused_monitor_idx: Option<usize> = None;
 
                 for w in &raw_windows {
                     let Ok(bounds) = state.driver.display_bounds(w.display) else {
@@ -1212,6 +1514,7 @@ fn start_companion_loop(app: AppHandle) {
                     if w.focused && focused_app.is_none() {
                         focused_app = Some(app_id.clone());
                         focused_win_info = Some((app_id.clone(), global_win_rect));
+                        focused_monitor_idx = monitor_for_bounds(&monitors, disp_rect);
                     }
                     z_windows.push(WindowFrame {
                         rect: global_win_rect,
@@ -1231,22 +1534,29 @@ fn start_companion_loop(app: AppHandle) {
                     focused_app = fg.id.or(fg.name);
                 }
 
-                // Determine active monitor:
-                // Prefer the monitor containing the focused window; if none, the monitor containing
-                // the cursor; else the primary monitor.
-                let active_monitor = if let Some((_, r)) = focused_win_info {
-                    let cx = r.x + r.width * 0.5;
-                    let cy = r.y + r.height * 0.5;
-                    monitors
-                        .iter()
-                        .find(|m| m.contains_point(cx, cy))
-                        .copied()
-                        .or_else(|| cursor_mon_idx.and_then(|i| monitors.get(i).copied()))
-                        .unwrap_or(monitors[0])
-                } else if let Some(m) = cursor_mon_idx.and_then(|i| monitors.get(i).copied()) {
-                    m
+                // Determine active monitor: the focused window's own display (resolved from the
+                // driver's display, since mixed-DPI logical rects can overlap); else the monitor
+                // containing its center; else the cursor's; else the primary monitor.
+                let active_monitor = focused_monitor_idx
+                    .and_then(|i| monitors.get(i).copied())
+                    .or_else(|| {
+                        focused_win_info.and_then(|(_, r)| {
+                            let cx = r.x + r.width * 0.5;
+                            let cy = r.y + r.height * 0.5;
+                            monitors.iter().find(|m| m.contains_point(cx, cy)).copied()
+                        })
+                    })
+                    .or_else(|| cursor_mon_idx.and_then(|i| monitors.get(i).copied()))
+                    .unwrap_or(monitors[0]);
+                // With the chatbox open the cat is frozen where it settled: use the display the
+                // cat is shown on, not the focused window's, or clamping and placement would
+                // carry the cat and its input surface to another monitor.
+                let active_monitor = if chatbox_open {
+                    let displayed = *lock(&state.displayed_avatar);
+                    monitor_holding(&monitors, *lock(&state.displayed_monitor), displayed)
+                        .unwrap_or(active_monitor)
                 } else {
-                    monitors[0]
+                    active_monitor
                 };
 
                 let step = lock(&state.companion).tick(
@@ -1263,7 +1573,37 @@ fn start_companion_loop(app: AppHandle) {
                 last_active_monitor = Some(active_monitor);
                 last_used_physical = used_physical;
                 let next_target = (step.avatar_rect.x, step.avatar_rect.y);
+                let same_target = last_target
+                    .is_some_and(|(x, y)| (x - next_target.0).hypot(y - next_target.1) <= 0.5);
+                let drawn = *lock(&state.displayed_avatar);
                 let initial = motion.set_target(next_target, step.avatar_view.dock);
+                if initial {
+                    let phys = physical_point(&active_monitor, next_target.0, next_target.1);
+                    walk_leg = Some(WalkLeg {
+                        start: phys,
+                        end: phys,
+                        from: next_target,
+                        to: next_target,
+                    });
+                    frame_pos = Some(next_target);
+                } else if !same_target {
+                    // A new leg: interpolate from where the cat is drawn, on the display it is
+                    // drawn on, to the new destination on the active display. Its parameter
+                    // space starts at the controller's own last frame position, so the first
+                    // frame after the retarget projects to `start` rather than outside the leg.
+                    let from_monitor = frame_monitor
+                        .or_else(|| {
+                            monitor_holding(&monitors, *lock(&state.displayed_monitor), drawn)
+                        })
+                        .unwrap_or(active_monitor);
+                    walk_leg = Some(WalkLeg {
+                        start: physical_point(&from_monitor, drawn.x, drawn.y),
+                        end: physical_point(&active_monitor, next_target.0, next_target.1),
+                        from: frame_pos.unwrap_or(next_target),
+                        to: next_target,
+                    });
+                }
+                last_target = Some(next_target);
                 apply_companion_step(
                     &app,
                     &step,
@@ -1272,25 +1612,93 @@ fn start_companion_loop(app: AppHandle) {
                     Some(&active_monitor),
                     used_physical,
                 );
+                if initial {
+                    *lock(&state.displayed_avatar) = step.avatar_rect;
+                    *lock(&state.displayed_monitor) = Some(active_monitor);
+                    frame_monitor = Some(active_monitor);
+                }
                 last_interactive = Some(
                     cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect)),
                 );
                 last_emitted_view = Some(step.avatar_view);
+                // A tick can jump the frozen cat (display change, summon); keep the panel attached.
+                reanchor_chatbox(&app, false);
             }
 
             if let Some(frame) = motion.step(dt_ms) {
-                current_avatar_rect.x = frame.pos.0;
-                current_avatar_rect.y = frame.pos.1;
+                frame_pos = Some(frame.pos);
+                let mut drawn = frame.pos;
+                let mut moved = false;
                 if frame.moved
                     && let Ok(avatar) = avatar_window(&app)
                 {
-                    set_companion_window_pos(
-                        &avatar,
-                        frame.pos.0,
-                        frame.pos.1,
-                        last_active_monitor.as_ref(),
-                        last_used_physical,
-                    );
+                    // A logical walk crosses a mixed-DPI desktop through a space whose monitors
+                    // each use their own origin and scale, so converting each frame with the
+                    // display it happens to be over teleports at the boundary. On Windows, where
+                    // the explicit physical mapping is authoritative, interpolate the whole leg
+                    // in physical pixels instead: the motion stays continuous across displays.
+                    let monitor = if cfg!(windows) {
+                        let leg = walk_leg.unwrap_or_else(|| {
+                            let p = frame_monitor
+                                .or(last_active_monitor)
+                                .map(|m| physical_point(&m, frame.pos.0, frame.pos.1))
+                                .unwrap_or(frame.pos);
+                            WalkLeg {
+                                start: p,
+                                end: p,
+                                from: frame.pos,
+                                to: frame.pos,
+                            }
+                        });
+                        let (px, py) = leg.physical_at(frame.pos);
+                        let _ = avatar.set_position(PhysicalPosition::new(
+                            px.round() as i32,
+                            py.round() as i32,
+                        ));
+                        // Physical rects do not overlap, so this is the display the cat is on.
+                        // Map the drawn physical point back to that display's logical space:
+                        // hit-testing and the chatbox anchor must follow where it is drawn, not
+                        // the motion controller's destination-space frame point.
+                        let monitor = monitors
+                            .iter()
+                            .find(|m| m.contains_physical_point(px, py))
+                            .copied()
+                            .or(last_active_monitor);
+                        if let Some(m) = monitor {
+                            drawn = logical_point(&m, px, py);
+                        }
+                        monitor
+                    } else {
+                        let cx = frame.pos.0 + AVATAR_SIZE.0 * 0.5;
+                        let cy = frame.pos.1 + AVATAR_SIZE.1 * 0.5;
+                        let monitor = frame_monitor
+                            .filter(|m| m.contains_point(cx, cy))
+                            .or_else(|| monitors.iter().find(|m| m.contains_point(cx, cy)).copied())
+                            .or(last_active_monitor);
+                        set_companion_window_pos(
+                            &avatar,
+                            frame.pos.0,
+                            frame.pos.1,
+                            monitor.as_ref(),
+                            last_used_physical,
+                        );
+                        monitor
+                    };
+                    frame_monitor = monitor;
+                    *lock(&state.displayed_monitor) = monitor;
+                    moved = true;
+                }
+                current_avatar_rect.x = drawn.0;
+                current_avatar_rect.y = drawn.1;
+                *lock(&state.displayed_avatar) = ScreenRect {
+                    x: drawn.0,
+                    y: drawn.1,
+                    width: AVATAR_SIZE.0,
+                    height: AVATAR_SIZE.1,
+                };
+                if moved {
+                    // The chatbox is attached to the cat: follow the drawn position.
+                    reanchor_chatbox(&app, false);
                 }
                 let updated_view = lock(&state.companion).sync_live_motion(
                     now,
@@ -1322,50 +1730,22 @@ pub fn hide_panel(app: &AppHandle) {
     state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
-    lock(&state.companion).dismiss_chatbox();
+    let summoned = *lock(&state.chatbox_summoned);
+    *lock(&state.chatbox_side) = None;
+    *lock(&state.chatbox_summoned) = false;
+    {
+        let mut companion = lock(&state.companion);
+        companion.set_chatbox(None);
+        if summoned {
+            // The cat was only on screen for this chatbox; restore the user's hidden setting.
+            companion.set_summoned(false);
+        }
+        companion.dismiss_chatbox();
+    }
     if let Some(panel) = app.get_webview_window(PANEL) {
         let _ = panel.hide();
     }
-}
-
-/// Puts the panel below and right of the cursor, kept inside the monitor's work area.
-fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
-    let state = app.state::<App>();
-    let monitors = get_available_monitors(app);
-    let Some(((cursor_x, cursor_y), mon_idx, used_physical)) =
-        global_cursor_and_monitor(app, state.driver.as_ref(), &monitors)
-    else {
-        let _ = panel.center();
-        return;
-    };
-    let monitor = mon_idx
-        .and_then(|i| monitors.get(i))
-        .or_else(|| monitors.first());
-    let Some(monitor) = monitor else {
-        let _ = panel.center();
-        return;
-    };
-    let area = monitor.work_rect;
-    let scale = panel.scale_factor().unwrap_or(monitor.scale).max(1.0);
-    let (panel_w, panel_h) = match panel.outer_size() {
-        Ok(sz) => (
-            (f64::from(sz.width) / scale).max(PANEL_WIDTH),
-            (f64::from(sz.height) / scale).max(60.0),
-        ),
-        Err(_) => (PANEL_WIDTH, 120.0),
-    };
-    let (margin, offset) = (8.0, 16.0);
-    let right = (area.x + area.width - panel_w - margin).max(area.x + margin);
-    let bottom = (area.y + area.height - panel_h - margin).max(area.y + margin);
-    let x = (cursor_x + offset).min(right).max(area.x + margin);
-    let y = (cursor_y + offset).min(bottom).max(area.y + margin);
-    if used_physical {
-        let px = (monitor.phys_rect.x + (x - monitor.full_rect.x) * monitor.scale).round() as i32;
-        let py = (monitor.phys_rect.y + (y - monitor.full_rect.y) * monitor.scale).round() as i32;
-        let _ = panel.set_position(PhysicalPosition::new(px, py));
-    } else {
-        let _ = panel.set_position(LogicalPosition::new(x, y));
-    }
+    sync_companion_overlays(app);
 }
 
 /// Shows Settings, building the window if needed. False when it could not be built.
@@ -1537,6 +1917,8 @@ fn main() {
             let settings = Settings::load(&settings_path);
             let first_launch = settings.agent.is_none();
             let companion_enabled = settings.companion_enabled;
+            let companion = CompanionCoordinator::new(companion_enabled);
+            let displayed_avatar = companion.avatar_rect();
             app.manage(App {
                 driver,
                 settings_path,
@@ -1562,7 +1944,13 @@ fn main() {
                 ask_item: OnceLock::new(),
                 record_item: OnceLock::new(),
                 companion_item: OnceLock::new(),
-                companion: Mutex::new(CompanionCoordinator::new(companion_enabled)),
+                companion: Mutex::new(companion),
+                chatbox_side: Mutex::new(None),
+                chatbox_size: Mutex::new((PANEL_WIDTH, PANEL_COMPACT_HEIGHT)),
+                chatbox_summoned: Mutex::new(false),
+                displayed_avatar: Mutex::new(displayed_avatar),
+                displayed_monitor: Mutex::new(None),
+                chatbox_anchor: Mutex::new(None),
             });
 
             let handle = app.handle();
@@ -1633,16 +2021,143 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::inside_rect;
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn monitor(full: ScreenRect, phys: ScreenRect, scale: f64) -> MonitorInfo {
+        MonitorInfo {
+            full_rect: full,
+            work_rect: full,
+            phys_rect: phys,
+            scale,
+        }
+    }
 
     #[test]
-    fn window_rect_holds_the_cursor_only_inside() {
-        let origin = (-100, 50);
-        let size = (460, 120);
-        assert!(inside_rect((-100.0, 50.0), origin, size));
-        assert!(inside_rect((359.9, 169.9), origin, size));
-        assert!(!inside_rect((-100.1, 50.0), origin, size));
-        assert!(!inside_rect((-100.0, 170.0), origin, size));
+    fn mixed_dpi_logical_rects_are_disambiguated_by_display_and_placement() {
+        // A 1920-wide display at 100% and a 4K display at 150% to its right: the second's
+        // logical rect starts at 1920 / 1.5 = 1280, overlapping the first's 1280..1920.
+        let primary = monitor(
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            1.0,
+        );
+        let hidpi = monitor(
+            rect(1280.0, 0.0, 2560.0, 1440.0),
+            rect(1920.0, 0.0, 3840.0, 2160.0),
+            1.5,
+        );
+        let monitors = [primary, hidpi];
+
+        // The driver's per-display bounds identify each display even where points overlap.
+        assert_eq!(monitor_for_bounds(&monitors, primary.full_rect), Some(0));
+        assert_eq!(monitor_for_bounds(&monitors, hidpi.full_rect), Some(1));
+
+        // A point in the overlap is ambiguous; the monitor the cat was placed on wins.
+        let cat = rect(1400.0, 200.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        assert_eq!(
+            monitor_holding(&monitors, Some(hidpi), cat).map(|m| m.scale),
+            Some(1.5)
+        );
+        assert_eq!(
+            monitor_holding(&monitors, None, cat).map(|m| m.scale),
+            Some(1.0)
+        );
+
+        // A cat that left the monitor it was placed on falls back to its new position.
+        let moved = rect(100.0, 100.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        assert_eq!(
+            monitor_holding(&monitors, Some(hidpi), moved).map(|m| m.scale),
+            Some(1.0)
+        );
+
+        // A placement cached from a display that is no longer connected is not trusted, and a
+        // spot on no connected display reports nothing so the caller can use the cursor's.
+        let unplugged = monitor(
+            rect(5000.0, 0.0, 1920.0, 1080.0),
+            rect(7000.0, 0.0, 1920.0, 1080.0),
+            1.0,
+        );
+        let on_hidpi = rect(1400.0, 200.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        assert_eq!(
+            monitor_holding(&monitors, Some(unplugged), on_hidpi).map(|m| m.scale),
+            Some(1.0)
+        );
+        let nowhere = rect(-500.0, -500.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        assert!(monitor_holding(&monitors, Some(unplugged), nowhere).is_none());
+    }
+
+    #[test]
+    fn a_walk_crossing_mixed_dpi_moves_continuously_in_physical_pixels() {
+        // The same 100% + 150% pair as above: the second display's logical rect starts at 1280.
+        let primary = monitor(
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            1.0,
+        );
+        let hidpi = monitor(
+            rect(1280.0, 0.0, 2560.0, 1440.0),
+            rect(1920.0, 0.0, 3840.0, 2160.0),
+            1.5,
+        );
+        // From a logical point on the primary (physical 1800) into the overlap on the 4K display
+        // (logical 1600 -> physical 1920 + (1600 - 1280) * 1.5 = 2400).
+        let from = (1800.0, 500.0);
+        let to = (1600.0, 500.0);
+        let leg = WalkLeg {
+            start: physical_point(&primary, from.0, from.1),
+            end: physical_point(&hidpi, to.0, to.1),
+            from,
+            to,
+        };
+        assert_eq!(leg.start, (1800.0, 500.0));
+        assert_eq!(leg.end, (2400.0, 750.0));
+
+        // Sampling the 4K display with its own mapping at the boundary would jump from 1920 back
+        // inside the primary; interpolating the leg never moves backwards.
+        let mut previous = leg.physical_at(from).0;
+        for step in 1..=20 {
+            let t = f64::from(step) / 20.0;
+            let pos = (from.0 + (to.0 - from.0) * t, from.1);
+            let x = leg.physical_at(pos).0;
+            assert!(
+                x >= previous && x - previous <= 40.0,
+                "physical x jumped from {previous} to {x} at step {step}"
+            );
+            previous = x;
+        }
+        assert_eq!(leg.physical_at(to), (2400.0, 750.0));
+        // The drawn physical point maps back to the display's logical space, so hit-testing and
+        // the chatbox anchor follow the drawn cat rather than the motion frame's raw point.
+        assert_eq!(logical_point(&hidpi, 2400.0, 750.0), to);
+
+        // A leg rebuilt mid-crossing starts its parameter space at the controller's last frame
+        // position (1700) while its physical start is the drawn spot (logical 1400 on the 4K
+        // display). Its first frame must continue from `start`, not snap to an end.
+        let drawn = (1400.0, 500.0);
+        let rebuilt = WalkLeg {
+            start: physical_point(&hidpi, drawn.0, drawn.1),
+            end: physical_point(&primary, 1600.0, 500.0),
+            from: (1700.0, 500.0),
+            to: (1600.0, 500.0),
+        };
+        assert_eq!(
+            rebuilt.physical_at((1700.0, 500.0)),
+            physical_point(&hidpi, drawn.0, drawn.1)
+        );
+        let first = rebuilt.physical_at((1690.0, 500.0));
+        assert!(
+            (first.0 - rebuilt.start.0).abs() > 0.0 && (first.0 - rebuilt.start.0).abs() < 60.0,
+            "the first frame should continue from the drawn point, got {first:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]

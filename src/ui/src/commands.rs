@@ -35,6 +35,26 @@ pub fn abort_task(state: &App) {
     }
 }
 
+/// Clears the cat's conversation animation when the submit task ends, whatever the outcome. A
+/// failed provider call, a stopped hunt, a policy revocation or an aborted task never reach
+/// `notify_companion_turn_finished`; without this the frozen chatbox keeps the cat in `typing`.
+struct ChatActivityGuard {
+    handle: AppHandle,
+}
+
+impl Drop for ChatActivityGuard {
+    fn drop(&mut self) {
+        let state = self.handle.state::<App>();
+        // A newer submit sets `busy` before aborting this one, so only an idle session clears.
+        // Hold the session lock across the check and the clear: `begin` cannot slip in between
+        // them, and a newer run sets `typing` only after `begin`, so it can never be cleared here.
+        let session = lock(&state.session);
+        if !session.is_busy() {
+            lock(&state.companion).set_chat_activity(None);
+        }
+    }
+}
+
 /// Debug builds under `TWEAKIE_SMOKE_QUESTION`: log the panel state once an answer ends.
 fn log_smoke(state: &App) {
     if cfg!(debug_assertions) && std::env::var_os("TWEAKIE_SMOKE_QUESTION").is_some() {
@@ -87,6 +107,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         lock(&state.session).attach_tail(run, tail);
     }
     emit_panel(&app);
+    crate::notify_companion_thinking(&app);
 
     let recording = state.recorder.is_recording();
     let supports_images = provider.supports_images();
@@ -100,6 +121,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let state = handle.state::<App>();
+        let _chat_activity = ChatActivityGuard {
+            handle: handle.clone(),
+        };
         // The hunt reads the packet captured before any Tweakie UI appeared, never the screen
         // again (invariant 6), so it runs on a blocking worker beside the grace (#4). The copies
         // happen here, off the command thread: the packet and clip carry screen frames.
@@ -287,6 +311,9 @@ pub fn cancel(app: AppHandle, state: State<'_, App>) {
     state.cancel_tails();
     abort_task(&state);
     lock(&state.session).cancel();
+    // The aborted task's guard may observe `busy` before `cancel` clears it, so stop the typing
+    // animation here as well.
+    lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
 }
 
@@ -305,6 +332,8 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     // So do its handles: the new conversation's items start a new cache session (#4, slice E).
     state.evidence_cache.clear();
     lock(&state.session).new_conversation();
+    // The cat stops showing the previous answer's activity with the conversation that produced it.
+    lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
 }
 
@@ -385,6 +414,7 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     } else {
         lock(&state.session).resume_read_only(past);
     }
+    lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
     Ok(())
 }
@@ -396,9 +426,17 @@ pub fn clear_history(state: State<'_, App>) -> Result<(), String> {
 
 /// The panel sizes itself to its content.
 #[tauri::command]
-pub fn resize_panel(app: AppHandle, height: f64) {
+pub fn resize_panel(app: AppHandle, state: State<'_, App>, height: f64) {
+    let height = height.clamp(60.0, 640.0);
+    let previous = lock(&state.chatbox_size).1;
+    *lock(&state.chatbox_size) = (PANEL_WIDTH, height);
     if let Some(panel) = app.get_webview_window(PANEL) {
-        let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, height.clamp(60.0, 640.0)));
+        let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, height));
+    }
+    // A taller chatbox grows away from the cat, so its anchor corner moved. The panel re-measures
+    // on every streamed render; only an actual height change needs the forced re-anchor.
+    if (previous - height).abs() >= 0.5 {
+        crate::reanchor_chatbox(&app, true);
     }
 }
 

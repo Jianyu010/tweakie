@@ -1,6 +1,6 @@
 # Desktop Companion UI Shell & Model-Free Multi-Window Attention Runtime
 
-- Status: Implemented (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198))
+- Status: Implemented (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198); cat-anchored chatbox and Windows geometry in [#280](https://github.com/Jianyu010/tweakie/issues/280))
 - Date: 2026-11-11
 - Plan: [2026-11-11-desktop-companion-ui-shell.md](../plans/2026-11-11-desktop-companion-ui-shell.md)
 - Related: [2026-10-22-layered-architecture.md](2026-10-22-layered-architecture.md), [invariants-and-privacy.md](../protocols/invariants-and-privacy.md)
@@ -216,7 +216,7 @@ All windows with $\text{AttentionScore}(w, t) \ge \theta$ form the active **`Att
 | `avatar` | `72 × 72` | Persistent while `companion_enabled == true` | `false` on avatar body (`true` when hidden) | Non-activating (`focused(false)`) |
 | `bubble` | `280 × 120` | On-demand (`visible(false)` when idle; 0 GPU cost) | `false` while visible; `true` when hidden | Non-activating (`focused(false)`) |
 | `highlight` | Bounded to `target: ScreenRect` + margin | On-demand (`visible(false)` when idle; 0 GPU cost) | Always `true` (100% OS click-through) | Non-activating (`focused(false)`) |
-| `panel` | `460 × 120..640` | Raised on hotkey, tray, avatar click, or bubble expand | Normal interactive window | Takes focus on explicit raise |
+| `panel` | `460 × 120..640` (incl. 10 pt transparent margin) | Raised beside the cat on hotkey, tray, avatar click, or bubble expand; follows the cat while open | Normal interactive window | Takes focus on explicit raise |
 
 ### 4.2 Bubble Actions & Snooze Semantics
 
@@ -234,3 +234,55 @@ All windows with $\text{AttentionScore}(w, t) \ge \theta$ form the active **`Att
   default).
 - Both the system tray menu (`Show Desktop Companion`) and `settings.html` expose a synchronized
   toggle that immediately shows/hides the companion surfaces and starts/stops the mechanical tick.
+
+### 4.4 Cat-anchored chatbox (#280)
+
+The raised chatbox is the cat's conversation surface. It is anchored to the cat, not to the
+cursor, and the window has no drag region of its own.
+
+- **Placement and follow:** on open, the monitor holding the avatar's displayed position and the
+  first side with room (right, left, above, below) are chosen at a 10 pt gap; the first
+  conversation is sized compact for that choice, and the side is kept while it fits, so the panel
+  does not flip while the user types. The monitor the cat was placed on resolves mixed-DPI
+  overlap: each monitor's logical rect is divided by its own scale, so a point alone can fall in
+  two monitors, and the focused window's display id (not its center point) selects the active
+  monitor. The chatbox anchors to the
+  position the avatar window is actually showing, re-anchors at most about every 32 ms while the
+  cat glides (skipping unchanged positions) and immediately when `resize_panel` changes the
+  height. A side flip also turns the cat toward the new side. A speech tail points back at the
+  cat; the card uses the warm cream/brown palette, the mini cat face, and a short scale/fade-in
+  that `prefers-reduced-motion` disables.
+- **Settled cat:** while the chatbox is open, locomotion, cursor avoidance and re-docking are
+  frozen for the mechanical tick, and the cat faces the panel. A walk already in flight settles
+  at the drawn frame: the engine moves there and the motion leg is zeroed, so the panel cannot be
+  chased across the screen. Settling motion frames cannot overwrite the chatbox pose, and the
+  focused window's monitor does not clamp the settled cat, so focus on another display cannot
+  carry the cat and the open chatbox there.
+- **Summon semantics:** when the companion toggle is off, opening the chatbox temporarily shows
+  the cat (`summoned`, never persisted) and places its window at the anchored spot immediately,
+  even though the motion controller was reset; closing the chatbox hides it again. A snoozed cat
+  wakes. Summoning uses the monitor the cat is on, not the cursor's, so a hotkey on another
+  display does not teleport it. Turning the companion off while the chatbox is open closes the
+  chatbox.
+- **Conversation state:** the cat shows `typing` while an answer is pending and `nod` when it
+  arrives; every terminal path (success, failure, cancellation, a stopped hunt or a policy
+  revocation) ends the typing animation. Each raise from closed still starts a new conversation.
+  History and new-conversation stay in the chatbox; settings, companion and quit stay in the
+  tray; there is no right-click menu.
+
+The same behavior on Windows uses two driver methods that macOS already implemented:
+
+- `display_bounds`: monitor bounds from `GetMonitorInfoW` divided by the monitor's
+  `GetDpiForMonitor` scale, i.e. the global logical points Tauri window positions use, including
+  mixed-DPI setups. Because those per-monitor logical rects can overlap, a display is identified
+  by its driver bounds or physical rect, never by a bare point, and a walk that crosses displays
+  is interpolated in physical pixels so its scale cannot change mid-leg, and a leg rebuilt
+  mid-walk continues from the drawn point; the drawn physical point
+  is mapped back to that display's logical space for hit-testing, the chatbox anchor and the
+  settle-at-drawn-frame path. A placement cached from a display that is no longer connected (or
+  whose scale changed) is ignored, and a cat spot on no connected display falls back to the
+  cursor's display.
+- `visible_windows`: `EnumWindows` in Z-order with visible, non-minimized, non-tool and
+  non-cloaked windows only; the desktop/shell windows are skipped, UWP windows resolve through
+  their frame host, DWM extended frame bounds exclude the invisible resize border, and
+  `CapturePolicy` redacts `app`/`title` while keeping geometry.

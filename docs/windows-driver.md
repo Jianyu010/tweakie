@@ -125,6 +125,19 @@ to start from.
      machine configured only that way yields a `DriverError`, not an empty proxy, so a PAC-managed
      network is not mistaken for one that needs none. The app passes the result to the Claude Code
      CLI as `HTTPS_PROXY` when its environment has none.
+5. **Companion geometry** (#280) — **done**:
+   - `display_bounds`: **done** — the full monitor rect from `GetMonitorInfoW` divided by the
+     monitor's `GetDpiForMonitor` effective scale, so callers get the global logical points
+     Tauri's window positions use (mixed-DPI setups included). A failed DPI query keeps the
+     96-DPI reading.
+   - `visible_windows`: **done** — `EnumWindows` in front-to-back Z-order; visible, non-minimized
+     windows without `WS_EX_TOOLWINDOW` only; the desktop and shell windows (`Progman`, `WorkerW`,
+     the taskbars and the overflow window) are skipped; DWM-cloaked windows are skipped; UWP
+     windows resolve to the hosted app like `focused_app`; bounds come from DWM's extended frame
+     bounds (falling back to `GetWindowRect`), normalized to fractions of the window's monitor;
+     the foreground app's front window is marked `focused`; and the `CapturePolicy` redacts
+     `app`/`title` while keeping the geometry and `window_id`, so an unallowed window still
+     occludes. Tweakie's own windows are never listed.
 
 ## UI Automation
 

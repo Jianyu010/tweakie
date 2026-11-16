@@ -29,10 +29,10 @@ mod uia;
 use std::sync::Arc;
 
 use driver::{
-    CapturePolicy, CursorPosition, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
-    InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform,
-    ProcessIdentity, Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest,
-    WatchId, WindowId,
+    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback,
+    HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus,
+    Platform, ProcessIdentity, Rect, Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode,
+    UiTreeRequest, VisibleWindow, WatchId, WindowId,
 };
 
 #[derive(Debug)]
@@ -154,6 +154,18 @@ impl OsDriver for WindowsDriver {
 
     fn displays(&self) -> Result<Vec<driver::DisplayId>> {
         screen::displays()
+    }
+
+    // The monitor's full rect in physical pixels divided by its per-monitor DPI scale, so callers
+    // and Tauri's logical window positions share one coordinate space (including mixed DPI).
+    fn display_bounds(&self, display: DisplayId) -> Result<Rect> {
+        screen::display_bounds(display)
+    }
+
+    // EnumWindows in Z-order with the desktop/shell/tool/cloaked/minimized windows filtered out,
+    // DWM extended frame bounds, and CapturePolicy redaction of app/title.
+    fn visible_windows(&self) -> Result<Vec<VisibleWindow>> {
+        screen::visible_windows(&self.policy)
     }
 
     // UIA from the foreground window's element (ElementFromHandle), then the ControlView's direct
