@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use common::Cancel;
 use contracts::{Budget, Confidence, Issue, IssueKind, SideEffect, Tier, ToolManifest};
+use encoding_rs::WINDOWS_1252;
 
 use crate::cdp::{MediaElement, MediaState, TextTrack};
 use crate::fetchers::{HttpFetcher, WebFetcher, decode_body, is_public_http_url, read_text_file};
@@ -222,7 +223,7 @@ impl VideoReader {
                     channel: "sidecar",
                     from_track: false,
                     local: true,
-                    text: decode_body(&body, None),
+                    text: decode_captions(&body),
                     truncated,
                 })
             }
@@ -259,7 +260,7 @@ impl VideoReader {
                         channel: "track",
                         from_track: true,
                         local: true,
-                        text: decode_body(&body, None),
+                        text: decode_captions(&body),
                         truncated,
                     });
                 }
@@ -1446,6 +1447,16 @@ fn lexical_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Local caption decoding: UTF-8, then Windows-1252. This deliberately skips the web reader's
+/// `<meta charset>` prologue scan: a subtitle line that merely mentions `charset=` is content,
+/// not a declaration, and must not change how the rest of the file is decoded.
+fn decode_captions(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => WINDOWS_1252.decode(bytes).0.into_owned(),
+    }
+}
+
 fn cap_text(mut text: String, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text, false);
@@ -2173,6 +2184,20 @@ mod tests {
         let reader = reader_with_state(media_state(1.0, true, 4, file_url(&video)));
         let text = read(&reader, &context(Some(&video), None));
         assert!(text.contains("café"), "{text}");
+        let _ = std::fs::remove_file(&sidecar);
+    }
+
+    #[test]
+    fn a_local_caption_that_mentions_charset_is_still_decoded_as_utf8() {
+        let video = scratch_path("charset.mp4");
+        let sidecar = video.with_extension("vtt");
+        write(
+            &sidecar,
+            "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nheader talk: charset=gbk 中文\n",
+        );
+        let reader = reader_with_state(media_state(1.0, true, 4, file_url(&video)));
+        let text = read(&reader, &context(Some(&video), None));
+        assert!(text.contains("charset=gbk 中文"), "{text}");
         let _ = std::fs::remove_file(&sidecar);
     }
 

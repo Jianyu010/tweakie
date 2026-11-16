@@ -309,10 +309,17 @@ fn is_public_url(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
+    // A trailing root dot is the same destination (`localhost.` resolves like `localhost`), so
+    // strip every trailing dot before classifying the host. Otherwise `localhost.`,
+    // `127.0.0.1.` and `router.local.` would all look like ordinary public names.
+    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return is_public_ip(ip);
     }
-    let host = host.to_ascii_lowercase();
     !(host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
@@ -390,14 +397,18 @@ mod tests {
             "http://169.254.169.254/latest",
             "http://10.0.0.1/a.vtt",
             "http://localhost/a.vtt",
-            "http://router.local/a.vtt",
-            "http://intranet/a.vtt",
+            "http://localhost./a.vtt",
+            "http://localhost../a.vtt",
+            "http://127.0.0.1./a.vtt",
+            "http://router.local./a.vtt",
+            "http://intranet./a.vtt",
             "file:///tmp/a.vtt",
         ] {
             assert!(!is_public_http_url(private), "{private}");
         }
         for public in [
             "https://example.com/a.vtt",
+            "https://example.com./a.vtt",
             "http://example.com:8080/a.vtt?x=1",
         ] {
             assert!(is_public_http_url(public), "{public}");

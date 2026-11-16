@@ -15,11 +15,12 @@
   identity, not index), then sidecars next to a local video (`<stem>.vtt`/`.srt` and
   `<stem>.<language>.vtt`/`.srt`, one flat bounded listing). A page `file://` track is accepted
   only inside the local video's own directory; an `http(s)` track must be a public destination
-  (literal loopback/private/link-local/single-label hosts are refused before a request) and is one
-  anonymous GET with an 8-second timeout, the web reader's redirect policy, a 5 MiB fetch cap and
-  a 1 MiB caption cap. Local caption bytes are decoded as UTF-8 then Windows-1252, not lossy
-  UTF-8. `ts`/`mts` are not treated as video extensions because they also name TypeScript
-  sources. VTT/SRT parsing skips malformed and backwards cues, caps cue text, and
+  (literal loopback/private/link-local/single-label hosts and their trailing-root-dot forms are
+  refused before a request) and is one anonymous GET with an 8-second timeout, the web reader's
+  redirect policy, a 5 MiB fetch cap and a 1 MiB caption cap. Local caption bytes are decoded as
+  UTF-8 then Windows-1252, not lossy UTF-8 and without the HTML charset prologue scan (a cue that
+  mentions `charset=` is content, not a declaration). `ts`/`mts` are not treated as video
+  extensions because they also name TypeScript sources. VTT/SRT parsing skips malformed and backwards cues, caps cue text, and
   builds a ±30 s window in time order capped at 40 cues and 8 KiB; clipping is
   `content.truncated`. The block records caption source/channel/kind, cue and window counts, anchor
   and `anchor_source`, language and label. `position_alignment` is `same-source` for a CDP position
