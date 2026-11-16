@@ -36,7 +36,7 @@ use probe::api::{
     HighCost, MAX_MEDIA_CHUNK_BYTES, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort,
     MediaRead, ProbeDaemon, ProbeService, capture_readers_from, extract_context,
 };
-use protocols::api::{AccessibleTextReader, ReaderRegistry, WebPageReader};
+use protocols::api::{AccessibleTextReader, ReaderRegistry, VideoReader, WebPageReader};
 use recorder::api::Recorder;
 use rules::DebounceRules;
 
@@ -323,10 +323,14 @@ fn daemon(args: Vec<String>) -> ExitCode {
     // locator plus an issue. The PDF reader (#229) is implemented and exported, but a
     // provider-less instance is not registered yet: it would produce locator-only evidence and
     // replace the generic accessible-text fallback that still supplies the visible PDF text. It
-    // joins the registry when a CDP/WPS page provider lands (#227/#235). The generic reader stays
-    // last: it runs only when no specific reader produced evidence (#240).
+    // joins the registry when a CDP/WPS page provider lands (#227/#235). The video reader (#231)
+    // is registered without a CDP media-state or keyframe provider: a local sidecar and the
+    // Windows SMTC position still work, a browser position joins when a provider is attached,
+    // and no frame is extracted unless a caller enables it. The generic reader stays last: it
+    // runs only when no specific reader produced evidence (#240).
     let readers = ReaderRegistry::new(vec![
         Arc::new(WebPageReader::new()),
+        Arc::new(VideoReader::new()),
         Arc::new(AccessibleTextReader::new(driver.clone())),
     ]);
     let service = DaemonService {

@@ -118,7 +118,7 @@ impl WebFetcher for HttpFetcher {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let (body, truncated) = read_capped(response, cancel)?;
+        let (body, truncated) = read_capped(response, MAX_WEB_BYTES, cancel)?;
         Ok(FetchedPage {
             status,
             content_type,
@@ -128,9 +128,13 @@ impl WebFetcher for HttpFetcher {
     }
 }
 
-fn read_capped(source: impl Read, cancel: &Cancel) -> Result<(Vec<u8>, bool), Issue> {
+fn read_capped(
+    source: impl Read,
+    max_bytes: u64,
+    cancel: &Cancel,
+) -> Result<(Vec<u8>, bool), Issue> {
     let mut body = Vec::new();
-    let mut reader = source.take(MAX_WEB_BYTES + 1);
+    let mut reader = source.take(max_bytes + 1);
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         if cancel.is_cancelled() {
@@ -147,51 +151,60 @@ fn read_capped(source: impl Read, cancel: &Cancel) -> Result<(Vec<u8>, bool), Is
         }
         body.extend_from_slice(&chunk[..read]);
     }
-    let truncated = body.len() as u64 > MAX_WEB_BYTES;
-    body.truncate(MAX_WEB_BYTES as usize);
+    let truncated = body.len() as u64 > max_bytes;
+    body.truncate(max_bytes as usize);
     Ok((body, truncated))
 }
 
-/// A local HTML file, read with the same cap and cancellation contract as a fetch. Only a
-/// regular file is opened; a device, FIFO or symlink is an `Unsupported` issue.
-pub fn read_local(path: &Path, cancel: &Cancel) -> Result<FetchedPage, Issue> {
+/// Read a local regular file with the same type checks, non-blocking open and cancellation
+/// contract as [`read_local`], for a non-HTML bounded text file (a caption sidecar). `subject`
+/// names the file in an issue so a failure says what could not be read.
+pub(crate) fn read_text_file(
+    path: &Path,
+    max_bytes: u64,
+    subject: &str,
+    cancel: &Cancel,
+) -> Result<(Vec<u8>, bool), Issue> {
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         Issue::new(
             IssueKind::Failed,
-            format!("the HTML file could not be opened: {error}"),
+            format!("{subject} could not be opened: {error}"),
         )
     })?;
     if !metadata.file_type().is_file() {
         return Err(Issue::new(
             IssueKind::Unsupported,
-            "the HTML locator is not a regular file; it was not opened",
+            format!("{subject} is not a regular file; it was not opened"),
         ));
     }
     let file = open_local(path).map_err(|error| {
         Issue::new(
             IssueKind::Failed,
-            format!("the HTML file could not be opened: {error}"),
+            format!("{subject} could not be opened: {error}"),
         )
     })?;
-    // The path can change type between the metadata check and the open. The opened handle is
-    // checked again, so a FIFO or device swapped in is refused instead of being read unbounded.
     let held = file.metadata().map_err(|error| {
         Issue::new(
             IssueKind::Failed,
-            format!("the HTML file could not be inspected after opening: {error}"),
+            format!("{subject} could not be inspected after opening: {error}"),
         )
     })?;
     if !held.file_type().is_file() {
         return Err(Issue::new(
             IssueKind::Unsupported,
-            "the HTML locator changed while it was being opened, so it is not a regular file; \
-             it was not read",
+            format!("{subject} changed while it was being opened, so it is not a regular file"),
         ));
     }
-    let (body, truncated) = read_capped(file, cancel)?;
+    read_capped(file, max_bytes, cancel)
+}
+
+/// A local HTML file, read with the same cap and cancellation contract as a fetch. Only a
+/// regular file is opened; a device, FIFO or symlink is an `Unsupported` issue.
+pub fn read_local(path: &Path, cancel: &Cancel) -> Result<FetchedPage, Issue> {
+    let (body, truncated) = read_text_file(path, MAX_WEB_BYTES, "the HTML file", cancel)?;
     Ok(FetchedPage {
         status: 200,
         content_type: None,

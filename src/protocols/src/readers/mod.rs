@@ -6,7 +6,7 @@
 //! connector can explain what it can support before a reader exists for that combination.
 //! [`context`] is the read-only focused-app snapshot a reader may see, and [`registry`] composes
 //! the independent readers without introducing a second protocol tree. [`pdf`] is the first
-//! concrete reader (#229).
+//! concrete reader (#229); [`video`] adds the position/caption/keyframe reader (#231).
 
 mod accessible;
 mod capabilities;
@@ -16,6 +16,7 @@ mod pdf;
 mod registry;
 mod report;
 mod url;
+mod video;
 mod webpage;
 
 pub use accessible::{AccessibleTextReader, SCREEN_TEXT_TOOL};
@@ -36,6 +37,12 @@ pub use registry::{
 pub use report::{
     ContentOrigin, Freshness, LocatorKind, MAX_INLINE_CONTENT_CHARS, PositionAlignment,
     READER_BLOCK_SCHEMA, ReaderField, ReaderKind, ReaderLocator, ReaderReport, STALE_NOTE,
+};
+pub use video::{
+    CAPTION_WINDOW_CHARS, CAPTION_WINDOW_CUES, CAPTION_WINDOW_SECONDS, FfmpegKeyframes,
+    KEYFRAME_TIMEOUT, KeyframeProvider, MAX_CAPTION_CUES, MAX_CAPTION_FILE_BYTES,
+    MAX_KEYFRAME_BYTES, MediaSessionProvider, VIDEO_TOOL, VideoPositionSource, VideoReader,
+    VideoState, VideoStateProvider,
 };
 pub use webpage::{
     LivePageProvider, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL, WEBPAGE_VIEWPORT_CHARS,

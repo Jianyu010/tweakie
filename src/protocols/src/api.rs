@@ -15,14 +15,17 @@ pub use crate::media::{
     media_sessions_with_timeout,
 };
 pub use crate::readers::{
-    AccessMode, AccessibleTextReader, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest,
-    CapabilityView, ContentCapability, ContentOrigin, DIRTY_MARKERS, Freshness, LiveHandle,
-    LivePageProvider, LiveState, LocatorKind, MAX_INLINE_CONTENT_CHARS, MAX_PDF_BYTES,
-    ManifestPlatform, OpenerCapability, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES,
+    AccessMode, AccessibleTextReader, CAPABILITY_SCHEMA, CAPTION_WINDOW_CHARS, CAPTION_WINDOW_CUES,
+    CAPTION_WINDOW_SECONDS, CapabilityLevel, CapabilityManifest, CapabilityView, ContentCapability,
+    ContentOrigin, DIRTY_MARKERS, FfmpegKeyframes, Freshness, KEYFRAME_TIMEOUT, KeyframeProvider,
+    LiveHandle, LivePageProvider, LiveState, LocatorKind, MAX_CAPTION_CUES, MAX_CAPTION_FILE_BYTES,
+    MAX_INLINE_CONTENT_CHARS, MAX_KEYFRAME_BYTES, MAX_PDF_BYTES, ManifestPlatform,
+    MediaSessionProvider, OpenerCapability, PDF_OUTLINE_ENTRIES, PDF_PAGE_CHARS, PDF_SCAN_PAGES,
     PDF_TOOL, PageProvider, PdfReader, PlatformSupport, PositionAlignment, READER_BLOCK_SCHEMA,
     Reader, ReaderApp, ReaderAvailability, ReaderCapture, ReaderCatalogEntry, ReaderContext,
     ReaderFailure, ReaderField, ReaderKind, ReaderLocator, ReaderRegistry, ReaderReport,
-    SCREEN_TEXT_TOOL, STALE_NOTE, SupportStatus, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL,
+    SCREEN_TEXT_TOOL, STALE_NOTE, SupportStatus, VIDEO_TOOL, VideoPositionSource, VideoReader,
+    VideoState, VideoStateProvider, WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL,
     WEBPAGE_VIEWPORT_CHARS, WebPageReader, capability_manifest, dirty_marker, freshness_for,
     read_reader_context,
 };
