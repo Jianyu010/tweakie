@@ -12,12 +12,17 @@
   document: it sets `DocumentLiveState.url`, keeps `unsaved` false and renders a `url` locator,
   since there is no local path to read. An undefined Word page (`wdUndefined`) or a page beyond
   the reported page count is withheld with a note, and an Excel selection that is not a cell
-  range is noted without failing the sheet metadata. Among several open documents the adapter prefers
-  the one named by the focused window, then the active one, then the first, and records the
-  choice as a note; it inspects at most 64 documents. Reads run on a short-lived STA thread;
-  the caller's deadline (capped at 2 s) and cancellation bound the wait, a timed-out worker is
-  detached, and a per-app busy flag prevents a second worker for the same app until it finishes
-  without gating the other two, so a wedged Office cannot grow threads. COM failures, timeouts and cancellation become `Issue`s, never panics.
+  range is noted without failing the sheet metadata. When the provider finds the saved file
+  behind a window whose path the context did not carry, the reader switches to a normal bounded
+  file read; an extension it does not parse stays metadata-only and reports the real extension.
+  A URL source merges a live state only for the same URL or an identity-less state. Among
+  several open documents the adapter prefers the one named by the focused window, then the
+  active one, then the first, and records the choice as a note; it inspects at most 64
+  documents. Reads run on a short-lived STA thread; the caller's deadline (capped at 2 s) and
+  cancellation bound the wait, a timed-out worker is detached, and a per-app busy flag prevents
+  a second worker for the same app until it finishes without gating the other two, so a wedged
+  Office cannot grow threads. COM failures, timeouts and cancellation become `Issue`s, never
+  panics.
   macOS Office returns `Unsupported` pending a separate AppleScript/accessibility adapter; the
   WPS and Notepad adapters remain #235–#236. `DocumentPositionProvider` now lives in
   `readers::position` so an adapter implements it without importing the document-family reader,

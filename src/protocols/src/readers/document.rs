@@ -171,6 +171,7 @@ impl Reader for DocumentReader {
         };
         let mut live_unsaved = false;
         let mut live_unidentified = false;
+        let mut live_unparsed = false;
         if source.live_only {
             let Some(state) = live.take() else {
                 return Err(ReaderFailure::spent(
@@ -186,7 +187,27 @@ impl Reader for DocumentReader {
                     source.locator = ReaderLocator::url(url.clone());
                 }
                 (None, Some(path)) => {
+                    let path = path.clone();
                     source.locator = ReaderLocator::file(path.to_string_lossy().into_owned());
+                    match DocumentFormat::from_path(&path) {
+                        Some(format) => {
+                            // The provider found a saved file the reader can parse: switch to
+                            // the normal bounded file read instead of a metadata-only report.
+                            source.format = format;
+                            source.path = Some(path);
+                            source.live_only = false;
+                        }
+                        None => {
+                            // An extension outside the parsed set (a macro-enabled or legacy
+                            // file): keep live metadata only, and label the report with the
+                            // real extension rather than the app's package format.
+                            source.format_label = path
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .map(str::to_ascii_lowercase);
+                            live_unparsed = true;
+                        }
+                    }
                 }
                 // No path and no URL: only `unsaved` says the document has no saved copy. A
                 // provider that reports neither identity nor `unsaved` simply did not locate it.
@@ -224,7 +245,13 @@ impl Reader for DocumentReader {
             } else {
                 Confidence::Medium
             })
-            .position("format", source.format.as_str());
+            .position(
+                "format",
+                source
+                    .format_label
+                    .as_deref()
+                    .unwrap_or(source.format.as_str()),
+            );
         if let Some(issue) = live_issue {
             report = report.issue(issue);
         }
@@ -271,6 +298,13 @@ impl Reader for DocumentReader {
                      in this live-only read"
                 },
             ));
+            if live_unparsed {
+                report = report.issue(Issue::new(
+                    IssueKind::Downgraded,
+                    "the document's extension is not one the reader parses; the format names \
+                     the running app and no content was read",
+                ));
+            }
             if position.is_none() {
                 report = report.issue(live_only_position_unknown_note());
             }
@@ -478,7 +512,13 @@ impl Reader for DocumentReader {
 struct DocumentSource {
     locator: ReaderLocator,
     path: Option<PathBuf>,
+    /// The remote document URL, when the context named one; used to check a live state's
+    /// identity before merging its position.
+    url: Option<String>,
     format: DocumentFormat,
+    /// The format name to render when the file's extension is outside the parsed set, so a
+    /// `.docm` is not labelled `docx`.
+    format_label: Option<String>,
     live_only: bool,
 }
 
@@ -502,7 +542,9 @@ fn detect(
             return Some(DocumentSource {
                 locator: ReaderLocator::url(url),
                 path: None,
+                url: Some(url.to_owned()),
                 format,
+                format_label: None,
                 live_only: false,
             });
         }
@@ -518,7 +560,9 @@ fn detect(
     Some(DocumentSource {
         locator: ReaderLocator::unsaved("untitled"),
         path: None,
+        url: None,
         format,
+        format_label: None,
         live_only: true,
     })
 }
@@ -528,7 +572,9 @@ fn file_source(path: PathBuf, format: DocumentFormat) -> DocumentSource {
     DocumentSource {
         locator,
         path: Some(path),
+        url: None,
         format,
+        format_label: None,
         live_only: false,
     }
 }
@@ -536,14 +582,28 @@ fn file_source(path: PathBuf, format: DocumentFormat) -> DocumentSource {
 /// Whether a provider's state describes the document the context named. A provider that cannot
 /// prove identity must not have its position merged into another file's report.
 fn state_matches_source(source: &DocumentSource, state: &DocumentLiveState) -> bool {
-    match (&source.path, &state.path) {
-        (Some(context), Some(live)) => same_document_path(context, live),
-        // A live-only source has no path to compare. A file source whose app reports no path is
-        // a different document only when the app says it is unsaved or reports a web location;
-        // a provider that simply does not report identity keeps the state it read.
-        (None, _) => true,
-        (Some(_), None) => !state.unsaved && state.url.is_none(),
+    match (&source.path, &source.url) {
+        (Some(context), _) => match &state.path {
+            Some(live) => same_document_path(context, live),
+            // A file source whose app reports no path is a different document when the app
+            // says it is unsaved or reports a web location; a provider that simply does not
+            // report identity keeps the state it read.
+            None => !state.unsaved && state.url.is_none(),
+        },
+        // A URL source accepts only the same URL or an identity-less state; a local path or
+        // another URL belongs to a different document.
+        (None, Some(context)) => match (&state.url, &state.path) {
+            (Some(live), _) => same_url(context, live),
+            (None, Some(_)) => false,
+            (None, None) => !state.unsaved,
+        },
+        // A live-only source has no identity of its own to compare.
+        (None, None) => true,
     }
+}
+
+fn same_url(left: &str, right: &str) -> bool {
+    left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
 fn same_document_path(left: &Path, right: &Path) -> bool {
@@ -2178,6 +2238,13 @@ mod tests {
         }
     }
 
+    fn url_context(url: &str) -> ReaderContext {
+        ReaderContext {
+            url: Some(url.into()),
+            ..ReaderContext::default()
+        }
+    }
+
     fn read(reader: &DocumentReader, context: &ReaderContext) -> String {
         reader
             .read(context, Budget::default(), &Cancel::default())
@@ -2364,9 +2431,17 @@ mod tests {
     }
 
     #[test]
-    fn a_live_only_document_with_a_path_uses_a_file_locator() {
+    fn a_live_only_document_with_a_readable_path_is_read_as_a_file() {
+        let doc = temp_doc(
+            "report.docx",
+            &package(&[("word/document.xml", b"<w:document><w:body/></w:document>")]),
+        );
         let provider = LiveOnlyProvider(Some(DocumentLiveState {
-            path: Some(PathBuf::from(r"C:\docs\report.docx")),
+            path: Some(doc.path.clone()),
+            position: DocumentPosition {
+                page: Some(3),
+                ..DocumentPosition::default()
+            },
             display_name: Some("report.docx".into()),
             saved: Some(true),
             dirty_source: Some("office-com.Saved".into()),
@@ -2375,11 +2450,36 @@ mod tests {
         let reader = DocumentReader::with_position_provider(Arc::new(provider));
         let report = read(&reader, &live_only_context());
         assert_eq!(field(&report, "locator.type"), "file");
-        assert_eq!(field(&report, "locator.value"), r"C:\docs\report.docx");
-        assert!(
-            report.contains("its content was not read in this live-only read"),
-            "{report}"
+        assert_eq!(
+            field(&report, "locator.value"),
+            doc.path.to_string_lossy().as_ref()
         );
+        assert_eq!(field(&report, "position.format"), "docx");
+        assert_eq!(field(&report, "position.page"), "3");
+        assert_eq!(field(&report, "source.saved"), "true");
+        assert_eq!(field(&report, "content.origin"), "file");
+    }
+
+    #[test]
+    fn a_live_only_document_with_an_unparsed_extension_reports_metadata_only() {
+        let doc = temp_doc("report.docm", b"not a parsed package");
+        let provider = LiveOnlyProvider(Some(DocumentLiveState {
+            path: Some(doc.path.clone()),
+            position: DocumentPosition {
+                page: Some(2),
+                ..DocumentPosition::default()
+            },
+            display_name: Some("report.docm".into()),
+            saved: Some(true),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &live_only_context());
+        assert_eq!(field(&report, "locator.type"), "file");
+        assert_eq!(field(&report, "position.format"), "docm");
+        assert_eq!(field(&report, "position.page"), "2");
+        assert_eq!(field(&report, "content.origin"), "none");
+        assert!(report.contains("is not one the reader parses"), "{report}");
     }
 
     #[test]
@@ -2443,6 +2543,76 @@ mod tests {
             report.contains("does not match the focused document"),
             "{report}"
         );
+    }
+
+    #[test]
+    fn a_live_state_for_the_same_url_is_merged() {
+        let url = "https://example.sharepoint.com/sites/team/report.docx";
+        let provider = FixedProvider(Some(DocumentLiveState {
+            url: Some(url.into()),
+            saved: Some(false),
+            position: DocumentPosition {
+                page: Some(5),
+                ..DocumentPosition::default()
+            },
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &url_context(url));
+        assert_eq!(field(&report, "position.page"), "5");
+        assert_eq!(field(&report, "source.saved"), "false");
+        assert!(
+            !report.contains("does not match the focused document"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_live_state_for_another_url_is_not_merged() {
+        let provider = FixedProvider(Some(DocumentLiveState {
+            url: Some("https://example.sharepoint.com/sites/team/other.docx".into()),
+            saved: Some(false),
+            position: DocumentPosition {
+                page: Some(5),
+                ..DocumentPosition::default()
+            },
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(
+            &reader,
+            &url_context("https://example.sharepoint.com/sites/team/report.docx"),
+        );
+        assert!(
+            report.contains("does not match the focused document"),
+            "{report}"
+        );
+        assert_eq!(field(&report, "source.saved"), "unknown");
+        assert!(
+            report
+                .lines()
+                .all(|line| !line.starts_with("position.page: ")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_local_live_state_is_not_merged_into_a_url_source() {
+        let provider = FixedProvider(Some(DocumentLiveState {
+            path: Some(PathBuf::from(r"C:\docs\report.docx")),
+            saved: Some(true),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(
+            &reader,
+            &url_context("https://example.sharepoint.com/sites/team/report.docx"),
+        );
+        assert!(
+            report.contains("does not match the focused document"),
+            "{report}"
+        );
+        assert_eq!(field(&report, "source.saved"), "unknown");
     }
 
     #[test]

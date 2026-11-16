@@ -586,10 +586,16 @@ implements it without importing the document-family module. A provider report is
 the file content `stale`. File content is never reported `live`. A provider's `live_format` is
 a cheap syntactic check of the focused app: when the context names no path or URL but the app is
 a known editor, the reader asks for the live state and uses a `url` or rooted `path` when the
-state reports one. Only `DocumentLiveState.unsaved` produces an `unsaved` locator with the
-display name; a provider that reports neither a location nor `unsaved` yields a `none` locator
-and a neutral note, so a provider's missing identity is never called "never saved". `notes`
-carry non-fatal findings such as several open documents. The reader never fabricates a path.
+state reports one. A rooted path whose extension the reader parses becomes a normal bounded
+file read, with the live position merged as `cross-source`; a path with an extension outside
+the parsed set (a macro-enabled or legacy file) stays metadata-only, reports the actual
+extension rather than the app's package format, and notes that no content was read. Only
+`DocumentLiveState.unsaved` produces an `unsaved` locator with the display name; a provider
+that reports neither a location nor `unsaved` yields a `none` locator and a neutral note, so a
+provider's missing identity is never called "never saved". A URL source merges a live state
+only when the state names the same URL or no identity; a different URL or a local path is a
+different document. `notes` carry non-fatal findings such as several open documents. The
+reader never fabricates a path.
 Without a position the block carries a `Downgraded` note that the live position is unknown, and
 `content.position_alignment` is `unknown`; with a position it is `cross-source`, because the
 file bytes and the editor's cursor are not proof of the same state.
@@ -627,9 +633,10 @@ the live COM channel.
 
 The WPS and Notepad adapters and the
 macOS Office accessibility/AppleScript surface (#235–#236 and a follow-up), macro-enabled OOXML
-mirrors (`.docm`/`.xlsm`/`.pptm`) and legacy `.doc`/`.xls`/`.ppt` formats (the document reader
-only applies to the formats in #233's scope, so those files do not reach the live-position
-adapter), OCR fallback, browser extensions, platform video adapters (Bilibili, YouTube),
+mirrors (`.docm`/`.xlsm`/`.pptm`) and legacy `.doc`/`.xls`/`.ppt` formats as *parsed* formats (the
+document reader only parses the formats in #233's scope; when a live state names one, it reports
+the locator, the real extension and live metadata without content), OCR fallback, browser
+extensions, platform video adapters (Bilibili, YouTube),
 concrete transcription engines and models (the port is the boundary), loopback audio capture,
 meeting-app integrations, and platform-specific Feishu-class integrations are separate child
 issues. The boundary and manifest must not claim their capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
