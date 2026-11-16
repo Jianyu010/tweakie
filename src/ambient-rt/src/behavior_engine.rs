@@ -119,6 +119,15 @@ impl BehaviorEngine {
         self.avatar
     }
 
+    /// Teleports the avatar, for example when a hotkey summons the companion back onto a display
+    /// that has replaced the one it was last on. Clears the dock so the next tick re-evaluates it.
+    pub fn place_at(&mut self, rect: ScreenRect) {
+        self.avatar = rect;
+        self.docked = None;
+        self.last_emit_at_ms = None;
+        self.last_emit_docked = false;
+    }
+
     /// The dock edge the avatar is attached to, if any.
     pub fn docked(&self) -> Option<DockEdge> {
         self.docked.as_ref().map(|(_, edge)| *edge)

@@ -27,15 +27,16 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, RunEvent,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry,
 };
 
 use crate::companion::{
-    AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE,
-    CompanionCoordinator, CompanionStep, HIGHLIGHT, is_cursor_over_avatar_body,
-    normalize_to_screen_rect,
+    AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE, ChatboxSide,
+    CompanionCoordinator, CompanionStep, HIGHLIGHT, chatbox_side_fits, is_cursor_over_avatar_body,
+    normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
 use crate::settings::Settings;
+use serde::Serialize;
 
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
@@ -101,6 +102,12 @@ pub struct App {
     record_item: OnceLock<CheckMenuItem<Wry>>,
     companion_item: OnceLock<CheckMenuItem<Wry>>,
     pub companion: Mutex<CompanionCoordinator>,
+    /// The side the open cat-anchored chatbox is on; `None` while it is closed.
+    pub chatbox_side: Mutex<Option<ChatboxSide>>,
+    /// The chatbox's logical size, kept in sync by `resize_panel`.
+    pub chatbox_size: Mutex<(f64, f64)>,
+    /// True when this chatbox summoned a hidden cat; closing it restores the hidden state.
+    pub chatbox_summoned: Mutex<bool>,
 }
 
 pub fn now_ms() -> u64 {
@@ -312,6 +319,14 @@ impl App {
         }
         lock(&self.companion).set_enabled(on);
         self.sync_companion(app, on);
+        // Hiding the cat closes a chatbox anchored to it; the next hotkey summons both again.
+        if !on
+            && app
+                .get_webview_window(PANEL)
+                .is_some_and(|p| p.is_visible().unwrap_or(false))
+        {
+            hide_panel(app);
+        }
         sync_companion_overlays(app);
         Ok(())
     }
@@ -510,10 +525,10 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
         .visible(false)
-        // Frosted, rounded panel like the Swift NSPanel. Other platforms keep an opaque page for
-        // now (Mica/Acrylic need a fallback where they are unavailable).
-        .transparent(cfg!(target_os = "macos"))
-        .shadow(true);
+        // The chatbox is a rounded card with a speech tail; the margins are transparent on every
+        // platform. macOS also gets the NSPanel-style vibrancy below.
+        .transparent(true)
+        .shadow(cfg!(not(windows)));
     #[cfg(target_os = "macos")]
     let builder =
         builder.initialization_script("document.documentElement.classList.add('vibrant')");
@@ -527,43 +542,14 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     ) {
         eprintln!("tweakie: no vibrancy: {e}");
     }
-    let handle = app.clone();
-    let panel = window.clone();
-    window.on_window_event(move |event| {
-        // Clicking anywhere outside the panel dismisses it, like Spotlight, unless an answer is
-        // still coming: then it stays on screen until the user closes it. A click inside can
-        // still move focus off the webview (the native drag loop does), so only dismiss when
-        // the cursor actually left the panel.
-        if let WindowEvent::Focused(false) = event
-            && !cursor_over_window(&panel)
-            && !lock(&handle.state::<App>().session).is_busy()
-        {
-            hide_panel(&handle);
-        }
-    });
     Ok(window)
 }
 
-/// Whether the cursor is inside the window's outer rect, in physical pixels.
-fn cursor_over_window(window: &WebviewWindow) -> bool {
-    match (
-        window.cursor_position(),
-        window.outer_position(),
-        window.outer_size(),
-    ) {
-        (Ok(cursor), Ok(position), Ok(size)) => inside_rect(
-            (cursor.x, cursor.y),
-            (position.x, position.y),
-            (size.width, size.height),
-        ),
-        _ => false,
-    }
-}
-
-fn inside_rect(cursor: (f64, f64), origin: (i32, i32), size: (u32, u32)) -> bool {
-    let (x, y) = cursor;
-    let (left, top) = (f64::from(origin.0), f64::from(origin.1));
-    x >= left && x < left + f64::from(size.0) && y >= top && y < top + f64::from(size.1)
+/// Payload for `panel-opened`: the prefilled question and the side of the cat the panel is on.
+#[derive(Clone, Serialize)]
+struct PanelOpened {
+    prefill: Option<String>,
+    side: &'static str,
 }
 
 fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
@@ -571,11 +557,91 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
         Ok(p) => p,
         Err(e) => return eprintln!("tweakie: could not create the panel: {e}"),
     };
+    let state = app.state::<App>();
+    let monitors = get_available_monitors(app);
+    let cursor_info = global_cursor_and_monitor(app, state.driver.as_ref(), &monitors);
+    let active_monitor = cursor_info
+        .and_then(|(_, idx, _)| idx.and_then(|i| monitors.get(i).copied()))
+        .or_else(|| monitors.first().copied());
+    let size = *lock(&state.chatbox_size);
+    let now = now_ms();
+    // The chatbox lives beside the cat. A hidden cat is summoned together with it (temporarily,
+    // without changing the tray setting); a snoozed one wakes up.
+    let (side, summoned) = {
+        let mut companion = lock(&state.companion);
+        let display = active_monitor
+            .map(|m| m.work_rect)
+            .unwrap_or_else(|| companion.display());
+        let summoned = !companion.is_enabled();
+        if summoned {
+            companion.summon(display, now);
+        } else {
+            companion.wake(display, now);
+        }
+        let avatar = companion.avatar_rect();
+        let (_, side) = place_chatbox_near_avatar(avatar, size, display);
+        companion.set_chatbox(Some(side));
+        companion.react_to_open(now);
+        (side, summoned)
+    };
+    *lock(&state.chatbox_side) = Some(side);
+    *lock(&state.chatbox_summoned) = summoned;
     commands::emit_panel(app);
-    let _ = app.emit_to(PANEL, "panel-opened", prefill);
-    position_near_cursor(app, &panel);
+    let _ = app.emit_to(
+        PANEL,
+        "panel-opened",
+        PanelOpened {
+            prefill,
+            side: side.as_str(),
+        },
+    );
+    // Position before showing, so a reused panel never flashes at its previous spot.
+    reanchor_chatbox(app, true);
     let _ = panel.show();
     let _ = panel.set_focus();
+}
+
+/// Keeps the open chatbox beside the cat with the side chosen at open. The loop calls this as
+/// the cat moves and `resize_panel` calls it when the transcript changes height.
+fn reanchor_chatbox(app: &AppHandle, force: bool) {
+    let state = app.state::<App>();
+    let Some(side) = *lock(&state.chatbox_side) else {
+        return;
+    };
+    let Some(panel) = app.get_webview_window(PANEL) else {
+        return;
+    };
+    if !force && !panel.is_visible().unwrap_or(false) {
+        return;
+    }
+    let avatar = lock(&state.companion).avatar_rect();
+    let cx = avatar.x + avatar.width * 0.5;
+    let cy = avatar.y + avatar.height * 0.5;
+    let monitors = get_available_monitors(app);
+    let Some(monitor) = monitors
+        .iter()
+        .find(|m| m.contains_point(cx, cy))
+        .or_else(|| monitors.first())
+        .copied()
+    else {
+        return;
+    };
+    let size = *lock(&state.chatbox_size);
+    let display = monitor.work_rect;
+    let rect = if chatbox_side_fits(avatar, size, display, side) {
+        place_chatbox_on_side(avatar, size, display, side)
+    } else {
+        // The cat reached an edge: flip once, then stay on the new side.
+        let (rect, next) = place_chatbox_near_avatar(avatar, size, display);
+        *lock(&state.chatbox_side) = Some(next);
+        let _ = app.emit_to(PANEL, "panel-side", next.as_str());
+        rect
+    };
+    // Mirror the cursor path's physical fallback: when the driver cannot resolve display bounds,
+    // Tauri's physical cursor mapping is authoritative.
+    let used_physical = global_cursor_and_monitor(app, state.driver.as_ref(), &monitors)
+        .is_some_and(|(_, _, phys)| phys);
+    set_companion_window_pos(&panel, rect.x, rect.y, Some(&monitor), used_physical);
 }
 
 /// Registers a zero-ivar Objective-C subclass of `base_cls` named `name` that refuses key/main
@@ -794,7 +860,7 @@ fn hide_transient_companion_overlays(app: &AppHandle) {
 
 pub fn sync_companion_overlays(app: &AppHandle) {
     let state = app.state::<App>();
-    let enabled = lock(&state.companion).is_enabled();
+    let enabled = lock(&state.companion).is_active();
     if !enabled {
         if let Some(a) = app.get_webview_window(AVATAR) {
             let _ = a.set_ignore_cursor_events(true);
@@ -919,6 +985,17 @@ fn apply_companion_step(
     }
 }
 
+/// The cat shows that an answer is being prepared while the chatbox is open.
+pub fn notify_companion_thinking(app: &AppHandle) {
+    let state = app.state::<App>();
+    let view = {
+        let mut companion = lock(&state.companion);
+        companion.set_chat_activity(Some("typing"));
+        companion.avatar_view()
+    };
+    let _ = app.emit_to(AVATAR, "avatar-state", &view);
+}
+
 pub fn submit_companion_analysis(
     app: &AppHandle,
     result: AnalysisResult,
@@ -953,11 +1030,12 @@ pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversati
     let state = app.state::<App>();
     let (enabled, scene) = {
         let c = lock(&state.companion);
-        (c.is_enabled(), c.active_scene())
+        (c.is_active(), c.active_scene())
     };
     if !enabled {
         return;
     }
+    lock(&state.companion).set_chat_activity(None);
     let panel_visible = app
         .get_webview_window(PANEL)
         .and_then(|p| p.is_visible().ok())
@@ -1166,12 +1244,25 @@ fn start_companion_loop(app: AppHandle) {
             last_frame_ms = now;
 
             let state = app.state::<App>();
-            if !lock(&state.companion).is_enabled() {
+            let (active, settled_at) = {
+                let companion = lock(&state.companion);
+                (
+                    companion.is_active(),
+                    companion.is_chatbox_open().then(|| companion.avatar_rect()),
+                )
+            };
+            if !active {
                 motion.reset();
                 last_emitted_view = None;
                 last_interactive = None;
                 continue;
             }
+            // With the chatbox open the cat settles where it was: abandon any walk target chosen
+            // before the chatbox appeared instead of finishing it and dragging the panel along.
+            // A first placement here still counts as initial, so the window is positioned at once.
+            let settled_initial = settled_at
+                .map(|rect| motion.set_target((rect.x, rect.y), None))
+                .unwrap_or(false);
 
             let monitors = get_available_monitors(&app);
             let cursor_info = global_cursor_and_monitor(&app, state.driver.as_ref(), &monitors);
@@ -1263,7 +1354,8 @@ fn start_companion_loop(app: AppHandle) {
                 last_active_monitor = Some(active_monitor);
                 last_used_physical = used_physical;
                 let next_target = (step.avatar_rect.x, step.avatar_rect.y);
-                let initial = motion.set_target(next_target, step.avatar_view.dock);
+                let initial =
+                    motion.set_target(next_target, step.avatar_view.dock) || settled_initial;
                 apply_companion_step(
                     &app,
                     &step,
@@ -1276,6 +1368,8 @@ fn start_companion_loop(app: AppHandle) {
                     cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect)),
                 );
                 last_emitted_view = Some(step.avatar_view);
+                // A tick can jump the frozen cat (display change, summon); keep the panel attached.
+                reanchor_chatbox(&app, false);
             }
 
             if let Some(frame) = motion.step(dt_ms) {
@@ -1291,6 +1385,8 @@ fn start_companion_loop(app: AppHandle) {
                         last_active_monitor.as_ref(),
                         last_used_physical,
                     );
+                    // The chatbox is attached to the cat: follow the interpolated position.
+                    reanchor_chatbox(&app, false);
                 }
                 let updated_view = lock(&state.companion).sync_live_motion(
                     now,
@@ -1322,50 +1418,22 @@ pub fn hide_panel(app: &AppHandle) {
     state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
-    lock(&state.companion).dismiss_chatbox();
+    let summoned = *lock(&state.chatbox_summoned);
+    *lock(&state.chatbox_side) = None;
+    *lock(&state.chatbox_summoned) = false;
+    {
+        let mut companion = lock(&state.companion);
+        companion.set_chatbox(None);
+        if summoned {
+            // The cat was only on screen for this chatbox; restore the user's hidden setting.
+            companion.set_summoned(false);
+        }
+        companion.dismiss_chatbox();
+    }
     if let Some(panel) = app.get_webview_window(PANEL) {
         let _ = panel.hide();
     }
-}
-
-/// Puts the panel below and right of the cursor, kept inside the monitor's work area.
-fn position_near_cursor(app: &AppHandle, panel: &WebviewWindow) {
-    let state = app.state::<App>();
-    let monitors = get_available_monitors(app);
-    let Some(((cursor_x, cursor_y), mon_idx, used_physical)) =
-        global_cursor_and_monitor(app, state.driver.as_ref(), &monitors)
-    else {
-        let _ = panel.center();
-        return;
-    };
-    let monitor = mon_idx
-        .and_then(|i| monitors.get(i))
-        .or_else(|| monitors.first());
-    let Some(monitor) = monitor else {
-        let _ = panel.center();
-        return;
-    };
-    let area = monitor.work_rect;
-    let scale = panel.scale_factor().unwrap_or(monitor.scale).max(1.0);
-    let (panel_w, panel_h) = match panel.outer_size() {
-        Ok(sz) => (
-            (f64::from(sz.width) / scale).max(PANEL_WIDTH),
-            (f64::from(sz.height) / scale).max(60.0),
-        ),
-        Err(_) => (PANEL_WIDTH, 120.0),
-    };
-    let (margin, offset) = (8.0, 16.0);
-    let right = (area.x + area.width - panel_w - margin).max(area.x + margin);
-    let bottom = (area.y + area.height - panel_h - margin).max(area.y + margin);
-    let x = (cursor_x + offset).min(right).max(area.x + margin);
-    let y = (cursor_y + offset).min(bottom).max(area.y + margin);
-    if used_physical {
-        let px = (monitor.phys_rect.x + (x - monitor.full_rect.x) * monitor.scale).round() as i32;
-        let py = (monitor.phys_rect.y + (y - monitor.full_rect.y) * monitor.scale).round() as i32;
-        let _ = panel.set_position(PhysicalPosition::new(px, py));
-    } else {
-        let _ = panel.set_position(LogicalPosition::new(x, y));
-    }
+    sync_companion_overlays(app);
 }
 
 /// Shows Settings, building the window if needed. False when it could not be built.
@@ -1563,6 +1631,9 @@ fn main() {
                 record_item: OnceLock::new(),
                 companion_item: OnceLock::new(),
                 companion: Mutex::new(CompanionCoordinator::new(companion_enabled)),
+                chatbox_side: Mutex::new(None),
+                chatbox_size: Mutex::new((PANEL_WIDTH, 120.0)),
+                chatbox_summoned: Mutex::new(false),
             });
 
             let handle = app.handle();
@@ -1633,17 +1704,6 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::inside_rect;
-
-    #[test]
-    fn window_rect_holds_the_cursor_only_inside() {
-        let origin = (-100, 50);
-        let size = (460, 120);
-        assert!(inside_rect((-100.0, 50.0), origin, size));
-        assert!(inside_rect((359.9, 169.9), origin, size));
-        assert!(!inside_rect((-100.1, 50.0), origin, size));
-        assert!(!inside_rect((-100.0, 170.0), origin, size));
-    }
 
     #[cfg(target_os = "macos")]
     #[test]

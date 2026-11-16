@@ -114,10 +114,37 @@ function subtitle(item) {
   return `${count} · ${rtf.format(Math.round(seconds / size), unit)}`;
 }
 
-/** Sizes the window to the content. */
+/** Sizes the window to the content, including the transparent margin around the card. */
 function fit() {
-  requestAnimationFrame(() => invoke("resize_panel", { height: $("panel").offsetHeight + 2 }));
+  requestAnimationFrame(() => invoke("resize_panel", { height: $("panel").offsetHeight + 20 }));
 }
+
+/** @type {string | null} */
+let side = null;
+
+/**
+ * Points the speech tail at the cat. The side names where the chatbox is relative to the cat, so
+ * it is chosen once when the panel opens and only changes when the cat reaches a display edge.
+ * @param {unknown} next
+ */
+function setSide(next) {
+  const value = next === "left" || next === "right" || next === "above" || next === "below" ? next : "right";
+  if (value === side) return;
+  side = value;
+  const panel = $("panel");
+  for (const name of ["left", "right", "above", "below"]) panel.classList.toggle(`side-${name}`, name === value);
+}
+
+/** Short scale/fade-in on every summon; reduced motion turns it off in CSS. */
+function playEntry() {
+  const panel = $("panel");
+  panel.classList.remove("enter");
+  void panel.offsetWidth;
+  panel.classList.add("enter");
+}
+
+// The card has no menu of its own: settings, companion and quit live in the tray.
+document.addEventListener("contextmenu", (e) => e.preventDefault());
 
 function close() {
   invoke("close_panel");
@@ -158,11 +185,16 @@ $("history-btn").onclick = () => {
 };
 
 listen("panel-state", (/** @type {{ payload: PanelState }} */ e) => render(e.payload));
-listen("panel-opened", (/** @type {{ payload: string | null }} */ e) => {
+listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: string } | null }} */ e) => {
+  const opened = e.payload ?? {};
   showingHistory = false;
-  input.value = typeof e.payload === "string" ? e.payload : "";
+  input.value = typeof opened.prefill === "string" ? opened.prefill : "";
+  setSide(opened.side);
+  playEntry();
+  fit();
   input.focus();
 });
+listen("panel-side", (/** @type {{ payload: string }} */ e) => setSide(e.payload));
 // Debug builds' scripted check (TWEAKIE_SMOKE_QUESTION): type the question like a user would.
 listen("smoke-question", (/** @type {{ payload: string }} */ e) => {
   input.value = e.payload;

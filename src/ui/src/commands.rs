@@ -87,6 +87,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         lock(&state.session).attach_tail(run, tail);
     }
     emit_panel(&app);
+    crate::notify_companion_thinking(&app);
 
     let recording = state.recorder.is_recording();
     let supports_images = provider.supports_images();
@@ -305,6 +306,8 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     // So do its handles: the new conversation's items start a new cache session (#4, slice E).
     state.evidence_cache.clear();
     lock(&state.session).new_conversation();
+    // The cat stops showing the previous answer's activity with the conversation that produced it.
+    lock(&state.companion).set_chat_activity(None);
     emit_panel(&app);
 }
 
@@ -396,10 +399,14 @@ pub fn clear_history(state: State<'_, App>) -> Result<(), String> {
 
 /// The panel sizes itself to its content.
 #[tauri::command]
-pub fn resize_panel(app: AppHandle, height: f64) {
+pub fn resize_panel(app: AppHandle, state: State<'_, App>, height: f64) {
+    let height = height.clamp(60.0, 640.0);
+    *lock(&state.chatbox_size) = (PANEL_WIDTH, height);
     if let Some(panel) = app.get_webview_window(PANEL) {
-        let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, height.clamp(60.0, 640.0)));
+        let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, height));
     }
+    // A taller chatbox grows away from the cat, so its anchor corner moved.
+    crate::reanchor_chatbox(&app, true);
 }
 
 #[tauri::command]

@@ -8,17 +8,26 @@
 use std::mem::size_of;
 use std::sync::Once;
 
-use driver::{CursorPosition, DisplayId, DriverError, Result};
+use driver::{CapturePolicy, CursorPosition, DisplayId, DriverError, Rect, Result, VisibleWindow};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow,
+    GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+};
 use windows::core::BOOL;
+
+use crate::process;
 
 /// Switch the process to per-monitor DPI awareness v2, once.
 ///
@@ -97,6 +106,259 @@ unsafe extern "system" fn collect_monitor(
     let list = unsafe { &mut *(data.0 as *mut Vec<DisplayId>) };
     list.push(display_id(monitor));
     BOOL(1)
+}
+
+/// The logical size of one physical-pixel length on `monitor`. The process is per-monitor DPI
+/// aware, so physical pixels divided by this scale give the global logical points Tauri's window
+/// geometry (and `Monitor::scale_factor`) use. A failed query keeps the 96-DPI reading.
+fn monitor_scale(monitor: HMONITOR) -> f64 {
+    let (mut x, mut y) = (96u32, 96u32);
+    // SAFETY: two valid out-pointers; no borrowed state.
+    let ok = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok();
+    if !ok || x == 0 {
+        return 1.0;
+    }
+    f64::from(x) / 96.0
+}
+
+/// Full bounds of `display` in global logical points (origin at the primary display's top-left),
+/// matching [`super::WindowsDriver::display_bounds`]'s contract and Tauri's monitor geometry.
+pub(crate) fn display_bounds(display: DisplayId) -> Result<Rect> {
+    let DisplayId(id) = display;
+    let monitor = HMONITOR(id as usize as *mut std::ffi::c_void);
+    let info =
+        monitor_info(monitor).ok_or_else(|| os("display_bounds", "unknown display".into()))?;
+    let scale = monitor_scale(monitor);
+    let rect = info.rcMonitor;
+    Ok(Rect {
+        x: f64::from(rect.left) / scale,
+        y: f64::from(rect.top) / scale,
+        width: f64::from(rect.right - rect.left) / scale,
+        height: f64::from(rect.bottom - rect.top) / scale,
+    })
+}
+
+/// Normalizes a global rect in physical pixels against a display's bounds, clamped to `0..=1`.
+///
+/// Split out so the arithmetic (mixed-DPI monitors, negative virtual coordinates) is testable
+/// without a desktop.
+pub(crate) fn normalize_rect_against_bounds(
+    window: (f64, f64, f64, f64),
+    bounds: (f64, f64, f64, f64),
+) -> Rect {
+    let (wx, wy, ww, wh) = window;
+    let (bx, by, bw, bh) = bounds;
+    if bw <= 0.0 || bh <= 0.0 {
+        return Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    }
+    let left = ((wx - bx) / bw).clamp(0.0, 1.0);
+    let top = ((wy - by) / bh).clamp(0.0, 1.0);
+    let right = ((wx + ww - bx) / bw).clamp(left, 1.0);
+    let bottom = ((wy + wh - by) / bh).clamp(top, 1.0);
+    Rect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    }
+}
+
+struct VisibleSearch {
+    policy: *const CapturePolicy,
+    own: u32,
+    foreground_owner: u32,
+    foreground_app: Option<u32>,
+    frontmost_marked: bool,
+    out: Vec<VisibleWindow>,
+}
+
+/// Visible top-level application windows in front-to-back Z-order, for the companion's model-free
+/// geometry (`AttentionWorkingSet`). Reads `GetForegroundWindow` for the focused-window marker,
+/// excludes Tweakie's windows, the desktop/shell and cloaked or minimized windows, and redacts
+/// `app`/`title` to `None` for apps the [`CapturePolicy`] excludes while keeping geometry and a
+/// stable `window_id` so an excluded window still occludes like any other.
+pub(crate) fn visible_windows(policy: &CapturePolicy) -> Result<Vec<VisibleWindow>> {
+    // SAFETY: no arguments; returns the current foreground window or null.
+    let foreground = unsafe { GetForegroundWindow() };
+    let foreground_owner = process::window_owner(foreground);
+    let (foreground_pid, _) = process::window_app(foreground);
+    let mut search = VisibleSearch {
+        policy,
+        own: std::process::id(),
+        foreground_owner,
+        foreground_app: (foreground_pid != 0).then_some(foreground_pid),
+        frontmost_marked: false,
+        out: Vec::new(),
+    };
+    // SAFETY: the callback only touches `search` during this synchronous enumeration, and `search`
+    // (and the policy it points at) outlive the call.
+    let ok = unsafe {
+        EnumWindows(
+            Some(collect_visible),
+            LPARAM(&mut search as *mut VisibleSearch as isize),
+        )
+    };
+    if ok.is_err() {
+        return Err(os("visible_windows", "EnumWindows failed".into()));
+    }
+    Ok(search.out)
+}
+
+unsafe extern "system" fn collect_visible(window: HWND, param: LPARAM) -> BOOL {
+    // SAFETY: `visible_windows` passes a pointer to a live `VisibleSearch` that outlives the
+    // synchronous enumeration; the policy pointer stays valid for the same duration.
+    let search = unsafe { &mut *(param.0 as *mut VisibleSearch) };
+    // SAFETY: as above.
+    let policy = unsafe { &*search.policy };
+
+    // SAFETY: plain state queries on the enumerated window; no borrowed state.
+    if !unsafe { IsWindowVisible(window) }.as_bool() || unsafe { IsIconic(window) }.as_bool() {
+        return BOOL(1);
+    }
+    let owner = process::window_owner(window);
+    if owner == 0 || owner == search.own {
+        return BOOL(1);
+    }
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    if style & WS_EX_TOOLWINDOW.0 != 0 || is_system_window(window) || is_cloaked(window) {
+        return BOOL(1);
+    }
+    let Some(frame) = window_frame(window) else {
+        return BOOL(1);
+    };
+    // SAFETY: a plain window-to-monitor lookup; no borrowed state.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let Some(info) = monitor_info(monitor) else {
+        return BOOL(1);
+    };
+    let scale = monitor_scale(monitor);
+    let (width, height) = (
+        f64::from(frame.right - frame.left),
+        f64::from(frame.bottom - frame.top),
+    );
+    // Tiny utility popovers, tooltips and 1x1 helpers are not part of the working set; compare
+    // logical sizes so the cut-off means the same thing at every DPI.
+    if width / scale < 160.0 || height / scale < 120.0 {
+        return BOOL(1);
+    }
+
+    // A UWP window is owned by ApplicationFrameHost.exe; `window_app` names the hosted app. Its
+    // path is the stable id on Windows, never its display name.
+    let (app_pid, path) = process::window_app(window);
+    if app_pid == search.own {
+        return BOOL(1);
+    }
+    let app_id = path
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .filter(|id| !id.trim().is_empty());
+    let allowed = !policy.is_excluded_parts(app_id.as_deref(), (app_pid != 0).then_some(app_pid));
+    let rect = normalize_rect_against_bounds(
+        (f64::from(frame.left), f64::from(frame.top), width, height),
+        (
+            f64::from(info.rcMonitor.left),
+            f64::from(info.rcMonitor.top),
+            f64::from(info.rcMonitor.right - info.rcMonitor.left),
+            f64::from(info.rcMonitor.bottom - info.rcMonitor.top),
+        ),
+    );
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return BOOL(1);
+    }
+
+    let focused = if search.frontmost_marked {
+        false
+    } else {
+        let matches_app = search.foreground_app.is_some_and(|pid| app_pid == pid)
+            || (search.foreground_app.is_none() && owner == search.foreground_owner);
+        if matches_app {
+            search.frontmost_marked = true;
+        }
+        matches_app
+    };
+    let title = allowed
+        .then(|| process::window_title(window))
+        .flatten()
+        .filter(|title| !title.trim().is_empty());
+
+    search.out.push(VisibleWindow {
+        window_id: window.0 as usize as u64,
+        app: allowed.then_some(app_id).flatten(),
+        title,
+        display: display_id(monitor),
+        rect,
+        focused,
+    });
+    BOOL(1)
+}
+
+/// The desktop and the shell's own windows are always-present full-screen or edge surfaces, not
+/// application windows. They would otherwise dominate occlusion geometry without being "apps".
+fn is_system_window(window: HWND) -> bool {
+    // SAFETY: no arguments; returns the shell's desktop window or null.
+    let shell = unsafe { GetShellWindow() };
+    if !shell.0.is_null() && window == shell {
+        return true;
+    }
+    matches!(
+        window_class(window).as_deref(),
+        Some(
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+        )
+    )
+}
+
+fn window_class(window: HWND) -> Option<String> {
+    let mut buffer = [0u16; 256];
+    // SAFETY: `buffer` has room for 256 UTF-16 code units; the API writes at most that many.
+    let length = unsafe { GetClassNameW(window, &mut buffer) };
+    (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is a valid out-pointer of the size the attribute expects.
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    ok.is_ok() && cloaked != 0
+}
+
+/// The window's visible frame in physical pixels. DWM's extended frame bounds exclude the
+/// invisible resize border `GetWindowRect` includes, so docking geometry matches what the user
+/// sees; the plain rect is the fallback when DWM has no answer.
+fn window_frame(window: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out-pointer of the size the attribute expects.
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if dwm.is_ok() && rect.right > rect.left && rect.bottom > rect.top {
+        return Some(rect);
+    }
+    // SAFETY: `rect` is a valid out-pointer.
+    unsafe { GetWindowRect(window, &mut rect) }
+        .ok()
+        .map(|()| rect)
 }
 
 /// The monitor to capture: the requested one when it still exists, otherwise the one under the
@@ -224,6 +486,47 @@ mod tests {
         assert_eq!(
             normalize(POINT { x: 10, y: 10 }, rect(0, 0, 0, 0)),
             (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn normalizes_a_window_against_its_display() {
+        let display = (0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            normalize_rect_against_bounds((960.0, 540.0, 960.0, 540.0), display),
+            Rect {
+                x: 0.5,
+                y: 0.5,
+                width: 0.5,
+                height: 0.5,
+            }
+        );
+    }
+
+    #[test]
+    fn clamps_a_window_straddling_the_left_hand_display_edge() {
+        let display = (-1920.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            normalize_rect_against_bounds((-2120.0, -40.0, 400.0, 200.0), display),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0 / 1920.0,
+                height: 160.0 / 1080.0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_zero_sized_display_yields_a_zero_rect() {
+        assert_eq!(
+            normalize_rect_against_bounds((10.0, 10.0, 100.0, 100.0), (0.0, 0.0, 0.0, 0.0)),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            }
         );
     }
 

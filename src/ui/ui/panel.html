@@ -6,51 +6,159 @@
   <title>Tweakie</title>
   <link rel="stylesheet" href="style.css">
   <style>
-    html, body { overflow: hidden; }
-    body { border: 1px solid var(--line); }
-    /* macOS: the window is transparent over an NSVisualEffectView (Popover material), as in the
-       Swift panel; the page only draws content. */
-    .vibrant, .vibrant body { background: transparent; }
-    .vibrant body { border: 0; }
-    #panel { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+    /* The chatbox is the cat's own card: warm cream, a tail that points at the cat, and a short
+       scale/fade-in. The window is transparent around it, so the body keeps room for the tail
+       and the soft shadow; `place_chatbox_near_avatar` reserves the same margin in its gap. */
+    :root {
+      --pet-card: #fff8ec;
+      --pet-ink: #3e2c22;
+      --pet-muted: #8b6f5a;
+      --pet-line: #ead8c0;
+      --pet-accent: #c2703d;
+      --pet-hover: rgba(120, 80, 45, 0.09);
+      --pet-pressed: rgba(120, 80, 45, 0.15);
+      /* Feed the shared panel styles from the pet palette. */
+      --bg: var(--pet-card);
+      --fg: var(--pet-ink);
+      --muted: var(--pet-muted);
+      --line: var(--pet-line);
+      --placeholder: rgba(62, 44, 34, 0.38);
+      --accent: var(--pet-accent);
+      --hover: var(--pet-hover);
+      --pressed: var(--pet-pressed);
+      --danger: #b23b2e;
+      --warn: #9a5b16;
+      --code: rgba(120, 80, 45, 0.1);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --pet-card: #2c241e;
+        --pet-ink: #f5e9da;
+        --pet-muted: #c0a78f;
+        --pet-line: #4a3b2e;
+        --pet-accent: #e0955f;
+        --pet-hover: rgba(255, 235, 210, 0.08);
+        --pet-pressed: rgba(255, 235, 210, 0.14);
+        --placeholder: rgba(245, 233, 218, 0.38);
+        --danger: #ff8a7a;
+        --warn: #ffbf70;
+        --code: rgba(255, 235, 210, 0.1);
+      }
+    }
+    html, body { overflow: hidden; background: transparent; }
+    body { padding: 10px; }
+    #panel {
+      position: relative;
+      padding: 12px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: var(--pet-card);
+      color: var(--pet-ink);
+      border: 1px solid var(--pet-line);
+      border-radius: 12px;
+      box-shadow: 0 4px 14px rgba(72, 48, 24, 0.16);
+    }
+    /* macOS gets a milky card over the NSVisualEffectView instead of an opaque one. */
+    .vibrant #panel { background: rgba(255, 248, 236, 0.82); box-shadow: none; }
+    @media (prefers-color-scheme: dark) {
+      #panel { box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42); }
+      .vibrant #panel { background: rgba(44, 36, 30, 0.82); }
+    }
+    /* The tail: a small diamond whose outer edges carry the card's border. `side` names where the
+       chatbox is relative to the cat, so the tail always points back at the cat. */
+    #panel::before {
+      content: "";
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      background: var(--pet-card);
+      border-radius: 2px;
+      border: 0 solid var(--pet-line);
+    }
+    .vibrant #panel::before { background: rgba(255, 248, 236, 0.82); }
+    @media (prefers-color-scheme: dark) {
+      .vibrant #panel::before { background: rgba(44, 36, 30, 0.82); }
+    }
+    #panel.side-right::before {
+      left: -6px; top: calc(50% - 6px);
+      transform: rotate(45deg);
+      border-left-width: 1px; border-bottom-width: 1px;
+    }
+    #panel.side-left::before {
+      right: -6px; top: calc(50% - 6px);
+      transform: rotate(45deg);
+      border-top-width: 1px; border-right-width: 1px;
+    }
+    #panel.side-below::before {
+      top: -6px; left: calc(50% - 6px);
+      transform: rotate(45deg);
+      border-top-width: 1px; border-left-width: 1px;
+    }
+    #panel.side-above::before {
+      bottom: -6px; left: calc(50% - 6px);
+      transform: rotate(45deg);
+      border-right-width: 1px; border-bottom-width: 1px;
+    }
+    #panel.enter { animation: card-in 140ms ease-out; }
+    @keyframes card-in {
+      from { opacity: 0; transform: scale(0.96) translateY(2px); }
+      to { opacity: 1; transform: none; }
+    }
     .bar { display: flex; align-items: center; gap: 8px; -webkit-user-select: none; user-select: none; cursor: default; }
-    .mark { color: var(--accent); display: flex; }
-    #question { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--fg); font: inherit; font-size: 16px; padding: 2px 0; }
+    .brand { display: flex; align-items: center; gap: 6px; color: var(--pet-accent); font-weight: 600; }
+    .brand .cat { width: 20px; height: 20px; display: block; }
+    .brand .name { color: var(--pet-ink); letter-spacing: 0.01em; }
+    #question { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--fg); font: inherit; font-size: 15px; padding: 2px 0; }
     #question::placeholder { color: var(--placeholder); }
-    .icon { display: flex; align-items: center; justify-content: center; width: 24px; height: 22px; border: 0; padding: 0; background: transparent; color: var(--muted); cursor: default; border-radius: 5px; }
-    .icon:hover { color: var(--fg); background: var(--hover); }
-    .icon:active { background: var(--pressed); }
+    .icon { display: flex; align-items: center; justify-content: center; width: 24px; height: 22px; border: 0; padding: 0; background: transparent; color: var(--pet-muted); cursor: default; border-radius: 5px; }
+    .icon:hover { color: var(--pet-ink); background: var(--pet-hover); }
+    .icon:active { background: var(--pet-pressed); }
     svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-    #chip { font-size: 11px; color: var(--muted); margin-top: -2px; }
+    #chip { font-size: 11px; color: var(--pet-muted); margin-top: -2px; }
     #notes { font-size: 11px; margin: 0; padding-left: 16px; }
     #transcript { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
     .turn { display: flex; flex-direction: column; gap: 4px; }
     .turn .q { font-weight: 600; }
     .turn .a { white-space: pre-wrap; -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; cursor: text; }
     .progress { display: flex; align-items: center; gap: 6px; }
-    .spinner { width: 12px; height: 12px; border: 1.5px solid var(--line); border-top-color: var(--muted); border-radius: 50%; animation: spin 0.8s linear infinite; }
+    .spinner { width: 12px; height: 12px; border: 1.5px solid var(--pet-line); border-top-color: var(--pet-muted); border-radius: 50%; animation: spin 0.8s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
     #history { max-height: 280px; overflow-y: auto; }
     .past { display: flex; align-items: baseline; width: 100%; gap: 8px; border: 0; background: transparent; text-align: left; padding: 4px 6px; border-radius: 5px; cursor: default; }
-    .past:hover { background: var(--hover); }
+    .past:hover { background: var(--pet-hover); }
     .past .title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .past .sub { font-size: 11px; color: var(--muted); white-space: nowrap; }
+    .past .sub { font-size: 11px; color: var(--pet-muted); white-space: nowrap; }
     .link { border: 0; background: transparent; padding: 4px 6px; font-size: 11px; cursor: default; }
+    @media (prefers-reduced-motion: reduce) {
+      #panel.enter { animation: none; }
+      .spinner { animation: none; border-top-color: var(--pet-line); border-left-color: var(--pet-muted); }
+    }
   </style>
 </head>
 <body>
-  <div id="panel" data-tauri-drag-region="deep">
-    <div class="bar" data-tauri-drag-region>
-      <span class="mark" data-tauri-drag-region><svg viewBox="0 0 16 16"><path d="M7 2.5 8.2 6 11.5 7.2 8.2 8.4 7 12 5.8 8.4 2.5 7.2 5.8 6Z"/><path d="M12.5 1.5v3M11 3h3M12.5 11v3M11 12.5h3"/></svg></span>
+  <!-- No drag region: the chatbox is anchored to the cat and follows it; the cat itself is dragged. -->
+  <div id="panel" class="side-right">
+    <div class="bar">
+      <span class="brand">
+        <svg class="cat" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M5.1 9.6 3.9 4.1l4.5 2.6a9.4 9.4 0 0 1 7.2 0l4.5-2.6-1.2 5.5a8.1 8.1 0 1 1-13.8 0Z" fill="#c97b4a"/>
+          <circle cx="9.1" cy="12.5" r="1" fill="#3e2c22"/>
+          <circle cx="14.9" cy="12.5" r="1" fill="#3e2c22"/>
+          <path d="M12 14.1l-.9 1.1h1.8Z" fill="#7a4b2e"/>
+          <path d="M10.4 16.6h3.2" stroke="#7a4b2e" stroke-width="0.9"/>
+        </svg>
+        <span class="name">Tweakie</span>
+      </span>
       <input id="question" autocomplete="off" spellcheck="false" placeholder="Ask about what's on your screen…">
-      <button class="icon" id="history-btn" title="History"><svg viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9"/><path d="M2.3 2.2v2.6h2.6"/><path d="M8 5v3.2l2 1.3"/></svg></button>
-      <button class="icon" id="new-btn" title="New conversation (⌘N)"><svg viewBox="0 0 16 16"><path d="M8 2.5H4a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V8"/><path d="M12 1.8 14.2 4 8.6 9.6 6 10l.4-2.6Z"/></svg></button>
-      <button class="icon" id="close-btn" title="Close (Esc)"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+      <button class="icon" id="history-btn" title="History" aria-label="History"><svg viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9"/><path d="M2.3 2.2v2.6h2.6"/><path d="M8 5v3.2l2 1.3"/></svg></button>
+      <button class="icon" id="new-btn" title="New conversation (⌘N)" aria-label="New conversation"><svg viewBox="0 0 16 16"><path d="M8 2.5H4a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V8"/><path d="M12 1.8 14.2 4 8.6 9.6 6 10l.4-2.6Z"/></svg></button>
+      <button class="icon" id="close-btn" title="Close (Esc)" aria-label="Close"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
     </div>
-    <div id="chip" class="muted" data-tauri-drag-region></div>
-    <ul id="notes" class="warn" data-tauri-drag-region="false" hidden></ul>
-    <div id="history" data-tauri-drag-region="false" hidden></div>
-    <div id="transcript" data-tauri-drag-region="false" hidden></div>
+    <div id="chip" class="muted"></div>
+    <ul id="notes" class="warn" hidden></ul>
+    <div id="history" hidden></div>
+    <div id="transcript" hidden></div>
   </div>
   <script src="markdown.js"></script>
   <script src="panel.js"></script>

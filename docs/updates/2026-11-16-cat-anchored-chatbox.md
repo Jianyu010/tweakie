@@ -1,0 +1,20 @@
+- 2026-11-16 — **Cat-anchored chatbox and Windows companion geometry (#280)**: The Ask panel is
+  now the cat's chatbox. It opens beside the cat (right, left, above or below, with a 10 pt gap),
+  keeps the side chosen at open while it fits, and follows the cat on every locomotion frame and
+  on each content resize. While it is open the cat settles: locomotion, cursor avoidance and
+  re-docking are frozen and the cat faces the card, so moving the pointer into the input can no
+  longer make the cat dodge and drag the panel away. Opening it while the companion toggle is off
+  temporarily shows the cat (`summoned`, not persisted) and closing it restores the hidden state;
+  a snoozed cat wakes, and turning the companion off closes an open chatbox. The cat shows `typing`
+  while an answer is pending and `nod` when it arrives, and each raise from closed still starts a
+  new conversation. History and new-conversation stay in the chatbox; settings, companion and quit
+  stay in the tray; there is no right-click menu. The card uses the warm cream/brown pet palette,
+  a mini cat face and brand, a speech tail that points at the cat, a short scale/fade-in that
+  `prefers-reduced-motion` disables, and a calmer avatar frame rate under reduced motion.
+
+  The same behavior runs on Windows now that `OsDriver::display_bounds` (monitor bounds divided by
+  the per-monitor DPI scale, in Tauri's logical points) and `OsDriver::visible_windows`
+  (`EnumWindows` Z-order with desktop/shell/tool/cloaked/minimized filtering, DWM extended frame
+  bounds, UWP host resolution and capture-policy redaction) are implemented. See
+  [the companion spec](specs/2026-11-11-desktop-companion-ui-shell.md) §4.4 and
+  [the Windows driver guide](windows-driver.md). Refs #280.

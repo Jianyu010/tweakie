@@ -113,8 +113,17 @@ fn live_window(window: HWND, foreground_pid: u32, pid: u32) -> Option<WindowId> 
     (pid != 0 && pid == foreground_pid).then_some(WindowId(window.0 as usize as u64))
 }
 
+/// The process that owns a top-level window, before UWP host resolution. Zero when the window is
+/// gone or unreadable.
+pub(crate) fn window_owner(window: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid
+}
+
 /// The text of a top-level window. Empty titles are `None`, not an error.
-fn window_title(window: HWND) -> Option<String> {
+pub(crate) fn window_title(window: HWND) -> Option<String> {
     // SAFETY: no borrowed state; reads the length from the window's owning process.
     let length = unsafe { GetWindowTextLengthW(window) };
     if length <= 0 {

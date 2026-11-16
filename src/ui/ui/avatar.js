@@ -1184,6 +1184,12 @@ function drawCatFrame(tSec) {
 // pausing cleanly (0 GPU/CPU cost) when hidden or disabled.
 let lastFrameMs = performance.now();
 let companionEnabled = false;
+// Reduced motion keeps the cat alive but at a calm, low frame rate instead of 60fps.
+const reduceMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+let reduceMotion = reduceMotionQuery.matches;
+reduceMotionQuery.addEventListener("change", (e) => {
+  reduceMotion = e.matches;
+});
 /** @type {number | null} */
 let timerId = null;
 /** @type {number | null} */
@@ -1199,7 +1205,7 @@ function tickFrame() {
   }
   const nowMs = performance.now();
   const elapsedMs = nowMs - lastFrameMs;
-  if (elapsedMs < 8) {
+  if (elapsedMs < (reduceMotion ? 90 : 8)) {
     return;
   }
   const dt = Math.min(0.05, elapsedMs / 1000);
