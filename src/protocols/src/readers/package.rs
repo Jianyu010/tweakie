@@ -385,12 +385,12 @@ fn eocd_declared_directory(bytes: &[u8], at: usize) -> Option<(usize, usize, usi
             .and_then(|locator| read_u64(bytes, locator + 8))
             .and_then(|offset| usize::try_from(offset).ok())?;
         let (entries, size, offset) = zip64_directory(bytes, at).ok()?;
-        if entries == 0 || entries > MAX_PACKAGE_PARTS || offset.checked_add(size)? != record {
+        if entries == 0 || offset.checked_add(size)? != record {
             return None;
         }
         return Some((offset, entries, record));
     }
-    if entries == 0 || usize::from(entries) > MAX_PACKAGE_PARTS {
+    if entries == 0 {
         return None;
     }
     let offset = usize::try_from(offset).ok()?;
@@ -425,13 +425,13 @@ fn eocd_candidate_matches(
 }
 
 /// Walk central-directory headers from `offset` and record the position after each one. The walk
-/// stops at the first header that is malformed or outside the file, or at the part cap. `steps`
-/// bounds the headers examined across every offset, so a crafted window cannot make the search
-/// super-linear.
+/// stops at the first header that is malformed or outside the file, or after 65 535 headers (the
+/// most any end-of-directory record can declare). `steps` bounds the headers examined across every
+/// offset, so a crafted window cannot make the search super-linear.
 fn directory_chain(bytes: &[u8], offset: usize, steps: &mut usize) -> Vec<usize> {
     let mut ends = Vec::new();
     let mut cursor = offset;
-    while ends.len() < MAX_PACKAGE_PARTS && *steps > 0 {
+    while ends.len() < usize::from(u16::MAX) && *steps > 0 {
         if cursor.checked_add(46).is_none_or(|at| at > bytes.len())
             || read_u32(bytes, cursor) != Some(CENTRAL_SIGNATURE)
         {
@@ -800,11 +800,25 @@ mod tests {
         let mut record = real[real_eocd..].to_vec();
         record[16..20].copy_from_slice(&(directory as u32 + prefix).to_le_bytes());
         bytes.extend_from_slice(&record);
+        // Give the fake record a comment that reaches EOF, so it is an at-EOF candidate too and
+        // only the highest-first order can keep it from winning.
+        let comment_len = (bytes.len() - fake_at - 22) as u16;
+        bytes[fake_at + 20..fake_at + 22].copy_from_slice(&comment_len.to_le_bytes());
         assert_eq!(find_eocd(&bytes).unwrap(), real_at);
         assert_eq!(
             read_part(&bytes, "word/document.xml").unwrap().unwrap(),
             b"<w:document/>"
         );
+    }
+
+    #[test]
+    fn a_package_over_the_part_cap_is_unsupported() {
+        let entries = (0..=MAX_PACKAGE_PARTS)
+            .map(|_| TestEntry::stored("word/document.xml", b"x"))
+            .collect::<Vec<_>>();
+        let error = Package::parse(&build(&entries)).unwrap_err();
+        assert_eq!(error.kind, IssueKind::Unsupported);
+        assert!(error.message.contains("package parts"), "{}", error.message);
     }
 
     #[test]
