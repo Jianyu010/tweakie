@@ -509,7 +509,8 @@ state/position/duration/title and a `Downgraded` note that content capture is lo
 deadline. A successful snapshot is cached per normalized focused app: `applies` may reuse it
 for 2 seconds, and a streaming read may reuse the `applies` snapshot only within 1 second;
 a later read re-enumerates, so its state and position are current. An app change always
-re-enumerates.
+re-enumerates. `applies` and `read` share the same eligibility rule: a document path or a
+missing focused app never becomes a streaming source, even on an explicit read.
 
 Transcription is an injected `TranscriptionPort`; this crate bundles no model, starts no
 process and never picks an engine silently. Without a port the block still carries the locator
@@ -527,7 +528,9 @@ nothing. Encrypted media is detected and never transcribed. Engine segments are 
 the segments nearest the anchor are kept (the earliest when the anchor is unknown) so a late
 position still has a window, and a malformed batch is a `Downgraded` note. The inline window is ±30 s around the
 position (anchor 0 with `anchor_source: none`), in time order, at most 60 segments and 8 KiB;
-clipping is `content.truncated`. The block records the transcript source, channel (`file` or
+clipping is `content.truncated`. A single segment longer than 2000 characters is clipped, and
+that per-segment clip also sets `transcript.truncated` and `content.truncated`, so the block
+never claims completeness when text was dropped. The block records the transcript source, channel (`file` or
 `extracted`), segment and character counts, window counts, anchor, language and engine detail.
 An engine-reported transcript duration fills an absent channel duration. The inline block is
 the locator-plus-anchor reference: the full transcript is not inlined and stays behind the

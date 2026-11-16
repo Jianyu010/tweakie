@@ -20,7 +20,8 @@
   Engine segments are validated and sorted; empty, non-finite, negative or backwards segments are
   skipped with a note. More than 4000 segments are cut to the ones nearest the position (the
   earliest when no position is known), so a late position still has a window. The window is ±30 s
-  around the position, at most 60 segments and 8 KiB, with `content.truncated` for clipping; the
+  around the position, at most 60 segments and 8 KiB; `content.truncated` also covers a single
+  segment longer than 2000 characters, so a clipped segment never looks complete; the
   block records the source, channel (`file` or `extracted`), counts, anchor, language and engine
   detail. A transcript duration fills an absent channel duration. Remote streams and streaming
   apps stay metadata-only: the reader never fetches or records them and loopback capture is out
@@ -28,8 +29,9 @@
   app's OS media session and yields a `none` locator, session metadata and a `Downgraded` note;
   its `applies` probe bounds session enumeration to 500 ms; a successful snapshot is cached per
   normalized focused app for up to 2 s in `applies`, and a streaming read reuses it only within
-  1 s, otherwise re-enumerating for current state and position. Encrypted audio is never
-  transcribed.
+  1 s, otherwise re-enumerating for current state and position. `applies` and `read` share the
+  eligibility rule, so a document path or a missing app never becomes a stream. Encrypted audio
+  is never transcribed.
   `content.origin` is `file`, and `content.position_alignment` is `same-source`, `cross-source`
   or `unknown` under the video reader's rules. A local video is claimed only when both an engine
   and an extractor are injected, so an unconfigured capture does not add a second,

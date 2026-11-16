@@ -323,7 +323,7 @@ impl Reader for AudioReader {
                 AudioSourceKind::Streaming => unreachable!("detect never returns a stream"),
             };
         }
-        if context.document_path.is_some() || context.app.is_none() {
+        if !streaming_eligible(context) {
             return false;
         }
         let probe = Instant::now() + SESSION_DISCOVERY_TIMEOUT;
@@ -349,6 +349,16 @@ impl Reader for AudioReader {
         let mut sessions_snapshot = None;
         let source = match detect(context) {
             Some(source) => source,
+            None if !streaming_eligible(context) => {
+                return Err(ReaderFailure::spent(
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "audio_analyzer does not apply: the context names no audio file, video \
+                         file or audio URL",
+                    ),
+                    spent(started),
+                ));
+            }
             None => match self.session_snapshot(context, SESSION_PAIR_TTL, deadline, cancel) {
                 Ok(sessions) => match session_source(context, &sessions) {
                     Some(source) => {
@@ -762,6 +772,13 @@ fn detect(context: &ReaderContext) -> Option<AudioSource> {
         return source_for_path(path);
     }
     None
+}
+
+/// Whether the context can be a streaming app at all: no document path names a file source, and
+/// a focused app exists to match a session. `applies` and `read` share this rule so their claim
+/// decisions cannot drift.
+fn streaming_eligible(context: &ReaderContext) -> bool {
+    context.document_path.is_none() && context.app.is_some()
 }
 
 /// A streaming app with no file source: it has no locator, but the focused app's media session
@@ -1213,11 +1230,17 @@ fn render_transcript_window(segments: &[TranscriptSegment], anchor: f64) -> (Str
             truncated = true;
             break;
         }
+        let text = segment.text.trim();
+        if text.chars().count() > MAX_TRANSCRIPT_SEGMENT_CHARS {
+            // The per-segment cap drops text, so the block must not claim to be complete even
+            // when the aggregate window caps do not fire.
+            truncated = true;
+        }
         let line = format!(
             "[{} --> {}] {}",
             fmt_clock(segment.start_s),
             fmt_clock(segment.end_s),
-            one_line(segment.text.trim(), MAX_TRANSCRIPT_SEGMENT_CHARS)
+            one_line(text, MAX_TRANSCRIPT_SEGMENT_CHARS)
         );
         let separator = usize::from(!out.is_empty());
         let line_chars = line.chars().count() + separator;
@@ -1735,6 +1758,67 @@ mod tests {
             1,
             "the snapshot is reused instead of enumerating once per call"
         );
+    }
+
+    #[test]
+    fn an_explicit_read_of_a_document_context_never_claims_a_stream() {
+        let provider = Arc::new(CountingSessions {
+            sessions: MediaSessions {
+                current: Some(session("chrome.exe", "Track", 42.0, 300.0)),
+                sessions: Vec::new(),
+                issues: Vec::new(),
+            },
+            calls: AtomicU64::new(0),
+        });
+        let reader = AudioReader::new().with_media_sessions(provider.clone());
+        let failure = reader
+            .read(
+                &context(Some(Path::new("notes.txt")), None),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .expect_err("a document context does not apply");
+        assert_eq!(failure.issue.kind, IssueKind::Unsupported);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_explicit_read_without_a_focused_app_never_claims_a_stream() {
+        let provider = Arc::new(CountingSessions {
+            sessions: MediaSessions {
+                current: Some(session("chrome.exe", "Track", 42.0, 300.0)),
+                sessions: Vec::new(),
+                issues: Vec::new(),
+            },
+            calls: AtomicU64::new(0),
+        });
+        let reader = AudioReader::new().with_media_sessions(provider.clone());
+        let failure = reader
+            .read(
+                &ReaderContext::default(),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .expect_err("a context without an app does not apply");
+        assert_eq!(failure.issue.kind, IssueKind::Unsupported);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_long_segment_marks_the_transcript_and_content_truncated() {
+        let audio = scratch_path("long-segment.wav");
+        write(&audio, "RIFF");
+        let text = "a".repeat(MAX_TRANSCRIPT_SEGMENT_CHARS + 50);
+        let reader = reader_with_state(
+            audio_state(10.0, false, 4, file_url(&audio)),
+            Some(Arc::new(FixedTranscriber::new(Transcript {
+                segments: vec![segment(10.0, 11.0, &text)],
+                ..Transcript::default()
+            }))),
+        );
+        let text = read(&reader, &context(Some(&audio), None));
+        assert!(text.contains("transcript.truncated: true"), "{text}");
+        assert!(text.contains("content.truncated: true"), "{text}");
     }
 
     #[test]
