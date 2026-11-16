@@ -180,11 +180,14 @@ impl Reader for DocumentReader {
                     spent(started),
                 ));
             };
-            match &state.path {
-                Some(path) => {
+            match (&state.url, &state.path) {
+                (Some(url), _) => {
+                    source.locator = ReaderLocator::url(url.clone());
+                }
+                (None, Some(path)) => {
                     source.locator = ReaderLocator::file(path.to_string_lossy().into_owned());
                 }
-                None => {
+                (None, None) => {
                     live_unsaved = true;
                     let name = state
                         .display_name
@@ -527,10 +530,10 @@ fn state_matches_source(source: &DocumentSource, state: &DocumentLiveState) -> b
     match (&source.path, &state.path) {
         (Some(context), Some(live)) => same_document_path(context, live),
         // A live-only source has no path to compare. A file source whose app reports no path is
-        // a different document only when the app says it is unsaved; a provider that simply
-        // does not report identity keeps the state it read.
+        // a different document only when the app says it is unsaved or reports a web location;
+        // a provider that simply does not report identity keeps the state it read.
         (None, _) => true,
-        (Some(_), None) => !state.unsaved,
+        (Some(_), None) => !state.unsaved && state.url.is_none(),
     }
 }
 
@@ -2358,6 +2361,45 @@ mod tests {
         assert_eq!(field(&report, "locator.value"), r"C:\docs\report.docx");
         assert!(
             report.contains("its content was not read in this live-only read"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_web_hosted_live_document_uses_a_url_locator_not_unsaved() {
+        let provider = LiveOnlyProvider(Some(DocumentLiveState {
+            url: Some("https://example.sharepoint.com/report.docx".into()),
+            display_name: Some("report.docx".into()),
+            saved: Some(true),
+            dirty_source: Some("office-com.Saved".into()),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &live_only_context());
+        assert_eq!(field(&report, "locator.type"), "url");
+        assert_eq!(
+            field(&report, "locator.value"),
+            "https://example.sharepoint.com/report.docx"
+        );
+        assert_eq!(field(&report, "source.saved"), "true");
+        assert!(
+            !report.contains("the document has no saved file"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_web_location_state_for_a_file_source_is_not_merged() {
+        let doc = temp_doc("plain.txt", b"text");
+        let provider = FixedProvider(Some(DocumentLiveState {
+            url: Some("https://example.sharepoint.com/plain.txt".into()),
+            display_name: Some("plain.txt".into()),
+            ..DocumentLiveState::default()
+        }));
+        let reader = DocumentReader::with_position_provider(Arc::new(provider));
+        let report = read(&reader, &context_for(&doc.path));
+        assert!(
+            report.contains("does not match the focused document"),
             "{report}"
         );
     }

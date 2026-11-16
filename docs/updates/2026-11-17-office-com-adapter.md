@@ -8,7 +8,11 @@
   selected slides or shapes. Each snapshot carries `FullName`, the display name and `Saved`.
   A non-rooted `FullName` means the document has never been saved: `DocumentLiveState.unsaved`
   is set, the rooted `path` stays `None`, and the reader renders an `unsaved` locator with the
-  display name instead of a fabricated path. Among several open documents the adapter prefers
+  display name instead of a fabricated path. An `http(s)` `FullName` is instead a saved web
+  document: it sets `DocumentLiveState.url`, keeps `unsaved` false and renders a `url` locator,
+  since there is no local path to read. An undefined Word page (`wdUndefined`) or a page beyond
+  the reported page count is withheld with a note, and an Excel selection that is not a cell
+  range is noted without failing the sheet metadata. Among several open documents the adapter prefers
   the one named by the focused window, then the active one, then the first, and records the
   choice as a note; it inspects at most 64 documents. Reads run on a short-lived STA thread;
   the caller's deadline (capped at 2 s) and cancellation bound the wait, a timed-out worker is

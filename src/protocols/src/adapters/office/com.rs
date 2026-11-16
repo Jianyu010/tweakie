@@ -50,6 +50,9 @@ mod binding {
     // Word's read-only enum arguments.
     const WD_ACTIVE_END_PAGE_NUMBER: i32 = 3;
     const WD_STATISTIC_PAGES: i32 = 2;
+    /// Word returns this page number when the current view cannot be paginated, such as Web
+    /// Layout. It is not a real page.
+    const WD_UNDEFINED_PAGE: i32 = 9_999_999;
 
     pub(crate) struct ComBackend;
 
@@ -460,6 +463,11 @@ mod binding {
         notes: &mut Vec<Issue>,
     ) {
         let mut failed = false;
+        // Read the page count first so an undefined current page can be checked against it.
+        match document.call_integer("ComputeStatistics", WD_STATISTIC_PAGES) {
+            Ok(pages) if pages >= 0 => snapshot.pages = u32::try_from(pages).ok(),
+            _ => failed = true,
+        }
         match document
             .object("ActiveWindow")
             .and_then(|window| window.object("Selection"))
@@ -475,15 +483,26 @@ mod binding {
                     _ => failed = true,
                 }
                 match selection.call_integer("Information", WD_ACTIVE_END_PAGE_NUMBER) {
-                    Ok(page) if page > 0 => snapshot.page = u32::try_from(page).ok(),
-                    _ => failed = true,
+                    // `wdUndefined` means the view cannot paginate; the page count bounds a
+                    // real page as well.
+                    Ok(page) if page > 0 && page < WD_UNDEFINED_PAGE => {
+                        let page = u32::try_from(page).ok();
+                        if page.is_some_and(|page| snapshot.pages.is_some_and(|pages| page > pages))
+                        {
+                            notes.push(Issue::new(
+                                IssueKind::Downgraded,
+                                "Word reported a current page beyond the document's page count; \
+                                 it was not merged",
+                            ));
+                        } else {
+                            snapshot.page = page;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => failed = true,
                 }
             }
             Err(_) => failed = true,
-        }
-        match document.call_integer("ComputeStatistics", WD_STATISTIC_PAGES) {
-            Ok(pages) if pages >= 0 => snapshot.pages = u32::try_from(pages).ok(),
-            _ => failed = true,
         }
         if failed {
             notes.push(Issue::new(
@@ -529,17 +548,22 @@ mod binding {
         if active {
             match application.object("Selection") {
                 Ok(selection) => {
-                    match selection
+                    let areas = selection
                         .object("Areas")
-                        .and_then(|areas| areas.integer("Count"))
-                    {
-                        Ok(areas) if areas > 1 => {
+                        .and_then(|areas| areas.integer("Count"));
+                    let address = selection.text("Address");
+                    match (areas, address) {
+                        (Ok(areas), _) if areas > 1 => {
                             snapshot.selection = Some(counted(areas, "area"));
                         }
-                        _ => match selection.text("Address") {
-                            Ok(address) => snapshot.selection = Some(address),
-                            Err(_) => failed = true,
-                        },
+                        (_, Ok(address)) => snapshot.selection = Some(address),
+                        // A selected chart or shape has no cell address; that is not a failure
+                        // of the sheet metadata that was already read.
+                        _ => notes.push(Issue::new(
+                            IssueKind::Downgraded,
+                            "the active Excel selection is not a cell range; its address was not \
+                             read",
+                        )),
                     }
                 }
                 Err(_) => failed = true,

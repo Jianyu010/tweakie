@@ -105,6 +105,10 @@ pub struct DocumentLiveState {
     /// cannot name the file; [`Self::unsaved`] distinguishes that from a document with no saved
     /// copy.
     pub path: Option<PathBuf>,
+    /// A web location the opener reports instead of a local path, such as a SharePoint/OneDrive
+    /// document opened online. Such a document can be saved; it is not [`Self::unsaved`], but
+    /// the reader cannot read its bytes without downloading it.
+    pub url: Option<String>,
     /// The opener says the document has never been saved. Its display name is then the only
     /// locator; the reader never fabricates a path. `false` with no `path` means the provider
     /// did not report identity, not that the document is unsaved.

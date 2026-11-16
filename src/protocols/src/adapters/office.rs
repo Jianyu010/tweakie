@@ -92,10 +92,13 @@ pub(crate) struct OfficeSnapshot {
 
 impl OfficeSnapshot {
     /// The provider state. A `FullName` that is not rooted means the document has never been
-    /// saved: it becomes a display name, never a fabricated path.
+    /// saved, unless it is a web location: an online SharePoint/OneDrive document is saved but
+    /// has no local path to read. Either way it becomes a display name, never a fabricated path.
     fn into_live_state(self) -> DocumentLiveState {
-        let rooted = is_rooted_windows_path(&self.full_name);
+        let web = is_http_url(self.full_name.trim());
+        let rooted = !web && is_rooted_windows_path(&self.full_name);
         let path = rooted.then(|| PathBuf::from(&self.full_name));
+        let url = web.then(|| self.full_name.clone());
         let display_name = if !self.name.trim().is_empty() {
             Some(self.name)
         } else if let Some(path) = &path {
@@ -123,7 +126,8 @@ impl OfficeSnapshot {
             saved: self.saved,
             dirty_source,
             path,
-            unsaved: !rooted,
+            url,
+            unsaved: !rooted && !web,
             display_name,
             notes: self.notes,
         }
@@ -597,6 +601,27 @@ mod tests {
         assert_eq!(state.display_name.as_deref(), Some("Book1"));
         assert_eq!(state.saved, Some(false));
         assert_eq!(state.position.sheet.as_deref(), Some("Sheet1"));
+    }
+
+    #[test]
+    fn a_web_hosted_document_is_saved_with_a_url_and_no_path() {
+        let backend = FakeBackend::with(OfficeSnapshot {
+            full_name: "https://example.sharepoint.com/sites/team/Report.docx".into(),
+            name: "Report.docx".into(),
+            saved: Some(true),
+            pages: Some(4),
+            ..OfficeSnapshot::default()
+        });
+        let provider = OfficePositionProvider::with_backend(backend);
+        let state = state(&provider, &context("winword.exe", None));
+        assert_eq!(state.path, None);
+        assert!(!state.unsaved);
+        assert_eq!(
+            state.url.as_deref(),
+            Some("https://example.sharepoint.com/sites/team/Report.docx")
+        );
+        assert_eq!(state.display_name.as_deref(), Some("Report.docx"));
+        assert_eq!(state.saved, Some(true));
     }
 
     #[test]

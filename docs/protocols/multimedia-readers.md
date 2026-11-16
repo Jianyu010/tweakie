@@ -601,7 +601,11 @@ PowerPoint's current slide, slide count and selection size. It never starts, ope
 closes, activates or modifies a document and never reads text or cell contents. The focused
 path is preferred among several open documents, then the active one, then the first; each
 multi-document choice is a note. A non-rooted `FullName` is unsaved and becomes an `unsaved`
-locator with the display name. Reads run on a short-lived STA thread; the caller's deadline
+locator with the display name, unless it is an `http(s)` web location: an online
+SharePoint/OneDrive document is saved but has no local path, so it is reported as a `url`
+locator with the display name and no fabricated path. A current page beyond the reported page
+count, or a selection that is not a cell range, is withheld with a note rather than reported
+as evidence. Reads run on a short-lived STA thread; the caller's deadline
 (capped at 2 s) and cancellation bound the wait, a timed-out worker is detached, and a busy flag
 prevents a second worker until it finishes. COM failures, timeouts and cancellation are
 `Issue`s, never panics. macOS Office is `Unsupported` until a separate AppleScript/accessibility
