@@ -31,6 +31,7 @@ const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
 const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
 const ZIP64_EOCD_SIGNATURE: u32 = 0x0606_4b50;
 const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
+const DIGITAL_SIGNATURE: u32 = 0x0505_4b50;
 
 /// An end-of-central-directory record is 22 bytes plus a comment of at most 65 535 bytes.
 const MAX_EOCD_SEARCH: usize = 22 + u16::MAX as usize;
@@ -298,9 +299,10 @@ impl<'a> Package<'a> {
 /// Find the end-of-central-directory signature, searching no further back than the largest
 /// possible comment. Every signature position in that window is checked cheaply; only a record
 /// whose declared directory could end at the record is walked. Candidates whose declared comment
-/// ends exactly at the end of the file are walked first, so the real record is never hidden behind
-/// signature bytes in its own comment. The highest fully matching candidate wins; otherwise the
-/// highest candidate whose record at least fits is the fallback.
+/// ends exactly at the end of the file are walked first, in ascending position order, so the real
+/// record — always below anything inside its own comment — is walked before forged records can
+/// consume the walk budget. Otherwise the highest candidate whose record at least fits is the
+/// fallback.
 fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
     if bytes.len() < 22 {
         return Err(failed("the file is too small to be a ZIP package"));
@@ -330,10 +332,12 @@ fn find_eocd(bytes: &[u8]) -> Result<usize, Issue> {
             fitting.push((at, offset, size, entries, end));
         }
     }
-    // Waking a directory is bounded; the count is not, because a comment may legally hold any
-    // number of signature bytes and none of those should make a valid package unreadable.
+    // Walking a directory is bounded; the count is not, because a comment may legally hold any
+    // number of signature bytes and none of those should make a valid package unreadable. The
+    // real record is always lower than a forged one in its own comment, so walking candidates
+    // from the lowest position stops forged records from starving it of budget.
     let mut steps = MAX_EOCD_WALK_STEPS;
-    for (at, offset, size, entries, end) in at_end {
+    for (at, offset, size, entries, end) in at_end.into_iter().rev() {
         if directory_walk_matches(bytes, offset, size, entries, end, &mut steps) {
             return Ok(at);
         }
@@ -439,7 +443,35 @@ fn directory_walk_matches(
         };
         cursor = next;
     }
-    cursor == end
+    cursor == end || directory_trailer_matches(bytes, cursor, end)
+}
+
+/// Whether the bytes after the declared entries but inside the declared directory are recognised
+/// trailing records: the central-directory digital signature (`PK\x05\x05`) and zero padding.
+/// `Package::parse` accepts these after the entries, so the end-of-directory check must too. An
+/// embedded end-of-directory record and comment is not a recognised trailer.
+fn directory_trailer_matches(bytes: &[u8], mut at: usize, end: usize) -> bool {
+    while at < end {
+        let rest = bytes.get(at..end).unwrap_or_default();
+        if rest.iter().all(|byte| *byte == 0) {
+            return true;
+        }
+        if read_u32(bytes, at) != Some(DIGITAL_SIGNATURE) {
+            return false;
+        }
+        let Some(size) = read_u16(bytes, at + 4).map(usize::from) else {
+            return false;
+        };
+        let Some(next) = at
+            .checked_add(6)
+            .and_then(|next| next.checked_add(size))
+            .filter(|next| *next <= end)
+        else {
+            return false;
+        };
+        at = next;
+    }
+    at == end
 }
 
 /// Read the ZIP64 end-of-central-directory values when the classic record carries `0xFFFF`
@@ -669,6 +701,72 @@ mod tests {
         }
         bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"<w:document/>"
+        );
+    }
+
+    #[test]
+    fn forged_records_in_the_comment_cannot_starve_the_real_record() {
+        let entries = (0..400)
+            .map(|_| TestEntry::stored("word/document.xml", b"x"))
+            .collect::<Vec<_>>();
+        let mut bytes = build(&entries);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let directory = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]);
+        let records = 2_900usize;
+        let mut comment = Vec::with_capacity(records * 22);
+        for index in 0..records {
+            // Every forged record ends at EOF and declares the real directory with a size that
+            // reaches its own position, so all of its cheap checks pass.
+            let fake_at = eocd + 22 + index * 22;
+            let fake_size = fake_at as u32 - directory;
+            let fake_comment = (bytes.len() + records * 22 - fake_at - 22) as u16;
+            comment.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&0u16.to_le_bytes());
+            comment.extend_from_slice(&400u16.to_le_bytes());
+            comment.extend_from_slice(&400u16.to_le_bytes());
+            comment.extend_from_slice(&fake_size.to_le_bytes());
+            comment.extend_from_slice(&directory.to_le_bytes());
+            comment.extend_from_slice(&fake_comment.to_le_bytes());
+        }
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        assert_eq!(find_eocd(&bytes).unwrap(), eocd);
+        assert_eq!(
+            read_part(&bytes, "word/document.xml").unwrap().unwrap(),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn a_central_directory_digital_signature_after_the_entries_is_accepted() {
+        let mut bytes = build(&[TestEntry::stored("word/document.xml", b"<w:document/>")]);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("the end-of-directory record");
+        let trailer = [0x50, 0x4b, 0x05, 0x05, 0x04, 0x00, b's', b'i', b'g', b'n'];
+        bytes.splice(eocd..eocd, trailer.iter().copied());
+        let eocd = eocd + trailer.len();
+        let size = u32::from_le_bytes([
+            bytes[eocd + 12],
+            bytes[eocd + 13],
+            bytes[eocd + 14],
+            bytes[eocd + 15],
+        ]) + trailer.len() as u32;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
         assert_eq!(find_eocd(&bytes).unwrap(), eocd);
         assert_eq!(
             read_part(&bytes, "word/document.xml").unwrap().unwrap(),
