@@ -46,8 +46,12 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   The web page reader is implemented (#230): it returns a URL locator, reads a public page with
   a bounded anonymous fetch or a local HTML file, extracts clean article text and links, and
   accepts an injected `LivePageProvider` for selection, scroll and viewport text; a login or
-  anti-bot wall degrades to a locator plus an issue. The remaining concrete readers (#231–#233)
-  and the live page providers (#234–#236) remain in flight. Windows is the only platform with live reader evidence; macOS shares the same seam
+  anti-bot wall degrades to a locator plus an issue. The video reader is implemented (#231):
+  locator, explicit CDP/SMTC/file position with a seek-reset guard, bounded caption windows and
+  an optional injected keyframe provider. The audio reader is implemented (#232): locator,
+  explicit position, an injected `TranscriptionPort` (no bundled engine), a bounded transcript
+  window and an optional ffmpeg audio-track extractor; remote streams stay metadata-only. The
+  remaining document reader (#233) and the live page providers (#234–#236) remain in flight. Windows is the only platform with live reader evidence; macOS shares the same seam
   and is expected through AX, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: Implemented `ambient-rt` `AttentionWorkingSet` (model-free spatial +
   temporal multi-window attention scoring), upgraded `BehaviorEngine` (split-screen seam avoidance &

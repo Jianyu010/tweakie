@@ -2,8 +2,9 @@
 
 [Documentation updates](../UPDATES.md) · [Pending entries](../updates/README.md)
 
-**Status: implemented boundary (issue #224, part of #205). Readers and live adapters are
-in-flight child issues; the capability statuses below say what is actually verified.**
+**Status: implemented boundary (issue #224, part of #205). The PDF, web page, video and audio
+readers are implemented; the document family and live adapters are in-flight child issues; the
+capability statuses below say what is actually verified.**
 
 Stream 1 reads the long content a user is looking at: PDF, web page, video, audio, and the
 document family (TXT/MD/DOCX/XLSX/PPTX). The reader boundary is deliberately locator-first: a
@@ -492,11 +493,46 @@ window or a screenshots/history path. macOS compiles and tests the same local-fi
 ffmpeg paths; the SMTC fallback is `Unsupported` there, and live macOS browser position remains
 untested.
 
+## 5g. Audio reader
+
+`protocols::AudioReader` reads a local audio file, a local video file's audio track, or an
+`http(s)` audio URL (#232). It reports the locator, state, position, duration, the position
+source (`cdp`, `smtc`, `file` or `none`), the media element and the CDP `src`. Position follows
+the video reader's rules: CDP first with the seek-reset guard, SMTC as a fallback for the
+focused app (an exact file-stem title match only when the app id does not match), and a
+stored `file` position trusted as given. A remote stream is metadata only: the reader never
+fetches or records it, and loopback capture remains out of scope.
+
+Transcription is an injected `TranscriptionPort`; this crate bundles no model, starts no
+process and never picks an engine silently. Without a port the block still carries the locator
+and position plus an `Unsupported` note. A local video needs a separate injected
+`AudioExtractionPort`; the built-in `FfmpegAudio` runs `ffmpeg -i <file> -vn -ac 1 -ar 16000 -f
+wav` under the smaller of 30 seconds and the caller's remaining budget, kills it on
+cancellation, and removes the temporary WAV after the transcription attempt. A missing ffmpeg
+is `Unsupported` and writes nothing. Encrypted media is detected and never transcribed. Engine
+segments are validated (finite, non-negative, ordered times; non-empty text), sorted and capped
+at 4000; a malformed batch is a `Downgraded` note. The inline window is ±30 s around the
+position (anchor 0 with `anchor_source: none`), in time order, at most 60 segments and 8 KiB;
+clipping is `content.truncated`. The block records the transcript source, channel (`file` or
+`extracted`), segment and character counts, window counts, anchor, language and engine detail.
+An engine-reported transcript duration fills an absent channel duration. The inline block is
+the locator-plus-anchor reference: the full transcript is not inlined and stays behind the
+caller's evidence handle (the L4 seam). All provider seams receive the caller's deadline and
+observe `Cancel`. `content.origin` is `file`;
+`content.position_alignment` is `same-source` for a `file` position or a CDP position whose
+`src` names that file, `cross-source` for SMTC or an unmatched CDP source, otherwise `unknown`.
+`probe-cli` registers the reader without a media-state, transcription or extraction provider,
+so it reports metadata and the no-engine note for audio until a caller injects them, and leaves
+a local video to the video reader (the audio reader claims a video only when an engine is
+injected). macOS compiles the
+same local-file, extraction and transcript paths; SMTC is `Unsupported` there.
+
 ## 6. Out of scope for the boundary
 
-Actual audio/document readers (#232–#233), the COM, UIA and AX adapters
+Document readers (#233), the COM, UIA and AX adapters
 (#234–#236), OCR fallback, browser extensions, platform video adapters (Bilibili, YouTube),
-audio transcription, and platform-specific Feishu-class
+concrete transcription engines and models (the port is the boundary), loopback audio capture,
+meeting-app integrations, and platform-specific Feishu-class
 integrations are separate child issues. The boundary and manifest must not claim their
 capabilities as implemented. The generic accessible-text reader (#240) covers step 3 only; it
 is not a per-app adapter and does not replace any of the specific readers above. The CDP

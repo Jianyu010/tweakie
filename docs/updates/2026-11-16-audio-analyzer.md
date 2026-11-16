@@ -1,0 +1,32 @@
+- 2026-11-16 — **Audio reader (#232)**: `protocols::AudioReader` returns the local audio file,
+  local video or audio URL locator, an explicit position/duration and a bounded transcript
+  window. Position comes from an injected media-state provider as `cdp`, otherwise the OS media
+  session sensor as `smtc`, or a caller-supplied stored position as `file`; when none answers the
+  source is `none`. The position rules are the video reader's: an exact CDP position wins, an
+  SMTC fallback is accepted only for the focused app or an exact normalized file-stem title, and
+  a playing CDP element that reports 0 s with `readyState <= 1` is a suspected seek reset reported
+  as unknown instead of an exact timestamp. The block records state, position, duration,
+  `position_source`, the media element, the CDP `src` and a DRM flag. Transcription is an
+  injected `TranscriptionPort`: no engine, model or process is bundled (the dependency decision
+  recorded on #232), and without a port the locator/position report carries an `Unsupported`
+  note. A local video's audio track needs a separate injected `AudioExtractionPort`; the built-in
+  `FfmpegAudio` extracts a 16 kHz mono WAV under the smaller of 30 seconds and the caller's
+  remaining budget, kills ffmpeg on cancel, and removes the temporary WAV after the transcription
+  attempt. A missing ffmpeg is `Unsupported` and writes nothing. Engine segments are validated,
+  sorted and capped at 4000; empty, non-finite, negative or backwards segments are skipped with a
+  note. The window is ±30 s around the position, at most 60 segments and 8 KiB, with
+  `content.truncated` for clipping; the block records the source, channel (`file` or `extracted`),
+  counts, anchor, language and engine detail. A transcript duration fills an absent channel
+  duration. Remote streams stay metadata-only: the reader never fetches or records them and
+  loopback capture is out of scope. Encrypted audio is never transcribed. `content.origin` is
+  `file`, and `content.position_alignment` is `same-source`, `cross-source` or `unknown` under
+  the video reader's rules. A local video is claimed only when an engine is injected, so an
+  unconfigured capture does not add a second, transcript-less item to the video reader's.
+  `probe-cli` registers the reader without a state, engine or extractor, so it reports metadata
+  plus the no-engine note for audio until a caller injects them. Hermetic tests cover
+  a local WAV with a window, no engine, a remote stream, SMTC fallback, a seek reset, encrypted
+  audio, malformed and capped segments, transcript duration, engine failure, video extraction and
+  temporary-file removal, an expired budget, cancellation, applicability, a missing ffmpeg and
+  untrusted registry evidence. No live transcription or loopback evidence is claimed; macOS
+  compiles the same local-file, extraction and transcript paths with no SMTC fallback.
+  Refs #205 and #232.
