@@ -540,6 +540,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs an interactive desktop with visible windows"]
+    fn display_bounds_and_visible_windows_live() {
+        let displays = displays().expect("monitors");
+        for display in displays {
+            let bounds = display_bounds(display).expect("display bounds");
+            assert!(bounds.width > 0.0 && bounds.height > 0.0);
+            assert!(bounds.x.is_finite() && bounds.y.is_finite());
+        }
+
+        // Default deny: geometry is kept, identity is redacted.
+        let policy = CapturePolicy::default();
+        let windows = visible_windows(&policy).expect("visible windows");
+        assert!(
+            !windows.is_empty(),
+            "at least one application window is on screen"
+        );
+        for window in &windows {
+            assert!(window.rect.width > 0.0 && window.rect.height > 0.0);
+            assert!(window.rect.x >= 0.0 && window.rect.y >= 0.0);
+            assert!(window.rect.x + window.rect.width <= 1.000_001);
+            assert!(window.rect.y + window.rect.height <= 1.000_001);
+            assert!(window.app.is_none() && window.title.is_none());
+        }
+
+        // Allowing the running apps identifies at least one of the same windows.
+        let allowed: Vec<String> = crate::process::running_apps()
+            .into_iter()
+            .map(|app| app.id)
+            .collect();
+        policy.set(allowed);
+        let identified = visible_windows(&policy)
+            .expect("visible windows")
+            .into_iter()
+            .filter(|window| window.app.is_some())
+            .count();
+        assert!(identified > 0, "a running app's window stays identified");
+    }
+
+    #[test]
     #[ignore = "needs an interactive desktop and a monitor"]
     fn cursor_live() {
         let cursor = cursor().expect("cursor");
