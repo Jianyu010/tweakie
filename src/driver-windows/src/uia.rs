@@ -637,6 +637,21 @@ fn first_selection(pattern: &IUIAutomationTextPattern) -> Option<IUIAutomationTe
     unsafe { ranges.GetElement(0) }.ok()
 }
 
+/// An independent UIA range. The Rust `Clone` trait on a COM interface only AddRefs the same
+/// object, so mutating that alias with `ExpandToEnclosingUnit` or `MoveEndpointByRange` would
+/// move the source range too; UIA's own `Clone` method returns a separate range.
+fn clone_range(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRange> {
+    // SAFETY: calls UIA's Clone method on a live range; no state is changed.
+    unsafe { range.Clone() }.ok()
+}
+
+/// Whether a UIA `GetText(max + 1)` result may be truncated. UIA bounds the value in UTF-16
+/// units, so a byte- or scalar-count comparison could accept a truncated astral-character prefix
+/// as complete. A result at or below the cap was read whole.
+fn beyond_unit_cap(text: &str, cap: usize) -> bool {
+    text.encode_utf16().count() > cap
+}
+
 /// Compute the caret's line, column and line window from cloned ranges.
 fn caret_from(
     pattern: &IUIAutomationTextPattern,
@@ -646,8 +661,11 @@ fn caret_from(
     let max_line = usize::try_from(requested)
         .unwrap_or(MAX_CARET_LINE_CHARS)
         .clamp(1, MAX_CARET_LINE_CHARS);
-    let line_range = caret.clone();
-    // SAFETY: expands a private clone to its line; the user's selection is unchanged.
+    let Some(line_range) = clone_range(caret) else {
+        return Ok(None);
+    };
+    // SAFETY: expands an independent range to its line; the caret and the user's selection are
+    // unchanged.
     if unsafe { line_range.ExpandToEnclosingUnit(TextUnit_Line) }.is_err() {
         return Ok(None);
     }
@@ -677,8 +695,8 @@ fn caret_from(
 /// The caret's column, from the cloned line start to the caret start. A prefix beyond the cap
 /// reports no column instead of an unbounded read.
 fn caret_column(line: &IUIAutomationTextRange, caret: &IUIAutomationTextRange) -> Option<u32> {
-    let prefix = line.clone();
-    // SAFETY: shrinks a private clone; the caret range and the user's selection are unchanged.
+    let prefix = clone_range(line)?;
+    // SAFETY: shrinks an independent range; the line, caret and user's selection are unchanged.
     if unsafe {
         prefix.MoveEndpointByRange(
             TextPatternRangeEndpoint_End,
@@ -695,11 +713,10 @@ fn caret_column(line: &IUIAutomationTextRange, caret: &IUIAutomationTextRange) -
         unsafe { prefix.GetText(i32::try_from(MAX_CARET_COLUMN_CHARS + 1).unwrap_or(i32::MAX)) }
             .ok()?
             .to_string();
-    let count = text.chars().count();
-    if count > MAX_CARET_COLUMN_CHARS {
+    if beyond_unit_cap(&text, MAX_CARET_COLUMN_CHARS) {
         return None;
     }
-    u32::try_from(count + 1).ok()
+    u32::try_from(text.chars().count() + 1).ok()
 }
 
 /// The caret's line number, from the document start to the caret start. A prefix beyond the cap
@@ -724,7 +741,7 @@ fn caret_line(pattern: &IUIAutomationTextPattern, caret: &IUIAutomationTextRange
         unsafe { before.GetText(i32::try_from(MAX_CARET_DOCUMENT_CHARS + 1).unwrap_or(i32::MAX)) }
             .ok()?
             .to_string();
-    if text.chars().count() > MAX_CARET_DOCUMENT_CHARS {
+    if beyond_unit_cap(&text, MAX_CARET_DOCUMENT_CHARS) {
         return None;
     }
     Some(line_number(&text))
@@ -1400,6 +1417,25 @@ mod tests {
         let (text, truncated) = line_window(&long, 300);
         assert!(truncated);
         assert_eq!(text.unwrap().chars().count(), 300);
+    }
+
+    #[test]
+    fn caret_truncation_is_measured_in_utf16_units() {
+        // 40,000 astral characters are 80,000 UTF-16 units but only 40,000 characters; a
+        // character-count guard would accept a prefix the provider truncated at 65,537 units.
+        let astral = "😀".repeat(40_000);
+        assert_eq!(astral.chars().count(), 40_000);
+        assert!(beyond_unit_cap(&astral, MAX_CARET_COLUMN_CHARS));
+        // A prefix read whole, including one exactly at the cap, is not flagged.
+        assert!(!beyond_unit_cap(
+            &"a".repeat(MAX_CARET_COLUMN_CHARS),
+            MAX_CARET_COLUMN_CHARS
+        ));
+        assert!(beyond_unit_cap(
+            &"a".repeat(MAX_CARET_COLUMN_CHARS + 1),
+            MAX_CARET_COLUMN_CHARS
+        ));
+        assert!(!beyond_unit_cap("short", MAX_CARET_COLUMN_CHARS));
     }
 
     #[test]
