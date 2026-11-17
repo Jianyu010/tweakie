@@ -15,7 +15,7 @@ const { listen } = TAURI.event;
  * @typedef {{ question: string, answer: string }} Turn
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
  *   answer: string, status: string | null, error: string | null, busy: boolean,
- *   readOnly: boolean }} PanelState
+ *   readOnly: boolean, vision: boolean }} PanelState
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
  */
 
@@ -127,15 +127,18 @@ function progressEl(s) {
 function updateOpening(/** @type {ContextSummary} */ c) {
   const detail = c.document || c.host || c.title;
   const place = c.app && detail ? `${c.app} — ${detail}` : c.app || detail || "";
+  const vision = state?.vision === true;
   let line;
   if (place) line = c.app ? `You're in ${place}.` : `You're looking at ${place}.`;
+  else if (c.screenshot && !vision) line = "I captured your screen; this model reads text only.";
   else if (c.screenshot) line = "I can see your screen.";
   else if ((c.issues ?? []).length) line = "I can't see your screen.";
   else line = "I'm ready.";
 
   let hint;
   if (c.selectedChars) hint = "Ask about the selection.";
-  else if (c.screenshot) hint = "Ask about what's here.";
+  else if (c.screenshot && vision) hint = "Ask about what's here.";
+  else if (c.screenshot) hint = "Ask about it in words.";
   else if ((c.issues ?? []).length) hint = "You can still type a question.";
   else hint = "Ask me anything.";
 
@@ -166,7 +169,7 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   statusBtn.setAttribute("aria-label", `Context: ${full || "nothing captured"}. Toggle details.`);
   statusBtn.setAttribute("aria-expanded", String(detailsOpen));
 
-  const key = JSON.stringify([c, notes]);
+  const key = JSON.stringify([c, notes, state?.vision === true]);
   if (key === detailsKey) return;
   detailsKey = key;
   buildDetails(c, notes);
@@ -192,7 +195,11 @@ function buildDetails(c, notes) {
   if (c.selectedChars != null && c.selectedChars > 0) {
     add("Selection", `${c.selectedChars.toLocaleString()} ${c.selectedChars === 1 ? "character" : "characters"}`);
   }
-  add("Screenshot", c.screenshot ? "Attached" : "Not available");
+  let screenshot = "Not available";
+  if (c.screenshot) {
+    screenshot = state?.vision === true ? "Attached" : "Captured (not sent to this model)";
+  }
+  add("Screenshot", screenshot);
   if (c.recentActivity) add("Recent activity", "Attached");
   if (c.earlierScreens > 0) add("Earlier screens", String(c.earlierScreens));
   if (c.afterAsking) add("After asking", "Attached");
@@ -226,8 +233,10 @@ function renderSuggestions(/** @type {ContextSummary} */ c) {
   if (c.selectedChars) candidates.push("Explain the selection");
   if (c.document) candidates.push("What's in this file?");
   if (c.host) candidates.push("What's on this page?");
-  if (c.screenshot) candidates.push("Describe what you see");
-  if (candidates.length === 0) candidates.push("What can you see?");
+  if (c.screenshot && state?.vision === true) candidates.push("Describe what you see");
+  if (candidates.length === 0) {
+    candidates.push(state?.vision === true ? "What can you see?" : "What can you help with?");
+  }
 
   const seen = new Set();
   const items = [];
@@ -254,14 +263,20 @@ function updateComposer() {
   const busy = state?.busy === true;
   const readOnly = state?.readOnly === true;
   const text = input.value.trim();
+  // Disabling a focused input drops focus to the document body. When a resume turns the card
+  // read-only, move focus to a control that can still be used.
+  const focusWasInInput = document.activeElement === input;
   input.disabled = readOnly;
+  if (readOnly && (focusWasInInput || document.activeElement === document.body)) {
+    statusBtn.focus();
+  }
   input.placeholder = readOnly
     ? "Read-only conversation"
     : (state?.turns?.length ?? 0) > 0 || state?.pending != null
       ? "Ask a follow-up…"
-      : state?.context?.screenshot === false
-        ? "Ask me anything…"
-        : "Ask about what's on your screen…";
+      : state?.context?.screenshot === true && state?.vision === true
+        ? "Ask about what's on your screen…"
+        : "Ask me anything…";
   sendBtn.disabled = readOnly || (!busy && !text);
   sendBtn.classList.toggle("stop", busy);
   // `hidden` on SVGElement is not the HTMLElement IDL property; toggle the attribute instead.
@@ -285,6 +300,12 @@ function updateComposer() {
   suggestions.hidden = !quiet;
   // Typing or sending can hide/show the chip row; the card must shrink or grow with it.
   if (wasHidden !== suggestions.hidden) fit();
+}
+
+/** Focuses the composer, or the status capsule when a read-only conversation disabled it. */
+function focusComposer() {
+  if (!input.disabled) input.focus();
+  else statusBtn.focus();
 }
 
 function announce(/** @type {PanelState} */ s) {
@@ -335,7 +356,7 @@ async function showHistory() {
       row.onclick = async () => {
         showingHistory = false;
         await invoke("resume", { id: item.id });
-        input.focus();
+        focusComposer();
       };
       return row;
     });
@@ -393,6 +414,7 @@ function playEntry() {
 document.addEventListener("contextmenu", (e) => e.preventDefault());
 
 function close() {
+  composing = false;
   showingHistory = false;
   setDetails(false);
   invoke("close_panel");
@@ -400,17 +422,23 @@ function close() {
 
 function newConversation() {
   if (state?.busy) justStopped = true;
+  composing = false;
   showingHistory = false;
   setDetails(false);
   input.value = "";
   invoke("new_conversation");
-  input.focus();
+  focusComposer();
 }
 
 input.addEventListener("compositionstart", () => {
   composing = true;
 });
 input.addEventListener("compositionend", () => {
+  composing = false;
+});
+// An interrupted composition can end without `compositionend` (blur, reopen); never leave
+// Enter or Escape owned by a composition that is no longer running.
+input.addEventListener("blur", () => {
   composing = false;
 });
 input.addEventListener("input", () => updateComposer());
@@ -438,7 +466,7 @@ document.addEventListener("keydown", (e) => {
     if (showingHistory) {
       showingHistory = false;
       if (state) render(state);
-      input.focus();
+      focusComposer();
     } else if (state?.busy) {
       stopAnswer();
     } else {
@@ -457,16 +485,19 @@ $("history-btn").onclick = () => {
   if (showingHistory) {
     showingHistory = false;
     if (state) render(state);
-    input.focus();
+    focusComposer();
   } else {
     showHistory();
   }
 };
 statusBtn.onclick = () => {
-  setDetails(!detailsOpen);
+  const open = !detailsOpen;
+  setDetails(open);
+  if (open) contextDetails.focus();
 };
 notesBtn.onclick = () => {
   setDetails(true);
+  contextDetails.focus();
 };
 document.addEventListener("pointerdown", (e) => {
   if (!detailsOpen) return;
@@ -491,6 +522,7 @@ for (const type of ["pointerdown", "keydown", "wheel"]) {
 
 listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: string } | null }} */ e) => {
   const opened = e.payload ?? {};
+  composing = false;
   showingHistory = false;
   setDetails(false);
   input.value = typeof opened.prefill === "string" ? opened.prefill : "";
@@ -507,7 +539,7 @@ listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: 
     updateComposer();
     fit();
   }
-  input.focus();
+  focusComposer();
 });
 // The card follows the cat; when it flips to another side near a display edge, the tail flips too.
 listen("panel-side", (/** @type {{ payload: string }} */ e) => setSide(e.payload));
@@ -516,7 +548,5 @@ listen("smoke-question", (/** @type {{ payload: string }} */ e) => {
   input.value = e.payload;
   input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
 });
-window.addEventListener("focus", () => {
-  if (!input.disabled) input.focus();
-});
+window.addEventListener("focus", focusComposer);
 invoke("panel_state").then(render);

@@ -307,13 +307,16 @@ cat's card: the follow and attendance rules in §4.4 are unchanged.
   and capture issues. It is display data only: it is not added to `ContextPacket`, the prompt,
   the hunt or history, and the model request keeps using the packet's own description. The
   capsule names only real facts (no invented window counts or "titles only" state); its details
-  show the attached items, capture issues and the existing hunt notes.
+  show the attached items, capture issues and the existing hunt notes. `PanelState.vision`
+  mirrors the active provider's image support: a captured screenshot is shown as "Attached"
+  only when the model can receive it, and otherwise as captured-but-not-sent.
 - **Input:** a full-width row with an arrow that becomes `Stop` in place while an answer runs.
   Empty input is disabled; a read-only resumed conversation disables the row. Enter sends, and
   IME composition is never interrupted.
 - **Suggestions:** up to three chips, each gated by a fact (selection, document, host, screenshot)
-  rather than by a model conclusion. There are no proactive proposals, action buttons, undo, or
-  model-backed suggestions in P1.
+  rather than by a model conclusion. The visual chip also requires a vision-capable provider, so
+  the card never offers a question the model cannot answer from the screen. There are no
+  proactive proposals, action buttons, undo, or model-backed suggestions in P1.
 - **Escape:** with history open it closes history; with an answer running it stops that answer;
   otherwise it closes the card. The stop is the existing `cancel` command; no new conversation or
   model path is introduced.

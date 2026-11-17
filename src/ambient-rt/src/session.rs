@@ -55,6 +55,9 @@ pub struct PanelState {
     pub busy: bool,
     /// A past conversation shown for reading only; the panel must not offer to send to it.
     pub read_only: bool,
+    /// Whether the configured provider can receive the captured screenshot. Display only: the
+    /// page uses it to avoid claiming an attachment a text-only model never gets.
+    pub vision: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -286,6 +289,8 @@ impl Session {
             error: self.error.clone(),
             busy: self.busy,
             read_only: self.read_only,
+            // The session does not own provider configuration; `App::panel_snapshot` fills this.
+            vision: false,
         }
     }
 }
@@ -659,6 +664,7 @@ mod tests {
         assert_eq!(value["context"]["selectedChars"], 2);
         assert_eq!(value["context"]["screenshot"], false);
         assert_eq!(value["readOnly"], false);
+        assert_eq!(value["vision"], false);
         assert!(value["context"]["issues"].is_array());
         assert!(value.get("read_only").is_none(), "the page reads camelCase");
     }

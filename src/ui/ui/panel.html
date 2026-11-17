@@ -180,10 +180,15 @@
     .icon:active { background: var(--pet-pressed); }
     svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
     .icon:focus-visible, .status:focus-visible, .send:focus-visible, .chip:focus-visible,
-    .past:focus-visible, .link:focus-visible, .notes-link:focus-visible {
+    .past:focus-visible, .link:focus-visible, #notes-btn:focus-visible,
+    #context-details:focus-visible {
       outline: 2px solid var(--pet-accent);
       outline-offset: 2px;
     }
+
+    /* Keep `hidden` authoritative for this page's flex containers, including the transcript and
+       the suggestion row, even if the shared sheet's rule ever changes. */
+    #opening[hidden], #transcript[hidden], .suggestions[hidden] { display: none; }
 
     /* The opening is the card's one spoken line; it disappears once a turn exists. */
     #opening { display: flex; flex-direction: column; gap: 1px; }
@@ -364,7 +369,7 @@
       </span>
     </header>
 
-    <section id="context-details" hidden aria-label="What Tweakie can see">
+    <section id="context-details" hidden tabindex="0" aria-label="What Tweakie can see">
       <div id="context-list"></div>
       <div id="context-issues" hidden>
         <h2>Capture issues</h2>

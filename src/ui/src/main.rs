@@ -294,8 +294,15 @@ impl App {
     /// while its run is the panel's: a task preempted across one of those moves can still write
     /// them, and they belong to an ask that is no longer there.
     pub fn panel_snapshot(&self) -> PanelState {
+        // Read the provider before taking the session lock, so the two are never held together.
+        // A missing provider cannot receive a screenshot either.
+        let vision = lock(&self.provider)
+            .as_ref()
+            .is_some_and(|provider| provider.supports_images());
         let session = lock(&self.session);
-        session.snapshot(self.panel_notes_for(session.run_id()))
+        let mut snapshot = session.snapshot(self.panel_notes_for(session.run_id()));
+        snapshot.vision = vision;
+        snapshot
     }
 
     /// Notes shown at the top of the panel for run `run`. Reads the hunt slots without locking
