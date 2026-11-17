@@ -757,7 +757,7 @@
             "column": "L2",
             "line_text": "L2"
           },
-          "notes": "UIA TextPattern caret line/column and current line text. Requires the accessibility tree; other editors are untested."
+          "notes": "Implemented read-only adapter (#236): UI Automation TextPattern2 caret (or a collapsed selection as the insertion point; a non-collapsed selection is not a caret), 1-based line and column, and a 300-character current-line window. A longer line, a line or column prefix beyond the bounded UTF-16 read, or a provider failure is a Downgraded issue; a missing active caret, TextPattern or accessibility tree is Unsupported. Requires an expected PID and re-checks the element's PID, window ancestry, dialog-field identity and password state on the worker. Never focuses, scrolls, types, writes the clipboard or changes the selection. Other editors are out of scope; CI does not start Notepad."
         },
         {
           "app": "any",

@@ -280,8 +280,13 @@ where
     let spawned = std::thread::Builder::new()
         .name(worker_name.into())
         .spawn(move || {
-            let _reset = BusyReset(worker_busy);
-            let _ = sender.send(work(Some(limit), worker_cancel));
+            // Release the guard before publishing the result, so a caller that immediately
+            // starts the next read never observes its own completed worker as still in flight.
+            let result = {
+                let _reset = BusyReset(worker_busy);
+                work(Some(limit), worker_cancel)
+            };
+            let _ = sender.send(result);
         });
     if let Err(error) = spawned {
         busy.store(false, Ordering::Release);
@@ -393,5 +398,23 @@ mod tests {
         assert_eq!(identity.path, None);
         assert!(identity.unsaved);
         assert_eq!(identity.display_name.as_deref(), Some("Book1"));
+    }
+
+    #[test]
+    fn a_completed_read_releases_its_guard_before_the_caller_returns() {
+        let busy = Arc::new(AtomicBool::new(false));
+        for _ in 0..2 {
+            run_bounded(
+                Arc::clone(&busy),
+                "Example",
+                Duration::from_secs(1),
+                None,
+                &Cancel::default(),
+                "tweakie-test-live",
+                |_, _| Ok(()),
+            )
+            .expect("a completed read is not refused as busy");
+        }
+        assert!(!busy.load(Ordering::Acquire));
     }
 }

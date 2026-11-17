@@ -1,7 +1,7 @@
 //! Windows implementation of [`driver::OsDriver`] (issue #5).
 //!
-//! Implemented today: the focused app and cursor, UI Automation selection, browser URL and the
-//! UI tree, Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`), Credential
+//! Implemented today: the focused app and cursor, UI Automation selection, caret and browser
+//! URL, the UI tree, Windows.Graphics.Capture screenshots, the global hotkey (`hotkey`), Credential
 //! Manager secrets (`credential`), and the Recorder's `watch_input`/`capture_pause` (`input`,
 //! `pause`). `perform` and `request_permission` still return [`DriverError::Unsupported`]; the
 //! comments below name the Windows API to start from.
@@ -29,10 +29,10 @@ mod uia;
 use std::sync::Arc;
 
 use driver::{
-    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback,
-    HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionStatus,
-    Platform, ProcessIdentity, Rect, Result, Screenshot, ScreenshotRequest, SystemProxy, UiNode,
-    UiTreeRequest, VisibleWindow, WatchId, WindowId,
+    CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey,
+    HotKeyCallback, HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission,
+    PermissionStatus, Platform, ProcessIdentity, Rect, Result, Screenshot, ScreenshotRequest,
+    SystemProxy, TextCaret, UiNode, UiTreeRequest, VisibleWindow, WatchId, WindowId,
 };
 
 #[derive(Debug)]
@@ -180,6 +180,24 @@ impl OsDriver for WindowsDriver {
         self.uia.ui_tree(*request, window.0 as isize)
     }
 
+    // UI Automation TextPattern on the focused element (GetCaretRange, or a collapsed selection
+    // as the insertion point). A read without an expected pid is unbound and refused: another app
+    // may be focused by the time the worker runs. The foreground window is checked against the
+    // policy first, like ui_tree, and the worker then checks the element's pid and that it still
+    // sits inside that window, so a focus change cannot return another app's (or dialog's) caret.
+    // Only reads run: no focus, selection, scroll or clipboard change (#236).
+    fn text_caret(&self, request: &CaretRequest) -> Result<Option<TextCaret>> {
+        let Some(pid) = request.expected_pid else {
+            return Ok(None);
+        };
+        let Some(window) =
+            process::foreground_checked_window(&self.policy, Some(pid), "text_caret")?
+        else {
+            return Ok(None);
+        };
+        self.uia.text_caret(*request, window.0 as isize)
+    }
+
     // SendInput for mouse and keyboard (KEYEVENTF_UNICODE for TypeText). Not needed for the
     // v0 ask flow; can stay unsupported until the action ladder (issue #17).
     fn perform(&self, _action: &InputAction) -> Result<()> {
@@ -242,5 +260,18 @@ mod tests {
     fn driver_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WindowsDriver>();
+    }
+
+    #[test]
+    fn an_unbound_caret_read_is_refused() {
+        let driver = WindowsDriver::new();
+        let request = CaretRequest {
+            expected_pid: None,
+            ..CaretRequest::default()
+        };
+        let caret = driver
+            .text_caret(&request)
+            .expect("a refused read is not an error");
+        assert_eq!(caret, None);
     }
 }

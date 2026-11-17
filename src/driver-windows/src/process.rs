@@ -139,13 +139,15 @@ pub(crate) fn window_title(window: HWND) -> Option<String> {
     (!title.trim().is_empty()).then_some(title)
 }
 
-/// The foreground window to read for `ui_tree`. `Ok(None)` when there is no foreground window.
-/// Unidentified and unallowed apps are refused (#177). When `expected_pid` is set, a foreground
-/// window from another process is refused too: the caller's context names an app, and reading a
-/// window the user switched to in between would return the wrong app's text (#240).
-pub(crate) fn ui_tree_window(
+/// The foreground window to read for `ui_tree` or `text_caret`. `Ok(None)` when there is no
+/// foreground window. Unidentified and unallowed apps are refused (#177). When `expected_pid` is
+/// set, a foreground window from another process is refused too: the caller's context names an
+/// app, and reading a window the user switched to in between would return the wrong app's text
+/// (#240). `operation` names the refused driver call in the error.
+pub(crate) fn foreground_checked_window(
     policy: &CapturePolicy,
     expected_pid: Option<u32>,
+    operation: &'static str,
 ) -> Result<Option<HWND>> {
     // SAFETY: no arguments; returns the current foreground window or null.
     let window = unsafe { GetForegroundWindow() };
@@ -155,7 +157,7 @@ pub(crate) fn ui_tree_window(
     let (pid, path) = window_app(window);
     let Some(path) = path else {
         return Err(os(
-            "ui_tree",
+            operation,
             "the foreground app could not be identified".into(),
         ));
     };
@@ -166,15 +168,23 @@ pub(crate) fn ui_tree_window(
         ..Default::default()
     };
     if policy.is_excluded(&app) {
-        return Err(os("ui_tree", "the foreground app is excluded".into()));
+        return Err(os(operation, "the foreground app is excluded".into()));
     }
     if expected_pid.is_some_and(|expected| expected != pid) {
         return Err(os(
-            "ui_tree",
+            operation,
             "the foreground app changed before the accessibility read".into(),
         ));
     }
     Ok(Some(window))
+}
+
+/// The foreground window for a UI Automation tree read.
+pub(crate) fn ui_tree_window(
+    policy: &CapturePolicy,
+    expected_pid: Option<u32>,
+) -> Result<Option<HWND>> {
+    foreground_checked_window(policy, expected_pid, "ui_tree")
 }
 
 /// The apps running now: every visible top-level window's owner, including minimized windows,

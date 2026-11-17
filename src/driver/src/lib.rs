@@ -154,6 +154,15 @@ pub trait OsDriver: Send + Sync {
     /// stable identity cannot be read (fail closed).
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode>;
 
+    /// The focused text control's caret line, column and a bounded line window (Windows UI
+    /// Automation TextPattern; #236). Read-only: the driver must not focus, click, type, scroll,
+    /// write the clipboard or change the selection. `Ok(None)` means the focused control exposes
+    /// no active caret, or the request is unbound (no `expected_pid`). The default keeps a driver
+    /// without a caret channel source-compatible and reports [`DriverError::Unsupported`].
+    fn text_caret(&self, _request: &CaretRequest) -> Result<Option<TextCaret>> {
+        Err(DriverError::unsupported("text_caret", self.platform()))
+    }
+
     // ---- input and actions -------------------------------------------------------------
 
     /// Perform one input action. Policy checks happen before this call, not inside drivers.
@@ -598,6 +607,53 @@ pub struct UiNode {
     /// complete. An untruncated tree has this `false` on every node.
     pub truncated: bool,
     pub children: Vec<UiNode>,
+}
+
+// ---- text caret types ------------------------------------------------------------------
+
+/// What to read through [`OsDriver::text_caret`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaretRequest {
+    /// The process the focused element must belong to. A read without it is unbound and must
+    /// return `Ok(None)`: another app may be focused by the time a worker runs.
+    pub expected_pid: Option<u32>,
+    /// The most characters of the current line to return. A driver clamps this to its own bound.
+    pub max_line_chars: u32,
+}
+
+impl Default for CaretRequest {
+    fn default() -> Self {
+        Self {
+            expected_pid: None,
+            max_line_chars: 300,
+        }
+    }
+}
+
+/// A text control's caret position and line window. Lines and columns are 1-based.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextCaret {
+    /// The caret's line, when the bounded read of the text before it reached the document start.
+    pub line: Option<u32>,
+    /// The caret's column in characters, when the bounded read reached the line start.
+    pub column: Option<u32>,
+    /// The current line without its line terminator, capped at the requested length. `None` for
+    /// a blank line.
+    pub line_text: Option<String>,
+    /// The line was longer than the requested cap; `line_text` is its prefix.
+    pub truncated: bool,
+    /// Fields the provider failed to read. They are also absent from `line`, `column` and
+    /// `line_text`, so a caller can distinguish a provider error from an over-cap read instead of
+    /// explaining both as a size limit.
+    pub unread: Vec<CaretField>,
+}
+
+/// One field of [`TextCaret`] that a provider failed to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaretField {
+    Line,
+    Column,
+    LineText,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

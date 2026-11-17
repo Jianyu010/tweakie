@@ -65,8 +65,13 @@ pub struct DocumentPosition {
     pub slide: Option<u32>,
     /// The presentation's slide count (PowerPoint).
     pub slides: Option<u32>,
+    /// The caret's 1-based line, when the channel reports one (Notepad UIA).
     pub line: Option<u32>,
+    /// The caret's 1-based column in characters (Notepad UIA).
     pub column: Option<u32>,
+    /// A bounded window of the caret's current line, never the whole document (Notepad UIA).
+    /// The adapter caps it; an empty line reports no text.
+    pub line_text: Option<String>,
     /// The app's selection as metadata, never document text: a character range, a cell range,
     /// a shape/slide count.
     pub selection: Option<String>,
@@ -87,6 +92,7 @@ impl DocumentPosition {
             && self.slides.is_none()
             && self.line.is_none()
             && self.column.is_none()
+            && self.line_text.is_none()
             && self.selection.is_none()
             && self.used_range.is_none()
     }

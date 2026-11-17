@@ -1,4 +1,4 @@
-//! UI Automation: the selected text, the browser address bar and the UI tree.
+//! UI Automation: the selected text, the text caret, the browser address bar and the UI tree.
 //!
 //! COM objects are apartment-bound, so one lazily started worker thread owns the
 //! `IUIAutomation` client; callers only send it a request and wait for an owned value. This keeps
@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use driver::{DriverError, Rect, Result, UiNode, UiRole, UiTreeRequest};
+use driver::{
+    CaretField, CaretRequest, DriverError, Rect, Result, TextCaret, UiNode, UiRole, UiTreeRequest,
+};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -26,16 +28,17 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationElementArray, IUIAutomationTextPattern, IUIAutomationTextPattern2,
-    IUIAutomationValuePattern, TreeScope_Children, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_PaneControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Line, TreeScope_Children, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
 use windows::core::{BOOL, IUnknown, Interface};
@@ -44,6 +47,7 @@ use crate::browser::{self, Candidate};
 
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const SELECTED_TEXT_TIMEOUT: Duration = Duration::from_secs(5);
+const CARET_TIMEOUT: Duration = Duration::from_secs(4);
 const BROWSER_URL_TIMEOUT: Duration = Duration::from_secs(10);
 const UI_TREE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Naming the element under a click must not hold the input worker for long.
@@ -75,6 +79,18 @@ const MAX_CANDIDATES: usize = 16;
 const MAX_SCAN_ELEMENTS: i32 = 256;
 /// A wedged worker cannot be stopped, so at most one replacement may exist while it drains.
 const MAX_LIVE_WORKERS: usize = 2;
+/// The hard cap on a requested line window. The Notepad adapter asks for 300; a caller cannot
+/// make the provider return an unbounded line.
+const MAX_CARET_LINE_CHARS: usize = 4_096;
+/// Extra UTF-16 units fetched with the line so a terminator at the cap does not look like a
+/// longer line.
+const CARET_TEXT_SLACK: usize = 8;
+/// A longer line prefix yields no column rather than an unbounded read. `GetText` bounds the
+/// value in UTF-16 units; treating the count as characters only makes the bound stricter.
+const MAX_CARET_COLUMN_CHARS: usize = 65_536;
+/// A longer text before the caret yields no line number rather than reading the whole buffer.
+/// Bounded in UTF-16 units like the column.
+const MAX_CARET_DOCUMENT_CHARS: usize = 1_048_576;
 
 /// The UI Automation worker handle, started on first use.
 #[derive(Debug, Default)]
@@ -101,6 +117,12 @@ enum Request {
         request: UiTreeRequest,
         window: isize,
         reply: Sender<Result<UiNode>>,
+    },
+    TextCaret {
+        request: CaretRequest,
+        /// The window the policy check resolved; the focused element must still sit inside it.
+        window: isize,
+        reply: Sender<Result<Option<TextCaret>>>,
     },
     ElementAt {
         point: POINT,
@@ -143,6 +165,22 @@ impl Uia {
             },
             UI_TREE_TIMEOUT,
             "ui_tree",
+        )
+    }
+
+    pub(crate) fn text_caret(
+        &self,
+        request: CaretRequest,
+        window: isize,
+    ) -> Result<Option<TextCaret>> {
+        self.request(
+            |reply| Request::TextCaret {
+                request,
+                window,
+                reply,
+            },
+            CARET_TIMEOUT,
+            "text_caret",
         )
     }
 
@@ -333,6 +371,15 @@ fn serve(automation: &IUIAutomation, request: Request) {
                 .unwrap_or_else(|_| Err(os("ui_tree", "UI Automation panicked".into())));
             let _ = reply.send(result);
         }
+        Request::TextCaret {
+            request,
+            window,
+            reply,
+        } => {
+            let result = catch_unwind(AssertUnwindSafe(|| text_caret(automation, request, window)))
+                .unwrap_or_else(|_| Err(os("text_caret", "UI Automation panicked".into())));
+            let _ = reply.send(result);
+        }
         Request::ElementAt {
             point,
             pid,
@@ -505,6 +552,330 @@ fn join_selection(parts: &[String]) -> Option<String> {
         }
     }
     (!text.is_empty()).then_some(text)
+}
+
+// ---- text caret ------------------------------------------------------------------------
+
+/// The focused text control's caret line, column and line window. UI Automation is only queried:
+/// focus, selection, scroll position and the clipboard are never changed, and every range
+/// operation below runs on a clone, never on the live selection.
+fn text_caret(
+    automation: &IUIAutomation,
+    request: CaretRequest,
+    window: isize,
+) -> Result<Option<TextCaret>> {
+    // SAFETY: reads the focused element from a live client; no state is changed.
+    let focused = match unsafe { automation.GetFocusedElement() } {
+        Ok(focused) => focused,
+        Err(error)
+            if error.code().0 as u32
+                == windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTAVAILABLE =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(os(
+                "text_caret",
+                format!("GetFocusedElement failed: {error}"),
+            ));
+        }
+    };
+
+    // The caller checked one app and window before reading; the element in front now must still
+    // be that app's and inside that window. Focus can move while the request waits for the
+    // worker, including to another field in the same process (a find/replace dialog).
+    let Some(pid) = request.expected_pid else {
+        return Ok(None);
+    };
+    if !belongs_to(&focused, pid) || !inside_window(automation, &focused, window) {
+        return Ok(None);
+    }
+    // A password field's caret and line are never read, even if a provider offers TextPattern.
+    if is_password(&focused) || !is_text_editor(&focused) {
+        return Ok(None);
+    }
+
+    // TextPattern2 reports the active caret directly. A provider with only TextPattern usually
+    // reports the insertion point as its selection, so a collapsed first selection is the
+    // fallback. A non-collapsed selection names no active end, so it is never treated as a caret.
+    // SAFETY: pattern lookups on a live element; a provider may expose only one of the two.
+    if let Ok(pattern) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
+    {
+        let mut active = BOOL(0);
+        // SAFETY: reads the caret of a live pattern; no state is changed.
+        if let Ok(caret) = unsafe { pattern.GetCaretRange(&mut active) }
+            && active.as_bool()
+        {
+            return caret_from(&pattern, &caret, request.max_line_chars);
+        }
+        if let Some(caret) = first_selection(&pattern) {
+            return caret_from(&pattern, &caret, request.max_line_chars);
+        }
+        return Ok(None);
+    }
+    if let Ok(pattern) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+        && let Some(caret) = first_selection(&pattern)
+    {
+        return caret_from(&pattern, &caret, request.max_line_chars);
+    }
+    Ok(None)
+}
+
+/// Whether the focused element is a document text control rather than another field in the same
+/// window. Dialog fields also expose TextPattern, but their caret belongs to a search, replace or
+/// line-number box, not the document; Notepad names them in their automation id or name. This is
+/// a bounded heuristic, not a proof of which control is the document.
+fn is_text_editor(element: &IUIAutomationElement) -> bool {
+    // SAFETY: reads properties of a live element; no state is changed.
+    let control_type = unsafe { element.CurrentControlType() }
+        .ok()
+        .map(|kind| kind.0);
+    let text_control = matches!(control_type, Some(id)
+        if id == UIA_DocumentControlTypeId.0 || id == UIA_EditControlTypeId.0);
+    if !text_control {
+        return false;
+    }
+    let automation_id = property(unsafe { element.CurrentAutomationId() });
+    let name = property(unsafe { element.CurrentName() });
+    !is_dialog_field(&automation_id, &name)
+}
+
+/// Whether an edit control's id or name marks it as a find/replace/go-to field. Notepad's
+/// dialogs and flyouts are in the same process as the document, so a pid check cannot exclude
+/// them; the field's own identity has to. A word list is a heuristic: a localized provider that
+/// names the field something else is still treated as the document.
+fn is_dialog_field(automation_id: &str, name: &str) -> bool {
+    let automation_id = automation_id.to_ascii_lowercase();
+    if [
+        "search",
+        "find",
+        "replace",
+        "goto",
+        "linenumber",
+        "line number",
+    ]
+    .iter()
+    .any(|word| automation_id.contains(word))
+    {
+        return true;
+    }
+    let name = name.trim().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "find"
+            | "search"
+            | "find what"
+            | "replace"
+            | "replace with"
+            | "go to line"
+            | "line number"
+            | "查找"
+            | "搜索"
+            | "查找内容"
+            | "替换"
+            | "替换为"
+            | "转到行"
+            | "行号"
+    )
+}
+
+/// The first selected range, only when it is a collapsed insertion point. When nothing is
+/// selected, text providers report a collapsed range at the insertion point, which is the caret a
+/// TextPattern-only provider can offer. A selected range holds text, and UI Automation does not
+/// say which end is the active caret, so its start is not a safe substitute.
+fn first_selection(pattern: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRange> {
+    // SAFETY: reads the selection from a live pattern; no copy or focus is triggered.
+    let ranges = unsafe { pattern.GetSelection() }.ok()?;
+    // SAFETY: reads the count and one element from a live range array.
+    let count = unsafe { ranges.Length() }.ok()?;
+    if count <= 0 {
+        return None;
+    }
+    let range = unsafe { ranges.GetElement(0) }.ok()?;
+    is_collapsed(&range).then_some(range)
+}
+
+/// Whether a text range is empty, so its start and end are the same insertion point.
+fn is_collapsed(range: &IUIAutomationTextRange) -> bool {
+    // SAFETY: compares two endpoints of a live range; no state is changed.
+    let order = unsafe {
+        range.CompareEndpoints(
+            TextPatternRangeEndpoint_Start,
+            range,
+            TextPatternRangeEndpoint_End,
+        )
+    };
+    order == Ok(0)
+}
+
+/// An independent UIA range. The Rust `Clone` trait on a COM interface only AddRefs the same
+/// object, so mutating that alias with `ExpandToEnclosingUnit` or `MoveEndpointByRange` would
+/// move the source range too; UIA's own `Clone` method returns a separate range.
+fn clone_range(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRange> {
+    // SAFETY: calls UIA's Clone method on a live range; no state is changed.
+    unsafe { range.Clone() }.ok()
+}
+
+/// Whether a UIA `GetText(max + 1)` result may be truncated. UIA bounds the value in UTF-16
+/// units, so a byte- or scalar-count comparison could accept a truncated astral-character prefix
+/// as complete. A result at or below the cap was read whole.
+fn beyond_unit_cap(text: &str, cap: usize) -> bool {
+    text.encode_utf16().count() > cap
+}
+
+/// Compute the caret's line, column and line window from cloned ranges. A field the provider
+/// fails to read is listed in [`TextCaret::unread`]; a field omitted because its bounded read hit
+/// a cap is not, so the caller can tell a failure from a size limit.
+fn caret_from(
+    pattern: &IUIAutomationTextPattern,
+    caret: &IUIAutomationTextRange,
+    requested: u32,
+) -> Result<Option<TextCaret>> {
+    let max_line = usize::try_from(requested)
+        .unwrap_or(MAX_CARET_LINE_CHARS)
+        .clamp(1, MAX_CARET_LINE_CHARS);
+    let mut unread = Vec::new();
+    let (line_text, truncated, column) = match clone_range(caret) {
+        // SAFETY: expands an independent range to its line; the caret and the user's selection
+        // are unchanged.
+        Some(line_range) if unsafe { line_range.ExpandToEnclosingUnit(TextUnit_Line) }.is_ok() => {
+            // A provider counts `maxLength` in UTF-16 units, and an astral character costs two
+            // of them, so fetch twice the character cap plus slack before deciding whether the
+            // line is longer. SAFETY: reads text from a live range; the fetch is capped below.
+            let fetch = max_line.saturating_mul(2).saturating_add(CARET_TEXT_SLACK);
+            let (line_text, truncated) =
+                match unsafe { line_range.GetText(i32::try_from(fetch).unwrap_or(i32::MAX)) } {
+                    Ok(text) => line_window(&text.to_string(), max_line),
+                    Err(_) => {
+                        unread.push(CaretField::LineText);
+                        (None, false)
+                    }
+                };
+            let column = caret_column(&line_range, caret, &mut unread);
+            (line_text, truncated, column)
+        }
+        _ => {
+            unread.push(CaretField::LineText);
+            unread.push(CaretField::Column);
+            (None, false, None)
+        }
+    };
+    let line = caret_line(pattern, caret, &mut unread);
+    Ok(Some(TextCaret {
+        line,
+        column,
+        line_text,
+        truncated,
+        unread,
+    }))
+}
+
+/// The caret's column, from the cloned line start to the caret start. A prefix beyond the cap
+/// reports no column instead of an unbounded read; a provider failure is recorded as unread.
+fn caret_column(
+    line: &IUIAutomationTextRange,
+    caret: &IUIAutomationTextRange,
+    unread: &mut Vec<CaretField>,
+) -> Option<u32> {
+    let Some(prefix) = clone_range(line) else {
+        unread.push(CaretField::Column);
+        return None;
+    };
+    // SAFETY: shrinks an independent range; the line, caret and user's selection are unchanged.
+    if unsafe {
+        prefix.MoveEndpointByRange(
+            TextPatternRangeEndpoint_End,
+            caret,
+            TextPatternRangeEndpoint_Start,
+        )
+    }
+    .is_err()
+    {
+        unread.push(CaretField::Column);
+        return None;
+    }
+    // SAFETY: reads text from a live range; the fetch is capped.
+    let Ok(text) =
+        (unsafe { prefix.GetText(i32::try_from(MAX_CARET_COLUMN_CHARS + 1).unwrap_or(i32::MAX)) })
+    else {
+        unread.push(CaretField::Column);
+        return None;
+    };
+    let text = text.to_string();
+    if beyond_unit_cap(&text, MAX_CARET_COLUMN_CHARS) {
+        return None;
+    }
+    u32::try_from(text.chars().count() + 1).ok()
+}
+
+/// The caret's line number, from the document start to the caret start. A prefix beyond the cap
+/// reports no line rather than reading the whole buffer; a provider failure is recorded as unread.
+fn caret_line(
+    pattern: &IUIAutomationTextPattern,
+    caret: &IUIAutomationTextRange,
+    unread: &mut Vec<CaretField>,
+) -> Option<u32> {
+    // SAFETY: reads the document range from a live pattern; no state is changed.
+    let Ok(before) = (unsafe { pattern.DocumentRange() }) else {
+        unread.push(CaretField::Line);
+        return None;
+    };
+    // SAFETY: shrinks a private copy of the document range to end at the caret.
+    if unsafe {
+        before.MoveEndpointByRange(
+            TextPatternRangeEndpoint_End,
+            caret,
+            TextPatternRangeEndpoint_Start,
+        )
+    }
+    .is_err()
+    {
+        unread.push(CaretField::Line);
+        return None;
+    }
+    // SAFETY: reads text from a live range; the fetch is capped.
+    let Ok(text) = (unsafe {
+        before.GetText(i32::try_from(MAX_CARET_DOCUMENT_CHARS + 1).unwrap_or(i32::MAX))
+    }) else {
+        unread.push(CaretField::Line);
+        return None;
+    };
+    let text = text.to_string();
+    if beyond_unit_cap(&text, MAX_CARET_DOCUMENT_CHARS) {
+        return None;
+    }
+    Some(line_number(&text))
+}
+
+/// The current line without its terminator, capped at `max_chars`, and whether it was longer.
+fn line_window(text: &str, max_chars: usize) -> (Option<String>, bool) {
+    let text = text.trim_end_matches(['\r', '\n']);
+    let mut chars = text.chars();
+    let window: String = chars.by_ref().take(max_chars).collect();
+    let truncated = chars.next().is_some();
+    ((!window.is_empty()).then_some(window), truncated)
+}
+
+/// A 1-based line number counted from the text before the caret. Both CRLF and a lone CR or LF
+/// are one line break, so the number does not depend on the provider's terminator style.
+fn line_number(text: &str) -> u32 {
+    let mut line = 1u32;
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\n' => line = line.saturating_add(1),
+            '\r' => {
+                line = line.saturating_add(1);
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            _ => {}
+        }
+    }
+    line
 }
 
 fn browser_url(automation: &IUIAutomation, window: isize) -> Result<Option<String>> {
@@ -1116,6 +1487,70 @@ mod tests {
     }
 
     #[test]
+    fn counts_caret_lines_across_terminator_styles() {
+        assert_eq!(line_number(""), 1);
+        assert_eq!(line_number("one"), 1);
+        assert_eq!(line_number("one\n"), 2);
+        assert_eq!(line_number("one\n\ntwo"), 3);
+        assert_eq!(line_number("one\r\ntwo"), 2);
+        assert_eq!(line_number("one\rtwo"), 2);
+        assert_eq!(line_number("one\r\ntwo\r\n"), 3);
+        assert_eq!(line_number("one\r\rtwo"), 3);
+        assert_eq!(line_number("one\n\rtwo"), 3);
+    }
+
+    #[test]
+    fn the_line_window_drops_the_terminator_and_caps_characters() {
+        assert_eq!(
+            line_window("hello\r\n", 10),
+            (Some("hello".to_string()), false)
+        );
+        assert_eq!(line_window("\r\n", 10), (None, false));
+        assert_eq!(
+            line_window("abcdefghij", 4),
+            (Some("abcd".to_string()), true)
+        );
+        // A line exactly at the cap with its terminator is not truncated.
+        assert_eq!(
+            line_window("abcd\r\n", 4),
+            (Some("abcd".to_string()), false)
+        );
+        let long = "中".repeat(400);
+        let (text, truncated) = line_window(&long, 300);
+        assert!(truncated);
+        assert_eq!(text.unwrap().chars().count(), 300);
+    }
+
+    #[test]
+    fn find_replace_and_line_number_fields_are_not_editors() {
+        assert!(is_dialog_field("", "Find what"));
+        assert!(is_dialog_field("ReplaceEdit", ""));
+        assert!(is_dialog_field("GoToLineTextBox", ""));
+        assert!(is_dialog_field("", "行号"));
+        assert!(!is_dialog_field("TextEditor", "Notepad"));
+        assert!(!is_dialog_field("15", ""));
+    }
+
+    #[test]
+    fn caret_truncation_is_measured_in_utf16_units() {
+        // 40,000 astral characters are 80,000 UTF-16 units but only 40,000 characters; a
+        // character-count guard would accept a prefix the provider truncated at 65,537 units.
+        let astral = "😀".repeat(40_000);
+        assert_eq!(astral.chars().count(), 40_000);
+        assert!(beyond_unit_cap(&astral, MAX_CARET_COLUMN_CHARS));
+        // A prefix read whole, including one exactly at the cap, is not flagged.
+        assert!(!beyond_unit_cap(
+            &"a".repeat(MAX_CARET_COLUMN_CHARS),
+            MAX_CARET_COLUMN_CHARS
+        ));
+        assert!(beyond_unit_cap(
+            &"a".repeat(MAX_CARET_COLUMN_CHARS + 1),
+            MAX_CARET_COLUMN_CHARS
+        ));
+        assert!(!beyond_unit_cap("short", MAX_CARET_COLUMN_CHARS));
+    }
+
+    #[test]
     fn clamps_tree_limits() {
         assert_eq!(tree_limits(&UiTreeRequest::default()), (12, 2_000));
         assert_eq!(
@@ -1194,6 +1629,37 @@ mod tests {
         let driver = crate::WindowsDriver::new();
         println!("{:?}", driver.selected_text(None));
         assert!(driver.selected_text(None).is_ok());
+    }
+
+    #[test]
+    #[ignore = "needs an interactive desktop with the caret in a text control"]
+    fn text_caret_live() {
+        let driver = crate::WindowsDriver::new();
+        // The default capture policy is default-deny, so allowing only the focused app is what
+        // the manual probe needs. An unbound read is also refused by design, so bind it to that
+        // app's pid the way the Notepad adapter does; otherwise this probe could not run the
+        // caret path at all.
+        let Some(app) = driver.focused_app().ok() else {
+            eprintln!("no foreground app; nothing to probe");
+            return;
+        };
+        let (Some(pid), Some(id)) = (app.pid, app.id.clone()) else {
+            eprintln!("the foreground app has no pid or identity; nothing to probe");
+            return;
+        };
+        driver.policy.set(vec![id]);
+        let request = CaretRequest {
+            expected_pid: Some(pid),
+            ..CaretRequest::default()
+        };
+        let caret = driver.text_caret(&request).expect("text caret");
+        println!("pid {pid} -> {caret:?}");
+        assert!(
+            caret.is_none_or(|caret| {
+                caret.line.is_some() || caret.column.is_some() || caret.line_text.is_some()
+            }),
+            "a focused text control should report at least one caret field"
+        );
     }
 
     /// A focused browser works, or pass `TWEAKIE_TEST_BROWSER_PID` to test a window that is not

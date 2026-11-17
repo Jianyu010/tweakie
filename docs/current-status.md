@@ -64,10 +64,14 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   metadata through the `KWPS`/`KET`/`KWPP` ProgIDs (with `Path` empty never leaked as a path) and
   adds a PDF page seam: the path comes from the WPS process command line and the current/total
   from the PDF window's UIA label, with an issue instead of a guessed page for a different tree.
-  The PDF reader is now registered with that provider. The Notepad adapter (#236) remains in
-  flight. Windows is the only platform with live reader evidence; macOS shares the same seam and
-  is expected through AX, Office COM and WPS report `Unsupported` there pending separate
-  adapters, and Linux is compile/test only.
+  The PDF reader is now registered with that provider. The Notepad adapter (#236) reads the
+  focused document's caret line, column and a 300-character line window through a read-only UI
+  Automation `text_caret` driver seam (TextPattern2 `GetCaretRange`, or a collapsed selection as
+  the insertion point), reports a missing caret, a provider failure or a bounded read as an
+  issue, refuses unbound reads and dialog fields, and never focuses, scrolls or changes the
+  selection. Windows is the only platform with live reader evidence; macOS
+  shares the same seam and is expected through AX, Office COM and WPS report `Unsupported` there
+  pending separate adapters, and Linux is compile/test only.
 - **Stream 2 (#206, #195)**: Implemented `ambient-rt` `AttentionWorkingSet` (model-free spatial +
   temporal multi-window attention scoring), upgraded `BehaviorEngine` (split-screen seam avoidance &
   ping-pong hold hysteresis) and `PresentationArbiter` (working-set highlight retention & cognitive

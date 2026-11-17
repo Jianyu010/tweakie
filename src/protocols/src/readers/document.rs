@@ -682,6 +682,11 @@ fn with_live_position(mut report: ReaderReport, position: &DocumentPosition) -> 
     if let Some(column) = position.column {
         report = report.position("column", column.to_string());
     }
+    if let Some(line_text) = &position.line_text
+        && !line_text.is_empty()
+    {
+        report = report.position("line_text", line_text.clone());
+    }
     if let Some(selection) = &position.selection {
         report = report.position("selection", selection.clone());
     }
@@ -2835,6 +2840,7 @@ mod tests {
             position: DocumentPosition {
                 line: Some(4),
                 column: Some(2),
+                line_text: Some("the caret line".into()),
                 source: Some("uia".into()),
                 ..DocumentPosition::default()
             },
@@ -2846,6 +2852,8 @@ mod tests {
         let report = read(&reader, &context_for(&doc.path));
         assert_eq!(field(&report, "position.line"), "4");
         assert_eq!(field(&report, "position.column"), "2");
+        assert_eq!(field(&report, "position.line_text"), "the caret line");
+        assert_eq!(field(&report, "position.position_source"), "uia");
         assert_eq!(field(&report, "content.freshness"), "stale");
         assert_eq!(field(&report, "source.saved"), "false");
         assert!(!report.contains("content.freshness: live"), "{report}");
