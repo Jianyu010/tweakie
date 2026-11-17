@@ -1299,8 +1299,8 @@ fn chatbox_candidate(avatar: ScreenRect, size: (f64, f64), side: ChatboxSide) ->
     }
 }
 
-/// Whether the chatbox on `side` fits entirely inside `display`; opening uses this to pick a
-/// side, and the side then stays fixed for the life of the panel.
+/// Whether the chatbox on `side` fits entirely inside `display`. Opening uses this to pick the
+/// first side with room; following keeps that side while it still fits.
 pub fn chatbox_side_fits(
     avatar: ScreenRect,
     size: (f64, f64),
@@ -1314,8 +1314,24 @@ pub fn chatbox_side_fits(
         && r.y + r.height <= display.y + display.height
 }
 
-/// Places the fixed chatbox on the side chosen at open, clamped into `display`. The open anchor
-/// and `resize_panel` reuse it so a taller transcript grows around the same spot.
+/// The side to keep while the open chatbox follows the cat: `preferred` while it still fits,
+/// otherwise the first side with room. Keeping the open-time side avoids flipping the card back
+/// and forth as the cat crosses a fit boundary.
+pub fn follow_chatbox_side(
+    avatar: ScreenRect,
+    size: (f64, f64),
+    display: ScreenRect,
+    preferred: ChatboxSide,
+) -> ChatboxSide {
+    if chatbox_side_fits(avatar, size, display, preferred) {
+        preferred
+    } else {
+        place_chatbox_near_avatar(avatar, size, display).1
+    }
+}
+
+/// Places the chatbox on `side` of the avatar's current position, clamped into `display`. The
+/// open card and `resize_panel` reuse it as the cat moves and the transcript grows.
 pub fn place_chatbox_on_side(
     avatar: ScreenRect,
     size: (f64, f64),
@@ -1655,6 +1671,52 @@ mod tests {
             place_chatbox_near_avatar(rect(-440.0, 200.0, 72.0, 72.0), (460.0, 200.0), negative);
         assert!(placed.x >= negative.x && placed.x + placed.width <= negative.x + negative.width);
         assert!(placed.y >= negative.y && placed.y + placed.height <= negative.y + negative.height);
+    }
+
+    #[test]
+    fn chatbox_rect_moves_with_the_avatar() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let size = (460.0, 200.0);
+        let before = place_chatbox_on_side(
+            rect(300.0, 400.0, 72.0, 72.0),
+            size,
+            display,
+            ChatboxSide::Right,
+        );
+        let after = place_chatbox_on_side(
+            rect(400.0, 430.0, 72.0, 72.0),
+            size,
+            display,
+            ChatboxSide::Right,
+        );
+        assert_eq!(after.x - before.x, 100.0);
+        assert_eq!(after.y - before.y, 30.0);
+    }
+
+    #[test]
+    fn following_keeps_the_open_side_until_it_no_longer_fits() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let size = (460.0, 200.0);
+        // Mid-screen: a left side chosen at open is kept even though opening would prefer right.
+        assert_eq!(
+            follow_chatbox_side(
+                rect(600.0, 400.0, 72.0, 72.0),
+                size,
+                display,
+                ChatboxSide::Left
+            ),
+            ChatboxSide::Left
+        );
+        // Flush with the right edge: right no longer fits, so the card flips left.
+        assert_eq!(
+            follow_chatbox_side(
+                rect(1840.0, 400.0, 72.0, 72.0),
+                size,
+                display,
+                ChatboxSide::Right
+            ),
+            ChatboxSide::Left
+        );
     }
 
     #[test]

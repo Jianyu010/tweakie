@@ -32,8 +32,9 @@ use tauri::{
 
 use crate::companion::{
     AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE, ChatboxSide,
-    CompanionCoordinator, CompanionStep, HIGHLIGHT, is_cursor_over_avatar_body,
-    normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
+    CompanionCoordinator, CompanionStep, HIGHLIGHT, follow_chatbox_side,
+    is_cursor_over_avatar_body, normalize_to_screen_rect, place_chatbox_near_avatar,
+    place_chatbox_on_side,
 };
 use crate::settings::Settings;
 use serde::Serialize;
@@ -108,15 +109,11 @@ pub struct App {
     /// The chatbox's logical size, kept in sync by `resize_panel`.
     pub chatbox_size: Mutex<(f64, f64)>,
     /// The avatar position the window is actually showing (the motion controller's in-between
-    /// frame), not the engine's destination. The chatbox anchors to this while the cat walks.
+    /// frame), not the engine's destination. The open chatbox follows this while the cat walks.
     displayed_avatar: Mutex<ScreenRect>,
     /// The monitor `displayed_avatar` belongs to. Mixed-DPI logical rects can overlap, so the
     /// area a point falls in is ambiguous; the monitor the cat was actually placed on is not.
     displayed_monitor: Mutex<Option<MonitorInfo>>,
-    /// The fixed placement chosen when the chatbox opened; `resize_panel` reuses it.
-    chatbox_anchor: Mutex<Option<ChatboxAnchor>>,
-    /// Whether the speech tail was last shown, so `panel-tail` is emitted only on change.
-    chatbox_tail: Mutex<bool>,
 }
 
 /// One walk leg, interpolated in physical pixels between its endpoints; `from`/`to` are the
@@ -145,14 +142,6 @@ impl WalkLeg {
             self.start.1 + (self.end.1 - self.start.1) * t,
         )
     }
-}
-
-/// Where the open chatbox lives. It is fixed when the panel opens: the cat may later walk away
-/// while the user reads or answers elsewhere, and the card must not chase it across the screen.
-#[derive(Clone, Copy)]
-struct ChatboxAnchor {
-    avatar: ScreenRect,
-    monitor: Option<MonitorInfo>,
 }
 
 pub fn now_ms() -> u64 {
@@ -601,23 +590,19 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
         } else {
             companion.avatar_rect()
         };
-        // Publish the anchor before opening the chatbox: the companion loop settles the cat at
-        // `displayed_avatar` as soon as it sees the transition, and must not read the old spot.
+        // Publish the drawn position before opening the chatbox: the companion loop settles the
+        // cat at `displayed_avatar` as soon as it sees the transition, and must not read the old
+        // spot. The open card follows this position while the unattended cat moves.
         *lock(&state.displayed_avatar) = avatar;
         let monitor = monitor_holding(&monitors, avatar_monitor.or(anchor_monitor), avatar)
             .or(anchor_monitor);
         *lock(&state.displayed_monitor) = monitor;
-        // The card is fixed from here on: it may be unattended while the cat walks away, and
-        // following the cat would chase the card across the screen after the user's attention
-        // left. `resize_panel` reuses this anchor as the transcript grows.
-        *lock(&state.chatbox_anchor) = Some(ChatboxAnchor { avatar, monitor });
         let (_, side) = place_chatbox_near_avatar(avatar, size, display);
         companion.set_chatbox(Some(side));
         companion.react_to_open(now);
         side
     };
     *lock(&state.chatbox_side) = Some(side);
-    *lock(&state.chatbox_tail) = false;
     commands::emit_panel(app);
     let _ = app.emit_to(
         PANEL,
@@ -627,8 +612,6 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
             side: side.as_str(),
         },
     );
-    let _ = app.emit_to(PANEL, "panel-tail", true);
-    *lock(&state.chatbox_tail) = true;
     // Position before showing, so a reused panel never flashes at its previous spot.
     place_chatbox(app);
     let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, size.1));
@@ -636,48 +619,57 @@ fn show_panel_with_prefill(app: &AppHandle, prefill: Option<String>) {
     let _ = panel.set_focus();
 }
 
-/// Places the open chatbox at the fixed anchor chosen when it opened. Called on open and when
-/// `resize_panel` changes the height; the cat moving does not move the card.
+/// Places the open chatbox beside the cat's currently drawn position. Called on open, when
+/// `resize_panel` changes the height, and on every avatar motion frame. The side chosen at open
+/// is kept while it fits and flips to a side with room near a display edge.
 pub(crate) fn place_chatbox(app: &AppHandle) {
+    let monitors = get_available_monitors(app);
+    place_chatbox_with(app, &monitors);
+}
+
+fn place_chatbox_with(app: &AppHandle, monitors: &[MonitorInfo]) {
     let state = app.state::<App>();
     let Some(side) = *lock(&state.chatbox_side) else {
-        return;
-    };
-    let Some(anchor) = *lock(&state.chatbox_anchor) else {
         return;
     };
     let Some(panel) = app.get_webview_window(PANEL) else {
         return;
     };
     let size = *lock(&state.chatbox_size);
+    let avatar = *lock(&state.displayed_avatar);
     // A cached monitor from a display that was unplugged or rescaled is ignored; fall back to the
     // first connected display like the rest of the companion placement.
-    let monitors = get_available_monitors(app);
-    let Some(monitor) = monitor_holding(&monitors, anchor.monitor, anchor.avatar)
+    let Some(monitor) = monitor_holding(monitors, *lock(&state.displayed_monitor), avatar)
         .or_else(|| monitors.first().copied())
     else {
         return;
     };
-    let rect = place_chatbox_on_side(anchor.avatar, size, monitor.work_rect, side);
+    let side = follow_chatbox_side(avatar, size, monitor.work_rect, side);
+    if *lock(&state.chatbox_side) != Some(side) {
+        *lock(&state.chatbox_side) = Some(side);
+        let _ = app.emit_to(PANEL, "panel-side", side.as_str());
+    }
+    let rect = place_chatbox_on_side(avatar, size, monitor.work_rect, side);
     set_companion_window_pos(&panel, rect.x, rect.y, Some(&monitor), false);
 }
 
-/// Whether the pointer is over the fixed open chatbox. The card is not a focus target for this
-/// signal: hovering it still counts as attention, and the caller treats it as mechanical only.
+/// Whether the pointer is over the open chatbox at its current position. The card is not a focus
+/// target for this signal: hovering it still counts as attention, and the caller treats it as
+/// mechanical only.
 fn chatbox_contains(
     state: &App,
     monitors: &[MonitorInfo],
     cursor_monitor: Option<MonitorInfo>,
     point: (f64, f64),
 ) -> bool {
-    let (Some(side), Some(anchor)) = (*lock(&state.chatbox_side), *lock(&state.chatbox_anchor))
-    else {
+    let Some(side) = *lock(&state.chatbox_side) else {
         return false;
     };
+    let avatar = *lock(&state.displayed_avatar);
     // Mirror `place_chatbox`: a cached monitor from a display that was unplugged or rescaled is
     // ignored and the card moves to the first connected display, so the hit test must use the
     // same fallback or hovering the visible card would stop counting as attendance.
-    let Some(monitor) = monitor_holding(monitors, anchor.monitor, anchor.avatar)
+    let Some(monitor) = monitor_holding(monitors, *lock(&state.displayed_monitor), avatar)
         .or_else(|| monitors.first().copied())
     else {
         return false;
@@ -690,46 +682,11 @@ fn chatbox_contains(
         return false;
     }
     let size = *lock(&state.chatbox_size);
-    let rect = place_chatbox_on_side(anchor.avatar, size, monitor.work_rect, side);
+    let rect = place_chatbox_on_side(avatar, size, monitor.work_rect, side);
     point.0 >= rect.x
         && point.0 < rect.x + rect.width
         && point.1 >= rect.y
         && point.1 < rect.y + rect.height
-}
-
-/// Shows the speech tail only while the cat is still where the card points. Once the unattended
-/// cat walks away, the card stays put and stops claiming the cat is speaking.
-fn sync_chatbox_tail(app: &AppHandle, monitors: &[MonitorInfo], avatar: ScreenRect) {
-    let state = app.state::<App>();
-    let attached = {
-        let anchor = *lock(&state.chatbox_anchor);
-        match anchor {
-            Some(anchor) => {
-                // Resolve the card's monitor the same way `place_chatbox` does: a cached monitor
-                // from a display that was unplugged or rescaled falls back to the first connected
-                // display, which is where the card actually is.
-                let card_monitor = monitor_holding(monitors, anchor.monitor, anchor.avatar)
-                    .or_else(|| monitors.first().copied());
-                // Overlapping mixed-DPI logical rects can put a cat on another display within 24 pt
-                // of the anchor numerically; require the same physical display as well.
-                let same_display = match (card_monitor, *lock(&state.displayed_monitor)) {
-                    (Some(card_monitor), Some(displayed)) => {
-                        same_physical_monitor(&card_monitor, &displayed)
-                    }
-                    _ => true,
-                };
-                same_display
-                    && (avatar.x - anchor.avatar.x).hypot(avatar.y - anchor.avatar.y) < 24.0
-            }
-            None => false,
-        }
-    };
-    let mut last = lock(&state.chatbox_tail);
-    if *last == attached {
-        return;
-    }
-    *last = attached;
-    let _ = app.emit_to(PANEL, "panel-tail", attached);
 }
 
 /// Registers a zero-ivar Objective-C subclass of `base_cls` named `name` that refuses key/main
@@ -1401,6 +1358,9 @@ fn start_companion_loop(app: AppHandle) {
         let mut frame_pos: Option<(f64, f64)> = None;
         let mut last_target: Option<(f64, f64)> = None;
         let mut chatbox_was_attended = false;
+        // The drawn cat position the open card was last placed for. A 1 px deadband keeps a
+        // stationary cat from re-positioning the panel every loop.
+        let mut last_chatbox_avatar: Option<(f64, f64)> = None;
 
         loop {
             let gliding = motion.is_gliding();
@@ -1694,9 +1654,19 @@ fn start_companion_loop(app: AppHandle) {
                     last_emitted_view = Some(updated_view);
                 }
             }
-            // The card is fixed, so only the tail tracks the cat: show it while the cat is still
-            // where the card points, hide it once the unattended cat walks away.
-            sync_chatbox_tail(&app, &monitors, *lock(&state.displayed_avatar));
+            // The open card belongs to the cat: it follows the drawn position. The side chosen at
+            // open is kept while it fits; `place_chatbox` flips it near a display edge.
+            if chatbox_open {
+                let drawn = *lock(&state.displayed_avatar);
+                let moved = last_chatbox_avatar
+                    .is_none_or(|(x, y)| (x - drawn.x).hypot(y - drawn.y) >= 1.0);
+                if moved {
+                    place_chatbox_with(&app, &monitors);
+                    last_chatbox_avatar = Some((drawn.x, drawn.y));
+                }
+            } else {
+                last_chatbox_avatar = None;
+            }
 
             // Keep transparent corners/borders 100% click-through; only the cat body captures clicks.
             let interactive =
@@ -1717,8 +1687,6 @@ pub fn hide_panel(app: &AppHandle) {
     commands::abort_task(&state);
     lock(&state.session).cancel();
     *lock(&state.chatbox_side) = None;
-    *lock(&state.chatbox_anchor) = None;
-    *lock(&state.chatbox_tail) = false;
     {
         let mut companion = lock(&state.companion);
         companion.set_chatbox(None);
@@ -1913,8 +1881,6 @@ fn main() {
                 chatbox_size: Mutex::new((PANEL_WIDTH, PANEL_COMPACT_HEIGHT)),
                 displayed_avatar: Mutex::new(displayed_avatar),
                 displayed_monitor: Mutex::new(None),
-                chatbox_anchor: Mutex::new(None),
-                chatbox_tail: Mutex::new(false),
             });
 
             let handle = app.handle();
