@@ -124,7 +124,7 @@ let side = null;
 
 /**
  * Points the speech tail at the cat. The side names where the chatbox is relative to the cat; it
- * is chosen once when the panel opens and stays fixed with the card.
+ * is chosen at open and may flip when the following card reaches a display edge.
  * @param {unknown} next
  */
 function setSide(next) {
@@ -207,11 +207,8 @@ listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: 
   fit();
   input.focus();
 });
-// The card is fixed while open. When the unattended cat walks away, the tail would point at empty
-// space, so it is hidden until the cat comes back near the card.
-listen("panel-tail", (/** @type {{ payload: boolean }} */ e) => {
-  $("panel").classList.toggle("detached", !e.payload);
-});
+// The card follows the cat; when it flips to another side near a display edge, the tail flips too.
+listen("panel-side", (/** @type {{ payload: string }} */ e) => setSide(e.payload));
 // Debug builds' scripted check (TWEAKIE_SMOKE_QUESTION): type the question like a user would.
 listen("smoke-question", (/** @type {{ payload: string }} */ e) => {
   input.value = e.payload;

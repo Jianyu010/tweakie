@@ -488,6 +488,15 @@ impl CompanionCoordinator {
         }
     }
 
+    /// Updates the side the attended cat faces when the open card flips to another side. This is
+    /// deliberately separate from [`Self::set_chatbox`]: a flip must not re-attend a panel the user
+    /// has already left, which would freeze an unattended cat.
+    pub fn set_chatbox_side(&mut self, side: ChatboxSide) {
+        if self.chatbox_open {
+            self.chatbox_side = Some(side);
+        }
+    }
+
     /// Whether focus or the pointer is on the open chatbox. The panel stays open either way;
     /// this only decides whether the cat is settled and facing it.
     pub fn set_chatbox_attended(&mut self, attended: bool) {
@@ -1299,8 +1308,8 @@ fn chatbox_candidate(avatar: ScreenRect, size: (f64, f64), side: ChatboxSide) ->
     }
 }
 
-/// Whether the chatbox on `side` fits entirely inside `display`; opening uses this to pick a
-/// side, and the side then stays fixed for the life of the panel.
+/// Whether the chatbox on `side` fits entirely inside `display`. Opening uses this to pick the
+/// first side with room; following keeps that side while it still fits.
 pub fn chatbox_side_fits(
     avatar: ScreenRect,
     size: (f64, f64),
@@ -1314,8 +1323,24 @@ pub fn chatbox_side_fits(
         && r.y + r.height <= display.y + display.height
 }
 
-/// Places the fixed chatbox on the side chosen at open, clamped into `display`. The open anchor
-/// and `resize_panel` reuse it so a taller transcript grows around the same spot.
+/// The side to keep while the open chatbox follows the cat: `preferred` while it still fits,
+/// otherwise the first side with room. Keeping the open-time side avoids flipping the card back
+/// and forth as the cat crosses a fit boundary.
+pub fn follow_chatbox_side(
+    avatar: ScreenRect,
+    size: (f64, f64),
+    display: ScreenRect,
+    preferred: ChatboxSide,
+) -> ChatboxSide {
+    if chatbox_side_fits(avatar, size, display, preferred) {
+        preferred
+    } else {
+        place_chatbox_near_avatar(avatar, size, display).1
+    }
+}
+
+/// Places the chatbox on `side` of the avatar's current position, clamped into `display`. The
+/// open card and `resize_panel` reuse it as the cat moves and the transcript grows.
 pub fn place_chatbox_on_side(
     avatar: ScreenRect,
     size: (f64, f64),
@@ -1658,6 +1683,52 @@ mod tests {
     }
 
     #[test]
+    fn chatbox_rect_moves_with_the_avatar() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let size = (460.0, 200.0);
+        let before = place_chatbox_on_side(
+            rect(300.0, 400.0, 72.0, 72.0),
+            size,
+            display,
+            ChatboxSide::Right,
+        );
+        let after = place_chatbox_on_side(
+            rect(400.0, 430.0, 72.0, 72.0),
+            size,
+            display,
+            ChatboxSide::Right,
+        );
+        assert_eq!(after.x - before.x, 100.0);
+        assert_eq!(after.y - before.y, 30.0);
+    }
+
+    #[test]
+    fn following_keeps_the_open_side_until_it_no_longer_fits() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let size = (460.0, 200.0);
+        // Mid-screen: a left side chosen at open is kept even though opening would prefer right.
+        assert_eq!(
+            follow_chatbox_side(
+                rect(600.0, 400.0, 72.0, 72.0),
+                size,
+                display,
+                ChatboxSide::Left
+            ),
+            ChatboxSide::Left
+        );
+        // Flush with the right edge: right no longer fits, so the card flips left.
+        assert_eq!(
+            follow_chatbox_side(
+                rect(1840.0, 400.0, 72.0, 72.0),
+                size,
+                display,
+                ChatboxSide::Right
+            ),
+            ChatboxSide::Left
+        );
+    }
+
+    #[test]
     fn avatar_click_reaction_nods_without_moving_the_cat() {
         let mut coord = CompanionCoordinator::new();
         let before = coord.avatar_rect();
@@ -1692,6 +1763,29 @@ mod tests {
         // Closing ends the conversation animation; ordinary idle upkeep resumes.
         coord.set_chatbox(None);
         assert_eq!(coord.avatar_view().animation, "idle");
+    }
+
+    #[test]
+    fn a_side_flip_turns_the_attended_cat_without_re_attending_it() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut coord = CompanionCoordinator::new();
+        coord.set_chatbox(Some(ChatboxSide::Right));
+        coord.set_chatbox_attended(false);
+        assert!(!coord.is_chatbox_attended(1_000));
+
+        // The card flipped while the user was away: the next attendance must face the new side,
+        // but the flip itself must not count as the user returning.
+        coord.set_chatbox_side(ChatboxSide::Left);
+        assert!(!coord.is_chatbox_attended(1_000));
+
+        coord.set_chatbox_attended(true);
+        let step = coord.tick(1_100, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(step.avatar_view.facing, -1);
+
+        // A closed chatbox ignores a stray side update.
+        coord.set_chatbox(None);
+        coord.set_chatbox_side(ChatboxSide::Right);
+        assert!(!coord.is_chatbox_open());
     }
 
     #[test]
