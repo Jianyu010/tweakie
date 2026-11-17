@@ -37,8 +37,9 @@ use probe::api::{
     MediaRead, ProbeDaemon, ProbeService, capture_readers_from, extract_context,
 };
 use protocols::api::{
-    AccessibleTextReader, AudioReader, DocumentReader, OfficePositionProvider, ReaderRegistry,
-    VideoReader, WebPageReader,
+    AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
+    OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader, WebPageReader,
+    WpsPositionProvider,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -320,28 +321,35 @@ fn daemon(args: Vec<String>) -> ExitCode {
     recorder.set_allowed_apps(config.allowed.clone());
     recorder.start();
     let manager = MediaManager::new(media_base()).with_ephemeral_budget(MEDIA_CAP_BYTES);
+    // The WPS adapter serves both consumers: the document reader's position seam for an
+    // already-open Writer/Spreadsheet/Presentation, and the PDF reader's page seam for a WPS PDF
+    // view (command-line path plus the window's current/total label).
+    let wps = Arc::new(WpsPositionProvider::new(driver.clone()));
     // Dedicated readers register here as their child issues land (#229–#236) and gain a live
     // provider. The web page reader (#230) is registered without a live provider: an anonymous
     // fetch or a local HTML file still produces usable content, and a login wall degrades to a
-    // locator plus an issue. The PDF reader (#229) is implemented and exported, but a
-    // provider-less instance is not registered yet: it would produce locator-only evidence and
-    // replace the generic accessible-text fallback that still supplies the visible PDF text. It
-    // joins the registry when a CDP/WPS page provider lands (#227/#235). The video reader (#231)
-    // is registered without a CDP media-state or keyframe provider: a local sidecar and the
-    // Windows SMTC position still work, a browser position joins when a provider is attached,
-    // and no frame is extracted unless a caller enables it. The generic reader stays last: it
-    // runs only when no specific reader produced evidence (#240).
+    // locator plus an issue. The PDF reader (#229) is registered with the WPS page provider
+    // (#235); a PDF the context already names still yields its locator and page text, and a
+    // contentless live report leaves the generic accessible-text fallback in place. The video
+    // reader (#231) is registered without a CDP media-state or keyframe provider: a local
+    // sidecar and the Windows SMTC position still work, a browser position joins when a
+    // provider is attached, and no frame is extracted unless a caller enables it. The generic
+    // reader stays last: it runs only when no specific reader produced evidence (#240).
     let readers = ReaderRegistry::new(vec![
         Arc::new(WebPageReader::new()),
         Arc::new(VideoReader::new()),
         Arc::new(AudioReader::new()),
-        // The document reader (#233) parses the saved file and asks the Office COM adapter
-        // (#234) for the running editor's page/sheet/slide and saved state. The adapter is
-        // read-only and returns no state when Office is not the focused app; WPS (#235) and
-        // Notepad (#236) join the same seam. The generic reader stays last: it runs only when
-        // no specific reader produced evidence (#240).
+        Arc::new(PdfReader::with_page_provider(wps.clone())),
+        // The document reader (#233) parses the saved file and asks the Office COM (#234) and
+        // WPS (#235) adapters for the running editor's page/sheet/slide and saved state. Both
+        // adapters are read-only and return no state when their app is not focused; Notepad
+        // (#236) joins the same seam. The generic reader stays last: it runs only when no
+        // specific reader produced evidence (#240).
         Arc::new(DocumentReader::with_position_provider(Arc::new(
-            OfficePositionProvider::new(),
+            LivePositionProviders::new(vec![
+                Arc::new(OfficePositionProvider::new()),
+                wps as Arc<dyn protocols::api::DocumentPositionProvider>,
+            ]),
         ))),
         Arc::new(AccessibleTextReader::new(driver.clone())),
     ]);

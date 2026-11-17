@@ -1,0 +1,320 @@
+//! Shared Windows late-bound `IDispatch` helpers for the live editor adapters (#234–#235).
+//!
+//! Late binding keeps each adapter dependent on only the property names it reads, without a
+//! generated type library. The helpers here attach to an already-running automation server
+//! (`GetActiveObject`) and read properties or call read-only methods; there is no
+//! `CoCreateInstance`, no property put and no Open/Save/Close/Activate path, so an adapter using
+//! them can never start an app or change a document.
+
+#[cfg(windows)]
+pub(crate) use binding::{Object, Session, attach_clsid, attach_progid, check};
+
+#[cfg(windows)]
+mod binding {
+    use std::time::Instant;
+
+    use common::Cancel;
+    use contracts::{Issue, IssueKind};
+    use windows::Win32::System::Com::{
+        CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, DISPATCH_FLAGS,
+        DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS, IDispatch,
+    };
+    use windows::Win32::System::Ole::GetActiveObject;
+    use windows::Win32::System::Variant::{
+        VARIANT, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_EMPTY, VT_I2, VT_I4, VT_NULL, VariantClear,
+    };
+    use windows::core::{GUID, IUnknown, Interface, PCWSTR};
+
+    /// `IID_NULL` is not exported by the generated bindings; IDispatch uses it for the
+    /// property/method interface when late binding.
+    const IID_NULL: GUID = GUID::zeroed();
+
+    // A closed app is the normal "no live position" case, not a failure.
+    const MK_E_UNAVAILABLE: i32 = 0x8004_01E3u32 as i32;
+    const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+
+    /// An STA apartment for one worker. Automation objects are apartment-bound.
+    pub(crate) struct Session;
+
+    impl Session {
+        pub(crate) fn enter(label: &str) -> Result<Self, Issue> {
+            // SAFETY: the worker thread owns this STA until the guard drops.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .map_err(|error| {
+                    Issue::new(
+                        IssueKind::Failed,
+                        format!("{label} COM could not initialize an STA apartment: {error}"),
+                    )
+                })?;
+            Ok(Self)
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    /// Attach to an already-running server by CLSID. `None` means the app is not running.
+    pub(crate) fn attach_clsid(clsid: &GUID, label: &'static str) -> Result<Option<Object>, Issue> {
+        let mut running: Option<IUnknown> = None;
+        match unsafe { GetActiveObject(clsid, None, &mut running) } {
+            Ok(()) => {}
+            Err(error) if is_not_running(&error) => return Ok(None),
+            Err(error) => {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "{label} COM could not attach to the running app (HRESULT {:#010x})",
+                        error.code().0 as u32
+                    ),
+                ));
+            }
+        }
+        let running = running.ok_or_else(|| {
+            Issue::new(
+                IssueKind::Failed,
+                format!("{label} COM returned no running instance"),
+            )
+        })?;
+        let dispatch: IDispatch = running.cast().map_err(|error| {
+            Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "{label} COM did not expose IDispatch (HRESULT {:#010x})",
+                    error.code().0 as u32
+                ),
+            )
+        })?;
+        Ok(Some(Object::from_dispatch(dispatch, label)))
+    }
+
+    /// Attach to an already-running server by its ProgID. A missing ProgID means the app is not
+    /// installed, which is the same normal "no live position" case as a closed app.
+    pub(crate) fn attach_progid(
+        progid: &str,
+        label: &'static str,
+    ) -> Result<Option<Object>, Issue> {
+        let wide: Vec<u16> = progid.encode_utf16().chain(std::iter::once(0)).collect();
+        let clsid = match unsafe { CLSIDFromProgID(PCWSTR(wide.as_ptr())) } {
+            Ok(clsid) => clsid,
+            Err(error) if is_not_running(&error) => return Ok(None),
+            Err(error) => {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "{label} COM could not resolve {progid} (HRESULT {:#010x})",
+                        error.code().0 as u32
+                    ),
+                ));
+            }
+        };
+        attach_clsid(&clsid, label)
+    }
+
+    pub(crate) fn is_not_running(error: &windows::core::Error) -> bool {
+        matches!(error.code().0, MK_E_UNAVAILABLE | REGDB_E_CLASSNOTREG)
+    }
+
+    /// A value read from one IDispatch call. COM objects are cloned (AddRef) before the result
+    /// variant is cleared.
+    pub(crate) enum Value {
+        Empty,
+        Int(i32),
+        Bool(bool),
+        Text(String),
+        Object(Object),
+    }
+
+    /// One automation object. It lives and dies on the worker's STA thread.
+    pub(crate) struct Object {
+        dispatch: IDispatch,
+        label: &'static str,
+    }
+
+    impl Object {
+        fn from_dispatch(dispatch: IDispatch, label: &'static str) -> Self {
+            Self { dispatch, label }
+        }
+
+        pub(crate) fn object(&self, name: &str) -> Result<Self, Issue> {
+            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
+                Value::Object(object) => Ok(object),
+                _ => Err(self.type_issue(name, "an object")),
+            }
+        }
+
+        pub(crate) fn text(&self, name: &str) -> Result<String, Issue> {
+            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
+                Value::Text(text) => Ok(text),
+                _ => Err(self.type_issue(name, "text")),
+            }
+        }
+
+        pub(crate) fn integer(&self, name: &str) -> Result<i32, Issue> {
+            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
+                Value::Int(value) => Ok(value),
+                _ => Err(self.type_issue(name, "an integer")),
+            }
+        }
+
+        pub(crate) fn boolean(&self, name: &str) -> Result<bool, Issue> {
+            match self.invoke(name, DISPATCH_PROPERTYGET, &mut [])? {
+                Value::Bool(value) => Ok(value),
+                _ => Err(self.type_issue(name, "a boolean")),
+            }
+        }
+
+        pub(crate) fn call_object(&self, name: &str, arg: i32) -> Result<Self, Issue> {
+            let mut args = [integer_argument(arg)];
+            match self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &mut args)? {
+                Value::Object(object) => Ok(object),
+                _ => Err(self.type_issue(name, "an object")),
+            }
+        }
+
+        pub(crate) fn call_integer(&self, name: &str, arg: i32) -> Result<i32, Issue> {
+            let mut args = [integer_argument(arg)];
+            match self.invoke(name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &mut args)? {
+                Value::Int(value) => Ok(value),
+                _ => Err(self.type_issue(name, "an integer")),
+            }
+        }
+
+        fn invoke(
+            &self,
+            name: &str,
+            flags: DISPATCH_FLAGS,
+            args: &mut [VARIANT],
+        ) -> Result<Value, Issue> {
+            let mut dispid = 0;
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let pointer = PCWSTR(wide.as_ptr());
+            unsafe {
+                self.dispatch
+                    .GetIDsOfNames(&IID_NULL, &pointer, 1, 0, &mut dispid)
+            }
+            .map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "{} has no property named {name} (HRESULT {:#010x})",
+                        self.label,
+                        error.code().0 as u32
+                    ),
+                )
+            })?;
+            let params = DISPPARAMS {
+                rgvarg: args.as_mut_ptr(),
+                rgdispidNamedArgs: std::ptr::null_mut(),
+                cArgs: args.len() as u32,
+                cNamedArgs: 0,
+            };
+            let mut result = ManagedVariant::default();
+            let outcome = unsafe {
+                self.dispatch.Invoke(
+                    dispid,
+                    &IID_NULL,
+                    0,
+                    flags,
+                    &params,
+                    Some(&mut result.0),
+                    None,
+                    None,
+                )
+            };
+            // Integer arguments own nothing, but clearing is still the correct contract.
+            for arg in args {
+                unsafe {
+                    let _ = VariantClear(arg);
+                }
+            }
+            outcome.map_err(|error| {
+                Issue::new(
+                    IssueKind::Failed,
+                    format!(
+                        "{} could not read {name} (HRESULT {:#010x})",
+                        self.label,
+                        error.code().0 as u32
+                    ),
+                )
+            })?;
+            take_value(&result, self.label)
+        }
+
+        fn type_issue(&self, name: &str, expected: &str) -> Issue {
+            Issue::new(
+                IssueKind::Failed,
+                format!(
+                    "{} reported {name} as something other than {expected}",
+                    self.label
+                ),
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct ManagedVariant(VARIANT);
+
+    impl Drop for ManagedVariant {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = VariantClear(&mut self.0);
+            }
+        }
+    }
+
+    fn integer_argument(value: i32) -> VARIANT {
+        let mut variant = VARIANT::default();
+        unsafe {
+            let inner = &mut *variant.Anonymous.Anonymous;
+            inner.vt = VT_I4;
+            inner.Anonymous.lVal = value;
+        }
+        variant
+    }
+
+    fn take_value(value: &ManagedVariant, label: &'static str) -> Result<Value, Issue> {
+        unsafe {
+            let variant = &value.0.Anonymous.Anonymous;
+            match variant.vt {
+                VT_EMPTY | VT_NULL => Ok(Value::Empty),
+                VT_BOOL => Ok(Value::Bool(variant.Anonymous.boolVal.0 != 0)),
+                VT_I4 => Ok(Value::Int(variant.Anonymous.lVal)),
+                VT_I2 => Ok(Value::Int(variant.Anonymous.iVal as i32)),
+                VT_BSTR => Ok(Value::Text(variant.Anonymous.bstrVal.to_string())),
+                VT_DISPATCH => match (*variant.Anonymous.pdispVal).clone() {
+                    Some(object) => Ok(Value::Object(Object::from_dispatch(object, label))),
+                    None => Ok(Value::Empty),
+                },
+                other => Err(Issue::new(
+                    IssueKind::Failed,
+                    format!("{label} returned an unsupported value type {}", other.0),
+                )),
+            }
+        }
+    }
+
+    /// Check the deadline and cancellation between cross-process calls.
+    pub(crate) fn check(
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        label: &str,
+    ) -> Result<(), Issue> {
+        if cancel.is_cancelled() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                format!("the {label} live read was cancelled"),
+            ));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                format!("the {label} live read ran out of time"),
+            ));
+        }
+        Ok(())
+    }
+}

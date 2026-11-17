@@ -3,9 +3,9 @@
 [Documentation updates](../UPDATES.md) · [Pending entries](../updates/README.md)
 
 **Status: implemented boundary (issue #224, part of #205). The PDF, web page, video, audio and
-document-family readers are implemented, as is the Office COM live-position adapter (#234); the
-WPS and Notepad adapters (#235–#236) remain in-flight child issues; the capability statuses
-below say what is actually verified.**
+document-family readers are implemented, as are the Office COM (#234) and WPS (#235)
+live-position adapters; the Notepad adapter (#236) remains an in-flight child issue; the
+capability statuses below say what is actually verified.**
 
 Stream 1 reads the long content a user is looking at: PDF, web page, video, audio, and the
 document family (TXT/MD/DOCX/XLSX/PPTX). The reader boundary is deliberately locator-first: a
@@ -335,12 +335,21 @@ local file is still a file locator plus a `Failed` issue. A local file is parsed
 - encrypted PDFs are refused (`Unsupported`) instead of guessed at or retried with passwords;
 - an image-only page yields no text and a `Downgraded` note naming OCR as out of scope.
 
-The current page comes from an injected `PageProvider`; the Chrome CDP and WPS adapters implement
-one when they land (#227/#235). Without a provider the page is unknown: the block keeps the
-locator, page count, title/author and outline count, adds a note, and never guesses page 1. A
-provider page outside `1..=pages` is a note too. Because a provider-less report has no page text,
-`probe-cli` does not register the reader yet: it would replace the generic accessibility fallback
-that still supplies visible PDF text. It joins the registry with a live page provider.
+The current page comes from an injected `PageProvider`; the WPS adapter implements one (#235)
+and the Chrome CDP channel will add another (#227). Without a provider the page is unknown: the
+block keeps the locator, page count, title/author and outline count, adds a note, and never
+guesses page 1. A provider page outside `1..=pages` is a note too. `probe-cli` registers the
+reader with the WPS provider; a PDF the context already names still yields its locator and page
+text, and a contentless live report leaves the generic accessible-text fallback in place. A
+provider may also recover the local path when the context names none: the WPS view reports its
+file only on the process command line (`/prometheus /pdf "<path>"`), so `PageProvider` gained
+`applies` and `document_path` defaults plus a `viewed_page` result that can carry the viewer's
+own total. The default `applies` keeps a provider that predates the method working for a PDF the
+context already names, and the reader asks `applies` before any page or path read. Deadline-aware
+variants (`document_path_with_deadline`, `viewed_page_with_deadline`) carry the reader's
+remaining budget into the provider. The recovered path is rooted and PDF-named, the report notes
+that the context did not
+name it, and the file's parsed page count remains authoritative over the viewer's total.
 `content.position_alignment` is `cross-source` when a live page hint is paired with text parsed
 from the saved file. The outline is counted by the reader with an entry cap, a depth cap and a
 visited set so a cyclic `/Next` chain cannot loop. The reader checks cancellation and the caller's
@@ -601,7 +610,8 @@ Without a position the block carries a `Downgraded` note that the live position 
 file bytes and the editor's cursor are not proof of the same state.
 
 The Office COM adapter (#234) is `adapters::office::OfficePositionProvider`; `probe-cli`
-registers it with the document reader. It attaches only through `GetActiveObject` to an
+registers it and the WPS provider through `LivePositionProviders`, a small ordered set that asks
+each adapter and returns the first state. It attaches only through `GetActiveObject` to an
 already-running Word, Excel or PowerPoint, reads `FullName`/display name/`Saved`, Word's current
 page and page count, Excel's active sheet, sheet count, selection and used range, and
 PowerPoint's current slide, slide count and selection size. It never starts, opens, saves,
@@ -621,18 +631,51 @@ busy flag prevents a second worker for that app until it finishes without gating
 `Issue`s, never panics. macOS Office is `Unsupported` until a separate AppleScript/accessibility
 adapter exists, and Linux is unsupported.
 
+The WPS adapter (#235) is `adapters::wps::WpsPositionProvider`. For an already-running WPS Writer,
+Spreadsheet or Presentation it resolves `KWPS.Application`, `KET.Application` or `KWPP.Application`
+to a CLSID and attaches with `GetActiveObject`, exactly like the Office adapter: it reads
+`FullName`/`Path`/`Name`, `Saved`, Writer's current page/page count and selection range with its
+length, Spreadsheet's active sheet, sheet count, selection and used range, and Presentation's
+current slide, slide count and selection size. It never starts, opens, saves, closes, activates or
+modifies a document and never reads text or cell contents. An empty or non-rooted `FullName` is
+unsaved: the locator carries the display name and the `Path` property is never used as a path,
+while an empty `FullName` with a rooted `Path` and a name forms the file path. The same focused,
+active, first-document choice and the same per-app worker guards as Office apply; a Writer
+document that is not the active one withholds its window-scoped page and selection with a note,
+as Spreadsheet and Presentation already do. The WPS PDF view has no COM server: its path comes
+from the process command line and its page/total from the UI Automation tree, and the two reads
+have separate busy guards so a hung tree read cannot block the cheap path read. The PDF seam
+applies only when the focused context itself names a PDF (a `.pdf` path, URL or window-title
+token), not merely because the process was launched with `/pdf`; a Writer tab in the same process
+is not claimed, and a title-only second PDF tab does not borrow the launch file's path unless its
+file name matches. That title-only match is by file name and cannot distinguish two same-named
+PDFs in different folders, so the recovered locator is medium confidence and carries a note. The
+reader's remaining budget bounds both reads as well as the 2 s cap. The adapter recognises a
+`current/total` label (`3/10`, `Page 3 of 10`, `第 3 页/共 10 页`), prefers a label that names a
+page over a bare ratio, and refuses to choose between several distinct ratios. If the recovered
+path cannot be attributed to the focused view, the reader still reports the live page with no
+locator and a note instead of failing. A
+bare ratio is accepted only inside the status-bar subtree; document content is skipped, so page
+text, a form value or a date (`11/2026`) cannot become a viewer position. A missing label, an
+ambiguous tree or a truncated tree is a `Downgraded` issue; a different UIA tree thus yields no
+page rather than a guess. The tree is read through the injected driver, which never sets focus;
+the command line is opened with query access only. A WPS app on macOS or Linux is still
+recognised and reports `Unsupported` rather than no live position; a WPS version with a different
+UIA tree is recorded as unverified.
+
 Hermetic tests cover all five formats, the outline/window caps, encoding fallbacks, the package
 bounds and refusals, macro/formula notes, remote locators, provider save/position merging,
-live-only unsaved locators, Office snapshot/path/multi-document selection, timeout and
-cancellation, and the reader's deadline handling. The COM binding itself is compiled on Windows
+live-only unsaved locators, Office and WPS snapshot/path/multi-document selection, timeout and
+cancellation, the provider set, the WPS command-line and page-label parsing, and the reader's
+deadline handling. The COM binding itself is compiled on Windows
 and exercised only against a running app by a manual probe; CI's synthetic files cannot start
 Office by design. macOS compiles and tests the same cross-platform paths with `Unsupported` for
 the live COM channel.
 
 ## 6. Out of scope for the boundary
 
-The WPS and Notepad adapters and the
-macOS Office accessibility/AppleScript surface (#235–#236 and a follow-up), macro-enabled OOXML
+The Notepad adapter, the macOS Office accessibility/AppleScript surface and macOS WPS
+(#236 and follow-ups), macro-enabled OOXML
 mirrors (`.docm`/`.xlsm`/`.pptm`) and legacy `.doc`/`.xls`/`.ppt` formats as *parsed* formats (the
 document reader only parses the formats in #233's scope; when a live state names one, it reports
 the locator, the real extension and live metadata without content), OCR fallback, browser

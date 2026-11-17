@@ -20,18 +20,20 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use common::Cancel;
-use contracts::{Issue, IssueKind};
+use contracts::Issue;
 
 use crate::readers::ReaderContext;
 use crate::readers::position::{
     DocumentFormat, DocumentLiveState, DocumentPosition, DocumentPositionProvider,
 };
-use crate::readers::url::{file_url_path, is_http_url};
+
+#[cfg(windows)]
+use super::live::{bounded_count, counted, same_path, select_document};
+use super::live::{document_identity, fresh_guards, run_bounded, target_path};
 
 mod com;
 
@@ -40,10 +42,6 @@ pub const OFFICE_DIRTY_SOURCE: &str = "office-com.Saved";
 
 /// The longest a single live read may wait for Office, even without a caller deadline.
 pub const OFFICE_COM_TIMEOUT: Duration = Duration::from_millis(2_000);
-
-/// The most open documents listed while choosing the active or focused one.
-#[cfg(any(windows, test))]
-const MAX_OPEN_DOCUMENTS: usize = 64;
 
 /// The live channel each position field came from.
 const POSITION_SOURCE: &str = "com";
@@ -105,20 +103,7 @@ impl OfficeSnapshot {
     /// saved, unless it is a web location: an online SharePoint/OneDrive document is saved but
     /// has no local path to read. Either way it becomes a display name, never a fabricated path.
     fn into_live_state(self) -> DocumentLiveState {
-        let web = is_http_url(self.full_name.trim());
-        let rooted = !web && is_rooted_windows_path(&self.full_name);
-        let path = rooted.then(|| PathBuf::from(&self.full_name));
-        let url = web.then(|| self.full_name.clone());
-        let display_name = if !self.name.trim().is_empty() {
-            Some(self.name)
-        } else if let Some(path) = &path {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        } else if !self.full_name.trim().is_empty() {
-            Some(self.full_name)
-        } else {
-            None
-        };
+        let identity = document_identity(&self.full_name, "", &self.name);
         let dirty_source = self.saved.map(|_| OFFICE_DIRTY_SOURCE.to_string());
         DocumentLiveState {
             position: DocumentPosition {
@@ -135,10 +120,10 @@ impl OfficeSnapshot {
             },
             saved: self.saved,
             dirty_source,
-            path,
-            url,
-            unsaved: !rooted && !web,
-            display_name,
+            path: identity.path,
+            url: identity.url,
+            unsaved: identity.unsaved,
+            display_name: identity.display_name,
             notes: self.notes,
         }
     }
@@ -189,83 +174,19 @@ impl OfficePositionProvider {
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<Option<OfficeSnapshot>, Issue> {
-        if cancel.is_cancelled() {
-            return Err(Issue::new(
-                IssueKind::Cancelled,
-                "the Office live read was cancelled",
-            ));
-        }
-        let now = Instant::now();
-        let limit = deadline
-            .map(|deadline| deadline.min(now + OFFICE_COM_TIMEOUT))
-            .unwrap_or(now + OFFICE_COM_TIMEOUT);
-        if limit <= now {
-            return Err(Issue::new(
-                IssueKind::OverBudget,
-                "no time remains for an Office live read",
-            ));
-        }
-        let wait = limit.duration_since(now);
         let busy = Arc::clone(&self.busy[app.index()]);
-        if busy.swap(true, Ordering::AcqRel) {
-            return Err(Issue::new(
-                IssueKind::Downgraded,
-                format!(
-                    "a previous {} live read is still waiting for the app; it was not retried",
-                    app.label()
-                ),
-            ));
-        }
         let backend = Arc::clone(&self.backend);
-        let worker_busy = Arc::clone(&busy);
-        let worker_cancel = cancel.clone();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("tweakie-office-com".into())
-            .spawn(move || {
-                let _reset = BusyReset(worker_busy);
-                let _ = sender.send(backend.snapshot(
-                    app,
-                    target.as_deref(),
-                    Some(limit),
-                    &worker_cancel,
-                ));
-            });
-        if let Err(error) = spawned {
-            busy.store(false, Ordering::Release);
-            return Err(Issue::new(
-                IssueKind::Failed,
-                format!("the Office live read could not start a worker: {error}"),
-            ));
-        }
-        loop {
-            if cancel.is_cancelled() {
-                return Err(Issue::new(
-                    IssueKind::Cancelled,
-                    "the Office live read was cancelled",
-                ));
-            }
-            let now = Instant::now();
-            if now >= limit {
-                return Err(Issue::new(
-                    IssueKind::OverBudget,
-                    format!(
-                        "the Office app did not answer within {} ms; the read was abandoned",
-                        wait.as_millis()
-                    ),
-                ));
-            }
-            match receiver.recv_timeout((limit - now).min(Duration::from_millis(25))) {
-                Ok(result) => return result,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(Issue::new(
-                        IssueKind::Failed,
-                        "the Office live read stopped without a result",
-                    ));
-                }
-            }
-        }
+        run_bounded(
+            busy,
+            app.label(),
+            OFFICE_COM_TIMEOUT,
+            deadline,
+            cancel,
+            "tweakie-office-com",
+            move |limit, worker_cancel| {
+                backend.snapshot(app, target.as_deref(), limit, &worker_cancel)
+            },
+        )
     }
 
     fn app_for(&self, context: &ReaderContext, format: DocumentFormat) -> Option<OfficeApp> {
@@ -299,18 +220,6 @@ impl DocumentPositionProvider for OfficePositionProvider {
             Some(snapshot) => Ok(Some(snapshot.into_live_state())),
             None => Ok(None),
         }
-    }
-}
-
-fn fresh_guards() -> [Arc<AtomicBool>; 3] {
-    std::array::from_fn(|_| Arc::new(AtomicBool::new(false)))
-}
-
-struct BusyReset(Arc<AtomicBool>);
-
-impl Drop for BusyReset {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -350,153 +259,15 @@ fn office_app(context: &ReaderContext) -> Option<OfficeApp> {
     }
 }
 
-/// The focused document's path, when the context names one. A URL is not a path.
-fn target_path(context: &ReaderContext) -> Option<PathBuf> {
-    let raw = context
-        .document_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())?;
-    if is_http_url(raw) {
-        return None;
-    }
-    file_url_path(raw).or_else(|| Some(PathBuf::from(raw)))
-}
-
-/// The open document to read, and the notes the choice produced.
-#[cfg(any(windows, test))]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Selection {
-    pub index: usize,
-    pub notes: Vec<Issue>,
-}
-
-/// Prefer the open document the focused window names; otherwise the active one; otherwise the
-/// first. A multi-document choice is always recorded as a note.
-#[cfg(any(windows, test))]
-pub(crate) fn select_document(
-    full_names: &[String],
-    active: Option<&str>,
-    target: Option<&Path>,
-    label: &str,
-) -> Option<Selection> {
-    if full_names.is_empty() {
-        return None;
-    }
-    let count = full_names.len();
-    let active_index =
-        active.and_then(|active| full_names.iter().position(|name| same_path(name, active)));
-    let target = target.map(|target| target.to_string_lossy().into_owned());
-    let mut notes = Vec::new();
-    let index = match target
-        .as_deref()
-        .and_then(|target| full_names.iter().position(|name| same_path(name, target)))
-    {
-        Some(index) => {
-            if count > 1 {
-                notes.push(Issue::new(
-                    IssueKind::Downgraded,
-                    format!(
-                        "{count} {label} documents are open; the one the focused window names was \
-                         read"
-                    ),
-                ));
-            }
-            index
-        }
-        None => {
-            if let Some(target) = &target
-                && full_names.iter().all(|name| !same_path(name, target))
-            {
-                notes.push(Issue::new(
-                    IssueKind::Downgraded,
-                    format!(
-                        "the focused document is not among the {count} open {label} document{}",
-                        if count == 1 { "" } else { "s" }
-                    ),
-                ));
-            }
-            match active_index {
-                Some(index) => {
-                    if count > 1 {
-                        notes.push(Issue::new(
-                            IssueKind::Downgraded,
-                            format!("{count} {label} documents are open; the active one was read"),
-                        ));
-                    }
-                    index
-                }
-                None => {
-                    if count > 1 {
-                        notes.push(Issue::new(
-                            IssueKind::Downgraded,
-                            format!(
-                                "{count} {label} documents are open; the first one was read \
-                                 because none was active"
-                            ),
-                        ));
-                    }
-                    notes.push(Issue::new(
-                        IssueKind::Downgraded,
-                        format!(
-                            "{label} did not report which document is active; the first one was \
-                             read"
-                        ),
-                    ));
-                    0
-                }
-            }
-        }
-    };
-    Some(Selection { index, notes })
-}
-
-/// How many documents of a collection to inspect, and the note when the app reports more.
-#[cfg(any(windows, test))]
-pub(crate) fn bounded_count(count: usize) -> (usize, Vec<Issue>) {
-    if count > MAX_OPEN_DOCUMENTS {
-        (
-            MAX_OPEN_DOCUMENTS,
-            vec![Issue::new(
-                IssueKind::Downgraded,
-                format!(
-                    "{count} documents are open; only the first {MAX_OPEN_DOCUMENTS} were \
-                     inspected"
-                ),
-            )],
-        )
-    } else {
-        (count, Vec::new())
-    }
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn same_path(left: &str, right: &str) -> bool {
-    let left = left.replace('/', "\\");
-    let right = right.replace('/', "\\");
-    left.eq_ignore_ascii_case(&right)
-}
-
-/// A Windows rooted path: a drive-absolute `C:\`/`C:/` name or a UNC `\\server`/`//server`
-/// name. `Path::is_absolute` follows the host's rules, which would treat these as relative on
-/// the macOS test runner.
-fn is_rooted_windows_path(value: &str) -> bool {
-    let value = value.trim();
-    let bytes = value.as_bytes();
-    let drive_absolute = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/');
-    drive_absolute || value.starts_with("\\\\") || value.starts_with("//")
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::adapters::live::{MAX_OPEN_DOCUMENTS, bounded_count, select_document};
     use crate::readers::ReaderApp;
+    use contracts::IssueKind;
 
     #[derive(Default)]
     struct FakeBackend {

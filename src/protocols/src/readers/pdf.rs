@@ -60,12 +60,72 @@ const MAX_STREAM_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 /// The largest document title or author placed in the evidence block.
 const MAX_METADATA_CHARS: usize = 1024;
 
+/// A page position a viewer reports. `pages` is the viewer's own total, when it shows one; the
+/// file's page count remains authoritative when the file can be parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewedPage {
+    pub page: u32,
+    pub pages: Option<u32>,
+}
+
 /// A current-page hint from a viewer that can see the document. Implementations should be
 /// read-only and should not open, focus or navigate the app. A provider error is a note on the
 /// report; the locator and file metadata are still returned.
 pub trait PageProvider: Send + Sync {
+    /// Whether this provider can handle the context. This must stay cheap and local: the
+    /// registry asks it before any read, so it may inspect the focused process but must not walk
+    /// a UI tree or read a document. The default provider handles only contexts whose PDF is
+    /// already named, which keeps a provider that implements only `current_page` working.
+    fn applies(&self, context: &ReaderContext) -> bool {
+        detect(context).is_some()
+    }
+
+    /// The local file behind a live viewer when the context does not name one, such as a path
+    /// recovered from the viewer's command line. The default provider knows no such path.
+    fn document_path(
+        &self,
+        _context: &ReaderContext,
+        _cancel: &Cancel,
+    ) -> Result<Option<PathBuf>, Issue> {
+        Ok(None)
+    }
+
+    /// [`document_path`](Self::document_path) with the reader's remaining budget. Providers that
+    /// can bound the read override this; the default keeps the existing signature working.
+    fn document_path_with_deadline(
+        &self,
+        context: &ReaderContext,
+        _deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<PathBuf>, Issue> {
+        self.document_path(context, cancel)
+    }
+
     /// The 1-based page the viewer is showing, or `None` when it cannot tell.
     fn current_page(&self, context: &ReaderContext, cancel: &Cancel) -> Result<Option<u32>, Issue>;
+
+    /// The viewer's page and, when it also shows a total, its page count. Providers that read a
+    /// `current/total` label override this; the default keeps the single-page contract.
+    fn viewed_page(
+        &self,
+        context: &ReaderContext,
+        cancel: &Cancel,
+    ) -> Result<Option<ViewedPage>, Issue> {
+        Ok(self
+            .current_page(context, cancel)?
+            .map(|page| ViewedPage { page, pages: None }))
+    }
+
+    /// [`viewed_page`](Self::viewed_page) with the reader's remaining budget. Providers that can
+    /// bound the read override this; the default keeps the existing signature working.
+    fn viewed_page_with_deadline(
+        &self,
+        context: &ReaderContext,
+        _deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<ViewedPage>, Issue> {
+        self.viewed_page(context, cancel)
+    }
 }
 
 /// Reads a local PDF, or names a remote PDF without downloading it.
@@ -118,10 +178,16 @@ impl Reader for PdfReader {
         ReaderKind::Pdf
     }
 
-    /// Run only when the context names a PDF. This is a syntactic check on the reported document
-    /// path and URL; nothing is probed on disk here, so `applies` cannot block on a share.
+    /// Run when the context names a PDF or the injected provider recognizes its viewer. The
+    /// context check is syntactic (document path and URL); the provider check is a cheap local
+    /// probe such as a process command line, never a UI tree walk or a disk read, so `applies`
+    /// cannot block on a share.
     fn applies(&self, context: &ReaderContext) -> bool {
         detect(context).is_some()
+            || self
+                .page_provider
+                .as_deref()
+                .is_some_and(|provider| provider.applies(context))
     }
 
     fn read(
@@ -138,12 +204,85 @@ impl Reader for PdfReader {
         if out_of_time(deadline) {
             return Err(over_budget(started));
         }
-        let Some(source) = detect(context) else {
+        // Ask whether the provider applies before any page read, as the contract requires. A
+        // provider that does not apply is not asked to read a page or a path.
+        let provider = self
+            .page_provider
+            .as_deref()
+            .filter(|provider| provider.applies(context));
+        let mut provider_issues = Vec::new();
+        let (page_hint, provider_pages) = match provider {
+            Some(provider) => match provider.viewed_page_with_deadline(context, deadline, cancel) {
+                Ok(Some(viewed)) => (Some(viewed.page), viewed.pages),
+                Ok(None) => (None, None),
+                Err(issue) => {
+                    provider_issues.push(issue);
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        if cancel.is_cancelled() {
+            return Err(cancelled(started));
+        }
+
+        let mut source = detect(context);
+        let mut source_note = None;
+        if source.is_none()
+            && let Some(provider) = provider
+        {
+            match provider.document_path_with_deadline(context, deadline, cancel) {
+                Ok(Some(path)) => {
+                    source = Some(file_source(path, Confidence::Medium));
+                    source_note = Some(Issue::new(
+                        IssueKind::Downgraded,
+                        "the PDF path was recovered from the viewer's command line; the context \
+                         did not name the file",
+                    ));
+                }
+                Ok(None) => {}
+                // A path the viewer cannot attest is a note, not a fatal error: the page read
+                // may still be valid.
+                Err(issue) => provider_issues.push(issue),
+            }
+        }
+        if cancel.is_cancelled()
+            || provider_issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Cancelled)
+        {
+            return Err(cancelled(started));
+        }
+        let Some(source) = source else {
+            // Without a locator the page cannot be paired with page text, but a live page the
+            // viewer already reported is still useful and is not guessed.
+            if let Some(page) = page_hint {
+                let mut report = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::none())
+                    .origin(ContentOrigin::None)
+                    .confidence(Confidence::Low)
+                    .position("page", page.to_string());
+                if let Some(pages) = provider_pages {
+                    report = report.position("pages", pages.to_string());
+                }
+                if let Some(selection) = &context.selection {
+                    report = report.attention("selection", selection);
+                }
+                for issue in provider_issues {
+                    report = report.issue(issue);
+                }
+                return Ok(report.issue(Issue::new(
+                    IssueKind::Downgraded,
+                    "the live viewer reports a page, but the focused PDF's file could not be \
+                     identified; no locator or page text is available",
+                )));
+            }
             return Err(ReaderFailure::spent(
-                Issue::new(
-                    IssueKind::Unsupported,
-                    "pdf_reader does not apply: the context names no PDF",
-                ),
+                provider_issues.into_iter().next().unwrap_or_else(|| {
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "pdf_reader does not apply: the context names no PDF",
+                    )
+                }),
                 spent(started),
             ));
         };
@@ -153,17 +292,12 @@ impl Reader for PdfReader {
         if let Some(selection) = &context.selection {
             report = report.attention("selection", selection);
         }
-
-        let page_hint = match &self.page_provider {
-            Some(provider) => match provider.current_page(context, cancel) {
-                Ok(page) => page,
-                Err(issue) => {
-                    report = report.issue(issue);
-                    None
-                }
-            },
-            None => None,
-        };
+        for issue in provider_issues {
+            report = report.issue(issue);
+        }
+        if let Some(note) = source_note {
+            report = report.issue(note);
+        }
         if cancel.is_cancelled() {
             return Err(cancelled(started));
         }
@@ -178,6 +312,9 @@ impl Reader for PdfReader {
             // cannot be checked against a page count without downloading, so it is reported as
             // an unverified position rather than discarded.
             if let Some(page) = page_hint {
+                if let Some(pages) = provider_pages {
+                    report = report.position("pages", pages.to_string());
+                }
                 report = report.position("page", page.to_string()).issue(Issue::new(
                     IssueKind::Downgraded,
                     "the page hint comes from a live viewer; the remote PDF is not downloaded, so \
@@ -341,6 +478,17 @@ impl Reader for PdfReader {
         report = report.origin(ContentOrigin::File);
         let pages = document.get_pages().len() as u32;
         report = report.position("pages", pages.to_string());
+        if let Some(viewed_pages) = provider_pages
+            && viewed_pages != pages
+        {
+            report = report.issue(Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "the viewer reports {viewed_pages} page(s) but the file has {pages}; the \
+                     file's page count was used"
+                ),
+            ));
+        }
         let mut metadata_truncated = false;
         if let Some((title, truncated)) = info_text(&document, b"Title") {
             report = report.position("title", title);
@@ -949,8 +1097,72 @@ mod tests {
     struct FixedPage(Option<u32>);
 
     impl PageProvider for FixedPage {
+        fn applies(&self, _: &ReaderContext) -> bool {
+            true
+        }
+
         fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
             Ok(self.0)
+        }
+    }
+
+    /// A provider that would report a page but says it does not apply. The reader must not ask
+    /// it anything, even when the context names a PDF.
+    #[derive(Default)]
+    struct NotApplicablePage {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PageProvider for NotApplicablePage {
+        fn applies(&self, _: &ReaderContext) -> bool {
+            false
+        }
+
+        fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(2))
+        }
+
+        fn viewed_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<ViewedPage>, Issue> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(ViewedPage {
+                page: 2,
+                pages: Some(2),
+            }))
+        }
+    }
+
+    struct LivePdf {
+        path: Option<PathBuf>,
+        page: Option<ViewedPage>,
+    }
+
+    impl PageProvider for LivePdf {
+        fn applies(&self, _: &ReaderContext) -> bool {
+            self.path.is_some() || self.page.is_some()
+        }
+
+        fn document_path(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<PathBuf>, Issue> {
+            Ok(self.path.clone())
+        }
+
+        fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+            Ok(self.page.map(|page| page.page))
+        }
+
+        fn viewed_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<ViewedPage>, Issue> {
+            Ok(self.page)
+        }
+    }
+
+    fn live_context() -> ReaderContext {
+        ReaderContext {
+            app: Some(crate::readers::context::ReaderApp {
+                id: Some(r"C:\WPS\wps.exe".into()),
+                pid: Some(7),
+                ..crate::readers::context::ReaderApp::default()
+            }),
+            ..ReaderContext::default()
         }
     }
 
@@ -1012,6 +1224,17 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_that_does_not_apply_is_not_asked_for_a_page() {
+        let pdf = pdf_with_pages(&["first page", "second page"]);
+        let provider = Arc::new(NotApplicablePage::default());
+        let reader = PdfReader::with_page_provider(provider.clone());
+        let text = text_of(&read(&reader, &context_for(&pdf.path)));
+        assert!(text.contains("position.pages: 2"), "{text}");
+        assert!(!text.contains("position.page:"), "{text}");
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_remote_pdf_is_a_locator_and_is_not_downloaded() {
         let context = ReaderContext {
             url: Some("https://example.test/paper.pdf?download=1".into()),
@@ -1041,6 +1264,204 @@ mod tests {
         assert!(text.contains("position.page: 3"), "{text}");
         assert!(text.contains("the hint is unverified"), "{text}");
         assert!(text.contains("does not download"), "{text}");
+    }
+
+    #[test]
+    fn a_live_provider_can_supply_the_path_page_and_total() {
+        let pdf = pdf_with_pages(&["first page", "second page"]);
+        let reader = PdfReader::with_page_provider(Arc::new(LivePdf {
+            path: Some(pdf.path.clone()),
+            page: Some(ViewedPage {
+                page: 2,
+                pages: Some(2),
+            }),
+        }));
+        let context = live_context();
+        assert!(reader.applies(&context));
+        let text = text_of(&read(&reader, &context));
+        assert!(text.contains("locator.type: file"), "{text}");
+        assert!(text.contains("position.page: 2"), "{text}");
+        assert!(text.contains("position.pages: 2"), "{text}");
+        assert!(text.contains("second page"), "{text}");
+        assert!(!text.contains("first page"), "{text}");
+        assert!(
+            text.contains("recovered from the viewer's command line"),
+            "{text}"
+        );
+        assert!(!text.contains("Failed"), "{text}");
+    }
+
+    #[test]
+    fn a_page_without_an_attested_path_is_reported_without_a_locator() {
+        struct UnattestedPathPage;
+
+        impl PageProvider for UnattestedPathPage {
+            fn applies(&self, _: &ReaderContext) -> bool {
+                true
+            }
+
+            fn document_path(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<PathBuf>, Issue> {
+                Err(Issue::new(
+                    IssueKind::Downgraded,
+                    "the focused PDF is not the file named on the process command line",
+                ))
+            }
+
+            fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+                Ok(Some(2))
+            }
+
+            fn viewed_page(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<ViewedPage>, Issue> {
+                Ok(Some(ViewedPage {
+                    page: 2,
+                    pages: Some(7),
+                }))
+            }
+        }
+
+        let reader = PdfReader::with_page_provider(Arc::new(UnattestedPathPage));
+        let text = text_of(&read(&reader, &live_context()));
+        assert!(text.contains("locator.type: none"), "{text}");
+        assert!(text.contains("position.page: 2"), "{text}");
+        assert!(text.contains("position.pages: 7"), "{text}");
+        assert!(text.contains("not the file named"), "{text}");
+        assert!(text.contains("could not be identified"), "{text}");
+        assert!(!text.contains("does not apply"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_path_read_keeps_the_page_read_issue() {
+        struct BothFail;
+
+        impl PageProvider for BothFail {
+            fn applies(&self, _: &ReaderContext) -> bool {
+                true
+            }
+
+            fn document_path(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<PathBuf>, Issue> {
+                Err(Issue::new(
+                    IssueKind::Downgraded,
+                    "the focused PDF is not the file named on the process command line",
+                ))
+            }
+
+            fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+                Ok(None)
+            }
+
+            fn viewed_page(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<ViewedPage>, Issue> {
+                Err(Issue::new(
+                    IssueKind::Downgraded,
+                    "the WPS PDF window has no readable current/total page label",
+                ))
+            }
+        }
+
+        let reader = PdfReader::with_page_provider(Arc::new(BothFail));
+        let failure = reader
+            .read(&live_context(), Budget::default(), &Cancel::default())
+            .expect_err("there is no locator and no page");
+        assert!(
+            failure.issue.message.contains("no readable current/total"),
+            "{}",
+            failure.issue.message
+        );
+    }
+
+    #[test]
+    fn a_cancelled_path_read_does_not_return_a_page_only_report() {
+        struct CancelledPath;
+
+        impl PageProvider for CancelledPath {
+            fn applies(&self, _: &ReaderContext) -> bool {
+                true
+            }
+
+            fn document_path(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<PathBuf>, Issue> {
+                Err(Issue::new(
+                    IssueKind::Cancelled,
+                    "the WPS PDF read was cancelled",
+                ))
+            }
+
+            fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+                Ok(Some(2))
+            }
+
+            fn viewed_page(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<ViewedPage>, Issue> {
+                Ok(Some(ViewedPage {
+                    page: 2,
+                    pages: Some(7),
+                }))
+            }
+        }
+
+        let reader = PdfReader::with_page_provider(Arc::new(CancelledPath));
+        let failure = reader
+            .read(&live_context(), Budget::default(), &Cancel::default())
+            .expect_err("a cancelled path read is not a result");
+        assert_eq!(failure.issue.kind, IssueKind::Cancelled);
+    }
+
+    #[test]
+    fn a_remote_pdf_keeps_the_viewers_page_and_total_as_unverified() {
+        let reader = PdfReader::with_page_provider(Arc::new(LivePdf {
+            path: None,
+            page: Some(ViewedPage {
+                page: 3,
+                pages: Some(9),
+            }),
+        }));
+        let context = ReaderContext {
+            url: Some("https://example.com/paper.pdf".into()),
+            ..ReaderContext::default()
+        };
+        let text = text_of(&read(&reader, &context));
+        assert!(text.contains("locator.type: url"), "{text}");
+        assert!(text.contains("position.page: 3"), "{text}");
+        assert!(text.contains("position.pages: 9"), "{text}");
+        assert!(text.contains("the hint is unverified"), "{text}");
+    }
+
+    #[test]
+    fn a_provider_path_is_not_used_when_the_context_names_the_pdf() {
+        let pdf = pdf_with_pages(&["only page"]);
+        let context = context_for(&pdf.path);
+        let reader = PdfReader::with_page_provider(Arc::new(LivePdf {
+            path: Some(PathBuf::from(r"C:\elsewhere\wrong.pdf")),
+            page: Some(ViewedPage {
+                page: 1,
+                pages: Some(1),
+            }),
+        }));
+        let text = text_of(&read(&reader, &context));
+        assert!(!text.contains("elsewhere"), "{text}");
+        assert!(!text.contains("recovered from"), "{text}");
+        assert!(text.contains("only page"), "{text}");
     }
 
     #[test]
@@ -1205,6 +1626,10 @@ mod tests {
         struct SlowPage;
 
         impl PageProvider for SlowPage {
+            fn applies(&self, _: &ReaderContext) -> bool {
+                true
+            }
+
             fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 Ok(Some(1))

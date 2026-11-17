@@ -1,0 +1,397 @@
+//! Shared helpers for the live editor adapters (#234–#235).
+//!
+//! The Office COM and WPS adapters report the same document identity (a rooted path, a web
+//! location or an unsaved display name), choose among several open documents the same way, and
+//! bound a worker thread the same way. Keeping those rules here means the two adapters cannot
+//! drift on what counts as a path or on how a wedged app is handled.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use common::Cancel;
+use contracts::{Issue, IssueKind};
+
+use crate::readers::ReaderContext;
+use crate::readers::url::{file_url_path, is_http_url};
+
+/// The most open documents listed while choosing the active or focused one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_OPEN_DOCUMENTS: usize = 64;
+
+/// What a running editor reports about its document's identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DocumentIdentity {
+    /// The rooted file, when the document has been saved to a local file.
+    pub path: Option<PathBuf>,
+    /// A web location the editor reports instead of a local path. Such a document is saved, but
+    /// its bytes are not on this machine.
+    pub url: Option<String>,
+    /// The document has no saved copy. [`Self::display_name`] is then the only locator.
+    pub unsaved: bool,
+    pub display_name: Option<String>,
+}
+
+/// Map the editor's `FullName`, `Path` and `Name` properties to an identity. A name that is not
+/// rooted is never treated as a path: an unsaved document keeps its display name only.
+///
+/// `path_hint` is the editor's `Path` property, which is empty for a never-saved document. When
+/// `FullName` is empty but `Path` is rooted, the file name is `Path\Name`; otherwise an empty
+/// `FullName` stays unsaved.
+pub(crate) fn document_identity(full_name: &str, path_hint: &str, name: &str) -> DocumentIdentity {
+    let full_name = full_name.trim();
+    let path_hint = path_hint.trim();
+    let name = name.trim();
+    let effective = if is_http_url(full_name) || is_rooted_windows_path(full_name) {
+        full_name.to_owned()
+    } else if is_rooted_windows_path(path_hint) && !name.is_empty() {
+        // A rooted `Path` is the saved directory even when `FullName` was reported as a bare
+        // name. This is still derived from the editor's own properties, never from a title.
+        join_windows_path(path_hint, name)
+    } else {
+        full_name.to_owned()
+    };
+    let web = is_http_url(&effective);
+    let rooted = !web && is_rooted_windows_path(&effective);
+    let path = rooted.then(|| PathBuf::from(&effective));
+    let url = web.then(|| effective.clone());
+    let display_name = if !name.is_empty() {
+        Some(name.to_owned())
+    } else if let Some(path) = &path {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    } else if !effective.is_empty() {
+        Some(effective.clone())
+    } else {
+        None
+    };
+    DocumentIdentity {
+        path,
+        url,
+        unsaved: !rooted && !web,
+        display_name,
+    }
+}
+
+fn join_windows_path(directory: &str, name: &str) -> String {
+    let directory = directory.trim_end_matches(['\\', '/']);
+    format!("{directory}\\{name}")
+}
+
+/// The focused document's path, when the context names one. A URL is not a path.
+pub(crate) fn target_path(context: &ReaderContext) -> Option<PathBuf> {
+    let raw = context
+        .document_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    if is_http_url(raw) {
+        return None;
+    }
+    file_url_path(raw).or_else(|| Some(PathBuf::from(raw)))
+}
+
+/// The open document to read, and the notes the choice produced.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub index: usize,
+    pub notes: Vec<Issue>,
+}
+
+/// Prefer the open document the focused window names; otherwise the active one; otherwise the
+/// first. A multi-document choice is always recorded as a note.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn select_document(
+    full_names: &[String],
+    active: Option<&str>,
+    target: Option<&Path>,
+    label: &str,
+) -> Option<Selection> {
+    if full_names.is_empty() {
+        return None;
+    }
+    let count = full_names.len();
+    let active_index =
+        active.and_then(|active| full_names.iter().position(|name| same_path(name, active)));
+    let target = target.map(|target| target.to_string_lossy().into_owned());
+    let mut notes = Vec::new();
+    let index = match target
+        .as_deref()
+        .and_then(|target| full_names.iter().position(|name| same_path(name, target)))
+    {
+        Some(index) => {
+            if count > 1 {
+                notes.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "{count} {label} documents are open; the one the focused window names was \
+                         read"
+                    ),
+                ));
+            }
+            index
+        }
+        None => {
+            if let Some(target) = &target
+                && full_names.iter().all(|name| !same_path(name, target))
+            {
+                notes.push(Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "the focused document is not among the {count} open {label} document{}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                ));
+            }
+            match active_index {
+                Some(index) => {
+                    if count > 1 {
+                        notes.push(Issue::new(
+                            IssueKind::Downgraded,
+                            format!("{count} {label} documents are open; the active one was read"),
+                        ));
+                    }
+                    index
+                }
+                None => {
+                    if count > 1 {
+                        notes.push(Issue::new(
+                            IssueKind::Downgraded,
+                            format!(
+                                "{count} {label} documents are open; the first one was read \
+                                 because none was active"
+                            ),
+                        ));
+                    }
+                    notes.push(Issue::new(
+                        IssueKind::Downgraded,
+                        format!(
+                            "{label} did not report which document is active; the first one was \
+                             read"
+                        ),
+                    ));
+                    0
+                }
+            }
+        }
+    };
+    Some(Selection { index, notes })
+}
+
+/// How many documents of a collection to inspect, and the note when the editor reports more.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn bounded_count(count: usize) -> (usize, Vec<Issue>) {
+    if count > MAX_OPEN_DOCUMENTS {
+        (
+            MAX_OPEN_DOCUMENTS,
+            vec![Issue::new(
+                IssueKind::Downgraded,
+                format!(
+                    "{count} documents are open; only the first {MAX_OPEN_DOCUMENTS} were \
+                     inspected"
+                ),
+            )],
+        )
+    } else {
+        (count, Vec::new())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn same_path(left: &str, right: &str) -> bool {
+    let left = left.replace('/', "\\");
+    let right = right.replace('/', "\\");
+    left.eq_ignore_ascii_case(&right)
+}
+
+/// A Windows rooted path: a drive-absolute `C:\`/`C:/` name or a UNC `\\server`/`//server`
+/// name. `Path::is_absolute` follows the host's rules, which would treat these as relative on
+/// the macOS test runner.
+pub(crate) fn is_rooted_windows_path(value: &str) -> bool {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    drive_absolute || value.starts_with("\\\\") || value.starts_with("//")
+}
+
+/// A count with an English plural, such as `3 areas` or `1 slide`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn counted(count: i32, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+/// How one bounded worker ended. The value is sent from the worker thread.
+type WorkerResult<T> = Result<T, Issue>;
+
+/// Run `work` on a short-lived thread and wait until `timeout` or the caller's deadline.
+///
+/// The worker owns one in-flight guard for its app: after a timeout or cancellation the guard
+/// stays set until the abandoned worker returns, so a wedged app cannot grow a thread per read.
+/// `work` receives the effective deadline and a clone of the cancellation token.
+pub(crate) fn run_bounded<T, F>(
+    busy: Arc<AtomicBool>,
+    app: &'static str,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    cancel: &Cancel,
+    worker_name: &str,
+    work: F,
+) -> WorkerResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Option<Instant>, Cancel) -> WorkerResult<T> + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(Issue::new(
+            IssueKind::Cancelled,
+            format!("the {app} live read was cancelled"),
+        ));
+    }
+    let now = Instant::now();
+    let limit = deadline
+        .map(|deadline| deadline.min(now + timeout))
+        .unwrap_or(now + timeout);
+    if limit <= now {
+        return Err(Issue::new(
+            IssueKind::OverBudget,
+            format!("no time remains for a {app} live read"),
+        ));
+    }
+    let wait = limit.duration_since(now);
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err(Issue::new(
+            IssueKind::Downgraded,
+            format!("a previous {app} live read is still waiting for the app; it was not retried"),
+        ));
+    }
+    let worker_busy = Arc::clone(&busy);
+    let worker_cancel = cancel.clone();
+    let (sender, receiver) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(worker_name.into())
+        .spawn(move || {
+            let _reset = BusyReset(worker_busy);
+            let _ = sender.send(work(Some(limit), worker_cancel));
+        });
+    if let Err(error) = spawned {
+        busy.store(false, Ordering::Release);
+        return Err(Issue::new(
+            IssueKind::Failed,
+            format!("the {app} live read could not start a worker: {error}"),
+        ));
+    }
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Issue::new(
+                IssueKind::Cancelled,
+                format!("the {app} live read was cancelled"),
+            ));
+        }
+        let now = Instant::now();
+        if now >= limit {
+            return Err(Issue::new(
+                IssueKind::OverBudget,
+                format!(
+                    "the {app} app did not answer within {} ms; the read was abandoned",
+                    wait.as_millis()
+                ),
+            ));
+        }
+        match receiver.recv_timeout((limit - now).min(Duration::from_millis(25))) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Issue::new(
+                    IssueKind::Failed,
+                    format!("the {app} live read stopped without a result"),
+                ));
+            }
+        }
+    }
+}
+
+struct BusyReset(Arc<AtomicBool>);
+
+impl Drop for BusyReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The guards a provider keeps per app.
+pub(crate) fn fresh_guards<const N: usize>() -> [Arc<AtomicBool>; N] {
+    std::array::from_fn(|_| Arc::new(AtomicBool::new(false)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rooted_full_name_is_a_path() {
+        let identity = document_identity(r"C:\Users\example\Report.docx", "", "Report.docx");
+        assert_eq!(
+            identity.path.as_deref(),
+            Some(Path::new(r"C:\Users\example\Report.docx"))
+        );
+        assert!(!identity.unsaved);
+        assert_eq!(identity.display_name.as_deref(), Some("Report.docx"));
+    }
+
+    #[test]
+    fn an_empty_path_with_a_bare_name_is_unsaved() {
+        let identity = document_identity("Document1", "", "Document1");
+        assert_eq!(identity.path, None);
+        assert!(identity.unsaved);
+        assert_eq!(identity.display_name.as_deref(), Some("Document1"));
+    }
+
+    #[test]
+    fn a_rooted_path_hint_and_name_form_the_file() {
+        let identity = document_identity("", r"C:\Users\example", "Report.docx");
+        assert_eq!(
+            identity.path.as_deref(),
+            Some(Path::new(r"C:\Users\example\Report.docx"))
+        );
+        assert!(!identity.unsaved);
+    }
+
+    #[test]
+    fn a_web_full_name_is_a_saved_location_without_a_local_path() {
+        let identity = document_identity("https://example.sharepoint.com/a.docx", "", "a.docx");
+        assert_eq!(identity.path, None);
+        assert!(!identity.unsaved);
+        assert_eq!(
+            identity.url.as_deref(),
+            Some("https://example.sharepoint.com/a.docx")
+        );
+    }
+
+    #[test]
+    fn a_rooted_path_hint_wins_over_a_bare_full_name() {
+        let identity = document_identity("Report.docx", r"C:\Users\example", "Report.docx");
+        assert_eq!(
+            identity.path.as_deref(),
+            Some(Path::new(r"C:\Users\example\Report.docx"))
+        );
+        assert!(!identity.unsaved);
+    }
+
+    #[test]
+    fn a_drive_relative_name_is_not_a_path() {
+        let identity = document_identity(r"C:Book1", "", "Book1");
+        assert_eq!(identity.path, None);
+        assert!(identity.unsaved);
+        assert_eq!(identity.display_name.as_deref(), Some("Book1"));
+    }
+}
