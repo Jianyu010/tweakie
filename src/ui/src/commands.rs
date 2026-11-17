@@ -570,10 +570,13 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
 }
 
 #[tauri::command]
-pub fn set_agent(state: State<'_, App>, agent: AgentChoice) -> Result<(), String> {
+pub fn set_agent(app: AppHandle, state: State<'_, App>, agent: AgentChoice) -> Result<(), String> {
     lock(&state.settings).agent = Some(agent);
     state.reload_provider();
-    state.save_settings()
+    state.save_settings()?;
+    // The open card shows the provider's image capability; rebuild its state with the new one.
+    emit_panel(&app);
+    Ok(())
 }
 
 fn clean(value: Option<String>) -> Option<String> {
@@ -602,6 +605,7 @@ fn validate_model(agent: AgentChoice, config: &ModelConfig) -> Result<(), String
 
 #[tauri::command]
 pub fn save_model(
+    app: AppHandle,
     state: State<'_, App>,
     base_url: Option<String>,
     model: Option<String>,
@@ -619,6 +623,8 @@ pub fn save_model(
     lock(&state.settings).model = config;
     state.save_settings()?;
     state.reload_provider();
+    // `supports_images` is part of the card's display state, not only the next request.
+    emit_panel(&app);
     Ok(())
 }
 
@@ -652,7 +658,7 @@ pub async fn test_connection(
 }
 
 #[tauri::command]
-pub fn save_api_key(state: State<'_, App>, key: String) -> Result<(), String> {
+pub fn save_api_key(app: AppHandle, state: State<'_, App>, key: String) -> Result<(), String> {
     let agent = lock(&state.settings)
         .agent
         .unwrap_or_else(AgentChoice::detect);
@@ -668,6 +674,8 @@ pub fn save_api_key(state: State<'_, App>, key: String) -> Result<(), String> {
         .secret_set(account, key)
         .map_err(|e| format!("Could not save the key: {e}"))?;
     state.reload_provider();
+    // A newly usable provider can change what the open card may claim to attach.
+    emit_panel(&app);
     Ok(())
 }
 

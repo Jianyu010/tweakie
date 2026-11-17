@@ -235,7 +235,8 @@ function renderSuggestions(/** @type {ContextSummary} */ c) {
   if (c.host) candidates.push("What's on this page?");
   if (c.screenshot && state?.vision === true) candidates.push("Describe what you see");
   if (candidates.length === 0) {
-    candidates.push(state?.vision === true ? "What can you see?" : "What can you help with?");
+    const canSee = c.screenshot && state?.vision === true;
+    candidates.push(canSee ? "What can you see?" : "What can you help with?");
   }
 
   const seen = new Set();
