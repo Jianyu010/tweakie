@@ -254,8 +254,9 @@ not at the cursor, and the window has no drag region of its own.
   and the focused window's display id (not its center point) selects the active monitor.
 - **Attended vs open:** `chatbox_open` means the panel is visible; it stays open when the user
   clicks another app. `chatbox_attended` means the user is currently attending to it: the panel
-  has input focus, the pointer has moved onto or within the card, or a panel input/click/scroll
-  happened within a 1.2 s grace. A card that follows the cat can slide under a parked pointer;
+  has input focus, the pointer has moved onto the card and stays within it, or a panel
+  input/click/scroll happened within a 1.2 s grace. A card that follows the cat can slide under a
+  parked pointer;
   that motion alone is not attendance, so the cat does not freeze for a pointer the user never
   moved. While attended, the cat settles at the position it is actually drawn at,
   faces the card, stops cursor avoidance and re-docking, and shows `typing`/`nod`; the card is

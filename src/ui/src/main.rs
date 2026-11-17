@@ -666,6 +666,13 @@ fn pointer_moved(previous: Option<(f64, f64)>, current: Option<(f64, f64)>) -> b
     }
 }
 
+/// Pointer-over attendance latches after the pointer enters the card: motion is the entry
+/// condition, but a pointer resting on the card keeps the cat settled. A card that slides under a
+/// parked pointer never sees that entry motion, so it does not attend itself.
+fn pointer_over_attends(inside: bool, moved: bool, was_attending: bool) -> bool {
+    inside && (moved || was_attending)
+}
+
 /// Whether the pointer is over the open chatbox at its current position. The card is not a focus
 /// target for this signal: hovering it still counts as attention, and the caller treats it as
 /// mechanical only.
@@ -1374,9 +1381,11 @@ fn start_companion_loop(app: AppHandle) {
         // The drawn cat position the open card was last placed for. A 1 px deadband keeps a
         // stationary cat from re-positioning the panel every loop.
         let mut last_chatbox_avatar: Option<(f64, f64)> = None;
-        // Pointer-over attendance requires real pointer motion: the following card must not
-        // attend itself by sliding under a pointer the user has not moved.
+        // Pointer-over attendance latches only after real pointer motion: the following card
+        // must not attend itself by sliding under a pointer the user has not moved, while a
+        // pointer resting on the card must keep the cat settled.
         let mut last_panel_pointer: Option<(f64, f64)> = None;
+        let mut last_panel_hover_attended = false;
 
         loop {
             let gliding = motion.is_gliding();
@@ -1405,10 +1414,15 @@ fn start_companion_loop(app: AppHandle) {
             let cursor_monitor = cursor_info
                 .and_then(|(_, idx, _)| idx)
                 .and_then(|i| monitors.get(i).copied());
-            let pointer_over_panel = chatbox_open
-                && pointer_moved(last_panel_pointer, cursor_logical)
+            let pointer_inside_panel = chatbox_open
                 && cursor_logical
                     .is_some_and(|pt| chatbox_contains(&state, &monitors, cursor_monitor, pt));
+            let pointer_over_panel = pointer_over_attends(
+                pointer_inside_panel,
+                pointer_moved(last_panel_pointer, cursor_logical),
+                last_panel_hover_attended,
+            );
+            last_panel_hover_attended = pointer_over_panel;
             last_panel_pointer = cursor_logical;
             let chatbox_attended = {
                 let mut companion = lock(&state.companion);
@@ -1997,6 +2011,13 @@ mod tests {
         assert!(pointer_moved(Some((10.0, 10.0)), Some((11.0, 10.0))));
         assert!(!pointer_moved(Some((10.0, 10.0)), Some((10.5, 10.0))));
         assert!(!pointer_moved(Some((10.0, 10.0)), None));
+
+        // The card sliding under a parked pointer is not attendance; once the pointer moved in,
+        // resting there keeps it attended until it leaves.
+        assert!(!pointer_over_attends(true, false, false));
+        assert!(pointer_over_attends(true, true, false));
+        assert!(pointer_over_attends(true, false, true));
+        assert!(!pointer_over_attends(false, true, true));
     }
 
     #[test]
