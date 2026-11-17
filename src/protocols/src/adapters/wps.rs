@@ -399,8 +399,10 @@ fn focused_pdf_name(context: &ReaderContext) -> Option<String> {
 }
 
 fn same_file_name(path: &Path, name: &str) -> bool {
-    path.file_name()
-        .and_then(|file| file.to_str())
+    // Compare by both separators so a Windows path matches on a Unix test host too.
+    path.to_string_lossy()
+        .rsplit(['\\', '/'])
+        .next()
         .is_some_and(|file| file.eq_ignore_ascii_case(name))
 }
 
