@@ -669,7 +669,12 @@ fn chatbox_contains(state: &App, monitors: &[MonitorInfo], point: (f64, f64)) ->
     else {
         return false;
     };
-    let Some(monitor) = monitor_holding(monitors, anchor.monitor, anchor.avatar) else {
+    // Mirror `place_chatbox`: a cached monitor from a display that was unplugged or rescaled is
+    // ignored and the card moves to the first connected display, so the hit test must use the
+    // same fallback or hovering the visible card would stop counting as attendance.
+    let Some(monitor) = monitor_holding(monitors, anchor.monitor, anchor.avatar)
+        .or_else(|| monitors.first().copied())
+    else {
         return false;
     };
     let size = *lock(&state.chatbox_size);

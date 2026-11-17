@@ -99,6 +99,10 @@ function damp(current, target, lambda, dt) {
 
 /** @param {AvatarView} state */
 function renderState(state) {
+  // The window is created hidden and shown later by Rust. Do not rely only on the load-time and
+  // visibilitychange calls to start the animation driver: a platform that does not deliver a
+  // visibility change for that show would leave the always-on cat as a blank canvas.
+  syncLoopState();
   const prevAnim = serverAnim;
   serverAnim = state.animation || "idle";
   serverSnoozed = Boolean(state.snoozed);
