@@ -7,7 +7,7 @@ use driver::{HotKey, Key, Modifiers};
 use model_call::api::{AgentChoice, ModelConfig};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     /// `None` until the user picks an agent (first launch opens Settings).
@@ -21,30 +21,9 @@ pub struct Settings {
     /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
     /// the switch.
     pub record_notice_shown: bool,
-    /// Show the non-activating Desktop Companion (avatar, bubble, highlight overlay). On by default.
-    #[serde(default = "default_companion_enabled")]
-    pub companion_enabled: bool,
     /// Apps whose pixels and text may leave the device. Empty denies every app (#177).
     #[serde(default, deserialize_with = "allowed_apps_from_json")]
     pub allowed_apps: Vec<AllowedApp>,
-}
-
-fn default_companion_enabled() -> bool {
-    true
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            agent: None,
-            model: ModelConfig::default(),
-            hotkey: HotKeyPreset::default(),
-            record_activity: false,
-            record_notice_shown: false,
-            companion_enabled: true,
-            allowed_apps: Vec::new(),
-        }
-    }
 }
 
 /// One app the user explicitly allows. The stable id is the only matching key; the label is
@@ -246,7 +225,6 @@ mod tests {
             hotkey: HotKeyPreset::OptBacktick,
             record_activity: true,
             record_notice_shown: true,
-            companion_enabled: false,
             allowed_apps: vec![
                 named("com.bank.app", "Bank"),
                 named("com.apple.mail", "Mail"),
@@ -258,7 +236,7 @@ mod tests {
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
-        assert!(raw.contains(r#""companionEnabled": false"#), "{raw}");
+        assert!(!raw.contains("companionEnabled"), "{raw}");
         assert!(raw.contains(r#""allowedApps""#), "{raw}");
         assert!(!raw.contains("deniedApps"), "{raw}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -271,7 +249,6 @@ mod tests {
         assert_eq!(settings.model, ModelConfig::default());
         assert!(!settings.record_activity);
         assert!(!settings.record_notice_shown);
-        assert!(settings.companion_enabled);
         assert!(settings.allowed_apps.is_empty());
     }
 

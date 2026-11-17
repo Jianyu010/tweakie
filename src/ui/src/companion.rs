@@ -36,6 +36,8 @@ const MOVE_ANIMATION_MS: u64 = 650;
 const FOCUS_GLANCE_MS: u64 = 1_200;
 /// Duration of the subtle reaction when the user interacts (clicks/scrolls).
 const INTERACTION_PULSE_MS: u64 = 900;
+/// How long a panel input, click or scroll keeps the chatbox attended after the last event.
+const CHATBOX_INPUT_GRACE_MS: u64 = 1_200;
 /// Undisturbed idle duration before the cat curls up to nap.
 const NAP_IDLE_AFTER_MS: u64 = 26_000;
 /// Period of the idle fur-cleaning (grooming) cycle while awake and still.
@@ -110,7 +112,6 @@ impl CompanionAnalysisInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AvatarView {
-    pub enabled: bool,
     pub animation: String,
     pub dock: Option<DockEdge>,
     pub snoozed: bool,
@@ -123,7 +124,6 @@ pub struct AvatarView {
 impl Default for AvatarView {
     fn default() -> Self {
         Self {
-            enabled: true,
             animation: "idle".into(),
             dock: None,
             snoozed: false,
@@ -166,13 +166,6 @@ impl AvatarMotionController {
             leg_total_dist: 0.0,
             facing: -1,
         }
-    }
-
-    pub fn reset(&mut self) {
-        self.current = None;
-        self.target = None;
-        self.velocity = (0.0, 0.0);
-        self.leg_total_dist = 0.0;
     }
 
     pub fn is_gliding(&self) -> bool {
@@ -341,7 +334,6 @@ pub struct HighlightView {
 /// Resulting window geometries and view updates after one coordinator cycle or command batch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompanionStep {
-    pub enabled: bool,
     pub avatar_rect: ScreenRect,
     pub avatar_view: AvatarView,
     pub bubble_rect: Option<ScreenRect>,
@@ -372,7 +364,6 @@ struct ActiveHighlightView {
 /// Pure Rust state coordinator for the Desktop Companion UI Shell.
 #[derive(Debug, Clone)]
 pub struct CompanionCoordinator {
-    enabled: bool,
     engine: BehaviorEngine,
     arbiter: PresentationArbiter,
     working_set: AttentionWorkingSet,
@@ -386,18 +377,23 @@ pub struct CompanionCoordinator {
     highlight: Option<ActiveHighlightView>,
     snoozed_until_ms: Option<u64>,
     last_display: ScreenRect,
-    /// The cat is shown only because a hotkey/chatbox summoned it while the user's companion
-    /// toggle is off; closing the chatbox hides it again.
-    summoned: bool,
-    /// The cat-anchored chatbox is open: the cat settles, faces it and does not dodge the cursor.
+    /// The cat-anchored chatbox is open. It stays open when the user clicks elsewhere; only the
+    /// input focus and recent input decide whether the user is still attending to it.
     chatbox_open: bool,
+    /// The user is interacting with the open chatbox (focus or pointer over it). Only then does
+    /// the cat settle and face it; once attention leaves the input, the cat resumes its
+    /// working-set-driven movement.
+    chatbox_attended: bool,
+    /// The last panel input, click or scroll, held for a short grace so a keystroke or a wheel
+    /// notch keeps the cat settled even if the OS focus report lags behind.
+    chatbox_input_until_ms: Option<u64>,
     chatbox_side: Option<ChatboxSide>,
     /// Animation that reflects the conversation (e.g. `typing` while the answer is pending).
     chat_activity: Option<String>,
 }
 
 impl CompanionCoordinator {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new() -> Self {
         let default_display = ScreenRect {
             x: 0.0,
             y: 0.0,
@@ -409,14 +405,10 @@ impl CompanionCoordinator {
             default_display.y + default_display.height - AVATAR_SIZE.1 - 48.0,
         );
         Self {
-            enabled,
             engine: BehaviorEngine::new(initial_origin, AVATAR_SIZE, DebounceRules::default()),
             arbiter: PresentationArbiter::new(PersonaRules::default()),
             working_set: AttentionWorkingSet::default(),
-            avatar_view: AvatarView {
-                enabled,
-                ..AvatarView::default()
-            },
+            avatar_view: AvatarView::default(),
             animation_until_ms: None,
             idle_since_ms: 0,
             last_focused_scene: None,
@@ -426,46 +418,24 @@ impl CompanionCoordinator {
             highlight: None,
             snoozed_until_ms: None,
             last_display: default_display,
-            summoned: false,
             chatbox_open: false,
+            chatbox_attended: false,
+            chatbox_input_until_ms: None,
             chatbox_side: None,
             chat_activity: None,
         }
-    }
-
-    /// The user's companion setting (the tray toggle).
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    /// Whether the cat is on screen: enabled by the user, or temporarily summoned for a chatbox.
-    pub fn is_active(&self) -> bool {
-        self.enabled || self.summoned
-    }
-
-    pub fn is_summoned(&self) -> bool {
-        self.summoned
     }
 
     pub fn is_chatbox_open(&self) -> bool {
         self.chatbox_open
     }
 
-    /// Shows the cat for a hotkey summon without changing the user's companion setting.
-    pub fn set_summoned(&mut self, summoned: bool) {
-        self.summoned = summoned;
-        self.avatar_view.enabled = self.is_active();
-        if summoned {
-            self.wake_energy();
-        }
-    }
-
-    /// A hotkey/chatbox summon: show the cat (temporarily when the setting is off), wake it, and
-    /// bring it back on screen when its last position belongs to a display that is gone.
-    pub fn summon(&mut self, display: ScreenRect, now_ms: u64) {
-        self.set_summoned(true);
-        self.ensure_on_screen(display);
-        self.react_to_open(now_ms);
+    pub fn is_chatbox_attended(&self, now_ms: u64) -> bool {
+        self.chatbox_open
+            && (self.chatbox_attended
+                || self
+                    .chatbox_input_until_ms
+                    .is_some_and(|until| now_ms < until))
     }
 
     /// Wakes a napping cat and puts its last position back inside `display` if needed.
@@ -504,21 +474,32 @@ impl CompanionCoordinator {
         }
     }
 
-    /// Opens or closes the cat-anchored chatbox. While open the cat settles (no cursor avoidance
-    /// or re-docking) and faces the panel, so the panel cannot be chased around the screen.
+    /// Opens or closes the cat-anchored chatbox. Opening counts as attendance: the panel takes
+    /// focus, so the cat settles and faces it. Closing ends the conversation animation.
     pub fn set_chatbox(&mut self, side: Option<ChatboxSide>) {
         self.chatbox_open = side.is_some();
         self.chatbox_side = side;
-        if !self.chatbox_open {
+        if self.chatbox_open {
+            self.chatbox_attended = true;
+        } else {
+            self.chatbox_attended = false;
+            self.chatbox_input_until_ms = None;
             self.clear_chat_activity();
         }
     }
 
-    /// Updates the side the chatbox moved to without changing whether it is open. Used when the
-    /// cat reaches a display edge and the card flips, so the frozen tick faces the new side.
-    pub fn set_chatbox_side(&mut self, side: ChatboxSide) {
+    /// Whether focus or the pointer is on the open chatbox. The panel stays open either way;
+    /// this only decides whether the cat is settled and facing it.
+    pub fn set_chatbox_attended(&mut self, attended: bool) {
         if self.chatbox_open {
-            self.chatbox_side = Some(side);
+            self.chatbox_attended = attended;
+        }
+    }
+
+    /// A panel input, click or scroll: the user is still attending to the conversation.
+    pub fn note_chatbox_input(&mut self, now_ms: u64) {
+        if self.chatbox_open {
+            self.chatbox_input_until_ms = Some(now_ms.saturating_add(CHATBOX_INPUT_GRACE_MS));
         }
     }
 
@@ -535,6 +516,16 @@ impl CompanionCoordinator {
 
     /// Ends the conversation's animation without disturbing a transient reaction (`nod`) that is
     /// still running. Ordinary idle upkeep resumes on the next tick.
+    /// Whether the current animation is the conversation pose rather than a click/scroll reaction.
+    /// Both reuse `typing`/`nod`, but only the conversation pose is untimed.
+    fn is_conversation_pose(&self) -> bool {
+        self.animation_until_ms.is_none()
+            && self
+                .chat_activity
+                .as_deref()
+                .is_some_and(|activity| activity == self.avatar_view.animation)
+    }
+
     fn clear_chat_activity(&mut self) {
         if let Some(activity) = self.chat_activity.take()
             && self.animation_until_ms.is_none()
@@ -557,9 +548,6 @@ impl CompanionCoordinator {
 
     /// A short happy reaction when the user opens the chatbox by clicking the cat.
     pub fn react_to_open(&mut self, now_ms: u64) {
-        if !self.is_active() {
-            return;
-        }
         self.idle_since_ms = now_ms;
         self.avatar_view.animation = "nod".into();
         self.animation_until_ms = Some(now_ms.saturating_add(INTERACTION_PULSE_MS));
@@ -586,19 +574,6 @@ impl CompanionCoordinator {
         let _ = self.arbiter.dismiss_chatbox();
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        self.avatar_view.enabled = self.is_active();
-        if !self.is_active() {
-            self.bubble = None;
-            self.highlight = None;
-            self.highlight_anchor = None;
-            self.animation_until_ms = None;
-            self.avatar_view.animation = "idle".into();
-            self.avatar_view.speed = 0;
-        }
-    }
-
     /// Clears transient bubble and highlight overlays (e.g., when raising the Ask panel).
     pub fn dismiss_transient(&mut self) {
         self.bubble = None;
@@ -623,29 +598,40 @@ impl CompanionCoordinator {
         facing: i8,
         speed: u32,
     ) -> AvatarView {
-        // The frozen chatbox tick owns the pose: the cat faces the card and shows the conversation
-        // animation. A settling motion frame must not overwrite either with a stale walk facing.
-        if self.chatbox_open {
+        // The attended-chatbox tick owns the pose: the cat faces the card and shows the
+        // conversation animation. A settling motion frame must not overwrite either with a stale
+        // walk facing.
+        if self.is_chatbox_attended(now_ms) {
             self.avatar_view.speed = 0;
             return self.avatar_view.clone();
         }
         self.avatar_view.facing = facing;
         self.avatar_view.speed = speed;
+        // A conversation pose belongs to an attended chatbox. Once attention left, locomotion
+        // owns the pose: walking with `typing` would slide the cat across the screen mid-paw-tap.
+        // The click/scroll reactions share those animation names but are time-boxed by
+        // `animation_until_ms`, so they keep their pulse.
+        let conversation_pose = self.is_conversation_pose();
         match gait {
             Some(g) => {
                 self.idle_since_ms = now_ms;
-                if matches!(
-                    self.avatar_view.animation.as_str(),
-                    "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
-                ) {
+                if conversation_pose
+                    || matches!(
+                        self.avatar_view.animation.as_str(),
+                        "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+                    )
+                {
+                    self.animation_until_ms = None;
                     self.avatar_view.animation = g.into();
                 }
             }
             None => {
-                if matches!(
-                    self.avatar_view.animation.as_str(),
-                    "walking" | "running" | "moving"
-                ) {
+                if conversation_pose
+                    || matches!(
+                        self.avatar_view.animation.as_str(),
+                        "walking" | "running" | "moving"
+                    )
+                {
                     self.animation_until_ms = None;
                     self.idle_since_ms = now_ms;
                     self.avatar_view.animation = self.resting_animation(now_ms).into();
@@ -700,8 +686,7 @@ impl CompanionCoordinator {
     /// multi-window working-set scoring and triggers a subtle companion reaction on active input.
     pub fn record_interaction(&mut self, now_ms: u64, app: &str, kind: InteractionKind) {
         self.working_set.record_event(now_ms, app, kind);
-        if self.is_active()
-            && !self.chatbox_open
+        if !self.is_chatbox_attended(now_ms)
             && matches!(
                 self.avatar_view.animation.as_str(),
                 "idle" | "grooming" | "napping"
@@ -753,14 +738,11 @@ impl CompanionCoordinator {
             self.bubble = None;
         }
 
-        if !self.is_active() {
-            return self.snapshot(now_ms, None, false);
-        }
-
-        // The cat-anchored chatbox freezes locomotion: the panel follows the cat, so the cat must
-        // not dodge the cursor (the pointer must reach the input) or re-dock away from it. TTLs
-        // still expire through the arbiter.
-        if self.chatbox_open {
+        // An attended chatbox freezes locomotion: the user's attention is on the input, so the cat
+        // settles and faces the card instead of dodging the cursor or re-docking. Once focus moves
+        // elsewhere the panel stays open but the cat resumes its working-set-driven movement.
+        // TTLs still expire through the arbiter.
+        if self.is_chatbox_attended(now_ms) {
             self.last_windows = z_windows.to_vec();
             self.idle_since_ms = now_ms;
             self.avatar_view.speed = 0;
@@ -786,6 +768,14 @@ impl CompanionCoordinator {
                 avatar_view: self.avatar_view.clone(),
                 ..step
             };
+        }
+
+        // The conversation animation is attended-only. A stationary cat must not keep `typing`
+        // forever after the user clicks another app; `chat_activity` stays so returning attention
+        // restores it, but locomotion/idle owns the pose while attention is elsewhere. A timed
+        // click/scroll reaction (`typing`/`nod`) is left to expire on its own.
+        if self.is_conversation_pose() {
+            self.avatar_view.animation = "idle".into();
         }
 
         // Resolve the focused window and effective focused app ID first so AttentionWorkingSet
@@ -982,11 +972,18 @@ impl CompanionCoordinator {
                     } else {
                         220
                     };
-                    // Do not overwrite an explicit higher-priority expression with locomotion.
-                    if matches!(
-                        self.avatar_view.animation.as_str(),
-                        "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
-                    ) {
+                    // Do not overwrite an explicit higher-priority expression with locomotion, but
+                    // an unattended conversation pose is not one: the cat may have started walking
+                    // while `typing` was still showing. Timed click/scroll reactions keep their
+                    // pulse.
+                    let conversation_pose =
+                        !self.is_chatbox_attended(now_ms) && self.is_conversation_pose();
+                    if conversation_pose
+                        || matches!(
+                            self.avatar_view.animation.as_str(),
+                            "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+                        )
+                    {
                         self.avatar_view.animation = gait.into();
                         self.animation_until_ms = Some(now_ms.saturating_add(MOVE_ANIMATION_MS));
                     }
@@ -1056,7 +1053,6 @@ impl CompanionCoordinator {
             .as_ref()
             .map(|h| highlight_window_rect(h.target, h.label.is_some(), self.last_display));
         CompanionStep {
-            enabled: self.is_active(),
             avatar_rect,
             avatar_view: self.avatar_view.clone(),
             bubble_rect,
@@ -1233,8 +1229,7 @@ impl ChatboxSide {
 
 /// Places the companion chatbox beside the avatar, preferring the right side, then the left,
 /// then above/below; the result is clamped into `display`. The caller passes the window size
-/// (including any transparent tail margin), so `resize_panel` can call this again as the
-/// transcript grows.
+/// (including any transparent tail margin) used to choose the side when the card opens.
 pub fn place_chatbox_near_avatar(
     avatar: ScreenRect,
     size: (f64, f64),
@@ -1304,8 +1299,8 @@ fn chatbox_candidate(avatar: ScreenRect, size: (f64, f64), side: ChatboxSide) ->
     }
 }
 
-/// Whether the chatbox on `side` fits entirely inside `display`; the follow loop keeps a side
-/// until it stops fitting, so the panel never flips while the user is typing.
+/// Whether the chatbox on `side` fits entirely inside `display`; opening uses this to pick a
+/// side, and the side then stays fixed for the life of the panel.
 pub fn chatbox_side_fits(
     avatar: ScreenRect,
     size: (f64, f64),
@@ -1319,8 +1314,8 @@ pub fn chatbox_side_fits(
         && r.y + r.height <= display.y + display.height
 }
 
-/// Places the chatbox on a fixed side, clamped into `display`. The follow loop calls this with
-/// the side chosen at open so the panel tracks the cat without flipping.
+/// Places the fixed chatbox on the side chosen at open, clamped into `display`. The open anchor
+/// and `resize_panel` reuse it so a taller transcript grows around the same spot.
 pub fn place_chatbox_on_side(
     avatar: ScreenRect,
     size: (f64, f64),
@@ -1405,7 +1400,7 @@ mod tests {
 
     #[test]
     fn snooze_suppresses_bubbles_for_five_minutes_then_recovers() {
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         let display = rect(0.0, 0.0, 1920.0, 1080.0);
         let windows = vec![WindowFrame {
             rect: rect(100.0, 100.0, 800.0, 600.0),
@@ -1449,7 +1444,7 @@ mod tests {
 
     #[test]
     fn expand_action_clears_overlays_and_returns_bubble_text_for_prefill() {
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         let display = rect(0.0, 0.0, 1920.0, 1080.0);
         let windows = vec![WindowFrame {
             rect: rect(100.0, 100.0, 800.0, 600.0),
@@ -1477,7 +1472,7 @@ mod tests {
 
     #[test]
     fn idle_cat_cycles_through_grooming_and_napping_and_wakes_on_activity() {
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         let display = rect(0.0, 0.0, 1920.0, 1080.0);
         let windows = vec![WindowFrame {
             rect: rect(100.0, 100.0, 800.0, 600.0),
@@ -1562,18 +1557,8 @@ mod tests {
     }
 
     #[test]
-    fn avatar_view_reports_initial_and_toggled_enabled_state() {
-        let mut coord = CompanionCoordinator::new(false);
-        assert!(!coord.avatar_view().enabled);
-        coord.set_enabled(true);
-        assert!(coord.avatar_view().enabled);
-        coord.set_enabled(false);
-        assert!(!coord.avatar_view().enabled);
-    }
-
-    #[test]
     fn tracked_highlight_follows_window_movement_across_ticks() {
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         let display = rect(0.0, 0.0, 1920.0, 1080.0);
         let windows_t0 = vec![WindowFrame {
             rect: rect(100.0, 100.0, 800.0, 600.0),
@@ -1618,7 +1603,7 @@ mod tests {
 
     #[test]
     fn analysis_input_converts_and_escalates_to_raised_chatbox() {
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         let input = CompanionAnalysisInput {
             scene: None,
             grade: OutputGrade::Bubble,
@@ -1674,7 +1659,7 @@ mod tests {
 
     #[test]
     fn avatar_click_reaction_nods_without_moving_the_cat() {
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         let before = coord.avatar_rect();
         coord.react_to_open(5_000);
         assert_eq!(coord.avatar_view().animation, "nod");
@@ -1682,32 +1667,9 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_cat_is_summoned_for_the_chatbox_and_hidden_again_when_it_closes() {
-        let mut coord = CompanionCoordinator::new(false);
-        assert!(!coord.is_active());
-
-        // A display smaller than the cat's last (default) position brings it back on screen.
-        let small = rect(0.0, 0.0, 800.0, 600.0);
-        coord.summon(small, 1_000);
-        assert!(coord.is_active());
-        assert!(coord.is_summoned());
-        assert!(coord.avatar_view().enabled);
-        let placed = coord.avatar_rect();
-        assert!(placed.x >= small.x && placed.x + placed.width <= small.x + small.width);
-        assert!(placed.y >= small.y && placed.y + placed.height <= small.y + small.height);
-
-        coord.set_chatbox(Some(ChatboxSide::Left));
-        assert!(coord.is_chatbox_open());
-        coord.set_chatbox(None);
-        coord.set_summoned(false);
-        assert!(!coord.is_active());
-        assert!(!coord.avatar_view().enabled);
-    }
-
-    #[test]
     fn the_open_chatbox_freezes_the_cat_faces_it_and_shows_typing() {
         let display = rect(0.0, 0.0, 1920.0, 1080.0);
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         let before = coord.avatar_rect();
         coord.set_chatbox(Some(ChatboxSide::Right));
         coord.react_to_open(1_000);
@@ -1733,37 +1695,129 @@ mod tests {
     }
 
     #[test]
-    fn a_chatbox_flip_turns_the_cat_to_the_new_side() {
+    fn an_unattended_chatbox_lets_the_cat_move_and_re_attending_freezes_it() {
         let display = rect(0.0, 0.0, 1920.0, 1080.0);
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         coord.set_chatbox(Some(ChatboxSide::Right));
-        let right = coord.tick(1_000, display, (10.0, 10.0), &[], None, None);
-        assert_eq!(right.avatar_view.facing, 1);
+        let attended = coord.tick(1_000, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(attended.avatar_view.facing, 1);
 
-        coord.set_chatbox_side(ChatboxSide::Left);
-        let left = coord.tick(1_100, display, (10.0, 10.0), &[], None, None);
-        assert_eq!(left.avatar_view.facing, -1);
+        // The user clicked elsewhere: the panel stays open, but the cat is no longer pinned to it.
+        coord.set_chatbox_attended(false);
+        assert!(coord.is_chatbox_open());
+        assert!(!coord.is_chatbox_attended(1_050));
+        let moving = coord.sync_live_motion(1_100, Some("walking"), -1, 240);
+        assert_eq!(moving.facing, -1);
+        assert_eq!(moving.speed, 240);
 
-        // A settling motion frame must not turn the frozen cat or replace typing with walking.
+        // Returning attention freezes the cat where it is, facing the card, without moving it.
+        coord.set_chatbox_attended(true);
         coord.set_chat_activity(Some("typing"));
+        let before = coord.avatar_rect();
         let typing = coord.tick(1_200, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(typing.avatar_rect, before);
         assert_eq!(typing.avatar_view.animation, "typing");
-        let out = coord.sync_live_motion(1_300, Some("walking"), 1, 240);
-        assert_eq!(out.facing, -1);
+        let out = coord.sync_live_motion(1_300, Some("walking"), -1, 240);
+        assert_eq!(out.facing, 1);
         assert_eq!(out.animation, "typing");
         assert_eq!(out.speed, 0);
 
-        // Once closed, the side setter does not reopen the chatbox.
+        // Closing still clears attendance and the conversation animation.
         coord.set_chatbox(None);
-        coord.set_chatbox_side(ChatboxSide::Right);
         assert!(!coord.is_chatbox_open());
+        assert!(!coord.is_chatbox_attended(1_300));
+    }
+
+    #[test]
+    fn conversation_poses_do_not_survive_lost_attention() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut coord = CompanionCoordinator::new();
+        coord.set_chatbox(Some(ChatboxSide::Right));
+        coord.set_chat_activity(Some("typing"));
+        let attended = coord.tick(1_000, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(attended.avatar_view.animation, "typing");
+
+        // The answer is still pending when attention leaves: `typing` must not stay on screen.
+        coord.set_chatbox_attended(false);
+        let walking = coord.sync_live_motion(1_100, Some("walking"), -1, 240);
+        assert_eq!(walking.animation, "walking");
+        assert_eq!(walking.facing, -1);
+        let idle = coord.sync_live_motion(1_200, None, -1, 0);
+        assert!(
+            !matches!(idle.animation.as_str(), "typing" | "nod"),
+            "unattended cat kept the conversation pose: {}",
+            idle.animation
+        );
+
+        // A tick without a motion frame also drops the pose rather than freezing it forever.
+        coord.set_chatbox_attended(true);
+        let typing_again = coord.tick(1_250, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(typing_again.avatar_view.animation, "typing");
+        coord.set_chatbox_attended(false);
+        let ticked = coord.tick(1_300, display, (10.0, 10.0), &[], None, None);
+        assert!(
+            !matches!(ticked.avatar_view.animation.as_str(), "typing" | "nod"),
+            "unattended tick kept the conversation pose: {}",
+            ticked.avatar_view.animation
+        );
+    }
+
+    #[test]
+    fn click_and_scroll_reactions_keep_their_pulse_when_unattended() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut coord = CompanionCoordinator::new();
+        coord.record_interaction(1_000, "com.app", InteractionKind::Click);
+        assert_eq!(coord.avatar_view().animation, "nod");
+        let still = coord.sync_live_motion(1_100, None, 1, 0);
+        assert_eq!(still.animation, "nod", "a settled motion frame cut the nod");
+        let ticked = coord.tick(1_150, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(ticked.avatar_view.animation, "nod", "a tick cut the nod");
+
+        // Scroll reuses `typing` as a timed reaction, not a pending conversation pose.
+        let mut coord = CompanionCoordinator::new();
+        coord.record_interaction(2_000, "com.app", InteractionKind::HoverScroll);
+        assert_eq!(coord.avatar_view().animation, "typing");
+        let still = coord.sync_live_motion(2_100, None, 1, 0);
+        assert_eq!(
+            still.animation, "typing",
+            "a settled motion frame cut the reaction"
+        );
+
+        // After the pulse the reaction ends and ordinary rest resumes.
+        let expired = coord.tick(
+            2_000 + INTERACTION_PULSE_MS,
+            display,
+            (10.0, 10.0),
+            &[],
+            None,
+            None,
+        );
+        assert_ne!(expired.avatar_view.animation, "typing");
+    }
+
+    #[test]
+    fn panel_input_keeps_the_chatbox_attended_for_a_short_grace() {
+        let mut coord = CompanionCoordinator::new();
+        coord.set_chatbox(Some(ChatboxSide::Right));
+        coord.set_chatbox_attended(false);
+        assert!(!coord.is_chatbox_attended(1_000));
+
+        coord.note_chatbox_input(1_000);
+        assert!(coord.is_chatbox_attended(1_000));
+        assert!(coord.is_chatbox_attended(1_000 + CHATBOX_INPUT_GRACE_MS - 1));
+        assert!(!coord.is_chatbox_attended(1_000 + CHATBOX_INPUT_GRACE_MS));
+
+        // A closed panel ignores stray activity.
+        coord.set_chatbox(None);
+        coord.note_chatbox_input(2_000);
+        assert!(!coord.is_chatbox_attended(2_000));
     }
 
     #[test]
     fn the_frozen_chatbox_keeps_the_cat_on_the_display_it_settled_on() {
         let left = rect(0.0, 0.0, 1920.0, 1080.0);
         let right = rect(1920.0, 0.0, 1920.0, 1080.0);
-        let mut coord = CompanionCoordinator::new(true);
+        let mut coord = CompanionCoordinator::new();
         let size = (coord.avatar_rect().width, coord.avatar_rect().height);
         let settled = rect(1800.0, 300.0, size.0, size.1);
         coord.place_avatar_at(settled);
@@ -1778,10 +1832,15 @@ mod tests {
         );
         assert!(step.avatar_rect.x + step.avatar_rect.width <= left.x + left.width);
 
-        // The same tick without the chatbox may follow the reference display normally.
-        coord.set_chatbox(None);
+        // Once attention leaves the input the open panel no longer pins the cat, so a tick on the
+        // other display may follow it normally.
+        coord.set_chatbox_attended(false);
         let free = coord.tick(1_100, right, (3_000.0, 500.0), &[], None, None);
         assert!(free.avatar_rect.x >= right.x);
+
+        // Closing without attention still ends the conversation cleanly.
+        coord.set_chatbox(None);
+        assert!(!coord.is_chatbox_open());
     }
 
     #[test]

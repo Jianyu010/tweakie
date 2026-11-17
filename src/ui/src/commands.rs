@@ -433,11 +433,19 @@ pub fn resize_panel(app: AppHandle, state: State<'_, App>, height: f64) {
     if let Some(panel) = app.get_webview_window(PANEL) {
         let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, height));
     }
-    // A taller chatbox grows away from the cat, so its anchor corner moved. The panel re-measures
-    // on every streamed render; only an actual height change needs the forced re-anchor.
+    // The card is fixed at the spot chosen when it opened and stays centered on that spot, so a
+    // taller transcript repositions it around the same anchor. The panel re-measures on every
+    // streamed render; only an actual height change needs the reposition.
     if (previous - height).abs() >= 0.5 {
-        crate::reanchor_chatbox(&app, true);
+        crate::place_chatbox(&app);
     }
+}
+
+/// A panel input, click or scroll. UI-mechanical attendance only: no content is read, and it
+/// never enters the attention working set, the context packet or the model conversation.
+#[tauri::command]
+pub fn chatbox_activity(state: State<'_, App>) {
+    lock(&state.companion).note_chatbox_input(crate::now_ms());
 }
 
 #[tauri::command]
@@ -481,7 +489,6 @@ pub struct SettingsState {
     hotkey: HotKeyPreset,
     hotkeys: Vec<Choice>,
     hotkey_note: Option<String>,
-    companion_enabled: bool,
     record_activity: bool,
     /// False where the driver cannot pause recording; Settings then hides the switch.
     record_supported: bool,
@@ -539,7 +546,6 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             })
             .collect(),
         hotkey_note: lock(&state.hotkey_note).clone(),
-        companion_enabled: settings.companion_enabled,
         record_activity: settings.record_activity && state.can_record(),
         record_supported: state.can_record(),
         stale_apps: stale_apps(&settings.allowed_apps),
@@ -695,15 +701,6 @@ pub fn set_record_activity(
     enabled: bool,
 ) -> Result<(), String> {
     state.set_recording(&app, enabled)
-}
-
-#[tauri::command]
-pub fn set_companion_enabled(
-    app: AppHandle,
-    state: State<'_, App>,
-    enabled: bool,
-) -> Result<(), String> {
-    state.set_companion(&app, enabled)
 }
 
 #[tauri::command]
@@ -918,7 +915,6 @@ mod tests {
             hotkey: HotKeyPreset::CtrlOptT,
             hotkeys: Vec::new(),
             hotkey_note: None,
-            companion_enabled: true,
             record_activity: false,
             record_supported: false,
             allowed_apps: vec![named("com.apple.mail", "Mail")],
