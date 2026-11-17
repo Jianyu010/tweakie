@@ -389,9 +389,13 @@ fn focused_pdf_name(context: &ReaderContext) -> Option<String> {
             return Some(name.trim_matches('"').to_owned());
         }
         if let Some(token) = value.split_whitespace().find(|token| is_pdf_token(token)) {
-            let token = token
-                .trim_matches('"')
-                .trim_end_matches(&[',', ';', ':', ')', ']', '}', '\''][..]);
+            // A title may wrap the name in quotes or brackets.
+            let token = token.trim_matches(|character: char| {
+                matches!(
+                    character,
+                    '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':'
+                )
+            });
             let token = token.split(['?', '#']).next().unwrap_or(token);
             let token = token.rsplit(['\\', '/']).next().unwrap_or(token);
             return Some(token.to_owned());

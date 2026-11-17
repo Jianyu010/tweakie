@@ -456,15 +456,22 @@ fn a_path_shaped_title_token_is_reduced_to_its_file_name() {
             ..FakePdf::default()
         }) as Arc<dyn WpsPdfBackend>,
     );
-    let mut context = context("wps.exe", None);
-    context.app.as_mut().unwrap().window_title = Some(r"C:\docs\paper.pdf - WPS Office".into());
-    assert_eq!(
-        provider
-            .document_path(&context, &Cancel::default())
-            .unwrap()
-            .as_deref(),
-        Some(Path::new(r"C:\docs\paper.pdf"))
-    );
+    for title in [
+        r"C:\docs\paper.pdf - WPS Office",
+        r"(paper.pdf) - WPS Office",
+        r#""paper.pdf" - WPS Office"#,
+    ] {
+        let mut context = context("wps.exe", None);
+        context.app.as_mut().unwrap().window_title = Some(title.into());
+        assert_eq!(
+            provider
+                .document_path(&context, &Cancel::default())
+                .unwrap()
+                .as_deref(),
+            Some(Path::new(r"C:\docs\paper.pdf")),
+            "{title}"
+        );
+    }
 }
 
 #[test]
