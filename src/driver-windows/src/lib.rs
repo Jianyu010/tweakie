@@ -180,18 +180,22 @@ impl OsDriver for WindowsDriver {
         self.uia.ui_tree(*request, window.0 as isize)
     }
 
-    // UI Automation TextPattern on the focused element (GetCaretRange, or the insertion point as
-    // the first selection). The foreground window is checked against the policy and the expected
-    // pid first, like ui_tree; the element's own pid is checked again on the worker so a focus
-    // change cannot return another app's caret. Only reads run: no focus, selection, scroll or
-    // clipboard change (#236).
+    // UI Automation TextPattern on the focused element (GetCaretRange, or a collapsed selection
+    // as the insertion point). A read without an expected pid is unbound and refused: another app
+    // may be focused by the time the worker runs. The foreground window is checked against the
+    // policy first, like ui_tree, and the worker then checks the element's pid and that it still
+    // sits inside that window, so a focus change cannot return another app's (or dialog's) caret.
+    // Only reads run: no focus, selection, scroll or clipboard change (#236).
     fn text_caret(&self, request: &CaretRequest) -> Result<Option<TextCaret>> {
-        let Some(_window) =
-            process::foreground_checked_window(&self.policy, request.expected_pid, "text_caret")?
+        let Some(pid) = request.expected_pid else {
+            return Ok(None);
+        };
+        let Some(window) =
+            process::foreground_checked_window(&self.policy, Some(pid), "text_caret")?
         else {
             return Ok(None);
         };
-        self.uia.text_caret(*request)
+        self.uia.text_caret(*request, window.0 as isize)
     }
 
     // SendInput for mouse and keyboard (KEYEVENTF_UNICODE for TypeText). Not needed for the
@@ -256,5 +260,18 @@ mod tests {
     fn driver_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WindowsDriver>();
+    }
+
+    #[test]
+    fn an_unbound_caret_read_is_refused() {
+        let driver = WindowsDriver::new();
+        let request = CaretRequest {
+            expected_pid: None,
+            ..CaretRequest::default()
+        };
+        let caret = driver
+            .text_caret(&request)
+            .expect("a refused read is not an error");
+        assert_eq!(caret, None);
     }
 }

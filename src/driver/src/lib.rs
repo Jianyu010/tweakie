@@ -157,8 +157,8 @@ pub trait OsDriver: Send + Sync {
     /// The focused text control's caret line, column and a bounded line window (Windows UI
     /// Automation TextPattern; #236). Read-only: the driver must not focus, click, type, scroll,
     /// write the clipboard or change the selection. `Ok(None)` means the focused control exposes
-    /// no active caret. The default keeps a driver without a caret channel source-compatible and
-    /// reports [`DriverError::Unsupported`].
+    /// no active caret, or the request is unbound (no `expected_pid`). The default keeps a driver
+    /// without a caret channel source-compatible and reports [`DriverError::Unsupported`].
     fn text_caret(&self, _request: &CaretRequest) -> Result<Option<TextCaret>> {
         Err(DriverError::unsupported("text_caret", self.platform()))
     }
@@ -614,7 +614,8 @@ pub struct UiNode {
 /// What to read through [`OsDriver::text_caret`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaretRequest {
-    /// Only accept the focused element when it belongs to this process.
+    /// The process the focused element must belong to. A read without it is unbound and must
+    /// return `Ok(None)`: another app may be focused by the time a worker runs.
     pub expected_pid: Option<u32>,
     /// The most characters of the current line to return. A driver clamps this to its own bound.
     pub max_line_chars: u32,
@@ -641,6 +642,18 @@ pub struct TextCaret {
     pub line_text: Option<String>,
     /// The line was longer than the requested cap; `line_text` is its prefix.
     pub truncated: bool,
+    /// Fields the provider failed to read. They are also absent from `line`, `column` and
+    /// `line_text`, so a caller can distinguish a provider error from an over-cap read instead of
+    /// explaining both as a size limit.
+    pub unread: Vec<CaretField>,
+}
+
+/// One field of [`TextCaret`] that a provider failed to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaretField {
+    Line,
+    Column,
+    LineText,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

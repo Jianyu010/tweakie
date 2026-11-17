@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use common::Cancel;
 use contracts::{Issue, IssueKind};
-use driver::{CaretRequest, DriverError, OsDriver, TextCaret};
+use driver::{CaretField, CaretRequest, DriverError, OsDriver, TextCaret};
 
 use super::live::run_bounded;
 use crate::readers::ReaderContext;
@@ -177,15 +177,29 @@ fn caret_state(caret: TextCaret) -> DocumentLiveState {
     if caret.line.is_none() {
         notes.push(Issue::new(
             IssueKind::Downgraded,
-            "the caret's line number was not computed: the text before it exceeds the bounded \
-             accessibility read",
+            if caret.unread.contains(&CaretField::Line) {
+                "the caret's line number could not be read from the accessibility provider"
+            } else {
+                "the caret's line number was not computed: the text before it exceeds the \
+                 bounded accessibility read"
+            },
         ));
     }
     if caret.column.is_none() {
         notes.push(Issue::new(
             IssueKind::Downgraded,
-            "the caret's column was not computed: the text before it on the line exceeds the \
-             bounded accessibility read",
+            if caret.unread.contains(&CaretField::Column) {
+                "the caret's column could not be read from the accessibility provider"
+            } else {
+                "the caret's column was not computed: the text before it on the line exceeds \
+                 the bounded accessibility read"
+            },
+        ));
+    }
+    if caret.unread.contains(&CaretField::LineText) {
+        notes.push(Issue::new(
+            IssueKind::Downgraded,
+            "the caret's current line text could not be read from the accessibility provider",
         ));
     }
     DocumentLiveState {

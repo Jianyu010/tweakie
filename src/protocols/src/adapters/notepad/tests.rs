@@ -54,6 +54,7 @@ fn caret() -> TextCaret {
         column: Some(7),
         line_text: Some("the current line".into()),
         truncated: false,
+        unread: Vec::new(),
     }
 }
 
@@ -163,6 +164,7 @@ fn a_partial_caret_explains_each_missing_field() {
             column: None,
             line_text: None,
             truncated: false,
+            unread: Vec::new(),
         }),
         None,
     ));
@@ -179,6 +181,44 @@ fn a_partial_caret_explains_each_missing_field() {
             .notes
             .iter()
             .any(|note| note.message.contains("column"))
+    );
+    // No field was reported as a provider failure, so the notes attribute the gaps to the read
+    // bound.
+    assert!(
+        state
+            .notes
+            .iter()
+            .all(|note| note.message.contains("exceeds"))
+    );
+}
+
+#[test]
+fn a_provider_failure_is_not_explained_as_a_size_limit() {
+    let provider = NotepadPositionProvider::with_backend(fake(
+        Some(TextCaret {
+            unread: vec![CaretField::Line, CaretField::Column, CaretField::LineText],
+            ..TextCaret::default()
+        }),
+        None,
+    ));
+    let state = state(&provider, &context("notepad.exe"));
+    assert!(state.position.is_empty());
+    for field in ["line number", "column", "line text"] {
+        assert!(
+            state.notes.iter().any(|note| {
+                note.kind == IssueKind::Downgraded
+                    && note.message.contains(field)
+                    && note.message.contains("could not be read")
+            }),
+            "{field}: {:?}",
+            state.notes
+        );
+    }
+    assert!(
+        !state
+            .notes
+            .iter()
+            .any(|note| note.message.contains("exceeds"))
     );
 }
 

@@ -666,18 +666,21 @@ UIA tree is recorded as unverified.
 The Notepad adapter (#236) is `adapters::notepad::NotepadPositionProvider`. It claims
 `notepad.exe` (or the packaged Notepad AUMID) for TXT, Markdown and unsaved buffers, and reads
 the focused text control's caret through the driver's read-only `text_caret` seam: UI Automation
-TextPattern2 `GetCaretRange` when available, otherwise the insertion point that a TextPattern
-provider reports as its first selection. The line and column are 1-based; the line number counts
-line breaks from the document start to the caret and the column counts characters from the line
-start. The current line is reported without its terminator and capped at 300 characters; a longer
-line is a `Downgraded` note, and so is a line number or column that the bounded read could not
-reach (the text before the caret is capped at 1 Mi characters and the line prefix at 65,536
-characters). A Notepad window without an active caret — no accessibility tree, no TextPattern, or
-the find bar holding focus — produces `Unsupported` and no position rather than an empty
-success. The adapter never focuses, clicks, types, scrolls, writes the clipboard or changes the
-selection: the driver only reads the focused element and operates on cloned text ranges, with a
-per-window PID check and a password-field refusal. A read runs on a bounded worker (2 s cap,
-caller deadline and cancellation); a timeout, a driver failure and a missing caret are `Issue`s.
+TextPattern2 `GetCaretRange` when available, otherwise a collapsed selection (the insertion point)
+from a TextPattern provider; a non-collapsed selection names no active end and is never read as a
+caret. The line and column are 1-based; the line number counts line breaks from the document start
+to the caret and the column counts characters from the line start. The current line is reported
+without its terminator and capped at 300 characters; a longer line is a `Downgraded` note, and so
+is a line number or column that the bounded read could not reach (the text before the caret is
+capped at 1 Mi UTF-16 units and the line prefix at 65,536 UTF-16 units). A provider failure on one
+field is a distinct `Downgraded` note instead of a blank line or a size-limit explanation. A
+Notepad window without an active caret — no accessibility tree, no TextPattern, or focus outside
+the document — produces `Unsupported` and no position rather than an empty success. The adapter
+never focuses, clicks, types, scrolls, writes the clipboard or changes the selection: the driver
+only reads the focused element and operates on UI Automation's independent range clones, with a
+required PID, a per-window PID and ancestry check, a refusal of find/replace/go-to fields and a
+password-field refusal. A read runs on a bounded worker (2 s cap, caller deadline and
+cancellation); a timeout, a driver failure and a missing caret are `Issue`s.
 The `DocumentPosition` seam gained `line_text` for this adapter and the reader renders it as
 `position.line_text`; other document adapters leave it unset. Another platform that reports
 `notepad.exe` gets `Unsupported` from the driver.
