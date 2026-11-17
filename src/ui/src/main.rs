@@ -645,11 +645,27 @@ fn place_chatbox_with(app: &AppHandle, monitors: &[MonitorInfo]) {
         return;
     };
     let side = follow_chatbox_side(avatar, size, monitor.work_rect, side);
-    if *lock(&state.chatbox_side) != Some(side) {
-        *lock(&state.chatbox_side) = Some(side);
-        // The attended cat faces the card's current side; keep the coordinator's copy in step
-        // without re-attending a panel the user has already left.
-        lock(&state.companion).set_chatbox_side(side);
+    // Hold the side lock while checking the coordinator and writing the new side. `hide_panel`
+    // uses the same side-then-companion order, so a close either wins before this block or
+    // clears the side after it; a split check-and-set cannot restore a closed panel's side.
+    let side_changed = {
+        let mut stored = lock(&state.chatbox_side);
+        let mut companion = lock(&state.companion);
+        if !companion.is_chatbox_open() {
+            *stored = None;
+            return;
+        }
+        if *stored == Some(side) {
+            false
+        } else {
+            *stored = Some(side);
+            // The attended cat faces the card's current side; keep the coordinator's copy in
+            // step without re-attending a panel the user has already left.
+            companion.set_chatbox_side(side);
+            true
+        }
+    };
+    if side_changed {
         let _ = app.emit_to(PANEL, "panel-side", side.as_str());
     }
     let rect = place_chatbox_on_side(avatar, size, monitor.work_rect, side);
@@ -668,7 +684,9 @@ fn pointer_moved(previous: Option<(f64, f64)>, current: Option<(f64, f64)>) -> b
 
 /// Pointer-over attendance latches after the pointer enters the card: motion is the entry
 /// condition, but a pointer resting on the card keeps the cat settled. A card that slides under a
-/// parked pointer never sees that entry motion, so it does not attend itself.
+/// parked pointer never sees that entry motion, so it does not attend itself. A moving pointer
+/// that crosses the card still counts, even if the card is moving too: the two motions are not
+/// separated here, and motion is the only entry signal the loop can rely on.
 fn pointer_over_attends(inside: bool, moved: bool, was_attending: bool) -> bool {
     inside && (moved || was_attending)
 }
@@ -1414,16 +1432,26 @@ fn start_companion_loop(app: AppHandle) {
             let cursor_monitor = cursor_info
                 .and_then(|(_, idx, _)| idx)
                 .and_then(|i| monitors.get(i).copied());
-            let pointer_inside_panel = chatbox_open
-                && cursor_logical
-                    .is_some_and(|pt| chatbox_contains(&state, &monitors, cursor_monitor, pt));
-            let pointer_over_panel = pointer_over_attends(
-                pointer_inside_panel,
-                pointer_moved(last_panel_pointer, cursor_logical),
-                last_panel_hover_attended,
-            );
-            last_panel_hover_attended = pointer_over_panel;
-            last_panel_pointer = cursor_logical;
+            let pointer_moved_now = pointer_moved(last_panel_pointer, cursor_logical);
+            if let Some(point) = cursor_logical {
+                last_panel_pointer = Some(point);
+            }
+            let pointer_over_panel = match (chatbox_open, cursor_logical) {
+                // A failed cursor read is unknown, not "outside": keep the latch so a resting
+                // pointer does not make the cat bolt for one frame.
+                (true, None) => last_panel_hover_attended,
+                (true, Some(point)) => {
+                    let inside = chatbox_contains(&state, &monitors, cursor_monitor, point);
+                    let over =
+                        pointer_over_attends(inside, pointer_moved_now, last_panel_hover_attended);
+                    last_panel_hover_attended = over;
+                    over
+                }
+                (false, _) => {
+                    last_panel_hover_attended = false;
+                    false
+                }
+            };
             let chatbox_attended = {
                 let mut companion = lock(&state.companion);
                 companion.set_chatbox_attended(panel_focused || pointer_over_panel);
@@ -1718,8 +1746,11 @@ pub fn hide_panel(app: &AppHandle) {
     state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
-    *lock(&state.chatbox_side) = None;
     {
+        // Same side-then-companion order as `place_chatbox_with`: a placement cannot restore a
+        // side after this close has cleared it.
+        let mut side = lock(&state.chatbox_side);
+        *side = None;
         let mut companion = lock(&state.companion);
         companion.set_chatbox(None);
         companion.dismiss_chatbox();

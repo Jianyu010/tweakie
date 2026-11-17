@@ -256,14 +256,13 @@ not at the cursor, and the window has no drag region of its own.
   clicks another app. `chatbox_attended` means the user is currently attending to it: the panel
   has input focus, the pointer has moved onto the card and stays within it, or a panel
   input/click/scroll happened within a 1.2 s grace. A card that follows the cat can slide under a
-  parked pointer;
-  that motion alone is not attendance, so the cat does not freeze for a pointer the user never
-  moved. While attended, the cat settles at the position it is actually drawn at,
-  faces the card, stops cursor avoidance and re-docking, and shows `typing`/`nod`; the card is
-  therefore stationary while the user types. When attention leaves, the cat resumes
-  working-set-driven locomotion, docking and cursor avoidance, and the open card follows it.
-  Returning attention
-  freezes the cat where it is, with the card already beside it.
+  parked pointer; that motion alone is not attendance, so the cat does not freeze for a pointer
+  the user never moved. Pointer motion that crosses a moving card still counts, because entry
+  and card motion are not separated. While attended, the cat settles at the position it is
+  actually drawn at, faces the card, stops cursor avoidance and re-docking, and shows
+  `typing`/`nod`; the card is therefore stationary while the user types. When attention leaves,
+  the cat resumes working-set-driven locomotion, docking and cursor avoidance, and the open card
+  follows it. Returning attention freezes the cat where it is, with the card already beside it.
 - **Tail:** the speech tail always points back at the cat while the card is open. The card uses
   the warm cream/brown palette, the mini cat face, and a short scale/fade-in that
   `prefers-reduced-motion` disables.
