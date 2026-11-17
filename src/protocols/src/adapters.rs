@@ -6,5 +6,6 @@
 
 pub(crate) mod dispatch;
 pub(crate) mod live;
+pub(crate) mod notepad;
 pub(crate) mod office;
 pub(crate) mod wps;

@@ -3,9 +3,9 @@
 [Documentation updates](../UPDATES.md) · [Pending entries](../updates/README.md)
 
 **Status: implemented boundary (issue #224, part of #205). The PDF, web page, video, audio and
-document-family readers are implemented, as are the Office COM (#234) and WPS (#235)
-live-position adapters; the Notepad adapter (#236) remains an in-flight child issue; the
-capability statuses below say what is actually verified.**
+document-family readers are implemented, as are the Office COM (#234), WPS (#235) and Notepad
+UIA (#236) live-position adapters; the capability statuses below say what is actually
+verified.**
 
 Stream 1 reads the long content a user is looking at: PDF, web page, video, audio, and the
 document family (TXT/MD/DOCX/XLSX/PPTX). The reader boundary is deliberately locator-first: a
@@ -610,8 +610,8 @@ Without a position the block carries a `Downgraded` note that the live position 
 file bytes and the editor's cursor are not proof of the same state.
 
 The Office COM adapter (#234) is `adapters::office::OfficePositionProvider`; `probe-cli`
-registers it and the WPS provider through `LivePositionProviders`, a small ordered set that asks
-each adapter and returns the first state. It attaches only through `GetActiveObject` to an
+registers it, the WPS provider and the Notepad provider through `LivePositionProviders`, a small
+ordered set that asks each adapter and returns the first state. It attaches only through `GetActiveObject` to an
 already-running Word, Excel or PowerPoint, reads `FullName`/display name/`Saved`, Word's current
 page and page count, Excel's active sheet, sheet count, selection and used range, and
 PowerPoint's current slide, slide count and selection size. It never starts, opens, saves,
@@ -663,19 +663,39 @@ the command line is opened with query access only. A WPS app on macOS or Linux i
 recognised and reports `Unsupported` rather than no live position; a WPS version with a different
 UIA tree is recorded as unverified.
 
+The Notepad adapter (#236) is `adapters::notepad::NotepadPositionProvider`. It claims
+`notepad.exe` (or the packaged Notepad AUMID) for TXT, Markdown and unsaved buffers, and reads
+the focused text control's caret through the driver's read-only `text_caret` seam: UI Automation
+TextPattern2 `GetCaretRange` when available, otherwise the insertion point that a TextPattern
+provider reports as its first selection. The line and column are 1-based; the line number counts
+line breaks from the document start to the caret and the column counts characters from the line
+start. The current line is reported without its terminator and capped at 300 characters; a longer
+line is a `Downgraded` note, and so is a line number or column that the bounded read could not
+reach (the text before the caret is capped at 1 Mi characters and the line prefix at 65,536
+characters). A Notepad window without an active caret — no accessibility tree, no TextPattern, or
+the find bar holding focus — produces `Unsupported` and no position rather than an empty
+success. The adapter never focuses, clicks, types, scrolls, writes the clipboard or changes the
+selection: the driver only reads the focused element and operates on cloned text ranges, with a
+per-window PID check and a password-field refusal. A read runs on a bounded worker (2 s cap,
+caller deadline and cancellation); a timeout, a driver failure and a missing caret are `Issue`s.
+The `DocumentPosition` seam gained `line_text` for this adapter and the reader renders it as
+`position.line_text`; other document adapters leave it unset. Another platform that reports
+`notepad.exe` gets `Unsupported` from the driver.
+
 Hermetic tests cover all five formats, the outline/window caps, encoding fallbacks, the package
 bounds and refusals, macro/formula notes, remote locators, provider save/position merging,
-live-only unsaved locators, Office and WPS snapshot/path/multi-document selection, timeout and
-cancellation, the provider set, the WPS command-line and page-label parsing, and the reader's
-deadline handling. The COM binding itself is compiled on Windows
-and exercised only against a running app by a manual probe; CI's synthetic files cannot start
-Office by design. macOS compiles and tests the same cross-platform paths with `Unsupported` for
-the live COM channel.
+live-only unsaved locators, Office and WPS snapshot/path/multi-document selection, Notepad caret
+mapping and line capping, timeout and cancellation, the provider set, the WPS command-line and
+page-label parsing, and the reader's deadline handling. The COM binding itself is compiled on
+Windows and exercised only against a running app by a manual probe; CI's synthetic files cannot
+start Office by design. The Notepad adapter and its UI Automation caret helpers have unit tests
+and an ignored live probe; CI does not start Notepad. macOS compiles and tests the same
+cross-platform paths with `Unsupported` for the live COM and caret channels.
 
 ## 6. Out of scope for the boundary
 
-The Notepad adapter, the macOS Office accessibility/AppleScript surface and macOS WPS
-(#236 and follow-ups), macro-enabled OOXML
+The macOS Office accessibility/AppleScript surface and macOS WPS (follow-ups to #234–#235) and
+editors other than Notepad, macro-enabled OOXML
 mirrors (`.docm`/`.xlsm`/`.pptm`) and legacy `.doc`/`.xls`/`.ppt` formats as *parsed* formats (the
 document reader only parses the formats in #233's scope; when a live state names one, it reports
 the locator, the real extension and live metadata without content), OCR fallback, browser

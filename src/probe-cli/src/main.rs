@@ -38,8 +38,8 @@ use probe::api::{
 };
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
-    OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader, WebPageReader,
-    WpsPositionProvider,
+    NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader,
+    WebPageReader, WpsPositionProvider,
 };
 use recorder::api::Recorder;
 use rules::DebounceRules;
@@ -340,15 +340,16 @@ fn daemon(args: Vec<String>) -> ExitCode {
         Arc::new(VideoReader::new()),
         Arc::new(AudioReader::new()),
         Arc::new(PdfReader::with_page_provider(wps.clone())),
-        // The document reader (#233) parses the saved file and asks the Office COM (#234) and
-        // WPS (#235) adapters for the running editor's page/sheet/slide and saved state. Both
-        // adapters are read-only and return no state when their app is not focused; Notepad
-        // (#236) joins the same seam. The generic reader stays last: it runs only when no
-        // specific reader produced evidence (#240).
+        // The document reader (#233) parses the saved file and asks the Office COM (#234),
+        // WPS (#235) and Notepad UIA (#236) adapters for the running editor's position and saved
+        // state. All adapters are read-only and return no state when their app is not focused.
+        // The generic reader stays last: it runs only when no specific reader produced evidence
+        // (#240).
         Arc::new(DocumentReader::with_position_provider(Arc::new(
             LivePositionProviders::new(vec![
                 Arc::new(OfficePositionProvider::new()),
                 wps as Arc<dyn protocols::api::DocumentPositionProvider>,
+                Arc::new(NotepadPositionProvider::new(driver.clone())),
             ]),
         ))),
         Arc::new(AccessibleTextReader::new(driver.clone())),

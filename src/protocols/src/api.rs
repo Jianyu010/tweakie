@@ -1,5 +1,8 @@
 //! The facade: everything other crates may use from `protocols`.
 
+pub use crate::adapters::notepad::{
+    NOTEPAD_LINE_TEXT_CHARS, NOTEPAD_TIMEOUT, NotepadPositionProvider,
+};
 pub use crate::adapters::office::{
     OFFICE_COM_TIMEOUT, OFFICE_DIRTY_SOURCE, OfficePositionProvider,
 };

@@ -154,6 +154,15 @@ pub trait OsDriver: Send + Sync {
     /// stable identity cannot be read (fail closed).
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode>;
 
+    /// The focused text control's caret line, column and a bounded line window (Windows UI
+    /// Automation TextPattern; #236). Read-only: the driver must not focus, click, type, scroll,
+    /// write the clipboard or change the selection. `Ok(None)` means the focused control exposes
+    /// no active caret. The default keeps a driver without a caret channel source-compatible and
+    /// reports [`DriverError::Unsupported`].
+    fn text_caret(&self, _request: &CaretRequest) -> Result<Option<TextCaret>> {
+        Err(DriverError::unsupported("text_caret", self.platform()))
+    }
+
     // ---- input and actions -------------------------------------------------------------
 
     /// Perform one input action. Policy checks happen before this call, not inside drivers.
@@ -598,6 +607,40 @@ pub struct UiNode {
     /// complete. An untruncated tree has this `false` on every node.
     pub truncated: bool,
     pub children: Vec<UiNode>,
+}
+
+// ---- text caret types ------------------------------------------------------------------
+
+/// What to read through [`OsDriver::text_caret`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaretRequest {
+    /// Only accept the focused element when it belongs to this process.
+    pub expected_pid: Option<u32>,
+    /// The most characters of the current line to return. A driver clamps this to its own bound.
+    pub max_line_chars: u32,
+}
+
+impl Default for CaretRequest {
+    fn default() -> Self {
+        Self {
+            expected_pid: None,
+            max_line_chars: 300,
+        }
+    }
+}
+
+/// A text control's caret position and line window. Lines and columns are 1-based.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextCaret {
+    /// The caret's line, when the bounded read of the text before it reached the document start.
+    pub line: Option<u32>,
+    /// The caret's column in characters, when the bounded read reached the line start.
+    pub column: Option<u32>,
+    /// The current line without its line terminator, capped at the requested length. `None` for
+    /// a blank line.
+    pub line_text: Option<String>,
+    /// The line was longer than the requested cap; `line_text` is its prefix.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
