@@ -573,7 +573,8 @@ fn text_caret(automation: &IUIAutomation, request: CaretRequest) -> Result<Optio
     }
 
     // TextPattern2 reports the active caret directly. A provider with only TextPattern usually
-    // reports the insertion point as its selection, so the first selection is the fallback.
+    // reports the insertion point as its selection, so a collapsed first selection is the
+    // fallback. A non-collapsed selection names no active end, so it is never treated as a caret.
     // SAFETY: pattern lookups on a live element; a provider may expose only one of the two.
     if let Ok(pattern) =
         unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
@@ -624,8 +625,10 @@ fn is_text_editor(element: &IUIAutomationElement) -> bool {
     )
 }
 
-/// The first selected range. When nothing is selected, text providers report a collapsed range
-/// at the insertion point, which is the caret a TextPattern-only provider can offer.
+/// The first selected range, only when it is a collapsed insertion point. When nothing is
+/// selected, text providers report a collapsed range at the insertion point, which is the caret a
+/// TextPattern-only provider can offer. A selected range holds text, and UI Automation does not
+/// say which end is the active caret, so its start is not a safe substitute.
 fn first_selection(pattern: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRange> {
     // SAFETY: reads the selection from a live pattern; no copy or focus is triggered.
     let ranges = unsafe { pattern.GetSelection() }.ok()?;
@@ -634,7 +637,21 @@ fn first_selection(pattern: &IUIAutomationTextPattern) -> Option<IUIAutomationTe
     if count <= 0 {
         return None;
     }
-    unsafe { ranges.GetElement(0) }.ok()
+    let range = unsafe { ranges.GetElement(0) }.ok()?;
+    is_collapsed(&range).then_some(range)
+}
+
+/// Whether a text range is empty, so its start and end are the same insertion point.
+fn is_collapsed(range: &IUIAutomationTextRange) -> bool {
+    // SAFETY: compares two endpoints of a live range; no state is changed.
+    let order = unsafe {
+        range.CompareEndpoints(
+            TextPatternRangeEndpoint_Start,
+            range,
+            TextPatternRangeEndpoint_End,
+        )
+    };
+    order == Ok(0)
 }
 
 /// An independent UIA range. The Rust `Clone` trait on a COM interface only AddRefs the same
