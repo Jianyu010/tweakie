@@ -52,17 +52,12 @@ impl WpsBackend for FakeBackend {
 
 #[derive(Default)]
 struct FakePdf {
-    applies: bool,
     path: Option<PathBuf>,
     page: Option<ViewedPage>,
     calls: AtomicUsize,
 }
 
 impl WpsPdfBackend for FakePdf {
-    fn applies(&self, _: u32) -> bool {
-        self.applies
-    }
-
     fn document_path(
         &self,
         _: u32,
@@ -322,7 +317,6 @@ fn a_document_whose_path_or_title_mentions_pdf_is_still_a_document() {
 #[test]
 fn a_busy_pdf_page_guard_does_not_block_the_command_line_path() {
     let pdf = Arc::new(FakePdf {
-        applies: true,
         path: Some(PathBuf::from(r"C:\docs\paper.pdf")),
         page: Some(ViewedPage {
             page: 2,
@@ -454,9 +448,42 @@ fn a_wedged_writer_worker_does_not_block_spreadsheet() {
 }
 
 #[test]
+fn the_pdf_seam_honours_the_readers_deadline() {
+    let pdf = Arc::new(FakePdf {
+        path: Some(PathBuf::from(r"C:\docs\paper.pdf")),
+        page: Some(ViewedPage {
+            page: 2,
+            pages: Some(5),
+        }),
+        ..FakePdf::default()
+    });
+    let provider = WpsPositionProvider::with_backends(
+        Arc::new(FakeBackend::default()),
+        pdf.clone() as Arc<dyn WpsPdfBackend>,
+    );
+    let mut context = context("wps.exe", None);
+    context.app.as_mut().unwrap().window_title = Some("paper.pdf - WPS Office".into());
+    let deadline = Instant::now().checked_sub(Duration::from_millis(1));
+    assert_eq!(
+        provider
+            .viewed_page_with_deadline(&context, deadline, &Cancel::default())
+            .unwrap_err()
+            .kind,
+        IssueKind::OverBudget
+    );
+    assert_eq!(
+        provider
+            .document_path_with_deadline(&context, deadline, &Cancel::default())
+            .unwrap_err()
+            .kind,
+        IssueKind::OverBudget
+    );
+    assert_eq!(pdf.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn the_pdf_seam_uses_the_wps_backends() {
     let pdf = Arc::new(FakePdf {
-        applies: true,
         path: Some(PathBuf::from(r"C:\docs\paper.pdf")),
         page: Some(ViewedPage {
             page: 3,
@@ -468,7 +495,8 @@ fn the_pdf_seam_uses_the_wps_backends() {
         Arc::new(FakeBackend::default()),
         pdf.clone() as Arc<dyn WpsPdfBackend>,
     );
-    let context = context("wps.exe", None);
+    let mut context = context("wps.exe", None);
+    context.app.as_mut().unwrap().window_title = Some("paper.pdf - WPS Office".into());
     assert!(provider.applies(&context));
     assert_eq!(
         provider
@@ -489,20 +517,38 @@ fn the_pdf_seam_uses_the_wps_backends() {
 
 #[test]
 fn the_pdf_seam_does_not_apply_outside_a_wps_pdf_process() {
-    let pdf = Arc::new(FakePdf {
-        applies: false,
-        ..FakePdf::default()
-    });
     let provider = WpsPositionProvider::with_backends(
         Arc::new(FakeBackend::default()),
-        pdf as Arc<dyn WpsPdfBackend>,
+        Arc::new(FakePdf::default()) as Arc<dyn WpsPdfBackend>,
     );
     assert!(!provider.applies(&context("wps.exe", None)));
     assert!(!provider.applies(&context("winword.exe", None)));
+    let mut writer_tab = context("wps.exe", None);
+    writer_tab.app.as_mut().unwrap().window_title = Some("notes.docx - WPS Office".into());
+    assert!(!provider.applies(&writer_tab));
     assert!(
         provider
             .document_path(&context("winword.exe", None), &Cancel::default())
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn a_second_pdf_tab_does_not_borrow_the_launch_file_path() {
+    let provider = WpsPositionProvider::with_backends(
+        Arc::new(FakeBackend::default()),
+        Arc::new(FakePdf {
+            path: Some(PathBuf::from(r"C:\docs\paper.pdf")),
+            ..FakePdf::default()
+        }) as Arc<dyn WpsPdfBackend>,
+    );
+    let mut context = context("wps.exe", None);
+    context.app.as_mut().unwrap().window_title = Some("other.pdf - WPS Office".into());
+    assert!(provider.applies(&context));
+    let issue = provider
+        .document_path(&context, &Cancel::default())
+        .unwrap_err();
+    assert_eq!(issue.kind, IssueKind::Downgraded);
+    assert!(issue.message.contains("not the file named"));
 }

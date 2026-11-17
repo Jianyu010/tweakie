@@ -248,20 +248,6 @@ fn backend(line: &str, tree: UiNode) -> PdfBackend {
 }
 
 #[test]
-fn the_applies_check_needs_the_pdf_argument() {
-    let pdf = backend(
-        r#""C:\WPS\wps.exe" /prometheus /pdf "C:\docs\paper.pdf""#,
-        tree(Some("1/2")),
-    );
-    assert!(pdf.applies(7));
-    let writer = backend(
-        r#""C:\WPS\wps.exe" /prometheus "C:\docs\report.docx""#,
-        tree(None),
-    );
-    assert!(!writer.applies(7));
-}
-
-#[test]
 fn a_pdf_path_is_rooted_and_pdf_named() {
     let pdf = backend(r#"wps.exe /pdf C:\docs\paper.pdf"#, tree(Some("1/2")));
     assert_eq!(

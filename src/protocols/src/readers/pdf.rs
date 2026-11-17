@@ -75,9 +75,9 @@ pub trait PageProvider: Send + Sync {
     /// Whether this provider can handle the context. This must stay cheap and local: the
     /// registry asks it before any read, so it may inspect the focused process but must not walk
     /// a UI tree or read a document. The default provider handles only contexts whose PDF is
-    /// already named.
-    fn applies(&self, _context: &ReaderContext) -> bool {
-        false
+    /// already named, which keeps a provider that implements only `current_page` working.
+    fn applies(&self, context: &ReaderContext) -> bool {
+        detect(context).is_some()
     }
 
     /// The local file behind a live viewer when the context does not name one, such as a path
@@ -88,6 +88,17 @@ pub trait PageProvider: Send + Sync {
         _cancel: &Cancel,
     ) -> Result<Option<PathBuf>, Issue> {
         Ok(None)
+    }
+
+    /// [`document_path`](Self::document_path) with the reader's remaining budget. Providers that
+    /// can bound the read override this; the default keeps the existing signature working.
+    fn document_path_with_deadline(
+        &self,
+        context: &ReaderContext,
+        _deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<PathBuf>, Issue> {
+        self.document_path(context, cancel)
     }
 
     /// The 1-based page the viewer is showing, or `None` when it cannot tell.
@@ -103,6 +114,17 @@ pub trait PageProvider: Send + Sync {
         Ok(self
             .current_page(context, cancel)?
             .map(|page| ViewedPage { page, pages: None }))
+    }
+
+    /// [`viewed_page`](Self::viewed_page) with the reader's remaining budget. Providers that can
+    /// bound the read override this; the default keeps the existing signature working.
+    fn viewed_page_with_deadline(
+        &self,
+        context: &ReaderContext,
+        _deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<ViewedPage>, Issue> {
+        self.viewed_page(context, cancel)
     }
 }
 
@@ -190,7 +212,7 @@ impl Reader for PdfReader {
             .filter(|provider| provider.applies(context));
         let mut provider_issue = None;
         let (page_hint, provider_pages) = match provider {
-            Some(provider) => match provider.viewed_page(context, cancel) {
+            Some(provider) => match provider.viewed_page_with_deadline(context, deadline, cancel) {
                 Ok(Some(viewed)) => (Some(viewed.page), viewed.pages),
                 Ok(None) => (None, None),
                 Err(issue) => {
@@ -216,7 +238,7 @@ impl Reader for PdfReader {
                     spent(started),
                 ));
             };
-            match provider.document_path(context, cancel) {
+            match provider.document_path_with_deadline(context, deadline, cancel) {
                 Ok(Some(path)) => {
                     source = Some(file_source(path, Confidence::Medium));
                     source_note = Some(Issue::new(
@@ -1068,6 +1090,10 @@ mod tests {
     }
 
     impl PageProvider for NotApplicablePage {
+        fn applies(&self, _: &ReaderContext) -> bool {
+            false
+        }
+
         fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Some(2))

@@ -25,7 +25,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use common::Cancel;
-use contracts::Issue;
+use contracts::{Issue, IssueKind};
 use driver::OsDriver;
 
 use crate::readers::ReaderContext;
@@ -163,10 +163,6 @@ pub(crate) trait WpsBackend: Send + Sync {
 
 /// The native PDF view reader: the command-line path and the UIA page label.
 pub(crate) trait WpsPdfBackend: Send + Sync {
-    /// Whether the process command line shows the WPS PDF view. Cheap and read-only; used by
-    /// `PdfReader::applies` before any page read.
-    fn applies(&self, pid: u32) -> bool;
-
     fn document_path(
         &self,
         pid: u32,
@@ -293,8 +289,11 @@ impl DocumentPositionProvider for WpsPositionProvider {
 }
 
 impl PageProvider for WpsPositionProvider {
+    /// The focused context must itself name a PDF (a `.pdf` document path, URL or window-title
+    /// token). `wps.exe` serves Writer and the PDF view in one process and its command line is
+    /// fixed at launch, so a `/pdf` argument alone does not make a Writer tab a PDF view.
     fn applies(&self, context: &ReaderContext) -> bool {
-        wps_pdf_pid(context).is_some_and(|pid| self.pdf.applies(pid))
+        wps_pdf_pid(context).is_some() && looks_like_pdf_context(context)
     }
 
     fn current_page(&self, context: &ReaderContext, cancel: &Cancel) -> Result<Option<u32>, Issue> {
@@ -306,22 +305,52 @@ impl PageProvider for WpsPositionProvider {
         context: &ReaderContext,
         cancel: &Cancel,
     ) -> Result<Option<PathBuf>, Issue> {
+        self.document_path_with_deadline(context, None, cancel)
+    }
+
+    fn document_path_with_deadline(
+        &self,
+        context: &ReaderContext,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Option<PathBuf>, Issue> {
         let Some(pid) = wps_pdf_pid(context) else {
             return Ok(None);
         };
         let pdf = Arc::clone(&self.pdf);
-        self.run_pdf(
+        let path = self.run_pdf(
             PDF_PATH_GUARD,
             "tweakie-wps-pdf-path",
-            None,
+            deadline,
             cancel,
-            move |deadline, cancel| pdf.document_path(pid, deadline, &cancel),
-        )
+            move |limit, cancel| pdf.document_path(pid, limit, &cancel),
+        )?;
+        // A second PDF tab in the same process still carries the launch file on the command
+        // line. When the focused title names a different file, that path is not its locator.
+        if path.as_deref().is_some_and(|path| {
+            focused_pdf_name(context).is_some_and(|name| !same_file_name(path, &name))
+        }) {
+            return Err(Issue::new(
+                IssueKind::Downgraded,
+                "the focused WPS PDF is not the file named on the process command line; the \
+                 launch path was not used as a locator",
+            ));
+        }
+        Ok(path)
     }
 
     fn viewed_page(
         &self,
         context: &ReaderContext,
+        cancel: &Cancel,
+    ) -> Result<Option<ViewedPage>, Issue> {
+        self.viewed_page_with_deadline(context, None, cancel)
+    }
+
+    fn viewed_page_with_deadline(
+        &self,
+        context: &ReaderContext,
+        deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<Option<ViewedPage>, Issue> {
         let Some(pid) = wps_pdf_pid(context) else {
@@ -331,11 +360,48 @@ impl PageProvider for WpsPositionProvider {
         self.run_pdf(
             PDF_PAGE_GUARD,
             "tweakie-wps-pdf-page",
-            None,
+            deadline,
             cancel,
-            move |deadline, cancel| pdf.viewed_page(pid, deadline, &cancel),
+            move |limit, cancel| pdf.viewed_page(pid, limit, &cancel),
         )
     }
+}
+
+/// The file name the focused context names for the PDF, from its document path, URL or a `.pdf`
+/// token in the window title.
+fn focused_pdf_name(context: &ReaderContext) -> Option<String> {
+    let title = context
+        .app
+        .as_ref()
+        .and_then(|app| app.window_title.as_deref());
+    for value in [
+        context.document_path.as_deref(),
+        context.url.as_deref(),
+        title,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let value = value.trim();
+        if is_pdf_name(value) {
+            let path = value.split(['?', '#']).next().unwrap_or(value);
+            let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+            return Some(name.trim_matches('"').to_owned());
+        }
+        if let Some(token) = value.split_whitespace().find(|token| is_pdf_token(token)) {
+            let token = token
+                .trim_matches('"')
+                .trim_end_matches(&[',', ';', ':', ')', ']', '}', '\''][..]);
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+fn same_file_name(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .and_then(|file| file.to_str())
+        .is_some_and(|file| file.eq_ignore_ascii_case(name))
 }
 
 /// The WPS document app behind the focused window. A PDF context is not a writer document even

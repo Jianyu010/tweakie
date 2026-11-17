@@ -344,7 +344,11 @@ text, and a contentless live report leaves the generic accessible-text fallback 
 provider may also recover the local path when the context names none: the WPS view reports its
 file only on the process command line (`/prometheus /pdf "<path>"`), so `PageProvider` gained
 `applies` and `document_path` defaults plus a `viewed_page` result that can carry the viewer's
-own total. The recovered path is rooted and PDF-named, the report notes that the context did not
+own total. The default `applies` keeps a provider that predates the method working for a PDF the
+context already names, and the reader asks `applies` before any page or path read. Deadline-aware
+variants (`document_path_with_deadline`, `viewed_page_with_deadline`) carry the reader's
+remaining budget into the provider. The recovered path is rooted and PDF-named, the report notes
+that the context did not
 name it, and the file's parsed page count remains authoritative over the viewer's total.
 `content.position_alignment` is `cross-source` when a live page hint is paired with text parsed
 from the saved file. The outline is counted by the reader with an entry cap, a depth cap and a
@@ -640,9 +644,13 @@ active, first-document choice and the same per-app worker guards as Office apply
 document that is not the active one withholds its window-scoped page and selection with a note,
 as Spreadsheet and Presentation already do. The WPS PDF view has no COM server: its path comes
 from the process command line and its page/total from the UI Automation tree, and the two reads
-have separate busy guards so a hung tree read cannot block the cheap path read. The adapter
-recognises a `current/total` label (`3/10`, `Page 3 of 10`, `第 3 页/共 10 页`), prefers a label
-that names a page over a bare ratio, and refuses to choose between several distinct ratios. A
+have separate busy guards so a hung tree read cannot block the cheap path read. The PDF seam
+applies only when the focused context itself names a PDF (a `.pdf` path, URL or window-title
+token), not merely because the process was launched with `/pdf`; a Writer tab in the same process
+is not claimed, and a title-only second PDF tab does not borrow the launch file's path. The
+reader's remaining budget bounds both reads as well as the 2 s cap. The adapter recognises a
+`current/total` label (`3/10`, `Page 3 of 10`, `第 3 页/共 10 页`), prefers a label that names a
+page over a bare ratio, and refuses to choose between several distinct ratios. A
 bare ratio is accepted only inside the status-bar subtree; document content is skipped, so page
 text, a form value or a date (`11/2026`) cannot become a viewer position. A missing label, an
 ambiguous tree or a truncated tree is a `Downgraded` issue; a different UIA tree thus yields no

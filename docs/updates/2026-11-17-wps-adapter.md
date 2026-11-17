@@ -23,11 +23,16 @@
   ratio is only trusted inside the status-bar subtree, document content is skipped, and several
   distinct ratios, a missing label or a truncated tree is a `Downgraded` issue, so a different
   WPS UIA tree yields no page rather than a guess. The reader asks `applies` before any page
-  read, and the command-line and UIA reads have separate guards, so a hung tree read cannot
-  block path recovery. A Writer document that is not the active one withholds its window-scoped
-  page and selection, matching Spreadsheet and Presentation. Reads run on bounded workers (2 s
-  cap, caller deadline and cancellation, one in-flight guard per app plus separate PDF path and
-  page guards); failures, timeouts and cancellation are `Issue`s. `probe-cli` registers the PDF
+  read (the default applies keeps a provider that predates the method working for a named PDF),
+  and the command-line and UIA reads have separate guards, so a hung tree read cannot block path
+  recovery. The PDF seam applies only when the focused context names a PDF, not merely because
+  the process was launched with `/pdf`; a Writer tab is not claimed, and a title-only second PDF
+  tab does not borrow the launch path. The reader's remaining budget reaches these reads via
+  deadline-aware provider methods, in addition to the 2 s cap. A Writer document that is not the
+  active one withholds its window-scoped page and selection, matching Spreadsheet and
+  Presentation. Reads run on bounded workers (2 s cap, caller deadline and cancellation, one
+  in-flight guard per app plus separate PDF path and page guards); failures, timeouts and
+  cancellation are `Issue`s. `probe-cli` registers the PDF
   reader with the WPS page provider and asks Office and WPS through `LivePositionProviders` for
   document positions. A WPS app on macOS or Linux is still recognised and reports `Unsupported`;
   WPS versions with a different UIA tree are recorded as unverified. Tests use fake

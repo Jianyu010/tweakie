@@ -51,10 +51,6 @@ pub(crate) struct PdfBackend {
 }
 
 impl WpsPdfBackend for PdfBackend {
-    fn applies(&self, pid: u32) -> bool {
-        PdfBackend::applies(self, pid)
-    }
-
     fn document_path(
         &self,
         pid: u32,
@@ -91,15 +87,6 @@ impl PdfBackend {
                 uia: Arc::new(UnsupportedUia),
             }
         }
-    }
-
-    /// The command line must show `/pdf` before a WPS process is treated as a PDF view.
-    pub(crate) fn applies(&self, pid: u32) -> bool {
-        self.process
-            .command_line(pid)
-            .ok()
-            .flatten()
-            .is_some_and(|line| pdf_path_from_arguments(&split_command_line(&line)).is_some())
     }
 
     pub(crate) fn document_path(
