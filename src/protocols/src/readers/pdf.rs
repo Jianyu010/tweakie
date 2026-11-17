@@ -210,13 +210,13 @@ impl Reader for PdfReader {
             .page_provider
             .as_deref()
             .filter(|provider| provider.applies(context));
-        let mut provider_issue = None;
+        let mut provider_issues = Vec::new();
         let (page_hint, provider_pages) = match provider {
             Some(provider) => match provider.viewed_page_with_deadline(context, deadline, cancel) {
                 Ok(Some(viewed)) => (Some(viewed.page), viewed.pages),
                 Ok(None) => (None, None),
                 Err(issue) => {
-                    provider_issue = Some(issue);
+                    provider_issues.push(issue);
                     (None, None)
                 }
             },
@@ -243,8 +243,15 @@ impl Reader for PdfReader {
                 Ok(None) => {}
                 // A path the viewer cannot attest is a note, not a fatal error: the page read
                 // may still be valid.
-                Err(issue) => provider_issue = Some(issue),
+                Err(issue) => provider_issues.push(issue),
             }
+        }
+        if cancel.is_cancelled()
+            || provider_issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Cancelled)
+        {
+            return Err(cancelled(started));
         }
         let Some(source) = source else {
             // Without a locator the page cannot be paired with page text, but a live page the
@@ -260,7 +267,7 @@ impl Reader for PdfReader {
                 if let Some(selection) = &context.selection {
                     report = report.attention("selection", selection);
                 }
-                if let Some(issue) = provider_issue {
+                for issue in provider_issues {
                     report = report.issue(issue);
                 }
                 return Ok(report.issue(Issue::new(
@@ -270,7 +277,7 @@ impl Reader for PdfReader {
                 )));
             }
             return Err(ReaderFailure::spent(
-                provider_issue.unwrap_or_else(|| {
+                provider_issues.into_iter().next().unwrap_or_else(|| {
                     Issue::new(
                         IssueKind::Unsupported,
                         "pdf_reader does not apply: the context names no PDF",
@@ -285,7 +292,7 @@ impl Reader for PdfReader {
         if let Some(selection) = &context.selection {
             report = report.attention("selection", selection);
         }
-        if let Some(issue) = provider_issue {
+        for issue in provider_issues {
             report = report.issue(issue);
         }
         if let Some(note) = source_note {
@@ -1328,6 +1335,96 @@ mod tests {
         assert!(text.contains("not the file named"), "{text}");
         assert!(text.contains("could not be identified"), "{text}");
         assert!(!text.contains("does not apply"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_path_read_keeps_the_page_read_issue() {
+        struct BothFail;
+
+        impl PageProvider for BothFail {
+            fn applies(&self, _: &ReaderContext) -> bool {
+                true
+            }
+
+            fn document_path(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<PathBuf>, Issue> {
+                Err(Issue::new(
+                    IssueKind::Downgraded,
+                    "the focused PDF is not the file named on the process command line",
+                ))
+            }
+
+            fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+                Ok(None)
+            }
+
+            fn viewed_page(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<ViewedPage>, Issue> {
+                Err(Issue::new(
+                    IssueKind::Downgraded,
+                    "the WPS PDF window has no readable current/total page label",
+                ))
+            }
+        }
+
+        let reader = PdfReader::with_page_provider(Arc::new(BothFail));
+        let failure = reader
+            .read(&live_context(), Budget::default(), &Cancel::default())
+            .expect_err("there is no locator and no page");
+        assert!(
+            failure.issue.message.contains("no readable current/total"),
+            "{}",
+            failure.issue.message
+        );
+    }
+
+    #[test]
+    fn a_cancelled_path_read_does_not_return_a_page_only_report() {
+        struct CancelledPath;
+
+        impl PageProvider for CancelledPath {
+            fn applies(&self, _: &ReaderContext) -> bool {
+                true
+            }
+
+            fn document_path(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<PathBuf>, Issue> {
+                Err(Issue::new(
+                    IssueKind::Cancelled,
+                    "the WPS PDF read was cancelled",
+                ))
+            }
+
+            fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+                Ok(Some(2))
+            }
+
+            fn viewed_page(
+                &self,
+                _: &ReaderContext,
+                _: &Cancel,
+            ) -> Result<Option<ViewedPage>, Issue> {
+                Ok(Some(ViewedPage {
+                    page: 2,
+                    pages: Some(7),
+                }))
+            }
+        }
+
+        let reader = PdfReader::with_page_provider(Arc::new(CancelledPath));
+        let failure = reader
+            .read(&live_context(), Budget::default(), &Cancel::default())
+            .expect_err("a cancelled path read is not a result");
+        assert_eq!(failure.issue.kind, IssueKind::Cancelled);
     }
 
     #[test]
