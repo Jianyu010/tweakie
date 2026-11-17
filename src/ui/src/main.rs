@@ -647,10 +647,24 @@ fn place_chatbox_with(app: &AppHandle, monitors: &[MonitorInfo]) {
     let side = follow_chatbox_side(avatar, size, monitor.work_rect, side);
     if *lock(&state.chatbox_side) != Some(side) {
         *lock(&state.chatbox_side) = Some(side);
+        // The attended cat faces the card's current side; keep the coordinator's copy in step
+        // without re-attending a panel the user has already left.
+        lock(&state.companion).set_chatbox_side(side);
         let _ = app.emit_to(PANEL, "panel-side", side.as_str());
     }
     let rect = place_chatbox_on_side(avatar, size, monitor.work_rect, side);
     set_companion_window_pos(&panel, rect.x, rect.y, Some(&monitor), false);
+}
+
+/// Whether the pointer actually moved since the previous frame. A card that follows the cat can
+/// slide under a parked pointer; that is not the user turning to the card, and treating it as
+/// attention would freeze the cat and make the next click land on the card instead of the app
+/// underneath.
+fn pointer_moved(previous: Option<(f64, f64)>, current: Option<(f64, f64)>) -> bool {
+    match (previous, current) {
+        (Some((px, py)), Some((cx, cy))) => (px - cx).hypot(py - cy) >= 1.0,
+        _ => false,
+    }
 }
 
 /// Whether the pointer is over the open chatbox at its current position. The card is not a focus
@@ -1361,6 +1375,9 @@ fn start_companion_loop(app: AppHandle) {
         // The drawn cat position the open card was last placed for. A 1 px deadband keeps a
         // stationary cat from re-positioning the panel every loop.
         let mut last_chatbox_avatar: Option<(f64, f64)> = None;
+        // Pointer-over attendance requires real pointer motion: the following card must not
+        // attend itself by sliding under a pointer the user has not moved.
+        let mut last_panel_pointer: Option<(f64, f64)> = None;
 
         loop {
             let gliding = motion.is_gliding();
@@ -1390,8 +1407,10 @@ fn start_companion_loop(app: AppHandle) {
                 .and_then(|(_, idx, _)| idx)
                 .and_then(|i| monitors.get(i).copied());
             let pointer_over_panel = chatbox_open
+                && pointer_moved(last_panel_pointer, cursor_logical)
                 && cursor_logical
                     .is_some_and(|pt| chatbox_contains(&state, &monitors, cursor_monitor, pt));
+            last_panel_pointer = cursor_logical;
             let chatbox_attended = {
                 let mut companion = lock(&state.companion);
                 companion.set_chatbox_attended(panel_focused || pointer_over_panel);
@@ -1968,6 +1987,17 @@ mod tests {
             phys_rect: phys,
             scale,
         }
+    }
+
+    #[test]
+    fn a_stationary_pointer_does_not_attend_a_card_that_moves_under_it() {
+        // The first frame has no previous position: do not call that a move.
+        assert!(!pointer_moved(None, Some((10.0, 10.0))));
+        assert!(!pointer_moved(Some((10.0, 10.0)), Some((10.0, 10.0))));
+        // Real pointer motion counts at the 1 px boundary; sub-pixel jitter does not.
+        assert!(pointer_moved(Some((10.0, 10.0)), Some((11.0, 10.0))));
+        assert!(!pointer_moved(Some((10.0, 10.0)), Some((10.5, 10.0))));
+        assert!(!pointer_moved(Some((10.0, 10.0)), None));
     }
 
     #[test]
