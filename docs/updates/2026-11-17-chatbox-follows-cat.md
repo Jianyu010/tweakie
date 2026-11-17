@@ -4,7 +4,8 @@
   never nudges the window. The side chosen at open is kept while it still fits; near a display
   edge the card flips to the first side with room and the `panel-side` event turns the tail with
   it. `resize_panel` now re-places the card around the current position instead of a stale
-  anchor. `panel-tail` and the `.detached` state are removed: the tail always points at the cat.
+  anchor, and a display/work-area change re-places it even while the cat is still. `panel-tail`
+  and the `.detached` state are removed: the tail always points at the cat.
 
   Attendance is unchanged: an attended cat settles, so the card is stationary while the user
   types or hovers; an unattended cat resumes working-set-driven movement and the card follows.

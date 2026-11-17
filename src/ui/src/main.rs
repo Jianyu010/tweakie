@@ -1180,7 +1180,7 @@ pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversati
     submit_companion_analysis(app, result, None);
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct MonitorInfo {
     full_rect: ScreenRect,
     work_rect: ScreenRect,
@@ -1414,9 +1414,10 @@ fn start_companion_loop(app: AppHandle) {
         let mut frame_pos: Option<(f64, f64)> = None;
         let mut last_target: Option<(f64, f64)> = None;
         let mut chatbox_was_attended = false;
-        // The drawn cat position the open card was last placed for. A 1 px deadband keeps a
-        // stationary cat from re-positioning the panel every loop.
-        let mut last_chatbox_avatar: Option<(f64, f64)> = None;
+        // The drawn cat position and display the open card was last placed for. A 1 px deadband
+        // keeps a stationary cat from re-positioning the panel every loop; a display/work-area
+        // change still forces a placement even when the cat has not moved.
+        let mut last_chatbox_avatar: Option<((f64, f64), Option<MonitorInfo>)> = None;
         // Pointer-over attendance latches only after real pointer motion: the following card
         // must not attend itself by sliding under a pointer the user has not moved, while a
         // pointer resting on the card must keep the cat settled.
@@ -1481,6 +1482,9 @@ fn start_companion_loop(app: AppHandle) {
                     over
                 }
                 (false, _) => {
+                    // Reset the whole hover state while closed: motion from before the card
+                    // appeared must not arm the latch on the first open sample.
+                    last_panel_pointer = None;
                     panel_entry_travel = 0.0;
                     last_panel_hover_attended = false;
                     last_hover_seen_ms = 0;
@@ -1753,11 +1757,15 @@ fn start_companion_loop(app: AppHandle) {
             // open is kept while it fits; `place_chatbox` flips it near a display edge.
             if chatbox_open {
                 let drawn = *lock(&state.displayed_avatar);
-                let moved = last_chatbox_avatar
-                    .is_none_or(|(x, y)| (x - drawn.x).hypot(y - drawn.y) >= 1.0);
+                let monitor = monitor_holding(&monitors, *lock(&state.displayed_monitor), drawn)
+                    .or_else(|| monitors.first().copied());
+                let placement = ((drawn.x, drawn.y), monitor);
+                let moved = last_chatbox_avatar.is_none_or(|(last, last_monitor)| {
+                    (last.0 - drawn.x).hypot(last.1 - drawn.y) >= 1.0 || last_monitor != monitor
+                });
                 if moved {
                     place_chatbox_with(&app, &monitors);
-                    last_chatbox_avatar = Some((drawn.x, drawn.y));
+                    last_chatbox_avatar = Some(placement);
                 }
             } else {
                 last_chatbox_avatar = None;

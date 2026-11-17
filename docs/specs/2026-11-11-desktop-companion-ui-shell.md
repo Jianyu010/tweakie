@@ -247,7 +247,8 @@ not at the cursor, and the window has no drag region of its own.
   is sized compact for that choice. The card belongs to the cat: while it is open the companion
   loop re-places it from the avatar's currently drawn rect on each motion frame (with a 1 px
   deadband, so a stationary cat never nudges the window), and `resize_panel` re-places it around
-  the current position as the transcript grows. The side chosen at open is kept while it still
+  the current position as the transcript grows. A display, work-area or scale change also forces
+  a placement even while the cat is still. The side chosen at open is kept while it still
   fits; near a display edge the card flips to the first side with room and a `panel-side` event
   turns the tail with it. The monitor the cat was placed on resolves mixed-DPI overlap: each
   monitor's logical rect is divided by its own scale, so a point alone can fall in two monitors,
