@@ -1635,12 +1635,19 @@ mod tests {
     #[ignore = "needs an interactive desktop with the caret in a text control"]
     fn text_caret_live() {
         let driver = crate::WindowsDriver::new();
-        // An unbound read is refused by design, so bind the probe to the foreground app the way
-        // the Notepad adapter does; otherwise this probe would always print None.
-        let Some(pid) = driver.focused_app().ok().and_then(|app| app.pid) else {
-            eprintln!("no foreground app with a pid; nothing to probe");
+        // The default capture policy is default-deny, so allowing only the focused app is what
+        // the manual probe needs. An unbound read is also refused by design, so bind it to that
+        // app's pid the way the Notepad adapter does; otherwise this probe could not run the
+        // caret path at all.
+        let Some(app) = driver.focused_app().ok() else {
+            eprintln!("no foreground app; nothing to probe");
             return;
         };
+        let (Some(pid), Some(id)) = (app.pid, app.id.clone()) else {
+            eprintln!("the foreground app has no pid or identity; nothing to probe");
+            return;
+        };
+        driver.policy.set(vec![id]);
         let request = CaretRequest {
             expected_pid: Some(pid),
             ..CaretRequest::default()
