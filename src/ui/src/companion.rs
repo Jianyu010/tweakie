@@ -597,20 +597,28 @@ impl CompanionCoordinator {
         }
         self.avatar_view.facing = facing;
         self.avatar_view.speed = speed;
+        // A conversation pose belongs to an attended chatbox. Once attention left, locomotion
+        // owns the pose: walking with `typing` would slide the cat across the screen mid-paw-tap.
+        let conversation_pose = matches!(self.avatar_view.animation.as_str(), "typing" | "nod");
         match gait {
             Some(g) => {
                 self.idle_since_ms = now_ms;
-                if matches!(
-                    self.avatar_view.animation.as_str(),
-                    "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
-                ) {
+                if conversation_pose {
+                    self.animation_until_ms = None;
+                }
+                if conversation_pose
+                    || matches!(
+                        self.avatar_view.animation.as_str(),
+                        "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+                    )
+                {
                     self.avatar_view.animation = g.into();
                 }
             }
             None => {
                 if matches!(
                     self.avatar_view.animation.as_str(),
-                    "walking" | "running" | "moving"
+                    "walking" | "running" | "moving" | "typing" | "nod"
                 ) {
                     self.animation_until_ms = None;
                     self.idle_since_ms = now_ms;
@@ -748,6 +756,13 @@ impl CompanionCoordinator {
                 avatar_view: self.avatar_view.clone(),
                 ..step
             };
+        }
+
+        // The conversation animation is attended-only. A stationary cat must not keep `typing`
+        // forever after the user clicks another app; `chat_activity` stays so returning attention
+        // restores it, but locomotion/idle owns the pose while attention is elsewhere.
+        if self.avatar_view.animation == "typing" {
+            self.avatar_view.animation = "idle".into();
         }
 
         // Resolve the focused window and effective focused app ID first so AttentionWorkingSet
@@ -944,10 +959,19 @@ impl CompanionCoordinator {
                     } else {
                         220
                     };
-                    // Do not overwrite an explicit higher-priority expression with locomotion.
+                    // Do not overwrite an explicit higher-priority expression with locomotion, but
+                    // an unattended conversation pose is not one: the cat may have started walking
+                    // while `typing` was still showing.
                     if matches!(
                         self.avatar_view.animation.as_str(),
-                        "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+                        "idle"
+                            | "grooming"
+                            | "napping"
+                            | "walking"
+                            | "running"
+                            | "moving"
+                            | "typing"
+                            | "nod"
                     ) {
                         self.avatar_view.animation = gait.into();
                         self.animation_until_ms = Some(now_ms.saturating_add(MOVE_ANIMATION_MS));
@@ -1691,6 +1715,40 @@ mod tests {
         coord.set_chatbox(None);
         assert!(!coord.is_chatbox_open());
         assert!(!coord.is_chatbox_attended(1_300));
+    }
+
+    #[test]
+    fn conversation_poses_do_not_survive_lost_attention() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut coord = CompanionCoordinator::new();
+        coord.set_chatbox(Some(ChatboxSide::Right));
+        coord.set_chat_activity(Some("typing"));
+        let attended = coord.tick(1_000, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(attended.avatar_view.animation, "typing");
+
+        // The answer is still pending when attention leaves: `typing` must not stay on screen.
+        coord.set_chatbox_attended(false);
+        let walking = coord.sync_live_motion(1_100, Some("walking"), -1, 240);
+        assert_eq!(walking.animation, "walking");
+        assert_eq!(walking.facing, -1);
+        let idle = coord.sync_live_motion(1_200, None, -1, 0);
+        assert!(
+            !matches!(idle.animation.as_str(), "typing" | "nod"),
+            "unattended cat kept the conversation pose: {}",
+            idle.animation
+        );
+
+        // A tick without a motion frame also drops the pose rather than freezing it forever.
+        coord.set_chatbox_attended(true);
+        let typing_again = coord.tick(1_250, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(typing_again.avatar_view.animation, "typing");
+        coord.set_chatbox_attended(false);
+        let ticked = coord.tick(1_300, display, (10.0, 10.0), &[], None, None);
+        assert!(
+            !matches!(ticked.avatar_view.animation.as_str(), "typing" | "nod"),
+            "unattended tick kept the conversation pose: {}",
+            ticked.avatar_view.animation
+        );
     }
 
     #[test]

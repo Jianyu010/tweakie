@@ -664,7 +664,12 @@ pub(crate) fn place_chatbox(app: &AppHandle) {
 
 /// Whether the pointer is over the fixed open chatbox. The card is not a focus target for this
 /// signal: hovering it still counts as attention, and the caller treats it as mechanical only.
-fn chatbox_contains(state: &App, monitors: &[MonitorInfo], point: (f64, f64)) -> bool {
+fn chatbox_contains(
+    state: &App,
+    monitors: &[MonitorInfo],
+    cursor_monitor: Option<MonitorInfo>,
+    point: (f64, f64),
+) -> bool {
     let (Some(side), Some(anchor)) = (*lock(&state.chatbox_side), *lock(&state.chatbox_anchor))
     else {
         return false;
@@ -677,6 +682,13 @@ fn chatbox_contains(state: &App, monitors: &[MonitorInfo], point: (f64, f64)) ->
     else {
         return false;
     };
+    // Mixed-DPI logical rects can overlap, so a bare point test could hit the card's logical rect
+    // while the pointer is physically on another display. The cursor's own monitor must match.
+    if let Some(cursor_monitor) = cursor_monitor
+        && !same_physical_monitor(&cursor_monitor, &monitor)
+    {
+        return false;
+    }
     let size = *lock(&state.chatbox_size);
     let rect = place_chatbox_on_side(anchor.avatar, size, monitor.work_rect, side);
     point.0 >= rect.x
@@ -689,9 +701,24 @@ fn chatbox_contains(state: &App, monitors: &[MonitorInfo], point: (f64, f64)) ->
 /// cat walks away, the card stays put and stops claiming the cat is speaking.
 fn sync_chatbox_tail(app: &AppHandle, avatar: ScreenRect) {
     let state = app.state::<App>();
-    let attached = lock(&state.chatbox_anchor).is_some_and(|anchor| {
-        (avatar.x - anchor.avatar.x).hypot(avatar.y - anchor.avatar.y) < 24.0
-    });
+    let attached = {
+        let anchor = *lock(&state.chatbox_anchor);
+        match anchor {
+            Some(anchor) => {
+                // Overlapping mixed-DPI logical rects can put a cat on another display within 24 pt
+                // of the anchor numerically; require the same physical display as well.
+                let same_display = match (anchor.monitor, *lock(&state.displayed_monitor)) {
+                    (Some(anchor_monitor), Some(displayed)) => {
+                        same_physical_monitor(&anchor_monitor, &displayed)
+                    }
+                    _ => true,
+                };
+                same_display
+                    && (avatar.x - anchor.avatar.x).hypot(avatar.y - anchor.avatar.y) < 24.0
+            }
+            None => false,
+        }
+    };
     let mut last = lock(&state.chatbox_tail);
     if *last == attached {
         return;
@@ -1394,8 +1421,12 @@ fn start_companion_loop(app: AppHandle) {
             let monitors = get_available_monitors(&app);
             let cursor_info = global_cursor_and_monitor(&app, state.driver.as_ref(), &monitors);
             let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
+            let cursor_monitor = cursor_info
+                .and_then(|(_, idx, _)| idx)
+                .and_then(|i| monitors.get(i).copied());
             let pointer_over_panel = chatbox_open
-                && cursor_logical.is_some_and(|pt| chatbox_contains(&state, &monitors, pt));
+                && cursor_logical
+                    .is_some_and(|pt| chatbox_contains(&state, &monitors, cursor_monitor, pt));
             let chatbox_attended = {
                 let mut companion = lock(&state.companion);
                 companion.set_chatbox_attended(panel_focused || pointer_over_panel);
