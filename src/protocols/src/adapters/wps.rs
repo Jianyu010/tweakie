@@ -14,9 +14,10 @@
 //!
 //! Every read runs on a short-lived worker, bounded by the caller's deadline (capped at
 //! [`WPS_TIMEOUT`]) and cancellation. A worker that outlives a deadline is detached, and one
-//! in-flight guard per app stops a second worker from stacking behind a wedged app. Every failure
-//! becomes an [`Issue`], never a panic. The COM and process bindings are Windows-only; macOS and
-//! Linux WPS are out of scope.
+//! in-flight guard per app stops a second worker from stacking behind a wedged app; the PDF
+//! command-line and UIA reads have separate guards so a hung tree read cannot block path
+//! recovery. Every failure becomes an [`Issue`], never a panic. The COM and process bindings are
+//! Windows-only; a WPS app on macOS or Linux is recognised but reports `Unsupported`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use common::Cancel;
 use contracts::Issue;
-use driver::{OsDriver, Platform};
+use driver::OsDriver;
 
 use crate::readers::ReaderContext;
 use crate::readers::position::{
@@ -93,8 +94,11 @@ impl WpsApp {
     }
 }
 
-/// The PDF worker's slot after the three document apps.
-const PDF_GUARD: usize = 3;
+/// The PDF path worker's slot after the three document apps. The command-line read and the UI
+/// Automation page read have separate slots so a hung tree read cannot block path recovery.
+const PDF_PATH_GUARD: usize = 3;
+/// The PDF page worker's slot.
+const PDF_PAGE_GUARD: usize = 4;
 
 /// The plain-data result of one COM read. COM objects never leave the worker thread.
 #[derive(Debug, Clone, Default)]
@@ -182,9 +186,10 @@ pub(crate) trait WpsPdfBackend: Send + Sync {
 pub struct WpsPositionProvider {
     backend: Arc<dyn WpsBackend>,
     pdf: Arc<dyn WpsPdfBackend>,
-    /// One in-flight guard per WPS app plus one for the PDF view: a wedged Writer must not stop
-    /// Spreadsheet, Presentation or PDF reads.
-    busy: [Arc<AtomicBool>; 4],
+    /// One in-flight guard per WPS app plus one each for the PDF command-line path and the PDF
+    /// UI Automation page: a wedged Writer must not stop Spreadsheet, Presentation or PDF reads,
+    /// and a hung page read must not block the cheap path read.
+    busy: [Arc<AtomicBool>; 5],
 }
 
 impl WpsPositionProvider {
@@ -227,19 +232,26 @@ impl WpsPositionProvider {
         )
     }
 
-    fn run_pdf<T, F>(&self, deadline: Option<Instant>, cancel: &Cancel, work: F) -> Result<T, Issue>
+    fn run_pdf<T, F>(
+        &self,
+        guard: usize,
+        worker_name: &'static str,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+        work: F,
+    ) -> Result<T, Issue>
     where
         T: Send + 'static,
         F: FnOnce(Option<Instant>, Cancel) -> Result<T, Issue> + Send + 'static,
     {
-        let busy = Arc::clone(&self.busy[PDF_GUARD]);
+        let busy = Arc::clone(&self.busy[guard]);
         run_bounded(
             busy,
             "WPS PDF",
             WPS_TIMEOUT,
             deadline,
             cancel,
-            "tweakie-wps-pdf",
+            worker_name,
             work,
         )
     }
@@ -298,9 +310,13 @@ impl PageProvider for WpsPositionProvider {
             return Ok(None);
         };
         let pdf = Arc::clone(&self.pdf);
-        self.run_pdf(None, cancel, move |deadline, cancel| {
-            pdf.document_path(pid, deadline, &cancel)
-        })
+        self.run_pdf(
+            PDF_PATH_GUARD,
+            "tweakie-wps-pdf-path",
+            None,
+            cancel,
+            move |deadline, cancel| pdf.document_path(pid, deadline, &cancel),
+        )
     }
 
     fn viewed_page(
@@ -312,16 +328,21 @@ impl PageProvider for WpsPositionProvider {
             return Ok(None);
         };
         let pdf = Arc::clone(&self.pdf);
-        self.run_pdf(None, cancel, move |deadline, cancel| {
-            pdf.viewed_page(pid, deadline, &cancel)
-        })
+        self.run_pdf(
+            PDF_PAGE_GUARD,
+            "tweakie-wps-pdf-page",
+            None,
+            cancel,
+            move |deadline, cancel| pdf.viewed_page(pid, deadline, &cancel),
+        )
     }
 }
 
-/// The WPS document app behind the focused window. WPS is a Windows-only adapter; a PDF context
-/// is not a writer document even when the same `wps.exe` process serves both.
+/// The WPS document app behind the focused window. A PDF context is not a writer document even
+/// when the same `wps.exe` process serves both. A WPS app on macOS or Linux is still recognized
+/// so the provider reports `Unsupported` instead of silently claiming nothing is running.
 pub(crate) fn wps_app(context: &ReaderContext) -> Option<WpsApp> {
-    if context.platform != Platform::Windows || looks_like_pdf_context(context) {
+    if looks_like_pdf_context(context) {
         return None;
     }
     let id = context.app_id().unwrap_or_default().to_ascii_lowercase();
@@ -348,9 +369,6 @@ pub(crate) fn wps_app(context: &ReaderContext) -> Option<WpsApp> {
 /// The process behind a focused WPS PDF view, when the context names one. The command line
 /// decides whether it really is a PDF view; this is only the cheap app check.
 fn wps_pdf_pid(context: &ReaderContext) -> Option<u32> {
-    if context.platform != Platform::Windows {
-        return None;
-    }
     let id = context.app_id().unwrap_or_default().to_ascii_lowercase();
     let executable = id.rsplit(['\\', '/']).next().unwrap_or(&id);
     if !matches!(executable, "wps.exe" | "wpspdf.exe") {
@@ -360,20 +378,37 @@ fn wps_pdf_pid(context: &ReaderContext) -> Option<u32> {
 }
 
 /// Whether the context itself already says PDF. `wps.exe` serves both Writer and the PDF view;
-/// the window title is used only to avoid claiming a Writer app, never as a locator.
+/// only a `.pdf` path, a `.pdf` URL, a window title with a `.pdf` name or an explicit WPS PDF app
+/// name counts. A folder or document name that merely contains "pdf" is still a document.
 fn looks_like_pdf_context(context: &ReaderContext) -> bool {
-    let path = context.document_path.as_deref().unwrap_or_default();
-    let url = context.url.as_deref().unwrap_or_default();
+    let path = context.document_path.as_deref().is_some_and(is_pdf_name);
+    let url = context.url.as_deref().is_some_and(|url| {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        is_pdf_name(path)
+    });
     let title = context
         .app
         .as_ref()
         .and_then(|app| app.window_title.as_deref())
-        .unwrap_or_default();
-    let name = context.app_name().unwrap_or_default();
-    [path, url, title, name].iter().any(|value| {
-        let lower = value.to_ascii_lowercase();
-        lower.contains(".pdf") || lower.contains(" pdf")
-    })
+        .is_some_and(|title| title.split_whitespace().any(is_pdf_token));
+    let name = context.app_name().unwrap_or_default().to_ascii_lowercase();
+    path || url || title || name.contains("wps pdf") || name.contains("wpspdf")
+}
+
+/// Whether a path (or a URL's path) ends with the PDF extension, after splitting the file name.
+fn is_pdf_name(value: &str) -> bool {
+    let value = value.trim().trim_matches('"');
+    value
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|file| file.to_ascii_lowercase().ends_with(".pdf"))
+}
+
+/// Whether one whitespace-separated title token is a `.pdf` file name.
+fn is_pdf_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches(&[',', ';', ':', ')', ']', '}', '"', '\''][..]);
+    trimmed.ends_with(".pdf") && trimmed.len() > 4
 }
 
 #[cfg(test)]

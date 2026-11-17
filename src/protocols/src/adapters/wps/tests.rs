@@ -2,6 +2,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use driver::Platform;
+
 use super::*;
 use crate::readers::{PageProvider, ViewedPage};
 use contracts::IssueKind;
@@ -287,11 +289,67 @@ fn wps_apps_are_recognized_by_executable_and_name() {
 }
 
 #[test]
-fn a_pdf_context_on_another_platform_does_not_apply() {
-    let mut context = context("wpspdf.exe", None);
-    context.platform = Platform::MacOs;
-    assert!(wps_pdf_pid(&context).is_none());
-    assert!(wps_app(&context).is_none());
+fn a_wps_app_on_another_platform_is_recognized_so_the_backend_can_report_unsupported() {
+    let mut mac = context("wps.exe", None);
+    mac.platform = Platform::MacOs;
+    assert_eq!(wps_app(&mac), Some(WpsApp::Writer));
+    let mut pdf = context("wpspdf.exe", None);
+    pdf.platform = Platform::MacOs;
+    assert_eq!(wps_pdf_pid(&pdf), Some(42));
+}
+
+#[test]
+fn a_document_whose_path_or_title_mentions_pdf_is_still_a_document() {
+    for path in [
+        r"C:\Users\me\My PDF Notes\notes.docx",
+        r"C:\work\a.pdf\report.docx",
+        r"C:\docs\pdf-guide.docx",
+    ] {
+        assert_eq!(
+            wps_app(&context("wps.exe", Some(path))),
+            Some(WpsApp::Writer),
+            "{path}"
+        );
+    }
+    let mut titled = context("wps.exe", None);
+    titled.app.as_mut().unwrap().window_title = Some("my pdf notes.docx - WPS Office".into());
+    assert_eq!(wps_app(&titled), Some(WpsApp::Writer));
+    let mut pdf_titled = context("wps.exe", None);
+    pdf_titled.app.as_mut().unwrap().window_title = Some("paper.pdf - WPS Office".into());
+    assert_eq!(wps_app(&pdf_titled), None);
+}
+
+#[test]
+fn a_busy_pdf_page_guard_does_not_block_the_command_line_path() {
+    let pdf = Arc::new(FakePdf {
+        applies: true,
+        path: Some(PathBuf::from(r"C:\docs\paper.pdf")),
+        page: Some(ViewedPage {
+            page: 2,
+            pages: Some(5),
+        }),
+        ..FakePdf::default()
+    });
+    let provider = WpsPositionProvider::with_backends(
+        Arc::new(FakeBackend::default()),
+        pdf as Arc<dyn WpsPdfBackend>,
+    );
+    provider.busy[PDF_PAGE_GUARD].store(true, Ordering::SeqCst);
+    let context = context("wps.exe", None);
+    assert_eq!(
+        provider
+            .viewed_page(&context, &Cancel::default())
+            .unwrap_err()
+            .kind,
+        IssueKind::Downgraded
+    );
+    assert_eq!(
+        provider
+            .document_path(&context, &Cancel::default())
+            .unwrap()
+            .as_deref(),
+        Some(Path::new(r"C:\docs\paper.pdf"))
+    );
 }
 
 #[test]

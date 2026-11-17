@@ -182,7 +182,12 @@ impl Reader for PdfReader {
         if out_of_time(deadline) {
             return Err(over_budget(started));
         }
-        let provider = self.page_provider.as_deref();
+        // Ask whether the provider applies before any page read, as the contract requires. A
+        // provider that does not apply is not asked to read a page or a path.
+        let provider = self
+            .page_provider
+            .as_deref()
+            .filter(|provider| provider.applies(context));
         let mut provider_issue = None;
         let (page_hint, provider_pages) = match provider {
             Some(provider) => match provider.viewed_page(context, cancel) {
@@ -202,7 +207,7 @@ impl Reader for PdfReader {
         let mut source = detect(context);
         let mut source_note = None;
         if source.is_none() {
-            let Some(provider) = provider.filter(|provider| provider.applies(context)) else {
+            let Some(provider) = provider else {
                 return Err(ReaderFailure::spent(
                     Issue::new(
                         IssueKind::Unsupported,
@@ -1046,8 +1051,34 @@ mod tests {
     struct FixedPage(Option<u32>);
 
     impl PageProvider for FixedPage {
+        fn applies(&self, _: &ReaderContext) -> bool {
+            true
+        }
+
         fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
             Ok(self.0)
+        }
+    }
+
+    /// A provider that would report a page but says it does not apply. The reader must not ask
+    /// it anything, even when the context names a PDF.
+    #[derive(Default)]
+    struct NotApplicablePage {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PageProvider for NotApplicablePage {
+        fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(2))
+        }
+
+        fn viewed_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<ViewedPage>, Issue> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(ViewedPage {
+                page: 2,
+                pages: Some(2),
+            }))
         }
     }
 
@@ -1140,6 +1171,17 @@ mod tests {
         assert!(!text.contains("position.page:"), "{text}");
         assert!(text.contains("the current page is unknown"), "{text}");
         assert!(text.contains("issue.0.downgraded:"), "{text}");
+    }
+
+    #[test]
+    fn a_provider_that_does_not_apply_is_not_asked_for_a_page() {
+        let pdf = pdf_with_pages(&["first page", "second page"]);
+        let provider = Arc::new(NotApplicablePage::default());
+        let reader = PdfReader::with_page_provider(provider.clone());
+        let text = text_of(&read(&reader, &context_for(&pdf.path)));
+        assert!(text.contains("position.pages: 2"), "{text}");
+        assert!(!text.contains("position.page:"), "{text}");
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

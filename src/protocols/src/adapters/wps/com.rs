@@ -211,7 +211,7 @@ mod binding {
     fn writer_metadata(
         _application: &Object,
         document: &Object,
-        _active: bool,
+        active: bool,
         snapshot: &mut WpsSnapshot,
         notes: &mut Vec<Issue>,
     ) {
@@ -222,6 +222,16 @@ mod binding {
                 IssueKind::Downgraded,
                 "WPS Writer did not report a page count",
             )),
+        }
+        // `ActiveWindow.Selection` belongs to the active document's window, not necessarily the
+        // document the focused path named.
+        if !active {
+            notes.push(Issue::new(
+                IssueKind::Downgraded,
+                "the focused WPS Writer document is not the active one; its current page and \
+                 selection were not read",
+            ));
+            return;
         }
         match document
             .object("ActiveWindow")

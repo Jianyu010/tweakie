@@ -19,12 +19,17 @@
   `viewed_page` defaults, so the PDF reader can obtain a path the context did not name and a
   viewer-reported total while keeping the parsed file's page count authoritative. The recovered
   path must be rooted and `.pdf`-named, and the report notes that the context did not name it. A
-  label naming a page (`Page 3 of 10`, `第 3 页/共 10 页`) is preferred over a bare ratio; several
+  label naming a page (`Page 3 of 10`, `第 3 页/共 10 页`) is preferred over a bare ratio; a bare
+  ratio is only trusted inside the status-bar subtree, document content is skipped, and several
   distinct ratios, a missing label or a truncated tree is a `Downgraded` issue, so a different
-  WPS UIA tree yields no page rather than a guess. Reads run on bounded workers (2 s cap,
-  caller deadline and cancellation, one in-flight guard per app plus the PDF view); failures,
-  timeouts and cancellation are `Issue`s. `probe-cli` registers the PDF reader with the WPS page
-  provider and asks Office and WPS through `LivePositionProviders` for document positions.
-  macOS and Linux WPS return `Unsupported`; WPS versions with a different UIA tree are recorded
-  as unverified. Tests use fake COM/UIA/command-line backends; CI does not start WPS by design.
+  WPS UIA tree yields no page rather than a guess. The reader asks `applies` before any page
+  read, and the command-line and UIA reads have separate guards, so a hung tree read cannot
+  block path recovery. A Writer document that is not the active one withholds its window-scoped
+  page and selection, matching Spreadsheet and Presentation. Reads run on bounded workers (2 s
+  cap, caller deadline and cancellation, one in-flight guard per app plus separate PDF path and
+  page guards); failures, timeouts and cancellation are `Issue`s. `probe-cli` registers the PDF
+  reader with the WPS page provider and asks Office and WPS through `LivePositionProviders` for
+  document positions. A WPS app on macOS or Linux is still recognised and reports `Unsupported`;
+  WPS versions with a different UIA tree are recorded as unverified. Tests use fake
+  COM/UIA/command-line backends; CI does not start WPS by design.
   Refs #205 and #235.

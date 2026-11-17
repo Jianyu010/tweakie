@@ -14,6 +14,7 @@ fn tree(label: Option<&str>) -> UiNode {
         name: Some("document".into()),
         children: vec![UiNode {
             name: label.map(str::to_owned),
+            platform_role: "StatusBar".into(),
             ..UiNode::default()
         }],
         ..UiNode::default()
@@ -41,6 +42,25 @@ fn the_pdf_argument_is_read_from_the_wps_command_line() {
     assert_eq!(
         pdf_path_from_arguments(&args(&["wps.exe", r"C:\docs\paper.docx"])),
         None
+    );
+}
+
+#[test]
+fn a_non_ascii_argument_near_the_prefix_does_not_panic() {
+    // The prefix is 5 (`/pdf:`) or 6 (`--pdf=`) bytes; a multibyte character can straddle that
+    // offset. These used to slice a `&str` at a non-char boundary and panic.
+    assert_eq!(
+        pdf_path_from_arguments(&args(&["wps.exe", "/pdf报告", "/prometheus"])),
+        None
+    );
+    assert_eq!(
+        pdf_path_from_arguments(&args(&["wps.exe", "--pdf报告", "/prometheus"])),
+        None
+    );
+    let ok = args(&["wps.exe", "/pdf:D:\\文档\\报告.pdf"]);
+    assert_eq!(
+        pdf_path_from_arguments(&ok).as_deref(),
+        Some(r"D:\文档\报告.pdf")
     );
 }
 
@@ -138,10 +158,39 @@ fn a_single_bare_ratio_is_accepted() {
 }
 
 #[test]
+fn a_bare_ratio_outside_the_status_bar_is_not_a_page() {
+    let mut root = tree(None);
+    root.children.push(UiNode {
+        name: Some("11/2026".into()),
+        ..UiNode::default()
+    });
+    let issue = find_page_label(&root).unwrap_err();
+    assert!(issue.message.contains("no readable current/total"));
+}
+
+#[test]
+fn document_content_is_not_read_for_a_page_label() {
+    let mut root = tree(None);
+    root.children.push(UiNode {
+        role: UiRole::Document,
+        name: Some("Page 3 of 10".into()),
+        children: vec![UiNode {
+            name: Some("3/10".into()),
+            platform_role: "StatusBar".into(),
+            ..UiNode::default()
+        }],
+        ..UiNode::default()
+    });
+    let issue = find_page_label(&root).unwrap_err();
+    assert!(issue.message.contains("no readable current/total"));
+}
+
+#[test]
 fn several_page_like_numbers_are_not_guessed_between() {
     let mut root = tree(Some("4/12"));
     root.children.push(UiNode {
         name: Some("1/5".into()),
+        platform_role: "StatusBar".into(),
         ..UiNode::default()
     });
     let issue = find_page_label(&root).unwrap_err();

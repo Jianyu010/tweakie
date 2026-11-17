@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use common::Cancel;
 use contracts::{Issue, IssueKind};
-use driver::{DriverError, OsDriver, UiNode, UiTreeRequest};
+use driver::{DriverError, OsDriver, UiNode, UiRole, UiTreeRequest};
 
 use crate::readers::ViewedPage;
 
@@ -198,8 +198,14 @@ pub(crate) fn pdf_path_from_arguments(args: &[String]) -> Option<String> {
             }
         }
         for prefix in ["/pdf:", "--pdf="] {
-            if arg.len() > prefix.len() && arg[..prefix.len()].eq_ignore_ascii_case(prefix) {
-                let path = arg[prefix.len()..].trim().trim_matches('"');
+            // A fixed byte offset can fall inside a multibyte character (a non-ASCII path or
+            // argument); `get` returns `None` instead of panicking when it does.
+            let Some(head) = arg.get(..prefix.len()) else {
+                continue;
+            };
+            if head.eq_ignore_ascii_case(prefix) {
+                let path = arg.get(prefix.len()..).unwrap_or_default().trim();
+                let path = path.trim_matches('"');
                 if !path.is_empty() {
                     return Some(path.to_owned());
                 }
@@ -239,14 +245,18 @@ pub(crate) fn split_command_line(line: &str) -> Vec<String> {
 }
 
 /// The current/total label in a UI Automation tree. A strong label names a page (`Page 3 of 10`,
-/// `第 3 页/共 10 页`); a bare `3/10` is accepted only when it is the single distinct ratio in the
-/// tree, so a shared status bar with a date or zoom cannot silently become a page number.
+/// `第 3 页/共 10 页`); a bare `3/10` is accepted only inside the status-bar subtree and only when
+/// it is the single distinct ratio there, so page text, a form value or a date cannot silently
+/// become a page number. Document content is skipped entirely for both shapes.
 pub(crate) fn find_page_label(tree: &UiNode) -> Result<ViewedPage, Issue> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut truncated = tree.truncated;
-    let mut stack = vec![tree];
-    while let Some(node) = stack.pop() {
+    let mut stack = vec![(tree, is_status_node(tree))];
+    while let Some((node, in_status)) = stack.pop() {
         truncated |= node.truncated;
+        if node.role == UiRole::Document {
+            continue;
+        }
         for text in [node.name.as_deref(), node.value.as_deref()]
             .into_iter()
             .flatten()
@@ -254,6 +264,9 @@ pub(crate) fn find_page_label(tree: &UiNode) -> Result<ViewedPage, Issue> {
             let Some((page, strong)) = parse_page_label(text) else {
                 continue;
             };
+            if !strong && !in_status {
+                continue;
+            }
             match candidates.iter_mut().find(|candidate| {
                 candidate.page.page == page.page && candidate.page.pages == page.pages
             }) {
@@ -261,7 +274,9 @@ pub(crate) fn find_page_label(tree: &UiNode) -> Result<ViewedPage, Issue> {
                 None => candidates.push(Candidate { page, strong }),
             }
         }
-        stack.extend(node.children.iter());
+        for child in &node.children {
+            stack.push((child, in_status || is_status_node(child)));
+        }
     }
     let strong: Vec<&Candidate> = candidates
         .iter()
@@ -300,6 +315,18 @@ pub(crate) fn find_page_label(tree: &UiNode) -> Result<ViewedPage, Issue> {
 struct Candidate {
     page: ViewedPage,
     strong: bool,
+}
+
+/// Whether this node is (or is marked as part of) the window's status bar. A bare `x/y` is only
+/// trusted there; a date, zoom or document value elsewhere is not a viewer position.
+fn is_status_node(node: &UiNode) -> bool {
+    let role = node.platform_role.to_ascii_lowercase();
+    role.contains("statusbar")
+        || role.contains("status bar")
+        || node
+            .name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("status bar"))
 }
 
 fn viewed(page: u32, pages: u32) -> Option<ViewedPage> {

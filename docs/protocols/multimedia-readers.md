@@ -636,15 +636,20 @@ current slide, slide count and selection size. It never starts, opens, saves, cl
 modifies a document and never reads text or cell contents. An empty or non-rooted `FullName` is
 unsaved: the locator carries the display name and the `Path` property is never used as a path,
 while an empty `FullName` with a rooted `Path` and a name forms the file path. The same focused,
-active, first-document choice and the same per-app worker guards as Office apply. The WPS PDF view
-has no COM server: its path comes from the process command line and its page/total from the UI
-Automation tree. The adapter recognises a `current/total` label (`3/10`, `Page 3 of 10`,
-`第 3 页/共 10 页`), prefers a label that names a page over a bare ratio, and refuses to choose
-between several distinct ratios. A missing label, an ambiguous tree or a truncated tree is a
-`Downgraded` issue; a different UIA tree thus yields no page rather than a guess. The tree is read
-through the injected driver, which never sets focus; the command line is opened with query access
-only. macOS and Linux WPS are `Unsupported`, and a WPS version with a different UIA tree is
-recorded as unverified.
+active, first-document choice and the same per-app worker guards as Office apply; a Writer
+document that is not the active one withholds its window-scoped page and selection with a note,
+as Spreadsheet and Presentation already do. The WPS PDF view has no COM server: its path comes
+from the process command line and its page/total from the UI Automation tree, and the two reads
+have separate busy guards so a hung tree read cannot block the cheap path read. The adapter
+recognises a `current/total` label (`3/10`, `Page 3 of 10`, `第 3 页/共 10 页`), prefers a label
+that names a page over a bare ratio, and refuses to choose between several distinct ratios. A
+bare ratio is accepted only inside the status-bar subtree; document content is skipped, so page
+text, a form value or a date (`11/2026`) cannot become a viewer position. A missing label, an
+ambiguous tree or a truncated tree is a `Downgraded` issue; a different UIA tree thus yields no
+page rather than a guess. The tree is read through the injected driver, which never sets focus;
+the command line is opened with query access only. A WPS app on macOS or Linux is still
+recognised and reports `Unsupported` rather than no live position; a WPS version with a different
+UIA tree is recorded as unverified.
 
 Hermetic tests cover all five formats, the outline/window caps, encoding fallbacks, the package
 bounds and refusals, macro/formula notes, remote locators, provider save/position merging,
