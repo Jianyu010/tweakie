@@ -516,6 +516,16 @@ impl CompanionCoordinator {
 
     /// Ends the conversation's animation without disturbing a transient reaction (`nod`) that is
     /// still running. Ordinary idle upkeep resumes on the next tick.
+    /// Whether the current animation is the conversation pose rather than a click/scroll reaction.
+    /// Both reuse `typing`/`nod`, but only the conversation pose is untimed.
+    fn is_conversation_pose(&self) -> bool {
+        self.animation_until_ms.is_none()
+            && self
+                .chat_activity
+                .as_deref()
+                .is_some_and(|activity| activity == self.avatar_view.animation)
+    }
+
     fn clear_chat_activity(&mut self) {
         if let Some(activity) = self.chat_activity.take()
             && self.animation_until_ms.is_none()
@@ -599,27 +609,29 @@ impl CompanionCoordinator {
         self.avatar_view.speed = speed;
         // A conversation pose belongs to an attended chatbox. Once attention left, locomotion
         // owns the pose: walking with `typing` would slide the cat across the screen mid-paw-tap.
-        let conversation_pose = matches!(self.avatar_view.animation.as_str(), "typing" | "nod");
+        // The click/scroll reactions share those animation names but are time-boxed by
+        // `animation_until_ms`, so they keep their pulse.
+        let conversation_pose = self.is_conversation_pose();
         match gait {
             Some(g) => {
                 self.idle_since_ms = now_ms;
-                if conversation_pose {
-                    self.animation_until_ms = None;
-                }
                 if conversation_pose
                     || matches!(
                         self.avatar_view.animation.as_str(),
                         "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
                     )
                 {
+                    self.animation_until_ms = None;
                     self.avatar_view.animation = g.into();
                 }
             }
             None => {
-                if matches!(
-                    self.avatar_view.animation.as_str(),
-                    "walking" | "running" | "moving" | "typing" | "nod"
-                ) {
+                if conversation_pose
+                    || matches!(
+                        self.avatar_view.animation.as_str(),
+                        "walking" | "running" | "moving"
+                    )
+                {
                     self.animation_until_ms = None;
                     self.idle_since_ms = now_ms;
                     self.avatar_view.animation = self.resting_animation(now_ms).into();
@@ -760,8 +772,9 @@ impl CompanionCoordinator {
 
         // The conversation animation is attended-only. A stationary cat must not keep `typing`
         // forever after the user clicks another app; `chat_activity` stays so returning attention
-        // restores it, but locomotion/idle owns the pose while attention is elsewhere.
-        if self.avatar_view.animation == "typing" {
+        // restores it, but locomotion/idle owns the pose while attention is elsewhere. A timed
+        // click/scroll reaction (`typing`/`nod`) is left to expire on its own.
+        if self.is_conversation_pose() {
             self.avatar_view.animation = "idle".into();
         }
 
@@ -961,18 +974,16 @@ impl CompanionCoordinator {
                     };
                     // Do not overwrite an explicit higher-priority expression with locomotion, but
                     // an unattended conversation pose is not one: the cat may have started walking
-                    // while `typing` was still showing.
-                    if matches!(
-                        self.avatar_view.animation.as_str(),
-                        "idle"
-                            | "grooming"
-                            | "napping"
-                            | "walking"
-                            | "running"
-                            | "moving"
-                            | "typing"
-                            | "nod"
-                    ) {
+                    // while `typing` was still showing. Timed click/scroll reactions keep their
+                    // pulse.
+                    let conversation_pose =
+                        !self.is_chatbox_attended(now_ms) && self.is_conversation_pose();
+                    if conversation_pose
+                        || matches!(
+                            self.avatar_view.animation.as_str(),
+                            "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+                        )
+                    {
                         self.avatar_view.animation = gait.into();
                         self.animation_until_ms = Some(now_ms.saturating_add(MOVE_ANIMATION_MS));
                     }
@@ -1749,6 +1760,39 @@ mod tests {
             "unattended tick kept the conversation pose: {}",
             ticked.avatar_view.animation
         );
+    }
+
+    #[test]
+    fn click_and_scroll_reactions_keep_their_pulse_when_unattended() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut coord = CompanionCoordinator::new();
+        coord.record_interaction(1_000, "com.app", InteractionKind::Click);
+        assert_eq!(coord.avatar_view().animation, "nod");
+        let still = coord.sync_live_motion(1_100, None, 1, 0);
+        assert_eq!(still.animation, "nod", "a settled motion frame cut the nod");
+        let ticked = coord.tick(1_150, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(ticked.avatar_view.animation, "nod", "a tick cut the nod");
+
+        // Scroll reuses `typing` as a timed reaction, not a pending conversation pose.
+        let mut coord = CompanionCoordinator::new();
+        coord.record_interaction(2_000, "com.app", InteractionKind::HoverScroll);
+        assert_eq!(coord.avatar_view().animation, "typing");
+        let still = coord.sync_live_motion(2_100, None, 1, 0);
+        assert_eq!(
+            still.animation, "typing",
+            "a settled motion frame cut the reaction"
+        );
+
+        // After the pulse the reaction ends and ordinary rest resumes.
+        let expired = coord.tick(
+            2_000 + INTERACTION_PULSE_MS,
+            display,
+            (10.0, 10.0),
+            &[],
+            None,
+            None,
+        );
+        assert_ne!(expired.avatar_view.animation, "typing");
     }
 
     #[test]

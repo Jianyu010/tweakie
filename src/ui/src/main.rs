@@ -699,17 +699,22 @@ fn chatbox_contains(
 
 /// Shows the speech tail only while the cat is still where the card points. Once the unattended
 /// cat walks away, the card stays put and stops claiming the cat is speaking.
-fn sync_chatbox_tail(app: &AppHandle, avatar: ScreenRect) {
+fn sync_chatbox_tail(app: &AppHandle, monitors: &[MonitorInfo], avatar: ScreenRect) {
     let state = app.state::<App>();
     let attached = {
         let anchor = *lock(&state.chatbox_anchor);
         match anchor {
             Some(anchor) => {
+                // Resolve the card's monitor the same way `place_chatbox` does: a cached monitor
+                // from a display that was unplugged or rescaled falls back to the first connected
+                // display, which is where the card actually is.
+                let card_monitor = monitor_holding(monitors, anchor.monitor, anchor.avatar)
+                    .or_else(|| monitors.first().copied());
                 // Overlapping mixed-DPI logical rects can put a cat on another display within 24 pt
                 // of the anchor numerically; require the same physical display as well.
-                let same_display = match (anchor.monitor, *lock(&state.displayed_monitor)) {
-                    (Some(anchor_monitor), Some(displayed)) => {
-                        same_physical_monitor(&anchor_monitor, &displayed)
+                let same_display = match (card_monitor, *lock(&state.displayed_monitor)) {
+                    (Some(card_monitor), Some(displayed)) => {
+                        same_physical_monitor(&card_monitor, &displayed)
                     }
                     _ => true,
                 };
@@ -1691,7 +1696,7 @@ fn start_companion_loop(app: AppHandle) {
             }
             // The card is fixed, so only the tail tracks the cat: show it while the cat is still
             // where the card points, hide it once the unattended cat walks away.
-            sync_chatbox_tail(&app, *lock(&state.displayed_avatar));
+            sync_chatbox_tail(&app, &monitors, *lock(&state.displayed_avatar));
 
             // Keep transparent corners/borders 100% click-through; only the cat body captures clicks.
             let interactive =
