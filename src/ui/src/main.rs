@@ -48,6 +48,8 @@ const PANEL_COMPACT_HEIGHT: f64 = 200.0;
 const TRAY: &str = "tweakie";
 /// How far back an ask reads the recent-activity buffer: all of it (the event track's extent).
 const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
+/// How long a pointer-over latch survives failed cursor reads before it is treated as lost.
+const CHATBOX_HOVER_HOLD_MS: u64 = 250;
 #[cfg(target_os = "macos")]
 const PANEL_RADIUS: f64 = 16.0;
 
@@ -646,12 +648,66 @@ fn place_chatbox_with(app: &AppHandle, monitors: &[MonitorInfo]) {
         return;
     };
     let side = follow_chatbox_side(avatar, size, monitor.work_rect, side);
-    if *lock(&state.chatbox_side) != Some(side) {
-        *lock(&state.chatbox_side) = Some(side);
+    // Hold the side lock while checking the coordinator and writing the new side. `hide_panel`
+    // uses the same side-then-companion order, so a close either wins before this block or
+    // clears the side after it; a split check-and-set cannot restore a closed panel's side.
+    let side_changed = {
+        let mut stored = lock(&state.chatbox_side);
+        let mut companion = lock(&state.companion);
+        if !companion.is_chatbox_open() {
+            *stored = None;
+            return;
+        }
+        if *stored == Some(side) {
+            false
+        } else {
+            *stored = Some(side);
+            // The attended cat faces the card's current side; keep the coordinator's copy in
+            // step without re-attending a panel the user has already left.
+            companion.set_chatbox_side(side);
+            true
+        }
+    };
+    if side_changed {
         let _ = app.emit_to(PANEL, "panel-side", side.as_str());
     }
     let rect = place_chatbox_on_side(avatar, size, monitor.work_rect, side);
     set_companion_window_pos(&panel, rect.x, rect.y, Some(&monitor), false);
+}
+
+/// Distance the pointer moved between two loop samples. A missing sample has no known distance.
+fn pointer_distance(previous: Option<(f64, f64)>, current: Option<(f64, f64)>) -> f64 {
+    match (previous, current) {
+        (Some((px, py)), Some((cx, cy))) => (px - cx).hypot(py - cy),
+        _ => 0.0,
+    }
+}
+
+/// Accumulates pointer travel since it was last outside the card. A slow entry can move less
+/// than a pixel per sample, so the loop must not discard each sub-threshold step; a card that
+/// follows the cat under a parked pointer adds zero and never latches.
+fn hover_entry_moved(travel: &mut f64, inside: bool, step: f64) -> bool {
+    if !inside {
+        *travel = 0.0;
+        return false;
+    }
+    *travel += step;
+    *travel >= 1.0
+}
+
+/// A failed cursor read is unknown, not "outside": keep the hover latch briefly so a resting
+/// pointer does not make the cat bolt, but do not let a broken cursor hold it forever.
+fn hover_survives_cursor_gap(latched: bool, last_seen_ms: u64, now_ms: u64) -> bool {
+    latched && now_ms.saturating_sub(last_seen_ms) < CHATBOX_HOVER_HOLD_MS
+}
+
+/// Pointer-over attendance latches after the pointer enters the card: motion is the entry
+/// condition, but a pointer resting on the card keeps the cat settled. A card that slides under a
+/// parked pointer never sees that entry motion, so it does not attend itself. A moving pointer
+/// that crosses the card still counts, even if the card is moving too: the two motions are not
+/// separated here, and motion is the only entry signal the loop can rely on.
+fn pointer_over_attends(inside: bool, moved: bool, was_attending: bool) -> bool {
+    inside && (moved || was_attending)
 }
 
 /// Whether the pointer is over the open chatbox at its current position. The card is not a focus
@@ -1125,7 +1181,7 @@ pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversati
     submit_companion_analysis(app, result, None);
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct MonitorInfo {
     full_rect: ScreenRect,
     work_rect: ScreenRect,
@@ -1359,9 +1415,19 @@ fn start_companion_loop(app: AppHandle) {
         let mut frame_pos: Option<(f64, f64)> = None;
         let mut last_target: Option<(f64, f64)> = None;
         let mut chatbox_was_attended = false;
-        // The drawn cat position the open card was last placed for. A 1 px deadband keeps a
-        // stationary cat from re-positioning the panel every loop.
-        let mut last_chatbox_avatar: Option<(f64, f64)> = None;
+        // The drawn cat position and display the open card was last placed for. A 1 px deadband
+        // keeps a stationary cat from re-positioning the panel every loop; a display/work-area
+        // change still forces a placement even when the cat has not moved.
+        let mut last_chatbox_avatar: Option<((f64, f64), Option<MonitorInfo>)> = None;
+        // Pointer-over attendance latches only after real pointer motion: the following card
+        // must not attend itself by sliding under a pointer the user has not moved, while a
+        // pointer resting on the card must keep the cat settled.
+        let mut last_panel_pointer: Option<(f64, f64)> = None;
+        let mut last_panel_hover_attended = false;
+        // Pointer travel while it is inside the card, reset whenever it is outside. Accumulating
+        // catches a slow entry that moves less than a pixel per loop sample.
+        let mut panel_entry_travel = 0.0;
+        let mut last_hover_seen_ms = 0;
 
         loop {
             let gliding = motion.is_gliding();
@@ -1390,9 +1456,42 @@ fn start_companion_loop(app: AppHandle) {
             let cursor_monitor = cursor_info
                 .and_then(|(_, idx, _)| idx)
                 .and_then(|i| monitors.get(i).copied());
-            let pointer_over_panel = chatbox_open
-                && cursor_logical
-                    .is_some_and(|pt| chatbox_contains(&state, &monitors, cursor_monitor, pt));
+            let pointer_step = pointer_distance(last_panel_pointer, cursor_logical);
+            if let Some(point) = cursor_logical {
+                last_panel_pointer = Some(point);
+            }
+            let pointer_over_panel = match (chatbox_open, cursor_logical) {
+                (true, None) => {
+                    let over = hover_survives_cursor_gap(
+                        last_panel_hover_attended,
+                        last_hover_seen_ms,
+                        now,
+                    );
+                    last_panel_hover_attended = over;
+                    over
+                }
+                (true, Some(point)) => {
+                    let inside = chatbox_contains(&state, &monitors, cursor_monitor, point);
+                    if inside {
+                        last_hover_seen_ms = now;
+                    } else {
+                        last_hover_seen_ms = 0;
+                    }
+                    let moved = hover_entry_moved(&mut panel_entry_travel, inside, pointer_step);
+                    let over = pointer_over_attends(inside, moved, last_panel_hover_attended);
+                    last_panel_hover_attended = over;
+                    over
+                }
+                (false, _) => {
+                    // Reset the whole hover state while closed: motion from before the card
+                    // appeared must not arm the latch on the first open sample.
+                    last_panel_pointer = None;
+                    panel_entry_travel = 0.0;
+                    last_panel_hover_attended = false;
+                    last_hover_seen_ms = 0;
+                    false
+                }
+            };
             let chatbox_attended = {
                 let mut companion = lock(&state.companion);
                 companion.set_chatbox_attended(panel_focused || pointer_over_panel);
@@ -1659,11 +1758,15 @@ fn start_companion_loop(app: AppHandle) {
             // open is kept while it fits; `place_chatbox` flips it near a display edge.
             if chatbox_open {
                 let drawn = *lock(&state.displayed_avatar);
-                let moved = last_chatbox_avatar
-                    .is_none_or(|(x, y)| (x - drawn.x).hypot(y - drawn.y) >= 1.0);
+                let monitor = monitor_holding(&monitors, *lock(&state.displayed_monitor), drawn)
+                    .or_else(|| monitors.first().copied());
+                let placement = ((drawn.x, drawn.y), monitor);
+                let moved = last_chatbox_avatar.is_none_or(|(last, last_monitor)| {
+                    (last.0 - drawn.x).hypot(last.1 - drawn.y) >= 1.0 || last_monitor != monitor
+                });
                 if moved {
                     place_chatbox_with(&app, &monitors);
-                    last_chatbox_avatar = Some((drawn.x, drawn.y));
+                    last_chatbox_avatar = Some(placement);
                 }
             } else {
                 last_chatbox_avatar = None;
@@ -1687,8 +1790,11 @@ pub fn hide_panel(app: &AppHandle) {
     state.cancel_tails();
     commands::abort_task(&state);
     lock(&state.session).cancel();
-    *lock(&state.chatbox_side) = None;
     {
+        // Same side-then-companion order as `place_chatbox_with`: a placement cannot restore a
+        // side after this close has cleared it.
+        let mut side = lock(&state.chatbox_side);
+        *side = None;
         let mut companion = lock(&state.companion);
         companion.set_chatbox(None);
         companion.dismiss_chatbox();
@@ -1969,6 +2075,38 @@ mod tests {
             phys_rect: phys,
             scale,
         }
+    }
+
+    #[test]
+    fn a_stationary_pointer_does_not_attend_a_card_that_moves_under_it() {
+        // The first frame or a missing sample has no known pointer movement.
+        assert_eq!(pointer_distance(None, Some((10.0, 10.0))), 0.0);
+        assert_eq!(
+            pointer_distance(Some((10.0, 10.0)), Some((10.0, 10.0))),
+            0.0
+        );
+        assert!(pointer_distance(Some((10.0, 10.0)), Some((11.0, 10.0))) >= 1.0);
+        assert!(pointer_distance(Some((10.0, 10.0)), Some((10.5, 10.0))) < 1.0);
+        assert_eq!(pointer_distance(Some((10.0, 10.0)), None), 0.0);
+
+        // The card sliding under a parked pointer is not attendance; once the pointer moved in,
+        // resting there keeps it attended until it leaves. Sub-threshold steps accumulate, so a
+        // slow entry still latches.
+        assert!(!pointer_over_attends(true, false, false));
+        assert!(pointer_over_attends(true, true, false));
+        assert!(pointer_over_attends(true, false, true));
+        assert!(!pointer_over_attends(false, true, true));
+        let mut travel = 0.0;
+        assert!(!hover_entry_moved(&mut travel, true, 0.4));
+        assert!(!hover_entry_moved(&mut travel, true, 0.4));
+        assert!(hover_entry_moved(&mut travel, true, 0.4));
+        assert!(!hover_entry_moved(&mut travel, false, 0.4));
+        assert_eq!(travel, 0.0);
+
+        // Failed cursor reads hold the latch only for a bounded window.
+        assert!(hover_survives_cursor_gap(true, 1_000, 1_249));
+        assert!(!hover_survives_cursor_gap(true, 1_000, 1_250));
+        assert!(!hover_survives_cursor_gap(false, 1_000, 1_001));
     }
 
     #[test]

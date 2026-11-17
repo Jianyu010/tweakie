@@ -488,6 +488,15 @@ impl CompanionCoordinator {
         }
     }
 
+    /// Updates the side the attended cat faces when the open card flips to another side. This is
+    /// deliberately separate from [`Self::set_chatbox`]: a flip must not re-attend a panel the user
+    /// has already left, which would freeze an unattended cat.
+    pub fn set_chatbox_side(&mut self, side: ChatboxSide) {
+        if self.chatbox_open {
+            self.chatbox_side = Some(side);
+        }
+    }
+
     /// Whether focus or the pointer is on the open chatbox. The panel stays open either way;
     /// this only decides whether the cat is settled and facing it.
     pub fn set_chatbox_attended(&mut self, attended: bool) {
@@ -1754,6 +1763,29 @@ mod tests {
         // Closing ends the conversation animation; ordinary idle upkeep resumes.
         coord.set_chatbox(None);
         assert_eq!(coord.avatar_view().animation, "idle");
+    }
+
+    #[test]
+    fn a_side_flip_turns_the_attended_cat_without_re_attending_it() {
+        let display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut coord = CompanionCoordinator::new();
+        coord.set_chatbox(Some(ChatboxSide::Right));
+        coord.set_chatbox_attended(false);
+        assert!(!coord.is_chatbox_attended(1_000));
+
+        // The card flipped while the user was away: the next attendance must face the new side,
+        // but the flip itself must not count as the user returning.
+        coord.set_chatbox_side(ChatboxSide::Left);
+        assert!(!coord.is_chatbox_attended(1_000));
+
+        coord.set_chatbox_attended(true);
+        let step = coord.tick(1_100, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(step.avatar_view.facing, -1);
+
+        // A closed chatbox ignores a stray side update.
+        coord.set_chatbox(None);
+        coord.set_chatbox_side(ChatboxSide::Right);
+        assert!(!coord.is_chatbox_open());
     }
 
     #[test]
