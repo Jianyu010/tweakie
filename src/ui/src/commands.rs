@@ -433,9 +433,9 @@ pub fn resize_panel(app: AppHandle, state: State<'_, App>, height: f64) {
     if let Some(panel) = app.get_webview_window(PANEL) {
         let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, height));
     }
-    // The card is fixed at the spot chosen when it opened and stays centered on that spot, so a
-    // taller transcript repositions it around the same anchor. The panel re-measures on every
-    // streamed render; only an actual height change needs the reposition.
+    // The card belongs to the cat: a taller transcript or an open details section re-places it
+    // beside the cat's currently drawn position. The panel re-measures on every streamed render;
+    // only an actual height change needs the reposition.
     if (previous - height).abs() >= 0.5 {
         crate::place_chatbox(&app);
     }

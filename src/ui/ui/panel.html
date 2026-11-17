@@ -12,17 +12,21 @@
     :root {
       --pet-card: #fff8ec;
       --pet-ink: #3e2c22;
-      --pet-muted: #8b6f5a;
+      --pet-muted: #7a5f4b;
+      --pet-faint: #a08a75;
       --pet-line: #ead8c0;
       --pet-accent: #c2703d;
+      --pet-accent-text: #a3552a;
       --pet-hover: rgba(120, 80, 45, 0.09);
       --pet-pressed: rgba(120, 80, 45, 0.15);
+      --pet-sunken: rgba(120, 80, 45, 0.055);
+      --focus-ring: rgba(194, 112, 61, 0.3);
       /* Feed the shared panel styles from the pet palette. */
       --bg: var(--pet-card);
       --fg: var(--pet-ink);
       --muted: var(--pet-muted);
       --line: var(--pet-line);
-      --placeholder: rgba(62, 44, 34, 0.38);
+      --placeholder: var(--pet-muted);
       --accent: var(--pet-accent);
       --hover: var(--pet-hover);
       --pressed: var(--pet-pressed);
@@ -35,11 +39,15 @@
         --pet-card: #2c241e;
         --pet-ink: #f5e9da;
         --pet-muted: #c0a78f;
+        --pet-faint: #8d7a68;
         --pet-line: #4a3b2e;
         --pet-accent: #e0955f;
+        --pet-accent-text: #e0955f;
         --pet-hover: rgba(255, 235, 210, 0.08);
         --pet-pressed: rgba(255, 235, 210, 0.14);
-        --placeholder: rgba(245, 233, 218, 0.38);
+        --pet-sunken: rgba(255, 235, 210, 0.06);
+        --focus-ring: rgba(224, 149, 95, 0.36);
+        --placeholder: var(--pet-muted);
         --danger: #ff8a7a;
         --warn: #ffbf70;
         --code: rgba(255, 235, 210, 0.1);
@@ -56,7 +64,7 @@
       background: var(--pet-card);
       color: var(--pet-ink);
       border: 1px solid var(--pet-line);
-      border-radius: 12px;
+      border-radius: 16px;
       box-shadow: 0 4px 14px rgba(72, 48, 24, 0.16);
     }
     /* macOS gets a milky card over the NSVisualEffectView instead of an opaque one. */
@@ -105,41 +113,236 @@
       from { opacity: 0; transform: scale(0.96) translateY(2px); }
       to { opacity: 1; transform: none; }
     }
-    .bar { display: flex; align-items: center; gap: 8px; -webkit-user-select: none; user-select: none; cursor: default; }
-    .brand { display: flex; align-items: center; gap: 6px; color: var(--pet-accent); font-weight: 600; }
-    .brand .cat { width: 20px; height: 20px; display: block; }
-    .brand .name { color: var(--pet-ink); letter-spacing: 0.01em; }
-    #question { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--fg); font: inherit; font-size: 15px; padding: 2px 0; }
-    #question::placeholder { color: var(--placeholder); }
-    .icon { display: flex; align-items: center; justify-content: center; width: 24px; height: 22px; border: 0; padding: 0; background: transparent; color: var(--pet-muted); cursor: default; border-radius: 5px; }
+
+    /* Signature row: the brand is a byline, not the headline. */
+    .signature {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 28px;
+      -webkit-user-select: none;
+      user-select: none;
+      cursor: default;
+    }
+    .brand { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+    .brand .cat { width: 18px; height: 18px; display: block; }
+    .brand .name {
+      color: var(--pet-muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .status {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      flex: 1 1 auto;
+      height: 22px;
+      padding: 0 6px;
+      border: 0;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--pet-muted);
+      font: inherit;
+      font-size: 11.5px;
+      cursor: default;
+      text-align: left;
+    }
+    .status:hover, .status[aria-expanded="true"] { background: var(--pet-hover); color: var(--pet-ink); }
+    .status .dot {
+      flex: 0 0 auto;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--pet-faint);
+    }
+    .status.ok .dot { background: #5f8b4c; }
+    .status.warn { color: var(--warn); }
+    .status.warn .dot { background: var(--warn); }
+    .status.off .dot { background: transparent; border: 1.5px solid var(--pet-muted); }
+    .status-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .actions { display: flex; align-items: center; gap: 1px; margin-left: auto; flex: 0 0 auto; }
+    .icon {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 22px;
+      border: 0;
+      padding: 0;
+      background: transparent;
+      color: var(--pet-muted);
+      cursor: default;
+      border-radius: 5px;
+    }
     .icon:hover { color: var(--pet-ink); background: var(--pet-hover); }
     .icon:active { background: var(--pet-pressed); }
     svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-    #chip { font-size: 11px; color: var(--pet-muted); margin-top: -2px; }
-    #notes { font-size: 11px; margin: 0; padding-left: 16px; }
-    #transcript { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    .icon:focus-visible, .status:focus-visible, .send:focus-visible, .chip:focus-visible,
+    .past:focus-visible, .link:focus-visible, .notes-link:focus-visible {
+      outline: 2px solid var(--pet-accent);
+      outline-offset: 2px;
+    }
+
+    /* The opening is the card's one spoken line; it disappears once a turn exists. */
+    #opening { display: flex; flex-direction: column; gap: 1px; }
+    #opening-line {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 500;
+      line-height: 1.45;
+      color: var(--pet-ink);
+      text-wrap: pretty;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      overflow: hidden;
+    }
+    #opening-hint { margin: 0; font-size: 12px; line-height: 1.35; color: var(--pet-muted); }
+
+    /* Input is its own full-width row, never squeezed by the identity row. */
+    .ask-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 34px;
+      padding: 0 4px 0 10px;
+      border: 1px solid var(--pet-line);
+      border-radius: 10px;
+      background: var(--pet-sunken);
+    }
+    .ask-row:focus-within { border-color: var(--pet-accent); box-shadow: 0 0 0 2px var(--focus-ring); }
+    #question {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: var(--fg);
+      font: inherit;
+      font-size: 15px;
+      line-height: 1.35;
+      padding: 6px 0;
+    }
+    #question::placeholder { color: var(--placeholder); opacity: 1; }
+    #question:disabled { color: var(--pet-muted); }
+    .send {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      width: 26px;
+      height: 26px;
+      border: 0;
+      border-radius: 8px;
+      background: var(--pet-accent-text);
+      color: var(--pet-card);
+      cursor: default;
+    }
+    .send:hover:not(:disabled) { filter: brightness(1.06); }
+    .send:active:not(:disabled) { transform: translateY(1px); }
+    .send:disabled { background: transparent; color: var(--pet-faint); opacity: 0.62; }
+    .send.stop { background: var(--pet-ink); color: var(--pet-card); }
+    .send svg { width: 14px; height: 14px; }
+
+    #notes-btn {
+      align-self: flex-start;
+      margin-top: -4px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--warn);
+      font: inherit;
+      font-size: 11px;
+      text-align: left;
+      cursor: default;
+    }
+    #notes-btn:hover { text-decoration: underline; }
+
+    #context-details {
+      max-height: 190px;
+      overflow-y: auto;
+      padding: 7px 9px;
+      border: 1px solid var(--pet-line);
+      border-radius: 10px;
+      background: var(--pet-sunken);
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+    #context-details h2 {
+      margin: 7px 0 3px;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--pet-muted);
+    }
+    #context-details h2:first-child { margin-top: 0; }
+    .context-row { display: flex; gap: 8px; padding: 1.5px 0; }
+    .context-key { flex: 0 0 76px; color: var(--pet-muted); }
+    .context-value { min-width: 0; overflow-wrap: anywhere; color: var(--pet-ink); }
+    #issue-list, #detail-notes { margin: 0; padding-left: 16px; }
+    #issue-list { color: var(--warn); }
+    #detail-notes { color: var(--pet-muted); }
+
+    #transcript { max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    #panel.details-open #transcript { max-height: 220px; }
+    #panel.details-open #history { max-height: 170px; }
     .turn { display: flex; flex-direction: column; gap: 4px; }
-    .turn .q { font-weight: 600; }
-    .turn .a { white-space: pre-wrap; -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; cursor: text; }
+    .turn .q { font-size: 13.5px; font-weight: 600; }
+    .turn .a { font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; cursor: text; }
     .progress { display: flex; align-items: center; gap: 6px; }
     .spinner { width: 12px; height: 12px; border: 1.5px solid var(--pet-line); border-top-color: var(--pet-muted); border-radius: 50%; animation: spin 0.8s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
+    .error { font-size: 12.5px; }
     #history { max-height: 280px; overflow-y: auto; }
     .past { display: flex; align-items: baseline; width: 100%; gap: 8px; border: 0; background: transparent; text-align: left; padding: 4px 6px; border-radius: 5px; cursor: default; }
     .past:hover { background: var(--pet-hover); }
     .past .title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .past .sub { font-size: 11px; color: var(--pet-muted); white-space: nowrap; }
     .link { border: 0; background: transparent; padding: 4px 6px; font-size: 11px; cursor: default; }
+
+    /* Suggestions are invitations gated by facts the capture actually has. */
+    .suggestions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      padding: 4px 9px;
+      border: 1px solid var(--pet-line);
+      border-radius: 999px;
+      background: var(--pet-sunken);
+      color: var(--pet-ink);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 1.25;
+      cursor: default;
+    }
+    .chip:hover { background: var(--pet-hover); border-color: var(--pet-muted); }
+    .chip:active { background: var(--pet-pressed); }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
     @media (prefers-reduced-motion: reduce) {
       #panel.enter { animation: none; }
       .spinner { animation: none; border-top-color: var(--pet-line); border-left-color: var(--pet-muted); }
+      .send:active:not(:disabled) { transform: none; }
     }
   </style>
 </head>
 <body>
   <!-- No drag region: the chatbox is anchored to the cat and follows it; the cat itself is dragged. -->
   <div id="panel" class="side-right">
-    <div class="bar">
+    <header class="signature">
       <span class="brand">
         <svg class="cat" viewBox="0 0 24 24" aria-hidden="true">
           <path d="M5.1 9.6 3.9 4.1l4.5 2.6a9.4 9.4 0 0 1 7.2 0l4.5-2.6-1.2 5.5a8.1 8.1 0 1 1-13.8 0Z" fill="#c97b4a"/>
@@ -150,15 +353,52 @@
         </svg>
         <span class="name">Tweakie</span>
       </span>
-      <input id="question" autocomplete="off" spellcheck="false" placeholder="Ask about what's on your screen…">
-      <button class="icon" id="history-btn" title="History" aria-label="History"><svg viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9"/><path d="M2.3 2.2v2.6h2.6"/><path d="M8 5v3.2l2 1.3"/></svg></button>
-      <button class="icon" id="new-btn" title="New conversation (⌘N)" aria-label="New conversation"><svg viewBox="0 0 16 16"><path d="M8 2.5H4a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V8"/><path d="M12 1.8 14.2 4 8.6 9.6 6 10l.4-2.6Z"/></svg></button>
-      <button class="icon" id="close-btn" title="Close (Esc)" aria-label="Close"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
-    </div>
-    <div id="chip" class="muted"></div>
-    <ul id="notes" class="warn" hidden></ul>
+      <button id="status-btn" class="status" type="button" aria-expanded="false" aria-controls="context-details">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="status-label" class="status-label">Reading screen…</span>
+      </button>
+      <span class="actions">
+        <button class="icon" id="history-btn" title="History" aria-label="History"><svg viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9"/><path d="M2.3 2.2v2.6h2.6"/><path d="M8 5v3.2l2 1.3"/></svg></button>
+        <button class="icon" id="new-btn" title="New conversation (⌘N)" aria-label="New conversation"><svg viewBox="0 0 16 16"><path d="M8 2.5H4a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V8"/><path d="M12 1.8 14.2 4 8.6 9.6 6 10l.4-2.6Z"/></svg></button>
+        <button class="icon" id="close-btn" title="Close (Esc)" aria-label="Close"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+      </span>
+    </header>
+
+    <section id="context-details" hidden aria-label="What Tweakie can see">
+      <div id="context-list"></div>
+      <div id="context-issues" hidden>
+        <h2>Capture issues</h2>
+        <ul id="issue-list"></ul>
+      </div>
+      <div id="context-notes" hidden>
+        <h2>Hunt notes</h2>
+        <ul id="detail-notes"></ul>
+      </div>
+    </section>
+
     <div id="history" hidden></div>
-    <div id="transcript" hidden></div>
+
+    <section id="conversation" hidden>
+      <div id="opening" hidden>
+        <p id="opening-line"></p>
+        <p id="opening-hint" class="muted"></p>
+      </div>
+      <div id="transcript" hidden></div>
+    </section>
+
+    <button id="notes-btn" type="button" hidden></button>
+
+    <form id="ask-row" class="ask-row" autocomplete="off">
+      <label class="sr-only" for="question">Ask Tweakie</label>
+      <input id="question" spellcheck="false" placeholder="Ask about what's on your screen…">
+      <button id="send-btn" class="send" type="button" aria-label="Send question" disabled>
+        <svg id="send-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M4 7l4-4 4 4"/></svg>
+        <svg id="stop-icon" viewBox="0 0 16 16" aria-hidden="true" hidden><rect x="4.5" y="4.5" width="7" height="7" rx="1.4" fill="currentColor" stroke="none"/></svg>
+      </button>
+    </form>
+
+    <div id="suggestions" class="suggestions" hidden></div>
+    <div id="live" class="sr-only" aria-live="polite"></div>
   </div>
   <script src="markdown.js"></script>
   <script src="panel.js"></script>

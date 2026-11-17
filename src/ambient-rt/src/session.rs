@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use contracts::{AttentionClip, AttentionTail, ContextBundle, ContextPacket, TailKind};
+use contracts::{
+    AttentionClip, AttentionTail, ContextBundle, ContextPacket, ContextSummary, TailKind,
+};
 use media_manager::api::{Conversation, ConversationTurn};
 use model_call::api::{AgentOutput, AskRequest};
 use serde::Serialize;
@@ -41,6 +43,9 @@ pub struct Session {
 #[serde(rename_all = "camelCase")]
 pub struct PanelState {
     pub chip: String,
+    /// Sanitized facts for the status capsule and its details. Display-only: the request still
+    /// uses the packet's own description and never reads this value.
+    pub context: ContextSummary,
     pub notes: Vec<String>,
     pub turns: Vec<TurnView>,
     pub pending: Option<String>,
@@ -48,6 +53,8 @@ pub struct PanelState {
     pub status: Option<String>,
     pub error: Option<String>,
     pub busy: bool,
+    /// A past conversation shown for reading only; the panel must not offer to send to it.
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -262,6 +269,7 @@ impl Session {
     pub fn snapshot(&self, notes: Vec<String>) -> PanelState {
         PanelState {
             chip: self.context.chip_summary(),
+            context: self.context.summary(),
             notes,
             turns: self
                 .conversation
@@ -277,6 +285,7 @@ impl Session {
             status: self.status.clone(),
             error: self.error.clone(),
             busy: self.busy,
+            read_only: self.read_only,
         }
     }
 }
@@ -495,6 +504,7 @@ mod tests {
         s.resume_read_only(past);
         let shown = s.snapshot(vec![]);
         assert_eq!(shown.turns.len(), 1);
+        assert!(shown.read_only);
         assert!(
             shown
                 .error
@@ -611,6 +621,46 @@ mod tests {
         for secret in ["SecretBank", "Statement", "Account number", "jpeg"] {
             assert!(!raw.contains(secret), "{secret} leaked to disk: {raw}");
         }
+    }
+
+    #[test]
+    fn snapshot_exposes_sanitized_context_without_changing_the_model_packet() {
+        let mut s = Session::default();
+        s.reset(ContextPacket {
+            app_name: Some("Preview".into()),
+            document_path: Some("/tmp/paper.pdf".into()),
+            selected_text: Some("hello".into()),
+            capture_issues: vec!["no screenshot".into()],
+            ..Default::default()
+        });
+
+        let shown = s.snapshot(Vec::new());
+        assert_eq!(shown.context.app.as_deref(), Some("Preview"));
+        assert_eq!(shown.context.document.as_deref(), Some("paper.pdf"));
+        assert_eq!(shown.context.selected_chars, Some(5));
+        assert_eq!(shown.context.issues, vec!["no screenshot"]);
+        assert!(!shown.read_only);
+        // The request still sees the packet exactly as captured; the summary added no fields.
+        assert_eq!(s.context().selected_text.as_deref(), Some("hello"));
+        assert!(s.context().capture_issues == vec!["no screenshot"]);
+    }
+
+    #[test]
+    fn panel_state_serializes_the_context_summary_for_the_page() {
+        let mut s = Session::default();
+        s.reset(ContextPacket {
+            app_name: Some("Preview".into()),
+            selected_text: Some("hi".into()),
+            ..Default::default()
+        });
+
+        let value = serde_json::to_value(s.snapshot(Vec::new())).unwrap();
+        assert_eq!(value["context"]["app"], "Preview");
+        assert_eq!(value["context"]["selectedChars"], 2);
+        assert_eq!(value["context"]["screenshot"], false);
+        assert_eq!(value["readOnly"], false);
+        assert!(value["context"]["issues"].is_array());
+        assert!(value.get("read_only").is_none(), "the page reads camelCase");
     }
 
     #[test]

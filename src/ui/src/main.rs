@@ -42,13 +42,14 @@ use serde::Serialize;
 pub const PANEL: &str = "panel";
 pub const SETTINGS: &str = "settings";
 const PANEL_WIDTH: f64 = 460.0;
-/// The height of a card with a fresh, short conversation; the side is chosen from this on open.
-const PANEL_COMPACT_HEIGHT: f64 = 120.0;
+/// The height of a fresh opening card (signature, one spoken line, input and suggestions); the
+/// side is chosen from this on open. The page measures the rest and sends `resize_panel`.
+const PANEL_COMPACT_HEIGHT: f64 = 200.0;
 const TRAY: &str = "tweakie";
 /// How far back an ask reads the recent-activity buffer: all of it (the event track's extent).
 const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
 #[cfg(target_os = "macos")]
-const PANEL_RADIUS: f64 = 12.0;
+const PANEL_RADIUS: f64 = 16.0;
 
 fn current_driver() -> Arc<dyn OsDriver> {
     #[cfg(target_os = "macos")]
@@ -517,7 +518,7 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     }
     let builder = WebviewWindowBuilder::new(app, PANEL, WebviewUrl::App("panel.html".into()))
         .title("Tweakie")
-        .inner_size(PANEL_WIDTH, 120.0)
+        .inner_size(PANEL_WIDTH, PANEL_COMPACT_HEIGHT)
         .decorations(false)
         .resizable(false)
         .always_on_top(true)

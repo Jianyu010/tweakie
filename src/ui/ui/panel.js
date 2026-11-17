@@ -8,32 +8,61 @@ const { invoke } = TAURI.core;
 const { listen } = TAURI.event;
 
 /**
+ * @typedef {{ app: string | null, title: string | null, document: string | null,
+ *   host: string | null, selectedChars: number | null, screenshot: boolean,
+ *   recentActivity: boolean, earlierScreens: number, afterAsking: boolean,
+ *   previousTail: boolean, issues: string[] }} ContextSummary
  * @typedef {{ question: string, answer: string }} Turn
- * @typedef {{ chip: string, notes: string[], turns: Turn[], pending: string | null,
- *   answer: string, status: string | null, error: string | null, busy: boolean }} PanelState
+ * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
+ *   answer: string, status: string | null, error: string | null, busy: boolean,
+ *   readOnly: boolean }} PanelState
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
+const panel = $("panel");
 const input = /** @type {HTMLInputElement} */ ($("question"));
 const transcript = $("transcript");
 const historyEl = $("history");
+const conversation = $("conversation");
+const opening = $("opening");
+const suggestions = $("suggestions");
+const notesBtn = /** @type {HTMLButtonElement} */ ($("notes-btn"));
+const statusBtn = /** @type {HTMLButtonElement} */ ($("status-btn"));
+const statusLabel = $("status-label");
+const contextDetails = $("context-details");
+const contextList = $("context-list");
+const contextIssues = $("context-issues");
+const issueList = $("issue-list");
+const contextNotes = $("context-notes");
+const detailNotes = $("detail-notes");
+const sendBtn = /** @type {HTMLButtonElement} */ ($("send-btn"));
+const sendIcon = $("send-icon");
+const stopIcon = $("stop-icon");
+const live = $("live");
 
 /** @type {PanelState | null} */
 let state = null;
 let showingHistory = false;
+let detailsOpen = false;
+let composing = false;
+let submitPending = false;
+let justStopped = false;
+let lastBusy = false;
+/** @type {string | null} */
+let lastError = null;
+let detailsKey = "";
 
 /** @param {PanelState} next */
 function render(next) {
   state = next;
-  $("chip").textContent = next.chip;
-  const notes = $("notes");
-  notes.hidden = next.notes.length === 0;
-  notes.replaceChildren(...next.notes.map((n) => Object.assign(document.createElement("li"), { textContent: n })));
-  input.placeholder = next.turns.length ? "Ask a follow-up…" : "Ask about what's on your screen…";
-
-  const turns = next.turns.map((t) => turnEl(t.question, t.answer));
-  if (next.pending !== null) turns.push(turnEl(next.pending, next.answer));
+  // The backend has answered the submit with a pending/busy/failed state; its own fields now
+  // decide whether suggestions are hidden.
+  submitPending = false;
+  const context = next.context ?? {};
+  const notes = next.notes ?? [];
+  const turns = (next.turns ?? []).map((t) => turnEl(t.question, t.answer));
+  if (next.pending != null) turns.push(turnEl(next.pending, next.answer));
   const progress = progressEl(next);
   if (progress) turns.push(progress);
 
@@ -41,6 +70,24 @@ function render(next) {
   transcript.replaceChildren(...turns);
   transcript.hidden = showingHistory || turns.length === 0;
   historyEl.hidden = !showingHistory;
+
+  const showOpening = !showingHistory && turns.length === 0;
+  opening.hidden = !showOpening;
+  if (showOpening) updateOpening(context);
+  conversation.hidden = showingHistory || (!showOpening && turns.length === 0);
+
+  notesBtn.hidden = showingHistory || notes.length === 0;
+  if (!notesBtn.hidden) {
+    notesBtn.textContent = `${notes.length} ${notes.length === 1 ? "note" : "notes"} — Details`;
+    notesBtn.setAttribute("aria-label", `${notes.length} context ${notes.length === 1 ? "note" : "notes"}. Open details.`);
+  }
+
+  updateStatus(context, notes);
+  renderSuggestions(context);
+  updateComposer();
+  panel.setAttribute("aria-busy", String(Boolean(next.busy)));
+  announce(next);
+
   if (atBottom) transcript.scrollTop = transcript.scrollHeight;
   fit();
 }
@@ -62,7 +109,12 @@ function turnEl(question, answer) {
 
 /** @param {PanelState} s */
 function progressEl(s) {
-  if (s.error) return Object.assign(document.createElement("div"), { className: "error", textContent: s.error });
+  if (s.error) {
+    return Object.assign(document.createElement("div"), {
+      className: "error",
+      textContent: s.error,
+    });
+  }
   const label = s.busy && (s.status ?? (s.answer ? null : "Thinking…"));
   if (!label) return null;
   const el = document.createElement("div");
@@ -71,7 +123,203 @@ function progressEl(s) {
   return el;
 }
 
+/** The opening is L0 only: a place and an invitation, never a claim about the content. */
+function updateOpening(/** @type {ContextSummary} */ c) {
+  const detail = c.document || c.host || c.title;
+  const place = c.app && detail ? `${c.app} — ${detail}` : c.app || detail || "";
+  let line;
+  if (place) line = c.app ? `You're in ${place}.` : `You're looking at ${place}.`;
+  else if (c.screenshot) line = "I can see your screen.";
+  else if ((c.issues ?? []).length) line = "I can't see your screen.";
+  else line = "I'm ready.";
+
+  let hint;
+  if (c.selectedChars) hint = "Ask about the selection.";
+  else if (c.screenshot) hint = "Ask about what's here.";
+  else if ((c.issues ?? []).length) hint = "You can still type a question.";
+  else hint = "Ask me anything.";
+
+  $("opening-line").textContent = line;
+  $("opening-hint").textContent = hint;
+}
+
+/**
+ * The status capsule names only facts the capture actually has. A missing screenshot is shown as
+ * an empty dot, not disguised as a count; details carry the reasons.
+ */
+function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ notes) {
+  const issues = c.issues ?? [];
+  const place = [c.app, c.document || c.host || c.title].filter(Boolean).join(" · ");
+  let tone = "ok";
+  let label = place || "Screen captured";
+  if (issues.length) {
+    tone = "warn";
+    label = c.screenshot ? "Limited context" : "Can't see your screen";
+  } else if (!c.screenshot) {
+    tone = "off";
+    label = place ? `${place} · no screenshot` : "No screenshot";
+  }
+  statusBtn.className = `status ${tone}`;
+  statusLabel.textContent = label;
+  const full = [place, c.screenshot ? null : "no screenshot", ...issues].filter(Boolean).join(" · ");
+  statusBtn.title = full ? `Context: ${full}` : "Context";
+  statusBtn.setAttribute("aria-label", `Context: ${full || "nothing captured"}. Toggle details.`);
+  statusBtn.setAttribute("aria-expanded", String(detailsOpen));
+
+  const key = JSON.stringify([c, notes]);
+  if (key === detailsKey) return;
+  detailsKey = key;
+  buildDetails(c, notes);
+}
+
+/** @param {ContextSummary} c @param {string[]} notes */
+function buildDetails(c, notes) {
+  /** @type {HTMLElement[]} */
+  const rows = [];
+  const add = (/** @type {string} */ key, /** @type {string} */ value) => {
+    const row = document.createElement("div");
+    row.className = "context-row";
+    row.append(
+      Object.assign(document.createElement("span"), { className: "context-key", textContent: key }),
+      Object.assign(document.createElement("span"), { className: "context-value", textContent: value }),
+    );
+    rows.push(row);
+  };
+  if (c.app) add("App", c.app);
+  if (c.title) add("Window", c.title);
+  if (c.document) add("Document", c.document);
+  if (c.host) add("Page", c.host);
+  if (c.selectedChars != null && c.selectedChars > 0) {
+    add("Selection", `${c.selectedChars.toLocaleString()} ${c.selectedChars === 1 ? "character" : "characters"}`);
+  }
+  add("Screenshot", c.screenshot ? "Attached" : "Not available");
+  if (c.recentActivity) add("Recent activity", "Attached");
+  if (c.earlierScreens > 0) add("Earlier screens", String(c.earlierScreens));
+  if (c.afterAsking) add("After asking", "Attached");
+  if (c.previousTail) add("Previous tail", "Attached");
+  contextList.replaceChildren(...rows);
+
+  const issues = c.issues ?? [];
+  contextIssues.hidden = issues.length === 0;
+  issueList.replaceChildren(...issues.map((issue) => Object.assign(document.createElement("li"), { textContent: issue })));
+
+  contextNotes.hidden = notes.length === 0;
+  detailNotes.replaceChildren(...notes.map((note) => Object.assign(document.createElement("li"), { textContent: note })));
+}
+
+function setDetails(/** @type {boolean} */ open) {
+  detailsOpen = open;
+  contextDetails.hidden = !open;
+  statusBtn.setAttribute("aria-expanded", String(open));
+  panel.classList.toggle("details-open", open);
+  fit();
+}
+
+/**
+ * Suggestions are gated by facts, not by a model conclusion: a document path can offer a file
+ * question, a selection can offer a selection question, and only a captured screen can offer a
+ * visual one.
+ */
+function renderSuggestions(/** @type {ContextSummary} */ c) {
+  /** @type {string[]} */
+  const candidates = [];
+  if (c.selectedChars) candidates.push("Explain the selection");
+  if (c.document) candidates.push("What's in this file?");
+  if (c.host) candidates.push("What's on this page?");
+  if (c.screenshot) candidates.push("Describe what you see");
+  if (candidates.length === 0) candidates.push("What can you see?");
+
+  const seen = new Set();
+  const items = [];
+  for (const text of candidates) {
+    if (seen.has(text)) continue;
+    seen.add(text);
+    items.push(text);
+    if (items.length === 3) break;
+  }
+  suggestions.replaceChildren(
+    ...items.map((text) => {
+      const button = Object.assign(document.createElement("button"), {
+        className: "chip",
+        type: "button",
+        textContent: text,
+      });
+      button.onclick = () => submitQuestion(text);
+      return button;
+    }),
+  );
+}
+
+function updateComposer() {
+  const busy = state?.busy === true;
+  const readOnly = state?.readOnly === true;
+  const text = input.value.trim();
+  input.disabled = readOnly;
+  input.placeholder = readOnly
+    ? "Read-only conversation"
+    : (state?.turns?.length ?? 0) > 0 || state?.pending != null
+      ? "Ask a follow-up…"
+      : state?.context?.screenshot === false
+        ? "Ask me anything…"
+        : "Ask about what's on your screen…";
+  sendBtn.disabled = readOnly || (!busy && !text);
+  sendBtn.classList.toggle("stop", busy);
+  // `hidden` on SVGElement is not the HTMLElement IDL property; toggle the attribute instead.
+  sendIcon.toggleAttribute("hidden", busy);
+  stopIcon.toggleAttribute("hidden", !busy);
+  sendBtn.title = busy ? "Stop answering (Esc)" : "Send question (Enter)";
+  sendBtn.setAttribute("aria-label", busy ? "Stop answering" : "Send question");
+
+  const quiet = Boolean(
+    state &&
+      !showingHistory &&
+      !busy &&
+      !readOnly &&
+      !submitPending &&
+      !state.error &&
+      (state.turns?.length ?? 0) === 0 &&
+      state.pending == null &&
+      text === "",
+  );
+  const wasHidden = suggestions.hidden;
+  suggestions.hidden = !quiet;
+  // Typing or sending can hide/show the chip row; the card must shrink or grow with it.
+  if (wasHidden !== suggestions.hidden) fit();
+}
+
+function announce(/** @type {PanelState} */ s) {
+  if (s.error && s.error !== lastError) {
+    live.textContent = s.error;
+  } else if (s.busy && !lastBusy) {
+    live.textContent = "Tweakie is looking at your screen.";
+  } else if (!s.busy && lastBusy) {
+    live.textContent = justStopped ? "Answer stopped." : "Answer ready.";
+    justStopped = false;
+  }
+  lastBusy = s.busy;
+  lastError = s.error;
+}
+
+function submitQuestion(/** @type {string} */ wanted) {
+  const question = wanted.trim();
+  if (!state || state.busy || state.readOnly || !question) return;
+  showingHistory = false;
+  setDetails(false);
+  submitPending = true;
+  input.value = "";
+  updateComposer();
+  invoke("submit", { question });
+  input.focus();
+}
+
+function stopAnswer() {
+  if (!state?.busy) return;
+  justStopped = true;
+  invoke("cancel");
+}
+
 async function showHistory() {
+  setDetails(false);
   /** @type {HistoryItem[]} */
   const items = await invoke("history");
   if (items.length === 0) {
@@ -116,7 +364,7 @@ function subtitle(item) {
 
 /** Sizes the window to the content, including the transparent margin around the card. */
 function fit() {
-  requestAnimationFrame(() => invoke("resize_panel", { height: $("panel").offsetHeight + 20 }));
+  requestAnimationFrame(() => invoke("resize_panel", { height: panel.offsetHeight + 20 }));
 }
 
 /** @type {string | null} */
@@ -131,13 +379,11 @@ function setSide(next) {
   const value = next === "left" || next === "right" || next === "above" || next === "below" ? next : "right";
   if (value === side) return;
   side = value;
-  const panel = $("panel");
   for (const name of ["left", "right", "above", "below"]) panel.classList.toggle(`side-${name}`, name === value);
 }
 
 /** Short scale/fade-in on every summon; reduced motion turns it off in CSS. */
 function playEntry() {
-  const panel = $("panel");
   panel.classList.remove("enter");
   void panel.offsetWidth;
   panel.classList.add("enter");
@@ -147,42 +393,87 @@ function playEntry() {
 document.addEventListener("contextmenu", (e) => e.preventDefault());
 
 function close() {
+  showingHistory = false;
+  setDetails(false);
   invoke("close_panel");
 }
 
-input.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.isComposing) {
-    e.preventDefault();
-    const question = input.value.trim();
-    if (!question || state?.busy) return;
-    showingHistory = false;
-    input.value = "";
-    invoke("submit", { question });
-  }
+function newConversation() {
+  if (state?.busy) justStopped = true;
+  showingHistory = false;
+  setDetails(false);
+  input.value = "";
+  invoke("new_conversation");
+  input.focus();
+}
+
+input.addEventListener("compositionstart", () => {
+  composing = true;
 });
+input.addEventListener("compositionend", () => {
+  composing = false;
+});
+input.addEventListener("input", () => updateComposer());
+input.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  // Let the IME own Enter while it is composing; otherwise it would send a half-finished word.
+  if (e.isComposing || composing) return;
+  e.preventDefault();
+  if (state?.busy || state?.readOnly) return;
+  submitQuestion(input.value);
+});
+$("ask-row").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (composing || state?.busy || state?.readOnly) return;
+  submitQuestion(input.value);
+});
+sendBtn.onclick = () => {
+  if (state?.busy) stopAnswer();
+  else submitQuestion(input.value);
+};
+
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") close();
+  if (e.key === "Escape" && !e.isComposing && !composing) {
+    e.preventDefault();
+    if (showingHistory) {
+      showingHistory = false;
+      if (state) render(state);
+      input.focus();
+    } else if (state?.busy) {
+      stopAnswer();
+    } else {
+      close();
+    }
+    return;
+  }
   if (e.key.toLowerCase() === "n" && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
-    showingHistory = false;
-    invoke("new_conversation");
-    input.focus();
+    newConversation();
   }
 });
 $("close-btn").onclick = close;
-$("new-btn").onclick = () => {
-  showingHistory = false;
-  invoke("new_conversation");
-  input.focus();
-};
+$("new-btn").onclick = newConversation;
 $("history-btn").onclick = () => {
   if (showingHistory) {
     showingHistory = false;
     if (state) render(state);
+    input.focus();
   } else {
     showHistory();
   }
 };
+statusBtn.onclick = () => {
+  setDetails(!detailsOpen);
+};
+notesBtn.onclick = () => {
+  setDetails(true);
+};
+document.addEventListener("pointerdown", (e) => {
+  if (!detailsOpen) return;
+  const target = /** @type {Node} */ (e.target);
+  if (contextDetails.contains(target) || statusBtn.contains(target) || notesBtn.contains(target)) return;
+  setDetails(false);
+});
 
 listen("panel-state", (/** @type {{ payload: PanelState }} */ e) => render(e.payload));
 // Attendance only: a click, key or wheel in the card keeps the cat settled for a short grace.
@@ -201,10 +492,21 @@ for (const type of ["pointerdown", "keydown", "wheel"]) {
 listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: string } | null }} */ e) => {
   const opened = e.payload ?? {};
   showingHistory = false;
+  setDetails(false);
   input.value = typeof opened.prefill === "string" ? opened.prefill : "";
   setSide(opened.side);
   playEntry();
-  fit();
+  justStopped = false;
+  lastBusy = false;
+  lastError = null;
+  live.textContent = "";
+  // `panel-state` is emitted before this event; re-render so a history view from the previous
+  // open cannot survive into the new conversation.
+  if (state) render(state);
+  else {
+    updateComposer();
+    fit();
+  }
   input.focus();
 });
 // The card follows the cat; when it flips to another side near a display edge, the tail flips too.
@@ -214,5 +516,7 @@ listen("smoke-question", (/** @type {{ payload: string }} */ e) => {
   input.value = e.payload;
   input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
 });
-window.addEventListener("focus", () => input.focus());
+window.addEventListener("focus", () => {
+  if (!input.disabled) input.focus();
+});
 invoke("panel_state").then(render);

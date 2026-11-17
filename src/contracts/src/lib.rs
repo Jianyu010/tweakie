@@ -33,7 +33,7 @@ pub use media::{
     ArtifactDescriptor, EphemeralMediaDescriptor, LeaseId, MediaId, MediaKind, MediaLocation,
     MediaRef, MetadataKind, MetadataRecord, TtlPolicy,
 };
-pub use packet::{ContextPacket, EarlierFrame, describe_tail};
+pub use packet::{ContextPacket, ContextSummary, EarlierFrame, describe_tail};
 pub use presentation::{
     AvatarAnimate, AvatarMove, DockEdge, OutputGrade, PresentationCommand, PresentationSurface,
     RaiseChatbox, ScreenRect, ShowBubble, ShowHighlight,
