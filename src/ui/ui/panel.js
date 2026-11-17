@@ -49,6 +49,7 @@ let composing = false;
 let submitPending = false;
 let justStopped = false;
 let lastBusy = false;
+let wasReadOnly = false;
 /** @type {string | null} */
 let lastError = null;
 let detailsKey = "";
@@ -164,7 +165,11 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   }
   statusBtn.className = `status ${tone}`;
   statusLabel.textContent = label;
-  const full = [place, c.screenshot ? null : "no screenshot", ...issues].filter(Boolean).join(" · ");
+  let visual = "no screenshot";
+  if (c.screenshot) {
+    visual = state?.vision === true ? "screenshot attached" : "screenshot captured, not sent";
+  }
+  const full = [place, visual, ...issues].filter(Boolean).join(" · ");
   statusBtn.title = full ? `Context: ${full}` : "Context";
   statusBtn.setAttribute("aria-label", `Context: ${full || "nothing captured"}. Toggle details.`);
   statusBtn.setAttribute("aria-expanded", String(detailsOpen));
@@ -267,9 +272,15 @@ function updateComposer() {
   // Disabling a focused input drops focus to the document body. When a resume turns the card
   // read-only, move focus to a control that can still be used.
   const focusWasInInput = document.activeElement === input;
+  const readOnlyEnded = wasReadOnly && !readOnly;
+  wasReadOnly = readOnly;
   input.disabled = readOnly;
   if (readOnly && (focusWasInInput || document.activeElement === document.body)) {
     statusBtn.focus();
+  } else if (readOnlyEnded && (document.activeElement === statusBtn || document.activeElement === document.body)) {
+    // A new conversation from a read-only view arrives as a later state; take focus back once
+    // the composer that `focusComposer()` could not use becomes editable.
+    input.focus();
   }
   input.placeholder = readOnly
     ? "Read-only conversation"

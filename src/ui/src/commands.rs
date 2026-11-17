@@ -573,10 +573,11 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
 pub fn set_agent(app: AppHandle, state: State<'_, App>, agent: AgentChoice) -> Result<(), String> {
     lock(&state.settings).agent = Some(agent);
     state.reload_provider();
-    state.save_settings()?;
-    // The open card shows the provider's image capability; rebuild its state with the new one.
+    // The in-memory provider already changed, so the card must reflect it even if the settings
+    // file could not be written; the error still reaches Settings.
+    let saved = state.save_settings();
     emit_panel(&app);
-    Ok(())
+    saved
 }
 
 fn clean(value: Option<String>) -> Option<String> {
