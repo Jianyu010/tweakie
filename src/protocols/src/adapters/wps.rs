@@ -392,6 +392,8 @@ fn focused_pdf_name(context: &ReaderContext) -> Option<String> {
             let token = token
                 .trim_matches('"')
                 .trim_end_matches(&[',', ';', ':', ')', ']', '}', '\''][..]);
+            let token = token.split(['?', '#']).next().unwrap_or(token);
+            let token = token.rsplit(['\\', '/']).next().unwrap_or(token);
             return Some(token.to_owned());
         }
     }

@@ -448,6 +448,26 @@ fn a_wedged_writer_worker_does_not_block_spreadsheet() {
 }
 
 #[test]
+fn a_path_shaped_title_token_is_reduced_to_its_file_name() {
+    let provider = WpsPositionProvider::with_backends(
+        Arc::new(FakeBackend::default()),
+        Arc::new(FakePdf {
+            path: Some(PathBuf::from(r"C:\docs\paper.pdf")),
+            ..FakePdf::default()
+        }) as Arc<dyn WpsPdfBackend>,
+    );
+    let mut context = context("wps.exe", None);
+    context.app.as_mut().unwrap().window_title = Some(r"C:\docs\paper.pdf - WPS Office".into());
+    assert_eq!(
+        provider
+            .document_path(&context, &Cancel::default())
+            .unwrap()
+            .as_deref(),
+        Some(Path::new(r"C:\docs\paper.pdf"))
+    );
+}
+
+#[test]
 fn the_pdf_seam_honours_the_readers_deadline() {
     let pdf = Arc::new(FakePdf {
         path: Some(PathBuf::from(r"C:\docs\paper.pdf")),

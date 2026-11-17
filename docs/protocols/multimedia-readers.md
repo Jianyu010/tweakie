@@ -647,7 +647,9 @@ from the process command line and its page/total from the UI Automation tree, an
 have separate busy guards so a hung tree read cannot block the cheap path read. The PDF seam
 applies only when the focused context itself names a PDF (a `.pdf` path, URL or window-title
 token), not merely because the process was launched with `/pdf`; a Writer tab in the same process
-is not claimed, and a title-only second PDF tab does not borrow the launch file's path. The
+is not claimed, and a title-only second PDF tab does not borrow the launch file's path unless its
+file name matches. That title-only match is by file name and cannot distinguish two same-named
+PDFs in different folders, so the recovered locator is medium confidence and carries a note. The
 reader's remaining budget bounds both reads as well as the 2 s cap. The adapter recognises a
 `current/total` label (`3/10`, `Page 3 of 10`, `第 3 页/共 10 页`), prefers a label that names a
 page over a bare ratio, and refuses to choose between several distinct ratios. A
