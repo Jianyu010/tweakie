@@ -1440,6 +1440,10 @@ mod tests {
         struct SlowPage;
 
         impl PageProvider for SlowPage {
+            fn applies(&self, _: &ReaderContext) -> bool {
+                true
+            }
+
             fn current_page(&self, _: &ReaderContext, _: &Cancel) -> Result<Option<u32>, Issue> {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 Ok(Some(1))
