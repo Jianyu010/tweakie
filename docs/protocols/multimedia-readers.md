@@ -652,7 +652,9 @@ file name matches. That title-only match is by file name and cannot distinguish 
 PDFs in different folders, so the recovered locator is medium confidence and carries a note. The
 reader's remaining budget bounds both reads as well as the 2 s cap. The adapter recognises a
 `current/total` label (`3/10`, `Page 3 of 10`, `第 3 页/共 10 页`), prefers a label that names a
-page over a bare ratio, and refuses to choose between several distinct ratios. A
+page over a bare ratio, and refuses to choose between several distinct ratios. If the recovered
+path cannot be attributed to the focused view, the reader still reports the live page with no
+locator and a note instead of failing. A
 bare ratio is accepted only inside the status-bar subtree; document content is skipped, so page
 text, a form value or a date (`11/2026`) cannot become a viewer position. A missing label, an
 ambiguous tree or a truncated tree is a `Downgraded` issue; a different UIA tree thus yields no

@@ -29,8 +29,11 @@
   the process was launched with `/pdf`; a Writer tab is not claimed, and a title-only second PDF
   tab does not borrow the launch path unless its file name matches. That name-only match cannot
   tell apart two same-named PDFs in different folders, so the recovered locator is medium
-  confidence and carries a note. The reader's remaining budget reaches these reads via
-  deadline-aware provider methods, in addition to the 2 s cap. A Writer document that is not the
+  confidence and carries a note. The title match uses the full file name (spaces and brackets
+  included) before the ` - WPS Office` suffix, and when the launch path cannot be attributed the
+  reader reports the live page with no locator and a note rather than failing. The reader's
+  remaining budget reaches these reads via deadline-aware provider methods, in addition to the
+  2 s cap. A Writer document that is not the
   active one withholds its window-scoped page and selection, matching Spreadsheet and
   Presentation. Reads run on bounded workers (2 s cap, caller deadline and cancellation, one
   in-flight guard per app plus separate PDF path and page guards); failures, timeouts and

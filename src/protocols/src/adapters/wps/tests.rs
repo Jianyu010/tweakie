@@ -475,6 +475,36 @@ fn a_path_shaped_title_token_is_reduced_to_its_file_name() {
 }
 
 #[test]
+fn a_multi_word_pdf_file_name_matches_its_title() {
+    for (path, title) in [
+        (r"C:\docs\My Thesis v2.pdf", "My Thesis v2.pdf - WPS Office"),
+        (
+            r"C:\docs\Report (final).pdf",
+            "Report (final).pdf - WPS Office",
+        ),
+        (r"C:\docs\My - Thesis.pdf", "My - Thesis.pdf - WPS Office"),
+    ] {
+        let provider = WpsPositionProvider::with_backends(
+            Arc::new(FakeBackend::default()),
+            Arc::new(FakePdf {
+                path: Some(PathBuf::from(path)),
+                ..FakePdf::default()
+            }) as Arc<dyn WpsPdfBackend>,
+        );
+        let mut context = context("wps.exe", None);
+        context.app.as_mut().unwrap().window_title = Some(title.into());
+        assert_eq!(
+            provider
+                .document_path(&context, &Cancel::default())
+                .unwrap()
+                .as_deref(),
+            Some(Path::new(path)),
+            "{title}"
+        );
+    }
+}
+
+#[test]
 fn the_pdf_seam_honours_the_readers_deadline() {
     let pdf = Arc::new(FakePdf {
         path: Some(PathBuf::from(r"C:\docs\paper.pdf")),

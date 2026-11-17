@@ -382,26 +382,45 @@ fn focused_pdf_name(context: &ReaderContext) -> Option<String> {
     .into_iter()
     .flatten()
     {
-        let value = value.trim();
-        if is_pdf_name(value) {
-            let path = value.split(['?', '#']).next().unwrap_or(value);
-            let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-            return Some(name.trim_matches('"').to_owned());
-        }
-        if let Some(token) = value.split_whitespace().find(|token| is_pdf_token(token)) {
-            // A title may wrap the name in quotes or brackets.
-            let token = token.trim_matches(|character: char| {
-                matches!(
-                    character,
-                    '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':'
-                )
-            });
-            let token = token.split(['?', '#']).next().unwrap_or(token);
-            let token = token.rsplit(['\\', '/']).next().unwrap_or(token);
-            return Some(token.to_owned());
+        if let Some(name) = pdf_name_in(value) {
+            return Some(name);
         }
     }
     None
+}
+
+/// The PDF file name a context value names. A path or URL names its file directly; a window
+/// title may append an app suffix, so the longest prefix before a ` - ` separator that is a
+/// complete `.pdf` name (spaces included) wins. A bare token fallback covers titles without a
+/// suffix.
+fn pdf_name_in(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches('"');
+    let file_name = |value: &str| {
+        let path = value.split(['?', '#']).next().unwrap_or(value);
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        name.trim_matches('"').to_owned()
+    };
+    if is_pdf_name(value) {
+        return Some(file_name(value));
+    }
+    // Use the longest prefix before an app suffix that is a complete PDF file name.
+    let mut end = value.len();
+    while let Some(index) = value[..end].rfind(" - ") {
+        let stem = value[..index].trim().trim_matches('"');
+        if is_pdf_name(stem) {
+            return Some(file_name(stem));
+        }
+        end = index;
+    }
+    let token = value.split_whitespace().find(|token| is_pdf_token(token))?;
+    // A title may wrap the name in quotes or brackets.
+    let token = token.trim_matches(|character: char| {
+        matches!(
+            character,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':'
+        )
+    });
+    Some(file_name(token))
 }
 
 fn same_file_name(path: &Path, name: &str) -> bool {
