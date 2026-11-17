@@ -1,6 +1,6 @@
 # Desktop Companion UI Shell & Model-Free Multi-Window Attention Runtime
 
-- Status: Implemented (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198); cat-anchored chatbox and Windows geometry in [#280](https://github.com/Jianyu010/tweakie/issues/280); always-on cat and attendance-aware pause in [#289](https://github.com/Jianyu010/tweakie/issues/289); the open chatbox follows the cat in [#291](https://github.com/Jianyu010/tweakie/issues/291))
+- Status: Implemented (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198); cat-anchored chatbox and Windows geometry in [#280](https://github.com/Jianyu010/tweakie/issues/280); always-on cat and attendance-aware pause in [#289](https://github.com/Jianyu010/tweakie/issues/289); the open chatbox follows the cat in [#291](https://github.com/Jianyu010/tweakie/issues/291); the P1 spoken chatbox and context capsule in [#293](https://github.com/Jianyu010/tweakie/issues/293))
 - Date: 2026-11-11
 - Plan: [2026-11-11-desktop-companion-ui-shell.md](../plans/2026-11-11-desktop-companion-ui-shell.md)
 - Related: [2026-10-22-layered-architecture.md](2026-10-22-layered-architecture.md), [invariants-and-privacy.md](../protocols/invariants-and-privacy.md)
@@ -216,7 +216,7 @@ All windows with $\text{AttentionScore}(w, t) \ge \theta$ form the active **`Att
 | `avatar` | `72 × 72` | Persistent | `false` on avatar body (`true` when hidden) | Non-activating (`focused(false)`) |
 | `bubble` | `280 × 120` | On-demand (`visible(false)` when idle; 0 GPU cost) | `false` while visible; `true` when hidden | Non-activating (`focused(false)`) |
 | `highlight` | Bounded to `target: ScreenRect` + margin | On-demand (`visible(false)` when idle; 0 GPU cost) | Always `true` (100% OS click-through) | Non-activating (`focused(false)`) |
-| `panel` | `460 × 120..640` (incl. 10 pt transparent margin) | Raised beside the cat on hotkey, tray, avatar click, or bubble expand; stays open on blur and follows the cat while open | Normal interactive window | Takes focus on explicit raise |
+| `panel` | `460 × 200..640` (incl. 10 pt transparent margin; content-driven) | Raised beside the cat on hotkey, tray, avatar click, or bubble expand; stays open on blur and follows the cat while open | Normal interactive window | Takes focus on explicit raise |
 
 ### 4.2 Bubble Actions & Snooze Semantics
 
@@ -292,3 +292,35 @@ The same behavior on Windows uses two driver methods that macOS already implemen
   non-cloaked windows only; the desktop/shell windows are skipped, UWP windows resolve through
   their frame host, DWM extended frame bounds exclude the invisible resize border, and
   `CapturePolicy` redacts `app`/`title` while keeping geometry.
+
+### 4.5 Spoken chatbox content (P1)
+
+The P1 surface turns the card from a container into a short utterance: signature row, one opening
+line, the conversation, an independent input row, and fact-gated suggestions. It is still the
+cat's card: the follow and attendance rules in §4.4 are unchanged.
+
+- **Opening line:** when a conversation has no turns the card states only what the capture knows
+  (L0): app, file name, page host or window title, plus an invitation. It is built locally, in
+  under a frame, and never calls a model. With turns, the transcript replaces it.
+- **Context capsule:** a read-only `ContextSummary` in `PanelState` carries sanitized app, title,
+  document name, page host, selection length, screenshot/activity/earlier-screen/tail presence
+  and capture issues. It is display data only: it is not added to `ContextPacket`, the prompt,
+  the hunt or history, and the model request keeps using the packet's own description. The
+  capsule names only real facts (no invented window counts or "titles only" state); its details
+  show the attached items, capture issues and the existing hunt notes. `PanelState.vision`
+  mirrors the active provider's image support: a captured screenshot is shown as "Attached"
+  only when the model can receive it, and otherwise as captured-but-not-sent.
+- **Input:** a full-width row with an arrow that becomes `Stop` in place while an answer runs.
+  Empty input is disabled; a read-only resumed conversation disables the row. Enter sends, and
+  IME composition is never interrupted.
+- **Suggestions:** up to three chips, each gated by a fact (selection, document, host, screenshot)
+  rather than by a model conclusion. The visual chip also requires a vision-capable provider, so
+  the card never offers a question the model cannot answer from the screen. There are no
+  proactive proposals, action buttons, undo, or model-backed suggestions in P1.
+- **Escape:** with history open it closes history; with an answer running it stops that answer;
+  otherwise it closes the card. The stop is the existing `cancel` command; no new conversation or
+  model path is introduced.
+- **Visuals:** the signature is a byline in `--muted`; secondary text meets 4.5:1 on the cream
+  card, placeholder text uses the same readable muted token, focus-visible outlines are explicit,
+  and reduced motion disables the entry/spinner animation. `aria-live` announces only start,
+  finish and failure, not streamed tokens.

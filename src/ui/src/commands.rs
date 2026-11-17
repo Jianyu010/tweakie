@@ -433,9 +433,9 @@ pub fn resize_panel(app: AppHandle, state: State<'_, App>, height: f64) {
     if let Some(panel) = app.get_webview_window(PANEL) {
         let _ = panel.set_size(LogicalSize::new(PANEL_WIDTH, height));
     }
-    // The card is fixed at the spot chosen when it opened and stays centered on that spot, so a
-    // taller transcript repositions it around the same anchor. The panel re-measures on every
-    // streamed render; only an actual height change needs the reposition.
+    // The card belongs to the cat: a taller transcript or an open details section re-places it
+    // beside the cat's currently drawn position. The panel re-measures on every streamed render;
+    // only an actual height change needs the reposition.
     if (previous - height).abs() >= 0.5 {
         crate::place_chatbox(&app);
     }
@@ -570,10 +570,14 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
 }
 
 #[tauri::command]
-pub fn set_agent(state: State<'_, App>, agent: AgentChoice) -> Result<(), String> {
+pub fn set_agent(app: AppHandle, state: State<'_, App>, agent: AgentChoice) -> Result<(), String> {
     lock(&state.settings).agent = Some(agent);
     state.reload_provider();
-    state.save_settings()
+    // The in-memory provider already changed, so the card must reflect it even if the settings
+    // file could not be written; the error still reaches Settings.
+    let saved = state.save_settings();
+    emit_panel(&app);
+    saved
 }
 
 fn clean(value: Option<String>) -> Option<String> {
@@ -602,6 +606,7 @@ fn validate_model(agent: AgentChoice, config: &ModelConfig) -> Result<(), String
 
 #[tauri::command]
 pub fn save_model(
+    app: AppHandle,
     state: State<'_, App>,
     base_url: Option<String>,
     model: Option<String>,
@@ -619,6 +624,8 @@ pub fn save_model(
     lock(&state.settings).model = config;
     state.save_settings()?;
     state.reload_provider();
+    // `supports_images` is part of the card's display state, not only the next request.
+    emit_panel(&app);
     Ok(())
 }
 
@@ -652,7 +659,7 @@ pub async fn test_connection(
 }
 
 #[tauri::command]
-pub fn save_api_key(state: State<'_, App>, key: String) -> Result<(), String> {
+pub fn save_api_key(app: AppHandle, state: State<'_, App>, key: String) -> Result<(), String> {
     let agent = lock(&state.settings)
         .agent
         .unwrap_or_else(AgentChoice::detect);
@@ -668,6 +675,8 @@ pub fn save_api_key(state: State<'_, App>, key: String) -> Result<(), String> {
         .secret_set(account, key)
         .map_err(|e| format!("Could not save the key: {e}"))?;
     state.reload_provider();
+    // A newly usable provider can change what the open card may claim to attach.
+    emit_panel(&app);
     Ok(())
 }
 

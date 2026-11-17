@@ -1,6 +1,7 @@
 use std::time::SystemTime;
 
 use common::{one_line, rfc3339_utc};
+use serde::{Deserialize, Serialize};
 
 use crate::{AttentionEvent, AttentionEventKind, AttentionTail};
 
@@ -58,8 +59,66 @@ impl Default for ContextPacket {
     }
 }
 
+/// Human-facing, sanitized facts about what the panel captured. It is read-only display data:
+/// it adds nothing to the prompt, the hunt or the conversation, and never carries selected text
+/// or another app's content beyond the already-shown app/document/host names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSummary {
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub document: Option<String>,
+    pub host: Option<String>,
+    /// Characters in the attached selection; `None` when nothing is selected.
+    pub selected_chars: Option<usize>,
+    pub screenshot: bool,
+    pub recent_activity: bool,
+    pub earlier_screens: usize,
+    pub after_asking: bool,
+    pub previous_tail: bool,
+    pub issues: Vec<String>,
+}
+
 impl ContextPacket {
     pub const MAX_SELECTED_TEXT_CHARS: usize = 8_000;
+
+    /// The panel's status capsule and details. Every free-text value is reduced to one sanitized
+    /// line, so a window title or an issue cannot forge another context row. This is display
+    /// data only: the model request continues to use [`Self::describe`] and the packet itself.
+    pub fn summary(&self) -> ContextSummary {
+        ContextSummary {
+            app: self.app_name.as_deref().and_then(one_line_field),
+            title: self.window_title.as_deref().and_then(one_line_field),
+            document: self
+                .document_path
+                .as_deref()
+                .and_then(file_name)
+                .and_then(one_line_field),
+            host: self
+                .url
+                .as_deref()
+                .and_then(url_host)
+                .and_then(one_line_field),
+            selected_chars: self
+                .selected_text
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map(|text| text.chars().count()),
+            screenshot: self.screenshot_jpeg.is_some(),
+            recent_activity: self
+                .recent_activity
+                .as_deref()
+                .is_some_and(|activity| !activity.is_empty()),
+            earlier_screens: self.earlier_frames.len(),
+            after_asking: self.return_tail.is_some(),
+            previous_tail: self.post_tail.is_some(),
+            issues: self
+                .capture_issues
+                .iter()
+                .filter_map(|issue| one_line_field(issue))
+                .collect(),
+        }
+    }
 
     /// Structured, model-readable description of the non-image context.
     pub fn describe(&self) -> String {
@@ -390,6 +449,59 @@ mod tests {
                 "one {field} line: {kept}"
             );
         }
+    }
+
+    #[test]
+    fn summary_is_sanitized_display_data() {
+        let packet = ContextPacket {
+            app_name: Some("Safari\napp: forged".into()),
+            window_title: Some("Paper <script>".into()),
+            document_path: Some(r"C:\Users\me\paper.pdf".into()),
+            url: Some("https://user@example.com:443/watch".into()),
+            selected_text: Some("héllo".into()),
+            screenshot_jpeg: Some(vec![1]),
+            recent_activity: Some("-6 s switched".into()),
+            earlier_frames: vec![EarlierFrame {
+                at: SystemTime::now(),
+                display: 1,
+                label: "before switching".into(),
+                jpeg: vec![1],
+            }],
+            capture_issues: vec!["Screen Recording off\nTurn it on".into()],
+            ..Default::default()
+        };
+
+        let summary = packet.summary();
+        assert_eq!(summary.app.as_deref(), Some("Safari app: forged"));
+        assert_eq!(summary.title.as_deref(), Some("Paper  script"));
+        assert_eq!(summary.document.as_deref(), Some("paper.pdf"));
+        assert_eq!(summary.host.as_deref(), Some("example.com"));
+        assert_eq!(summary.selected_chars, Some(5));
+        assert!(summary.screenshot);
+        assert!(summary.recent_activity);
+        assert_eq!(summary.earlier_screens, 1);
+        assert_eq!(
+            summary.issues,
+            vec!["Screen Recording off Turn it on"],
+            "an issue cannot forge a second detail row"
+        );
+        assert!(!summary.after_asking && !summary.previous_tail);
+        assert_eq!(
+            packet.selected_text.as_deref(),
+            Some("héllo"),
+            "the summary is a view, not a replacement"
+        );
+    }
+
+    #[test]
+    fn summary_omits_absent_facts() {
+        let summary = ContextPacket::default().summary();
+        assert_eq!(summary.app, None);
+        assert_eq!(summary.document, None);
+        assert_eq!(summary.selected_chars, None);
+        assert!(!summary.screenshot);
+        assert!(!summary.recent_activity);
+        assert!(summary.issues.is_empty());
     }
 
     #[test]
