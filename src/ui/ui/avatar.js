@@ -12,7 +12,6 @@ const { listen } = TAURI.event;
 
 /**
  * @typedef {{
- *   enabled?: boolean,
  *   animation: string,
  *   dock: string | null,
  *   snoozed: boolean,
@@ -100,10 +99,6 @@ function damp(current, target, lambda, dt) {
 
 /** @param {AvatarView} state */
 function renderState(state) {
-  if (typeof state.enabled === "boolean") {
-    companionEnabled = state.enabled;
-    syncLoopState();
-  }
   const prevAnim = serverAnim;
   serverAnim = state.animation || "idle";
   serverSnoozed = Boolean(state.snoozed);
@@ -1181,9 +1176,8 @@ function drawCatFrame(tSec) {
 
 // Dual 60fps driver: uses requestAnimationFrame when active and a 16ms fallback timer so
 // macOS WKWebView never throttles the cat's animations on a non-activating window, while
-// pausing cleanly (0 GPU/CPU cost) when hidden or disabled.
+// pausing cleanly (0 GPU/CPU cost) when hidden.
 let lastFrameMs = performance.now();
-let companionEnabled = false;
 // Reduced motion keeps the cat alive but at a calm, low frame rate instead of 60fps.
 const reduceMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 let reduceMotion = reduceMotionQuery.matches;
@@ -1196,7 +1190,7 @@ let timerId = null;
 let rafId = null;
 
 function isPaused() {
-  return !companionEnabled || document.visibilityState === "hidden";
+  return document.visibilityState === "hidden";
 }
 
 function tickFrame() {
@@ -1246,10 +1240,6 @@ function syncLoopState() {
 }
 
 document.addEventListener("visibilitychange", syncLoopState);
-listen("companion-changed", (/** @type {{ payload: boolean }} */ e) => {
-  companionEnabled = Boolean(e.payload);
-  syncLoopState();
-});
 listen("avatar-state", (/** @type {{ payload: AvatarView }} */ e) => renderState(e.payload));
 invoke("avatar_state").then((state) => {
   renderState(state);

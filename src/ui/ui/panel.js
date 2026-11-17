@@ -123,8 +123,8 @@ function fit() {
 let side = null;
 
 /**
- * Points the speech tail at the cat. The side names where the chatbox is relative to the cat, so
- * it is chosen once when the panel opens and only changes when the cat reaches a display edge.
+ * Points the speech tail at the cat. The side names where the chatbox is relative to the cat; it
+ * is chosen once when the panel opens and stays fixed with the card.
  * @param {unknown} next
  */
 function setSide(next) {
@@ -185,6 +185,19 @@ $("history-btn").onclick = () => {
 };
 
 listen("panel-state", (/** @type {{ payload: PanelState }} */ e) => render(e.payload));
+// Attendance only: a click, key or wheel in the card keeps the cat settled for a short grace.
+// No content is sent; the backend only timestamps the event.
+let lastActivitySent = 0;
+function noteActivity() {
+  const now = performance.now();
+  if (now - lastActivitySent < 200) return;
+  lastActivitySent = now;
+  invoke("chatbox_activity").catch(() => {});
+}
+for (const type of ["pointerdown", "keydown", "wheel"]) {
+  document.addEventListener(type, noteActivity, { passive: true });
+}
+
 listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: string } | null }} */ e) => {
   const opened = e.payload ?? {};
   showingHistory = false;
@@ -194,7 +207,11 @@ listen("panel-opened", (/** @type {{ payload: { prefill?: string | null, side?: 
   fit();
   input.focus();
 });
-listen("panel-side", (/** @type {{ payload: string }} */ e) => setSide(e.payload));
+// The card is fixed while open. When the unattended cat walks away, the tail would point at empty
+// space, so it is hidden until the cat comes back near the card.
+listen("panel-tail", (/** @type {{ payload: boolean }} */ e) => {
+  $("panel").classList.toggle("detached", !e.payload);
+});
 // Debug builds' scripted check (TWEAKIE_SMOKE_QUESTION): type the question like a user would.
 listen("smoke-question", (/** @type {{ payload: string }} */ e) => {
   input.value = e.payload;

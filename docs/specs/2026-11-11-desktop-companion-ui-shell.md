@@ -1,6 +1,6 @@
 # Desktop Companion UI Shell & Model-Free Multi-Window Attention Runtime
 
-- Status: Implemented (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198); cat-anchored chatbox and Windows geometry in [#280](https://github.com/Jianyu010/tweakie/issues/280))
+- Status: Implemented (issue [#206](https://github.com/Jianyu010/tweakie/issues/206), RFC [#198](https://github.com/Jianyu010/tweakie/issues/198); cat-anchored chatbox and Windows geometry in [#280](https://github.com/Jianyu010/tweakie/issues/280); always-on cat and attendance-aware pause in [#289](https://github.com/Jianyu010/tweakie/issues/289))
 - Date: 2026-11-11
 - Plan: [2026-11-11-desktop-companion-ui-shell.md](../plans/2026-11-11-desktop-companion-ui-shell.md)
 - Related: [2026-10-22-layered-architecture.md](2026-10-22-layered-architecture.md), [invariants-and-privacy.md](../protocols/invariants-and-privacy.md)
@@ -213,10 +213,10 @@ All windows with $\text{AttentionScore}(w, t) \ge \theta$ form the active **`Att
 
 | Window Label | Dimensions (Logical) | Lifecycle | Mouse Events (`ignore_cursor_events`) | Focus Behavior |
 |---|---|---|---|---|
-| `avatar` | `72 × 72` | Persistent while `companion_enabled == true` | `false` on avatar body (`true` when hidden) | Non-activating (`focused(false)`) |
+| `avatar` | `72 × 72` | Persistent | `false` on avatar body (`true` when hidden) | Non-activating (`focused(false)`) |
 | `bubble` | `280 × 120` | On-demand (`visible(false)` when idle; 0 GPU cost) | `false` while visible; `true` when hidden | Non-activating (`focused(false)`) |
 | `highlight` | Bounded to `target: ScreenRect` + margin | On-demand (`visible(false)` when idle; 0 GPU cost) | Always `true` (100% OS click-through) | Non-activating (`focused(false)`) |
-| `panel` | `460 × 120..640` (incl. 10 pt transparent margin) | Raised beside the cat on hotkey, tray, avatar click, or bubble expand; follows the cat while open | Normal interactive window | Takes focus on explicit raise |
+| `panel` | `460 × 120..640` (incl. 10 pt transparent margin) | Raised beside the cat on hotkey, tray, avatar click, or bubble expand; stays open on blur and stays fixed at the spot chosen at open | Normal interactive window | Takes focus on explicit raise |
 
 ### 4.2 Bubble Actions & Snooze Semantics
 
@@ -230,45 +230,46 @@ All windows with $\text{AttentionScore}(w, t) \ge \theta$ form the active **`Att
 
 ### 4.3 Settings & Tray Integration
 
-- `Settings` persists `companion_enabled: bool` (default `true`, backward-compatible via serde
-  default).
-- Both the system tray menu (`Show Desktop Companion`) and `settings.html` expose a synchronized
-  toggle that immediately shows/hides the companion surfaces and starts/stops the mechanical tick.
+- There is no permanent companion on/off state. The cat is part of the product and is always on
+  screen; an old `companionEnabled=false` in `settings.json` is ignored and dropped on the next
+  save.
+- The tray keeps `Ask Tweakie`, `Record Recent Activity`, `Settings…` and `Quit Tweakie`. A
+  temporary pause is deliberately out of scope and would be a separate lifecycle control, not a
+  persisted hidden state.
 
-### 4.4 Cat-anchored chatbox (#280)
+### 4.4 Cat-anchored chatbox (#280, #289)
 
-The raised chatbox is the cat's conversation surface. It is anchored to the cat, not to the
-cursor, and the window has no drag region of its own.
+The raised chatbox is the cat's conversation surface. It is anchored to the cat's position when
+it opens, not to the cursor, and the window has no drag region of its own.
 
-- **Placement and follow:** on open, the monitor holding the avatar's displayed position and the
-  first side with room (right, left, above, below) are chosen at a 10 pt gap; the first
-  conversation is sized compact for that choice, and the side is kept while it fits, so the panel
-  does not flip while the user types. The monitor the cat was placed on resolves mixed-DPI
-  overlap: each monitor's logical rect is divided by its own scale, so a point alone can fall in
-  two monitors, and the focused window's display id (not its center point) selects the active
-  monitor. The chatbox anchors to the
-  position the avatar window is actually showing, re-anchors at most about every 32 ms while the
-  cat glides (skipping unchanged positions) and immediately when `resize_panel` changes the
-  height. A side flip also turns the cat toward the new side. A speech tail points back at the
-  cat; the card uses the warm cream/brown palette, the mini cat face, and a short scale/fade-in
-  that `prefers-reduced-motion` disables.
-- **Settled cat:** while the chatbox is open, locomotion, cursor avoidance and re-docking are
-  frozen for the mechanical tick, and the cat faces the panel. A walk already in flight settles
-  at the drawn frame: the engine moves there and the motion leg is zeroed, so the panel cannot be
-  chased across the screen. Settling motion frames cannot overwrite the chatbox pose, and the
-  focused window's monitor does not clamp the settled cat, so focus on another display cannot
-  carry the cat and the open chatbox there.
-- **Summon semantics:** when the companion toggle is off, opening the chatbox temporarily shows
-  the cat (`summoned`, never persisted) and places its window at the anchored spot immediately,
-  even though the motion controller was reset; closing the chatbox hides it again. A snoozed cat
-  wakes. Summoning uses the monitor the cat is on, not the cursor's, so a hotkey on another
-  display does not teleport it. Turning the companion off while the chatbox is open closes the
-  chatbox.
+- **Fixed placement:** on open, the monitor holding the avatar's displayed position and the first
+  side with room (right, left, above, below) are chosen at a 10 pt gap, and the first conversation
+  is sized compact for that choice. The chosen avatar rect, monitor and side are stored as the
+  chatbox anchor and reused by `resize_panel`; the card stays there while it is open. The panel
+  does not follow the cat. The monitor the cat was placed on resolves mixed-DPI overlap: each
+  monitor's logical rect is divided by its own scale, so a point alone can fall in two monitors,
+  and the focused window's display id (not its center point) selects the active monitor.
+- **Attended vs open:** `chatbox_open` means the panel is visible; it stays open when the user
+  clicks another app. `chatbox_attended` means the user is currently attending to it: the panel
+  has input focus, the pointer is over the card, or a panel input/click/scroll happened within a
+  1.2 s grace. While attended, the cat settles at the position it is actually drawn at, faces the
+  card, stops cursor avoidance and re-docking, and shows `typing`/`nod`. When attention leaves,
+  the panel stays open but the cat resumes working-set-driven locomotion, docking and cursor
+  avoidance and may leave the card's display. Returning attention freezes the cat where it is;
+  the panel is not moved or re-anchored.
+- **Tail:** the speech tail points back at the cat while the cat is still at the anchored spot.
+  Once the unattended cat moves away, `panel-tail` adds `.detached` and the tail is hidden rather
+  than pointing at empty space; it returns when the cat comes back near the anchor. The card uses
+  the warm cream/brown palette, the mini cat face, and a short scale/fade-in that
+  `prefers-reduced-motion` disables.
 - **Conversation state:** the cat shows `typing` while an answer is pending and `nod` when it
   arrives; every terminal path (success, failure, cancellation, a stopped hunt or a policy
   revocation) ends the typing animation. Each raise from closed still starts a new conversation.
-  History and new-conversation stay in the chatbox; settings, companion and quit stay in the
+  History and new-conversation stay in the chatbox; settings, recording and quit stay in the
   tray; there is no right-click menu.
+- **Privacy:** attendance is UI-mechanical only. It never enters `AttentionWorkingSet`,
+  `ContextPacket`, the conversation seed or model context, and `chatbox_activity` carries a
+  timestamp, not input content.
 
 The same behavior on Windows uses two driver methods that macOS already implemented:
 
