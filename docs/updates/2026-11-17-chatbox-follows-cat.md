@@ -10,6 +10,6 @@
   types or hovers; an unattended cat resumes working-set-driven movement and the card follows.
   A side flip now also updates the coordinator's copy, so an attended cat faces the card's new
   side. Pointer-over attendance requires actual pointer motion: a card that slides under a
-  parked pointer does not freeze the cat or capture the next click. No conversation, model-call,
-  capture, `ContextPacket` or privacy behavior changes. See
+  parked pointer does not freeze the cat on its own. No conversation, model-call, capture,
+  `ContextPacket` or privacy behavior changes. See
   [the companion spec](specs/2026-11-11-desktop-companion-ui-shell.md) §4.4. Refs #291.

@@ -658,8 +658,7 @@ fn place_chatbox_with(app: &AppHandle, monitors: &[MonitorInfo]) {
 
 /// Whether the pointer actually moved since the previous frame. A card that follows the cat can
 /// slide under a parked pointer; that is not the user turning to the card, and treating it as
-/// attention would freeze the cat and make the next click land on the card instead of the app
-/// underneath.
+/// attention would freeze the cat for a pointer the user never moved.
 fn pointer_moved(previous: Option<(f64, f64)>, current: Option<(f64, f64)>) -> bool {
     match (previous, current) {
         (Some((px, py)), Some((cx, cy))) => (px - cx).hypot(py - cy) >= 1.0,
