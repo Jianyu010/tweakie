@@ -1635,13 +1635,24 @@ mod tests {
     #[ignore = "needs an interactive desktop with the caret in a text control"]
     fn text_caret_live() {
         let driver = crate::WindowsDriver::new();
-        let caret = driver
-            .text_caret(&CaretRequest::default())
-            .expect("text caret");
-        println!("{caret:?}");
-        assert!(caret.is_none_or(|caret| {
-            caret.line.is_some() || caret.column.is_some() || caret.line_text.is_some()
-        }));
+        // An unbound read is refused by design, so bind the probe to the foreground app the way
+        // the Notepad adapter does; otherwise this probe would always print None.
+        let Some(pid) = driver.focused_app().ok().and_then(|app| app.pid) else {
+            eprintln!("no foreground app with a pid; nothing to probe");
+            return;
+        };
+        let request = CaretRequest {
+            expected_pid: Some(pid),
+            ..CaretRequest::default()
+        };
+        let caret = driver.text_caret(&request).expect("text caret");
+        println!("pid {pid} -> {caret:?}");
+        assert!(
+            caret.is_none_or(|caret| {
+                caret.line.is_some() || caret.column.is_some() || caret.line_text.is_some()
+            }),
+            "a focused text control should report at least one caret field"
+        );
     }
 
     /// A focused browser works, or pass `TWEAKIE_TEST_BROWSER_PID` to test a window that is not
