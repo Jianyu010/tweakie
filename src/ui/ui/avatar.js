@@ -48,6 +48,15 @@ let lastActiveTimeSec = performance.now() / 1000;
 // Rust TELEPORT_OUT_MS / TELEPORT_IN_MS constants.
 let animChangedAtSec = performance.now() / 1000;
 let lastMode = "";
+// Teleport body fade. Every explicit per-layer globalAlpha multiplies this base; otherwise the
+// stripes, bib and seated paws reset globalAlpha and stay opaque while the cat fades out.
+let bodyAlpha = 1;
+// Last rendered teleport body transform, so cancelling mid-flight can ramp back smoothly.
+let lastTpAlpha = 1;
+let lastTpScale = 1;
+let cancelFromAlpha = 1;
+let cancelFromScale = 1;
+let cancelAtSec = -Infinity;
 
 // Pointer interaction state
 let isHovered = false;
@@ -480,7 +489,23 @@ function stepSimulation(tSec, dt) {
   // 7. Spawn ambient particles (Zzz when napping, hearts when petted/nodding, dust when running)
   // A teleport gets one burst at each phase start rather than a per-frame emitter.
   if (mode !== lastMode) {
-    if (mode === "teleport-out" || mode === "teleport-in") {
+    const wasTeleporting = lastMode === "teleport-out" || lastMode === "teleport-in";
+    const isTeleportingNow = mode === "teleport-out" || mode === "teleport-in";
+    if (wasTeleporting && !isTeleportingNow) {
+      // A mid-flight cancel used to snap. Ramp back from the last teleport frame instead.
+      cancelFromAlpha = lastTpAlpha;
+      cancelFromScale = lastTpScale;
+      cancelAtSec = tSec;
+    }
+    if (isTeleportingNow) {
+      // A new teleport owns the pose; any unfinished cancel ramp ends here.
+      cancelAtSec = -Infinity;
+      // The window moves between phases, so the previous phase's sparks must not replay there.
+      for (let i = particles.length - 1; i >= 0; i -= 1) {
+        if (particles[i].kind === "spark" || particles[i].kind === "ring") {
+          particles.splice(i, 1);
+        }
+      }
       spawnTeleportBurst(mode === "teleport-in");
     }
     lastMode = mode;
@@ -708,7 +733,7 @@ function drawTorsoAndPaws(cx, cy, breath) {
   // 2. Far-side quadruped legs (drawn behind torso when walking/running)
   if (loco > 0.08) {
     ctx.save();
-    ctx.globalAlpha = Math.min(1, loco * 1.25);
+    ctx.globalAlpha = Math.min(1, loco * 1.25) * bodyAlpha;
     const hipBackX = bodyX - facing * 7.5;
     const hipFrontX = bodyX + facing * 7.5;
     const hipY = bodyY + 1.5;
@@ -747,7 +772,7 @@ function drawTorsoAndPaws(cx, cy, breath) {
 
   // Cute caramel tabby stripes on the back
   ctx.fillStyle = PALETTE.stripe;
-  ctx.globalAlpha = 0.55;
+  ctx.globalAlpha = 0.55 * bodyAlpha;
   for (let i = -1; i <= 1; i++) {
     ctx.beginPath();
     ctx.ellipse(
@@ -761,7 +786,7 @@ function drawTorsoAndPaws(cx, cy, breath) {
     );
     ctx.fill();
   }
-  ctx.globalAlpha = 1;
+  ctx.globalAlpha = bodyAlpha;
 
   // Fluffy cream chest bib
   ctx.beginPath();
@@ -784,7 +809,7 @@ function drawTorsoAndPaws(cx, cy, breath) {
   // 4. Near-side quadruped legs (when walking/running)
   if (loco > 0.08) {
     ctx.save();
-    ctx.globalAlpha = Math.min(1, loco * 1.25);
+    ctx.globalAlpha = Math.min(1, loco * 1.25) * bodyAlpha;
     const hipBackX = bodyX - facing * 6.5;
     const hipFrontX = bodyX + facing * 8.2;
     const hipY = bodyY + 2.0;
@@ -801,7 +826,7 @@ function drawTorsoAndPaws(cx, cy, breath) {
   const sitAlpha = 1 - loco;
   if (sitAlpha > 0.05) {
     ctx.save();
-    ctx.globalAlpha = sitAlpha;
+    ctx.globalAlpha = sitAlpha * bodyAlpha;
 
     const leftTap = pose.typingBlend * Math.max(0, Math.sin(pose.stridePhase * 3.5)) * 4.5;
     const rightTap = pose.typingBlend * Math.max(0, -Math.sin(pose.stridePhase * 3.5)) * 4.5;
@@ -814,7 +839,7 @@ function drawTorsoAndPaws(cx, cy, breath) {
     // Right front paw (stays on ground unless raised for grooming!)
     if (pose.groomBlend < 0.92) {
       ctx.save();
-      ctx.globalAlpha = sitAlpha * (1 - pose.groomBlend);
+      ctx.globalAlpha = sitAlpha * (1 - pose.groomBlend) * bodyAlpha;
       const rpX = bodyX + 5.5;
       const rpY = bodyY + ry - 1.5 - rightTap;
       drawSeatedPaw(rpX, rpY);
@@ -1078,13 +1103,13 @@ function drawHeadAndFace(cx, cy, tSec, breath) {
   const fx = yaw * 4.5;
   const fy = pitch * 3.0;
   ctx.fillStyle = PALETTE.stripe;
-  ctx.globalAlpha = 0.65;
+  ctx.globalAlpha = 0.65 * bodyAlpha;
   ctx.beginPath();
   ctx.ellipse(fx * 0.7, -9.2 + fy * 0.5, 1.3, 3.2, 0, 0, Math.PI * 2);
   ctx.ellipse(fx * 0.7 - 3.6, -8.4 + fy * 0.5, 1.1, 2.5, -0.28, 0, Math.PI * 2);
   ctx.ellipse(fx * 0.7 + 3.6, -8.4 + fy * 0.5, 1.1, 2.5, 0.28, 0, Math.PI * 2);
   ctx.fill();
-  ctx.globalAlpha = 1;
+  ctx.globalAlpha = bodyAlpha;
 
   // 4. Creamy muzzle mask on lower face
   ctx.beginPath();
@@ -1158,7 +1183,7 @@ function drawHeadAndFace(cx, cy, tSec, breath) {
   // 9. Animated Fur-Cleaning (Grooming) Paw rubbing cheek & ear!
   if (pose.groomBlend > 0.08) {
     ctx.save();
-    ctx.globalAlpha = Math.min(1, pose.groomBlend * 1.15);
+    ctx.globalAlpha = Math.min(1, pose.groomBlend * 1.15) * bodyAlpha;
     const lickPhase = tSec * 6.8;
     // Elliptical trajectory from mouth up over cheek toward right ear and back
     const pawX = 6.8 + Math.cos(lickPhase) * 3.2;
@@ -1275,10 +1300,11 @@ function drawCatFrame(tSec) {
   let tpSquashY = 1;
   if (reduceMotion) {
     if (tpOut > 0) {
-      tpAlpha = 1 - tpOut * 0.85;
+      // Fade fully out before the window moves; a faint remainder would visibly jump displays.
+      tpAlpha = 1 - tpOut;
     }
     if (tpIn > 0) {
-      tpAlpha = Math.min(1, 0.15 + tpIn * 3);
+      tpAlpha = Math.min(1, tpIn * 4);
     }
   } else if (tpOut > 0) {
     const ease = easeInCubic(tpOut);
@@ -1295,14 +1321,30 @@ function drawCatFrame(tSec) {
     tpSquashY = 1 - overshoot;
     tpLift = Math.sin(tpIn * Math.PI) * 3.5;
   }
-  if (
-    tpScale !== 1 ||
-    tpAlpha !== 1 ||
-    tpLift !== 0 ||
-    tpSquashX !== 1 ||
-    tpSquashY !== 1
-  ) {
-    ctx.globalAlpha = Math.max(0, Math.min(1, tpAlpha));
+  if (tpOut > 0 || tpIn > 0) {
+    // Remember the last teleport frame so a cancel can ramp back from where the cat was.
+    lastTpAlpha = Math.max(0, Math.min(1, tpAlpha));
+    lastTpScale = tpScale;
+  }
+  const cancelT = Math.min(1, Math.max(0, (tSec - cancelAtSec) / 0.12));
+  const cancelRamp = cancelAtSec > -Infinity && cancelT < 1;
+  if (cancelRamp) {
+    const eased = 1 - (1 - cancelT) * (1 - cancelT);
+    tpAlpha = lerp(cancelFromAlpha, 1, eased);
+    tpScale = lerp(cancelFromScale, 1, eased);
+    tpLift = 0;
+    tpSquashX = 1;
+    tpSquashY = 1;
+  }
+
+  // The fade and the particle burst need different scopes: per-layer alpha assignments below
+  // multiply `bodyAlpha`, while particles are drawn after this transform is restored so they
+  // are not squashed by the departure shrink.
+  ctx.save();
+  bodyAlpha = 1;
+  if (tpOut > 0 || tpIn > 0 || cancelRamp) {
+    bodyAlpha = Math.max(0, Math.min(1, tpAlpha));
+    ctx.globalAlpha = bodyAlpha;
     ctx.translate(36, 60);
     ctx.scale(tpScale * tpSquashX, tpScale * tpSquashY);
     ctx.translate(-36, -60 - tpLift);
@@ -1337,7 +1379,7 @@ function drawCatFrame(tSec) {
   // 4. Alert exclamation mark badge
   if (pose.alertBlend > 0.25) {
     ctx.save();
-    ctx.globalAlpha = Math.min(1, pose.alertBlend * 1.2);
+    ctx.globalAlpha = Math.min(1, pose.alertBlend * 1.2) * bodyAlpha;
     ctx.font = "800 13px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.fillStyle = "#ff9f0a";
     ctx.strokeStyle = "#ffffff";
@@ -1346,6 +1388,10 @@ function drawCatFrame(tSec) {
     ctx.fillText("!", cx + 16, 15);
     ctx.restore();
   }
+
+  // End of the teleport body scope: particles keep their own alpha and are not scaled.
+  ctx.restore();
+  bodyAlpha = 1;
 
   // 5. Floating Zzz, purr hearts, and running dust puffs
   drawParticles();
