@@ -1298,10 +1298,13 @@ function drawCatFrame(tSec) {
   let tpLift = 0;
   let tpSquashX = 1;
   let tpSquashY = 1;
+  // The fade finishes ahead of the Rust swap deadline. Rust moves the window on its own clock
+  // at TELEPORT_OUT_MS, so waiting for the full phase would let IPC/render latency move a
+  // partly visible cat: reach zero at ~120 ms (normal) or the first reduced-motion frame.
+  const fadeOut = Math.min(1, tpOut * (reduceMotion ? 2 : 1.5));
   if (reduceMotion) {
     if (tpOut > 0) {
-      // Fade fully out before the window moves; a faint remainder would visibly jump displays.
-      tpAlpha = 1 - tpOut;
+      tpAlpha = 1 - fadeOut;
     }
     if (tpIn > 0) {
       tpAlpha = Math.min(1, tpIn * 4);
@@ -1309,7 +1312,7 @@ function drawCatFrame(tSec) {
   } else if (tpOut > 0) {
     const ease = easeInCubic(tpOut);
     tpScale = 1 - 0.5 * ease;
-    tpAlpha = 1 - ease;
+    tpAlpha = 1 - fadeOut;
     tpSquashX = 1 + 0.18 * tpOut;
     tpSquashY = 1 - 0.3 * tpOut;
   } else if (tpIn > 0) {
