@@ -44,6 +44,10 @@ let serverSnoozed = false;
 let targetFacing = -1; // -1 = left, +1 = right
 let currentSpeed = 0;
 let lastActiveTimeSec = performance.now() / 1000;
+// When the server animation changed: the teleport phases are timed from this, matching the
+// Rust TELEPORT_OUT_MS / TELEPORT_IN_MS constants.
+let animChangedAtSec = performance.now() / 1000;
+let lastMode = "";
 
 // Pointer interaction state
 let isHovered = false;
@@ -74,9 +78,11 @@ const pose = {
   earRightPerk: 0.0,   // radians offset
   stridePhase: 0.0,    // continuous leg cycle phase (radians)
   tailPhase: 0.0,      // continuous tail wave phase (radians)
+  tpOutT: 0.0,         // 0..1 cross-display departure progress
+  tpInT: 0.0,          // 0..1 cross-display arrival progress
 };
 
-/** @type {Array<{ x: number, y: number, vx: number, vy: number, life: number, maxLife: number, kind: "zzz" | "heart" | "dust" | "spark", label?: string }>} */
+/** @type {Array<{ x: number, y: number, vx: number, vy: number, life: number, maxLife: number, kind: "zzz" | "heart" | "dust" | "spark" | "ring", label?: string }>} */
 const particles = [];
 let nextZzzAtSec = 0;
 let nextHeartAtSec = 0;
@@ -97,15 +103,31 @@ function damp(current, target, lambda, dt) {
   return lerp(current, target, 1 - Math.exp(-lambda * dt));
 }
 
+/** @param {number} t */
+function easeInCubic(t) {
+  return t * t * t;
+}
+
+/** @param {number} t */
+function easeOutBack(t) {
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+}
+
 /** @param {AvatarView} state */
 function renderState(state) {
   // The window is created hidden and shown later by Rust. Do not rely only on the load-time and
   // visibilitychange calls to start the animation driver: a platform that does not deliver a
   // visibility change for that show would leave the always-on cat as a blank canvas.
   syncLoopState();
+  const nowSec = performance.now() / 1000;
   const prevAnim = serverAnim;
   serverAnim = state.animation || "idle";
   serverSnoozed = Boolean(state.snoozed);
+  if (serverAnim !== prevAnim) {
+    animChangedAtSec = nowSec;
+  }
   if (typeof state.facing === "number" && state.facing !== 0) {
     targetFacing = state.facing < 0 ? -1 : 1;
   }
@@ -118,7 +140,7 @@ function renderState(state) {
     serverAnim !== "napping" &&
     serverAnim !== prevAnim
   ) {
-    lastActiveTimeSec = performance.now() / 1000;
+    lastActiveTimeSec = nowSec;
   }
   btn.dataset.anim = serverAnim;
   btn.dataset.snoozed = serverSnoozed ? "true" : "false";
@@ -161,6 +183,9 @@ btn.addEventListener("click", () => {
  * @param {number} tSec
  */
 function resolveEffectiveMode(tSec) {
+  if (serverAnim === "teleport-out" || serverAnim === "teleport-in") {
+    return serverAnim;
+  }
   if (
     serverAnim === "running" ||
     serverAnim === "walking" ||
@@ -201,6 +226,42 @@ function resolveEffectiveMode(tSec) {
 }
 
 /**
+ * One dust/spark ring at the paws. The departure gets a small implosion burst, the arrival a
+ * larger radial spray. Reduced motion keeps the pose change only.
+ * @param {boolean} arriving
+ */
+function spawnTeleportBurst(arriving) {
+  if (reduceMotion) {
+    return;
+  }
+  const cx = 36;
+  const cy = 56;
+  particles.push({
+    x: cx,
+    y: cy,
+    vx: 0,
+    vy: 0,
+    life: 0,
+    maxLife: 0.34,
+    kind: "ring",
+  });
+  const count = arriving ? 14 : 8;
+  for (let i = 0; i < count; i += 1) {
+    const angle = (Math.PI * 2 * i) / count + Math.random() * 0.4;
+    const speed = arriving ? 22 + Math.random() * 20 : 10 + Math.random() * 12;
+    particles.push({
+      x: cx + Math.cos(angle) * 4,
+      y: cy + Math.sin(angle) * 2,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed * 0.6 - (arriving ? 16 : 4),
+      life: 0,
+      maxLife: 0.3 + Math.random() * 0.25,
+      kind: "spark",
+    });
+  }
+}
+
+/**
  * Advances all continuous pose springs and particle systems by `dt` seconds.
  * @param {number} tSec
  * @param {number} dt
@@ -220,16 +281,38 @@ function stepSimulation(tSec, dt) {
   const isCurious = mode === "curious";
   const isNod = mode === "nod";
   const isPetted = mode === "petted";
+  const isTpOut = mode === "teleport-out";
+  const isTpIn = mode === "teleport-in";
+  const isTeleporting = isTpOut || isTpIn;
+  const tpElapsed = Math.max(0, tSec - animChangedAtSec);
+  pose.tpOutT = isTpOut ? Math.min(1, tpElapsed / 0.18) : 0;
+  pose.tpInT = isTpIn ? Math.min(1, tpElapsed / 0.25) : 0;
 
-  // 1. Blend macro posture weights smoothly
-  pose.facing = damp(pose.facing, targetFacing, isLocomoting ? 18 : 10, dt);
-  pose.locoBlend = damp(pose.locoBlend, isLocomoting ? 1.0 : 0.0, 14, dt);
-  pose.runBlend = damp(pose.runBlend, isRunning ? 1.0 : 0.0, 12, dt);
-  pose.napBlend = damp(pose.napBlend, isNapping ? 1.0 : 0.0, 6.5, dt);
-  pose.groomBlend = damp(pose.groomBlend, isGrooming ? 1.0 : 0.0, 8.5, dt);
-  pose.typingBlend = damp(pose.typingBlend, isTyping ? 1.0 : 0.0, 14, dt);
-  pose.alertBlend = damp(pose.alertBlend, isAlert ? 1.0 : 0.0, 16, dt);
-  pose.curiousBlend = damp(pose.curiousBlend, isCurious ? 1.0 : 0.0, 11, dt);
+  // 1. Blend macro posture weights smoothly. A teleport drops the locomotion/idle posture at
+  // once so the shrink/pop reads as one motion instead of a half-sitting slide.
+  pose.facing = damp(
+    pose.facing,
+    targetFacing,
+    isTeleporting ? 24 : isLocomoting ? 18 : 10,
+    dt
+  );
+  if (isTeleporting) {
+    pose.locoBlend = 0;
+    pose.runBlend = 0;
+    pose.napBlend = 0;
+    pose.groomBlend = 0;
+    pose.typingBlend = 0;
+    pose.alertBlend = 0;
+    pose.curiousBlend = 0;
+  } else {
+    pose.locoBlend = damp(pose.locoBlend, isLocomoting ? 1.0 : 0.0, 14, dt);
+    pose.runBlend = damp(pose.runBlend, isRunning ? 1.0 : 0.0, 12, dt);
+    pose.napBlend = damp(pose.napBlend, isNapping ? 1.0 : 0.0, 6.5, dt);
+    pose.groomBlend = damp(pose.groomBlend, isGrooming ? 1.0 : 0.0, 8.5, dt);
+    pose.typingBlend = damp(pose.typingBlend, isTyping ? 1.0 : 0.0, 14, dt);
+    pose.alertBlend = damp(pose.alertBlend, isAlert ? 1.0 : 0.0, 16, dt);
+    pose.curiousBlend = damp(pose.curiousBlend, isCurious ? 1.0 : 0.0, 11, dt);
+  }
 
   // 2. Advance locomotion stride phase proportional to actual ground speed
   const effectiveSpeed = isRunning
@@ -261,7 +344,17 @@ function stepSimulation(tSec, dt) {
   let targetPitch = Math.sin(tSec * 1.6) * 0.08;
   let targetRoll = Math.sin(tSec * 0.9) * 0.05;
 
-  if (isHovered) {
+  if (isTpOut) {
+    // Tuck down and look toward the destination before the poof.
+    targetYaw = targetFacing * 0.12;
+    targetPitch = 0.24;
+    targetRoll = 0;
+  } else if (isTpIn) {
+    // Look up and around after landing.
+    targetYaw = Math.sin(tSec * 9.0) * 0.18;
+    targetPitch = -0.26;
+    targetRoll = 0;
+  } else if (isHovered) {
     targetYaw = pointerX * 0.72;
     targetPitch = pointerY * 0.55;
     targetRoll = pointerX * 0.16;
@@ -319,7 +412,15 @@ function stepSimulation(tSec, dt) {
   let targetEyeHappy = 0.0;
   let targetPupilSize = 1.0;
 
-  if (isNapping) {
+  if (isTpOut) {
+    targetEyeOpen = 0.04;
+    targetEyeHappy = 0.0;
+    targetPupilSize = 0.8;
+  } else if (isTpIn) {
+    targetEyeOpen = 1.24;
+    targetEyeHappy = 0.0;
+    targetPupilSize = 1.2;
+  } else if (isNapping) {
     targetEyeOpen = 0.0;
     targetEyeHappy = 0.25;
   } else if (isGrooming || isPetted || isNod) {
@@ -350,7 +451,15 @@ function stepSimulation(tSec, dt) {
 
   let leftEarTarget = earTwitchSide < 0 ? twitchImpulse : 0;
   let rightEarTarget = earTwitchSide > 0 ? twitchImpulse : 0;
-  if (isRunning) {
+  if (isTpOut) {
+    // Ears flatten into the crouch before the poof.
+    leftEarTarget -= 0.48;
+    rightEarTarget -= 0.48;
+  } else if (isTpIn) {
+    // Ears pop up on arrival.
+    leftEarTarget += 0.24;
+    rightEarTarget += 0.24;
+  } else if (isRunning) {
     // Ears sweep back when running fast
     leftEarTarget -= 0.34;
     rightEarTarget -= 0.34;
@@ -369,6 +478,13 @@ function stepSimulation(tSec, dt) {
   pose.earRightPerk = damp(pose.earRightPerk, rightEarTarget, 18, dt);
 
   // 7. Spawn ambient particles (Zzz when napping, hearts when petted/nodding, dust when running)
+  // A teleport gets one burst at each phase start rather than a per-frame emitter.
+  if (mode !== lastMode) {
+    if (mode === "teleport-out" || mode === "teleport-in") {
+      spawnTeleportBurst(mode === "teleport-in");
+    }
+    lastMode = mode;
+  }
   if (pose.napBlend > 0.65 && tSec >= nextZzzAtSec) {
     nextZzzAtSec = tSec + 1.35;
     particles.push({
@@ -1118,6 +1234,21 @@ function drawParticles() {
       ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
       ctx.fillStyle = "rgba(235, 220, 200, 0.68)";
       ctx.fill();
+    } else if (p.kind === "spark") {
+      const s = 1.6 + progress * 2.4;
+      ctx.translate(p.x, p.y);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = "rgba(255, 214, 130, 0.96)";
+      ctx.fillRect(-s / 2, -s / 2, s, s);
+      ctx.fillStyle = "rgba(255, 250, 235, 0.92)";
+      ctx.fillRect(-s / 5, -s / 5, s / 2.5, s / 2.5);
+    } else if (p.kind === "ring") {
+      const r = 4 + progress * 18;
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y, r, r * 0.38, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(255, 214, 130, 0.9)";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
     }
     ctx.restore();
   }
@@ -1132,6 +1263,50 @@ function drawCatFrame(tSec) {
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, LOGICAL_SIZE, LOGICAL_SIZE);
+
+  // Cross-display teleport: a squash-and-shrink departure and an overshoot pop-in. Reduced
+  // motion keeps a simple fade so the cat never disappears without a cue.
+  const tpOut = pose.tpOutT || 0;
+  const tpIn = pose.tpInT || 0;
+  let tpScale = 1;
+  let tpAlpha = 1;
+  let tpLift = 0;
+  let tpSquashX = 1;
+  let tpSquashY = 1;
+  if (reduceMotion) {
+    if (tpOut > 0) {
+      tpAlpha = 1 - tpOut * 0.85;
+    }
+    if (tpIn > 0) {
+      tpAlpha = Math.min(1, 0.15 + tpIn * 3);
+    }
+  } else if (tpOut > 0) {
+    const ease = easeInCubic(tpOut);
+    tpScale = 1 - 0.5 * ease;
+    tpAlpha = 1 - ease;
+    tpSquashX = 1 + 0.18 * tpOut;
+    tpSquashY = 1 - 0.3 * tpOut;
+  } else if (tpIn > 0) {
+    const ease = easeOutBack(tpIn);
+    tpScale = 0.5 + 0.5 * ease;
+    tpAlpha = Math.min(1, tpIn * 4);
+    const overshoot = Math.sin(tpIn * Math.PI) * 0.08;
+    tpSquashX = 1 + overshoot;
+    tpSquashY = 1 - overshoot;
+    tpLift = Math.sin(tpIn * Math.PI) * 3.5;
+  }
+  if (
+    tpScale !== 1 ||
+    tpAlpha !== 1 ||
+    tpLift !== 0 ||
+    tpSquashX !== 1 ||
+    tpSquashY !== 1
+  ) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, tpAlpha));
+    ctx.translate(36, 60);
+    ctx.scale(tpScale * tpSquashX, tpScale * tpSquashY);
+    ctx.translate(-36, -60 - tpLift);
+  }
 
   // Breathing wave (slower and deeper when napping)
   const breathFreq = lerp(2.7, 1.4, pose.napBlend);

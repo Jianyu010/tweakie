@@ -32,9 +32,9 @@ use tauri::{
 
 use crate::companion::{
     AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE, ChatboxSide,
-    CompanionCoordinator, CompanionStep, HIGHLIGHT, follow_chatbox_side,
-    is_cursor_over_avatar_body, normalize_to_screen_rect, place_chatbox_near_avatar,
-    place_chatbox_on_side,
+    CompanionCoordinator, CompanionStep, HIGHLIGHT, TeleportAction, TeleportDecision, TeleportGate,
+    follow_chatbox_side, is_cursor_over_avatar_body, normalize_to_screen_rect,
+    place_chatbox_near_avatar, place_chatbox_on_side,
 };
 use crate::settings::Settings;
 use serde::Serialize;
@@ -1052,8 +1052,11 @@ fn apply_companion_step(
                 used_physical,
             );
         }
-        let interactive =
-            cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect));
+        // The cat shrinks/fades during the teleport; a transparent window must not keep
+        // capturing clicks over an invisible body.
+        let teleporting = step.avatar_view.animation.starts_with("teleport-");
+        let interactive = !teleporting
+            && cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect));
         let _ = avatar.set_ignore_cursor_events(!interactive);
         if !avatar.is_visible().unwrap_or(false) {
             let _ = avatar.show();
@@ -1435,12 +1438,22 @@ fn start_companion_loop(app: AppHandle) {
         // catches a slow entry that moves less than a pixel per loop sample.
         let mut panel_entry_travel = 0.0;
         let mut last_hover_seen_ms = 0;
+        // Cross-display teleport: the gate debounces focus changes and rate-limits consecutive
+        // teleports. `teleport_target_monitor` is the destination monitor captured at departure,
+        // used if the monitor list changes while the cat is mid-poof.
+        let mut teleport_gate = TeleportGate::default();
+        let mut teleport_target_monitor: Option<MonitorInfo> = None;
 
         loop {
             let gliding = motion.is_gliding();
-            // Poll at 60fps while gliding and ~16Hz (60ms) when stationary so transparent-pixel
-            // click-through hit-testing responds immediately as the cursor approaches the cat.
-            let sleep_ms = if gliding { 16 } else { 60 };
+            let teleporting = {
+                let state = app.state::<App>();
+                lock(&state.companion).is_teleporting()
+            };
+            // Poll at 60fps while gliding or teleporting and ~16Hz (60ms) when stationary so
+            // transparent-pixel click-through hit-testing responds immediately as the cursor
+            // approaches the cat.
+            let sleep_ms = if gliding || teleporting { 16 } else { 60 };
             std::thread::sleep(Duration::from_millis(sleep_ms));
 
             let now = now_ms();
@@ -1463,6 +1476,57 @@ fn start_companion_loop(app: AppHandle) {
             let cursor_monitor = cursor_info
                 .and_then(|(_, idx, _)| idx)
                 .and_then(|i| monitors.get(i).copied());
+            // The teleport state machine runs on the frame loop, not the slower geometry poll:
+            // the departure/arrival windows are short, and the window moves exactly once at Swap.
+            match lock(&state.companion).poll_teleport(now) {
+                TeleportAction::None => {}
+                TeleportAction::Swap { destination, step } => {
+                    let monitor = monitor_holding(&monitors, teleport_target_monitor, destination)
+                        .or(teleport_target_monitor)
+                        .or(last_active_monitor);
+                    apply_companion_step(
+                        &app,
+                        &step,
+                        true,
+                        cursor_logical,
+                        monitor.as_ref(),
+                        last_used_physical,
+                    );
+                    *lock(&state.displayed_avatar) = destination;
+                    *lock(&state.displayed_monitor) = monitor;
+                    frame_monitor = monitor;
+                    frame_pos = Some((destination.x, destination.y));
+                    walk_leg = None;
+                    motion.settle_at((destination.x, destination.y));
+                    current_avatar_rect = destination;
+                    last_target = Some((destination.x, destination.y));
+                    last_active_monitor = monitor;
+                    teleport_target_monitor = None;
+                    last_interactive = Some(false);
+                    last_emitted_view = Some(step.avatar_view);
+                    if lock(&state.companion).is_chatbox_open() {
+                        place_chatbox_with(&app, &monitors);
+                        last_chatbox_avatar = Some(((destination.x, destination.y), monitor));
+                    }
+                }
+                TeleportAction::Complete { step } => {
+                    let monitor = *lock(&state.displayed_monitor);
+                    apply_companion_step(
+                        &app,
+                        &step,
+                        false,
+                        cursor_logical,
+                        monitor.as_ref(),
+                        last_used_physical,
+                    );
+                    current_avatar_rect = step.avatar_rect;
+                    last_interactive = Some(
+                        cursor_logical
+                            .is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect)),
+                    );
+                    last_emitted_view = Some(step.avatar_view);
+                }
+            }
             let pointer_step = pointer_distance(last_panel_pointer, cursor_logical);
             if let Some(point) = cursor_logical {
                 last_panel_pointer = Some(point);
@@ -1617,7 +1681,7 @@ fn start_companion_loop(app: AppHandle) {
                     active_monitor
                 };
 
-                let step = lock(&state.companion).tick(
+                let mut step = lock(&state.companion).tick(
                     now,
                     active_monitor.work_rect,
                     cursor_pt,
@@ -1628,57 +1692,177 @@ fn start_companion_loop(app: AppHandle) {
 
                 current_avatar_rect = step.avatar_rect;
                 let used_physical = cursor_info.is_some_and(|(_, _, phys)| phys);
+                let drawn = *lock(&state.displayed_avatar);
+                // Resolve the monitor the cat is drawn on before replacing `last_active_monitor`
+                // with the destination monitor: the source is what makes this leg cross-display.
+                let source_monitor =
+                    monitor_holding(&monitors, *lock(&state.displayed_monitor), drawn)
+                        .or(frame_monitor)
+                        .or(last_active_monitor);
                 last_active_monitor = Some(active_monitor);
                 last_used_physical = used_physical;
                 let next_target = (step.avatar_rect.x, step.avatar_rect.y);
                 let same_target = last_target
                     .is_some_and(|(x, y)| (x - next_target.0).hypot(y - next_target.1) <= 0.5);
-                let drawn = *lock(&state.displayed_avatar);
-                let initial = motion.set_target(next_target, step.avatar_view.dock);
-                if initial {
-                    let phys = physical_point(&active_monitor, next_target.0, next_target.1);
-                    walk_leg = Some(WalkLeg {
-                        start: phys,
-                        end: phys,
-                        from: next_target,
-                        to: next_target,
-                    });
-                    frame_pos = Some(next_target);
-                } else if !same_target {
-                    // A new leg: interpolate from where the cat is drawn, on the display it is
-                    // drawn on, to the new destination on the active display. Its parameter
-                    // space starts at the controller's own last frame position, so the first
-                    // frame after the retarget projects to `start` rather than outside the leg.
-                    let from_monitor = frame_monitor
-                        .or_else(|| {
-                            monitor_holding(&monitors, *lock(&state.displayed_monitor), drawn)
-                        })
-                        .unwrap_or(active_monitor);
-                    walk_leg = Some(WalkLeg {
-                        start: physical_point(&from_monitor, drawn.x, drawn.y),
-                        end: physical_point(&active_monitor, next_target.0, next_target.1),
-                        from: frame_pos.unwrap_or(next_target),
-                        to: next_target,
-                    });
+                let source_display = source_monitor
+                    .map(|m| m.work_rect)
+                    .unwrap_or_else(|| lock(&state.companion).display());
+                let teleport_active = lock(&state.companion).is_teleporting();
+
+                if teleport_active {
+                    // `tick` returned the departure/arrival pose. The window itself moves only on
+                    // the `Swap` action above, so locomotion must stay settled here.
+                    motion.settle_at((drawn.x, drawn.y));
+                    walk_leg = None;
+                    frame_pos = Some((drawn.x, drawn.y));
+                    last_target = Some(next_target);
+                    apply_companion_step(
+                        &app,
+                        &step,
+                        false,
+                        cursor_logical,
+                        source_monitor.as_ref(),
+                        used_physical,
+                    );
+                    last_interactive = Some(false);
+                    current_avatar_rect = step.avatar_rect;
+                    last_emitted_view = Some(step.avatar_view);
+                } else {
+                    let cross_display = source_monitor
+                        .is_some_and(|source| !same_physical_monitor(&source, &active_monitor));
+                    let teleport_distance =
+                        (next_target.0 - drawn.x).hypot(next_target.1 - drawn.y);
+                    let decision = teleport_gate.update(
+                        now,
+                        cross_display,
+                        teleport_distance,
+                        active_monitor.work_rect,
+                        next_target,
+                    );
+                    match decision {
+                        TeleportDecision::Teleport => {
+                            let destination = ScreenRect {
+                                x: next_target.0,
+                                y: next_target.1,
+                                width: AVATAR_SIZE.0,
+                                height: AVATAR_SIZE.1,
+                            };
+                            let mut teleport_step = lock(&state.companion).begin_teleport(
+                                now,
+                                drawn,
+                                destination,
+                                source_display,
+                                active_monitor.work_rect,
+                            );
+                            teleport_step.raise_chatbox = step.raise_chatbox.take();
+                            teleport_step.dismiss_chatbox = step.dismiss_chatbox;
+                            teleport_gate.mark_teleported(now);
+                            teleport_target_monitor = Some(active_monitor);
+                            motion.settle_at((drawn.x, drawn.y));
+                            walk_leg = None;
+                            frame_pos = Some((drawn.x, drawn.y));
+                            last_target = Some(next_target);
+                            apply_companion_step(
+                                &app,
+                                &teleport_step,
+                                false,
+                                cursor_logical,
+                                source_monitor.as_ref(),
+                                used_physical,
+                            );
+                            // The cat is already shrinking/fading; do not capture clicks there.
+                            last_interactive = Some(false);
+                            current_avatar_rect = teleport_step.avatar_rect;
+                            last_emitted_view = Some(teleport_step.avatar_view);
+                        }
+                        TeleportDecision::Hold => {
+                            let mut held = lock(&state.companion).hold_for_teleport(
+                                now,
+                                drawn,
+                                source_display,
+                            );
+                            held.raise_chatbox = step.raise_chatbox.take();
+                            held.dismiss_chatbox = step.dismiss_chatbox;
+                            motion.settle_at((drawn.x, drawn.y));
+                            walk_leg = None;
+                            frame_pos = Some((drawn.x, drawn.y));
+                            last_target = Some(next_target);
+                            apply_companion_step(
+                                &app,
+                                &held,
+                                false,
+                                cursor_logical,
+                                source_monitor.as_ref(),
+                                used_physical,
+                            );
+                            last_interactive =
+                                Some(cursor_logical.is_some_and(|c| {
+                                    is_cursor_over_avatar_body(c, held.avatar_rect)
+                                }));
+                            current_avatar_rect = held.avatar_rect;
+                            last_emitted_view = Some(held.avatar_view);
+                        }
+                        TeleportDecision::None => {
+                            teleport_target_monitor = None;
+                            let initial = motion.set_target(next_target, step.avatar_view.dock);
+                            if initial {
+                                let phys =
+                                    physical_point(&active_monitor, next_target.0, next_target.1);
+                                walk_leg = Some(WalkLeg {
+                                    start: phys,
+                                    end: phys,
+                                    from: next_target,
+                                    to: next_target,
+                                });
+                                frame_pos = Some(next_target);
+                            } else if !same_target {
+                                // A new leg: interpolate from where the cat is drawn, on the
+                                // display it is drawn on, to the new destination on the active
+                                // display. Its parameter space starts at the controller's own
+                                // last frame position, so the first frame after the retarget
+                                // projects to `start` rather than outside the leg.
+                                let from_monitor = frame_monitor
+                                    .or_else(|| {
+                                        monitor_holding(
+                                            &monitors,
+                                            *lock(&state.displayed_monitor),
+                                            drawn,
+                                        )
+                                    })
+                                    .unwrap_or(active_monitor);
+                                walk_leg = Some(WalkLeg {
+                                    start: physical_point(&from_monitor, drawn.x, drawn.y),
+                                    end: physical_point(
+                                        &active_monitor,
+                                        next_target.0,
+                                        next_target.1,
+                                    ),
+                                    from: frame_pos.unwrap_or(next_target),
+                                    to: next_target,
+                                });
+                            }
+                            last_target = Some(next_target);
+                            apply_companion_step(
+                                &app,
+                                &step,
+                                initial,
+                                cursor_logical,
+                                Some(&active_monitor),
+                                used_physical,
+                            );
+                            if initial {
+                                *lock(&state.displayed_avatar) = step.avatar_rect;
+                                *lock(&state.displayed_monitor) = Some(active_monitor);
+                                frame_monitor = Some(active_monitor);
+                            }
+                            last_interactive =
+                                Some(cursor_logical.is_some_and(|c| {
+                                    is_cursor_over_avatar_body(c, step.avatar_rect)
+                                }));
+                            last_emitted_view = Some(step.avatar_view);
+                        }
+                    }
                 }
-                last_target = Some(next_target);
-                apply_companion_step(
-                    &app,
-                    &step,
-                    initial,
-                    cursor_logical,
-                    Some(&active_monitor),
-                    used_physical,
-                );
-                if initial {
-                    *lock(&state.displayed_avatar) = step.avatar_rect;
-                    *lock(&state.displayed_monitor) = Some(active_monitor);
-                    frame_monitor = Some(active_monitor);
-                }
-                last_interactive = Some(
-                    cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, step.avatar_rect)),
-                );
-                last_emitted_view = Some(step.avatar_view);
             }
 
             if let Some(frame) = motion.step(dt_ms) {
@@ -1779,9 +1963,12 @@ fn start_companion_loop(app: AppHandle) {
                 last_chatbox_avatar = None;
             }
 
-            // Keep transparent corners/borders 100% click-through; only the cat body captures clicks.
-            let interactive =
-                cursor_logical.is_some_and(|c| is_cursor_over_avatar_body(c, current_avatar_rect));
+            // Keep transparent corners/borders 100% click-through; only the cat body captures
+            // clicks. A teleport makes the body temporarily invisible, so it stays click-through.
+            let teleporting_now = lock(&state.companion).is_teleporting();
+            let interactive = !teleporting_now
+                && cursor_logical
+                    .is_some_and(|c| is_cursor_over_avatar_body(c, current_avatar_rect));
             if last_interactive != Some(interactive)
                 && let Ok(avatar) = avatar_window(&app)
             {
