@@ -1005,6 +1005,28 @@ fn logical_point(monitor: &MonitorInfo, px: f64, py: f64) -> (f64, f64) {
     )
 }
 
+/// Physical left/right side of a cross-display destination, used for the pre-teleport look.
+/// Monitor logical rects use per-display scales and can overlap, so comparing logical x can point
+/// the wrong way; zero means vertically stacked (the cat only turns left/right).
+fn teleport_facing_hint(
+    source: Option<&MonitorInfo>,
+    source_pos: (f64, f64),
+    target: &MonitorInfo,
+    target_pos: (f64, f64),
+) -> i8 {
+    let source_x = source
+        .map(|m| physical_point(m, source_pos.0, source_pos.1).0)
+        .unwrap_or(source_pos.0);
+    let target_x = physical_point(target, target_pos.0, target_pos.1).0;
+    if (target_x - source_x).abs() < 1.0 {
+        0
+    } else if target_x < source_x {
+        -1
+    } else {
+        1
+    }
+}
+
 /// Whether two snapshots describe the same physical display.
 fn same_physical_monitor(a: &MonitorInfo, b: &MonitorInfo) -> bool {
     (a.phys_rect.x - b.phys_rect.x).abs() < 1.0
@@ -1746,6 +1768,12 @@ fn start_companion_loop(app: AppHandle) {
                         active_monitor.work_rect,
                         next_target,
                     );
+                    let facing_hint = teleport_facing_hint(
+                        source_monitor.as_ref(),
+                        (drawn.x, drawn.y),
+                        &active_monitor,
+                        next_target,
+                    );
                     match decision {
                         TeleportDecision::Teleport => {
                             let destination = ScreenRect {
@@ -1760,6 +1788,7 @@ fn start_companion_loop(app: AppHandle) {
                                 destination,
                                 source_display,
                                 active_monitor.work_rect,
+                                facing_hint,
                             );
                             teleport_step.raise_chatbox = step.raise_chatbox.take();
                             teleport_step.dismiss_chatbox = step.dismiss_chatbox;
@@ -1787,6 +1816,7 @@ fn start_companion_loop(app: AppHandle) {
                                 now,
                                 drawn,
                                 source_display,
+                                facing_hint,
                             );
                             held.raise_chatbox = step.raise_chatbox.take();
                             held.dismiss_chatbox = step.dismiss_chatbox;

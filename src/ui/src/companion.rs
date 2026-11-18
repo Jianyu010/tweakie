@@ -701,6 +701,9 @@ impl CompanionCoordinator {
 
     /// Starts the two-phase teleport at the drawn spot. The caller is responsible for stopping
     /// the motion controller at `source`; this method freezes the engine and emits `teleport-out`.
+    /// `facing_hint` is the physical left/right direction of the destination (`0` when unknown or
+    /// vertically stacked); monitor logical rects use per-display scales and can overlap, so the
+    /// logical x difference alone need not point at the other display.
     pub fn begin_teleport(
         &mut self,
         now_ms: u64,
@@ -708,15 +711,20 @@ impl CompanionCoordinator {
         destination: ScreenRect,
         source_display: ScreenRect,
         target_display: ScreenRect,
+        facing_hint: i8,
     ) -> CompanionStep {
         self.engine.place_at(source);
         self.last_display = source_display;
         self.idle_since_ms = now_ms;
         self.animation_until_ms = None;
         self.avatar_view.speed = 0;
-        let dx = destination.x - source.x;
-        if dx.abs() > 2.0 {
-            self.avatar_view.facing = if dx < 0.0 { -1 } else { 1 };
+        if facing_hint != 0 {
+            self.avatar_view.facing = facing_hint;
+        } else {
+            let dx = destination.x - source.x;
+            if dx.abs() > 2.0 {
+                self.avatar_view.facing = if dx < 0.0 { -1 } else { 1 };
+            }
         }
         self.avatar_view.animation = "teleport-out".into();
         self.teleport = Some(ActiveTeleport {
@@ -736,10 +744,14 @@ impl CompanionCoordinator {
         now_ms: u64,
         source: ScreenRect,
         source_display: ScreenRect,
+        facing_hint: i8,
     ) -> CompanionStep {
         self.engine.place_at(source);
         self.last_display = source_display;
         self.avatar_view.speed = 0;
+        if facing_hint != 0 {
+            self.avatar_view.facing = facing_hint;
+        }
         if matches!(
             self.avatar_view.animation.as_str(),
             "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
@@ -2308,10 +2320,17 @@ mod tests {
         let target_display = rect(1920.0, 0.0, 1920.0, 1080.0);
         let started = 1_000;
 
-        let step =
-            coord.begin_teleport(started, source, destination, source_display, target_display);
+        let step = coord.begin_teleport(
+            started,
+            source,
+            destination,
+            source_display,
+            target_display,
+            1,
+        );
         assert_eq!(step.avatar_view.animation, "teleport-out");
         assert_eq!(step.avatar_view.speed, 0);
+        assert_eq!(step.avatar_view.facing, 1);
         assert_eq!(coord.avatar_rect(), source);
         assert!(coord.is_teleporting());
 
@@ -2355,6 +2374,29 @@ mod tests {
     }
 
     #[test]
+    fn the_physical_facing_hint_overrides_overlapping_logical_x() {
+        let source = rect(1_400.0, 300.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        // Logically to the left, but the caller says the destination is physically to the right.
+        let destination = rect(1_300.0, 300.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+
+        let mut coord = CompanionCoordinator::new();
+        let step = coord.begin_teleport(
+            1_000,
+            source,
+            destination,
+            rect(0.0, 0.0, 1_440.0, 900.0),
+            rect(1_440.0, 0.0, 1_920.0, 1_080.0),
+            1,
+        );
+        assert_eq!(step.avatar_view.facing, 1);
+
+        // The hold look turns toward the other display too, before the poof starts.
+        let mut coord = CompanionCoordinator::new();
+        let held = coord.hold_for_teleport(1_000, source, rect(0.0, 0.0, 1_440.0, 900.0), 1);
+        assert_eq!(held.avatar_view.facing, 1);
+    }
+
+    #[test]
     fn cancelling_a_teleport_restores_the_idle_pose() {
         let mut coord = CompanionCoordinator::new();
         let source = rect(100.0, 100.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
@@ -2366,6 +2408,7 @@ mod tests {
             destination,
             rect(0.0, 0.0, 1920.0, 1080.0),
             rect(1920.0, 0.0, 1920.0, 1080.0),
+            1,
         );
         coord.cancel_teleport();
         assert!(!coord.is_teleporting());
