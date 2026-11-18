@@ -46,6 +46,20 @@ const GROOM_CYCLE_PERIOD_MS: u64 = 14_000;
 const GROOM_CYCLE_START_MS: u64 = 7_500;
 /// Duration of one fur-cleaning session within the idle cycle.
 const GROOM_DURATION_MS: u64 = 4_200;
+/// Minimum cross-display distance (logical points) that is worth a teleport instead of a run.
+pub const TELEPORT_MIN_DISTANCE: f64 = 280.0;
+/// How long the destination must stay stable before the cat commits to a teleport.
+pub const TELEPORT_FOCUS_STABLE_MS: u64 = 220;
+/// Minimum time between two teleports, so rapid display switching cannot make the cat blink.
+pub const TELEPORT_COOLDOWN_MS: u64 = 2_000;
+/// Departure animation: compress, poof and fade out at the drawn spot.
+pub const TELEPORT_OUT_MS: u64 = 180;
+/// Arrival animation: pop in, settle and show the landing ring.
+pub const TELEPORT_IN_MS: u64 = 250;
+/// A look toward the destination before the poof, also used while waiting for the cooldown.
+pub const TELEPORT_LOOK_MS: u64 = 600;
+/// Brief `curious` beat after arrival before ordinary idle upkeep owns the pose.
+pub const TELEPORT_RECOVERY_MS: u64 = 450;
 
 /// User actions emitted from the `bubble` surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +375,124 @@ struct ActiveHighlightView {
     ttl_ms: u64,
 }
 
+/// The two halves of a cross-display teleport. The window stays on the source display for
+/// `Out`, moves once on the swap, and plays `In` on the destination display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeleportPhase {
+    Out,
+    In,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveTeleport {
+    phase: TeleportPhase,
+    started_ms: u64,
+    destination: ScreenRect,
+    source_display: ScreenRect,
+    target_display: ScreenRect,
+}
+
+impl ActiveTeleport {
+    fn display(&self) -> ScreenRect {
+        match self.phase {
+            TeleportPhase::Out => self.source_display,
+            TeleportPhase::In => self.target_display,
+        }
+    }
+}
+
+/// What the companion loop should do next with an in-flight teleport.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TeleportAction {
+    None,
+    /// The departure animation finished: move the avatar window to `destination`.
+    Swap {
+        destination: ScreenRect,
+        step: CompanionStep,
+    },
+    /// The arrival animation finished: ordinary idle upkeep may own the pose again.
+    Complete {
+        step: CompanionStep,
+    },
+}
+
+/// A pure decision helper for the cross-display teleport: the destination has to stay stable for
+/// a moment, and consecutive teleports are rate-limited. `Hold` means the cat stays at its drawn
+/// spot (showing a look toward the other display) instead of starting a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeleportDecision {
+    None,
+    Hold,
+    Teleport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingTeleport {
+    since_ms: u64,
+    target_display: ScreenRect,
+    target: (f64, f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TeleportGate {
+    pending: Option<PendingTeleport>,
+    last_teleport_ms: Option<u64>,
+}
+
+impl TeleportGate {
+    /// Feeds one locomotion target into the gate. `cross_display` and `target_display` come from
+    /// the UI layer, which knows the physical monitor identity.
+    pub fn update(
+        &mut self,
+        now_ms: u64,
+        cross_display: bool,
+        distance: f64,
+        target_display: ScreenRect,
+        target: (f64, f64),
+    ) -> TeleportDecision {
+        if !cross_display || distance < TELEPORT_MIN_DISTANCE {
+            self.pending = None;
+            return TeleportDecision::None;
+        }
+        let same_pending = self.pending.is_some_and(|pending| {
+            same_display_rect(pending.target_display, target_display)
+                && (pending.target.0 - target.0).hypot(pending.target.1 - target.1) <= 8.0
+        });
+        if !same_pending {
+            self.pending = Some(PendingTeleport {
+                since_ms: now_ms,
+                target_display,
+                target,
+            });
+        }
+        let Some(pending) = self.pending else {
+            return TeleportDecision::Hold;
+        };
+        let stable = now_ms.saturating_sub(pending.since_ms) >= TELEPORT_FOCUS_STABLE_MS;
+        let cooled = self
+            .last_teleport_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= TELEPORT_COOLDOWN_MS);
+        if stable && cooled {
+            TeleportDecision::Teleport
+        } else {
+            TeleportDecision::Hold
+        }
+    }
+
+    /// Records that a teleport actually started, starting the cooldown.
+    pub fn mark_teleported(&mut self, now_ms: u64) {
+        self.last_teleport_ms = Some(now_ms);
+        self.pending = None;
+    }
+}
+
+fn same_display_rect(a: ScreenRect, b: ScreenRect) -> bool {
+    (a.x - b.x).abs() < 1.0
+        && (a.y - b.y).abs() < 1.0
+        && (a.width - b.width).abs() < 1.0
+        && (a.height - b.height).abs() < 1.0
+}
+
 /// Pure Rust state coordinator for the Desktop Companion UI Shell.
 #[derive(Debug, Clone)]
 pub struct CompanionCoordinator {
@@ -390,6 +522,9 @@ pub struct CompanionCoordinator {
     chatbox_side: Option<ChatboxSide>,
     /// Animation that reflects the conversation (e.g. `typing` while the answer is pending).
     chat_activity: Option<String>,
+    /// A cross-display teleport in progress. While it runs, locomotion is frozen and the pose is
+    /// owned by the departure/arrival animation.
+    teleport: Option<ActiveTeleport>,
 }
 
 impl CompanionCoordinator {
@@ -423,6 +558,7 @@ impl CompanionCoordinator {
             chatbox_input_until_ms: None,
             chatbox_side: None,
             chat_activity: None,
+            teleport: None,
         }
     }
 
@@ -440,6 +576,7 @@ impl CompanionCoordinator {
 
     /// Wakes a napping cat and puts its last position back inside `display` if needed.
     pub fn wake(&mut self, display: ScreenRect, now_ms: u64) {
+        self.cancel_teleport();
         self.ensure_on_screen(display);
         self.wake_energy();
         self.idle_since_ms = now_ms;
@@ -480,6 +617,7 @@ impl CompanionCoordinator {
         self.chatbox_open = side.is_some();
         self.chatbox_side = side;
         if self.chatbox_open {
+            self.cancel_teleport();
             self.chatbox_attended = true;
         } else {
             self.chatbox_attended = false;
@@ -552,7 +690,127 @@ impl CompanionCoordinator {
     /// Moves the engine's avatar to `rect` and drops its cached dock/emission targets, so the
     /// frozen chatbox tick uses the position the user can actually see.
     pub fn place_avatar_at(&mut self, rect: ScreenRect) {
+        self.cancel_teleport();
         self.engine.place_at(rect);
+    }
+
+    /// Whether a cross-display teleport owns the pose right now.
+    pub fn is_teleporting(&self) -> bool {
+        self.teleport.is_some()
+    }
+
+    /// Starts the two-phase teleport at the drawn spot. The caller is responsible for stopping
+    /// the motion controller at `source`; this method freezes the engine and emits `teleport-out`.
+    /// `facing_hint` is the physical left/right direction of the destination (`0` when unknown or
+    /// vertically stacked); monitor logical rects use per-display scales and can overlap, so the
+    /// logical x difference alone need not point at the other display.
+    pub fn begin_teleport(
+        &mut self,
+        now_ms: u64,
+        source: ScreenRect,
+        destination: ScreenRect,
+        source_display: ScreenRect,
+        target_display: ScreenRect,
+        facing_hint: i8,
+    ) -> CompanionStep {
+        self.engine.place_at(source);
+        self.last_display = source_display;
+        self.idle_since_ms = now_ms;
+        self.animation_until_ms = None;
+        self.avatar_view.speed = 0;
+        if facing_hint != 0 {
+            self.avatar_view.facing = facing_hint;
+        } else {
+            let dx = destination.x - source.x;
+            if dx.abs() > 2.0 {
+                self.avatar_view.facing = if dx < 0.0 { -1 } else { 1 };
+            }
+        }
+        self.avatar_view.animation = "teleport-out".into();
+        self.teleport = Some(ActiveTeleport {
+            phase: TeleportPhase::Out,
+            started_ms: now_ms,
+            destination,
+            source_display,
+            target_display,
+        });
+        self.teleport_step(now_ms)
+    }
+
+    /// Holds the cat at `source` while the destination settles or the cooldown expires. The cat
+    /// looks toward the other display instead of starting a run that would have to be interrupted.
+    pub fn hold_for_teleport(
+        &mut self,
+        now_ms: u64,
+        source: ScreenRect,
+        source_display: ScreenRect,
+        facing_hint: i8,
+    ) -> CompanionStep {
+        self.engine.place_at(source);
+        self.last_display = source_display;
+        self.avatar_view.speed = 0;
+        if facing_hint != 0 {
+            self.avatar_view.facing = facing_hint;
+        }
+        if matches!(
+            self.avatar_view.animation.as_str(),
+            "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+        ) {
+            self.idle_since_ms = now_ms;
+            self.avatar_view.animation = "curious".into();
+            self.animation_until_ms = Some(now_ms.saturating_add(TELEPORT_LOOK_MS));
+        }
+        self.teleport_step(now_ms)
+    }
+
+    /// Advances the teleport state machine. The caller moves the avatar window on `Swap`.
+    pub fn poll_teleport(&mut self, now_ms: u64) -> TeleportAction {
+        let Some(active) = self.teleport else {
+            return TeleportAction::None;
+        };
+        match active.phase {
+            TeleportPhase::Out if now_ms.saturating_sub(active.started_ms) >= TELEPORT_OUT_MS => {
+                if let Some(active) = self.teleport.as_mut() {
+                    active.phase = TeleportPhase::In;
+                    active.started_ms = now_ms;
+                }
+                self.engine.place_at(active.destination);
+                self.last_display = active.target_display;
+                self.avatar_view.speed = 0;
+                self.avatar_view.animation = "teleport-in".into();
+                TeleportAction::Swap {
+                    destination: active.destination,
+                    step: self.teleport_step(now_ms),
+                }
+            }
+            TeleportPhase::In if now_ms.saturating_sub(active.started_ms) >= TELEPORT_IN_MS => {
+                self.teleport = None;
+                self.idle_since_ms = now_ms;
+                self.animation_until_ms = Some(now_ms.saturating_add(TELEPORT_RECOVERY_MS));
+                self.avatar_view.speed = 0;
+                self.avatar_view.animation = "curious".into();
+                TeleportAction::Complete {
+                    step: self.teleport_step(now_ms),
+                }
+            }
+            _ => TeleportAction::None,
+        }
+    }
+
+    /// Stops a teleport in progress, e.g. when the user opens the chatbox mid-flight.
+    pub fn cancel_teleport(&mut self) {
+        if self.teleport.take().is_some() && self.avatar_view.animation.starts_with("teleport-") {
+            self.avatar_view.animation = "idle".into();
+            self.animation_until_ms = None;
+            self.avatar_view.speed = 0;
+        }
+    }
+
+    fn teleport_step(&self, now_ms: u64) -> CompanionStep {
+        let mut step = self.snapshot(now_ms, None, false);
+        step.avatar_rect = self.engine.avatar();
+        step.avatar_view = self.avatar_view.clone();
+        step
     }
 
     /// A short happy reaction when the user opens the chatbox by clicking the cat.
@@ -607,6 +865,12 @@ impl CompanionCoordinator {
         facing: i8,
         speed: u32,
     ) -> AvatarView {
+        // A teleport owns the pose completely; a settled motion frame must not replace the
+        // departure/arrival animation or its zero speed.
+        if self.teleport.is_some() {
+            self.avatar_view.speed = 0;
+            return self.avatar_view.clone();
+        }
         // The attended-chatbox tick owns the pose: the cat faces the card and shows the
         // conversation animation. A settling motion frame must not overwrite either with a stale
         // walk facing.
@@ -722,6 +986,16 @@ impl CompanionCoordinator {
         tracked_highlight: Option<ScreenRect>,
     ) -> CompanionStep {
         self.last_display = display;
+        // A teleport owns the pose and the position until its arrival animation completes. The
+        // working set and arbiter can wait a few hundred milliseconds; locomotion must not fight
+        // the departure/arrival frames.
+        if let Some(active) = self.teleport {
+            self.last_display = active.display();
+            let mut step = self.snapshot(now_ms, None, false);
+            step.avatar_rect = self.engine.avatar();
+            step.avatar_view = self.avatar_view.clone();
+            return step;
+        }
         if self.idle_since_ms == 0 {
             self.idle_since_ms = now_ms;
         }
@@ -934,7 +1208,9 @@ impl CompanionCoordinator {
             BubbleAction::Snooze => {
                 self.snoozed_until_ms = Some(now_ms.saturating_add(SNOOZE_DURATION_MS));
                 self.avatar_view.snoozed = true;
-                if self.animation_until_ms.is_none() {
+                // A teleport owns the pose until its arrival completes; replacing the departure
+                // or arrival here would make the swap visible.
+                if self.teleport.is_none() && self.animation_until_ms.is_none() {
                     self.avatar_view.animation = "napping".into();
                 }
                 self.highlight = None;
@@ -971,36 +1247,45 @@ impl CompanionCoordinator {
                         self.avatar_view.facing =
                             default_facing_for_dock(m.dock, self.avatar_view.facing);
                     }
-                    let gait = if dist >= RUN_DISTANCE_THRESHOLD {
-                        "running"
-                    } else {
-                        "walking"
-                    };
-                    self.avatar_view.speed = if dist >= RUN_DISTANCE_THRESHOLD {
-                        480
-                    } else {
-                        220
-                    };
-                    // Do not overwrite an explicit higher-priority expression with locomotion, but
-                    // an unattended conversation pose is not one: the cat may have started walking
-                    // while `typing` was still showing. Timed click/scroll reactions keep their
-                    // pulse.
-                    let conversation_pose =
-                        !self.is_chatbox_attended(now_ms) && self.is_conversation_pose();
-                    if conversation_pose
-                        || matches!(
-                            self.avatar_view.animation.as_str(),
-                            "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
-                        )
-                    {
-                        self.avatar_view.animation = gait.into();
-                        self.animation_until_ms = Some(now_ms.saturating_add(MOVE_ANIMATION_MS));
+                    // The departure/arrival animation owns the pose while a teleport runs; the
+                    // engine's target is already on the destination display, but the cat is not
+                    // walking there.
+                    if self.teleport.is_none() {
+                        let gait = if dist >= RUN_DISTANCE_THRESHOLD {
+                            "running"
+                        } else {
+                            "walking"
+                        };
+                        self.avatar_view.speed = if dist >= RUN_DISTANCE_THRESHOLD {
+                            480
+                        } else {
+                            220
+                        };
+                        // Do not overwrite an explicit higher-priority expression with locomotion,
+                        // but an unattended conversation pose is not one: the cat may have started
+                        // walking while `typing` was still showing. Timed click/scroll reactions
+                        // keep their pulse.
+                        let conversation_pose =
+                            !self.is_chatbox_attended(now_ms) && self.is_conversation_pose();
+                        if conversation_pose
+                            || matches!(
+                                self.avatar_view.animation.as_str(),
+                                "idle" | "grooming" | "napping" | "walking" | "running" | "moving"
+                            )
+                        {
+                            self.avatar_view.animation = gait.into();
+                            self.animation_until_ms =
+                                Some(now_ms.saturating_add(MOVE_ANIMATION_MS));
+                        }
                     }
                 }
                 PresentationCommand::AvatarAnimate(a) => {
-                    self.idle_since_ms = now_ms;
-                    self.avatar_view.animation = normalize_animation_name(&a.animation);
-                    self.animation_until_ms = Some(now_ms.saturating_add(a.duration_ms.max(300)));
+                    if self.teleport.is_none() {
+                        self.idle_since_ms = now_ms;
+                        self.avatar_view.animation = normalize_animation_name(&a.animation);
+                        self.animation_until_ms =
+                            Some(now_ms.saturating_add(a.duration_ms.max(300)));
+                    }
                 }
                 PresentationCommand::ShowBubble(b) => {
                     if !self.is_snoozed(now_ms) {
@@ -1957,5 +2242,201 @@ mod tests {
         assert!(!frame.moved);
         assert_eq!(frame.speed, 0);
         assert!(!motion.is_gliding());
+    }
+
+    #[test]
+    fn teleport_gate_requires_a_stable_long_cross_display_target_and_cools_down() {
+        let destination_display = rect(1920.0, 0.0, 1920.0, 1080.0);
+        let target = (3000.0, 500.0);
+        let mut gate = TeleportGate::default();
+
+        // Same-display legs and short cross-display hops keep walking.
+        assert_eq!(
+            gate.update(1_000, false, 500.0, destination_display, target),
+            TeleportDecision::None
+        );
+        assert_eq!(
+            gate.update(1_100, true, 50.0, destination_display, target),
+            TeleportDecision::None
+        );
+
+        // A long cross-display destination is held while it settles, then teleports.
+        assert_eq!(
+            gate.update(1_200, true, 500.0, destination_display, target),
+            TeleportDecision::Hold
+        );
+        assert_eq!(
+            gate.update(1_300, true, 500.0, destination_display, target),
+            TeleportDecision::Hold
+        );
+        assert_eq!(
+            gate.update(1_420, true, 500.0, destination_display, target),
+            TeleportDecision::Teleport
+        );
+
+        // A second teleport is rate-limited even when the destination is already stable.
+        gate.mark_teleported(1_420);
+        assert_eq!(
+            gate.update(1_500, true, 500.0, destination_display, target),
+            TeleportDecision::Hold
+        );
+        assert_eq!(
+            gate.update(1_700, true, 500.0, destination_display, target),
+            TeleportDecision::Hold
+        );
+        assert_eq!(
+            gate.update(3_500, true, 500.0, destination_display, target),
+            TeleportDecision::Teleport
+        );
+
+        // A moving destination restarts the stable window instead of teleporting to a stale spot.
+        let mut moving = TeleportGate::default();
+        assert_eq!(
+            moving.update(1_000, true, 500.0, destination_display, target),
+            TeleportDecision::Hold
+        );
+        assert_eq!(
+            moving.update(1_100, true, 500.0, destination_display, target),
+            TeleportDecision::Hold
+        );
+        assert_eq!(
+            moving.update(1_200, true, 500.0, destination_display, (3500.0, 500.0)),
+            TeleportDecision::Hold
+        );
+        assert_eq!(
+            moving.update(1_300, true, 500.0, destination_display, (3500.0, 500.0)),
+            TeleportDecision::Hold
+        );
+        assert_eq!(
+            moving.update(1_450, true, 500.0, destination_display, (3500.0, 500.0)),
+            TeleportDecision::Teleport
+        );
+    }
+
+    #[test]
+    fn teleport_phases_swap_once_and_finish_in_a_curious_beat() {
+        let mut coord = CompanionCoordinator::new();
+        let source = rect(100.0, 100.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        let destination = rect(2_500.0, 300.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        let source_display = rect(0.0, 0.0, 1920.0, 1080.0);
+        let target_display = rect(1920.0, 0.0, 1920.0, 1080.0);
+        let started = 1_000;
+
+        let step = coord.begin_teleport(
+            started,
+            source,
+            destination,
+            source_display,
+            target_display,
+            1,
+        );
+        assert_eq!(step.avatar_view.animation, "teleport-out");
+        assert_eq!(step.avatar_view.speed, 0);
+        assert_eq!(step.avatar_view.facing, 1);
+        assert_eq!(coord.avatar_rect(), source);
+        assert!(coord.is_teleporting());
+
+        // The slow geometry tick must not move the cat while the departure plays.
+        let ticked = coord.tick(started + 10, target_display, (10.0, 10.0), &[], None, None);
+        assert_eq!(ticked.avatar_view.animation, "teleport-out");
+        assert_eq!(ticked.avatar_rect, source);
+        assert_eq!(
+            coord.sync_live_motion(started + 10, Some("running"), 1, 480),
+            step.avatar_view
+        );
+
+        assert_eq!(
+            coord.poll_teleport(started + TELEPORT_OUT_MS - 1),
+            TeleportAction::None
+        );
+        match coord.poll_teleport(started + TELEPORT_OUT_MS) {
+            TeleportAction::Swap {
+                destination: swapped,
+                step,
+            } => {
+                assert_eq!(swapped, destination);
+                assert_eq!(step.avatar_view.animation, "teleport-in");
+            }
+            other => panic!("expected a swap, got {other:?}"),
+        }
+        assert_eq!(coord.avatar_rect(), destination);
+        assert_eq!(
+            coord.poll_teleport(started + TELEPORT_OUT_MS + TELEPORT_IN_MS - 1),
+            TeleportAction::None
+        );
+        match coord.poll_teleport(started + TELEPORT_OUT_MS + TELEPORT_IN_MS) {
+            TeleportAction::Complete { step } => {
+                assert_eq!(step.avatar_view.animation, "curious");
+                assert_eq!(step.avatar_view.speed, 0);
+            }
+            other => panic!("expected a completion, got {other:?}"),
+        }
+        assert!(!coord.is_teleporting());
+        assert_eq!(coord.avatar_rect(), destination);
+    }
+
+    #[test]
+    fn the_physical_facing_hint_overrides_overlapping_logical_x() {
+        let source = rect(1_400.0, 300.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        // Logically to the left, but the caller says the destination is physically to the right.
+        let destination = rect(1_300.0, 300.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+
+        let mut coord = CompanionCoordinator::new();
+        let step = coord.begin_teleport(
+            1_000,
+            source,
+            destination,
+            rect(0.0, 0.0, 1_440.0, 900.0),
+            rect(1_440.0, 0.0, 1_920.0, 1_080.0),
+            1,
+        );
+        assert_eq!(step.avatar_view.facing, 1);
+
+        // The hold look turns toward the other display too, before the poof starts.
+        let mut coord = CompanionCoordinator::new();
+        let held = coord.hold_for_teleport(1_000, source, rect(0.0, 0.0, 1_440.0, 900.0), 1);
+        assert_eq!(held.avatar_view.facing, 1);
+    }
+
+    #[test]
+    fn snoozing_mid_teleport_does_not_replace_the_pose() {
+        let mut coord = CompanionCoordinator::new();
+        let source = rect(100.0, 100.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        let destination = rect(2_500.0, 300.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        coord.begin_teleport(
+            1_000,
+            source,
+            destination,
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            rect(1920.0, 0.0, 1920.0, 1080.0),
+            1,
+        );
+
+        coord.handle_bubble_action(1_050, BubbleAction::Snooze);
+
+        let view = coord.avatar_view();
+        assert!(view.snoozed);
+        assert_eq!(view.animation, "teleport-out");
+        assert!(coord.is_teleporting());
+    }
+
+    #[test]
+    fn cancelling_a_teleport_restores_the_idle_pose() {
+        let mut coord = CompanionCoordinator::new();
+        let source = rect(100.0, 100.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        let destination = rect(2_500.0, 300.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+
+        coord.begin_teleport(
+            1_000,
+            source,
+            destination,
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            rect(1920.0, 0.0, 1920.0, 1080.0),
+            1,
+        );
+        coord.cancel_teleport();
+        assert!(!coord.is_teleporting());
+        assert_eq!(coord.avatar_view().animation, "idle");
+        assert_eq!(coord.avatar_rect(), source);
     }
 }

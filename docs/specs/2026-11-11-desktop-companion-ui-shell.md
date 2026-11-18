@@ -324,3 +324,24 @@ cat's card: the follow and attendance rules in §4.4 are unchanged.
   card, placeholder text uses the same readable muted token, focus-visible outlines are explicit,
   and reduced motion disables the entry/spinner animation. `aria-live` announces only start,
   finish and failure, not streamed tokens.
+
+### 4.6 Cross-display teleport (#295)
+
+A locomotion leg that crosses physical displays and is long enough is replaced by a two-phase
+teleport instead of a multi-second run. Same-display moves still walk or run normally.
+
+- **Trigger:** the target must be on another physical display, at least 280 logical points away,
+  stable for 220 ms, and outside a 2 s cooldown. While the gate is holding, the cat stays at its
+  drawn spot and shows a short `curious` look toward the other display instead of starting a run
+  that would have to be interrupted. A target that moves restarts the stable window.
+- **Departure and arrival:** `teleport-out` plays at the drawn spot (180 ms), the avatar window
+  moves once using the per-monitor physical mapping, `teleport-in` plays on the destination
+  (250 ms), and a 450 ms `curious` recovery follows. The body is click-through while it is
+  invisible. `prefers-reduced-motion` turns the scale/hop/particle sequence into a short fade.
+- **State ownership:** the companion coordinator owns the phase and the pose; the avatar motion
+  controller is settled at the source and at the destination. `displayed_avatar`,
+  `displayed_monitor`, the frame monitor and the walk leg are updated atomically at the swap.
+  An attended chatbox already freezes the cat, so it cannot teleport; an open but unattended card
+  follows the swap in this version.
+- **Boundary:** UI-mechanical presentation only. It never enters `AttentionWorkingSet`,
+  `ContextPacket`, history or model context, and it changes no capture or privacy behavior.
