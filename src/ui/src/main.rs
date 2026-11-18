@@ -1478,7 +1478,10 @@ fn start_companion_loop(app: AppHandle) {
                 .and_then(|i| monitors.get(i).copied());
             // The teleport state machine runs on the frame loop, not the slower geometry poll:
             // the departure/arrival windows are short, and the window moves exactly once at Swap.
-            match lock(&state.companion).poll_teleport(now) {
+            // Bind the action before matching: a temporary guard in a `match` scrutinee would
+            // stay held through every arm, and the arms below lock the companion again.
+            let teleport_action = lock(&state.companion).poll_teleport(now);
+            match teleport_action {
                 TeleportAction::None => {}
                 TeleportAction::Swap { destination, step } => {
                     let monitor = monitor_holding(&monitors, teleport_target_monitor, destination)
@@ -1504,7 +1507,11 @@ fn start_companion_loop(app: AppHandle) {
                     teleport_target_monitor = None;
                     last_interactive = Some(false);
                     last_emitted_view = Some(step.avatar_view);
-                    if lock(&state.companion).is_chatbox_open() {
+                    // Read the flag before entering the block: a temporary guard in an `if`
+                    // condition lives until the end of the statement, and `place_chatbox_with`
+                    // locks the companion again, so `if lock(..).is_..` would self-deadlock.
+                    let chatbox_open_now = lock(&state.companion).is_chatbox_open();
+                    if chatbox_open_now {
                         place_chatbox_with(&app, &monitors);
                         last_chatbox_avatar = Some(((destination.x, destination.y), monitor));
                     }
