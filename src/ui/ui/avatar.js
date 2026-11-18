@@ -245,13 +245,17 @@ function spawnTeleportBurst(arriving) {
   }
   const cx = 36;
   const cy = 56;
+  // The departure burst must be dead before Rust moves the window at TELEPORT_OUT_MS (180 ms):
+  // the webview handles the swap event asynchronously, so anything still alive would paint at
+  // the destination for a frame or two. The arrival burst plays at the destination and can
+  // breathe.
   particles.push({
     x: cx,
     y: cy,
     vx: 0,
     vy: 0,
     life: 0,
-    maxLife: 0.34,
+    maxLife: arriving ? 0.34 : 0.14,
     kind: "ring",
   });
   const count = arriving ? 14 : 8;
@@ -264,7 +268,7 @@ function spawnTeleportBurst(arriving) {
       vx: Math.cos(angle) * speed,
       vy: Math.sin(angle) * speed * 0.6 - (arriving ? 16 : 4),
       life: 0,
-      maxLife: 0.3 + Math.random() * 0.25,
+      maxLife: arriving ? 0.3 + Math.random() * 0.25 : 0.1 + Math.random() * 0.06,
       kind: "spark",
     });
   }
