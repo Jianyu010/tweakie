@@ -1208,7 +1208,9 @@ impl CompanionCoordinator {
             BubbleAction::Snooze => {
                 self.snoozed_until_ms = Some(now_ms.saturating_add(SNOOZE_DURATION_MS));
                 self.avatar_view.snoozed = true;
-                if self.animation_until_ms.is_none() {
+                // A teleport owns the pose until its arrival completes; replacing the departure
+                // or arrival here would make the swap visible.
+                if self.teleport.is_none() && self.animation_until_ms.is_none() {
                     self.avatar_view.animation = "napping".into();
                 }
                 self.highlight = None;
@@ -2394,6 +2396,28 @@ mod tests {
         let mut coord = CompanionCoordinator::new();
         let held = coord.hold_for_teleport(1_000, source, rect(0.0, 0.0, 1_440.0, 900.0), 1);
         assert_eq!(held.avatar_view.facing, 1);
+    }
+
+    #[test]
+    fn snoozing_mid_teleport_does_not_replace_the_pose() {
+        let mut coord = CompanionCoordinator::new();
+        let source = rect(100.0, 100.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        let destination = rect(2_500.0, 300.0, AVATAR_SIZE.0, AVATAR_SIZE.1);
+        coord.begin_teleport(
+            1_000,
+            source,
+            destination,
+            rect(0.0, 0.0, 1920.0, 1080.0),
+            rect(1920.0, 0.0, 1920.0, 1080.0),
+            1,
+        );
+
+        coord.handle_bubble_action(1_050, BubbleAction::Snooze);
+
+        let view = coord.avatar_view();
+        assert!(view.snoozed);
+        assert_eq!(view.animation, "teleport-out");
+        assert!(coord.is_teleporting());
     }
 
     #[test]
