@@ -286,7 +286,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             let mut session = lock(&state.session);
             let live = match item {
                 Ok(output) => session.apply(run, output),
-                Err(e) => session.fail(run, e.to_string()),
+                Err(e) => {
+                    // The request reached the provider, so the failure is a call the ledger
+                    // counts; non-provider failures (no provider, stopped hunt) never get here.
+                    session.charge_provider_error(run);
+                    session.fail(run, e.to_string())
+                }
             };
             drop(session);
             log_smoke(&state);

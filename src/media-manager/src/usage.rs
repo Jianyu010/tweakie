@@ -78,22 +78,27 @@ impl UsageStore {
     /// Adds one partial bucket to its `(hour, mode)` row. A failed write is reported; the
     /// caller's in-memory ledger remains authoritative for this run.
     pub fn add(&mut self, bucket: &UsageBucket) -> Vec<Issue> {
-        let mut issues = Vec::new();
         match self
             .db
             .with_writable_connection(|conn| usage_repo::add(conn, bucket))
         {
             Ok(()) => {
                 // Only a checkpoint that actually ran may replace an outstanding warning.
-                if let Some(checkpoint) = self.db.checkpoint_if_due() {
-                    self.record_checkpoint(checkpoint.clone());
-                    issues.extend(checkpoint);
+                // `record_checkpoint` stores the note itself, so it must not also be added to
+                // `self.issues` a second time below.
+                match self.db.checkpoint_if_due() {
+                    Some(checkpoint) => {
+                        self.record_checkpoint(checkpoint.clone());
+                        checkpoint
+                    }
+                    None => Vec::new(),
                 }
             }
-            Err(issue) => issues.push(issue),
+            Err(issue) => {
+                self.issues.push(issue.clone());
+                vec![issue]
+            }
         }
-        self.issues.extend(issues.iter().cloned());
-        issues
     }
 
     /// Removes buckets whose hour starts before `before_hour`.

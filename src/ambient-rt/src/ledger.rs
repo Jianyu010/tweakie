@@ -38,6 +38,9 @@ pub struct Ledger {
     recent: VecDeque<UsageRecord>,
     detail_keep: usize,
     retain_hours: u64,
+    /// The hour last pruned, so the once-per-hour check is not repeated on every call with a
+    /// DELETE that would remove nothing.
+    last_prune_hour: Option<u64>,
     issues: Vec<Issue>,
 }
 
@@ -57,6 +60,7 @@ impl Ledger {
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
             retain_hours: DEFAULT_RETAIN_HOURS,
+            last_prune_hour: None,
             issues: Vec::new(),
             store: Some(store),
         };
@@ -75,6 +79,7 @@ impl Ledger {
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
             retain_hours: DEFAULT_RETAIN_HOURS,
+            last_prune_hour: None,
             issues: Vec::new(),
         }
     }
@@ -199,7 +204,13 @@ impl Ledger {
     }
 
     fn prune_to(&mut self, now: SystemTime) -> Vec<Issue> {
-        let cutoff = hour_start(now).saturating_sub(self.retain_hours);
+        let hour = hour_start(now);
+        if self.last_prune_hour == Some(hour) {
+            return Vec::new();
+        }
+        self.last_prune_hour = Some(hour);
+        // `hour` is in seconds, so the retention window must be converted from hours too.
+        let cutoff = hour.saturating_sub(self.retain_hours.saturating_mul(SECONDS_PER_HOUR));
         if cutoff == 0 {
             return Vec::new();
         }
@@ -301,7 +312,8 @@ mod tests {
         assert_eq!(hour_start(at(7_200 + 1)), 7_200);
     }
 
-    /// The ledger prunes old hours on every charge, so tests charge inside the current hour.
+    /// The ledger prunes old hours on open and when the hour advances, so tests charge inside
+    /// the current hour.
     fn current_hour() -> u64 {
         hour_start(SystemTime::now())
     }
@@ -430,6 +442,45 @@ mod tests {
 
         assert_eq!(ledger.bucket(hour, UsageMode::Dialogue).calls, 0);
         assert_eq!(ledger.bucket(hour + 3_600, UsageMode::Dialogue).calls, 1);
+    }
+
+    #[test]
+    fn retention_keeps_thirty_days_and_drops_older_hours() {
+        let hour = current_hour();
+        let twenty_days = 20 * 24 * SECONDS_PER_HOUR;
+        let forty_days = 40 * 24 * SECONDS_PER_HOUR;
+        let path = unique_temp_dir("ledger-retention").join("usage.sqlite3");
+        {
+            let mut store = UsageStore::open(&path);
+            store.add(&UsageBucket {
+                hour: hour - twenty_days,
+                mode: UsageMode::Dialogue,
+                calls: 1,
+                ..UsageBucket::default()
+            });
+            store.add(&UsageBucket {
+                hour: hour - forty_days,
+                mode: UsageMode::Dialogue,
+                calls: 1,
+                ..UsageBucket::default()
+            });
+        }
+
+        // Opening prunes with the 30-day window. Treating `retain_hours` as seconds would drop
+        // the 20-day row too (the regression this test pins).
+        let (ledger, issues) = Ledger::open(&path);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            ledger.bucket(hour - twenty_days, UsageMode::Dialogue).calls,
+            1,
+            "an hour inside the 30-day window survives a restart"
+        );
+        assert_eq!(
+            ledger.bucket(hour - forty_days, UsageMode::Dialogue).calls,
+            0,
+            "an hour older than the window is pruned"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]

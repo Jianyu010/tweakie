@@ -50,6 +50,9 @@ hourly totals, which is exactly what the budget needs.
   searchable content.
 - `cached_tokens` is present but stays zero until providers report cache reads; `images` and
   `body_chars` are filled from the assembled request, and never carry the text itself.
+- A provider stream error charges one `Error` record with zero tokens: `AgentOutput` reports
+  usage only on success, so spend before a failed stream is unknown while the failure is counted.
+  Non-provider failures (no provider configured, a stopped hunt, a revoked policy) charge nothing.
 - Proactive mode does not exist yet; this ADR fixes the accounting surface so it can charge the
   same ledger later.
 - The ADR stays `Proposed` until a maintainer accepts it. The implementation follows the owner's

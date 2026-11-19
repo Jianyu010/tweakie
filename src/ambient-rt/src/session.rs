@@ -49,6 +49,9 @@ pub struct Session {
     /// What the next request sends: images and visible-text characters. Counts only, set by the
     /// app when it has the assembled request.
     usage_facts: (u64, u64),
+    /// Whether this run already charged a usage output. A provider error after one is not a
+    /// second call, and must not double-count the run.
+    usage_charged: bool,
 }
 
 impl Default for Session {
@@ -120,6 +123,7 @@ impl Session {
             run_started: None,
             usage_model: None,
             usage_facts: (0, 0),
+            usage_charged: false,
         }
     }
 
@@ -282,6 +286,7 @@ impl Session {
         self.busy = true;
         self.run_started = Some(Instant::now());
         self.usage_facts = (0, 0);
+        self.usage_charged = false;
         Some(self.run)
     }
 
@@ -325,6 +330,7 @@ impl Session {
                 let latency_ms = self.run_started.take().map_or(0, |started| {
                     started.elapsed().as_millis().min(u64::MAX as u128) as u64
                 });
+                self.usage_charged = true;
                 self.ledger.charge(UsageRecord {
                     at: SystemTime::now(),
                     mode: UsageMode::Dialogue,
@@ -340,6 +346,34 @@ impl Session {
                 });
             }
         }
+        true
+    }
+
+    /// Charges a model call that ended in a provider error. Counts one error and no tokens:
+    /// the provider did not report usage, so any spend before the failure is unknown. Returns
+    /// whether a record was added; a run that already reported usage, or is no longer live, is
+    /// not charged again.
+    pub fn charge_provider_error(&mut self, run: u64) -> bool {
+        if run != self.run || !self.busy || self.usage_charged {
+            return false;
+        }
+        self.usage_charged = true;
+        let latency_ms = self.run_started.take().map_or(0, |started| {
+            started.elapsed().as_millis().min(u64::MAX as u128) as u64
+        });
+        self.ledger.charge(UsageRecord {
+            at: SystemTime::now(),
+            mode: UsageMode::Dialogue,
+            trigger: UsageTrigger::Hotkey,
+            model: self.usage_model.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            images: self.usage_facts.0,
+            body_chars: self.usage_facts.1,
+            outcome: UsageOutcome::Error,
+            latency_ms,
+        });
         true
     }
 
@@ -871,6 +905,42 @@ mod tests {
 
         let record = s.ledger().last().unwrap();
         assert_eq!(record.outcome, UsageOutcome::Silent);
+        assert_eq!(s.snapshot(Vec::new()).usage.unwrap().hour_calls, 1);
+    }
+
+    #[test]
+    fn a_provider_error_charges_one_error_record_without_tokens() {
+        let mut s = session();
+        s.set_usage_model("test-model");
+        let run = s.begin("q").unwrap();
+        s.set_usage_facts(2, 50);
+
+        assert!(s.charge_provider_error(run));
+        let record = s.ledger().last().unwrap();
+        assert_eq!(record.outcome, UsageOutcome::Error);
+        assert_eq!((record.input_tokens, record.output_tokens), (0, 0));
+        assert_eq!(record.model.as_deref(), Some("test-model"));
+        assert_eq!(record.images, 2);
+        assert_eq!(record.body_chars, 50);
+
+        let usage = s.snapshot(Vec::new()).usage.unwrap();
+        assert_eq!(usage.hour_calls, 1);
+        assert_eq!(usage.hour_tokens, 0);
+        assert!(s.fail(run, "boom".into()));
+    }
+
+    #[test]
+    fn a_provider_error_after_usage_is_not_counted_twice() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        s.apply(
+            run,
+            AgentOutput::Usage {
+                input_tokens: 10,
+                output_tokens: 2,
+            },
+        );
+        assert!(!s.charge_provider_error(run));
         assert_eq!(s.snapshot(Vec::new()).usage.unwrap().hour_calls, 1);
     }
 
