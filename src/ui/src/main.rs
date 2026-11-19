@@ -490,28 +490,32 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
         lock(&state.hunt_notes).take();
         lock(&state.hunt_trace).take();
         // Capture before any Tweakie UI appears, so we see what the user saw. The Probe's entry
-        // takes the recent-activity snapshot (a copy of memory) before it reads the driver. Keep
-        // a copy outside the blocking call: if the driver panics, the clip still has the
-        // attention facts to attach to the empty fallback packet.
-        let clip = state
-            .recorder
-            .is_recording()
-            .then(|| state.recorder.snapshot(ATTENTION_WINDOW));
-        let snapshot = clip.clone();
+        // takes the recent-activity snapshot (a copy of memory) before it reads the driver. The
+        // clip is not cloned: on a capture panic, re-take it for the fallback instead, so the
+        // normal path copies no frame.
+        let recorder = Arc::clone(&state.recorder);
         let driver = state.driver.clone();
-        let context = match tauri::async_runtime::spawn_blocking(move || {
-            probe::api::capture_scene(&*driver, || snapshot)
+        let (context, clip) = match tauri::async_runtime::spawn_blocking(move || {
+            probe::api::capture_scene(&*driver, || {
+                recorder
+                    .is_recording()
+                    .then(|| recorder.snapshot(ATTENTION_WINDOW))
+            })
         })
         .await
         {
-            Ok((context, _)) => context,
+            Ok(pair) => pair,
             Err(error) => {
                 eprintln!("tweakie: capture panicked: {error}");
+                let clip = state
+                    .recorder
+                    .is_recording()
+                    .then(|| state.recorder.snapshot(ATTENTION_WINDOW));
                 let mut context = contracts::ContextPacket::default();
                 if let Some(clip) = &clip {
                     probe::api::attach_attention(&mut context, clip);
                 }
-                context
+                (context, clip)
             }
         };
         commands::abort_task(&state);
