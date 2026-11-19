@@ -1,5 +1,7 @@
 // @ts-check
 // "Connect your agent", model endpoint, permission checklist and shortcut. Port of SettingsView.swift.
+// The window has four pages (Model, Access, Activity, Shortcut) sharing one document: the rail only
+// toggles which page is shown, so every control keeps working while it is off screen.
 
 /** @type {any} */
 const TAURI = /** @type {any} */ (window).__TAURI__;
@@ -22,9 +24,12 @@ const { listen } = TAURI.event;
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
+/** @param {string} page */
+const $nav = (page) => /** @type {HTMLElement} */ (document.querySelector(`.nav-item[data-page="${page}"]`));
 const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
 const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
+const appFilter = /** @type {HTMLInputElement} */ ($("app-filter"));
 /** @type {AllowedApp[]} */
 let allowedApps = [];
 /** @type {string[]} */
@@ -42,10 +47,56 @@ const testButton = /** @type {HTMLButtonElement} */ ($("connection-test"));
 /** @type {boolean} */
 let keySaved = false;
 
-/** @param {string} id @param {string} text @param {"muted" | "ok" | "warn" | "error"} kind */
+/* ---- Pages ---------------------------------------------------------------- */
+
+/** @type {string} */
+let currentPage = "model";
+
+/** @param {string} page @param {boolean} [focusTitle] */
+function showPage(page, focusTitle = false) {
+  // A page whose rail item is hidden (no recorder, so no Activity) is not reachable.
+  const target = $nav(page);
+  if (!target || target.hidden) page = "model";
+  currentPage = page;
+  for (const nav of document.querySelectorAll(".nav-item")) {
+    const active = /** @type {HTMLElement} */ (nav).dataset.page === page;
+    if (active) nav.setAttribute("aria-current", "page");
+    else nav.removeAttribute("aria-current");
+  }
+  for (const section of document.querySelectorAll(".page")) {
+    /** @type {HTMLElement} */ (section).hidden = section.id !== `page-${page}`;
+  }
+  if (focusTitle) {
+    const title = /** @type {HTMLElement | null} */ (
+      document.querySelector(`#page-${page} h1`)
+    );
+    title?.focus();
+  }
+}
+
+for (const nav of document.querySelectorAll(".nav-item")) {
+  /** @type {HTMLElement} */ (nav).addEventListener("click", () => {
+    showPage(/** @type {HTMLElement} */ (nav).dataset.page ?? "model", true);
+  });
+}
+
+/** @param {string} page @param {boolean} show */
+function flagPage(page, show) {
+  const nav = $nav(page);
+  if (!nav) return;
+  const flag = /** @type {HTMLElement | null} */ (nav.querySelector(".nav-flag"));
+  if (flag) flag.hidden = !show;
+  // The dot is decorative; carry the same state in the rail item's accessible name.
+  const name = nav.title || page;
+  nav.setAttribute("aria-label", show ? `${name}, needs attention` : name);
+}
+
+/* ---- Status --------------------------------------------------------------- */
+
+/** @param {string} id @param {string} text @param {"muted" | "ok" | "warn" | "error"} [kind] */
 function showStatus(id, text, kind = "muted") {
   const element = $(id);
-  element.className = `small ${kind}`;
+  element.className = kind === "muted" ? "status" : `status ${kind}`;
   element.textContent = text;
 }
 
@@ -58,6 +109,8 @@ function fill(select, choices, value) {
 function isApiAgent(agent) {
   return agent === "anthropic-api" || agent === "openai-compatible" || agent === "claude-code-api-key";
 }
+
+/* ---- Model ---------------------------------------------------------------- */
 
 /** @param {SettingsState} s */
 function fillModelFields(s) {
@@ -72,14 +125,14 @@ function fillModelFields(s) {
   baseUrl.placeholder = openai ? "https://api.example.com/v1" : "https://api.anthropic.com";
   modelInput.placeholder = openai ? "e.g. deepseek-chat" : claudeCode ? "Claude Code's default" : "claude-opus-5-5";
   $("base-url-hint").textContent = openai
-    ? "The API root, usually ending in /v1. Leave blank for https://api.openai.com/v1. Use https:// unless the endpoint is on this machine."
+    ? "The API root, usually ending in /v1. Blank uses https://api.openai.com/v1. Use https:// unless the endpoint is on this machine."
     : claudeCode
-      ? "Claude Code's ANTHROPIC_BASE_URL. Leave blank for https://api.anthropic.com. A gateway gets the key as a bearer token (ANTHROPIC_AUTH_TOKEN)."
-      : "Leave blank for https://api.anthropic.com. Use https:// unless the endpoint is on this machine.";
+      ? "Claude Code's ANTHROPIC_BASE_URL. Blank uses https://api.anthropic.com."
+      : "Blank uses https://api.anthropic.com. Use https:// unless the endpoint is on this machine.";
   apiKey.placeholder = openai ? "API key (optional for local endpoints)" : claudeCode ? "API key or auth token" : "Anthropic API key";
   $("api-key-hint").textContent = claudeCode
-    ? "Saved in the OS credential store, never in settings, and passed only to the Claude Code CLI that Tweakie starts."
-    : `Saved in the OS credential store, never in settings. ${openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} is used only when no key is saved here.`;
+    ? "Kept in the OS credential store, passed only to the Claude Code CLI that Tweakie starts."
+    : `Kept in the OS credential store. ${openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} is used only when no key is saved here.`;
 }
 
 /** @param {SettingsState} s */
@@ -93,28 +146,28 @@ function renderSecretStatus(s) {
       "warn",
     );
   } else if (s.apiKeySaved) {
-    showStatus("api-status", "A key is saved in secure storage. The field stays empty for safety.", "muted");
+    showStatus("api-status", "A key is saved in secure storage. The field stays empty for safety.", "ok");
   } else if (s.keyFromEnv) {
     const name = s.agent === "openai-compatible" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN";
     showStatus("api-status", `Using ${name} from the environment. Save a key here to stop depending on the shell.`, "muted");
   } else if (s.agent === "openai-compatible") {
     showStatus("api-status", "No key saved (fine for a local endpoint).", "muted");
   } else {
-    showStatus("api-status", "No key saved — enter one below and click Save key.", "warn");
+    showStatus("api-status", "No key saved yet.", "warn");
   }
 }
 
 /** @param {SettingsState} s */
 function providerNote(s) {
-  if (s.provider) return `✓ Ready: ${s.provider}`;
+  if (s.provider) return `Ready: ${s.provider}`;
   if (s.agent === "claude-code") return "Claude Code is not available.";
   if (s.agent === "claude-code-api-key") {
     return s.apiKeySaved
       ? "Claude Code CLI not found. Install it from claude.com/claude-code."
-      : "Enter the API key above and click Save key.";
+      : "Enter the API key, then click Save key.";
   }
   if (s.agent === "anthropic-api" && !s.apiKeySaved && !s.keyFromEnv) {
-    return "Anthropic API needs an API key. Enter it above and click Save key.";
+    return "Anthropic API needs an API key. Enter it below and click Save key.";
   }
   if (!s.baseUrl) return "Enter the base URL and click Save model.";
   if (!s.model) return "Enter the model id and click Save model.";
@@ -136,7 +189,9 @@ async function refresh() {
   const mac = s.platform === "macOS";
   $("record-mac").hidden = !mac;
   $("record-prompt").hidden = !(mac && s.recordActivity);
-  $("recent-activity").hidden = !s.recordSupported;
+  // Without a recorder there is nothing to remember, so the Activity page is not offered.
+  $nav("activity").hidden = !s.recordSupported;
+  if (!s.recordSupported && currentPage === "activity") showPage("model");
   $("claude-code").hidden = s.agent !== "claude-code";
   $("api").hidden = !isApiAgent(s.agent);
   keySaved = s.apiKeySaved;
@@ -146,14 +201,39 @@ async function refresh() {
   }
 
   const provider = $("provider");
-  provider.className = s.provider ? "small ok" : "small warn";
+  provider.className = s.provider ? "callout ok" : "callout warn";
   provider.textContent = providerNote(s);
+  // The rail flags the pages that still need a decision; settled pages stay bare.
+  flagPage("model", !s.provider);
 
   const note = $("hotkey-note");
   note.hidden = !s.hotkeyNote;
   note.textContent = s.hotkeyNote ? `${s.hotkeyNote}. Use the tray menu, or pick a different shortcut.` : "";
+  flagPage("shortcut", !!s.hotkeyNote);
 
   renderPermissions(s);
+  renderAccessPill(s);
+}
+
+/* ---- Access --------------------------------------------------------------- */
+
+/** @param {SettingsState} s */
+function renderAccessPill(s) {
+  const pill = $("access-pill");
+  const total = s.permissions.length;
+  const granted = s.permissions.filter((p) => p.granted === true).length;
+  const missing = total - granted;
+  if (total === 0) {
+    pill.className = "pill";
+    pill.textContent = "No permissions reported";
+  } else if (missing === 0) {
+    pill.className = "pill ok";
+    pill.textContent = "All granted";
+  } else {
+    pill.className = "pill warn";
+    pill.textContent = `${granted} of ${total} granted`;
+  }
+  flagPage("access", missing > 0);
 }
 
 /** @param {SettingsState} s */
@@ -161,19 +241,22 @@ function renderPermissions(s) {
   const list = $("permissions");
   if (s.permissions.length === 0) {
     list.replaceChildren(Object.assign(document.createElement("div"), {
-      className: "small muted",
+      className: "row status",
       textContent: `The ${s.platform} driver doesn't report permissions yet.`,
     }));
     return;
   }
   list.replaceChildren(...s.permissions.map((p) => {
     const row = document.createElement("div");
-    row.className = "row perm";
+    row.className = "row";
     const mark = p.granted === true ? "✓" : p.granted === false ? "!" : "?";
-    const icon = Object.assign(document.createElement("span"), { textContent: mark, className: p.granted ? "ok" : "warn" });
-    row.append(icon, Object.assign(document.createElement("span"), { className: "name", textContent: p.label }));
+    const icon = Object.assign(document.createElement("span"), {
+      textContent: mark,
+      className: p.granted ? "mark ok" : "mark warn",
+    });
+    row.append(icon, Object.assign(document.createElement("span"), { className: "row-text", textContent: p.label }));
     if (p.granted !== true) {
-      const grant = Object.assign(document.createElement("button"), { textContent: "Grant…" });
+      const grant = Object.assign(document.createElement("button"), { textContent: "Grant…", className: "btn" });
       grant.onclick = () => invoke("request_permission", { id: p.id }).catch(alert);
       row.append(grant);
     }
@@ -201,44 +284,66 @@ function appAccessRows() {
     a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 }
 
+/** @param {AppAccessRow} app */
+function appStatus(app) {
+  return app.running
+    ? app.windows == null ? "" : `${app.windows} window${app.windows === 1 ? "" : "s"}`
+    : runningAppsKnown ? "Not running" : "Running status unavailable";
+}
+
 function renderAllowedApps() {
   const allowed = new Set(allowedApps.map((app) => appKey(app.id)));
   const stale = new Set(staleApps.map(appKey));
-  const rows = appAccessRows();
+  const all = appAccessRows();
+  // No apps to sift: hide the filter and drop a stale needle. It cannot be cleared while the
+  // row is hidden, and it would silently hide apps that appear on the next Refresh.
+  const filterRow = $("app-filter-row");
+  filterRow.hidden = all.length === 0;
+  if (filterRow.hidden) appFilter.value = "";
+  const needle = appFilter.value.trim().toLowerCase();
+  const filtering = needle !== "";
+  const rows = filtering
+    ? all.filter((app) => app.label.toLowerCase().includes(needle) || app.id.toLowerCase().includes(needle))
+    : all;
   const list = $("allowed-apps");
+  const count = $("app-count");
   /** @type {HTMLButtonElement} */ ($("app-refresh")).disabled = savingAllowedApps;
+  count.textContent = filtering
+    ? `${rows.length} of ${all.length}`
+    : all.length === 1 ? "1 app" : `${all.length} apps`;
   if (rows.length === 0) {
     list.replaceChildren(Object.assign(document.createElement("div"), {
-      className: "small muted",
-      textContent: "No running apps to show. Open an app, then click Refresh apps.",
+      className: "row status",
+      textContent: all.length === 0
+        ? "No running apps to show. Open an app, then click Refresh."
+        : `No app matches “${appFilter.value.trim()}”.`,
     }));
     return;
   }
   list.replaceChildren(...rows.map((app) => {
-    const row = document.createElement("div");
+    const row = document.createElement("label");
     row.className = "row";
-    const text = document.createElement("div");
-    text.className = "app-access-entry";
+    const text = document.createElement("span");
+    text.className = "row-text";
     text.append(Object.assign(document.createElement("span"), {
-      className: "name",
+      className: "row-title",
       textContent: app.label,
     }));
-    const status = app.running
-      ? app.windows == null ? "" : `${app.windows} window${app.windows === 1 ? "" : "s"}`
-      : runningAppsKnown ? "Not running" : "Running status unavailable";
-    if (status) {
-      text.append(Object.assign(document.createElement("span"), { className: "small muted", textContent: status }));
-    }
-    text.append(Object.assign(document.createElement("span"), { className: "small muted", textContent: app.id }));
+    const status = appStatus(app);
+    const detail = [status, app.id].filter(Boolean).join(" · ");
+    text.append(Object.assign(document.createElement("span"), {
+      className: "row-desc",
+      textContent: detail,
+    }));
     if (stale.has(appKey(app.id))) {
       text.append(Object.assign(document.createElement("span"), {
-        className: "small warn",
+        className: "status warn",
         textContent: "This path no longer exists. Turn access off, then enable the app's new path if it reappears.",
       }));
     }
     const toggle = document.createElement("input");
     toggle.type = "checkbox";
-    toggle.className = "app-switch";
+    toggle.className = "switch";
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-label", `Allow Tweakie to look at ${app.label}`);
     toggle.checked = allowed.has(appKey(app.id));
@@ -251,7 +356,7 @@ function renderAllowedApps() {
 
 async function loadRunningApps() {
   const note = $("allowed-app-note");
-  note.className = "small muted";
+  note.className = "status";
   note.textContent = "Loading running apps…";
   try {
     runningApps = await invoke("running_apps");
@@ -260,7 +365,7 @@ async function loadRunningApps() {
   } catch (e) {
     runningApps = [];
     runningAppsKnown = false;
-    note.className = "small warn";
+    note.className = "status warn";
     note.textContent = `Could not list running apps: ${e}. Saved permissions are unchanged.`;
   }
   renderAllowedApps();
@@ -274,7 +379,7 @@ async function saveAppAccess(app, allow) {
   allowedApps = allow ? [...kept, { id: app.id, label: app.label }] : kept;
   savingAllowedApps = true;
   const note = $("allowed-app-note");
-  note.className = "small muted";
+  note.className = "status";
   note.textContent = "";
   renderAllowedApps();
   try {
@@ -284,7 +389,7 @@ async function saveAppAccess(app, allow) {
     staleApps = saved.staleApps;
   } catch (e) {
     allowedApps = previous;
-    note.className = "small warn";
+    note.className = "status warn";
     note.textContent = String(e);
   } finally {
     savingAllowedApps = false;
@@ -296,6 +401,8 @@ async function checkClaudeCode() {
   $("cc-status").textContent = "Checking…";
   $("cc-status").textContent = await invoke("claude_code_status");
 }
+
+/* ---- Wiring --------------------------------------------------------------- */
 
 agentSelect.onchange = async () => {
   apiKey.value = "";
@@ -390,11 +497,23 @@ for (const input of [baseUrl, modelInput]) {
   });
 }
 
+appFilter.addEventListener("input", () => renderAllowedApps());
+appFilter.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && appFilter.value) {
+    e.preventDefault();
+    appFilter.value = "";
+    renderAllowedApps();
+  }
+});
+
 $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
 // The tray toggles recording too; keep the switch in step with it.
 listen("recording-changed", () => refresh());
 
+// A window opened for one flow (the macOS recording notice) arrives as settings.html#activity;
+// an unknown id falls back to Model inside showPage.
+showPage(location.hash.replace(/^#/, "") || "model");
 refresh().then(() => {
   if (agentSelect.value === "claude-code") checkClaudeCode();
   loadRunningApps();
