@@ -334,6 +334,12 @@ impl Session {
                 input_tokens,
                 output_tokens,
             } => {
+                // A provider that reports usage more than once for one stream is counted once:
+                // the first report is the call, and a later cumulative or duplicate report must
+                // not add its tokens again.
+                if self.usage_charged {
+                    return true;
+                }
                 let outcome = if self.answer.trim().is_empty() {
                     UsageOutcome::Silent
                 } else {
@@ -946,6 +952,26 @@ mod tests {
             "a failed call is not shown as a free call"
         );
         assert!(s.fail(run, "boom".into()));
+    }
+
+    #[test]
+    fn a_repeated_usage_output_is_counted_once() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        for (input, output) in [(100, 10), (100, 12)] {
+            s.apply(
+                run,
+                AgentOutput::Usage {
+                    input_tokens: input,
+                    output_tokens: output,
+                },
+            );
+        }
+
+        assert_eq!(s.ledger().recent().len(), 1);
+        let usage = s.snapshot(Vec::new()).usage.unwrap();
+        assert_eq!(usage.hour_calls, 1);
+        assert_eq!(usage.hour_tokens, 110, "the first report is the call");
     }
 
     #[test]

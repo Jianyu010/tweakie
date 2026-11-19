@@ -53,6 +53,10 @@ hourly totals, which is exactly what the budget needs.
 - A provider stream error charges one `Error` record with zero tokens: `AgentOutput` reports
   usage only on success, so spend before a failed stream is unknown while the failure is counted.
   Non-provider failures (no provider configured, a stopped hunt, a revoked policy) charge nothing.
+- **Known S0 gap:** a call cancelled or superseded after the request reached the provider but
+  before any usage output is not counted, because an aborted stream has no token report. S1's
+  budget enforcement must close this (for example, charge a conservative estimate when the
+  request is sent) instead of assuming the ledger is complete.
 - Proactive mode does not exist yet; this ADR fixes the accounting surface so it can charge the
   same ledger later.
 - The ADR stays `Proposed` until a maintainer accepts it. The implementation follows the owner's

@@ -16,9 +16,6 @@ use crate::database::{Database, Schema, usage_repo};
 pub struct UsageStore {
     db: Database,
     path: PathBuf,
-    /// What opening, reading, writing, pruning or clearing reported; kept so callers can
-    /// surface it. A failed write never loses the in-memory ledger the caller already updated.
-    issues: Vec<Issue>,
 }
 
 impl UsageStore {
@@ -32,11 +29,7 @@ impl UsageStore {
     pub fn open_with_issues(path: impl Into<PathBuf>) -> (Self, Vec<Issue>) {
         let path = path.into();
         let (db, issues) = Database::open(path.clone(), Schema::Usage);
-        let store = Self {
-            db,
-            path,
-            issues: Vec::new(),
-        };
+        let store = Self { db, path };
         (store, issues)
     }
 
@@ -48,11 +41,6 @@ impl UsageStore {
     /// Where the SQLite store lives.
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    /// What opening, reading, writing, pruning or clearing reported.
-    pub fn issues(&self) -> &[Issue] {
-        &self.issues
     }
 
     /// Every stored bucket, oldest first, plus notes about rows this build skipped.
@@ -75,29 +63,15 @@ impl UsageStore {
         }
     }
 
-    /// Adds one partial bucket to its `(hour, mode)` row. A failed write is reported; the
-    /// caller's in-memory ledger remains authoritative for this run.
+    /// Adds one partial bucket to its `(hour, mode)` row. A failed write is returned for the
+    /// caller to surface; the caller's in-memory ledger remains authoritative for this run.
     pub fn add(&mut self, bucket: &UsageBucket) -> Vec<Issue> {
         match self
             .db
             .with_writable_connection(|conn| usage_repo::add(conn, bucket))
         {
-            Ok(()) => {
-                // Only a checkpoint that actually ran may replace an outstanding warning.
-                // `record_checkpoint` stores the note itself, so it must not also be added to
-                // `self.issues` a second time below.
-                match self.db.checkpoint_if_due() {
-                    Some(checkpoint) => {
-                        self.record_checkpoint(checkpoint.clone());
-                        checkpoint
-                    }
-                    None => Vec::new(),
-                }
-            }
-            Err(issue) => {
-                self.issues.push(issue.clone());
-                vec![issue]
-            }
+            Ok(()) => self.db.checkpoint_if_due().unwrap_or_default(),
+            Err(issue) => vec![issue],
         }
     }
 
@@ -108,42 +82,21 @@ impl UsageStore {
             .with_writable_connection(|conn| usage_repo::prune(conn, before_hour))
         {
             Ok(_) => Vec::new(),
-            Err(issue) => {
-                self.issues.push(issue.clone());
-                vec![issue]
-            }
+            Err(issue) => vec![issue],
         }
     }
 
     /// Removes every stored hour and vacuums so the counts do not linger in free pages.
     pub fn clear(&mut self) -> Vec<Issue> {
-        let mut issues = Vec::new();
         match self.db.with_writable_connection(usage_repo::clear) {
-            Ok(_) => {
-                let vacuum = self.db.vacuum();
-                if vacuum.is_empty() {
-                    self.record_checkpoint(Vec::new());
-                }
-                issues.extend(vacuum);
-            }
-            Err(issue) => issues.push(issue),
+            Ok(_) => self.db.vacuum(),
+            Err(issue) => vec![issue],
         }
-        self.issues.extend(issues.iter().cloned());
-        issues
     }
 
     /// Runs a passive WAL checkpoint for a caller's periodic tick.
     pub fn checkpoint(&mut self) -> Vec<Issue> {
-        let issues = self.db.checkpoint_passive();
-        self.record_checkpoint(issues.clone());
-        issues
-    }
-
-    /// Replaces the previous checkpoint note instead of accumulating one per write or tick.
-    fn record_checkpoint(&mut self, issues: Vec<Issue>) {
-        self.issues
-            .retain(|issue| !issue.message.contains("passive WAL checkpoint"));
-        self.issues.extend(issues);
+        self.db.checkpoint_passive()
     }
 }
 
