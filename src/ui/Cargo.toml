@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 driver.workspace = true
+probe.workspace = true
 protocols.workspace = true
 model-call.workspace = true
 contracts.workspace = true

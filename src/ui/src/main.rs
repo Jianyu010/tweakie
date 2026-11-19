@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
     AnalysisResult, Cancel, InteractionKind, Ledger, PanelState, PostTail, Session, Tails,
-    WindowFrame, attach_attention, system_proxy,
+    WindowFrame, system_proxy,
 };
 use contracts::{AttentionTail, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
@@ -489,20 +489,49 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
         state.cancel_tails();
         lock(&state.hunt_notes).take();
         lock(&state.hunt_trace).take();
-        // Capture before any Tweakie UI appears, so we see what the user saw. The recent-activity
-        // snapshot is a copy of memory, taken first.
-        let clip = state
-            .recorder
-            .is_recording()
-            .then(|| state.recorder.snapshot(ATTENTION_WINDOW));
+        // Capture before any Tweakie UI appears, so we see what the user saw. The Probe's entry
+        // takes the recent-activity snapshot (a copy of memory) before it reads the driver. The
+        // clip is not cloned: on a capture panic, re-take it for the fallback instead, so the
+        // normal path copies no frame.
+        let recorder = Arc::clone(&state.recorder);
         let driver = state.driver.clone();
-        let mut context =
-            tauri::async_runtime::spawn_blocking(move || protocols::api::capture_context(&*driver))
+        let (context, clip) = match tauri::async_runtime::spawn_blocking(move || {
+            probe::api::capture_scene(&*driver, || {
+                recorder
+                    .is_recording()
+                    .then(|| recorder.snapshot(ATTENTION_WINDOW))
+            })
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("tweakie: capture panicked: {error}");
+                // Re-take the snapshot off the async thread, and let a second panic land in
+                // this JoinError too: the fallback then leaves an empty packet instead of
+                // taking the app down.
+                let recorder = Arc::clone(&state.recorder);
+                match tauri::async_runtime::spawn_blocking(move || {
+                    recorder
+                        .is_recording()
+                        .then(|| recorder.snapshot(ATTENTION_WINDOW))
+                })
                 .await
-                .unwrap_or_default();
-        if let Some(clip) = &clip {
-            attach_attention(&mut context, clip);
-        }
+                {
+                    Ok(clip) => {
+                        let mut context = contracts::ContextPacket::default();
+                        if let Some(clip) = &clip {
+                            probe::api::attach_attention(&mut context, clip);
+                        }
+                        (context, clip)
+                    }
+                    Err(error) => {
+                        eprintln!("tweakie: the fallback snapshot panicked too: {error}");
+                        (contracts::ContextPacket::default(), None)
+                    }
+                }
+            }
+        };
         commands::abort_task(&state);
         // A new ask starts a new conversation: the previous one's handles expire with its cache
         // (#4, slice E), so a stale handle can never reach this ask's evidence.

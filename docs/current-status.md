@@ -23,6 +23,13 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
   `ReaderReport::content()` exposes the bounded window without parsing the rendered block; and
   `common::tokens` is the single text-token basis for the probe assembler and the runtime context
   engine. Nothing calls the new seams yet, so behavior is unchanged.
+- **One capture order, owned by the Probe (#305)**: `probe::api::capture_scene` runs the
+  caller's `Recorder::snapshot`, then `protocols::capture_context`, then `attach_attention`,
+  and returns the packet and the clip (`capture_scene_traced` reports each step for crash
+  evidence, #149). `ui`, `usecase` and `probe-cli` call it instead of keeping their own copy of
+  the sequence, and `attach_attention` now lives beside the `attention` heuristic in
+  `probe::attention_packet`. Capture still precedes any Tweakie UI and the snapshot still
+  precedes the driver read; behavior is unchanged.
 - **Default-deny capture policy**: `CapturePolicy` by stable app ID across macOS and Windows drivers,
   `Recorder`, `Session`, and `ConversationStore`, with prompt-injection sanitization in `model-call`
   (#164, #177, #187).

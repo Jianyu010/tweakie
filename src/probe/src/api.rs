@@ -13,6 +13,7 @@ pub use crate::attention_extractor::{
     Candidate, ExtractorEvent, VideoAction, extract as extract_candidates,
     from_clip as extractor_events,
 };
+pub use crate::attention_packet::attach_attention;
 pub use crate::connector::{
     COMPLETED_CAP, Connector, Decision, HighCost, InFlight, MAX_SCREENSHOT_AGE_MINS,
     MAX_VIDEO_DURATION_SECS, mint_observation_id,
@@ -23,6 +24,7 @@ pub use crate::ports::{
     ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
 };
 pub use crate::readers::{ReaderExtraction, ReaderToolPort, capture_readers, capture_readers_from};
+pub use crate::sensing::{capture_scene, capture_scene_traced};
 pub use crate::server::{
     MAX_MEDIA_CHUNK_BYTES, ProbeDaemon, ProbeService, read_frame, write_frame,
 };

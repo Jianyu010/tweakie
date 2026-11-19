@@ -1,7 +1,6 @@
 //! The facade: everything other crates may use from `ambient-rt`. `start(trigger)`,
 //! `events()`, `confirm(ticket)` and `cancel()` (#50) replace it as the runtime grows.
 
-pub use crate::attention::attach_attention;
 pub use crate::behavior_engine::{BehaviorEngine, GeometrySnapshot, GeometrySource, WindowFrame};
 pub use crate::core::{Core, CoreDecision, CoreOutcome};
 pub use crate::diff::DiffBaseline;

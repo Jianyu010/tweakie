@@ -3,12 +3,15 @@
 //! reads — a short timeline of the last focus switches, clicks and scrolls, and the screens of
 //! the picked visits, each labelled with its window. That is the case a single screenshot
 //! misses: the user looked at several windows, then asked.
+//!
+//! This lives beside the heuristic it consumes (#305): the Probe produces the packet's attention
+//! facts, and the runtime only carries the completed packet.
 
 use std::time::{Duration, SystemTime};
 
+use crate::attention::{Visit, visits};
 use common::one_line;
 use contracts::{AttentionClip, AttentionEvent, AttentionEventKind, ContextPacket, EarlierFrame};
-use probe::api::{self, Visit};
 
 /// How far back the timeline reaches.
 const TIMELINE: Duration = Duration::from_secs(120);
@@ -203,7 +206,7 @@ fn ago(now: SystemTime, at: SystemTime) -> String {
 /// The screens of the window visits the hunter's attention picked, oldest first, each labelled
 /// with its window, how long it was on screen and where focus went next.
 fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) -> Vec<EarlierFrame> {
-    api::visits(clip)
+    visits(clip)
         .iter()
         .map(|visit| EarlierFrame {
             // The screen's own time, not the ask's: a visit can end seconds before the hotkey.
