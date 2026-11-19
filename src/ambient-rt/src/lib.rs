@@ -5,7 +5,6 @@
 
 pub mod api;
 
-mod attention;
 mod behavior_engine;
 mod budget;
 mod core;

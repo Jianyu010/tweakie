@@ -1,19 +1,19 @@
 //! Running one attempt of a case (spec §6.2): fixtures copied to a temp directory, apps opened and
 //! brought forward through a [`Host`], the Recorder running through the OS driver, and at `ask`
-//! exactly what the hotkey does (`snapshot` → `capture_context` → `attach_attention`), then the
+//! exactly what the hotkey does (`capture_scene`: snapshot → capture → attach), then the
 //! agent and the judge. No keystrokes, no tray UI.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ambient_rt::api::{HuntInput, Lane, attach_attention, hunt};
+use ambient_rt::api::{HuntInput, Lane, hunt};
 use common::Cancel;
 use contracts::{AttentionClip, ContextBundle, ContextPacket};
 use driver::{OsDriver, PauseReason};
 use media_manager::api::EvidenceCache;
 use model_call::api::{AgentOutput, AgentProvider, AskRequest};
-use probe::api::EvidenceCachePort;
+use probe::api::{EvidenceCachePort, capture_scene};
 use recorder::api::Recorder;
 
 use crate::expect;
@@ -346,11 +346,9 @@ fn steps(
             Step::Wait(seconds) => host.pump(Duration::from_secs_f64(*seconds).min(left)),
             Step::Ask(_) => {
                 let started = Instant::now();
-                let clip = recorder.map(|r| r.snapshot(ATTENTION_WINDOW));
-                let mut packet = protocols::api::capture_context(driver.as_ref());
-                if let Some(clip) = &clip {
-                    attach_attention(&mut packet, clip);
-                }
+                let (packet, clip) = capture_scene(driver.as_ref(), || {
+                    recorder.map(|recorder| recorder.snapshot(ATTENTION_WINDOW))
+                });
                 let metrics = Metrics {
                     capture_seconds: Some(started.elapsed().as_secs_f64()),
                     earlier_screens: Some(packet.earlier_frames.len()),

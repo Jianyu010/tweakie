@@ -177,13 +177,9 @@ fn main() -> ExitCode {
     // Each step is printed before it runs: a native crash cannot become a capture note, so the
     // last line names the driver call that died (#149).
     eprintln!("probe: capturing the context packet");
-    let mut packet = protocols::api::capture_context_traced(driver.as_ref(), &mut |step| {
+    let (packet, _) = probe::api::capture_scene_traced(driver.as_ref(), || clip, &mut |step| {
         eprintln!("capture: {step}");
     });
-    if let Some(clip) = &clip {
-        eprintln!("probe: attaching the clip to the packet");
-        ambient_rt::api::attach_attention(&mut packet, clip);
-    }
     // The packet's captures are done. Printed before the stop, so a crash after a lock screen
     // says whether it died in the stop or in a capture step (#149).
     if let Some(recorder) = &recorder {
