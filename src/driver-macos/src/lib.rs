@@ -11,10 +11,13 @@
 mod ax;
 mod browser;
 mod hotkey;
+mod idle;
 mod input;
 mod keychain;
 mod proxy;
 mod screen;
+
+use std::time::Duration;
 
 use driver::{
     CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback,
@@ -177,6 +180,10 @@ impl OsDriver for MacDriver {
 
     fn cursor(&self) -> Result<CursorPosition> {
         screen::cursor()
+    }
+
+    fn idle_time(&self) -> Result<Option<Duration>> {
+        idle::idle_time()
     }
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {

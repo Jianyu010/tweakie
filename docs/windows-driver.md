@@ -11,7 +11,7 @@ implementing one trait, `OsDriver`, in `src/driver-windows` (issue #5).
 | `src/driver` | The `OsDriver` trait, its types and the behavior contract (crate docs) | Everyone; trait changes need both platforms |
 | `src/contracts` | `ContextPacket` (port of v0) and the other boundary types | Shared |
 | `src/protocols` | `capture_context` (the `sensors` module): turns driver calls into a `ContextPacket` | Shared |
-| `src/driver-windows` | `WindowsDriver`: the full ask-flow capture (focused app, cursor, selection, browser URL, screenshot), Credential Manager secrets, the global hotkey and the Recorder's input watch/lock pause | Windows devs |
+| `src/driver-windows` | `WindowsDriver`: the full ask-flow capture (focused app, cursor, selection, browser URL, screenshot), session idle time, Credential Manager secrets, the global hotkey and the Recorder's input watch/lock pause | Windows devs |
 | `src/driver-macos` | `MacDriver`: the v0 port (AX, AppleScript, ScreenCaptureKit, Keychain, hotkey) | macOS devs |
 | `src/probe-cli` | CLI that captures through the current driver and prints the result | Shared |
 
@@ -62,6 +62,11 @@ to start from.
      section below.
    - `displays`: **done** — `EnumDisplayMonitors` returns every attached `HMONITOR`; the Recorder
      captures the display under the cursor at 2 fps and the others at one frame every 2 s (#103).
+   - `idle_time`: **done** (#301) — `GetLastInputInfo` for the last keyboard/mouse input in this
+     session. Its `dwTime` is the 32-bit `GetTickCount` tick, so it is subtracted with wrapping
+     from the low 32 bits of `GetTickCount64`; the result stays correct past the 49.7-day tick
+     wrap. No permission is needed and no input is injected. A failed call is an `Os` error
+     rather than a made-up idle time.
    - `selected_text`: **done** — UI Automation `GetFocusedElement` -> `TextPattern`/`TextPattern2`
      -> `GetSelection` -> a bounded `GetText`, capped at 16 KiB. The caller names the app that was
      checked and the driver drops the element unless it belongs to that app, so a focus change

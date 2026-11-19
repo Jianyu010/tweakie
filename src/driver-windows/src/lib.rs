@@ -18,6 +18,7 @@
 mod browser;
 mod credential;
 mod hotkey;
+mod idle;
 mod input;
 mod pause;
 mod process;
@@ -27,6 +28,7 @@ mod screenshot;
 mod uia;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use driver::{
     CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey,
@@ -134,6 +136,10 @@ impl OsDriver for WindowsDriver {
 
     fn cursor(&self) -> Result<CursorPosition> {
         screen::cursor()
+    }
+
+    fn idle_time(&self) -> Result<Option<Duration>> {
+        idle::idle_time()
     }
 
     fn screenshot(&self, request: &ScreenshotRequest) -> Result<Screenshot> {

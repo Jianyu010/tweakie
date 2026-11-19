@@ -432,6 +432,15 @@ impl ReaderReport {
         self
     }
 
+    /// The bounded inline window exactly as `render` appends it after its separator.
+    ///
+    /// This is the window, not the full document: `content_window` already applied the reader's
+    /// cap, `content.chars`/`content.included_chars` describe the original and the kept part, and
+    /// a caller that needs only the body does not have to split the rendered metadata block.
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
     /// Render the stable metadata block and bounded content window.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -743,6 +752,15 @@ mod tests {
             ReaderKind::from_tool_name("screen_text_reader"),
             Some(ReaderKind::ScreenText)
         );
+    }
+
+    #[test]
+    fn content_is_the_window_render_appends() {
+        let report = report();
+        let text = report.render();
+        let (_, rendered) = text.split_once("---\n").unwrap();
+        assert_eq!(report.content(), rendered);
+        assert_eq!(report.content(), "page three text");
     }
 
     #[test]
