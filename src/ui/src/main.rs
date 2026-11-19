@@ -507,15 +507,29 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
             Ok(pair) => pair,
             Err(error) => {
                 eprintln!("tweakie: capture panicked: {error}");
-                let clip = state
-                    .recorder
-                    .is_recording()
-                    .then(|| state.recorder.snapshot(ATTENTION_WINDOW));
-                let mut context = contracts::ContextPacket::default();
-                if let Some(clip) = &clip {
-                    probe::api::attach_attention(&mut context, clip);
+                // Re-take the snapshot off the async thread, and let a second panic land in
+                // this JoinError too: the fallback then leaves an empty packet instead of
+                // taking the app down.
+                let recorder = Arc::clone(&state.recorder);
+                match tauri::async_runtime::spawn_blocking(move || {
+                    recorder
+                        .is_recording()
+                        .then(|| recorder.snapshot(ATTENTION_WINDOW))
+                })
+                .await
+                {
+                    Ok(clip) => {
+                        let mut context = contracts::ContextPacket::default();
+                        if let Some(clip) = &clip {
+                            probe::api::attach_attention(&mut context, clip);
+                        }
+                        (context, clip)
+                    }
+                    Err(error) => {
+                        eprintln!("tweakie: the fallback snapshot panicked too: {error}");
+                        (contracts::ContextPacket::default(), None)
+                    }
                 }
-                (context, clip)
             }
         };
         commands::abort_task(&state);
