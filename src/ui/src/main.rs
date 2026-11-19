@@ -490,18 +490,30 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
         lock(&state.hunt_notes).take();
         lock(&state.hunt_trace).take();
         // Capture before any Tweakie UI appears, so we see what the user saw. The Probe's entry
-        // takes the recent-activity snapshot (a copy of memory) before it reads the driver.
-        let recorder = Arc::clone(&state.recorder);
+        // takes the recent-activity snapshot (a copy of memory) before it reads the driver. Keep
+        // a copy outside the blocking call: if the driver panics, the clip still has the
+        // attention facts to attach to the empty fallback packet.
+        let clip = state
+            .recorder
+            .is_recording()
+            .then(|| state.recorder.snapshot(ATTENTION_WINDOW));
+        let snapshot = clip.clone();
         let driver = state.driver.clone();
-        let (context, clip) = tauri::async_runtime::spawn_blocking(move || {
-            probe::api::capture_scene(&*driver, || {
-                recorder
-                    .is_recording()
-                    .then(|| recorder.snapshot(ATTENTION_WINDOW))
-            })
+        let context = match tauri::async_runtime::spawn_blocking(move || {
+            probe::api::capture_scene(&*driver, || snapshot)
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok((context, _)) => context,
+            Err(error) => {
+                eprintln!("tweakie: capture panicked: {error}");
+                let mut context = contracts::ContextPacket::default();
+                if let Some(clip) = &clip {
+                    probe::api::attach_attention(&mut context, clip);
+                }
+                context
+            }
+        };
         commands::abort_task(&state);
         // A new ask starts a new conversation: the previous one's handles expire with its cache
         // (#4, slice E), so a stale handle can never reach this ask's evidence.

@@ -29,6 +29,7 @@ pub fn capture_scene_traced(
     snapshot: impl FnOnce() -> Option<AttentionClip>,
     trace: &mut dyn FnMut(&'static str),
 ) -> (ContextPacket, Option<AttentionClip>) {
+    trace("snapshot");
     let clip = snapshot();
     let mut packet = protocols::api::capture_context_traced(driver, trace);
     if let Some(clip) = &clip {
@@ -170,6 +171,28 @@ mod tests {
             ["snapshot", "capture"],
             "the clip is a copy of memory taken before the driver reads"
         );
+        assert!(returned.is_some());
+    }
+
+    #[test]
+    fn the_traced_entry_reports_the_snapshot_step_first() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeDriver::new(order.clone());
+        let mut steps = Vec::new();
+        let (_, returned) = capture_scene_traced(
+            &driver,
+            || {
+                order.lock().unwrap().push("snapshot");
+                Some(clip())
+            },
+            &mut |step| steps.push(step),
+        );
+        assert_eq!(
+            steps.first().copied(),
+            Some("snapshot"),
+            "a crash inside the snapshot names that step, not the one before it (#149): {steps:?}"
+        );
+        assert!(steps.contains(&"attach_attention"), "{steps:?}");
         assert!(returned.is_some());
     }
 
