@@ -20,6 +20,7 @@ pub(crate) mod artifacts_repo;
 pub(crate) mod history_repo;
 pub(crate) mod metadata_repo;
 mod schema;
+pub(crate) mod usage_repo;
 
 pub(crate) use schema::Schema;
 

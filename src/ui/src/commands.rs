@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use ambient_rt::api::{AnalysisResult, Cancel, HuntInput, Lane, PanelState, fallback, hunt};
-use contracts::{Issue, IssueKind, OutputGrade};
+use contracts::{ContextBundle, EvidenceContent, Issue, IssueKind, OutputGrade};
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
@@ -263,6 +263,13 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             }
             return;
         };
+        // The usage record names the provider and counts what was sent, never the text itself.
+        let (images, body_chars) = usage_facts(&request.bundle);
+        {
+            let mut session = lock(&state.session);
+            session.set_usage_model(provider.display_name());
+            session.set_usage_facts(images, body_chars);
+        }
         // Publishing a policy change and starting the provider are serialized with Settings. If
         // revocation landed while tails or the request were being prepared, this clone is stale.
         let send = lock(&state.policy_change);
@@ -451,6 +458,28 @@ pub fn chatbox_activity(state: State<'_, App>) {
 #[tauri::command]
 pub fn open_settings_window(app: AppHandle) {
     crate::open_settings(&app);
+}
+
+/// What a request sends, for the usage ledger: image count and visible-text characters. The
+/// text itself is never passed on (ADR-0009).
+fn usage_facts(bundle: &ContextBundle) -> (u64, u64) {
+    let mut images = 0;
+    let mut body_chars = 0;
+    for item in &bundle.evidence {
+        match &item.content {
+            EvidenceContent::Image(_) => images += 1,
+            EvidenceContent::Text(text) => body_chars += text.chars().count() as u64,
+        }
+    }
+    // The return tail's last frame is the one the bridge sends, when it has any.
+    if bundle
+        .return_tail
+        .as_ref()
+        .is_some_and(|tail| !tail.frames.is_empty())
+    {
+        images += 1;
+    }
+    (images, body_chars)
 }
 
 // ---- settings ------------------------------------------------------------------------------

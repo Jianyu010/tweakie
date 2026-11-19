@@ -11,6 +11,13 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
   (`ConversationStore` & in-memory `EvidenceCache`).
 - **Boundary schemas and declarative rules**: strong-typed boundary schemas in `src/contracts` and
   declarative policy/routing tables in `src/rules` (#192).
+- **Usage ledger (S0 of #297, #299)**: `AgentOutput::Usage` now charges an `ambient-rt` `Ledger`
+  instead of being discarded. Hourly call and token counts persist in a third SQLite domain,
+  `usage.sqlite3` (`media_manager::api::UsageStore`, schema v1), so an hourly budget survives a
+  restart; per-call details stay in memory and die with the process. Only counts are written —
+  never a question, title, URL or body — and `clear()` removes them from memory and disk. The panel
+  shows the last real call's tokens and the current hour's totals. [ADR-0009](adr/0009-usage-ledger.md)
+  is `Proposed`.
 - **Default-deny capture policy**: `CapturePolicy` by stable app ID across macOS and Windows drivers,
   `Recorder`, `Session`, and `ConversationStore`, with prompt-injection sanitization in `model-call`
   (#164, #177, #187).

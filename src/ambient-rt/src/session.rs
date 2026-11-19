@@ -2,17 +2,20 @@
 //! Port of `AskModel` in `AskPanel.swift`, without any UI so it can be tested.
 
 use std::sync::Arc;
+use std::time::{Instant, SystemTime};
 
 use contracts::{
     AttentionClip, AttentionTail, ContextBundle, ContextPacket, ContextSummary, TailKind,
+    UsageMode, UsageOutcome, UsageRecord, UsageTrigger,
 };
 use media_manager::api::{Conversation, ConversationTurn};
 use model_call::api::{AgentOutput, AskRequest};
 use serde::Serialize;
 
 use crate::diff::DiffBaseline;
+use crate::ledger::Ledger;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Session {
     context: ContextPacket,
     /// The rolling buffer's clip taken before any Tweakie UI appeared, for the hunt's Attention
@@ -36,6 +39,22 @@ pub struct Session {
     read_only: bool,
     /// Bumped whenever a run starts or is abandoned, so late output from it is dropped.
     run: u64,
+    /// Model-call usage: the persisted hourly buckets plus this run's detail ring (ADR-0009).
+    ledger: Ledger,
+    /// When the live run started, for the usage record's latency. `None` between runs.
+    run_started: Option<Instant>,
+    /// The provider name for the next usage output. Set by the app before sending, because the
+    /// session does not own provider configuration.
+    usage_model: Option<String>,
+    /// What the next request sends: images and visible-text characters. Counts only, set by the
+    /// app when it has the assembled request.
+    usage_facts: (u64, u64),
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::with_ledger(Ledger::memory())
+    }
 }
 
 /// Everything the panel shows. Sent whole on every change; answers are small.
@@ -58,6 +77,20 @@ pub struct PanelState {
     /// Whether the configured provider can receive the captured screenshot. Display only: the
     /// page uses it to avoid claiming an attachment a text-only model never gets.
     pub vision: bool,
+    /// The most recent charged call and this hour's totals, when the ledger has any. Display
+    /// only: the page shows what one real call cost.
+    pub usage: Option<UsageSummary>,
+}
+
+/// The panel's one-line usage facts: the last call's tokens and the current hour's totals.
+/// Counts only, never content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummary {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub hour_calls: u64,
+    pub hour_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -67,6 +100,51 @@ pub struct TurnView {
 }
 
 impl Session {
+    /// A session backed by `ledger`. The app passes a persisted ledger; tests use
+    /// [`Ledger::memory`] through [`Default`].
+    pub fn with_ledger(ledger: Ledger) -> Self {
+        Self {
+            context: ContextPacket::default(),
+            clip: Arc::new(AttentionClip::default()),
+            return_tail: None,
+            conversation: Conversation::default(),
+            baseline: None,
+            pending: None,
+            answer: String::new(),
+            status: None,
+            error: None,
+            busy: false,
+            read_only: false,
+            run: 0,
+            ledger,
+            run_started: None,
+            usage_model: None,
+            usage_facts: (0, 0),
+        }
+    }
+
+    /// The usage ledger, for the app's Settings surface and periodic checkpoint tick.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The usage ledger, so the app can clear it or checkpoint it.
+    pub fn ledger_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
+    /// Names the provider for the usage record of the next call. Counts only: a display name,
+    /// never a prompt or an answer.
+    pub fn set_usage_model(&mut self, model: impl Into<String>) {
+        self.usage_model = Some(model.into());
+    }
+
+    /// Records what the live request sends, for its usage record: image count and visible-text
+    /// characters. A length, never the text.
+    pub fn set_usage_facts(&mut self, images: u64, body_chars: u64) {
+        self.usage_facts = (images, body_chars);
+    }
+
     /// Opens a new conversation about `context`.
     pub fn reset(&mut self, context: ContextPacket) {
         self.reset_with_clip(context, AttentionClip::default());
@@ -177,6 +255,7 @@ impl Session {
         self.status = None;
         self.error = None;
         self.busy = false;
+        self.run_started = None;
         self.clear_tails();
     }
 
@@ -201,6 +280,8 @@ impl Session {
         self.clear_pending();
         self.pending = Some(question.to_owned());
         self.busy = true;
+        self.run_started = Some(Instant::now());
+        self.usage_facts = (0, 0);
         Some(self.run)
     }
 
@@ -230,8 +311,34 @@ impl Session {
                 self.answer += &chunk;
             }
             AgentOutput::Status(status) => self.status = Some(status),
-            // The panel does not show cost; the use-case runner records it.
-            AgentOutput::Usage { .. } => {}
+            // Counts only, never content (ADR-0009). The panel reads the last record back from
+            // the ledger in `snapshot`, so it can show what one real call cost.
+            AgentOutput::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                let outcome = if self.answer.trim().is_empty() {
+                    UsageOutcome::Silent
+                } else {
+                    UsageOutcome::Spoke
+                };
+                let latency_ms = self.run_started.take().map_or(0, |started| {
+                    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+                });
+                self.ledger.charge(UsageRecord {
+                    at: SystemTime::now(),
+                    mode: UsageMode::Dialogue,
+                    trigger: UsageTrigger::Hotkey,
+                    model: self.usage_model.clone(),
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens: 0,
+                    images: self.usage_facts.0,
+                    body_chars: self.usage_facts.1,
+                    outcome,
+                    latency_ms,
+                });
+            }
         }
         true
     }
@@ -291,6 +398,15 @@ impl Session {
             read_only: self.read_only,
             // The session does not own provider configuration; `App::panel_snapshot` fills this.
             vision: false,
+            usage: self.ledger.last().map(|record| {
+                let totals = self.ledger.hour_totals(SystemTime::now());
+                UsageSummary {
+                    input_tokens: record.input_tokens,
+                    output_tokens: record.output_tokens,
+                    hour_calls: totals.calls,
+                    hour_tokens: totals.tokens,
+                }
+            }),
         }
     }
 }
@@ -704,6 +820,75 @@ mod tests {
             s.baseline().is_none(),
             "a resume starts without an in-memory base"
         );
+    }
+
+    #[test]
+    fn a_usage_output_charges_the_ledger_and_shows_in_the_panel() {
+        let mut s = session();
+        s.set_usage_model("test-model");
+        let run = s.begin("What is this?").unwrap();
+        s.set_usage_facts(1, 400);
+        s.apply(run, AgentOutput::Text("A paper.".into()));
+        s.apply(
+            run,
+            AgentOutput::Usage {
+                input_tokens: 812,
+                output_tokens: 28,
+            },
+        );
+
+        let shown = s.snapshot(Vec::new());
+        let usage = shown.usage.expect("the panel shows the last real call");
+        assert_eq!(usage.input_tokens, 812);
+        assert_eq!(usage.output_tokens, 28);
+        assert_eq!(usage.hour_calls, 1);
+        assert_eq!(usage.hour_tokens, 840);
+
+        let record = s.ledger().last().unwrap();
+        assert_eq!(record.model.as_deref(), Some("test-model"));
+        assert_eq!(record.mode, UsageMode::Dialogue);
+        assert_eq!(record.trigger, UsageTrigger::Hotkey);
+        assert_eq!(record.outcome, UsageOutcome::Spoke);
+        assert_eq!(record.input_tokens, 812);
+        assert_eq!(record.images, 1);
+        assert_eq!(
+            record.body_chars, 400,
+            "the session records a length only, never text"
+        );
+    }
+
+    #[test]
+    fn a_usage_output_with_no_answer_counts_as_silence() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        s.apply(
+            run,
+            AgentOutput::Usage {
+                input_tokens: 100,
+                output_tokens: 0,
+            },
+        );
+
+        let record = s.ledger().last().unwrap();
+        assert_eq!(record.outcome, UsageOutcome::Silent);
+        assert_eq!(s.snapshot(Vec::new()).usage.unwrap().hour_calls, 1);
+    }
+
+    #[test]
+    fn usage_does_not_survive_a_memory_ledger_but_the_session_keeps_it() {
+        let mut s = session();
+        let run = s.begin("q").unwrap();
+        s.apply(run, AgentOutput::Text("answer".into()));
+        s.apply(
+            run,
+            AgentOutput::Usage {
+                input_tokens: 10,
+                output_tokens: 2,
+            },
+        );
+        // A new conversation is not a new ledger: the run's cost stays visible.
+        s.new_conversation();
+        assert_eq!(s.snapshot(Vec::new()).usage.unwrap().input_tokens, 10);
     }
 
     #[test]
