@@ -478,7 +478,10 @@ fn usage_facts(bundle: &ContextBundle, supports_images: bool) -> (u64, u64) {
     let mut body_chars = 0;
     for item in &bundle.evidence {
         match &item.content {
-            EvidenceContent::Image(_) => images += 1,
+            // The fallback bundle can still hold an image for a text-only run; the bridge never
+            // sends it, so the usage count must not claim it.
+            EvidenceContent::Image(_) if supports_images => images += 1,
+            EvidenceContent::Image(_) => {}
             EvidenceContent::Text(text) => body_chars += text.chars().count() as u64,
         }
     }
