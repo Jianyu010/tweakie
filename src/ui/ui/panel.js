@@ -13,9 +13,11 @@ const { listen } = TAURI.event;
  *   recentActivity: boolean, earlierScreens: number, afterAsking: boolean,
  *   previousTail: boolean, issues: string[] }} ContextSummary
  * @typedef {{ question: string, answer: string }} Turn
+ * @typedef {{ inputTokens: number | null, outputTokens: number | null, hourCalls: number,
+ *   hourTokens: number }} Usage
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
  *   answer: string, status: string | null, error: string | null, busy: boolean,
- *   readOnly: boolean, vision: boolean }} PanelState
+ *   readOnly: boolean, vision: boolean, usage: Usage | null }} PanelState
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
  */
 
@@ -169,12 +171,15 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   if (c.screenshot) {
     visual = state?.vision === true ? "screenshot attached" : "screenshot captured, not sent";
   }
-  const full = [place, visual, ...issues].filter(Boolean).join(" · ");
+  let full = [place, visual, ...issues].filter(Boolean).join(" · ");
+  if (state?.usage?.inputTokens != null && state.usage.outputTokens != null) {
+    full += ` · last call ${state.usage.inputTokens.toLocaleString()} in / ${state.usage.outputTokens.toLocaleString()} out`;
+  }
   statusBtn.title = full ? `Context: ${full}` : "Context";
   statusBtn.setAttribute("aria-label", `Context: ${full || "nothing captured"}. Toggle details.`);
   statusBtn.setAttribute("aria-expanded", String(detailsOpen));
 
-  const key = JSON.stringify([c, notes, state?.vision === true]);
+  const key = JSON.stringify([c, notes, state?.vision === true, state?.usage]);
   if (key === detailsKey) return;
   detailsKey = key;
   buildDetails(c, notes);
@@ -209,6 +214,17 @@ function buildDetails(c, notes) {
   if (c.earlierScreens > 0) add("Earlier screens", String(c.earlierScreens));
   if (c.afterAsking) add("After asking", "Attached");
   if (c.previousTail) add("Previous tail", "Attached");
+  // Counts only, never content: this is what the last real model call cost.
+  if (state?.usage) {
+    const usage = state.usage;
+    if (usage.inputTokens != null && usage.outputTokens != null) {
+      add("Last call", `${usage.inputTokens.toLocaleString()} in · ${usage.outputTokens.toLocaleString()} out`);
+    }
+    add(
+      "This hour",
+      `${usage.hourCalls.toLocaleString()} ${usage.hourCalls === 1 ? "call" : "calls"} · ${usage.hourTokens.toLocaleString()} tokens`,
+    );
+  }
   contextList.replaceChildren(...rows);
 
   const issues = c.issues ?? [];

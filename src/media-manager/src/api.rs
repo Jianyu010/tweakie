@@ -10,3 +10,4 @@ pub use crate::media::{
     EphemeralPriority, EphemeralPutOptions, EphemeralPutReport, GcReport, MAX_METADATA_INDEX,
     MediaErase, MediaEraseReport, MediaManager, MetadataQuery,
 };
+pub use crate::usage::UsageStore;

@@ -1,0 +1,499 @@
+//! The usage ledger: hourly buckets, a memory-only detail ring and the hourly budget query
+//! (context supply v2 §7.1, ADR-0009).
+//!
+//! Only counts are kept. The detail ring holds [`UsageRecord`]s in memory for the current run
+//! (the "recent calls" list); the persisted half is one [`UsageBucket`] per `(hour, mode)`,
+//! written through `media-manager`'s [`UsageStore`]. The point of persisting the bucket is that
+//! an hourly token budget cannot be bypassed by restarting the app.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use contracts::{Issue, UsageBucket, UsageMode, UsageOutcome, UsageRecord};
+use media_manager::api::UsageStore;
+
+/// How many per-call records stay in memory. The design's proposed `detail-keep` default.
+pub const DEFAULT_DETAIL_KEEP: usize = 200;
+
+/// How many hours of buckets are kept. The design's proposed `retain-days` default (30 days).
+pub const DEFAULT_RETAIN_HOURS: u64 = 30 * 24;
+
+const SECONDS_PER_HOUR: u64 = 3_600;
+
+/// The totals for one hour across modes, as the budget and the UI read them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HourTotals {
+    pub calls: u64,
+    pub tokens: u64,
+}
+
+/// Usage accounting for model calls. Construct it with [`Ledger::open`] for a persisted
+/// ledger or [`Ledger::memory`] for tests and runs that must not touch disk.
+#[derive(Debug)]
+pub struct Ledger {
+    /// `None` means memory only: restarting forgets the buckets.
+    store: Option<UsageStore>,
+    buckets: BTreeMap<(u64, UsageMode), UsageBucket>,
+    recent: VecDeque<UsageRecord>,
+    detail_keep: usize,
+    retain_hours: u64,
+    /// The hour last pruned, so the once-per-hour check is not repeated on every call with a
+    /// DELETE that would remove nothing.
+    last_prune_hour: Option<u64>,
+    issues: Vec<Issue>,
+}
+
+impl Ledger {
+    /// Opens the ledger at `path`, loading persisted buckets and returning what opening or
+    /// reading reported. A store this run cannot read leaves an empty memory ledger and an
+    /// `Issue`, never a hard failure.
+    pub fn open(path: impl Into<PathBuf>) -> (Self, Vec<Issue>) {
+        let (store, mut issues) = UsageStore::open_with_issues(path);
+        let (buckets, load_issues) = store.load();
+        issues.extend(load_issues);
+        let mut ledger = Self {
+            buckets: buckets
+                .into_iter()
+                .map(|bucket| ((bucket.hour, bucket.mode), bucket))
+                .collect(),
+            recent: VecDeque::new(),
+            detail_keep: DEFAULT_DETAIL_KEEP,
+            retain_hours: DEFAULT_RETAIN_HOURS,
+            last_prune_hour: None,
+            issues: Vec::new(),
+            store: Some(store),
+        };
+        let prune_issues = ledger.prune_to(SystemTime::now());
+        issues.extend(prune_issues);
+        // Opening and loading issues go back to the caller; keeping a copy here would report
+        // them a second time when the app drains issues after a call.
+        ledger.issues = Vec::new();
+        (ledger, issues)
+    }
+
+    /// A ledger that never touches disk. The in-memory buckets still gate the hourly budget
+    /// for this run, but a restart starts from zero.
+    pub fn memory() -> Self {
+        Self {
+            store: None,
+            buckets: BTreeMap::new(),
+            recent: VecDeque::new(),
+            detail_keep: DEFAULT_DETAIL_KEEP,
+            retain_hours: DEFAULT_RETAIN_HOURS,
+            last_prune_hour: None,
+            issues: Vec::new(),
+        }
+    }
+
+    /// Where the buckets are persisted, or `None` for a memory-only ledger.
+    pub fn path(&self) -> Option<&Path> {
+        self.store.as_ref().map(UsageStore::path)
+    }
+
+    /// What writing, pruning or clearing reported since the last [`Self::take_issues`]. Opening
+    /// and loading issues are returned by [`Self::open`].
+    pub fn issues(&self) -> &[Issue] {
+        &self.issues
+    }
+
+    /// Takes the issues reported since the last call, so the app can log each one once without
+    /// repeating notes as the ledger keeps charging.
+    pub fn take_issues(&mut self) -> Vec<Issue> {
+        std::mem::take(&mut self.issues)
+    }
+
+    /// The last `detail_keep` calls, oldest first. Memory only, cleared on restart.
+    pub fn recent(&self) -> &VecDeque<UsageRecord> {
+        &self.recent
+    }
+
+    /// The most recent call, for the panel's one-line display.
+    pub fn last(&self) -> Option<&UsageRecord> {
+        self.recent.back()
+    }
+
+    /// Records one call: updates its `(hour, mode)` bucket, the detail ring, and the store.
+    /// A failed write leaves the in-memory bucket intact for this run and is reported.
+    pub fn charge(&mut self, record: UsageRecord) {
+        let hour = hour_start(record.at);
+        let delta = bucket_delta(&record, hour);
+
+        let entry = self
+            .buckets
+            .entry((hour, record.mode))
+            .or_insert_with(|| UsageBucket {
+                hour,
+                mode: record.mode,
+                ..UsageBucket::default()
+            });
+        add_bucket(entry, &delta);
+
+        self.recent.push_back(record);
+        while self.recent.len() > self.detail_keep {
+            self.recent.pop_front();
+        }
+
+        if let Some(store) = self.store.as_mut() {
+            let issues = store.add(&delta);
+            self.issues.extend(issues);
+        }
+        // `prune_before` records its own issues; do not extend with them twice.
+        let _ = self.prune_to(SystemTime::now());
+    }
+
+    /// The bucket for `hour` and `mode`, or an empty one.
+    pub fn bucket(&self, hour: u64, mode: UsageMode) -> UsageBucket {
+        self.buckets
+            .get(&(hour, mode))
+            .copied()
+            .unwrap_or(UsageBucket {
+                hour,
+                mode,
+                ..UsageBucket::default()
+            })
+    }
+
+    /// Sums every mode for the hour containing `at`.
+    pub fn hour_totals(&self, at: SystemTime) -> HourTotals {
+        let hour = hour_start(at);
+        self.buckets
+            .values()
+            .filter(|bucket| bucket.hour == hour)
+            .fold(HourTotals::default(), |mut totals, bucket| {
+                totals.calls = totals.calls.saturating_add(bucket.calls);
+                totals.tokens = totals.tokens.saturating_add(bucket.total_tokens());
+                totals
+            })
+    }
+
+    /// Tokens charged in the hour containing `at`, across modes.
+    pub fn hour_tokens(&self, at: SystemTime) -> u64 {
+        self.hour_totals(at).tokens
+    }
+
+    /// Whether a call may spend more in the hour containing `at`. The check is inclusive: a
+    /// bucket already at the limit refuses another call.
+    pub fn within_hour_budget(&self, at: SystemTime, max_tokens: u64) -> bool {
+        self.hour_tokens(at) < max_tokens
+    }
+
+    /// Removes buckets whose hour starts before `before_hour`, in memory and on disk.
+    pub fn prune_before(&mut self, before_hour: u64) -> Vec<Issue> {
+        self.buckets.retain(|(hour, _), _| *hour >= before_hour);
+        let mut issues = Vec::new();
+        if let Some(store) = self.store.as_mut() {
+            issues.extend(store.prune(before_hour));
+        }
+        self.issues.extend(issues.iter().cloned());
+        issues
+    }
+
+    /// Removes every bucket and detail record, in memory and on disk.
+    pub fn clear(&mut self) -> Vec<Issue> {
+        self.buckets.clear();
+        self.recent.clear();
+        let mut issues = Vec::new();
+        if let Some(store) = self.store.as_mut() {
+            issues.extend(store.clear());
+        }
+        self.issues.extend(issues.iter().cloned());
+        issues
+    }
+
+    /// Runs a passive WAL checkpoint for a caller's periodic tick.
+    pub fn checkpoint(&mut self) -> Vec<Issue> {
+        let issues = self
+            .store
+            .as_mut()
+            .map(UsageStore::checkpoint)
+            .unwrap_or_default();
+        self.issues.extend(issues.iter().cloned());
+        issues
+    }
+
+    fn prune_to(&mut self, now: SystemTime) -> Vec<Issue> {
+        let hour = hour_start(now);
+        if self.last_prune_hour == Some(hour) {
+            return Vec::new();
+        }
+        self.last_prune_hour = Some(hour);
+        // `hour` is in seconds, so the retention window must be converted from hours too.
+        let cutoff = hour.saturating_sub(self.retain_hours.saturating_mul(SECONDS_PER_HOUR));
+        if cutoff == 0 {
+            return Vec::new();
+        }
+        self.prune_before(cutoff)
+    }
+
+    #[cfg(test)]
+    fn set_detail_keep(&mut self, keep: usize) {
+        self.detail_keep = keep;
+        while self.recent.len() > self.detail_keep {
+            self.recent.pop_front();
+        }
+    }
+}
+
+/// Unix seconds at the start of `at`'s hour (UTC). A pre-epoch time is treated as hour 0.
+pub fn hour_start(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() - duration.as_secs() % SECONDS_PER_HOUR)
+        .unwrap_or(0)
+}
+
+fn bucket_delta(record: &UsageRecord, hour: u64) -> UsageBucket {
+    let mut delta = UsageBucket {
+        hour,
+        mode: record.mode,
+        calls: u64::from(record.outcome != UsageOutcome::OverBudget),
+        input_tokens: record.input_tokens,
+        output_tokens: record.output_tokens,
+        cached_tokens: record.cached_tokens,
+        images: record.images,
+        ..UsageBucket::default()
+    };
+    match record.outcome {
+        UsageOutcome::Spoke => delta.spoke = 1,
+        UsageOutcome::Silent => delta.silent = 1,
+        UsageOutcome::Error => delta.errors = 1,
+        UsageOutcome::OverBudget => {
+            delta.over_budget = 1;
+            // A refused call spends nothing, whatever the caller pre-filled on the record.
+            delta.input_tokens = 0;
+            delta.output_tokens = 0;
+            delta.cached_tokens = 0;
+            delta.images = 0;
+        }
+    }
+    delta
+}
+
+fn add_bucket(total: &mut UsageBucket, delta: &UsageBucket) {
+    total.calls = total.calls.saturating_add(delta.calls);
+    total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
+    total.cached_tokens = total.cached_tokens.saturating_add(delta.cached_tokens);
+    total.images = total.images.saturating_add(delta.images);
+    total.spoke = total.spoke.saturating_add(delta.spoke);
+    total.silent = total.silent.saturating_add(delta.silent);
+    total.errors = total.errors.saturating_add(delta.errors);
+    total.over_budget = total.over_budget.saturating_add(delta.over_budget);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tweakie-{tag}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a fresh temp dir");
+        dir
+    }
+
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    fn record(at_secs: u64, mode: UsageMode, input: u64, output: u64) -> UsageRecord {
+        UsageRecord {
+            at: at(at_secs),
+            mode,
+            input_tokens: input,
+            output_tokens: output,
+            outcome: UsageOutcome::Spoke,
+            ..UsageRecord::default()
+        }
+    }
+
+    #[test]
+    fn hours_start_on_whole_utc_hours() {
+        assert_eq!(hour_start(at(0)), 0);
+        assert_eq!(hour_start(at(3_599)), 0);
+        assert_eq!(hour_start(at(3_600)), 3_600);
+        assert_eq!(hour_start(at(7_200 + 1)), 7_200);
+    }
+
+    /// The ledger prunes old hours on open and when the hour advances, so tests charge inside
+    /// the current hour.
+    fn current_hour() -> u64 {
+        hour_start(SystemTime::now())
+    }
+
+    #[test]
+    fn a_charge_updates_its_hour_and_mode_bucket() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(hour + 1, UsageMode::Dialogue, 812, 28));
+        ledger.charge(record(hour + 2, UsageMode::Dialogue, 100, 10));
+        ledger.charge(record(hour + 3, UsageMode::Proactive, 50, 5));
+
+        let dialogue = ledger.bucket(hour, UsageMode::Dialogue);
+        assert_eq!(dialogue.calls, 2);
+        assert_eq!(dialogue.input_tokens, 912);
+        assert_eq!(dialogue.output_tokens, 38);
+        assert_eq!(dialogue.spoke, 2);
+
+        let totals = ledger.hour_totals(at(hour + 4));
+        assert_eq!(totals.calls, 3);
+        assert_eq!(totals.tokens, 912 + 38 + 50 + 5);
+        assert_eq!(
+            ledger.hour_tokens(at(hour + 3_600)),
+            0,
+            "a later hour is empty"
+        );
+    }
+
+    #[test]
+    fn the_hourly_budget_sees_every_mode() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(hour + 1, UsageMode::Dialogue, 700, 0));
+        ledger.charge(record(hour + 2, UsageMode::Proactive, 300, 0));
+
+        assert!(ledger.within_hour_budget(at(hour + 3), 1_001));
+        assert!(!ledger.within_hour_budget(at(hour + 3), 1_000));
+        assert!(!ledger.within_hour_budget(at(hour + 3), 999));
+        assert!(ledger.within_hour_budget(at(hour + 3_600 + 3), 1));
+    }
+
+    #[test]
+    fn an_over_budget_record_counts_no_call_and_spends_nothing() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(UsageRecord {
+            at: at(hour + 1),
+            mode: UsageMode::Proactive,
+            outcome: UsageOutcome::OverBudget,
+            input_tokens: 9_999,
+            output_tokens: 9_999,
+            ..UsageRecord::default()
+        });
+
+        let bucket = ledger.bucket(hour, UsageMode::Proactive);
+        assert_eq!(bucket.calls, 0);
+        assert_eq!(bucket.over_budget, 1);
+        assert_eq!(bucket.total_tokens(), 0);
+    }
+
+    #[test]
+    fn the_detail_ring_is_bounded_but_the_bucket_is_not() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.set_detail_keep(2);
+        for n in 0..5 {
+            ledger.charge(record(hour + 1 + n, UsageMode::Dialogue, 10, 1));
+        }
+
+        assert_eq!(ledger.recent().len(), 2);
+        assert_eq!(ledger.last().unwrap().at, at(hour + 5));
+        assert_eq!(ledger.bucket(hour, UsageMode::Dialogue).calls, 5);
+    }
+
+    #[test]
+    fn hourly_buckets_survive_a_restart() {
+        let hour = current_hour();
+        let path = unique_temp_dir("ledger-restart").join("usage.sqlite3");
+        {
+            let (mut ledger, issues) = Ledger::open(&path);
+            assert!(issues.is_empty(), "{issues:?}");
+            ledger.charge(record(hour + 1, UsageMode::Dialogue, 812, 28));
+            ledger.charge(record(hour + 2, UsageMode::Dialogue, 40, 4));
+        }
+
+        let (ledger, issues) = Ledger::open(&path);
+        assert!(issues.is_empty(), "{issues:?}");
+        let bucket = ledger.bucket(hour, UsageMode::Dialogue);
+        assert_eq!(bucket.calls, 2);
+        assert_eq!(bucket.total_tokens(), 884);
+        assert!(
+            ledger.recent().is_empty(),
+            "details are memory only; the bucket is what restart preserves"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn clear_empties_memory_and_disk() {
+        let hour = current_hour();
+        let path = unique_temp_dir("ledger-clear").join("usage.sqlite3");
+        let mut ledger = {
+            let (mut ledger, issues) = Ledger::open(&path);
+            assert!(issues.is_empty(), "{issues:?}");
+            ledger.charge(record(hour + 1, UsageMode::Dialogue, 812, 28));
+            ledger
+        };
+        assert!(ledger.clear().is_empty());
+        assert!(ledger.recent().is_empty());
+        assert_eq!(ledger.hour_tokens(at(hour + 1)), 0);
+
+        let (reopened, issues) = Ledger::open(&path);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(reopened.hour_tokens(at(hour + 1)), 0);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn pruning_keeps_the_current_window() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(hour + 1, UsageMode::Dialogue, 10, 1));
+        ledger.charge(record(hour + 3_601, UsageMode::Dialogue, 20, 2));
+
+        assert!(ledger.prune_before(hour + 3_600).is_empty());
+
+        assert_eq!(ledger.bucket(hour, UsageMode::Dialogue).calls, 0);
+        assert_eq!(ledger.bucket(hour + 3_600, UsageMode::Dialogue).calls, 1);
+    }
+
+    #[test]
+    fn retention_keeps_thirty_days_and_drops_older_hours() {
+        let hour = current_hour();
+        let twenty_days = 20 * 24 * SECONDS_PER_HOUR;
+        let forty_days = 40 * 24 * SECONDS_PER_HOUR;
+        let path = unique_temp_dir("ledger-retention").join("usage.sqlite3");
+        {
+            let mut store = UsageStore::open(&path);
+            store.add(&UsageBucket {
+                hour: hour - twenty_days,
+                mode: UsageMode::Dialogue,
+                calls: 1,
+                ..UsageBucket::default()
+            });
+            store.add(&UsageBucket {
+                hour: hour - forty_days,
+                mode: UsageMode::Dialogue,
+                calls: 1,
+                ..UsageBucket::default()
+            });
+        }
+
+        // Opening prunes with the 30-day window. Treating `retain_hours` as seconds would drop
+        // the 20-day row too (the regression this test pins).
+        let (ledger, issues) = Ledger::open(&path);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            ledger.bucket(hour - twenty_days, UsageMode::Dialogue).calls,
+            1,
+            "an hour inside the 30-day window survives a restart"
+        );
+        assert_eq!(
+            ledger.bucket(hour - forty_days, UsageMode::Dialogue).calls,
+            0,
+            "an hour older than the window is pruned"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_memory_ledger_has_no_path() {
+        assert!(Ledger::memory().path().is_none());
+    }
+}

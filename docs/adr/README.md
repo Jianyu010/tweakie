@@ -18,3 +18,4 @@ Format: copy `template.md`, next number, kebab-case title.
 | [0006](0006-rust-only.md) | Rust is the only codebase; the Swift app is removed | Accepted |
 | [0007](0007-media-manager-sqlite-store.md) | An embedded SQLite store for MediaManager history and metadata | Proposed |
 | [0008](0008-loopback-media-fetch.md) | A chunked media fetch over the Probe loopback IPC | Proposed |
+| [0009](0009-usage-ledger.md) | A third SQLite domain for model-call usage | Proposed |

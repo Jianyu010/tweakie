@@ -1,8 +1,9 @@
-//! The private SQLite schemas, one per state domain (RFC #207, ADR-0007).
+//! The private SQLite schemas, one per state domain (RFC #207, ADR-0007, ADR-0009).
 //!
-//! History and media metadata live in separate files with their own `user_version`, so a
-//! future change to one domain cannot rewrite or corrupt the other. Every statement here is
-//! idempotent; [`apply`] is only called for a database whose `user_version` is 0.
+//! History, media metadata and usage hours live in separate files with their own
+//! `user_version`, so a future change to one domain cannot rewrite or corrupt the other.
+//! Every statement here is idempotent; [`apply`] is only called for a database whose
+//! `user_version` is 0.
 
 use rusqlite::Connection;
 
@@ -13,6 +14,8 @@ pub(crate) enum Schema {
     History,
     /// `media.sqlite3`: structured metadata records.
     Media,
+    /// `usage.sqlite3`: hourly token and call counts, never content.
+    Usage,
 }
 
 impl Schema {
@@ -23,6 +26,7 @@ impl Schema {
         match self {
             Self::History => 1,
             Self::Media => 2,
+            Self::Usage => 1,
         }
     }
 
@@ -52,6 +56,7 @@ pub(crate) fn apply(conn: &Connection, schema: Schema) -> rusqlite::Result<()> {
     match schema {
         Schema::History => apply_history(conn),
         Schema::Media => apply_media(conn),
+        Schema::Usage => apply_usage(conn),
     }
 }
 
@@ -112,6 +117,31 @@ fn apply_history(conn: &Connection) -> rusqlite::Result<()> {
 fn apply_media(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(METADATA)?;
     conn.execute_batch(ARTIFACTS)
+}
+
+/// One row per `(hour, mode)`. Counts only: there is deliberately no column for a question,
+/// title, URL or document, so nothing in this file can be full-text searched for content.
+fn apply_usage(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS usage_hours (
+            hour          INTEGER NOT NULL,
+            mode          TEXT NOT NULL,
+            calls         INTEGER NOT NULL DEFAULT 0,
+            input_tokens  INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            images        INTEGER NOT NULL DEFAULT 0,
+            spoke         INTEGER NOT NULL DEFAULT 0,
+            silent        INTEGER NOT NULL DEFAULT 0,
+            errors        INTEGER NOT NULL DEFAULT 0,
+            over_budget   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (hour, mode)
+        );
+
+        CREATE INDEX IF NOT EXISTS usage_hours_by_time ON usage_hours(hour);
+        ",
+    )
 }
 
 /// The artifact index: one row per logical name, pointing at a content-addressed object under

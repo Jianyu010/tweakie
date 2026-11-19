@@ -16,6 +16,7 @@ mod probe;
 mod router;
 mod tool;
 mod trace;
+mod usage;
 
 pub use action::{ActMode, ActionOutcome, ActionRequest, ActionTarget, ConfirmTicket};
 pub use attention::{
@@ -47,3 +48,4 @@ pub use probe::{
 pub use router::{ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId};
 pub use tool::{SideEffect, ToolManifest};
 pub use trace::TraceEvent;
+pub use usage::{UsageBucket, UsageMode, UsageOutcome, UsageRecord, UsageTrigger};

@@ -14,6 +14,9 @@ pub use crate::harness::workflow_management::{
 };
 pub use crate::hunt::{HuntInput, expand, fallback, hunt};
 pub use crate::lanes::Lane;
+pub use crate::ledger::{
+    DEFAULT_DETAIL_KEEP, DEFAULT_RETAIN_HOURS, HourTotals, Ledger, hour_start,
+};
 pub use crate::media_port::media_port;
 pub use crate::model_router::{
     AgentReply, AgentSessionPort, LanePlan, ModelRouter, ModelRun, ModelTask, OneShotAnswer,
@@ -23,7 +26,7 @@ pub use crate::presentation::{
     AnalysisResult, ArbiterOutput, HighlightRequest, PresentationArbiter,
 };
 pub use crate::probe_client::{fetch_into, fetch_media};
-pub use crate::session::{PanelState, Session, TurnView};
+pub use crate::session::{PanelState, Session, TurnView, UsageSummary};
 pub use crate::tails::{GRACE, PostTail, TAIL_LENGTH, TailSource, Tails, WATCH_LIMIT};
 pub use crate::theme_router::{
     AMBIGUITY_MARGIN, AmbiguityResolver, MAX_STORED_CONTENT_REFS, MatchExplanation, ThemeRouter,

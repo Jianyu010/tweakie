@@ -15,12 +15,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AnalysisResult, Cancel, InteractionKind, PanelState, PostTail, Session, Tails, WindowFrame,
-    attach_attention, system_proxy,
+    AnalysisResult, Cancel, InteractionKind, Ledger, PanelState, PostTail, Session, Tails,
+    WindowFrame, attach_attention, system_proxy,
 };
 use contracts::{AttentionTail, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
-use media_manager::api::{Conversation, ConversationStore, EvidenceCache, MediaManager};
+use media_manager::api::{
+    Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
+};
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
 use recorder::api::Recorder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -2185,6 +2187,12 @@ fn main() {
             let settings_path = Settings::path(paths.app_config_dir()?);
             let data_dir = paths.data_dir()?;
             let history_path = ConversationStore::default_path(&data_dir);
+            // Hourly usage buckets live in their own domain so a restart cannot bypass an
+            // hourly budget (ADR-0009). Only counts are written; details stay in memory.
+            let (ledger, ledger_issues) = Ledger::open(UsageStore::default_path(&data_dir));
+            for issue in &ledger_issues {
+                eprintln!("tweakie: usage ledger: {}", issue.message);
+            }
             let media_base = data_dir.join("Tweakie");
             let settings = Settings::load(&settings_path);
             let first_launch = settings.agent.is_none();
@@ -2197,7 +2205,7 @@ fn main() {
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),
-                session: Mutex::new(Session::default()),
+                session: Mutex::new(Session::with_ledger(ledger)),
                 evidence_cache: Arc::new(EvidenceCache::new()),
                 media: Arc::new(Mutex::new(MediaManager::new(media_base))),
                 task: Mutex::new(None),
