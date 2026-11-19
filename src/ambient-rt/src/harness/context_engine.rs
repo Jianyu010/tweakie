@@ -4,17 +4,19 @@
 //! to the token budget — text is truncated with a marker, what cannot fit is dropped with an
 //! `OverBudget` note carrying the item's handle, so a caller can still drill down.
 //!
-//! The token accounting reuses the probe assembler's convention (`probe::api::text_tokens`:
-//! a quarter-token per Latin character, one token per non-ASCII character, images priced by
-//! the producer's estimate floored at one token), so every lane in the workspace prices text
-//! identically (#109). The fencing mirrors the agent-bridge renderer's rule (spec §6 rule
-//! 10): content that could close a fence or forge a tag is neutralised before it is wrapped,
-//! and the provenance and trust tags travel on the item itself.
+//! The token accounting reuses the shared basis in `common::tokens` (also behind
+//! `probe::api::text_tokens`: a quarter-token per Latin character, one token per non-ASCII
+//! character, images priced by the producer's estimate floored at one token), so every lane in
+//! the workspace prices text identically (#109, #301). The fencing mirrors the agent-bridge
+//! renderer's rule (spec §6 rule 10): content that could close a fence or forge a tag is
+//! neutralised before it is wrapped, and the provenance and trust tags travel on the item
+//! itself.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use common::tokens::{QUARTERS_PER_TOKEN, char_quarters};
 use contracts::{
     Budget, ContextBundle, Evidence, EvidenceContent, Issue, IssueKind, TargetModel, Trust,
 };
@@ -351,17 +353,12 @@ fn settle(item: &mut Evidence, charged: u64) {
 /// Cut `text` to at most `available` tokens, ending in [`TRUNCATION`]. The marker is counted
 /// first and every kept character through the same quarter convention as the estimate.
 fn truncate(text: &str, available: u64) -> String {
-    const QUARTERS_PER_TOKEN: u64 = 4;
     let room = available.saturating_mul(QUARTERS_PER_TOKEN);
-    let mut used = if TRUNCATION.is_ascii() {
-        1
-    } else {
-        QUARTERS_PER_TOKEN
-    };
+    let mut used = char_quarters(TRUNCATION);
     debug_assert!(used <= room, "a non-empty budget has room for the marker");
     let mut truncated = String::new();
     for c in text.chars() {
-        let cost = if c.is_ascii() { 1 } else { QUARTERS_PER_TOKEN };
+        let cost = char_quarters(c);
         if used.saturating_add(cost) > room {
             break;
         }

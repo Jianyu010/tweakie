@@ -18,6 +18,11 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
   never a question, title, URL or body — and `clear()` removes them from memory and disk. The panel
   shows the last real call's tokens and the current hour's totals. [ADR-0009](adr/0009-usage-ledger.md)
   is `Proposed`.
+- **Proactive seams (#301)**: `OsDriver::idle_time` answers the session's time since the last
+  keyboard/mouse input on Windows and macOS (default `Ok(None)` where a driver cannot answer);
+  `ReaderReport::content()` exposes the bounded window without parsing the rendered block; and
+  `common::tokens` is the single text-token basis for the probe assembler and the runtime context
+  engine. Nothing calls the new seams yet, so behavior is unchanged.
 - **Default-deny capture policy**: `CapturePolicy` by stable app ID across macOS and Windows drivers,
   `Recorder`, `Session`, and `ConversationStore`, with prompt-injection sanitization in `model-call`
   (#164, #177, #187).

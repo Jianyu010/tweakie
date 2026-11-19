@@ -17,6 +17,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::SystemTime;
 
+use common::tokens::{QUARTERS_PER_TOKEN, char_quarters};
 use contracts::{
     Budget, ContextBundle, Evidence, EvidenceContent, HuntOutcome, Issue, IssueKind, TargetModel,
     Tier, TraceEvent,
@@ -25,11 +26,9 @@ use contracts::{
 use crate::plan::tier_label;
 use crate::ports::EvidenceCachePort;
 
-/// Token accounting for text, in quarters so one helper drives both the estimate and the
-/// truncation length (#109). Latin text packs about four characters into a token; a non-ASCII
-/// character (CJK, emoji) costs about one token. Calibrated on the evaluation set (#15), not a
-/// tokenizer.
-const QUARTERS_PER_TOKEN: u64 = 4;
+/// The shared text basis, re-exported so existing `probe::api::text_tokens` callers keep working
+/// while the implementation lives in `common::tokens` (#301).
+pub use common::tokens::text_tokens;
 
 /// Appended to text that had to shrink; counts against the tokens it was allowed.
 const TRUNCATION: char = '…';
@@ -324,22 +323,6 @@ fn settle(evidence: &mut Evidence, charged: u64) {
         EvidenceContent::Text(_) => None,
         EvidenceContent::Image(_) => Some(charged),
     };
-}
-
-/// What `text` costs in tokens: the one basis the assembler prices text with (#109), exported so
-/// anything that compares two texts by cost (the runtime's cross-turn diff) uses the same one.
-pub fn text_tokens(text: &str) -> u64 {
-    text_quarters(text).div_ceil(QUARTERS_PER_TOKEN)
-}
-
-/// A character's cost in quarters: Latin text packs four characters into a token; CJK, emoji and
-/// other non-ASCII characters cost about one token each.
-fn char_quarters(c: char) -> u64 {
-    if c.is_ascii() { 1 } else { QUARTERS_PER_TOKEN }
-}
-
-fn text_quarters(text: &str) -> u64 {
-    text.chars().map(char_quarters).sum()
 }
 
 /// Cut `text` to at most `available` tokens, ending in [`TRUNCATION`]. The marker is accounted for

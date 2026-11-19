@@ -29,6 +29,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, DriverError>;
 
@@ -88,6 +89,17 @@ pub trait OsDriver: Send + Sync {
 
     /// Cursor position on the display it is on.
     fn cursor(&self) -> Result<CursorPosition>;
+
+    /// How long since the user last touched the keyboard or mouse.
+    ///
+    /// `Ok(None)` means this platform or driver cannot answer. Unlike the other queries, a
+    /// missing API is reported as "unknown" rather than an `Unsupported` error, so a caller can
+    /// treat it as no signal without turning it into a user-visible note. The drivers that can
+    /// answer return the session-wide idle time: input delivered to the user's desktop counts,
+    /// and no permission is required on either platform.
+    fn idle_time(&self) -> Result<Option<Duration>> {
+        Ok(None)
+    }
 
     /// JPEG of one display, without Tweakie's own windows, scaled so the long edge is at most
     /// `request.max_dimension` pixels. When `request.cursor_crop` is set, the result also carries
