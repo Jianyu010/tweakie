@@ -264,11 +264,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             return;
         };
         // The usage record names the provider and counts what was sent, never the text itself.
-        let (images, body_chars) = usage_facts(&request.bundle);
+        // The run may have been abandoned between `request` and here; the checked setter refuses
+        // to overwrite the next run's record.
+        let (images, body_chars) = usage_facts(&request.bundle, supports_images);
+        if !lock(&state.session).set_usage_context(run, provider.display_name(), images, body_chars)
         {
-            let mut session = lock(&state.session);
-            session.set_usage_model(provider.display_name());
-            session.set_usage_facts(images, body_chars);
+            return;
         }
         // Publishing a policy change and starting the provider are serialized with Settings. If
         // revocation landed while tails or the request were being prepared, this clone is stale.
@@ -293,6 +294,11 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     session.fail(run, e.to_string())
                 }
             };
+            // A write or prune that failed after startup would otherwise degrade the ledger to
+            // memory silently; log each such note once, as the app does for opening issues.
+            for issue in session.ledger_mut().take_issues() {
+                eprintln!("tweakie: usage ledger: {}", issue.message);
+            }
             drop(session);
             log_smoke(&state);
             if !live {
@@ -467,7 +473,7 @@ pub fn open_settings_window(app: AppHandle) {
 
 /// What a request sends, for the usage ledger: image count and visible-text characters. The
 /// text itself is never passed on (ADR-0009).
-fn usage_facts(bundle: &ContextBundle) -> (u64, u64) {
+fn usage_facts(bundle: &ContextBundle, supports_images: bool) -> (u64, u64) {
     let mut images = 0;
     let mut body_chars = 0;
     for item in &bundle.evidence {
@@ -476,11 +482,13 @@ fn usage_facts(bundle: &ContextBundle) -> (u64, u64) {
             EvidenceContent::Text(text) => body_chars += text.chars().count() as u64,
         }
     }
-    // The return tail's last frame is the one the bridge sends, when it has any.
-    if bundle
-        .return_tail
-        .as_ref()
-        .is_some_and(|tail| !tail.frames.is_empty())
+    // The return tail's last frame is the one the bridge sends, when it has any and the
+    // provider accepts images; a text-only model is never sent that frame.
+    if supports_images
+        && bundle
+            .return_tail
+            .as_ref()
+            .is_some_and(|tail| !tail.frames.is_empty())
     {
         images += 1;
     }
@@ -920,6 +928,8 @@ pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), Strin
 
 #[cfg(test)]
 mod tests {
+    use contracts::{AttentionTail, Frame, FrameTier, TailKind};
+
     use super::*;
 
     fn named(id: &str, label: &str) -> AllowedApp {
@@ -927,6 +937,33 @@ mod tests {
             id: id.into(),
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn a_text_only_provider_is_not_charged_for_the_tail_frame() {
+        let bundle = ContextBundle {
+            return_tail: Some(AttentionTail {
+                kind: TailKind::Return,
+                left_at: std::time::SystemTime::UNIX_EPOCH,
+                returned_to: None,
+                frames: vec![Frame {
+                    at: std::time::SystemTime::UNIX_EPOCH,
+                    display: 0,
+                    tier: FrameTier::Tail,
+                    jpeg: Vec::new(),
+                    cursor_crop: None,
+                }],
+                events: Vec::new(),
+                issues: Vec::new(),
+            }),
+            ..ContextBundle::default()
+        };
+        assert_eq!(
+            usage_facts(&bundle, false).0,
+            0,
+            "a text-only provider never receives the tail frame"
+        );
+        assert_eq!(usage_facts(&bundle, true).0, 1);
     }
 
     #[test]

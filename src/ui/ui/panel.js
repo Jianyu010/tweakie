@@ -13,7 +13,7 @@ const { listen } = TAURI.event;
  *   recentActivity: boolean, earlierScreens: number, afterAsking: boolean,
  *   previousTail: boolean, issues: string[] }} ContextSummary
  * @typedef {{ question: string, answer: string }} Turn
- * @typedef {{ inputTokens: number, outputTokens: number, hourCalls: number,
+ * @typedef {{ inputTokens: number | null, outputTokens: number | null, hourCalls: number,
  *   hourTokens: number }} Usage
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
  *   answer: string, status: string | null, error: string | null, busy: boolean,
@@ -172,7 +172,7 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
     visual = state?.vision === true ? "screenshot attached" : "screenshot captured, not sent";
   }
   let full = [place, visual, ...issues].filter(Boolean).join(" · ");
-  if (state?.usage) {
+  if (state?.usage?.inputTokens != null && state.usage.outputTokens != null) {
     full += ` · last call ${state.usage.inputTokens.toLocaleString()} in / ${state.usage.outputTokens.toLocaleString()} out`;
   }
   statusBtn.title = full ? `Context: ${full}` : "Context";
@@ -217,7 +217,9 @@ function buildDetails(c, notes) {
   // Counts only, never content: this is what the last real model call cost.
   if (state?.usage) {
     const usage = state.usage;
-    add("Last call", `${usage.inputTokens.toLocaleString()} in · ${usage.outputTokens.toLocaleString()} out`);
+    if (usage.inputTokens != null && usage.outputTokens != null) {
+      add("Last call", `${usage.inputTokens.toLocaleString()} in · ${usage.outputTokens.toLocaleString()} out`);
+    }
     add(
       "This hour",
       `${usage.hourCalls.toLocaleString()} ${usage.hourCalls === 1 ? "call" : "calls"} · ${usage.hourTokens.toLocaleString()} tokens`,

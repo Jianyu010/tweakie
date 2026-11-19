@@ -90,8 +90,11 @@ pub struct PanelState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSummary {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    /// The last call that spoke or stayed silent. `None` when the detail ring is empty (after a
+    /// restart) or the latest call failed, so the panel never shows a failed call as 0 in/0 out.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// The current hour's persisted totals, shown even when no call happened in this process.
     pub hour_calls: u64,
     pub hour_tokens: u64,
 }
@@ -137,16 +140,25 @@ impl Session {
         &mut self.ledger
     }
 
-    /// Names the provider for the usage record of the next call. Counts only: a display name,
-    /// never a prompt or an answer.
-    pub fn set_usage_model(&mut self, model: impl Into<String>) {
+    /// Names the provider and records what the live request sends, for its usage record: image
+    /// count and visible-text characters. A length, never the text. Counts only.
+    ///
+    /// The run check happens under the same lock as the write, so a run abandoned between
+    /// `request` and this call cannot overwrite the next run's provider or facts. Returns
+    /// whether the facts were recorded.
+    pub fn set_usage_context(
+        &mut self,
+        run: u64,
+        model: impl Into<String>,
+        images: u64,
+        body_chars: u64,
+    ) -> bool {
+        if run != self.run || !self.busy {
+            return false;
+        }
         self.usage_model = Some(model.into());
-    }
-
-    /// Records what the live request sends, for its usage record: image count and visible-text
-    /// characters. A length, never the text.
-    pub fn set_usage_facts(&mut self, images: u64, body_chars: u64) {
         self.usage_facts = (images, body_chars);
+        true
     }
 
     /// Opens a new conversation about `context`.
@@ -432,15 +444,20 @@ impl Session {
             read_only: self.read_only,
             // The session does not own provider configuration; `App::panel_snapshot` fills this.
             vision: false,
-            usage: self.ledger.last().map(|record| {
+            usage: {
                 let totals = self.ledger.hour_totals(SystemTime::now());
-                UsageSummary {
-                    input_tokens: record.input_tokens,
-                    output_tokens: record.output_tokens,
+                let last = self.ledger.recent().iter().rev().find(|record| {
+                    matches!(record.outcome, UsageOutcome::Spoke | UsageOutcome::Silent)
+                });
+                // The hour totals are persisted, so they are worth showing on their own after
+                // a restart; the last-call row needs a record from this process.
+                (last.is_some() || totals.calls > 0).then(|| UsageSummary {
+                    input_tokens: last.map(|record| record.input_tokens),
+                    output_tokens: last.map(|record| record.output_tokens),
                     hour_calls: totals.calls,
                     hour_tokens: totals.tokens,
-                }
-            }),
+                })
+            },
         }
     }
 }
@@ -859,9 +876,8 @@ mod tests {
     #[test]
     fn a_usage_output_charges_the_ledger_and_shows_in_the_panel() {
         let mut s = session();
-        s.set_usage_model("test-model");
         let run = s.begin("What is this?").unwrap();
-        s.set_usage_facts(1, 400);
+        assert!(s.set_usage_context(run, "test-model", 1, 400));
         s.apply(run, AgentOutput::Text("A paper.".into()));
         s.apply(
             run,
@@ -873,8 +889,8 @@ mod tests {
 
         let shown = s.snapshot(Vec::new());
         let usage = shown.usage.expect("the panel shows the last real call");
-        assert_eq!(usage.input_tokens, 812);
-        assert_eq!(usage.output_tokens, 28);
+        assert_eq!(usage.input_tokens, Some(812));
+        assert_eq!(usage.output_tokens, Some(28));
         assert_eq!(usage.hour_calls, 1);
         assert_eq!(usage.hour_tokens, 840);
 
@@ -911,9 +927,8 @@ mod tests {
     #[test]
     fn a_provider_error_charges_one_error_record_without_tokens() {
         let mut s = session();
-        s.set_usage_model("test-model");
         let run = s.begin("q").unwrap();
-        s.set_usage_facts(2, 50);
+        assert!(s.set_usage_context(run, "test-model", 2, 50));
 
         assert!(s.charge_provider_error(run));
         let record = s.ledger().last().unwrap();
@@ -926,6 +941,10 @@ mod tests {
         let usage = s.snapshot(Vec::new()).usage.unwrap();
         assert_eq!(usage.hour_calls, 1);
         assert_eq!(usage.hour_tokens, 0);
+        assert_eq!(
+            usage.input_tokens, None,
+            "a failed call is not shown as a free call"
+        );
         assert!(s.fail(run, "boom".into()));
     }
 
@@ -945,6 +964,71 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_hour_shows_its_totals_without_a_last_call() {
+        let dir = std::env::temp_dir().join(format!(
+            "tweakie-session-usage-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.sqlite3");
+        {
+            let (mut ledger, issues) = Ledger::open(&path);
+            assert!(issues.is_empty(), "{issues:?}");
+            ledger.charge(UsageRecord {
+                at: SystemTime::now(),
+                mode: UsageMode::Dialogue,
+                input_tokens: 10,
+                output_tokens: 2,
+                outcome: UsageOutcome::Spoke,
+                ..UsageRecord::default()
+            });
+        }
+
+        let (ledger, issues) = Ledger::open(&path);
+        assert!(issues.is_empty(), "{issues:?}");
+        let s = Session::with_ledger(ledger);
+        let usage = s
+            .snapshot(Vec::new())
+            .usage
+            .expect("the persisted hour is worth showing");
+        assert_eq!(usage.hour_calls, 1);
+        assert_eq!(usage.hour_tokens, 12);
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (None, None),
+            "details are memory only, so no last call is claimed after a restart"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn setting_usage_context_for_an_abandoned_run_is_refused() {
+        let mut s = session();
+        let old = s.begin("old").unwrap();
+        s.cancel();
+        let fresh = s.begin("new").unwrap();
+
+        assert!(!s.set_usage_context(old, "stale", 9, 900));
+        assert!(s.set_usage_context(fresh, "fresh", 1, 10));
+        s.apply(
+            fresh,
+            AgentOutput::Usage {
+                input_tokens: 100,
+                output_tokens: 5,
+            },
+        );
+
+        let record = s.ledger().last().unwrap();
+        assert_eq!(record.model.as_deref(), Some("fresh"));
+        assert_eq!(record.images, 1);
+        assert_eq!(record.body_chars, 10);
+    }
+
+    #[test]
     fn usage_does_not_survive_a_memory_ledger_but_the_session_keeps_it() {
         let mut s = session();
         let run = s.begin("q").unwrap();
@@ -958,7 +1042,7 @@ mod tests {
         );
         // A new conversation is not a new ledger: the run's cost stays visible.
         s.new_conversation();
-        assert_eq!(s.snapshot(Vec::new()).usage.unwrap().input_tokens, 10);
+        assert_eq!(s.snapshot(Vec::new()).usage.unwrap().input_tokens, Some(10));
     }
 
     #[test]

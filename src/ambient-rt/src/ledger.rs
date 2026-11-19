@@ -66,7 +66,9 @@ impl Ledger {
         };
         let prune_issues = ledger.prune_to(SystemTime::now());
         issues.extend(prune_issues);
-        ledger.issues = issues.clone();
+        // Opening and loading issues go back to the caller; keeping a copy here would report
+        // them a second time when the app drains issues after a call.
+        ledger.issues = Vec::new();
         (ledger, issues)
     }
 
@@ -89,9 +91,16 @@ impl Ledger {
         self.store.as_ref().map(UsageStore::path)
     }
 
-    /// What opening, reading, writing, pruning or clearing reported.
+    /// What writing, pruning or clearing reported since the last [`Self::take_issues`]. Opening
+    /// and loading issues are returned by [`Self::open`].
     pub fn issues(&self) -> &[Issue] {
         &self.issues
+    }
+
+    /// Takes the issues reported since the last call, so the app can log each one once without
+    /// repeating notes as the ledger keeps charging.
+    pub fn take_issues(&mut self) -> Vec<Issue> {
+        std::mem::take(&mut self.issues)
     }
 
     /// The last `detail_keep` calls, oldest first. Memory only, cleared on restart.
