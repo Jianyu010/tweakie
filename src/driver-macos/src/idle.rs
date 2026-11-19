@@ -13,7 +13,7 @@ use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 const ANY_INPUT_EVENT: CGEventType = CGEventType(0xFFFF_FFFF);
 
 /// The idle duration, or `None` when the framework answers with a value that cannot be a
-/// duration (not finite or negative).
+/// duration (not finite, negative or beyond `Duration`'s range).
 pub(crate) fn idle_time() -> Result<Option<Duration>> {
     let seconds = CGEventSource::seconds_since_last_event_type(
         CGEventSourceStateID::CombinedSessionState,
@@ -23,7 +23,7 @@ pub(crate) fn idle_time() -> Result<Option<Duration>> {
 }
 
 fn idle_from_seconds(seconds: f64) -> Option<Duration> {
-    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 #[cfg(test)]
@@ -41,6 +41,7 @@ mod tests {
         assert_eq!(idle_from_seconds(-1.0), None);
         assert_eq!(idle_from_seconds(f64::NAN), None);
         assert_eq!(idle_from_seconds(f64::INFINITY), None);
+        assert_eq!(idle_from_seconds(f64::MAX), None);
     }
 
     #[test]
