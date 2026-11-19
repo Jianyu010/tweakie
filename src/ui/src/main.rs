@@ -2057,8 +2057,10 @@ pub fn open_settings(app: &AppHandle) -> bool {
     }
     let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
         .title("Tweakie Settings")
-        .inner_size(540.0, 720.0)
-        .min_inner_size(480.0, 480.0)
+        // Wide enough for the navigation rail beside one column of settings; narrower windows
+        // collapse the rail to icons (settings.html's 620px breakpoint).
+        .inner_size(720.0, 760.0)
+        .min_inner_size(480.0, 520.0)
         .resizable(true)
         .center()
         .focused(true)
