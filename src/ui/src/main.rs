@@ -2040,6 +2040,15 @@ pub fn hide_panel(app: &AppHandle) {
 
 /// Shows Settings, building the window if needed. False when it could not be built.
 pub fn open_settings(app: &AppHandle) -> bool {
+    open_settings_page(app, None)
+}
+
+/// Shows Settings on one rail page (such as "activity"), building the window if needed.
+fn open_settings_at(app: &AppHandle, page: &str) -> bool {
+    open_settings_page(app, Some(page))
+}
+
+fn open_settings_page(app: &AppHandle, page: Option<&str>) -> bool {
     let state = app.state::<App>();
     {
         // Persist the default choice on first open, like the Swift app.
@@ -2053,9 +2062,18 @@ pub fn open_settings(app: &AppHandle) -> bool {
     if let Some(w) = app.get_webview_window(SETTINGS) {
         let _ = w.show();
         let _ = w.set_focus();
+        if let Some(page) = page {
+            // The window is already loaded; an unknown page id keeps the current page.
+            let _ = w.eval(format!("showPage({page:?})"));
+        }
         return true;
     }
-    let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("settings.html".into()))
+    // The hash is how a fresh window learns its first page; settings.js honors it.
+    let url = match page {
+        Some(page) if page != "model" => format!("settings.html#{page}"),
+        _ => "settings.html".to_string(),
+    };
+    let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App(url.into()))
         .title("Tweakie Settings")
         // Wide enough for the navigation rail beside one column of settings; narrower windows
         // collapse the rail to icons (settings.html's 620px breakpoint).
@@ -2126,7 +2144,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     && on
                     && first
                     && state.can_record()
-                    && open_settings(app)
+                    && open_settings_at(app, "activity")
                 {
                     state.sync_tray(app, false);
                     return;
@@ -2241,7 +2259,7 @@ fn main() {
             if cfg!(target_os = "macos")
                 && state.recording_wanted()
                 && !lock(&state.settings).record_notice_shown
-                && open_settings(handle)
+                && open_settings_at(handle, "activity")
             {
                 lock(&state.settings).record_notice_shown = true;
                 let _ = state.save_settings();

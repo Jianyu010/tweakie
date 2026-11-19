@@ -14,13 +14,17 @@
   became hairline controls with a single accent primary per card; fields align in their own rows
   instead of competing with their labels. Cross-cutting: the rail shows an amber dot only on
   pages that still need a decision (Model not ready, Access missing a permission, Shortcut
-  conflicting), `aria-current` tracks the page and the `h1` receives focus on navigation, the app
-  list gained a filter (hidden when there is nothing to filter, `Escape` clears it), switches and
-  rows are `<label>`-wrapped so the text toggles them, and the rail collapses to icons under
-  620 px. `open_settings` now builds a 720×760 window (min 480×520)
-  so the rail and a 500 px column both fit. No command, event, setting key or `settings.json`
-  field changed; every id the Rust side and the JS handlers use is preserved. Verified by
-  `cargo check -p ui --locked` (exit 0), `cargo fmt --all --check`, `scripts/ci_layers.py` (19
-  crates, DAG intact) and `scripts/ci_usecases.py`; the four pages were rendered headlessly from
-  a stubbed `__TAURI__` harness in light, dark and 500 px-wide layouts. Not verified: a live
-  Tauri run, macOS WebKit rendering, real app-name lengths, and a screen-reader pass.
+  conflicting) and carries the same state in each item's accessible name; `aria-current` tracks
+  the page and the `h1` receives focus on navigation; the app list gained a filter (hidden, with
+  a stale needle cleared, when there is nothing to filter; `Escape` clears it); switches and
+  rows are `<label>`-wrapped so the text toggles them; and the rail collapses to icons under
+  620 px. `open_settings` now builds a 720×760 window (min 480×520) so the rail and a 500 px
+  column both fit. A caller that needs one page can pass it (`open_settings_at`): the macOS
+  first-run "Record Recent Activity" flow and the unseen-notice startup flow open Settings on
+  Activity (`settings.html#activity`), so the screen-access note and the switch are on screen.
+  No command, event, setting key or `settings.json` field changed; every id the Rust side and
+  the JS handlers use is preserved. Verified by `cargo check -p ui --locked` (exit 0),
+  `cargo fmt --all --check`, `scripts/ci_layers.py` (19 crates, DAG intact) and
+  `scripts/ci_usecases.py`; the four pages were rendered headlessly from a stubbed `__TAURI__`
+  harness in light, dark and 500 px-wide layouts. Not verified: a live Tauri run, macOS WebKit
+  rendering, real app-name lengths, and a screen-reader pass.

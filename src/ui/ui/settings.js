@@ -82,10 +82,13 @@ for (const nav of document.querySelectorAll(".nav-item")) {
 
 /** @param {string} page @param {boolean} show */
 function flagPage(page, show) {
-  const flag = /** @type {HTMLElement | null} */ (
-    document.querySelector(`.nav-flag[data-flag="${page}"]`)
-  );
+  const nav = $nav(page);
+  if (!nav) return;
+  const flag = /** @type {HTMLElement | null} */ (nav.querySelector(".nav-flag"));
   if (flag) flag.hidden = !show;
+  // The dot is decorative; carry the same state in the rail item's accessible name.
+  const name = nav.title || page;
+  nav.setAttribute("aria-label", show ? `${name}, needs attention` : name);
 }
 
 /* ---- Status --------------------------------------------------------------- */
@@ -292,11 +295,13 @@ function renderAllowedApps() {
   const allowed = new Set(allowedApps.map((app) => appKey(app.id)));
   const stale = new Set(staleApps.map(appKey));
   const all = appAccessRows();
+  // No apps to sift: hide the filter and drop a stale needle. It cannot be cleared while the
+  // row is hidden, and it would silently hide apps that appear on the next Refresh.
+  const filterRow = $("app-filter-row");
+  filterRow.hidden = all.length === 0;
+  if (filterRow.hidden) appFilter.value = "";
   const needle = appFilter.value.trim().toLowerCase();
-  // No apps to sift: the filter would be a dead control, and a leftover needle must not
-  // make an empty list read as "0 of 0".
-  $("app-filter-row").hidden = all.length === 0;
-  const filtering = needle !== "" && all.length > 0;
+  const filtering = needle !== "";
   const rows = filtering
     ? all.filter((app) => app.label.toLowerCase().includes(needle) || app.id.toLowerCase().includes(needle))
     : all;
@@ -506,7 +511,9 @@ $("perm-recheck").onclick = refresh;
 // The tray toggles recording too; keep the switch in step with it.
 listen("recording-changed", () => refresh());
 
-showPage("model");
+// A window opened for one flow (the macOS recording notice) arrives as settings.html#activity;
+// an unknown id falls back to Model inside showPage.
+showPage(location.hash.replace(/^#/, "") || "model");
 refresh().then(() => {
   if (agentSelect.value === "claude-code") checkClaudeCode();
   loadRunningApps();
