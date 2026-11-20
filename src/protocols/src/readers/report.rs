@@ -544,8 +544,23 @@ impl ReaderReport {
                 if selection.is_empty() {
                     return None;
                 }
-                let byte = self.content.find(selection)?;
-                let at = self.content[..byte].chars().count();
+                // Search the visible section when the live reader marked one: the prefix before
+                // the marker is earlier page text, and a short selection ("the") would otherwise
+                // centre the slice on an unrelated occurrence there.
+                let visible = match self.content.find(VIEWPORT_MARKER) {
+                    Some(marker) => marker + VIEWPORT_MARKER.len(),
+                    None => 0,
+                };
+                let visible_text = &self.content[visible..];
+                let mut occurrences = visible_text.match_indices(selection);
+                let (byte, _) = occurrences.next()?;
+                // A selection that repeats has no positional evidence to pick one occurrence;
+                // the line arm avoids the same ambiguity by counting newlines. Silently slicing
+                // the first one would report `Selection` for text the user did not select.
+                if occurrences.next().is_some() {
+                    return None;
+                }
+                let at = self.content[..visible + byte].chars().count();
                 // Centre the selection, but keep a full window at the tail and never start past
                 // the head when the whole window fits: a selection near the end must not halve
                 // the requested context or claim truncation it did not apply.
@@ -569,7 +584,9 @@ impl ReaderReport {
                         // the downgrade instead of showing the wrong part of the prefix.
                         let total = self.content_total_chars.max(len);
                         let target = (pct * total as f64).round() as usize;
-                        if total > len && target >= len {
+                        // A truncated window is the first len-1 characters plus the ellipsis at
+                        // len-1, so a target on that last slot is past the retained text.
+                        if total > len && target >= len.saturating_sub(1) {
                             return None;
                         }
                         // Keep a full window at the tail: a bottom-of-page ratio would
@@ -653,10 +670,14 @@ impl ReaderReport {
 
     /// The trusted playback moment the caption/transcript window was centered on.
     fn timecode(&self) -> Option<f64> {
+        // Each lookup is validated before the next is tried: a caption field holding a sentinel
+        // (-1, NaN) must not hide a usable transcript anchor behind it.
         ["caption.anchor_s", "transcript.anchor_s"]
             .into_iter()
-            .find_map(|name| self.position_f64(name))
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .find_map(|name| {
+                self.position_f64(name)
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            })
     }
 
     /// Render the stable metadata block and bounded content window.
@@ -1011,6 +1032,48 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_that_repeats_without_a_viewport_degrades_instead_of_guessing() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "the cat")
+        .content_window("the cat sat on the cat mat", 4_096);
+        let (_, anchor) = report.slice_body(BodyAnchor::Selection, 10);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_selection_is_found_in_the_live_viewport_section_not_the_prefix() {
+        // "target" appears once before the marker and once in the visible section; the slice
+        // must centre the visible occurrence, not the earlier page text.
+        let text = format!(
+            "{}target{}{}{}target{}",
+            "p".repeat(20),
+            "q".repeat(20),
+            VIEWPORT_MARKER,
+            "y".repeat(30),
+            "z".repeat(30)
+        );
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "target")
+        .content_window(text, 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 20);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert!(body.contains("target"), "{body}");
+        assert!(!body.contains('p') && !body.contains('q'), "{body}");
+    }
+
+    #[test]
     fn a_selection_anchor_puts_the_selection_inside_the_slice() {
         let mut report = ReaderReport::new(
             ReaderKind::WebPage,
@@ -1078,6 +1141,26 @@ mod tests {
         let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.8 }, 100);
         assert_eq!(anchor, BodyAnchor::Head);
         assert_eq!(body.chars().count(), 100);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_viewport_target_on_the_truncation_ellipsis_degrades() {
+        // The kept window is the first 999 characters plus '…' at index 999; a 9.99% scroll of
+        // the 10,000-character document lands on that ellipsis, not on retained text.
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.0999")
+        .content_window("a".repeat(10_000), 1_000);
+        let (_, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.0999 }, 10);
+        assert_eq!(anchor, BodyAnchor::Head);
         assert!(
             report
                 .issues
@@ -1209,6 +1292,18 @@ mod tests {
         let (body, anchor) = report.slice_body(BodyAnchor::Timecode { anchor_s: 42.0 }, 9);
         assert_eq!(anchor, BodyAnchor::Timecode { anchor_s: 42.0 });
         assert_eq!(body, "[00:00:12");
+    }
+
+    #[test]
+    fn an_invalid_caption_anchor_does_not_hide_a_valid_transcript_anchor() {
+        let report = |caption: &str| {
+            ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
+                .position("caption.anchor_s", caption)
+                .position("transcript.anchor_s", "42.5")
+                .content_window("transcript words", 4_096)
+        };
+        assert_eq!(report("-1").timecode(), Some(42.5));
+        assert_eq!(report("NaN").timecode(), Some(42.5));
     }
 
     #[test]
