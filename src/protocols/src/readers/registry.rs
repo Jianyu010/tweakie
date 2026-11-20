@@ -80,12 +80,14 @@ fn add_spent(total: &mut Budget, spent: &Budget) {
 /// Take what one reader spent out of the capture's remaining budget, so the readers that follow
 /// see the true remainder instead of the whole cap each. A spent amount the caller did not
 /// report, or one larger than the remainder, leaves the axis at zero rather than overdrawing it.
+/// An axis with no cap stays uncapped: `None` means unlimited, and subtracting from it would turn
+/// the first reported spend into a zero budget for every later reader.
 fn take_left(left: &mut Budget, spent: &Budget) {
-    if let Some(cost) = spent.cost_micro_usd {
-        left.cost_micro_usd = Some(left.cost_micro_usd.unwrap_or(0).saturating_sub(cost));
+    if let (Some(cap), Some(cost)) = (left.cost_micro_usd, spent.cost_micro_usd) {
+        left.cost_micro_usd = Some(cap.saturating_sub(cost));
     }
-    if let Some(actions) = spent.actions {
-        left.actions = Some(left.actions.unwrap_or(0).saturating_sub(actions));
+    if let (Some(cap), Some(actions)) = (left.actions, spent.actions) {
+        left.actions = Some(cap.saturating_sub(actions));
     }
 }
 
@@ -1340,6 +1342,27 @@ mod tests {
             [Some(40)],
             "the second reader sees the remainder"
         );
+        assert_eq!(out.spent.cost_micro_usd, Some(60));
+        assert_eq!(out.evidence.len(), 1);
+    }
+
+    #[test]
+    fn an_uncapped_budget_stays_uncapped_after_a_reader_spends() {
+        // `None` means unlimited. Subtracting from it would turn the first reported spend into a
+        // zero cap and starve every later reader in the capture.
+        let mut first = FakeReader::new("first_reader", ReaderKind::Document);
+        first.behaviour = Behaviour::FailSpending(60);
+        let second = FakeReader::new("second_reader", ReaderKind::Document);
+        let seen = Arc::clone(&second.seen_cost);
+        let registry = ReaderRegistry::new(vec![Arc::new(first), Arc::new(second)]);
+        let out = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(seen.lock().unwrap().as_slice(), [None]);
         assert_eq!(out.spent.cost_micro_usd, Some(60));
         assert_eq!(out.evidence.len(), 1);
     }

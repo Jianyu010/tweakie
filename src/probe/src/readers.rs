@@ -271,10 +271,22 @@ impl ToolRegistryPort for ReaderToolPort {
             self.allow_high_cost,
             self.chars,
         );
-        // A reader that failed is one item's absence, not a failed step: its issue is reported as
-        // a downgraded note, as it is when the readers run outside a hunt. Only a cancelled hunt
-        // keeps the raw kind, so a cancelled capture is not presented as a completed step.
+        // A cancelled hunt stops mid-rung: partial evidence is dropped and the step fails with
+        // `Cancelled`, so a cancelled capture is never presented as an answered step (the same
+        // rule as `capture_readers_from`). What the readers spent before the cancellation still
+        // counts against the hunt.
         let capture_cancelled = cancel.is_cancelled();
+        if capture_cancelled {
+            return Err(ToolFailure::spent(
+                Issue::new(
+                    IssueKind::Cancelled,
+                    "cancelled while the readers were running",
+                ),
+                captured.spent,
+            ));
+        }
+        // A reader that failed is one item's absence, not a failed step: its issue is reported as
+        // a downgraded note, as it is when the readers run outside a hunt.
         Ok(ToolOutcome {
             evidence: captured.evidence,
             issues: captured
@@ -672,7 +684,8 @@ mod tests {
             outcome.issues
         );
 
-        // A cancelled hunt keeps its kind, so the capture is not presented as a completed step.
+        // A cancelled hunt fails the step and drops the partial evidence, so it is not presented
+        // as answered (F11).
         let cancel = Cancel::default();
         cancel.cancel();
         let cancelled = port
@@ -682,15 +695,8 @@ mod tests {
                 Budget::default(),
                 &cancel,
             )
-            .unwrap();
-        assert!(
-            cancelled
-                .issues
-                .iter()
-                .any(|issue| issue.kind == IssueKind::Cancelled),
-            "{:?}",
-            cancelled.issues
-        );
+            .unwrap_err();
+        assert_eq!(cancelled.issue.kind, IssueKind::Cancelled);
 
         let unknown = port
             .invoke(
