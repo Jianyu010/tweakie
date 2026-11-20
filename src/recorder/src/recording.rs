@@ -3,6 +3,8 @@
 //! in-memory buffer; nothing is written anywhere.
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -170,6 +172,11 @@ struct Stop {
     /// never lost between the flag check and the wait.
     signal: Mutex<()>,
     cv: Condvar,
+    /// How many waiters are inside `wait_timeout` right now. Only a test reads it, so it can wait
+    /// until the waiter has actually parked instead of sleeping a guessed interval and letting a
+    /// stop that arrives early pass through the flag check instead of the notification.
+    #[cfg(test)]
+    parked: AtomicUsize,
 }
 
 impl Stop {
@@ -178,6 +185,8 @@ impl Stop {
             stopped: AtomicBool::new(false),
             signal: Mutex::new(()),
             cv: Condvar::new(),
+            #[cfg(test)]
+            parked: AtomicUsize::new(0),
         }
     }
 
@@ -200,10 +209,14 @@ impl Stop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
+            #[cfg(test)]
+            self.parked.fetch_add(1, Ordering::SeqCst);
             let (next, _timeout) = self
                 .cv
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            self.parked.fetch_sub(1, Ordering::SeqCst);
             guard = next;
         }
     }
@@ -1101,6 +1114,16 @@ mod tests {
         assert!(!stop.is_stopped());
     }
 
+    /// Spins until the waiter is inside `wait_timeout`, so the stop that follows is delivered by
+    /// the notification rather than read from the flag on the first check.
+    fn wait_until_parked(stop: &Stop) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stop.parked.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the waiter never parked");
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn a_stop_wakes_a_waiting_tick_within_fifty_milliseconds() {
         let stop = Arc::new(Stop::new());
@@ -1109,7 +1132,7 @@ mod tests {
             // Far longer than the test can run, so only the stop can end it in time.
             std::thread::spawn(move || stop.wait_until(Instant::now() + Duration::from_secs(30)))
         };
-        std::thread::sleep(Duration::from_millis(20));
+        wait_until_parked(&stop);
         let stopped_at = Instant::now();
         stop.stop();
         waiting.join().unwrap();
