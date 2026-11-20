@@ -43,8 +43,8 @@ use std::time::{Duration, SystemTime};
 
 use common::one_line;
 use contracts::{
-    Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
-    Provenance, Redaction, RedactionStatus, Tier, Trust,
+    BodyAnchor, Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle,
+    Issue, IssueKind, Provenance, Redaction, RedactionStatus, Tier, Trust,
 };
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +69,8 @@ const MAX_LOCATOR_CHARS: usize = 2_048;
 /// One metadata value; selection, title and note text are bounded here too.
 const MAX_METADATA_CHARS: usize = 400;
 const MAX_FIELD_NAME_CHARS: usize = 48;
+/// The separator the live web reader puts before the text currently in the viewport.
+const VIEWPORT_MARKER: &str = "\n--- viewport ---\n";
 
 /// What kind of long content the reader read. This is also the manifest's content key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -441,6 +443,256 @@ impl ReaderReport {
         &self.content
     }
 
+    /// The anchor this report most plausibly means (spec §2.4): selection, then viewport, then
+    /// page, then line, then timecode, else the head. Each anchor is gated by its reader kind, so
+    /// a PDF is never sliced by a `line` key and a web page is never sliced by a `page` key.
+    ///
+    /// A web page whose ratio is missing or not finite (a page that cannot scroll reports NaN)
+    /// still has a viewport when the live marker is present; it is offered as
+    /// [`BodyAnchor::Viewport`] with a zero ratio, which `slice_body` ignores in favour of the
+    /// marker.
+    pub fn preferred_anchor(&self) -> BodyAnchor {
+        if self
+            .attention_value("selection")
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            return BodyAnchor::Selection;
+        }
+        match self.kind {
+            ReaderKind::WebPage => {
+                if let Some(pct) = self.position_f64("viewport_scroll_pct")
+                    && pct.is_finite()
+                {
+                    return BodyAnchor::Viewport {
+                        scroll_pct: pct.clamp(0.0, 1.0),
+                    };
+                }
+                if self.content.contains(VIEWPORT_MARKER) {
+                    return BodyAnchor::Viewport { scroll_pct: 0.0 };
+                }
+            }
+            ReaderKind::Pdf => {
+                if let Some(page) = self.position_u64("page").filter(|page| *page > 0)
+                    && let Ok(page) = u32::try_from(page)
+                {
+                    return BodyAnchor::Page { page };
+                }
+            }
+            ReaderKind::Document => {
+                if let Some(line) = self.position_u64("line").filter(|line| *line > 0) {
+                    return BodyAnchor::Line { line };
+                }
+            }
+            ReaderKind::Video | ReaderKind::Audio => {
+                if let Some(anchor_s) = self.timecode() {
+                    return BodyAnchor::Timecode { anchor_s };
+                }
+            }
+            ReaderKind::ScreenText => {}
+        }
+        BodyAnchor::Head
+    }
+
+    /// Slice the kept window around `anchor`, returning the body and the anchor actually used.
+    ///
+    /// `content_total_chars` stays the original document length; only `content_included_chars`
+    /// and `content_truncated` change, exactly as `bound_content` would have set them (spec
+    /// §2.4.1③). A missing, unlocatable or out-of-window anchor falls back to
+    /// [`BodyAnchor::Head`] and records a `Downgraded` issue, so the summary can show why the
+    /// body starts at the top. A zero `chars` clears the body and its accounting rather than
+    /// leaving the previous window in place.
+    ///
+    /// This consumes the window once: call it before `into_evidence` and do not slice again, or
+    /// offsets would be relative to the already-sliced text.
+    pub fn slice_body(&mut self, anchor: BodyAnchor, chars: usize) -> (String, BodyAnchor) {
+        let cap = chars.min(MAX_INLINE_CONTENT_CHARS);
+        let body: Vec<char> = self.content.chars().collect();
+        let len = body.len();
+        let (start, used) = match self.locate_anchor(anchor, cap, len) {
+            Some(located) => located,
+            None => {
+                if anchor != BodyAnchor::Head {
+                    self.issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        "the requested body anchor is not in this reader report; the body starts \
+                         at the head",
+                    ));
+                }
+                (0, BodyAnchor::Head)
+            }
+        };
+        let start = start.min(len);
+        let end = (start + cap).min(len);
+        let text: String = body[start..end].iter().collect();
+        self.content = text.clone();
+        self.content_included_chars = text.chars().count();
+        self.content_truncated |= start > 0 || end < len;
+        (text, used)
+    }
+
+    /// Where the anchor puts the slice, and what anchor was actually usable. `None` means the
+    /// anchor is absent, malformed, or belongs to another reader kind.
+    fn locate_anchor(
+        &self,
+        anchor: BodyAnchor,
+        cap: usize,
+        len: usize,
+    ) -> Option<(usize, BodyAnchor)> {
+        match anchor {
+            BodyAnchor::Selection => {
+                let selection = self.attention_value("selection")?.trim();
+                if selection.is_empty() {
+                    return None;
+                }
+                // Search the visible section when the live reader marked one: the prefix before
+                // the marker is earlier page text, and a short selection ("the") would otherwise
+                // centre the slice on an unrelated occurrence there.
+                let visible = match self.content.find(VIEWPORT_MARKER) {
+                    Some(marker) => marker + VIEWPORT_MARKER.len(),
+                    None => 0,
+                };
+                let visible_text = &self.content[visible..];
+                let mut local = visible_text.match_indices(selection);
+                let first = local.next();
+                // A selection that repeats has no positional evidence to pick one occurrence;
+                // the line arm avoids the same ambiguity by counting newlines. Silently slicing
+                // the first one would report `Selection` for text the user did not select.
+                if first.is_some() && local.next().is_some() {
+                    return None;
+                }
+                let at = match first {
+                    Some((byte, _)) => self.content[..visible + byte].chars().count(),
+                    None => {
+                        // A selection only in the prefix is still part of the report and may be
+                        // exactly what the user highlighted; take it when the whole content
+                        // holds it once, or degrade when even that is ambiguous.
+                        let mut all = self.content.match_indices(selection);
+                        let (byte, _) = all.next()?;
+                        if all.next().is_some() {
+                            return None;
+                        }
+                        self.content[..byte].chars().count()
+                    }
+                };
+                // Centre the selection, but keep a full window at the tail and never start past
+                // the head when the whole window fits: a selection near the end must not halve
+                // the requested context or claim truncation it did not apply.
+                let start = at.saturating_sub(cap / 2);
+                let start = if cap < len { start.min(len - cap) } else { 0 };
+                Some((start, BodyAnchor::Selection))
+            }
+            BodyAnchor::Viewport { scroll_pct } => {
+                if self.kind != ReaderKind::WebPage || !scroll_pct.is_finite() {
+                    return None;
+                }
+                let pct = scroll_pct.clamp(0.0, 1.0);
+                // The live page reader appends the actual viewport text; prefer it to a ratio.
+                let start = match self.content.find(VIEWPORT_MARKER) {
+                    Some(marker) => self.content[..marker + VIEWPORT_MARKER.len()]
+                        .chars()
+                        .count(),
+                    None => {
+                        // The ratio is a fraction of the whole document, but only the kept
+                        // window is here. A target beyond it cannot be sliced honestly: report
+                        // the downgrade instead of showing the wrong part of the prefix.
+                        let total = self.content_total_chars.max(len);
+                        let target = (pct * total as f64).round() as usize;
+                        // A truncated window is the first len-1 characters plus the ellipsis at
+                        // len-1, so a target on that last slot is past the retained text.
+                        if total > len && target >= len.saturating_sub(1) {
+                            return None;
+                        }
+                        // Keep a full window at the tail: a bottom-of-page ratio would
+                        // otherwise land on the last few characters, or past the end.
+                        if cap < len { target.min(len - cap) } else { 0 }
+                    }
+                };
+                Some((start, BodyAnchor::Viewport { scroll_pct: pct }))
+            }
+            BodyAnchor::Page { page } => {
+                if self.kind != ReaderKind::Pdf || page == 0 {
+                    return None;
+                }
+                let reported = self.position_u64("page")?;
+                if u32::try_from(reported).ok()? != page {
+                    return None;
+                }
+                // PDF content is already exactly the current page; do not re-window by a ratio.
+                Some((0, BodyAnchor::Page { page }))
+            }
+            BodyAnchor::Line { line } => {
+                if self.kind != ReaderKind::Document || line == 0 {
+                    return None;
+                }
+                // The report names the line its position refers to; slicing a different line
+                // and reporting the requested number would misplace the body.
+                if self.position_u64("line")? != line {
+                    return None;
+                }
+                // The content starts at the document head, so its newlines carry the same
+                // 1-based numbering. Count to the line instead of searching for `line_text`,
+                // which can occur earlier in the document.
+                let mut number = 1;
+                for (index, c) in self.content.chars().enumerate() {
+                    if number == line {
+                        return Some((index, BodyAnchor::Line { line }));
+                    }
+                    if c == '\n' {
+                        number += 1;
+                    }
+                }
+                None
+            }
+            BodyAnchor::Timecode { anchor_s } => {
+                if !matches!(self.kind, ReaderKind::Video | ReaderKind::Audio) {
+                    return None;
+                }
+                let reported = self.timecode()?;
+                // NaN compares false against any bound, so reject non-finite anchors explicitly.
+                if !anchor_s.is_finite() || (reported - anchor_s).abs() > 0.5 {
+                    return None;
+                }
+                // The caption/transcript window is already centered on the moment.
+                Some((0, BodyAnchor::Timecode { anchor_s: reported }))
+            }
+            BodyAnchor::Head => Some((0, BodyAnchor::Head)),
+        }
+    }
+
+    fn position_value(&self, name: &str) -> Option<&str> {
+        self.position
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| field.value.as_str())
+    }
+
+    fn attention_value(&self, name: &str) -> Option<&str> {
+        self.attention
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| field.value.as_str())
+    }
+
+    fn position_f64(&self, name: &str) -> Option<f64> {
+        self.position_value(name)?.trim().parse().ok()
+    }
+
+    fn position_u64(&self, name: &str) -> Option<u64> {
+        self.position_value(name)?.trim().parse().ok()
+    }
+
+    /// The trusted playback moment the caption/transcript window was centered on.
+    fn timecode(&self) -> Option<f64> {
+        // Each lookup is validated before the next is tried: a caption field holding a sentinel
+        // (-1, NaN) must not hide a usable transcript anchor behind it.
+        ["caption.anchor_s", "transcript.anchor_s"]
+            .into_iter()
+            .find_map(|name| {
+                self.position_f64(name)
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            })
+    }
+
     /// Render the stable metadata block and bounded content window.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -761,6 +1013,458 @@ mod tests {
         let (_, rendered) = text.split_once("---\n").unwrap();
         assert_eq!(report.content(), rendered);
         assert_eq!(report.content(), "page three text");
+    }
+
+    #[test]
+    fn a_selection_near_the_end_keeps_a_full_window() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "tail")
+        .content_window(format!("{}tail", "x".repeat(100)), 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 40);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert_eq!(body.chars().count(), 40);
+        assert!(body.ends_with("tail"), "{body}");
+    }
+
+    #[test]
+    fn a_selection_in_a_window_that_fits_keeps_the_whole_window() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "mid")
+        .content_window("aaa mid bbb", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 100);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert_eq!(body, "aaa mid bbb");
+        assert_eq!(report.content_included_chars, 11);
+        assert!(!report.content_truncated);
+    }
+
+    #[test]
+    fn a_selection_that_repeats_without_a_viewport_degrades_instead_of_guessing() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "the cat")
+        .content_window("the cat sat on the cat mat", 4_096);
+        let (_, anchor) = report.slice_body(BodyAnchor::Selection, 10);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_selection_is_found_in_the_live_viewport_section_not_the_prefix() {
+        // "target" appears once before the marker and once in the visible section; the slice
+        // must centre the visible occurrence, not the earlier page text.
+        let text = format!(
+            "{}target{}{}{}target{}",
+            "p".repeat(20),
+            "q".repeat(20),
+            VIEWPORT_MARKER,
+            "y".repeat(30),
+            "z".repeat(30)
+        );
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "target")
+        .content_window(text, 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 20);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert!(body.contains("target"), "{body}");
+        assert!(!body.contains('p') && !body.contains('q'), "{body}");
+    }
+
+    #[test]
+    fn a_selection_only_in_the_prefix_is_still_found() {
+        // The highlight can sit in the earlier page text the reader kept before the marker; it is
+        // the only occurrence, so there is nothing ambiguous about using it.
+        let text = format!(
+            "{}target{}{}visible text{}",
+            "p".repeat(20),
+            "q".repeat(20),
+            VIEWPORT_MARKER,
+            "z".repeat(30)
+        );
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "target")
+        .content_window(text, 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 20);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert!(body.contains("target"), "{body}");
+    }
+
+    #[test]
+    fn a_selection_anchor_puts_the_selection_inside_the_slice() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "highlighted sentence")
+        .content_window(
+            format!(
+                "{} highlighted sentence {}",
+                "x".repeat(100),
+                "y".repeat(100)
+            ),
+            4_096,
+        );
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 80);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert_eq!(body.chars().count(), 80);
+        assert!(body.contains("highlighted sentence"), "{body}");
+        assert_eq!(report.content_total_chars, 222);
+        assert_eq!(report.content_included_chars, 80);
+        assert!(report.content_truncated);
+    }
+
+    #[test]
+    fn a_viewport_anchor_slices_around_the_scroll_ratio() {
+        let text = format!("{}MIDDLE{}", "a".repeat(400), "b".repeat(594));
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.4000")
+        .content_window(text, 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, 100);
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.4 });
+        assert!(body.starts_with("MIDDLE"), "{body}");
+    }
+
+    #[test]
+    fn a_viewport_ratio_is_a_fraction_of_the_whole_document_not_the_window() {
+        // Only the first 1,000 characters are kept of a 10,000-character body; a 5% scroll
+        // must land at character 500 of the document, not 5% of the retained prefix.
+        let text = format!("{}MARK{}", "a".repeat(500), "b".repeat(9_496));
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.0500")
+        .content_window(text, 1_000);
+        assert_eq!(report.content_total_chars, 10_000);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.05 }, 40);
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.05 });
+        assert!(body.starts_with("MARK"), "{body}");
+    }
+
+    #[test]
+    fn a_viewport_ratio_beyond_the_kept_window_degrades_instead_of_mislocating() {
+        // An 80% scroll of a 10,000-character body sits past the 1,000-character window.
+        let text = "a".repeat(10_000);
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.8000")
+        .content_window(text, 1_000);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.8 }, 100);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body.chars().count(), 100);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_viewport_target_on_the_truncation_ellipsis_degrades() {
+        // The kept window is the first 999 characters plus '…' at index 999; a 9.99% scroll of
+        // the 10,000-character document lands on that ellipsis, not on retained text.
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.0999")
+        .content_window("a".repeat(10_000), 1_000);
+        let (_, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.0999 }, 10);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_viewport_at_the_bottom_keeps_a_full_window() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "1.0000")
+        .content_window(format!("{}END", "a".repeat(100)), 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 1.0 }, 10);
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 1.0 });
+        assert_eq!(body.chars().count(), 10);
+        assert!(body.ends_with("END"), "{body}");
+    }
+
+    #[test]
+    fn the_live_viewport_section_wins_over_the_ratio() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.9000")
+        .content_window("body text\n--- viewport ---\nVISIBLE TEXT", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.9 }, 100);
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.9 });
+        assert!(body.starts_with("VISIBLE TEXT"), "{body}");
+    }
+
+    #[test]
+    fn a_live_marker_without_a_usable_ratio_is_still_the_preferred_viewport() {
+        // A page with nothing to scroll reports NaN; the marker is the only viewport evidence.
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "NaN")
+        .content_window("body\n--- viewport ---\nVISIBLE", 4_096);
+        let anchor = report.preferred_anchor();
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.0 });
+        let (body, used) = report.slice_body(anchor, 100);
+        assert_eq!(used, BodyAnchor::Viewport { scroll_pct: 0.0 });
+        assert_eq!(body, "VISIBLE");
+    }
+
+    #[test]
+    fn a_page_anchor_uses_the_page_the_report_already_holds() {
+        let mut report = report();
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 3 }, 16);
+        assert_eq!(body, "page three text");
+        assert_eq!(anchor, BodyAnchor::Page { page: 3 });
+        assert!(!report.content_truncated);
+    }
+
+    #[test]
+    fn an_unknown_page_falls_back_to_head_with_an_issue() {
+        let mut report = report();
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 2 }, 16);
+        assert_eq!(body, "page three text");
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_line_anchor_starts_at_the_numbered_line_even_with_duplicate_text() {
+        // "dup" appears on all three lines; the slice must start at line 3, not the first hit.
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .position("line", "3")
+        .position("line_text", "dup")
+        .content_window("dup\ndup\ndup", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 3 }, 3);
+        assert_eq!(anchor, BodyAnchor::Line { line: 3 });
+        assert_eq!(report.content_included_chars, 3);
+        assert!(body.ends_with("dup"), "{body}");
+    }
+
+    #[test]
+    fn a_line_anchor_for_a_line_the_report_does_not_hold_degrades() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .position("line", "7")
+        .position("line_text", "line seven")
+        .content_window("line one\nline two\nline three", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 5 }, 8);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body, "line one");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_line_anchor_counts_newlines_when_no_line_text_is_reported() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .position("line", "3")
+        .content_window("line one\nline two\nline three", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 3 }, 10);
+        assert_eq!(anchor, BodyAnchor::Line { line: 3 });
+        assert_eq!(body, "line three");
+    }
+
+    #[test]
+    fn a_timecode_anchor_takes_the_already_centered_window_from_the_front() {
+        let mut report = ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
+            .position("caption.anchor_s", "42.000")
+            .content_window("[00:00:12.000 - 00:00:42.000] words", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Timecode { anchor_s: 42.0 }, 9);
+        assert_eq!(anchor, BodyAnchor::Timecode { anchor_s: 42.0 });
+        assert_eq!(body, "[00:00:12");
+    }
+
+    #[test]
+    fn an_invalid_caption_anchor_does_not_hide_a_valid_transcript_anchor() {
+        let report = |caption: &str| {
+            ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
+                .position("caption.anchor_s", caption)
+                .position("transcript.anchor_s", "42.5")
+                .content_window("transcript words", 4_096)
+        };
+        assert_eq!(report("-1").timecode(), Some(42.5));
+        assert_eq!(report("NaN").timecode(), Some(42.5));
+    }
+
+    #[test]
+    fn a_non_finite_timecode_degrades_instead_of_matching() {
+        let mut report = ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
+            .position("caption.anchor_s", "42.000")
+            .content_window("caption words", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Timecode { anchor_s: f64::NAN }, 7);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body, "caption");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn slicing_reuses_the_content_accounting() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .content_window("a".repeat(1_000), 2_000);
+        let (body, anchor) = report.slice_body(BodyAnchor::Head, 100);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body.chars().count(), 100);
+        assert_eq!(report.content_total_chars, 1_000);
+        assert_eq!(report.content_included_chars, 100);
+        assert!(report.content_truncated);
+    }
+
+    #[test]
+    fn a_zero_cap_clears_the_body_and_its_accounting() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .content_window("hello world", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Head, 0);
+        assert!(body.is_empty());
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(report.content.is_empty());
+        assert_eq!(report.content_included_chars, 0);
+        assert!(report.content_truncated);
+        assert_eq!(report.content_total_chars, 11);
+    }
+
+    #[test]
+    fn a_zero_cap_on_an_unlocatable_anchor_still_records_the_downgrade() {
+        let mut report =
+            ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("file:///tmp/a.pdf"))
+                .position("page", "3")
+                .content_window("page three", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 2 }, 0);
+        assert!(body.is_empty());
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn slicing_never_splits_a_character() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .content_window("日本語のテキスト".repeat(10), 4_096);
+        let (body, _) = report.slice_body(BodyAnchor::Head, 7);
+        assert_eq!(body.chars().count(), 7);
+        assert_eq!(report.content_included_chars, 7);
+    }
+
+    #[test]
+    fn preferred_anchor_follows_the_documented_priority() {
+        let selection = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "sel")
+        .position("viewport_scroll_pct", "0.5000")
+        .content_window("sel body", 100);
+        assert_eq!(selection.preferred_anchor(), BodyAnchor::Selection);
+
+        let viewport = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.5000")
+        .content_window("body", 100);
+        assert_eq!(
+            viewport.preferred_anchor(),
+            BodyAnchor::Viewport { scroll_pct: 0.5 }
+        );
+
+        assert_eq!(report().preferred_anchor(), BodyAnchor::Selection);
+        let pdf = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("file:///tmp/a.pdf"))
+            .position("page", "3")
+            .content_window("page three", 100);
+        assert_eq!(pdf.preferred_anchor(), BodyAnchor::Page { page: 3 });
+
+        let document = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .position("line", "7")
+        .content_window("lines", 100);
+        assert_eq!(document.preferred_anchor(), BodyAnchor::Line { line: 7 });
+
+        let video = ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
+            .position("caption.anchor_s", "12.500")
+            .content_window("captions", 100);
+        assert_eq!(
+            video.preferred_anchor(),
+            BodyAnchor::Timecode { anchor_s: 12.5 }
+        );
+
+        let screen = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .position("window", "Notepad")
+            .content_window("text", 100);
+        assert_eq!(screen.preferred_anchor(), BodyAnchor::Head);
     }
 
     #[test]
