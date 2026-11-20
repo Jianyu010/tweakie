@@ -487,8 +487,10 @@ impl ReaderReport {
     ///
     /// `content_total_chars` stays the original document length; only `content_included_chars`
     /// and `content_truncated` change, exactly as `bound_content` would have set them (spec
-    /// §2.4.1③). A missing or unlocatable anchor falls back to [`BodyAnchor::Head`] and records a
-    /// `Downgraded` issue, so the summary can show why the body starts at the top.
+    /// §2.4.1③). A missing, unlocatable or out-of-window anchor falls back to
+    /// [`BodyAnchor::Head`] and records a `Downgraded` issue, so the summary can show why the
+    /// body starts at the top. A zero `chars` clears the body and its accounting rather than
+    /// leaving the previous window in place.
     ///
     /// This consumes the window once: call it before `into_evidence` and do not slice again, or
     /// offsets would be relative to the already-sliced text.
@@ -496,9 +498,6 @@ impl ReaderReport {
         let cap = chars.min(MAX_INLINE_CONTENT_CHARS);
         let body: Vec<char> = self.content.chars().collect();
         let len = body.len();
-        if cap == 0 || len == 0 {
-            return (String::new(), BodyAnchor::Head);
-        }
         let (start, used) = match self.locate_anchor(anchor, cap, len) {
             Some(located) => located,
             None => {
@@ -543,18 +542,26 @@ impl ReaderReport {
                 if self.kind != ReaderKind::WebPage || !scroll_pct.is_finite() {
                     return None;
                 }
+                let pct = scroll_pct.clamp(0.0, 1.0);
                 // The live page reader appends the actual viewport text; prefer it to a ratio.
                 const MARKER: &str = "\n--- viewport ---\n";
                 let start = match self.content.find(MARKER) {
                     Some(marker) => self.content[..marker + MARKER.len()].chars().count(),
-                    None => (scroll_pct.clamp(0.0, 1.0) * len as f64).round() as usize,
+                    None => {
+                        // The ratio is a fraction of the whole document, but only the kept
+                        // window is here. A target beyond it cannot be sliced honestly: report
+                        // the downgrade instead of showing the wrong part of the prefix.
+                        let total = self.content_total_chars.max(len);
+                        let target = (pct * total as f64).round() as usize;
+                        if total > len && target >= len {
+                            return None;
+                        }
+                        // Keep a full window at the tail: a bottom-of-page ratio would
+                        // otherwise land on the last few characters, or past the end.
+                        if cap < len { target.min(len - cap) } else { 0 }
+                    }
                 };
-                Some((
-                    start.min(len),
-                    BodyAnchor::Viewport {
-                        scroll_pct: scroll_pct.clamp(0.0, 1.0),
-                    },
-                ))
+                Some((start, BodyAnchor::Viewport { scroll_pct: pct }))
             }
             BodyAnchor::Page { page } => {
                 if self.kind != ReaderKind::Pdf || page == 0 {
@@ -571,15 +578,14 @@ impl ReaderReport {
                 if self.kind != ReaderKind::Document || line == 0 {
                     return None;
                 }
-                if let Some(text) = self
-                    .position_value("line_text")
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    && let Some(byte) = self.content.find(text)
-                {
-                    let at = self.content[..byte].chars().count();
-                    return Some((at, BodyAnchor::Line { line }));
+                // The report names the line its position refers to; slicing a different line
+                // and reporting the requested number would misplace the body.
+                if self.position_u64("line")? != line {
+                    return None;
                 }
+                // The content starts at the document head, so its newlines carry the same
+                // 1-based numbering. Count to the line instead of searching for `line_text`,
+                // which can occur earlier in the document.
                 let mut number = 1;
                 for (index, c) in self.content.chars().enumerate() {
                     if number == line {
@@ -997,6 +1003,58 @@ mod tests {
     }
 
     #[test]
+    fn a_viewport_ratio_is_a_fraction_of_the_whole_document_not_the_window() {
+        // Only the first 1,000 characters are kept of a 10,000-character body; a 5% scroll
+        // must land at character 500 of the document, not 5% of the retained prefix.
+        let text = format!("{}MARK{}", "a".repeat(500), "b".repeat(9_496));
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.0500")
+        .content_window(text, 1_000);
+        assert_eq!(report.content_total_chars, 10_000);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.05 }, 40);
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.05 });
+        assert!(body.starts_with("MARK"), "{body}");
+    }
+
+    #[test]
+    fn a_viewport_ratio_beyond_the_kept_window_degrades_instead_of_mislocating() {
+        // An 80% scroll of a 10,000-character body sits past the 1,000-character window.
+        let text = "a".repeat(10_000);
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.8000")
+        .content_window(text, 1_000);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.8 }, 100);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body.chars().count(), 100);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_viewport_at_the_bottom_keeps_a_full_window() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "1.0000")
+        .content_window(format!("{}END", "a".repeat(100)), 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 1.0 }, 10);
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 1.0 });
+        assert_eq!(body.chars().count(), 10);
+        assert!(body.ends_with("END"), "{body}");
+    }
+
+    #[test]
     fn the_live_viewport_section_wins_over_the_ratio() {
         let mut report = ReaderReport::new(
             ReaderKind::WebPage,
@@ -1033,17 +1091,39 @@ mod tests {
     }
 
     #[test]
-    fn a_line_anchor_prefers_the_reported_line_text() {
+    fn a_line_anchor_starts_at_the_numbered_line_even_with_duplicate_text() {
+        // "dup" appears on all three lines; the slice must start at line 3, not the first hit.
         let mut report = ReaderReport::new(
             ReaderKind::Document,
             ReaderLocator::file("file:///tmp/a.txt"),
         )
-        .position("line", "2")
-        .position("line_text", "line two")
+        .position("line", "3")
+        .position("line_text", "dup")
+        .content_window("dup\ndup\ndup", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 3 }, 3);
+        assert_eq!(anchor, BodyAnchor::Line { line: 3 });
+        assert_eq!(report.content_included_chars, 3);
+        assert!(body.ends_with("dup"), "{body}");
+    }
+
+    #[test]
+    fn a_line_anchor_for_a_line_the_report_does_not_hold_degrades() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .position("line", "7")
+        .position("line_text", "line seven")
         .content_window("line one\nline two\nline three", 4_096);
-        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 2 }, 8);
-        assert_eq!(anchor, BodyAnchor::Line { line: 2 });
-        assert_eq!(body, "line two");
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 5 }, 8);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body, "line one");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
     }
 
     #[test]
@@ -1082,6 +1162,39 @@ mod tests {
         assert_eq!(report.content_total_chars, 1_000);
         assert_eq!(report.content_included_chars, 100);
         assert!(report.content_truncated);
+    }
+
+    #[test]
+    fn a_zero_cap_clears_the_body_and_its_accounting() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .content_window("hello world", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Head, 0);
+        assert!(body.is_empty());
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(report.content.is_empty());
+        assert_eq!(report.content_included_chars, 0);
+        assert!(report.content_truncated);
+        assert_eq!(report.content_total_chars, 11);
+    }
+
+    #[test]
+    fn a_zero_cap_on_an_unlocatable_anchor_still_records_the_downgrade() {
+        let mut report =
+            ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("file:///tmp/a.pdf"))
+                .position("page", "3")
+                .content_window("page three", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 2 }, 0);
+        assert!(body.is_empty());
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
     }
 
     #[test]
