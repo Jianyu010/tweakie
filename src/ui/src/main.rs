@@ -1476,6 +1476,19 @@ impl PointerWake {
 /// with movement and no wake is no race.
 const MOTION_DEAD_MISSES: u8 = 2;
 
+/// How much shorter than the far sleep a park may return and still count as a far sample. A park
+/// cut short by a wake returns far sooner; a real one can only overshoot.
+const FAR_SLEEP_TOLERANCE_MS: u64 = 25;
+
+/// Whether this iteration actually slept the far tier. The tier is chosen before the park, but a
+/// wake that arrived during the previous iteration's body leaves a token set, so the next park
+/// returns at once even though the tier was far. Such a sample is as close to its predecessor as
+/// a gliding one, and comparing it against the previous far sample would count a move inside the
+/// drivers' 50 ms coalescing window as a missed wake.
+fn far_sample_after(sleep_ms: u64, parked_ms: u64) -> bool {
+    sleep_ms == COMPANION_FAR_MS && parked_ms + FAR_SLEEP_TOLERANCE_MS >= COMPANION_FAR_MS
+}
+
 /// Whether the motion watch is still delivering. The far tier is only safe while a wake can cut
 /// its sleep short; if the watch stops (permission revoked, hook removed, driver torn down) the
 /// loop must return to the fast tier for good, because the far sleep would again be the only
@@ -1497,13 +1510,20 @@ impl MotionLiveness {
         }
     }
 
-    /// Feed one cursor sample. A far pointer that moved since the previous far sample without a
-    /// wake in between means no wake arrived during a whole far sleep; after two of those in a
-    /// row the watch is dead.
+    /// Forget the previous sample: the next far sample starts a new baseline. Called for an
+    /// iteration that did not sleep the far tier (gliding, teleporting, a near pointer, an
+    /// unknown cursor), because those samples are closer together than the wake coalescing.
+    fn reset(&mut self) {
+        self.last_far = None;
+        self.misses = 0;
+    }
+
+    /// Feed one cursor sample taken after a far sleep. A far pointer that moved since the
+    /// previous such sample without a wake in between means no wake arrived during a whole far
+    /// sleep; after two of those in a row the watch is dead.
     fn observe(&mut self, cursor: (f64, f64), near: bool, wakes: u64) {
         if near || !self.alive {
-            self.last_far = None;
-            self.misses = 0;
+            self.reset();
             return;
         }
         if let Some((previous, previous_wakes)) = self.last_far
@@ -1647,9 +1667,16 @@ fn start_companion_loop(app: AppHandle) {
             } else {
                 COMPANION_FAR_MS
             };
+            // A monotonic clock: a wall-clock step during the park must not turn a full far
+            // sleep into a short one or the reverse.
+            let park_started = std::time::Instant::now();
             std::thread::park_timeout(Duration::from_millis(sleep_ms));
+            let parked_ms = u64::try_from(park_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
             let now = now_ms();
+            // What the park actually did, not what it was asked for: a stale wake token from
+            // the previous iteration makes a far-tier park return at once.
+            let far_sleep = far_sample_after(sleep_ms, parked_ms);
             let dt_ms = now.saturating_sub(last_frame_ms).clamp(8, 60);
             last_frame_ms = now;
 
@@ -1694,9 +1721,13 @@ fn start_companion_loop(app: AppHandle) {
             };
             // A far pointer is sampled twice a second; if it moved between two far samples
             // without the watch delivering a wake, the watch is gone and the far tier is no
-            // longer safe, so the loop keeps the fast cadence from then on.
-            if let Some(cursor) = cursor_logical {
+            // longer safe, so the loop keeps the fast cadence from then on. Only a sample taken
+            // after a far sleep counts: gliding and teleporting iterate every 16 ms, faster
+            // than the drivers coalesce wakes to 50 ms, so their samples start no comparison.
+            if far_sleep && let Some(cursor) = cursor_logical {
                 liveness.observe(cursor, pointer_near, wake.delivered());
+            } else {
+                liveness.reset();
             }
             // The teleport state machine runs on the frame loop, not the slower geometry poll:
             // the departure/arrival windows are short, and the window moves exactly once at Swap.
@@ -2572,6 +2603,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_interaction_iteration_does_not_accumulate_misses() {
+        // Gliding/teleport iterations sleep 16 ms, faster than the drivers coalesce wakes to
+        // 50 ms, so their samples must start no comparison rather than look like misses.
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        liveness.observe((40.0, 10.0), false, 0);
+        liveness.reset();
+        liveness.observe((70.0, 10.0), false, 0);
+        assert!(liveness.alive());
+    }
+
+    #[test]
     fn two_far_samples_that_moved_without_a_wake_prove_the_watch_dead() {
         let mut liveness = MotionLiveness::new(true);
         liveness.observe((10.0, 10.0), false, 0);
@@ -2582,6 +2625,22 @@ mod tests {
         liveness.observe((40.0, 10.0), false, 0);
         liveness.observe((70.0, 10.0), false, 0);
         assert!(!liveness.alive());
+    }
+
+    #[test]
+    fn a_far_tier_park_cut_short_by_a_wake_is_not_a_far_sample() {
+        // A wake that arrives during the loop body leaves its unpark token set, so the next
+        // far-tier park returns at once. Its sample must not be compared with the previous far
+        // one: a move inside the drivers' 50 ms coalescing window would look like a missed wake.
+        assert!(!far_sample_after(COMPANION_FAR_MS, 0));
+        assert!(!far_sample_after(COMPANION_FAR_MS, 16));
+        assert!(!far_sample_after(COMPANION_FAR_MS, 200));
+        assert!(far_sample_after(COMPANION_FAR_MS, COMPANION_FAR_MS));
+        assert!(far_sample_after(COMPANION_FAR_MS, COMPANION_FAR_MS + 3));
+        assert!(
+            !far_sample_after(COMPANION_NEAR_MS, COMPANION_NEAR_MS),
+            "a near sleep is never a far sample however long it took"
+        );
     }
 
     #[test]
