@@ -367,6 +367,8 @@ pub struct ProbeDaemon<S: ProbeService> {
     /// Fetch support is off until the launcher supplies a token; without it the daemon neither
     /// advertises nor serves fetch, so an older or unconfigured peer never sees the path.
     media_fetch: Option<MediaFetch>,
+    /// The per-launch bearer for `Freeze`. Absent means every freeze is refused.
+    freeze_token: Option<String>,
 }
 
 struct MediaFetch {
@@ -400,7 +402,18 @@ impl<S: ProbeService> ProbeDaemon<S> {
             next_connection: AtomicU64::new(0),
             subscription_queue: SUBSCRIPTION_QUEUE,
             media_fetch: None,
+            freeze_token: None,
         }
+    }
+
+    /// Enables the `Freeze` guard with a per-launch bearer. Freeze is not served yet, but an
+    /// unauthenticated request must never be accepted; without a token here it is always refused.
+    pub fn with_freeze(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        if !token.is_empty() {
+            self.freeze_token = Some(token);
+        }
+        self
     }
 
     /// Enables `FetchMedia` with a per-launch bearer token. The launcher generates the token and
@@ -513,12 +526,43 @@ impl<S: ProbeService> ProbeDaemon<S> {
                     connector.heartbeat(&beat);
                     connector.sweep_leases(beat.sent_at);
                 }
+                // Freeze is not served yet. The guard runs anyway: no token (or a token this
+                // launch did not mint) is refused, and an authenticated caller gets an explicit
+                // `Unsupported` instead of a captured look.
+                ProbeMessage::Freeze(request) => {
+                    let authorized = self
+                        .freeze_token
+                        .as_deref()
+                        .is_some_and(|expected| tokens_match(expected, &request.token));
+                    let issue = if authorized {
+                        Issue::new(
+                            IssueKind::Unsupported,
+                            "freeze is not served by this Probe yet",
+                        )
+                    } else {
+                        Issue::new(
+                            IssueKind::PermissionDenied,
+                            "freeze requires the daemon's bearer token",
+                        )
+                    };
+                    write_frame(
+                        &writer,
+                        &ProbeMessage::Frozen(Box::new(contracts::FreezeResponse {
+                            request_id: request.request_id,
+                            payload: contracts::ContextPayload::default(),
+                            screen: None,
+                            issues: vec![issue],
+                        })),
+                    )?;
+                }
                 // Responses and observations are never requests; a peer sending them is ignored.
                 ProbeMessage::Capabilities(_)
                 | ProbeMessage::ObserveResponse(_)
                 | ProbeMessage::Observation(_)
                 | ProbeMessage::Cancelled(_)
-                | ProbeMessage::MediaChunk(_) => {}
+                | ProbeMessage::MediaChunk(_)
+                | ProbeMessage::Presence(_)
+                | ProbeMessage::Frozen(_) => {}
             }
         }
     }
@@ -1130,6 +1174,54 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || daemon.run(listener));
         addr
+    }
+
+    fn start_freeze(token: &str) -> SocketAddr {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        let daemon =
+            Arc::new(ProbeDaemon::new(service, DebounceRules::default()).with_freeze(token));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || daemon.run(listener));
+        addr
+    }
+
+    fn freeze(addr: SocketAddr, token: &str) -> contracts::FreezeResponse {
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::Freeze(contracts::FreezeRequest {
+            request_id: "f".into(),
+            token: token.into(),
+            policy: contracts::CapturePolicySnapshot::default(),
+        }));
+        match client.recv() {
+            ProbeMessage::Frozen(response) => *response,
+            other => panic!("expected Frozen, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_freeze_without_the_launch_token_is_refused() {
+        let response = freeze(start_freeze("secret"), "");
+        assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+        assert_eq!(
+            response.issues[0].message,
+            "freeze requires the daemon's bearer token"
+        );
+        assert!(response.payload.reader.is_none());
+        assert!(response.payload.image.is_none());
+    }
+
+    #[test]
+    fn a_freeze_with_the_wrong_token_is_refused() {
+        let response = freeze(start_freeze("secret"), "not-the-token");
+        assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+    }
+
+    #[test]
+    fn an_authorized_freeze_is_not_served_yet_and_says_so() {
+        let response = freeze(start_freeze("secret"), "secret");
+        assert_eq!(response.issues[0].kind, IssueKind::Unsupported);
+        assert!(response.payload.reader.is_none());
     }
 
     fn fetch_chunk(
