@@ -271,10 +271,17 @@ impl ToolRegistryPort for ReaderToolPort {
             self.allow_high_cost,
             self.chars,
         );
+        // A reader that failed is one item's absence, not a failed step: its issue is reported as
+        // a downgraded note, as it is when the readers run outside a hunt. Only a cancelled hunt
+        // keeps the raw kind, so a cancelled capture is not presented as a completed step.
+        let capture_cancelled = cancel.is_cancelled();
         Ok(ToolOutcome {
             evidence: captured.evidence,
-            // A reader that failed is one item's absence, not a failed step.
-            issues: captured.issues,
+            issues: captured
+                .issues
+                .into_iter()
+                .map(|issue| optional_note(issue, capture_cancelled))
+                .collect(),
             // What failed readers spent still counts against the hunt, as a failed step's own
             // spend does (`ToolFailure::spent`).
             spent: captured.spent,
@@ -653,8 +660,37 @@ mod tests {
         assert_eq!(second.calls.load(Ordering::SeqCst), 1);
         assert!(!outcome.evidence.is_empty());
         assert!(outcome.evidence.iter().all(|item| item.tier == Tier::Text));
-        // The failed reader is a note, not a failed rung.
+        // The failed reader is a note, not a failed rung: a `Failed` issue from one optional
+        // reader must not reach the hunt with that kind, as it does not outside one (F6).
         assert!(!outcome.issues.is_empty());
+        assert!(
+            outcome
+                .issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::Downgraded),
+            "{:?}",
+            outcome.issues
+        );
+
+        // A cancelled hunt keeps its kind, so the capture is not presented as a completed step.
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let cancelled = port
+            .invoke(
+                READERS_TOOL,
+                &serde_json::json!({}),
+                Budget::default(),
+                &cancel,
+            )
+            .unwrap();
+        assert!(
+            cancelled
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Cancelled),
+            "{:?}",
+            cancelled.issues
+        );
 
         let unknown = port
             .invoke(

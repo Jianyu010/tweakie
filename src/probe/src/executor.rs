@@ -33,7 +33,7 @@ use std::time::{Instant, SystemTime};
 use common::Cancel;
 use contracts::{
     Budget, Confidence, Evidence, EvidenceContent, HuntPlan, HuntStep, Issue, IssueKind,
-    TargetModel, TraceEvent,
+    TargetModel, Tier, TraceEvent,
 };
 
 use crate::assembler;
@@ -63,10 +63,12 @@ impl Execution {
 /// one pass, so the walk keeps them all rather than one slot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
-    /// The rung after a low-confidence item.
-    LowConfidence(usize),
-    /// The rung after an image whose real price did not fit.
-    Overspent(usize),
+    /// The rung after the low-confidence items at `tier`; `None` when they were of more than one
+    /// tier, so naming either would misdescribe the rest.
+    LowConfidence { tier: Option<Tier> },
+    /// The rung after index `from` dropped an image of `tier` (`None` once images of several
+    /// tiers were dropped there) whose real price did not fit.
+    Overspent { from: usize, tier: Option<Tier> },
 }
 
 /// Why the walk stopped before the end of the plan.
@@ -147,15 +149,28 @@ pub(crate) fn run(
             ));
         }
         for pending in pending.drain(..) {
-            let (from, after) = match pending {
-                Pending::LowConfidence(from) => (from, "a low-confidence item"),
-                Pending::Overspent(from) => (from, "an image that did not fit"),
-            };
-            execution.note(format!(
-                "trying the {} tier after {after} at the {} tier",
-                tier_label(step.tier),
-                tier_label(plan.steps[from].tier)
-            ));
+            let next = tier_label(step.tier);
+            // Each note names the tier of the item that caused it, not the step's declared one:
+            // a composite rung's items may be of another tier, and images always are. A mixed
+            // rung omits the tier rather than pick one item's.
+            match pending {
+                Pending::LowConfidence { tier: Some(tier) } => execution.note(format!(
+                    "trying the {next} tier after a low-confidence item at the {} tier",
+                    tier_label(tier)
+                )),
+                Pending::LowConfidence { tier: None } => {
+                    execution.note(format!("trying the {next} tier after low-confidence items"))
+                }
+                Pending::Overspent {
+                    tier: Some(tier), ..
+                } => execution.note(format!(
+                    "trying the {next} tier after an image that did not fit at the {} tier",
+                    tier_label(tier)
+                )),
+                Pending::Overspent { tier: None, .. } => execution.note(format!(
+                    "trying the {next} tier after an image that did not fit"
+                )),
+            }
         }
 
         match tools.invoke(
@@ -200,10 +215,20 @@ pub(crate) fn run(
                             "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left"
                         );
                         if plan.steps.get(index + 1).is_some() {
-                            // Several images can be dropped at once; one note is enough.
-                            let note = Pending::Overspent(index);
-                            if !pending.contains(&note) {
-                                pending.push(note);
+                            // Several images can be dropped in one rung; one note is enough.
+                            // Images of different tiers make it omit the tier.
+                            match pending.iter_mut().find(
+                                |item| matches!(item, Pending::Overspent { from, .. } if *from == index),
+                            ) {
+                                Some(Pending::Overspent { tier, .. }) => {
+                                    if *tier != Some(evidence.tier) {
+                                        *tier = None;
+                                    }
+                                }
+                                _ => pending.push(Pending::Overspent {
+                                    from: index,
+                                    tier: Some(evidence.tier),
+                                }),
                             }
                         } else {
                             message.push_str("; it was the last tier");
@@ -235,7 +260,8 @@ pub(crate) fn run(
                     if let Some(first) = kept.first() {
                         let tier = tier_label(first.tier);
                         // Items of one tier are named; a rung that mixed tiers is described
-                        // without naming the first one's, which would be wrong for the rest.
+                        // without naming the first one's, which would be wrong for the rest. The
+                        // descent note below follows the same rule.
                         let mixed = kept.iter().any(|item| tier_label(item.tier) != tier);
                         if kept.len() == 1 {
                             execution
@@ -253,11 +279,13 @@ pub(crate) fn run(
                                 kept.len()
                             ));
                         }
+                        if plan.steps.get(index + 1).is_some() {
+                            pending.push(Pending::LowConfidence {
+                                tier: (!mixed).then_some(first.tier),
+                            });
+                        }
                     }
                     execution.evidence.extend(kept);
-                    if plan.steps.get(index + 1).is_some() {
-                        pending.push(Pending::LowConfidence(index));
-                    }
                 } else {
                     let untried = plan.steps.len() - index - 1;
                     // The tier named is the one that answered, which a composite rung's low
@@ -869,6 +897,17 @@ mod tests {
             "{:?}",
             execution.trace
         );
+        // The descent note follows the same rule: naming either tier would misdescribe the
+        // other item.
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message
+                    == "trying the screenshot tier after low-confidence items"),
+            "{:?}",
+            execution.trace
+        );
     }
 
     #[test]
@@ -922,9 +961,11 @@ mod tests {
             .iter()
             .map(|event| event.message.as_str())
             .collect();
+        // The image's own tier, not the step's declared one; the low item's tier matches the step
+        // here, and both notes must be true of the item each is about.
         assert!(
             messages.contains(
-                &"trying the UI tree tier after an image that did not fit at the text tier"
+                &"trying the UI tree tier after an image that did not fit at the screenshot tier"
             ),
             "{messages:?}"
         );
