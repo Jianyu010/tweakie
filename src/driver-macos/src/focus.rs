@@ -18,9 +18,9 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use block2::RcBlock;
 use driver::{FocusCallback, Result, WatchId};
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{NSWorkspace, NSWorkspaceDidActivateApplicationNotification};
-use objc2_foundation::{NSNotification, NSObjectProtocol, ProtocolObject};
+use objc2_foundation::{NSNotification, NSObjectProtocol};
 
 /// Observers by watch id. Each entry is the +1 raw pointer `Retained::into_raw` handed over, so
 /// the token stays alive until `unwatch` takes it back. A raw pointer is not `Send`; it is kept
