@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use driver::{
     CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback,
-    HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission, PermissionState,
-    PermissionStatus, Platform, Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy,
-    UiNode, UiTreeRequest, VisibleWindow, WatchId,
+    HotKeyId, InputAction, InputEventCallback, MotionCallback, OsDriver, PauseReason, Permission,
+    PermissionState, PermissionStatus, Platform, Result, RunningApp, Screenshot, ScreenshotRequest,
+    SystemProxy, UiNode, UiTreeRequest, VisibleWindow, WatchId,
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
@@ -414,6 +414,15 @@ impl OsDriver for MacDriver {
 
     fn unwatch_input(&self, id: WatchId) -> Result<()> {
         input::unwatch(id)
+    }
+
+    // The same listen-only tap carries moves; the caller is woken at most once per 50 ms.
+    fn watch_motion(&self, on_move: MotionCallback) -> Result<WatchId> {
+        input::watch_motion(on_move)
+    }
+
+    fn unwatch_motion(&self, id: WatchId) -> Result<()> {
+        input::unwatch_motion(id)
     }
 
     fn capture_pause(&self) -> Result<Option<PauseReason>> {

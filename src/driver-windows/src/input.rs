@@ -31,13 +31,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use driver::{AppRef, DriverError, InputEvent, InputEventCallback, Result, WatchId};
+use driver::{
+    AppRef, DriverError, InputEvent, InputEventCallback, MotionCallback, Result, WatchId,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GetAncestor, GetMessageW, GetWindowThreadProcessId, MSG,
     MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WindowFromPoint,
 };
 
@@ -53,6 +55,9 @@ const QUEUE: usize = 256;
 const SCROLL_INTERVAL: Duration = Duration::from_millis(500);
 /// The same interval in milliseconds, applied before the queue (see `Context::scroll_allowed`).
 const SCROLL_MS: u64 = 500;
+/// Pointer moves arrive at display rate; a wake-up per this interval is enough for a listener
+/// that reads the cursor itself and keeps the hook callback cheap.
+const MOTION_MS: u64 = 50;
 
 /// What the hook thread hands to the worker. The point is in physical screen coordinates; the
 /// window (as its raw handle, so the queue is `Send`) is the one under it when the event
@@ -101,6 +106,37 @@ impl Context {
 thread_local! {
     /// The hook callback runs on the thread that installed the hook, so this is its context.
     static HOOK: std::cell::RefCell<Option<Arc<Context>>> = const { std::cell::RefCell::new(None) };
+    /// The motion hook thread's context. A separate thread owns it, so the click hook's queue is
+    /// never in its path.
+    static MOTION: std::cell::RefCell<Option<Arc<MotionContext>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a motion hook thread needs to call its listener.
+struct MotionContext {
+    on_move: MotionCallback,
+    alive: Arc<AtomicBool>,
+    /// Set by the hook thread before installing the hook, so a start timeout can still stop it.
+    thread_id: AtomicU32,
+    started: Instant,
+    /// Monotonic milliseconds of the last callback; `u64::MAX` before the first.
+    last: AtomicU64,
+    /// Held while the callback runs; `unwatch_motion` takes it so no callback can start after it
+    /// returns.
+    delivery: Arc<Mutex<()>>,
+}
+
+impl MotionContext {
+    /// One wake-up per `MOTION_MS` is enough for a listener that reads the cursor itself.
+    fn allowed(&self) -> bool {
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last.load(Ordering::Relaxed);
+        if last != u64::MAX && now.saturating_sub(last) < MOTION_MS {
+            return false;
+        }
+        self.last.store(now, Ordering::Relaxed);
+        true
+    }
 }
 
 /// Watches owned by this driver. The Recorder creates one; the map keeps the contract's
@@ -108,6 +144,9 @@ thread_local! {
 #[derive(Debug)]
 pub(crate) struct Manager {
     watches: Mutex<HashMap<u32, Registration>>,
+    /// Pointer-movement watches. Each runs its own hook thread; the Recorder never takes one,
+    /// and the UI takes one for the lifetime of the companion loop.
+    motions: Mutex<HashMap<u32, Registration>>,
     next_id: AtomicU32,
 }
 
@@ -115,6 +154,7 @@ impl Default for Manager {
     fn default() -> Self {
         Self {
             watches: Mutex::new(HashMap::new()),
+            motions: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
         }
     }
@@ -200,9 +240,85 @@ impl Manager {
         }
     }
 
+    /// Watches pointer movement. `on_move` is called at most once per `MOTION_MS` while the
+    /// pointer moves; the hook thread's only job is that call, so it stays well inside the limit
+    /// after which Windows removes a slow low-level hook.
+    pub(crate) fn watch_motion(&self, on_move: MotionCallback) -> Result<WatchId> {
+        let raw = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let alive = Arc::new(AtomicBool::new(true));
+        let delivery = Arc::new(Mutex::new(()));
+        let context = Arc::new(MotionContext {
+            on_move,
+            alive: alive.clone(),
+            thread_id: AtomicU32::new(0),
+            started: Instant::now(),
+            last: AtomicU64::new(u64::MAX),
+            delivery: delivery.clone(),
+        });
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (released_tx, released_rx) = mpsc::channel();
+        let hook_context = context.clone();
+        spawn(
+            "tweakie-motion-hook",
+            move || run_motion_hook(hook_context, ready_tx, released_tx),
+            "watch_motion",
+        )?;
+
+        match ready_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(thread_id)) => {
+                lock(&self.motions).insert(
+                    raw,
+                    Registration {
+                        thread_id,
+                        alive,
+                        delivery,
+                        released: released_rx,
+                    },
+                );
+                Ok(WatchId(raw))
+            }
+            Ok(Err(error)) => {
+                alive.store(false, Ordering::Release);
+                Err(error)
+            }
+            Err(_) => {
+                alive.store(false, Ordering::Release);
+                let thread_id = context.thread_id.load(Ordering::Acquire);
+                if thread_id != 0 {
+                    // SAFETY: the thread id belongs to the hook thread started above.
+                    unsafe {
+                        let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                Err(DriverError::Os {
+                    operation: "watch_motion",
+                    message: "timed out while starting the motion hook".into(),
+                })
+            }
+        }
+    }
+
     pub(crate) fn unwatch(&self, id: WatchId) -> Result<()> {
         let Some(registration) = lock(&self.watches).remove(&id.0) else {
             return Ok(());
+        };
+        self.release(id, registration, false)
+    }
+
+    pub(crate) fn unwatch_motion(&self, id: WatchId) -> Result<()> {
+        let Some(registration) = lock(&self.motions).remove(&id.0) else {
+            return Ok(());
+        };
+        self.release(id, registration, true)
+    }
+
+    /// Stop a registration's hook thread. `motion` names the map a timed-out stop is put back
+    /// into, so a retry waits for the same callback or release.
+    fn release(&self, id: WatchId, registration: Registration, motion: bool) -> Result<()> {
+        let operation = if motion {
+            "unwatch_motion"
+        } else {
+            "unwatch_input"
         };
         registration.alive.store(false, Ordering::Release);
         // Stop the hook first, so no new event is queued while an in-flight callback finishes.
@@ -213,9 +329,9 @@ impl Manager {
         if !wait_for_delivery(&registration.delivery, RELEASE_TIMEOUT) {
             // Keep the id so a retry waits for the same callback instead of returning Ok while
             // one is still running. The hook itself is already stopping.
-            lock(&self.watches).insert(id.0, registration);
+            self.keep(motion, id, registration);
             return Err(DriverError::Os {
-                operation: "unwatch_input",
+                operation,
                 message: "a callback is still running".into(),
             });
         }
@@ -228,13 +344,18 @@ impl Manager {
             Err(RecvTimeoutError::Timeout) => {
                 // Same retry contract as a delivery timeout: keep the id so a retry waits for
                 // this thread to report its release instead of returning Ok unobserved.
-                lock(&self.watches).insert(id.0, registration);
+                self.keep(motion, id, registration);
                 Err(DriverError::Os {
-                    operation: "unwatch_input",
+                    operation,
                     message: "timed out while releasing the mouse hook".into(),
                 })
             }
         }
+    }
+
+    fn keep(&self, motion: bool, id: WatchId, registration: Registration) {
+        let map = if motion { &self.motions } else { &self.watches };
+        lock(map).insert(id.0, registration);
     }
 }
 
@@ -250,6 +371,17 @@ impl Drop for Manager {
             registration.alive.store(false, Ordering::Release);
             // SAFETY: the thread id belongs to a live hook thread; a failed post means it is
             // already gone, and Windows released its hook with it.
+            unsafe {
+                let _ = PostThreadMessageW(registration.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        let motions = self
+            .motions
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        for (_, registration) in motions.drain() {
+            registration.alive.store(false, Ordering::Release);
+            // SAFETY: same contract as the click hook above.
             unsafe {
                 let _ = PostThreadMessageW(registration.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
@@ -347,6 +479,85 @@ fn run_hook(
 
     HOOK.with(|slot| *slot.borrow_mut() = None);
     let _ = released.send(());
+}
+
+/// The motion hook thread: install a low-level mouse hook, pump messages until `WM_QUIT`, then
+/// unhook. Only `WM_MOUSEMOVE` reaches the listener.
+fn run_motion_hook(
+    context: Arc<MotionContext>,
+    ready: SyncSender<std::result::Result<u32, DriverError>>,
+    released: mpsc::Sender<()>,
+) {
+    MOTION.with(|slot| *slot.borrow_mut() = Some(context.clone()));
+    // Force the thread's message queue now, so PostThreadMessageW can reach it once ready.
+    let mut message = MSG::default();
+    // SAFETY: a message peek on this thread's queue; `message` is a valid out-pointer.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
+    let thread_id = unsafe { GetCurrentThreadId() };
+    context.thread_id.store(thread_id, Ordering::Release);
+    // The start timed out before this thread reached here (and could not post WM_QUIT yet).
+    if !context.alive.load(Ordering::Acquire) {
+        MOTION.with(|slot| *slot.borrow_mut() = None);
+        let _ = released.send(());
+        return;
+    }
+
+    // SAFETY: a global low-level mouse hook; `hmod` must be None for WH_MOUSE_LL and the thread
+    // id 0. The callback matches HOOKPROC and only touches this thread's `MOTION` slot.
+    match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(motion_proc), None, 0) } {
+        Ok(hook) => {
+            if ready.send(Ok(thread_id)).is_ok() {
+                loop {
+                    // SAFETY: pumps this thread's queue; the hook callback runs from here.
+                    let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+                    if result.0 <= 0 {
+                        break;
+                    }
+                }
+            }
+            // Either the caller timed out (nobody will ever post WM_QUIT) or the loop ended:
+            // unhook on this thread before leaving.
+            // SAFETY: the hook was installed above on this thread and is unhooked once.
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+        Err(error) => {
+            let _ = ready.send(Err(DriverError::Os {
+                operation: "watch_motion",
+                message: format!("SetWindowsHookExW failed: {error}"),
+            }));
+        }
+    }
+
+    MOTION.with(|slot| *slot.borrow_mut() = None);
+    let _ = released.send(());
+}
+
+/// Runs on the motion hook thread for every mouse event. Only movement gets past the check; a
+/// move costs two comparisons plus, at most once per `MOTION_MS`, the listener call.
+unsafe extern "system" fn motion_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && wparam.0 as u32 == WM_MOUSEMOVE {
+        // A panic must not unwind across the Windows callback boundary.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let Some(context) = MOTION.with(|slot| slot.borrow().clone()) else {
+                return;
+            };
+            if !context.alive.load(Ordering::Acquire) || !context.allowed() {
+                return;
+            }
+            // Gate on `delivery` so unwatch never returns while the callback runs.
+            let _guard = context
+                .delivery
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (context.on_move)();
+        }));
+    }
+    // SAFETY: passing the event on is required; a listen-only hook never changes it.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// Runs on the hook thread for every mouse event. It must stay fast: a slow low-level hook is

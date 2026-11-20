@@ -32,9 +32,10 @@ use std::time::Duration;
 
 use driver::{
     CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey,
-    HotKeyCallback, HotKeyId, InputAction, InputEventCallback, OsDriver, PauseReason, Permission,
-    PermissionStatus, Platform, ProcessIdentity, Rect, Result, Screenshot, ScreenshotRequest,
-    SystemProxy, TextCaret, UiNode, UiTreeRequest, VisibleWindow, WatchId, WindowId,
+    HotKeyCallback, HotKeyId, InputAction, InputEventCallback, MotionCallback, OsDriver,
+    PauseReason, Permission, PermissionStatus, Platform, ProcessIdentity, Rect, Result, Screenshot,
+    ScreenshotRequest, SystemProxy, TextCaret, UiNode, UiTreeRequest, VisibleWindow, WatchId,
+    WindowId,
 };
 
 #[derive(Debug)]
@@ -245,6 +246,16 @@ impl OsDriver for WindowsDriver {
     // Posts WM_QUIT to that thread, which unhooks and exits.
     fn unwatch_input(&self, id: WatchId) -> Result<()> {
         self.input.unwatch(id)
+    }
+
+    // A second WH_MOUSE_LL thread that ignores everything but moves and coalesces them to one
+    // call per 50 ms; the click hook's queue and worker are never in its path.
+    fn watch_motion(&self, on_move: MotionCallback) -> Result<WatchId> {
+        self.input.watch_motion(on_move)
+    }
+
+    fn unwatch_motion(&self, id: WatchId) -> Result<()> {
+        self.input.unwatch_motion(id)
     }
 
     // The current session's lock state from WTS; Windows has no Secure Input equivalent.

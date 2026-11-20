@@ -230,6 +230,21 @@ pub trait OsDriver: Send + Sync {
         Ok(())
     }
 
+    /// Watch the pointer for movement, without changing it (a listen-only watch). `on_move` runs
+    /// on a driver-owned thread at most about once per 50 ms while the pointer moves, and is not
+    /// called while it is still. Keep the callback short: on some platforms it runs inside the
+    /// OS event callback.
+    fn watch_motion(&self, on_move: MotionCallback) -> Result<WatchId> {
+        let _ = on_move;
+        Err(DriverError::unsupported("watch_motion", self.platform()))
+    }
+
+    /// Stop a watch started by [`OsDriver::watch_motion`]. Unknown ids are ignored.
+    fn unwatch_motion(&self, id: WatchId) -> Result<()> {
+        let _ = id;
+        Ok(())
+    }
+
     /// Why recording must pause right now (a password field has Secure Input on, the screen is
     /// locked), or `None` when it may record.
     fn capture_pause(&self) -> Result<Option<PauseReason>> {
@@ -842,6 +857,10 @@ impl From<&FocusedApp> for AppRef {
 }
 
 pub type InputEventCallback = Arc<dyn Fn(InputEvent) + Send + Sync>;
+
+/// Called while the pointer moves. It carries no point: it is a wake-up for a caller that reads
+/// the cursor itself, so a moving pointer never costs a query the caller did not ask for.
+pub type MotionCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WatchId(pub u32);

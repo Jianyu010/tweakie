@@ -1,5 +1,6 @@
-//! A listen-only watch of the user's clicks and scrolls (ADR-0003's event track), and the pause
-//! check (Secure Input, screen lock).
+//! A listen-only watch of the user's clicks and scrolls (ADR-0003's event track), of pointer
+//! movement (a wake-up for a caller that reads the cursor itself), and the pause check (Secure
+//! Input, screen lock).
 //!
 //! One CGEventTap serves every watcher. It runs on its own thread with its own run loop and only
 //! forwards raw points and the window the event belongs to — for a click also that window's
@@ -16,7 +17,10 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use driver::{AppRef, DriverError, InputEvent, InputEventCallback, PauseReason, Result, WatchId};
+use driver::{
+    AppRef, DriverError, InputEvent, InputEventCallback, MotionCallback, PauseReason, Result,
+    WatchId,
+};
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFMachPort, CFNumber, CFNumberType, CFRetained, CFRunLoop, CFString,
@@ -32,6 +36,9 @@ use crate::{ax, screen};
 
 /// Scroll bursts arrive at display rate; one note per this interval is enough.
 const SCROLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Pointer moves arrive at display rate; one wake-up per this interval is enough, and the
+/// listener is only expected to unpark a thread.
+const MOTION_INTERVAL: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Events waiting for the worker; past this, new ones are dropped rather than queued behind slow
 /// AX hit-tests.
@@ -64,6 +71,7 @@ enum Raw {
 struct Watchers {
     next: AtomicU32,
     callbacks: Mutex<HashMap<u32, InputEventCallback>>,
+    motion: Mutex<HashMap<u32, MotionCallback>>,
 }
 
 fn watchers() -> &'static Watchers {
@@ -71,8 +79,13 @@ fn watchers() -> &'static Watchers {
     W.get_or_init(|| Watchers {
         next: AtomicU32::new(1),
         callbacks: Mutex::new(HashMap::new()),
+        motion: Mutex::new(HashMap::new()),
     })
 }
+
+/// Monotonic time of the last motion wake, so a display-rate stream of moves costs one listener
+/// call per `MOTION_INTERVAL`.
+static LAST_MOTION: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether the tap is running. Only a successful start is kept: a start that failed (the tap was
 /// refused while Accessibility was off) is tried again on the next watch. Held across a whole
@@ -100,19 +113,69 @@ pub fn watch(on_event: InputEventCallback) -> Result<WatchId> {
     Ok(WatchId(id))
 }
 
+/// Watches pointer movement. The tap carries moves already; a listener is called at most once
+/// per `MOTION_INTERVAL` and should only unpark a thread.
+pub fn watch_motion(on_move: MotionCallback) -> Result<WatchId> {
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*started {
+        start()?;
+        *started = true;
+    }
+    let w = watchers();
+    let id = w.next.fetch_add(1, Ordering::Relaxed);
+    w.motion
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, on_move);
+    set_enabled(true);
+    Ok(WatchId(id))
+}
+
 /// The tap thread lives for the process, but the last unwatch disables the tap, so no click or
 /// scroll reaches Tweakie while nobody is recording.
 pub fn unwatch(id: WatchId) -> Result<()> {
     let _started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut callbacks = watchers()
-        .callbacks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    callbacks.remove(&id.0);
-    if callbacks.is_empty() {
+    let empty = {
+        let mut callbacks = watchers()
+            .callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        callbacks.remove(&id.0);
+        callbacks.is_empty()
+    };
+    if empty && !motion_watching() {
         set_enabled(false);
     }
     Ok(())
+}
+
+pub fn unwatch_motion(id: WatchId) -> Result<()> {
+    let _started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    let empty = {
+        let mut motion = watchers().motion.lock().unwrap_or_else(|e| e.into_inner());
+        motion.remove(&id.0);
+        motion.is_empty()
+    };
+    if empty && !input_watching() {
+        set_enabled(false);
+    }
+    Ok(())
+}
+
+fn input_watching() -> bool {
+    !watchers()
+        .callbacks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+}
+
+fn motion_watching() -> bool {
+    !watchers()
+        .motion
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
 }
 
 fn set_enabled(on: bool) {
@@ -149,6 +212,9 @@ fn run_tap(tx: SyncSender<Raw>, ready: Sender<std::result::Result<(), DriverErro
         CGEventType::RightMouseDown,
         CGEventType::OtherMouseDown,
         CGEventType::ScrollWheel,
+        // Motion is in the mask whether or not a motion watcher exists yet: a tap's mask is
+        // fixed when it is created, and a later watcher must not need a second tap.
+        CGEventType::MouseMoved,
     ]
     .iter()
     .fold(0, |m, t| m | (1u64 << t.0));
@@ -206,6 +272,32 @@ unsafe extern "C-unwind" fn callback(
             // SAFETY: the port was stored by the tap thread and is never released.
             if let Some(port) = unsafe { port.as_ref() } {
                 CGEvent::tap_enable(port, true);
+            }
+        }
+        CGEventType::MouseMoved => {
+            // Moved events arrive at display rate; one wake per interval is enough, and the
+            // listeners only unpark a thread. Collect before calling so no lock is held then.
+            let due = {
+                let mut last = LAST_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+                match *last {
+                    Some(at) if at.elapsed() < MOTION_INTERVAL => false,
+                    _ => {
+                        *last = Some(Instant::now());
+                        true
+                    }
+                }
+            };
+            if due {
+                let motion: Vec<MotionCallback> = watchers()
+                    .motion
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .cloned()
+                    .collect();
+                for on_move in motion {
+                    on_move();
+                }
             }
         }
         CGEventType::ScrollWheel => {
