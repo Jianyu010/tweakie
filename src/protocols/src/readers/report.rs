@@ -69,6 +69,8 @@ const MAX_LOCATOR_CHARS: usize = 2_048;
 /// One metadata value; selection, title and note text are bounded here too.
 const MAX_METADATA_CHARS: usize = 400;
 const MAX_FIELD_NAME_CHARS: usize = 48;
+/// The separator the live web reader puts before the text currently in the viewport.
+const VIEWPORT_MARKER: &str = "\n--- viewport ---\n";
 
 /// What kind of long content the reader read. This is also the manifest's content key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -444,6 +446,11 @@ impl ReaderReport {
     /// The anchor this report most plausibly means (spec §2.4): selection, then viewport, then
     /// page, then line, then timecode, else the head. Each anchor is gated by its reader kind, so
     /// a PDF is never sliced by a `line` key and a web page is never sliced by a `page` key.
+    ///
+    /// A web page whose ratio is missing or not finite (a page that cannot scroll reports NaN)
+    /// still has a viewport when the live marker is present; it is offered as
+    /// [`BodyAnchor::Viewport`] with a zero ratio, which `slice_body` ignores in favour of the
+    /// marker.
     pub fn preferred_anchor(&self) -> BodyAnchor {
         if self
             .attention_value("selection")
@@ -459,6 +466,9 @@ impl ReaderReport {
                     return BodyAnchor::Viewport {
                         scroll_pct: pct.clamp(0.0, 1.0),
                     };
+                }
+                if self.content.contains(VIEWPORT_MARKER) {
+                    return BodyAnchor::Viewport { scroll_pct: 0.0 };
                 }
             }
             ReaderKind::Pdf => {
@@ -536,7 +546,12 @@ impl ReaderReport {
                 }
                 let byte = self.content.find(selection)?;
                 let at = self.content[..byte].chars().count();
-                Some((at.saturating_sub(cap / 2), BodyAnchor::Selection))
+                // Centre the selection, but keep a full window at the tail and never start past
+                // the head when the whole window fits: a selection near the end must not halve
+                // the requested context or claim truncation it did not apply.
+                let start = at.saturating_sub(cap / 2);
+                let start = if cap < len { start.min(len - cap) } else { 0 };
+                Some((start, BodyAnchor::Selection))
             }
             BodyAnchor::Viewport { scroll_pct } => {
                 if self.kind != ReaderKind::WebPage || !scroll_pct.is_finite() {
@@ -544,9 +559,10 @@ impl ReaderReport {
                 }
                 let pct = scroll_pct.clamp(0.0, 1.0);
                 // The live page reader appends the actual viewport text; prefer it to a ratio.
-                const MARKER: &str = "\n--- viewport ---\n";
-                let start = match self.content.find(MARKER) {
-                    Some(marker) => self.content[..marker + MARKER.len()].chars().count(),
+                let start = match self.content.find(VIEWPORT_MARKER) {
+                    Some(marker) => self.content[..marker + VIEWPORT_MARKER.len()]
+                        .chars()
+                        .count(),
                     None => {
                         // The ratio is a fraction of the whole document, but only the kept
                         // window is here. A target beyond it cannot be sliced honestly: report
@@ -602,7 +618,8 @@ impl ReaderReport {
                     return None;
                 }
                 let reported = self.timecode()?;
-                if (reported - anchor_s).abs() > 0.5 {
+                // NaN compares false against any bound, so reject non-finite anchors explicitly.
+                if !anchor_s.is_finite() || (reported - anchor_s).abs() > 0.5 {
                     return None;
                 }
                 // The caption/transcript window is already centered on the moment.
@@ -965,6 +982,35 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_near_the_end_keeps_a_full_window() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "tail")
+        .content_window(format!("{}tail", "x".repeat(100)), 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 40);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert_eq!(body.chars().count(), 40);
+        assert!(body.ends_with("tail"), "{body}");
+    }
+
+    #[test]
+    fn a_selection_in_a_window_that_fits_keeps_the_whole_window() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "mid")
+        .content_window("aaa mid bbb", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 100);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert_eq!(body, "aaa mid bbb");
+        assert_eq!(report.content_included_chars, 11);
+        assert!(!report.content_truncated);
+    }
+
+    #[test]
     fn a_selection_anchor_puts_the_selection_inside_the_slice() {
         let mut report = ReaderReport::new(
             ReaderKind::WebPage,
@@ -1068,6 +1114,22 @@ mod tests {
     }
 
     #[test]
+    fn a_live_marker_without_a_usable_ratio_is_still_the_preferred_viewport() {
+        // A page with nothing to scroll reports NaN; the marker is the only viewport evidence.
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "NaN")
+        .content_window("body\n--- viewport ---\nVISIBLE", 4_096);
+        let anchor = report.preferred_anchor();
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.0 });
+        let (body, used) = report.slice_body(anchor, 100);
+        assert_eq!(used, BodyAnchor::Viewport { scroll_pct: 0.0 });
+        assert_eq!(body, "VISIBLE");
+    }
+
+    #[test]
     fn a_page_anchor_uses_the_page_the_report_already_holds() {
         let mut report = report();
         let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 3 }, 16);
@@ -1147,6 +1209,22 @@ mod tests {
         let (body, anchor) = report.slice_body(BodyAnchor::Timecode { anchor_s: 42.0 }, 9);
         assert_eq!(anchor, BodyAnchor::Timecode { anchor_s: 42.0 });
         assert_eq!(body, "[00:00:12");
+    }
+
+    #[test]
+    fn a_non_finite_timecode_degrades_instead_of_matching() {
+        let mut report = ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
+            .position("caption.anchor_s", "42.000")
+            .content_window("caption words", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Timecode { anchor_s: f64::NAN }, 7);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body, "caption");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
     }
 
     #[test]
