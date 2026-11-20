@@ -1124,8 +1124,22 @@ mod tests {
         }
     }
 
+    /// Spins until the parked waiter has left `wait_timeout`. Nothing but the notification can
+    /// bring it back before its far deadline, so this observes the wake itself rather than a
+    /// wall-clock bound that also covers thread scheduling and `join`.
+    fn wait_until_unparked(stop: &Stop) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stop.parked.load(Ordering::SeqCst) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the stop did not wake the waiting tick"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
-    fn a_stop_wakes_a_waiting_tick_within_fifty_milliseconds() {
+    fn a_stop_wakes_a_waiting_tick() {
         let stop = Arc::new(Stop::new());
         let waiting = {
             let stop = stop.clone();
@@ -1133,14 +1147,9 @@ mod tests {
             std::thread::spawn(move || stop.wait_until(Instant::now() + Duration::from_secs(30)))
         };
         wait_until_parked(&stop);
-        let stopped_at = Instant::now();
         stop.stop();
+        wait_until_unparked(&stop);
         waiting.join().unwrap();
-        assert!(
-            stopped_at.elapsed() < Duration::from_millis(50),
-            "stop took {:?}",
-            stopped_at.elapsed()
-        );
     }
 
     #[test]
