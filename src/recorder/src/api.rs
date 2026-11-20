@@ -1227,7 +1227,15 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.focus_watch_enabled.store(true, Ordering::Relaxed);
         *driver.app.lock().unwrap() = "Safari".into();
-        let r = Recorder::with_config(driver.clone(), fast());
+        // Slow enough that no second Safari frame can be taken between the first one and the
+        // switch, so the frame count below is exact rather than a race with the loop.
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                frame_interval: Duration::from_millis(500),
+                ..fast()
+            },
+        );
         r.start();
         assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
         driver.picture.store(1, Ordering::Relaxed);
@@ -1241,8 +1249,9 @@ mod tests {
             1,
             "the frame that raced the switch is dropped"
         );
-        // The late event arrives, the loop reads focus again, and later frames are kept.
-        driver.announce_focus();
+        // The re-read that found the switch also forces the next tick to read focus, even if the
+        // event never arrives: frames are kept again instead of being dropped until the 2 s
+        // fallback (F10).
         assert!(eventually(|| r.snapshot(window()).frames.len() == 2));
     }
 

@@ -252,8 +252,12 @@ fn wait_for_leave_events(
         // Unreadable focus is not a departure. The fallback below tries again.
         Err(_) => {}
     }
-    // The next fallback read is due one `fallback` after the seed read. The event wait is taken
-    // in short slices so a cancel set during it ends the tail at once instead of at the fallback.
+    // The next fallback read is due after the seed read. A wait shorter than `fallback` — the
+    // return tail's grace — still gets a direct read: one at its midpoint, so a switch the watch
+    // missed can start the tail before the wait ends instead of losing it. The event wait is
+    // taken in short slices so a cancel set during it ends the tail at once instead of at the
+    // fallback.
+    let fallback = fallback.min(limit / 2);
     let mut next_fallback = Instant::now() + fallback;
     loop {
         if cancel.is_cancelled() {
@@ -580,6 +584,30 @@ mod tests {
         let dated = focus.latest().expect("the switch");
         assert_eq!(dated.observed, Observed::Event);
         assert_eq!(left_at, dated.at, "the watch's time wins over the read's");
+    }
+
+    #[test]
+    fn a_return_tail_still_starts_when_the_watch_misses_the_switch() {
+        // The return tail's whole wait is shorter than the usual fallback. A direct read inside
+        // that wait still starts it, as the pre-watch polling did (F9).
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let watcher = driver.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            watcher.pid.store(own + 1, Ordering::Relaxed);
+            // The watch never reports the switch.
+        });
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            Duration::from_millis(750),
+            FOCUS_FALLBACK,
+            &Cancel::default(),
+        );
+        assert!(left_at.is_some(), "a missed event still starts the tail");
     }
 
     #[test]

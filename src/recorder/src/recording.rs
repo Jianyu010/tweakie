@@ -970,6 +970,10 @@ fn run(
                 // never picked as the screen before that switch.
                 Ok(_) if focus_moved(driver, focus, watched, front.as_ref(), focus_generation) => {
                     hold_off = true;
+                    // The re-read may have found a switch the watch has not reported: read again
+                    // on the next tick, or every later frame would be compared against this
+                    // stale fingerprint until the two-second fallback.
+                    last_focus_read = None;
                 }
                 // A pause that began during the capture: the frame may show the password field
                 // or the lock screen, so it is dropped with everything else.
@@ -1054,7 +1058,10 @@ fn run(
                                 watched,
                                 front.as_ref(),
                                 focus_generation,
-                            ) => {}
+                            ) =>
+                        {
+                            last_focus_read = None;
+                        }
                         Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
                             last_frame = None;
                             break;

@@ -9,7 +9,7 @@
 //! into the driver from the callback (`unwatch_focus` waits for the hook thread to exit).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -58,12 +58,24 @@ impl Manager {
     pub(crate) fn watch(&self, on_change: FocusCallback) -> Result<WatchId> {
         let raw = self.next_id.fetch_add(1, Ordering::Relaxed);
         let thread_id = Arc::new(AtomicU32::new(0));
+        // Set when the start times out: the thread may not have published its id (and queue) yet,
+        // so the flag is the only way to stop it once it gets there.
+        let aborted = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (released_tx, released_rx) = mpsc::channel();
         let hook_thread_id = thread_id.clone();
+        let hook_aborted = aborted.clone();
         thread::Builder::new()
             .name("tweakie-focus-hook".into())
-            .spawn(move || run_hook(on_change, hook_thread_id, ready_tx, released_tx))
+            .spawn(move || {
+                run_hook(
+                    on_change,
+                    hook_thread_id,
+                    hook_aborted,
+                    ready_tx,
+                    released_tx,
+                );
+            })
             .map_err(|error| DriverError::Os {
                 operation: "watch_focus",
                 message: format!("could not start the focus hook thread: {error}"),
@@ -85,6 +97,7 @@ impl Manager {
                 message,
             }),
             Err(_) => {
+                aborted.store(true, Ordering::Release);
                 let id = thread_id.load(Ordering::Acquire);
                 if id != 0 {
                     // The thread started but did not report in time; stop its message loop too.
@@ -150,11 +163,21 @@ impl Drop for Manager {
 fn run_hook(
     on_change: FocusCallback,
     thread_id: Arc<AtomicU32>,
+    aborted: Arc<AtomicBool>,
     ready: SyncSender<std::result::Result<u32, String>>,
     released: mpsc::Sender<()>,
 ) {
     // SAFETY: called on the thread that will pump messages; ids belong to this process.
     let id = unsafe { GetCurrentThreadId() };
+    // Create this thread's message queue before publishing the id: `WM_QUIT` posted to a thread
+    // without one is lost, so every path that can post (a start timeout, `unwatch`, the
+    // manager's drop) must only be able to find the id once the queue exists. `PM_NOREMOVE`
+    // leaves the queue as it is.
+    let mut message = MSG::default();
+    // SAFETY: called on the thread that will pump messages.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
     thread_id.store(id, Ordering::Release);
     // SAFETY: the hook is out of context, so Windows posts its events to this thread's message
     // loop; the callback matches `WinEventProc`.
@@ -174,16 +197,19 @@ fn run_hook(
         return;
     }
     lock(&CALLBACKS).insert(key(hook), on_change);
-
-    let mut message = MSG::default();
-    // Create this thread's message queue before announcing readiness: `WM_QUIT` posted to a
-    // thread without one is lost, and the caller would wait out its release timeout while the
-    // hook stays alive. `PM_NOREMOVE` leaves the queue as it is.
-    // SAFETY: called on the thread that will pump messages.
-    unsafe {
-        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-    }
     let _ = ready.send(Ok(id));
+
+    // The start timed out before the hook was ready (or the caller gave up): no one will ever
+    // post WM_QUIT to this thread once the id is published, so leave here instead of pumping.
+    if aborted.load(Ordering::Acquire) {
+        lock(&CALLBACKS).remove(&key(hook));
+        // SAFETY: `hook` is the handle `SetWinEventHook` returned on this thread.
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+        let _ = released.send(());
+        return;
+    }
 
     // SAFETY: a message loop on the thread that installed the out-of-context hook.
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
