@@ -1,12 +1,24 @@
 # ADR-0003: A rolling, in-memory attention buffer
 
 - Status: Accepted (2026-10-22, #79); amended 2026-10-29 (#164: an excluded app is masked, not
-  a pause) and 2026-10-30 (#177: default-deny app access)
+  a pause) and 2026-10-30 (#177: default-deny app access); amendment proposed 2026-11-20 by
+  [ADR-0010](0010-text-first-attention.md) (text-first payload; effective on its acceptance)
 - Date: 2026-10-22 (revised 2026-10-22, #79: tiers, cursor crops, the tail after submit; revised
-  2026-10-29, #164: capture-level exclusion; revised 2026-10-30, #177: explicit allowances)
+  2026-10-29, #164: capture-level exclusion; revised 2026-10-30, #177: explicit allowances;
+  proposed 2026-11-20, #297, effective when ADR-0010 is accepted: a text-first payload replaces
+  the dense/sparse frame tiers)
 - Supersedes: AGENTS.md §4 invariant 6 ("Capture on demand, before any Tweakie UI
   appears")
 - Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
+
+> **Proposed amendment 2026-11-20 (ADR-0010, not yet accepted).** Until ADR-0010 is accepted,
+> everything below remains in force as written. On acceptance, the rolling, in-memory buffer, its
+> tails and its privacy rules stay in force, but the evidence changes: an event track plus an
+> in-memory text-span ring replace the dense and sparse frame tiers, a frame is carried only as
+> fallback, and the consent copy below also names document body text, not only pixels. The event
+> track also widens from the ~10 min below to at least 1800 s, so a proactive look covers its
+> whole interval (ADR-0010 Decision 1). Read the tier rules below together with ADR-0010; the
+> "~10 min" event extent is stale on acceptance.
 
 ## Context
 
@@ -57,7 +69,7 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 |---|---|---|
 | Dense | the last ~10 s | changed frames: at most ~2 fps on the display under the cursor, one every 2 s on the others |
 | Sparse | the last ~3 min | only the frames tied to an event: a focus change, a scroll that settled, a click |
-| Events | the last ~10 min | focus changes, clicks with the AX element under them, scrolls, selection and URL changes, dwell per window |
+| Events | the last ~10 min (≥1800 s on ADR-0010's acceptance) | focus changes, clicks with the AX element under them, scrolls, selection and URL changes, dwell per window |
 
 - **Frames**: a downscaled JPEG of the display plus, on the display under the cursor, a
   full-resolution crop around the cursor, so small text stays legible without storing
@@ -74,8 +86,9 @@ on. The event track is the backbone; frames are the evidence for what accessibil
 
 - **Before**: on the hotkey, `Recorder::snapshot` copies the buffer into an `AttentionClip`
   *before* any Tweakie UI appears. Its `window` is an upper bound on every tier: the Runtime
-  passes the event track's extent (~10 min) to get the whole buffer, and each tier still keeps
-  only its own extent within it (dense ~10 s, sparse ~3 min). The snapshot is a copy of memory, so it adds no latency.
+  passes the event track's extent (~10 min; ≥1800 s once ADR-0010 is accepted) to get the whole
+  buffer, and each tier still keeps only its own extent within it (dense ~10 s, sparse ~3 min).
+  The snapshot is a copy of memory, so it adds no latency.
 - **Return tail**: after the user submits a question, the Runtime waits a grace of **0.75 s**. If
   focus leaves Tweakie inside the grace, the Recorder records a **1.5 s** tail from the moment it
   left, and the ask is sent with it. The user is back at work and does not see the wait (at most
