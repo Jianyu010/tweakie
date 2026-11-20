@@ -54,8 +54,10 @@ Keep ADR-0003's buffer as a component, but change what it stores and what an ask
    **The fallback obeys ADR-0003's masking too.** A private browser window, an app outside the
    allowlist and Tweakie's own windows contribute no screenshot and no cursor crop. Because the
    body read is denied for exactly those windows, a look on one of them carries no image at all:
-   the payload records the policy issue instead of falling back to the screen, and the capture
-   asks the driver's `CapturePolicy` before encoding. A look never trades a denied body for a
+   the payload records the policy issue instead of falling back to the screen. The exclusion is
+   ADR-0003's capture-level rule (#164): the driver consults `CapturePolicy` before any pixels are
+   read, so an excluded target is never grabbed into memory and never reaches an encoder; a check
+   after encoding would already have captured it. A look never trades a denied body for a
    screenshot that would show the same window's pixels.
 4. **The clip carries events and spans; the tail becomes target-only during the gray release.**
    `AttentionClip` gains `spans`. `AttentionTail.frames` stays empty and the tail keeps
