@@ -1,0 +1,349 @@
+//! The context payload (#297, spec §2): one set of fields for the user's ask and the cat's
+//! proactive look. Plain serde data only; the Probe assembles it and `model-call` renders it.
+//!
+//! The payload is deliberately narrower than [`ContextPacket`](crate::ContextPacket): it carries
+//! no screenshot bytes (an [`ImagePart`] holds a [`MediaRef`]; pixels travel over `FetchMedia`),
+//! and the reader body is already sliced by the registry (spec §2.7③). Every field crosses to
+//! another component, and the type stays deserializable for the out-of-process Probe (S7).
+
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::attention::{AttentionEvent, AttentionTail};
+use crate::evidence::ImageRegion;
+use crate::media::MediaRef;
+
+/// Everything Tweakie knows about one look: the ask or the proactive look takes the same shape.
+/// Mode two is a narrow projection of it (`image` and `tail` are always `None`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextPayload {
+    pub sensors: SensorsPart,
+    pub recorder: RecorderPart,
+    #[serde(default)]
+    pub reader: Option<ReaderPart>,
+    #[serde(default)]
+    pub image: Option<ImagePart>,
+    /// The post tail from the previous turn; the return tail of this ask stays on
+    /// `ContextBundle::return_tail` (spec §2).
+    #[serde(default)]
+    pub tail: Option<AttentionTail>,
+}
+
+/// Focus state, without the screenshot it used to carry (spec §2.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensorsPart {
+    pub captured_at: SystemTime,
+    pub app_name: Option<String>,
+    /// Bundle id on macOS, AppUserModelID or executable path on Windows.
+    pub app_id: Option<String>,
+    pub window_title: Option<String>,
+    pub document_path: Option<String>,
+    pub url: Option<String>,
+    /// At most [`ContextPacket::MAX_SELECTED_TEXT_CHARS`](crate::ContextPacket::MAX_SELECTED_TEXT_CHARS).
+    pub selected_text: Option<String>,
+    /// Cursor position as fractions (0..=1) of the image, origin top-left. Meaningful only when
+    /// an image travels with this payload.
+    pub cursor: Option<(f64, f64)>,
+    /// Milliseconds since the last keyboard or mouse input (`OsDriver::idle_time`, #301).
+    pub idle_ms: u64,
+    /// Why parts of the context are missing (permissions off, capture errors). Shown to the user.
+    #[serde(default)]
+    pub capture_issues: Vec<String>,
+}
+
+impl Default for SensorsPart {
+    fn default() -> Self {
+        Self {
+            captured_at: SystemTime::now(),
+            app_name: None,
+            app_id: None,
+            window_title: None,
+            document_path: None,
+            url: None,
+            selected_text: None,
+            cursor: None,
+            idle_ms: 0,
+            capture_issues: Vec::new(),
+        }
+    }
+}
+
+/// What the Recorder contributes: events, the text ring, and the previous turn's tail. The frame
+/// track is not here; the text ring replaces it (ADR-0010).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecorderPart {
+    #[serde(default)]
+    pub events: Vec<AttentionEvent>,
+    #[serde(default)]
+    pub spans: Vec<TextSpan>,
+    #[serde(default)]
+    pub tail: Option<AttentionTail>,
+}
+
+/// One entry of the in-memory text ring: what the page said, not what it looked like.
+///
+/// The body is stored in clear because the model needs it ("what did the previous page say?");
+/// privacy is memory-only plus the five clearing rules (spec §2.2), not hashing. `hash` only
+/// deduplicates a target whose body did not change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextSpan {
+    pub at: SystemTime,
+    pub target: TargetKey,
+    /// At most `text-span-chars` (default 400).
+    pub text: String,
+    /// Total characters in the source document, for "there is more here".
+    pub total_chars: usize,
+    pub anchor: BodyAnchor,
+    pub hash: u64,
+}
+
+/// What a text span is about: the app plus a web host or a document path. Both location fields
+/// are optional because a reader may know only one of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetKey {
+    pub app_id: Option<String>,
+    pub host: Option<String>,
+    pub document: Option<String>,
+}
+
+/// The reader's report, sliced to what the payload will send (spec §2.3).
+///
+/// `tool`, `position`, `attention` and `freshness` stay because the three-source status line
+/// shows them; dropping them makes "why did the model answer that?" impossible to answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReaderPart {
+    /// The reader's manifest name (`webpage_reader`, `pdf_reader`, `screen_text_reader`, …).
+    pub tool: String,
+    /// `(kind, value)` of the locator: a path, a URL or a display name.
+    pub locator: (String, String),
+    /// The reader's own position keys (`viewport_scroll_pct`, `page`, `line`, `*_anchor_s`, …).
+    #[serde(default)]
+    pub position: Vec<(String, String)>,
+    /// Attention anchors; today only `selection`.
+    #[serde(default)]
+    pub attention: Vec<(String, String)>,
+    pub freshness: Freshness,
+    /// At most `body-chars` (default 400 for a look, 1 500 for a dialogue turn); already sliced.
+    pub body: String,
+    /// Total characters in the source, carried from `content_total_chars`; never re-derived.
+    pub total_chars: usize,
+    pub truncated: bool,
+    /// The anchor the slice actually used, after the fallback in spec §2.4.
+    pub anchor: BodyAnchor,
+}
+
+/// Which part of a reader's content the body was sliced around (spec §2.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BodyAnchor {
+    /// `attention.selection` was non-empty.
+    Selection,
+    /// `position.viewport_scroll_pct`.
+    Viewport { scroll_pct: f64 },
+    /// `position.page`.
+    Page { page: u32 },
+    /// `position.line`.
+    Line { line: u64 },
+    /// `position.*_anchor_s`; the video/audio window is already centred on the time.
+    Timecode { anchor_s: f64 },
+    /// None of the above, or the anchor was missing: the front of the content.
+    #[default]
+    Head,
+}
+
+/// The one image an ask may carry, extracted from `sensors` (spec §2.5).
+///
+/// No field may hold pixels: `media` is a [`MediaRef`] and the bytes travel over `FetchMedia`
+/// (ADR-0008). The acceptance for this shape is "no byte container + a serde sample under 1 KB",
+/// not `size_of`, which is constant for a `Vec` no matter how many bytes it holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImagePart {
+    pub media: MediaRef,
+    /// Real pixel dimensions as recorded by the producer; the assembler prices from these.
+    pub width: u32,
+    pub height: u32,
+    /// The display it was captured from, as the driver numbers them.
+    pub display: u64,
+    pub region: ImageRegion,
+    /// Cursor position as fractions of the image, when the capture recorded it.
+    pub cursor: Option<(f64, f64)>,
+    pub reason: ImageReason,
+    pub consent: ImageConsent,
+}
+
+/// Why this look carries an image (frozen to five values, spec §2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageReason {
+    /// The body is empty or below `text-floor`.
+    TextTooShort,
+    /// Readers failed or degraded; the issues stay in the payload.
+    ReaderFailed,
+    /// A visual app (the `AppClass::Visual` list, fullscreen, or SMTC playback).
+    VisualApp,
+    /// The user asked for an image in the dialogue.
+    UserAsked,
+    /// The user referred to a figure that scrolled by.
+    Referent,
+}
+
+/// The user's image consent for this look (spec §2.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageConsent {
+    /// Never capture or send an image.
+    Never,
+    /// Capture, then send only when the body is not enough.
+    #[default]
+    Fallback,
+    /// Always send the image.
+    Always,
+}
+
+/// Whether a reader read the live source or a saved copy (spec §2.3). Mirrors the vocabulary in
+/// `protocols`, but lives in `contracts` because the payload crosses the boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Freshness {
+    Live,
+    Saved,
+    Stale,
+    #[default]
+    Unknown,
+}
+
+/// The proactive judge's answer (`inference::judge`, #297 §4.3). It is a cross-crate value:
+/// `ambient-rt` reads it and the UI shows `line`, so it lives in `contracts` (D4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verdict {
+    /// False is the normal outcome; the judge exists to decide when to stay silent.
+    pub speak: bool,
+    /// One line for the user, at most 30 characters.
+    pub line: String,
+    /// Why it spoke or stayed silent; for logs and threshold tuning, never shown in the UI.
+    pub why: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::media::{MediaKind, MediaLocation, MediaRef, TtlPolicy};
+
+    use super::*;
+
+    fn media_ref() -> MediaRef {
+        MediaRef {
+            id: "media-1".into(),
+            kind: MediaKind::Screenshot,
+            location: MediaLocation::Memory,
+            ttl: Some(TtlPolicy {
+                created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+                duration: Duration::from_secs(30),
+            }),
+            size_bytes: 24_000,
+            created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            issues: Vec::new(),
+        }
+    }
+
+    fn image_part() -> ImagePart {
+        ImagePart {
+            media: media_ref(),
+            width: 1512,
+            height: 982,
+            display: 7,
+            region: ImageRegion::Rect {
+                x: 0.1,
+                y: 0.2,
+                w: 0.4,
+                h: 0.3,
+            },
+            cursor: Some((0.3, 0.4)),
+            reason: ImageReason::TextTooShort,
+            consent: ImageConsent::Fallback,
+        }
+    }
+
+    #[test]
+    fn context_payload_round_trips() {
+        let payload = ContextPayload {
+            sensors: SensorsPart {
+                captured_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+                app_name: Some("Edge".into()),
+                app_id: Some("msedge".into()),
+                window_title: Some("Example".into()),
+                document_path: None,
+                url: Some("https://example.com/a".into()),
+                selected_text: Some("selected".into()),
+                cursor: Some((0.25, 0.75)),
+                idle_ms: 1_500,
+                capture_issues: vec!["accessibility off".into()],
+            },
+            recorder: RecorderPart {
+                events: Vec::new(),
+                spans: vec![TextSpan {
+                    at: SystemTime::UNIX_EPOCH + Duration::from_secs(9),
+                    target: TargetKey {
+                        app_id: Some("msedge".into()),
+                        host: Some("example.com".into()),
+                        document: None,
+                    },
+                    text: "the previous page said this".into(),
+                    total_chars: 3_200,
+                    anchor: BodyAnchor::Viewport { scroll_pct: 0.4 },
+                    hash: 42,
+                }],
+                tail: None,
+            },
+            reader: Some(ReaderPart {
+                tool: "webpage_reader".into(),
+                locator: ("url".into(), "https://example.com/a".into()),
+                position: vec![("viewport_scroll_pct".into(), "0.4".into())],
+                attention: vec![("selection".into(), "selected".into())],
+                freshness: Freshness::Live,
+                body: "body text".into(),
+                total_chars: 3_200,
+                truncated: true,
+                anchor: BodyAnchor::Selection,
+            }),
+            image: Some(image_part()),
+            tail: None,
+        };
+
+        let json = serde_json::to_string(&payload).unwrap();
+        let back: ContextPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, payload);
+    }
+
+    #[test]
+    fn image_part_has_no_inline_bytes_and_stays_small() {
+        let json = serde_json::to_string(&image_part()).unwrap();
+        assert!(
+            json.len() < 1_024,
+            "an ImagePart sample must stay under 1 KB, got {}",
+            json.len()
+        );
+        // No field may carry pixels: `media` is a reference, and the JSON has no byte array.
+        assert!(!json.contains("jpeg"));
+        assert!(!json.contains("base64"));
+    }
+
+    #[test]
+    fn missing_body_anchor_falls_back_to_head() {
+        assert_eq!(BodyAnchor::default(), BodyAnchor::Head);
+        assert_eq!(Freshness::default(), Freshness::Unknown);
+        assert_eq!(ImageConsent::default(), ImageConsent::Fallback);
+    }
+
+    #[test]
+    fn payload_default_has_an_empty_sensor_snapshot() {
+        let payload = ContextPayload::default();
+        assert!(payload.sensors.captured_at > SystemTime::UNIX_EPOCH);
+        assert!(payload.sensors.capture_issues.is_empty());
+        assert!(payload.reader.is_none());
+        assert!(payload.image.is_none());
+        assert!(payload.tail.is_none());
+    }
+}

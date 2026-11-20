@@ -11,6 +11,7 @@ mod hunt;
 mod issue;
 mod media;
 mod packet;
+mod payload;
 mod presentation;
 mod probe;
 mod router;
@@ -35,6 +36,10 @@ pub use media::{
     MediaRef, MetadataKind, MetadataRecord, TtlPolicy,
 };
 pub use packet::{ContextPacket, ContextSummary, EarlierFrame, describe_tail};
+pub use payload::{
+    BodyAnchor, ContextPayload, Freshness, ImageConsent, ImagePart, ImageReason, ReaderPart,
+    RecorderPart, SensorsPart, TargetKey, TextSpan, Verdict,
+};
 pub use presentation::{
     AvatarAnimate, AvatarMove, DockEdge, OutputGrade, PresentationCommand, PresentationSurface,
     RaiseChatbox, ScreenRect, ShowBubble, ShowHighlight,
