@@ -313,10 +313,21 @@ pub(crate) fn run(
             }
             Err(ToolFailure { issue, spent }) => {
                 execution.note(format!("{}: {}", step.tool, issue.message));
+                let cancelled = issue.kind == IssueKind::Cancelled;
                 execution.issues.push(issue);
                 // The attempt may have spent cost or actions before it failed; what it reports
                 // is debited like a kept item, so failing calls cannot exceed the hunt's cap.
                 charge(&spent, &mut left_cost, &mut left_actions);
+                if cancelled {
+                    // The rung's own Cancelled issue is the record of this cancellation; the
+                    // walk stops here rather than adding a second one for the tiers it never
+                    // reached (F12).
+                    execution.note(format!(
+                        "cancelled; {} tier(s) not tried",
+                        plan.steps.len() - index - 1
+                    ));
+                    return execution;
+                }
                 // A failure on the last tier has nowhere to fall, so it is not a downgrade.
                 if plan.steps.get(index + 1).is_some() {
                     descent = Some((index, IssueKind::Downgraded, "failed".into()));
@@ -1234,6 +1245,45 @@ mod tests {
                 .trace
                 .iter()
                 .any(|event| event.message.contains("3 tier(s) not tried"))
+        );
+    }
+
+    #[test]
+    fn a_rung_cancelled_mid_run_records_one_issue() {
+        let cancel = Cancel::default();
+        let rung_cancel = cancel.clone();
+        let registry = Registry::new(move |tool| match tool {
+            "ui_tree" => {
+                rung_cancel.cancel();
+                Err(ToolFailure {
+                    issue: Issue::new(IssueKind::Cancelled, "cancelled while running"),
+                    spent: Budget::default(),
+                })
+            }
+            other => panic!("{other} must not run"),
+        });
+        let execution = run_plan(&ladder(), &registry, Budget::default(), &cancel);
+        assert_eq!(registry.calls(), ["ui_tree"]);
+        assert_eq!(
+            execution.issues.len(),
+            1,
+            "one cancellation, one issue: {:?}",
+            execution.issues
+        );
+        assert_eq!(execution.issues[0].kind, IssueKind::Cancelled);
+        assert!(
+            execution
+                .issues
+                .iter()
+                .all(|issue| !issue.message.contains("before the")),
+            "the rung's own issue is the record: {:?}",
+            execution.issues
+        );
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message.contains("2 tier(s) not tried"))
         );
     }
 
