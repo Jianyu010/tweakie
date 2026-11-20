@@ -667,7 +667,7 @@ mod tests {
     fn one_invocation_runs_every_reader_and_keeps_every_item() {
         let first = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
         let second = Arc::new(FakeReader::new("webpage_reader", Behavior::Ok));
-        let failing = Arc::new(FakeReader::new("audio_analyzer", Behavior::Fail));
+        let failing = Arc::new(FakeReader::new("broken_reader", Behavior::Fail));
         let port = ReaderToolPort::new(
             Arc::new(ReaderRegistry::new(vec![
                 first.clone(),

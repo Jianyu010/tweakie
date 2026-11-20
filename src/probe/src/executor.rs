@@ -189,6 +189,9 @@ pub(crate) fn run(
                 // An outcome with no item at all is the step having run and found nothing,
                 // exactly as an item with an empty body is.
                 let mut found_nothing = outcome.evidence.is_empty();
+                // An item that did not fit the budget is not "nothing found": its own note and
+                // OverBudget issue explain why the rung contributed no kept item (F17).
+                let mut dropped_for_size = false;
                 // The rung answers when it yields any medium- or high-confidence item; it only
                 // descends when every item it kept was low (a composite rung can mix those).
                 let mut all_low = true;
@@ -203,6 +206,7 @@ pub(crate) fn run(
                     // An image above what is left cannot be kept: the assembler fits text by
                     // truncation but drops an image, which would end the walk with nothing.
                     if let Some((cost, left)) = overspent(left_tokens, &evidence, target) {
+                        dropped_for_size = true;
                         let tier = tier_label(evidence.tier);
                         execution.note(format!(
                             "{}: an image costing ~{cost} tokens does not fit the ~{left} left",
@@ -244,8 +248,9 @@ pub(crate) fn run(
                 }
                 if kept.is_empty() {
                     // Finding nothing on the last tier is not a downgrade: there is nowhere to
-                    // fall. An image that did not fit already left its own note and issue.
-                    if found_nothing {
+                    // fall. An image that did not fit already left its own note and issue, and
+                    // "found nothing" would contradict it.
+                    if found_nothing && !dropped_for_size {
                         execution.note(format!("{}: found nothing", step.tool));
                         if plan.steps.get(index + 1).is_some() {
                             descent = Some((index, IssueKind::Downgraded, "found nothing".into()));
@@ -699,6 +704,56 @@ mod tests {
             execution.trace.iter().any(|event| event
                 .message
                 .contains("with 2 items; 1 later tier(s) not tried")),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn an_empty_item_and_an_oversized_image_are_not_reported_as_nothing() {
+        // The rung produced items; one was empty and one did not fit. No kept item remains, but
+        // the OverBudget issue explains the image, so "found nothing" would contradict it (F17).
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::High, ""),
+            image(Tier::Screenshot, "readers"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let budget = Budget {
+            tokens: Some(10),
+            ..Budget::default()
+        };
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            budget,
+            &Cancel::default(),
+        );
+        assert!(execution.evidence.is_empty());
+        assert!(
+            execution
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget),
+            "{:?}",
+            execution.issues
+        );
+        assert!(
+            execution
+                .issues
+                .iter()
+                .all(|issue| !issue.message.contains("found nothing")),
+            "{:?}",
+            execution.issues
+        );
+        assert!(
+            execution
+                .trace
+                .iter()
+                .all(|event| !event.message.contains("found nothing")),
             "{:?}",
             execution.trace
         );

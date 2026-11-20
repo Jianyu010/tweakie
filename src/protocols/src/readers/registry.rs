@@ -419,10 +419,19 @@ impl ReaderRegistry {
             });
         }
 
+        // A cap the caller already spent leaves nothing to run: say so rather than returning an
+        // empty capture that looks like a clean miss.
+        let mut ran_out = exhausted(&left);
+        if ran_out {
+            out.issues.push(Issue::new(
+                IssueKind::OverBudget,
+                "the capture's budget was already spent; no reader was tried",
+            ));
+        }
         // Specific readers run first. A fallback reader (the generic accessibility read) only
         // runs when none of them produced evidence for this capture (#240).
         for fallback_pass in [false, true] {
-            if exhausted(&left) {
+            if ran_out {
                 break;
             }
             if fallback_pass {
@@ -497,6 +506,7 @@ impl ReaderRegistry {
                             manifest.name
                         ),
                     ));
+                    ran_out = true;
                     break;
                 }
                 let narrowed = Budget {
@@ -1366,6 +1376,33 @@ mod tests {
         );
         assert_eq!(out.spent.cost_micro_usd, Some(60));
         assert_eq!(out.evidence.len(), 1);
+    }
+
+    #[test]
+    fn a_capture_that_starts_with_a_spent_cap_says_so() {
+        // Nothing runs, and the empty capture is explained: it is a spent budget, not a miss.
+        let reader = FakeReader::new("first_reader", ReaderKind::Document);
+        let calls = Arc::clone(&reader.calls);
+        let registry = ReaderRegistry::new(vec![Arc::new(reader)]);
+        let out = registry.capture(
+            &context(),
+            Budget {
+                cost_micro_usd: Some(0),
+                ..Budget::default()
+            },
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            out.issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget
+                    && issue.message.contains("already spent")),
+            "{:?}",
+            out.issues
+        );
     }
 
     #[test]
