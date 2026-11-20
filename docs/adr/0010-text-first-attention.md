@@ -39,16 +39,24 @@ Keep ADR-0003's buffer as a component, but change what it stores and what an ask
    ADR-0003; the ring never receives their body, title, URL or selection. The CapturePolicy
    check happens before the read, not after it.
 
-   **A clear also invalidates reads already in flight.** The ring carries a generation counter:
-   each of the five clears increments it; a read records the generation when it starts and appends
-   its span only if the generation is still the same. A read that finishes after a pause,
-   revocation, policy revision or session switch is dropped, so text from the old policy cannot
-   re-enter the fresh ring. This mirrors ADR-0003's rule that a policy revision discards in-flight
-   captures.
+   **A clear also invalidates reads already in flight.** The ring carries a generation counter;
+   each of the five clears increments it. The policy check, the generation capture and the append
+   are serialized with the ring state under one lock: a read records the generation and the policy
+   revision it was authorized under when it starts, and appends only if both still match. A clear
+   or policy revision landing mid-read therefore drops the span, and there is no window between
+   the check and the generation capture in which an old-policy read could record the new
+   generation. This mirrors ADR-0003's rule that a policy revision discards in-flight captures.
 3. **Frames become fallback, not the track.** An ask carries at most one image: a current-screen
    screenshot (or cursor crop) when the body is below `text-floor` (default 200 chars), the
    reader produced nothing, the app is on the `AppClass::Visual` list, or the user asked about a
    visual referent. `ImagePart` carries a `MediaRef`, never inline bytes.
+
+   **The fallback obeys ADR-0003's masking too.** A private browser window, an app outside the
+   allowlist and Tweakie's own windows contribute no screenshot and no cursor crop. Because the
+   body read is denied for exactly those windows, a look on one of them carries no image at all:
+   the payload records the policy issue instead of falling back to the screen, and the capture
+   asks the driver's `CapturePolicy` before encoding. A look never trades a denied body for a
+   screenshot that would show the same window's pixels.
 4. **The clip carries events and spans; the tail becomes target-only during the gray release.**
    `AttentionClip` gains `spans`. `AttentionTail.frames` stays empty and the tail keeps
    `returned_to`, its events and its issues; the plan records the quality trade-off. If the S4-2
