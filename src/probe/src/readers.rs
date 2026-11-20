@@ -13,12 +13,14 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use common::Cancel;
-use contracts::{Budget, Evidence, Issue, IssueKind, ObserveRequest, ToolManifest};
+use contracts::{
+    Budget, Evidence, Issue, IssueKind, ObserveRequest, SideEffect, Tier, ToolManifest,
+};
 use driver::OsDriver;
 use protocols::api::{ReaderContext, ReaderRegistry, read_reader_context};
 
 use crate::connector::HighCost;
-use crate::ports::{ToolFailure, ToolRegistryPort};
+use crate::ports::{ToolFailure, ToolOutcome, ToolRegistryPort};
 
 /// What one capture's readers produced: Evidence to merge into the bundle and notes to merge
 /// into the observation's issues. Evidence never replaces the Recorder snapshot; it is appended.
@@ -26,6 +28,8 @@ use crate::ports::{ToolFailure, ToolRegistryPort};
 pub struct ReaderExtraction {
     pub evidence: Vec<Evidence>,
     pub issues: Vec<Issue>,
+    /// Cost and actions readers spent on work that failed. Kept evidence carries its own cost.
+    pub spent: Budget,
 }
 
 impl ReaderExtraction {
@@ -102,6 +106,7 @@ pub fn capture_readers_from(
         return ReaderExtraction {
             evidence: Vec::new(),
             issues,
+            spent: Budget::default(),
         };
     }
     let budget = match budget_for(request, started, SystemTime::now()) {
@@ -111,6 +116,7 @@ pub fn capture_readers_from(
             return ReaderExtraction {
                 evidence: Vec::new(),
                 issues,
+                spent: Budget::default(),
             };
         }
     };
@@ -127,6 +133,19 @@ pub fn capture_readers_from(
     ReaderExtraction {
         evidence: captured.evidence,
         issues,
+        spent: captured.spent,
+    }
+}
+
+/// Adds one item's cost to a spend total, saturating and leaving an unreported axis alone, as
+/// `ReaderRegistry` does for failed readers: a cancelled rung dropped the item but the work that
+/// produced it was still paid for.
+fn include_spent(total: &mut Budget, spent: &Budget) {
+    if let Some(cost) = spent.cost_micro_usd {
+        total.cost_micro_usd = Some(total.cost_micro_usd.unwrap_or(0).saturating_add(cost));
+    }
+    if let Some(actions) = spent.actions {
+        total.actions = Some(total.actions.unwrap_or(0).saturating_add(actions));
     }
 }
 
@@ -190,25 +209,61 @@ fn budget_for(
     Ok(budget)
 }
 
+/// The one hunt rung that runs every reader (spec §2.4.1①).
+///
+/// Every reader declares `Tier::Text`, and the ladder takes only the first tool on a rung, so
+/// one manifest per reader would schedule only one of them. This rung names every reader
+/// instead: one manifest, and its invocation runs them all through `ReaderRegistry::capture`.
+pub const READERS_TOOL: &str = "readers";
+
 /// One reader registry bound to one capture's context, in the `ToolRegistryPort` shape.
 ///
-/// The Hunter's tools are asked by manifest name with a JSON argument object; reader manifests
-/// take no arguments, so `args` is accepted and ignored. Build a port from an `Arc` registry
-/// and a finished context, then hand it to [`crate::api::Ports`] like any other L2 tool set.
+/// The Hunter's tools are asked by manifest name with a JSON argument object; this rung takes no
+/// arguments, so `args` is accepted and ignored. Build a port from an `Arc` registry and a
+/// finished context, then hand it to [`crate::api::Ports`] like any other L2 tool set.
 pub struct ReaderToolPort {
     registry: Arc<ReaderRegistry>,
     context: ReaderContext,
+    allow_high_cost: bool,
+    chars: Option<usize>,
 }
 
 impl ReaderToolPort {
+    /// The high-cost readers stay off until [`Self::with_limits`] passes the capture's admission
+    /// verdict: a port built without one must not run the video and audio readers, matching the
+    /// default-deny lease the capture path uses.
     pub fn new(registry: Arc<ReaderRegistry>, context: ReaderContext) -> Self {
-        Self { registry, context }
+        Self {
+            registry,
+            context,
+            allow_high_cost: false,
+            chars: None,
+        }
+    }
+
+    /// The capture's admission verdict and requested body length, when the caller has them. The
+    /// rung applies both to every reader it runs.
+    pub fn with_limits(mut self, allow_high_cost: bool, chars: Option<usize>) -> Self {
+        self.allow_high_cost = allow_high_cost;
+        self.chars = chars;
+        self
     }
 }
 
 impl ToolRegistryPort for ReaderToolPort {
     fn catalog(&self) -> Vec<ToolManifest> {
-        self.registry.catalog()
+        if self.registry.is_empty() {
+            return Vec::new();
+        }
+        vec![ToolManifest {
+            name: READERS_TOOL.into(),
+            description: "the text the focused app shows, read by every reader that applies \
+                          (web, document, PDF, video, audio, accessibility)"
+                .into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            tier: Tier::Text,
+            side_effect: SideEffect::ReadsUserState,
+        }]
     }
 
     fn invoke(
@@ -217,10 +272,48 @@ impl ToolRegistryPort for ReaderToolPort {
         _args: &serde_json::Value,
         budget: Budget,
         cancel: &Cancel,
-    ) -> Result<Evidence, ToolFailure> {
-        self.registry
-            .invoke(tool, &self.context, budget, cancel, None)
-            .map_err(|failure| ToolFailure::spent(failure.issue, failure.spent))
+    ) -> Result<ToolOutcome, ToolFailure> {
+        if tool != READERS_TOOL {
+            return Err(Issue::unsupported("probe.readers.invoke").into());
+        }
+        let captured = self.registry.capture(
+            &self.context,
+            budget,
+            cancel,
+            self.allow_high_cost,
+            self.chars,
+        );
+        // A cancelled hunt stops mid-rung: partial evidence is dropped and the step fails with
+        // `Cancelled`, so a cancelled capture is never presented as an answered step (the same
+        // rule as `capture_readers_from`). What the readers spent before the cancellation still
+        // counts against the hunt, including the cost of the evidence being dropped here.
+        let capture_cancelled = cancel.is_cancelled();
+        if capture_cancelled {
+            let mut spent = captured.spent;
+            for item in &captured.evidence {
+                include_spent(&mut spent, &item.cost);
+            }
+            return Err(ToolFailure::spent(
+                Issue::new(
+                    IssueKind::Cancelled,
+                    "cancelled while the readers were running",
+                ),
+                spent,
+            ));
+        }
+        // A reader that failed is one item's absence, not a failed step: its issue is reported as
+        // a downgraded note, as it is when the readers run outside a hunt.
+        Ok(ToolOutcome {
+            evidence: captured.evidence,
+            issues: captured
+                .issues
+                .into_iter()
+                .map(|issue| optional_note(issue, capture_cancelled))
+                .collect(),
+            // What failed readers spent still counts against the hunt, as a failed step's own
+            // spend does (`ToolFailure::spent`).
+            spent: captured.spent,
+        })
     }
 }
 
@@ -552,21 +645,74 @@ mod tests {
     }
 
     #[test]
-    fn the_port_adapter_catalogs_and_invokes_the_registry() {
+    fn the_port_offers_one_composite_rung_for_every_reader() {
+        // Six readers all declare `Tier::Text` and the ladder takes one tool per rung, so the
+        // port must offer a single rung, not one per reader.
         let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
-        let port =
-            ReaderToolPort::new(Arc::new(registry(reader.clone())), ReaderContext::default());
-        assert_eq!(port.catalog()[0].name, "pdf_reader");
-        let evidence = port
+        let port = ReaderToolPort::new(Arc::new(registry(reader)), ReaderContext::default());
+        let catalog = port.catalog();
+        assert_eq!(catalog.len(), 1, "{catalog:?}");
+        assert_eq!(catalog[0].name, READERS_TOOL);
+        assert_eq!(catalog[0].tier, Tier::Text);
+        assert_eq!(catalog[0].side_effect, SideEffect::ReadsUserState);
+
+        let empty = ReaderToolPort::new(
+            Arc::new(ReaderRegistry::default()),
+            ReaderContext::default(),
+        );
+        assert!(empty.catalog().is_empty(), "no readers means no rung");
+    }
+
+    #[test]
+    fn one_invocation_runs_every_reader_and_keeps_every_item() {
+        let first = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let second = Arc::new(FakeReader::new("webpage_reader", Behavior::Ok));
+        let failing = Arc::new(FakeReader::new("broken_reader", Behavior::Fail));
+        let port = ReaderToolPort::new(
+            Arc::new(ReaderRegistry::new(vec![
+                first.clone(),
+                second.clone(),
+                failing,
+            ])),
+            ReaderContext::default(),
+        );
+        let outcome = port
             .invoke(
-                "pdf_reader",
+                READERS_TOOL,
                 &serde_json::json!({}),
                 Budget::default(),
                 &Cancel::default(),
             )
             .unwrap();
-        assert_eq!(evidence.tier, Tier::Text);
-        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second.calls.load(Ordering::SeqCst), 1);
+        assert!(!outcome.evidence.is_empty());
+        assert!(outcome.evidence.iter().all(|item| item.tier == Tier::Text));
+        // The failed reader is a note, not a failed rung: a `Failed` issue from one optional
+        // reader must not reach the hunt with that kind, as it does not outside one (F6).
+        assert!(!outcome.issues.is_empty());
+        assert!(
+            outcome
+                .issues
+                .iter()
+                .all(|issue| issue.kind == IssueKind::Downgraded),
+            "{:?}",
+            outcome.issues
+        );
+
+        // A cancelled hunt fails the step and drops the partial evidence, so it is not presented
+        // as answered (F11).
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let cancelled = port
+            .invoke(
+                READERS_TOOL,
+                &serde_json::json!({}),
+                Budget::default(),
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(cancelled.issue.kind, IssueKind::Cancelled);
 
         let unknown = port
             .invoke(

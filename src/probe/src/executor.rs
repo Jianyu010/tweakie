@@ -2,7 +2,9 @@
 //!
 //! The plan holds one step per tier, cheapest first, chained in order. The executor runs them
 //! until one yields evidence it can rely on, so a complete UI tree never also pays for a
-//! screenshot. The fallback verdicts are #170 §3's:
+//! screenshot. A step may yield several items (the reader rung runs every reader at once); all
+//! of them are kept, and the step answers if any of them is medium or high confidence. The
+//! fallback verdicts are #170 §3's:
 //!
 //! - **Empty** or **failed** (unsupported, denied, any error): keep what earlier rungs found,
 //!   note why, and try the next rung. The tool's own issue keeps its kind, next to a
@@ -31,7 +33,7 @@ use std::time::{Instant, SystemTime};
 use common::Cancel;
 use contracts::{
     Budget, Confidence, Evidence, EvidenceContent, HuntPlan, HuntStep, Issue, IssueKind,
-    TargetModel, TraceEvent,
+    TargetModel, Tier, TraceEvent,
 };
 
 use crate::assembler;
@@ -57,13 +59,16 @@ impl Execution {
 }
 
 /// A trace that is only true once the next rung runs, so it is written at the top of that
-/// iteration and dropped when the walk stops instead.
-#[derive(Clone, Copy)]
+/// iteration and dropped when the walk stops instead. A composite rung can earn both kinds in
+/// one pass, so the walk keeps them all rather than one slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
-    /// The rung after a low-confidence item.
-    LowConfidence(usize),
-    /// The rung after an image whose real price did not fit.
-    Overspent(usize),
+    /// The rung after the low-confidence items at `tier`; `None` when they were of more than one
+    /// tier, so naming either would misdescribe the rest.
+    LowConfidence { tier: Option<Tier> },
+    /// The rung after index `from` dropped an image of `tier` (`None` once images of several
+    /// tiers were dropped there) whose real price did not fit.
+    Overspent { from: usize, tier: Option<Tier> },
 }
 
 /// Why the walk stopped before the end of the plan.
@@ -101,9 +106,9 @@ pub(crate) fn run(
     // written only once the next rung passes its checks and actually runs, so a note never
     // promises a tier that a spent budget or a cancel then skips.
     let mut descent: Option<(usize, IssueKind, String)> = None;
-    // A trace that is only true once the next rung runs: a low-confidence item is followed by it,
+    // Traces that are only true once the next rung runs: a low-confidence item is followed by it,
     // or an image did not fit and the walk moves on (F9, F11).
-    let mut pending: Option<Pending> = None;
+    let mut pending: Vec<Pending> = Vec::new();
 
     for (index, step) in plan.steps.iter().enumerate() {
         untried_from = index;
@@ -143,16 +148,29 @@ pub(crate) fn run(
                 ),
             ));
         }
-        if let Some(pending) = pending.take() {
-            let (from, after) = match pending {
-                Pending::LowConfidence(from) => (from, "a low-confidence item"),
-                Pending::Overspent(from) => (from, "an image that did not fit"),
-            };
-            execution.note(format!(
-                "trying the {} tier after {after} at the {} tier",
-                tier_label(step.tier),
-                tier_label(plan.steps[from].tier)
-            ));
+        for pending in pending.drain(..) {
+            let next = tier_label(step.tier);
+            // Each note names the tier of the item that caused it, not the step's declared one:
+            // a composite rung's items may be of another tier, and images always are. A mixed
+            // rung omits the tier rather than pick one item's.
+            match pending {
+                Pending::LowConfidence { tier: Some(tier) } => execution.note(format!(
+                    "trying the {next} tier after a low-confidence item at the {} tier",
+                    tier_label(tier)
+                )),
+                Pending::LowConfidence { tier: None } => {
+                    execution.note(format!("trying the {next} tier after low-confidence items"))
+                }
+                Pending::Overspent {
+                    tier: Some(tier), ..
+                } => execution.note(format!(
+                    "trying the {next} tier after an image that did not fit at the {} tier",
+                    tier_label(tier)
+                )),
+                Pending::Overspent { tier: None, .. } => execution.note(format!(
+                    "trying the {next} tier after an image that did not fit"
+                )),
+            }
         }
 
         match tools.invoke(
@@ -161,73 +179,160 @@ pub(crate) fn run(
             narrowed(step, left_tokens, left_cost, left_actions, deadline),
             cancel,
         ) {
-            Ok(evidence) if assembler::is_empty(&evidence) => {
-                // The tool ran and spent what it spent, even though it found nothing to keep.
-                charge(&evidence.cost, &mut left_cost, &mut left_actions);
-                execution.note(format!("{}: found nothing", step.tool));
-                // Finding nothing on the last tier is not a downgrade: there is nowhere to fall.
-                if plan.steps.get(index + 1).is_some() {
-                    descent = Some((index, IssueKind::Downgraded, "found nothing".into()));
-                }
-            }
-            Ok(evidence) => {
-                // An image above what is left cannot be kept: the assembler fits text by
-                // truncation but drops an image, which would end the walk with nothing.
-                if let Some((cost, left)) = overspent(left_tokens, &evidence, target) {
-                    let tier = tier_label(evidence.tier);
-                    // The image is not kept, but gathering it still spent the tool's cost.
+            Ok(outcome) => {
+                // A step may yield several items: the reader rung runs every reader at once.
+                // Its notes say what could not be read without failing the step; work that
+                // failed after spending is charged like a failed call's.
+                execution.issues.extend(outcome.issues);
+                charge(&outcome.spent, &mut left_cost, &mut left_actions);
+                let mut kept: Vec<Evidence> = Vec::new();
+                // An outcome with no item at all is the step having run and found nothing,
+                // exactly as an item with an empty body is.
+                let mut found_nothing = outcome.evidence.is_empty();
+                // An item that did not fit the budget is not "nothing found": its own note and
+                // OverBudget issue explain why the rung contributed no kept item (F17).
+                let mut dropped_for_size = false;
+                // The rung answers when it yields any medium- or high-confidence item; it only
+                // descends when every item it kept was low (a composite rung can mix those).
+                let mut all_low = true;
+                for evidence in outcome.evidence {
+                    // The tool ran and spent what it spent for every item it produced, even one
+                    // it cannot keep.
                     charge(&evidence.cost, &mut left_cost, &mut left_actions);
-                    execution.note(format!(
-                        "{}: an image costing ~{cost} tokens does not fit the ~{left} left",
-                        step.tool
-                    ));
-                    // The fact is recorded at once: whether the walk can go on does not change
-                    // that this image was dropped (F11). Only the "trying the next tier" trace
-                    // waits for that tier to run.
-                    let mut message = format!(
-                        "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left"
-                    );
-                    if plan.steps.get(index + 1).is_some() {
-                        pending = Some(Pending::Overspent(index));
-                    } else {
-                        message.push_str("; it was the last tier");
+                    if assembler::is_empty(&evidence) {
+                        found_nothing = true;
+                        continue;
                     }
-                    execution
-                        .issues
-                        .push(Issue::new(IssueKind::OverBudget, message));
+                    // An image above what is left cannot be kept: the assembler fits text by
+                    // truncation but drops an image, which would end the walk with nothing.
+                    if let Some((cost, left)) = overspent(left_tokens, &evidence, target) {
+                        dropped_for_size = true;
+                        let tier = tier_label(evidence.tier);
+                        execution.note(format!(
+                            "{}: an image costing ~{cost} tokens does not fit the ~{left} left",
+                            step.tool
+                        ));
+                        // The fact is recorded at once: whether the walk can go on does not
+                        // change that this image was dropped (F11). Only the "trying the next
+                        // tier" trace waits for that tier to run.
+                        let mut message = format!(
+                            "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left"
+                        );
+                        if plan.steps.get(index + 1).is_some() {
+                            // Several images can be dropped in one rung; one note is enough.
+                            // Images of different tiers make it omit the tier.
+                            match pending.iter_mut().find(
+                                |item| matches!(item, Pending::Overspent { from, .. } if *from == index),
+                            ) {
+                                Some(Pending::Overspent { tier, .. }) => {
+                                    if *tier != Some(evidence.tier) {
+                                        *tier = None;
+                                    }
+                                }
+                                _ => pending.push(Pending::Overspent {
+                                    from: index,
+                                    tier: Some(evidence.tier),
+                                }),
+                            }
+                        } else {
+                            message.push_str("; it was the last tier");
+                        }
+                        execution
+                            .issues
+                            .push(Issue::new(IssueKind::OverBudget, message));
+                        continue;
+                    }
+                    left_tokens = spend(left_tokens, assembler::estimate_tokens(&evidence, target));
+                    all_low &= evidence.provenance.confidence == Confidence::Low;
+                    kept.push(evidence);
+                }
+                if kept.is_empty() {
+                    // Finding nothing on the last tier is not a downgrade: there is nowhere to
+                    // fall. An image that did not fit already left its own note and issue, and
+                    // "found nothing" would contradict it.
+                    if found_nothing && !dropped_for_size {
+                        execution.note(format!("{}: found nothing", step.tool));
+                        if plan.steps.get(index + 1).is_some() {
+                            descent = Some((index, IssueKind::Downgraded, "found nothing".into()));
+                        }
+                    }
                     continue;
                 }
-                left_tokens = spend(left_tokens, assembler::estimate_tokens(&evidence, target));
-                charge(&evidence.cost, &mut left_cost, &mut left_actions);
-                if evidence.provenance.confidence == Confidence::Low {
-                    // The kept item is a fact; "trying the next tier" is announced only once that
-                    // tier actually runs (F9), and the last tier has none.
-                    execution.note(format!(
-                        "{}: kept a low-confidence {} item",
-                        step.tool,
-                        tier_label(evidence.tier)
-                    ));
-                    execution.evidence.push(evidence);
-                    if plan.steps.get(index + 1).is_some() {
-                        pending = Some(Pending::LowConfidence(index));
+                if all_low {
+                    // The kept items are facts; "trying the next tier" is announced only once that
+                    // tier actually runs (F9), and the last tier has none. One note names the
+                    // whole rung: every item here is low and comes from the same tool.
+                    if let Some(first) = kept.first() {
+                        let tier = tier_label(first.tier);
+                        // Items of one tier are named; a rung that mixed tiers is described
+                        // without naming the first one's, which would be wrong for the rest. The
+                        // descent note below follows the same rule.
+                        let mixed = kept.iter().any(|item| tier_label(item.tier) != tier);
+                        if kept.len() == 1 {
+                            execution
+                                .note(format!("{}: kept a low-confidence {tier} item", step.tool));
+                        } else if mixed {
+                            execution.note(format!(
+                                "{}: kept {} low-confidence items",
+                                step.tool,
+                                kept.len()
+                            ));
+                        } else {
+                            execution.note(format!(
+                                "{}: kept {} low-confidence {tier} items",
+                                step.tool,
+                                kept.len()
+                            ));
+                        }
+                        if plan.steps.get(index + 1).is_some() {
+                            pending.push(Pending::LowConfidence {
+                                tier: (!mixed).then_some(first.tier),
+                            });
+                        }
                     }
+                    execution.evidence.extend(kept);
                 } else {
                     let untried = plan.steps.len() - index - 1;
-                    execution.note(format!(
-                        "{}: answered at the {} tier; {untried} later tier(s) not tried",
-                        step.tool,
-                        tier_label(evidence.tier)
-                    ));
-                    execution.evidence.push(evidence);
+                    // The tier named is the one that answered, which a composite rung's low
+                    // items need not share.
+                    let answering = kept
+                        .iter()
+                        .find(|item| item.provenance.confidence != Confidence::Low)
+                        .unwrap_or(&kept[0]);
+                    let tier = tier_label(answering.tier);
+                    if kept.len() == 1 {
+                        execution.note(format!(
+                            "{}: answered at the {tier} tier; {untried} later tier(s) not tried",
+                            step.tool
+                        ));
+                    } else {
+                        execution.note(format!(
+                            "{}: answered at the {tier} tier with {} items; {untried} later tier(s) not tried",
+                            step.tool,
+                            kept.len()
+                        ));
+                    }
+                    execution.evidence.extend(kept);
                     return execution;
                 }
             }
             Err(ToolFailure { issue, spent }) => {
                 execution.note(format!("{}: {}", step.tool, issue.message));
+                let cancelled = issue.kind == IssueKind::Cancelled;
                 execution.issues.push(issue);
                 // The attempt may have spent cost or actions before it failed; what it reports
                 // is debited like a kept item, so failing calls cannot exceed the hunt's cap.
                 charge(&spent, &mut left_cost, &mut left_actions);
+                if cancelled {
+                    // The rung's own Cancelled issue is the record of this cancellation; the
+                    // walk stops here rather than adding a second one for the tiers it never
+                    // reached (F12).
+                    execution.note(format!(
+                        "cancelled; {} tier(s) not tried",
+                        plan.steps.len() - index - 1
+                    ));
+                    return execution;
+                }
                 // A failure on the last tier has nowhere to fall, so it is not a downgrade.
                 if plan.steps.get(index + 1).is_some() {
                     descent = Some((index, IssueKind::Downgraded, "failed".into()));
@@ -382,6 +487,7 @@ mod tests {
 
     use super::*;
     use crate::plan::is_image;
+    use crate::ports::ToolOutcome;
 
     type Answer = Box<dyn Fn(&str) -> Result<Evidence, ToolFailure> + Send + Sync>;
 
@@ -423,10 +529,10 @@ mod tests {
             _: &serde_json::Value,
             budget: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, ToolFailure> {
+        ) -> Result<ToolOutcome, ToolFailure> {
             self.calls.lock().unwrap().push(tool.into());
             self.budgets.lock().unwrap().push(budget);
-            (self.answer)(tool)
+            (self.answer)(tool).map(ToolOutcome::one)
         }
     }
 
@@ -534,6 +640,179 @@ mod tests {
         );
     }
 
+    /// A registry that answers one call with a whole outcome, for a rung that yields several
+    /// items (the composite reader rung).
+    struct Multi {
+        outcome: Mutex<Option<Result<ToolOutcome, ToolFailure>>>,
+    }
+
+    impl Multi {
+        fn new(evidence: Vec<Evidence>) -> Self {
+            Self::outcome(ToolOutcome {
+                evidence,
+                ..ToolOutcome::default()
+            })
+        }
+
+        fn outcome(outcome: ToolOutcome) -> Self {
+            Self {
+                outcome: Mutex::new(Some(Ok(outcome))),
+            }
+        }
+    }
+
+    impl ToolRegistryPort for Multi {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            Vec::new()
+        }
+
+        fn invoke(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<ToolOutcome, ToolFailure> {
+            // One rung runs once; a later rung has nothing to answer with.
+            self.outcome
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Err(Issue::unsupported("multi.invoke.after.first").into()))
+        }
+    }
+
+    #[test]
+    fn a_rung_with_several_items_keeps_them_all_and_ends_the_walk() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::High, "pdf body"),
+            evidence(Tier::Text, "readers", Confidence::High, "page body"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert_eq!(execution.evidence.len(), 2, "every reader's item is kept");
+        assert!(
+            execution.trace.iter().any(|event| event
+                .message
+                .contains("with 2 items; 1 later tier(s) not tried")),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn an_empty_item_and_an_oversized_image_are_not_reported_as_nothing() {
+        // The rung produced items; one was empty and one did not fit. No kept item remains, but
+        // the OverBudget issue explains the image, so "found nothing" would contradict it (F17).
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::High, ""),
+            image(Tier::Screenshot, "readers"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let budget = Budget {
+            tokens: Some(10),
+            ..Budget::default()
+        };
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            budget,
+            &Cancel::default(),
+        );
+        assert!(execution.evidence.is_empty());
+        assert!(
+            execution
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget),
+            "{:?}",
+            execution.issues
+        );
+        assert!(
+            execution
+                .issues
+                .iter()
+                .all(|issue| !issue.message.contains("found nothing")),
+            "{:?}",
+            execution.issues
+        );
+        assert!(
+            execution
+                .trace
+                .iter()
+                .all(|event| !event.message.contains("found nothing")),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn one_sure_item_ends_the_walk_even_beside_a_low_confidence_one() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::Text, "readers", Confidence::High, "page body"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert_eq!(execution.evidence.len(), 2);
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message.contains("answered at the text tier")),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn a_rung_with_only_low_items_falls_through() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::Text, "readers", Confidence::Low, "stale body"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert_eq!(execution.evidence.len(), 2, "the low items are kept too");
+        assert!(
+            execution.trace.iter().any(|event| event.message
+                == "trying the UI tree tier after a low-confidence item at the text tier"),
+            "{:?}",
+            execution.trace
+        );
+    }
+
     #[test]
     fn an_empty_tier_falls_through_with_a_downgrade_note() {
         let registry = Registry::new(|tool| match tool {
@@ -549,6 +828,217 @@ mod tests {
             execution.issues[0]
                 .message
                 .contains("the UI tree tier found nothing; trying the crop tier")
+        );
+    }
+
+    #[test]
+    fn a_rung_that_returns_no_item_falls_through_with_a_downgrade_note() {
+        // The composite reader rung ran and no reader applied: an empty outcome is "found
+        // nothing", not a silently skipped step.
+        let registry = Multi::new(Vec::new());
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message == "readers: found nothing"),
+            "{:?}",
+            execution.trace
+        );
+        assert!(
+            execution
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded
+                    && issue
+                        .message
+                        .contains("the text tier found nothing; trying the UI tree tier")),
+            "{:?}",
+            execution.issues
+        );
+    }
+
+    #[test]
+    fn work_a_rung_reports_spending_is_charged_even_when_it_keeps_nothing() {
+        // Failed readers did their work and returned only notes; their spend must still count,
+        // or a failure-heavy rung could spend past the hunt's cap.
+        let registry = Multi::outcome(ToolOutcome {
+            spent: Budget {
+                cost_micro_usd: Some(5),
+                ..Budget::default()
+            },
+            ..ToolOutcome::default()
+        });
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget {
+                cost_micro_usd: Some(5),
+                ..Budget::default()
+            },
+            &Cancel::default(),
+        );
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message == "out of cost; 1 tier(s) not tried"),
+            "{:?}",
+            execution.trace
+        );
+        assert!(
+            execution
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget),
+            "{:?}",
+            execution.issues
+        );
+    }
+
+    #[test]
+    fn a_composite_rung_names_its_low_items_once() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::Text, "readers", Confidence::Low, "stale body"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        let notes = execution
+            .trace
+            .iter()
+            .filter(|event| event.message == "readers: kept 2 low-confidence text items")
+            .count();
+        assert_eq!(notes, 1, "one note names the rung: {:?}", execution.trace);
+    }
+
+    #[test]
+    fn a_rung_with_low_items_of_two_tiers_names_neither_tier() {
+        // The executor is generic: a composite rung may keep low items of different tiers, and
+        // naming the first one's tier would misdescribe the rest.
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::UiTree, "readers", Confidence::Low, "partial tree"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message == "readers: kept 2 low-confidence items"),
+            "{:?}",
+            execution.trace
+        );
+        // The descent note follows the same rule: naming either tier would misdescribe the
+        // other item.
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message
+                    == "trying the screenshot tier after low-confidence items"),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn the_answer_names_the_tier_of_the_item_that_answered() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::UiTree, "readers", Confidence::High, "tree"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert!(
+            execution.trace.iter().any(|event| event
+                .message
+                .contains("answered at the UI tree tier with 2 items")),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn a_rung_that_dropped_an_image_and_kept_a_low_item_notes_both() {
+        let registry = Multi::new(vec![
+            image(Tier::Screenshot, "readers"),
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget {
+                tokens: Some(1_500),
+                ..Budget::default()
+            },
+            &Cancel::default(),
+        );
+        let messages: Vec<&str> = execution
+            .trace
+            .iter()
+            .map(|event| event.message.as_str())
+            .collect();
+        // The image's own tier, not the step's declared one; the low item's tier matches the step
+        // here, and both notes must be true of the item each is about.
+        assert!(
+            messages.contains(
+                &"trying the UI tree tier after an image that did not fit at the screenshot tier"
+            ),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .contains(&"trying the UI tree tier after a low-confidence item at the text tier"),
+            "{messages:?}"
         );
     }
 
@@ -810,6 +1300,45 @@ mod tests {
                 .trace
                 .iter()
                 .any(|event| event.message.contains("3 tier(s) not tried"))
+        );
+    }
+
+    #[test]
+    fn a_rung_cancelled_mid_run_records_one_issue() {
+        let cancel = Cancel::default();
+        let rung_cancel = cancel.clone();
+        let registry = Registry::new(move |tool| match tool {
+            "ui_tree" => {
+                rung_cancel.cancel();
+                Err(ToolFailure {
+                    issue: Issue::new(IssueKind::Cancelled, "cancelled while running"),
+                    spent: Budget::default(),
+                })
+            }
+            other => panic!("{other} must not run"),
+        });
+        let execution = run_plan(&ladder(), &registry, Budget::default(), &cancel);
+        assert_eq!(registry.calls(), ["ui_tree"]);
+        assert_eq!(
+            execution.issues.len(),
+            1,
+            "one cancellation, one issue: {:?}",
+            execution.issues
+        );
+        assert_eq!(execution.issues[0].kind, IssueKind::Cancelled);
+        assert!(
+            execution
+                .issues
+                .iter()
+                .all(|issue| !issue.message.contains("before the")),
+            "the rung's own issue is the record: {:?}",
+            execution.issues
+        );
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message.contains("2 tier(s) not tried"))
         );
     }
 

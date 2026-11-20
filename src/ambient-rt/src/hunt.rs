@@ -17,8 +17,8 @@ use contracts::{
     Issue, SideEffect, TargetModel, Tier, ToolManifest,
 };
 use probe::api::{
-    EvidenceCachePort, Hunter, ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
-    v0_screen, v0_seed,
+    EvidenceCachePort, Hunter, ModelPort, Ports, RecorderPort, ToolFailure, ToolOutcome,
+    ToolRegistryPort, v0_screen, v0_seed,
 };
 
 use crate::diff::{self, DiffBaseline};
@@ -188,10 +188,10 @@ impl ToolRegistryPort for PacketTools {
         _: &serde_json::Value,
         _: Budget,
         _: &Cancel,
-    ) -> Result<Evidence, ToolFailure> {
+    ) -> Result<ToolOutcome, ToolFailure> {
         match (&self.screen, tool) {
             // Already in memory: no OS call, nothing to spend, nothing to cancel.
-            (Some(screen), "screenshot") => Ok(screen.clone()),
+            (Some(screen), "screenshot") => Ok(ToolOutcome::one(screen.clone())),
             _ => Err(Issue::unsupported("runtime.tools.invoke").into()),
         }
     }
@@ -211,7 +211,7 @@ impl ToolRegistryPort for NoTools {
         _: &serde_json::Value,
         _: Budget,
         _: &Cancel,
-    ) -> Result<Evidence, ToolFailure> {
+    ) -> Result<ToolOutcome, ToolFailure> {
         Err(Issue::unsupported("runtime.expand.tools").into())
     }
 }

@@ -66,6 +66,37 @@ impl From<Issue> for ReaderFailure {
     }
 }
 
+/// Add what one failed reader spent to the capture's running total. An unreported axis adds
+/// nothing; a total that would overflow its type saturates rather than wraps.
+fn add_spent(total: &mut Budget, spent: &Budget) {
+    if let Some(cost) = spent.cost_micro_usd {
+        total.cost_micro_usd = Some(total.cost_micro_usd.unwrap_or(0).saturating_add(cost));
+    }
+    if let Some(actions) = spent.actions {
+        total.actions = Some(total.actions.unwrap_or(0).saturating_add(actions));
+    }
+}
+
+/// Whether a capped axis of the budget is used up. An axis without a cap (`None`) never is: it
+/// means unlimited, not zero.
+fn exhausted(left: &Budget) -> bool {
+    left.cost_micro_usd == Some(0) || left.actions == Some(0)
+}
+
+/// Take what one reader spent out of the capture's remaining budget, so the readers that follow
+/// see the true remainder instead of the whole cap each. A spent amount the caller did not
+/// report, or one larger than the remainder, leaves the axis at zero rather than overdrawing it.
+/// An axis with no cap stays uncapped: `None` means unlimited, and subtracting from it would turn
+/// the first reported spend into a zero budget for every later reader.
+fn take_left(left: &mut Budget, spent: &Budget) {
+    if let (Some(cap), Some(cost)) = (left.cost_micro_usd, spent.cost_micro_usd) {
+        left.cost_micro_usd = Some(cap.saturating_sub(cost));
+    }
+    if let (Some(cap), Some(actions)) = (left.actions, spent.actions) {
+        left.actions = Some(cap.saturating_sub(actions));
+    }
+}
+
 /// Call reader-supplied code behind a panic boundary. A reader is third-party code, so a panic
 /// in any of its trait calls is one `Failed` note naming the reader, never a failed capture; the
 /// daemon's outer catch stays as the last resort for the daemon's own code.
@@ -119,6 +150,10 @@ pub struct ReaderCatalogEntry {
 pub struct ReaderCapture {
     pub evidence: Vec<Evidence>,
     pub issues: Vec<Issue>,
+    /// Cost and actions failed readers spent before they failed. A kept item carries its own
+    /// cost; this is the work that produced only a note, so a caller tracking the hunt's budget
+    /// can charge it too.
+    pub spent: Budget,
 }
 
 /// The one registry every Probe capture consults. Readers are independent siblings; only this
@@ -333,6 +368,9 @@ impl ReaderRegistry {
         let mut out = ReaderCapture::default();
         let started = Instant::now();
         let deadline = budget.time.and_then(|limit| started.checked_add(limit));
+        // What the readers have not spent yet. Each one is offered the remainder, not the whole
+        // cap: several readers in one capture cannot each spend up to the hunt's full budget.
+        let mut left = budget;
 
         // Every reader-supplied call is third-party code; a panic is one note here, never a
         // failed capture. Classify each reader once: the fallback pass must not repeat the
@@ -381,9 +419,21 @@ impl ReaderRegistry {
             });
         }
 
+        // A cap the caller already spent leaves nothing to run: say so rather than returning an
+        // empty capture that looks like a clean miss.
+        let mut ran_out = exhausted(&left);
+        if ran_out {
+            out.issues.push(Issue::new(
+                IssueKind::OverBudget,
+                "the capture's budget was already spent; no reader was tried",
+            ));
+        }
         // Specific readers run first. A fallback reader (the generic accessibility read) only
         // runs when none of them produced evidence for this capture (#240).
         for fallback_pass in [false, true] {
+            if ran_out {
+                break;
+            }
             if fallback_pass {
                 if cancel.is_cancelled()
                     || deadline.is_some_and(|deadline| Instant::now() >= deadline)
@@ -445,13 +495,30 @@ impl ReaderRegistry {
                     ));
                     break;
                 }
+                // A reader that spent the last of a capped axis leaves nothing for the rest: the
+                // next reader would be handed a zero cap, and reader code is not trusted to
+                // refuse it, so the capture stops as the executor does.
+                if exhausted(&left) {
+                    out.issues.push(Issue::new(
+                        IssueKind::OverBudget,
+                        format!(
+                            "the capture's budget is spent; {} was not tried",
+                            manifest.name
+                        ),
+                    ));
+                    ran_out = true;
+                    break;
+                }
                 let narrowed = Budget {
                     time: deadline
                         .map(|deadline| deadline.saturating_duration_since(Instant::now())),
-                    ..budget
+                    ..left
                 };
                 match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel, chars) {
-                    Ok(evidence) => out.evidence.push(evidence),
+                    Ok(evidence) => {
+                        take_left(&mut left, &evidence.cost);
+                        out.evidence.push(evidence);
+                    }
                     Err(failure) => {
                         // Only the capture's own limits stop the remaining readers: a reader that
                         // cancelled its internal sub-operation or reported its own `OverBudget`
@@ -461,6 +528,8 @@ impl ReaderRegistry {
                             deadline.is_some_and(|deadline| Instant::now() >= deadline);
                         let stop = cancel.is_cancelled()
                             || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
+                        take_left(&mut left, &failure.spent);
+                        add_spent(&mut out.spent, &failure.spent);
                         out.issues.push(failure.issue);
                         if stop {
                             break;
@@ -535,6 +604,7 @@ pub struct CapabilityView {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use contracts::{
@@ -554,6 +624,9 @@ mod tests {
         Panic,
         CancelInternally,
         OverBudget,
+        /// Fails after spending `cost` micro-USD, as a reader that paid for a request and then
+        /// could not read the answer.
+        FailSpending(u64),
         Sleep(Duration),
     }
 
@@ -573,6 +646,8 @@ mod tests {
         behaviour: Behaviour,
         panic_at: Option<PanicAt>,
         calls: Arc<AtomicU64>,
+        /// The cost cap each read was offered, so a test can see what one reader left the next.
+        seen_cost: Arc<Mutex<Vec<Option<u64>>>>,
     }
 
     impl FakeReader {
@@ -586,6 +661,7 @@ mod tests {
                 behaviour: Behaviour::Ok,
                 panic_at: None,
                 calls: Arc::new(AtomicU64::new(0)),
+                seen_cost: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -623,10 +699,11 @@ mod tests {
         fn read(
             &self,
             _: &ReaderContext,
-            _: Budget,
+            budget: Budget,
             _cancel: &Cancel,
         ) -> Result<ReaderReport, ReaderFailure> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen_cost.lock().unwrap().push(budget.cost_micro_usd);
             match self.behaviour {
                 Behaviour::Ok => Ok(ReaderReport::new(
                     self.kind,
@@ -668,6 +745,13 @@ mod tests {
                 Behaviour::OverBudget => {
                     Err(Issue::new(IssueKind::OverBudget, "the reader timed itself out").into())
                 }
+                Behaviour::FailSpending(cost) => Err(ReaderFailure::spent(
+                    Issue::new(IssueKind::Failed, "the reader paid and failed"),
+                    Budget {
+                        cost_micro_usd: Some(cost),
+                        ..Budget::default()
+                    },
+                )),
                 Behaviour::Sleep(duration) => {
                     std::thread::sleep(duration);
                     Ok(ReaderReport::new(
@@ -1264,6 +1348,119 @@ mod tests {
         );
         let windows = registry.capabilities(ManifestPlatform::Windows).unwrap();
         assert!(windows.readers[0].statuses.len() > linux.readers[0].statuses.len());
+    }
+
+    #[test]
+    fn a_reader_is_offered_only_what_the_capture_has_left() {
+        // One reader in a capture cannot spend the whole cap and leave the next the same cap:
+        // what it reports having spent is taken out before the next reader runs.
+        let mut first = FakeReader::new("first_reader", ReaderKind::Document);
+        first.behaviour = Behaviour::FailSpending(60);
+        let second = FakeReader::new("second_reader", ReaderKind::Document);
+        let seen = Arc::clone(&second.seen_cost);
+        let registry = ReaderRegistry::new(vec![Arc::new(first), Arc::new(second)]);
+        let out = registry.capture(
+            &context(),
+            Budget {
+                cost_micro_usd: Some(100),
+                ..Budget::default()
+            },
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [Some(40)],
+            "the second reader sees the remainder"
+        );
+        assert_eq!(out.spent.cost_micro_usd, Some(60));
+        assert_eq!(out.evidence.len(), 1);
+    }
+
+    #[test]
+    fn a_capture_that_starts_with_a_spent_cap_says_so() {
+        // Nothing runs, and the empty capture is explained: it is a spent budget, not a miss.
+        let reader = FakeReader::new("first_reader", ReaderKind::Document);
+        let calls = Arc::clone(&reader.calls);
+        let registry = ReaderRegistry::new(vec![Arc::new(reader)]);
+        let out = registry.capture(
+            &context(),
+            Budget {
+                cost_micro_usd: Some(0),
+                ..Budget::default()
+            },
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            out.issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget
+                    && issue.message.contains("already spent")),
+            "{:?}",
+            out.issues
+        );
+    }
+
+    #[test]
+    fn a_spent_cost_cap_stops_the_readers_that_follow() {
+        // The first reader spends the whole cost cap and fails. Reader code is third-party and is
+        // not trusted to refuse a zero budget, so the capture stops instead of handing the next
+        // reader nothing and letting it work anyway (F13).
+        let mut first = FakeReader::new("first_reader", ReaderKind::Document);
+        first.behaviour = Behaviour::FailSpending(100);
+        let second = FakeReader::new("second_reader", ReaderKind::Document);
+        let calls = Arc::clone(&second.calls);
+        let seen = Arc::clone(&second.seen_cost);
+        let registry = ReaderRegistry::new(vec![Arc::new(first), Arc::new(second)]);
+        let out = registry.capture(
+            &context(),
+            Budget {
+                cost_micro_usd: Some(100),
+                ..Budget::default()
+            },
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the second reader never runs"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(
+            out.issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget
+                    && issue.message.contains("second_reader")),
+            "{:?}",
+            out.issues
+        );
+    }
+
+    #[test]
+    fn an_uncapped_budget_stays_uncapped_after_a_reader_spends() {
+        // `None` means unlimited. Subtracting from it would turn the first reported spend into a
+        // zero cap and starve every later reader in the capture.
+        let mut first = FakeReader::new("first_reader", ReaderKind::Document);
+        first.behaviour = Behaviour::FailSpending(60);
+        let second = FakeReader::new("second_reader", ReaderKind::Document);
+        let seen = Arc::clone(&second.seen_cost);
+        let registry = ReaderRegistry::new(vec![Arc::new(first), Arc::new(second)]);
+        let out = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(seen.lock().unwrap().as_slice(), [None]);
+        assert_eq!(out.spent.cost_micro_usd, Some(60));
+        assert_eq!(out.evidence.len(), 1);
     }
 
     #[test]

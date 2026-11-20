@@ -135,6 +135,30 @@ pub trait ModelPort: Send + Sync {
     ) -> Result<serde_json::Value, Issue>;
 }
 
+/// What one invoked step produced: the items to assemble, and optional notes about work it could
+/// not do. A composite rung runs several readers at once, so a step can yield more than one item;
+/// a reader that failed is one item's absence, not a failed step, and it arrives as a note here.
+#[derive(Debug, Default, PartialEq)]
+pub struct ToolOutcome {
+    pub evidence: Vec<Evidence>,
+    pub issues: Vec<Issue>,
+    /// Cost and actions spent on work that produced only a note: a composite rung's reader
+    /// that did its work and then failed. Kept items carry their own cost; the walk charges
+    /// both, so a rung cannot spend the hunt's budget without the walk noticing.
+    pub spent: Budget,
+}
+
+impl ToolOutcome {
+    /// One item and no notes.
+    pub fn one(evidence: Evidence) -> Self {
+        Self {
+            evidence: vec![evidence],
+            issues: Vec::new(),
+            spent: Budget::default(),
+        }
+    }
+}
+
 /// The hunt tool registry (`protocols`), which calls Guard on every invoke.
 pub trait ToolRegistryPort: Send + Sync {
     fn catalog(&self) -> Vec<ToolManifest>;
@@ -142,13 +166,14 @@ pub trait ToolRegistryPort: Send + Sync {
     /// Runs one step. `budget` is narrowed to what is left of the hunt's; `cancel` lets a long
     /// read stop early (spec §6 rule 9). A failed call says what it spent before failing, so the
     /// walk debits it too: a tool that did work and then errored still spent the hunt's budget.
+    /// An empty outcome means the step ran and found nothing; it is not a failure.
     fn invoke(
         &self,
         tool: &str,
         args: &serde_json::Value,
         budget: Budget,
         cancel: &Cancel,
-    ) -> Result<Evidence, ToolFailure>;
+    ) -> Result<ToolOutcome, ToolFailure>;
 }
 
 /// A failed invocation: the issue to record, and what the tool spent before it failed.
