@@ -552,15 +552,28 @@ impl ReaderReport {
                     None => 0,
                 };
                 let visible_text = &self.content[visible..];
-                let mut occurrences = visible_text.match_indices(selection);
-                let (byte, _) = occurrences.next()?;
+                let mut local = visible_text.match_indices(selection);
+                let first = local.next();
                 // A selection that repeats has no positional evidence to pick one occurrence;
                 // the line arm avoids the same ambiguity by counting newlines. Silently slicing
                 // the first one would report `Selection` for text the user did not select.
-                if occurrences.next().is_some() {
+                if first.is_some() && local.next().is_some() {
                     return None;
                 }
-                let at = self.content[..visible + byte].chars().count();
+                let at = match first {
+                    Some((byte, _)) => self.content[..visible + byte].chars().count(),
+                    None => {
+                        // A selection only in the prefix is still part of the report and may be
+                        // exactly what the user highlighted; take it when the whole content
+                        // holds it once, or degrade when even that is ambiguous.
+                        let mut all = self.content.match_indices(selection);
+                        let (byte, _) = all.next()?;
+                        if all.next().is_some() {
+                            return None;
+                        }
+                        self.content[..byte].chars().count()
+                    }
+                };
                 // Centre the selection, but keep a full window at the tail and never start past
                 // the head when the whole window fits: a selection near the end must not halve
                 // the requested context or claim truncation it did not apply.
@@ -1071,6 +1084,28 @@ mod tests {
         assert_eq!(anchor, BodyAnchor::Selection);
         assert!(body.contains("target"), "{body}");
         assert!(!body.contains('p') && !body.contains('q'), "{body}");
+    }
+
+    #[test]
+    fn a_selection_only_in_the_prefix_is_still_found() {
+        // The highlight can sit in the earlier page text the reader kept before the marker; it is
+        // the only occurrence, so there is nothing ambiguous about using it.
+        let text = format!(
+            "{}target{}{}visible text{}",
+            "p".repeat(20),
+            "q".repeat(20),
+            VIEWPORT_MARKER,
+            "z".repeat(30)
+        );
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "target")
+        .content_window(text, 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 20);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert!(body.contains("target"), "{body}");
     }
 
     #[test]
