@@ -1647,6 +1647,19 @@ pub fn is_cursor_over_avatar_body(cursor: (f64, f64), avatar_rect: ScreenRect) -
     dx * dx + dy * dy <= 1.0
 }
 
+/// Whether `cursor` is within `distance` logical pixels of the avatar window. The companion
+/// loop keeps its fast hit-testing cadence inside this ring and slows down outside it, so a
+/// pointer approaching the cat is sampled before it reaches the body.
+pub fn is_cursor_near_avatar(cursor: (f64, f64), avatar_rect: ScreenRect, distance: f64) -> bool {
+    let dx = (avatar_rect.x - cursor.0)
+        .max(cursor.0 - (avatar_rect.x + avatar_rect.width))
+        .max(0.0);
+    let dy = (avatar_rect.y - cursor.1)
+        .max(cursor.1 - (avatar_rect.y + avatar_rect.height))
+        .max(0.0);
+    dx.hypot(dy) <= distance.max(0.0)
+}
+
 fn rects_intersect(a: ScreenRect, b: ScreenRect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
@@ -1864,6 +1877,22 @@ mod tests {
         assert!(!is_cursor_over_avatar_body((170.0, 202.0), avatar));
         assert!(!is_cursor_over_avatar_body((102.0, 270.0), avatar));
         assert!(!is_cursor_over_avatar_body((170.0, 270.0), avatar));
+    }
+
+    #[test]
+    fn pointer_proximity_uses_a_ring_around_the_avatar_window() {
+        let avatar = rect(100.0, 200.0, 72.0, 72.0);
+        // The body and the window itself are near.
+        assert!(is_cursor_near_avatar((136.0, 238.0), avatar, 200.0));
+        assert!(is_cursor_near_avatar((100.0, 200.0), avatar, 200.0));
+        // Exactly the ring's edge still counts; one pixel further does not.
+        assert!(is_cursor_near_avatar((372.0, 236.0), avatar, 200.0));
+        assert!(!is_cursor_near_avatar((373.0, 236.0), avatar, 200.0));
+        // Diagonally, the ring is a circle: 150px out on each axis is ~212px away.
+        assert!(!is_cursor_near_avatar((322.0, 422.0), avatar, 200.0));
+        assert!(is_cursor_near_avatar((300.0, 400.0), avatar, 200.0));
+        // A negative distance never matches a point outside the window.
+        assert!(!is_cursor_near_avatar((0.0, 0.0), avatar, -1.0));
     }
 
     #[test]

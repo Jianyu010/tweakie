@@ -35,8 +35,8 @@ use tauri::{
 use crate::companion::{
     AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE, ChatboxSide,
     CompanionCoordinator, CompanionStep, HIGHLIGHT, TeleportAction, TeleportDecision, TeleportGate,
-    follow_chatbox_side, is_cursor_over_avatar_body, normalize_to_screen_rect,
-    place_chatbox_near_avatar, place_chatbox_on_side,
+    follow_chatbox_side, is_cursor_near_avatar, is_cursor_over_avatar_body,
+    normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
 use crate::settings::Settings;
 use serde::Serialize;
@@ -1410,6 +1410,16 @@ fn should_emit_avatar_view(prev: Option<&AvatarView>, next: &AvatarView) -> bool
         || prev.speed.abs_diff(next.speed) >= 35
 }
 
+/// The companion loop's stationary cadence while the pointer is near the cat: hit-testing for
+/// click-through must respond as the cursor approaches the transparent window.
+const COMPANION_NEAR_MS: u64 = 60;
+/// The stationary cadence while the pointer is far from the cat. The old loop ran every 60 ms
+/// everywhere (16.7 wakes/s); a far pointer only needs the slow tier, which keeps its neighbours
+/// (teleport windows, panel placement) checked twice a second.
+const COMPANION_FAR_MS: u64 = 500;
+/// How close, in logical pixels, the pointer must be to the cat window to keep the fast tier.
+const COMPANION_NEAR_DISTANCE: f64 = 200.0;
+
 fn start_companion_loop(app: AppHandle) {
     // Wire OS click and scroll events into AttentionWorkingSet for click-heat & hover-scroll
     // attention scoring, plus subtle cat reactions.
@@ -1496,6 +1506,11 @@ fn start_companion_loop(app: AppHandle) {
         // used if the monitor list changes while the cat is mid-poof.
         let mut teleport_gate = TeleportGate::default();
         let mut teleport_target_monitor: Option<MonitorInfo> = None;
+        // Whether the last sample saw the pointer within the ring around the cat. The tier
+        // decision for this iteration uses the previous sample, which is the point of the two
+        // tiers: a far pointer is sampled rarely, and only once it is near does the loop speed up.
+        // Start fast so the first placement is not delayed by the slow tier.
+        let mut pointer_near = true;
 
         loop {
             let gliding = motion.is_gliding();
@@ -1503,10 +1518,16 @@ fn start_companion_loop(app: AppHandle) {
                 let state = app.state::<App>();
                 lock(&state.companion).is_teleporting()
             };
-            // Poll at 60fps while gliding or teleporting and ~16Hz (60ms) when stationary so
-            // transparent-pixel click-through hit-testing responds immediately as the cursor
-            // approaches the cat.
-            let sleep_ms = if gliding || teleporting { 16 } else { 60 };
+            // 60fps while gliding or teleporting; 16Hz while the stationary pointer is near the
+            // cat so transparent-pixel click-through hit-testing responds as it approaches; 2Hz
+            // while it is far away.
+            let sleep_ms = if gliding || teleporting {
+                16
+            } else if pointer_near {
+                COMPANION_NEAR_MS
+            } else {
+                COMPANION_FAR_MS
+            };
             std::thread::sleep(Duration::from_millis(sleep_ms));
 
             let now = now_ms();
@@ -1526,6 +1547,9 @@ fn start_companion_loop(app: AppHandle) {
             let monitors = get_available_monitors(&app);
             let cursor_info = global_cursor_and_monitor(&app, state.driver.as_ref(), &monitors);
             let cursor_logical = cursor_info.map(|(pt, _, _)| pt);
+            pointer_near = cursor_logical.is_some_and(|c| {
+                is_cursor_near_avatar(c, current_avatar_rect, COMPANION_NEAR_DISTANCE)
+            });
             let cursor_monitor = cursor_info
                 .and_then(|(_, idx, _)| idx)
                 .and_then(|i| monitors.get(i).copied());
