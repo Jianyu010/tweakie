@@ -17,6 +17,7 @@
 
 mod browser;
 mod credential;
+mod focus;
 mod hotkey;
 mod idle;
 mod input;
@@ -31,8 +32,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use driver::{
-    CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey,
-    HotKeyCallback, HotKeyId, InputAction, InputEventCallback, MotionCallback, OsDriver,
+    CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp,
+    HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback, MotionCallback, OsDriver,
     PauseReason, Permission, PermissionStatus, Platform, ProcessIdentity, Rect, Result, Screenshot,
     ScreenshotRequest, SystemProxy, TextCaret, UiNode, UiTreeRequest, VisibleWindow, WatchId,
     WindowId,
@@ -46,6 +47,7 @@ pub struct WindowsDriver {
     /// recording cannot block the ask flow's worker or consume its abandoned-worker budget.
     hit_test: Arc<uia::Uia>,
     input: input::Manager,
+    focus: focus::Manager,
     policy: CapturePolicy,
 }
 
@@ -57,6 +59,7 @@ impl Default for WindowsDriver {
             uia: Arc::new(uia::Uia::new()),
             hit_test: Arc::new(uia::Uia::new()),
             input: input::Manager::default(),
+            focus: focus::Manager::default(),
             policy: CapturePolicy::default(),
         }
     }
@@ -256,6 +259,17 @@ impl OsDriver for WindowsDriver {
 
     fn unwatch_motion(&self, id: WatchId) -> Result<()> {
         self.input.unwatch_motion(id)
+    }
+
+    // An out-of-context EVENT_SYSTEM_FOREGROUND hook on its own thread; it names the window's
+    // owner but reads nothing else.
+    fn watch_focus(&self, on_change: FocusCallback) -> Result<WatchId> {
+        self.focus.watch(on_change)
+    }
+
+    // Posts WM_QUIT to that thread, which unhooks and exits.
+    fn unwatch_focus(&self, id: WatchId) -> Result<()> {
+        self.focus.unwatch(id)
     }
 
     // The current session's lock state from WTS; Windows has no Secure Input equivalent.

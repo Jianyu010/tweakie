@@ -16,8 +16,8 @@ use contracts::{
     Issue, IssueKind, TailKind,
 };
 use driver::{
-    CapturePolicy, CursorCropRequest, DisplayId, DriverError, FocusedApp, InputEvent, OsDriver,
-    PauseReason, ScreenshotRequest, WatchId,
+    CapturePolicy, CursorCropRequest, DisplayId, DriverError, FocusEvents, FocusedApp, InputEvent,
+    OsDriver, PauseReason, ScreenshotRequest, WatchId,
 };
 
 use crate::events::EventTrack;
@@ -29,6 +29,11 @@ const TAIL_POLL: Duration = Duration::from_millis(25);
 
 /// How often the list of displays is re-read, so a monitor plugged in is picked up.
 const DISPLAYS_REFRESH: Duration = Duration::from_secs(5);
+
+/// The longest the loop goes without reading focus when the OS watch has said nothing: a missed
+/// event, a platform without a watch, or an in-app window switch the activation watch does not
+/// report. At rest this is the loop's only focus query.
+const FOCUS_FALLBACK: Duration = Duration::from_secs(2);
 
 /// How the Recorder samples. The defaults are ADR-0003's dense tier and event track.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -162,12 +167,17 @@ struct Running {
     stop: Arc<Stop>,
     thread: JoinHandle<()>,
     watch: Option<WatchId>,
+    /// The session's focus source, shared with the tails so both read one OS watch.
+    focus: FocusEvents,
 }
 
 /// The recorder thread's stop signal: a flag the loop checks and a condvar that wakes the
-/// loop out of its tick sleep instead of letting it step every 20 ms.
+/// loop out of its tick sleep instead of letting it step every 20 ms. Anything else the loop
+/// waits for (a focus change) wakes it the same way.
 struct Stop {
     stopped: AtomicBool,
+    /// Bumped by [`Stop::wake`]; a waiter that sees it change returns before its deadline.
+    wakes: AtomicU64,
     /// Guards the moment a wait starts against the moment `stop` sets the flag, so a stop is
     /// never lost between the flag check and the wait.
     signal: Mutex<()>,
@@ -183,6 +193,7 @@ impl Stop {
     fn new() -> Self {
         Self {
             stopped: AtomicBool::new(false),
+            wakes: AtomicU64::new(0),
             signal: Mutex::new(()),
             cv: Condvar::new(),
             #[cfg(test)]
@@ -198,14 +209,23 @@ impl Stop {
         self.cv.notify_all();
     }
 
+    /// Ends the current tick sleep early, for work that arrived from an OS event. The loop
+    /// returns to its top and handles it; the tick's deadline is not extended.
+    fn wake(&self) {
+        let _guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        self.wakes.fetch_add(1, Ordering::Relaxed);
+        self.cv.notify_all();
+    }
+
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
     }
 
-    /// Blocks until `deadline` or a stop, whichever comes first.
+    /// Blocks until `deadline`, a stop, or a wake, whichever comes first.
     fn wait_until(&self, deadline: Instant) {
         let mut guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.is_stopped() {
+        let seen = self.wakes.load(Ordering::Relaxed);
+        while !self.is_stopped() && self.wakes.load(Ordering::Relaxed) == seen {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -292,6 +312,16 @@ impl Recording {
             .is_some()
     }
 
+    /// The running session's focus source, so a tail waits on the same OS watch the loop reads.
+    /// `None` when recording is off; a source returned just before a stop answers `is_closed`.
+    pub(crate) fn focus(&self) -> Option<FocusEvents> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|running| running.focus.clone())
+    }
+
     pub(crate) fn set_allowed_apps(&self, apps: Vec<String>) {
         let front = self.driver.focused_app();
         let now = SystemTime::now();
@@ -320,6 +350,16 @@ impl Recording {
         if state.is_some() {
             return;
         }
+        let stop = Arc::new(Stop::new());
+        // One OS focus watch for the session, shared with the tails. A change also ends the
+        // loop's tick sleep, so the read happens right after the switch.
+        let focus = FocusEvents::start(
+            self.driver.clone(),
+            Some(Arc::new({
+                let stop = stop.clone();
+                move || stop.wake()
+            })),
+        );
         {
             // Whatever a late callback slipped in since the last stop is not this session's.
             let mut b = lock(&self.buffer);
@@ -330,11 +370,14 @@ impl Recording {
             b.recording = true;
             b.active_since = now;
             // An excluded app already in front is known before the first tick. Focus it cannot
-            // read holds recording off instead of guessing.
+            // read holds recording off instead of guessing. The reading is published so a tail
+            // armed before the first tick starts from it.
+            let read_started = SystemTime::now();
             match self.driver.focused_app() {
                 Ok(app) => {
                     update_access(&mut b, &app, now);
                     b.note("focus", None);
+                    focus.note(app.pid, read_started);
                 }
                 Err(error) => mark_focus_unknown(&mut b, &error),
             }
@@ -394,23 +437,24 @@ impl Recording {
                 None
             }
         };
-        let stop = Arc::new(Stop::new());
         let thread = {
-            let (driver, buffer, stop, config) = (
+            let (driver, buffer, stop, focus, config) = (
                 self.driver.clone(),
                 self.buffer.clone(),
                 stop.clone(),
+                focus.clone(),
                 self.config,
             );
             std::thread::Builder::new()
                 .name("recorder".into())
-                .spawn(move || run(&*driver, &buffer, &stop, &config))
+                .spawn(move || run(&*driver, &buffer, &stop, &focus, &config))
                 .expect("spawn the recorder thread")
         };
         *state = Some(Running {
             stop,
             thread,
             watch,
+            focus,
         });
     }
 
@@ -426,6 +470,8 @@ impl Recording {
                 let _ = self.driver.unwatch_input(id);
             }
             let _ = r.thread.join();
+            // After the loop is gone, so nothing on this side waits on a source being removed.
+            r.focus.close();
         }
         let mut b = lock(&self.buffer);
         b.clear();
@@ -745,11 +791,27 @@ impl Drop for Recording {
     }
 }
 
-fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &Stop, config: &RecorderConfig) {
+fn run(
+    driver: &dyn OsDriver,
+    buffer: &Mutex<Buffer>,
+    stop: &Stop,
+    focus: &FocusEvents,
+    config: &RecorderConfig,
+) {
     let own_pid = std::process::id();
     let mut last_frame: Option<Instant> = None;
-    // The last poll that saw another app in front: input after it may already be on Tweakie.
+    // The last read that saw another app in front: input after it may already be on Tweakie
+    // when the switch itself cannot be dated.
     let mut last_other = SystemTime::now();
+    // Whether the hub's OS watch carries changes; without one, every capture re-reads focus so
+    // a switch during it still drops the frame.
+    let watched = focus.is_watched();
+    // The hub's generation at the last full read, and when that read finished. `None` until
+    // the first read, after a pause and after an error: each of those reads again at once.
+    let mut seen_focus = focus.generation();
+    let mut last_focus_read: Option<Instant> = None;
+    // The last full read's fingerprint, for the no-watch re-read after a capture.
+    let mut front: Option<Front> = None;
     // Displays the driver knows about, and when each non-cursor display was last captured.
     let mut displays: Vec<DisplayId> = Vec::new();
     let mut displays_at: Option<Instant> = None;
@@ -765,52 +827,79 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &Stop, config: &Reco
         // Pause first: nothing is read while a password field or the lock screen is up.
         if check_pause(driver, buffer, now) {
             last_frame = None;
+            // The buffer was scrubbed: the first tick after the pause reads focus again.
+            last_focus_read = None;
             sleep_rest(started, config.tick, stop);
             continue;
         }
 
-        let front = match driver.focused_app() {
-            Ok(app) => {
-                let own = app.pid == Some(own_pid);
-                let front = (app.pid, app.name.clone(), app.window_title.clone());
-                // The window's display, not the cursor's: a keyboard switch moves no pointer.
-                let display = app.display.map(|display| display.0);
-                let mut b = lock(buffer);
-                let was = b.listening();
-                // Input since the last poll was judged with the old answer: once Tweakie is
-                // found in front, it may have been clicks on Tweakie's own panel.
-                if own && !b.own_front {
-                    b.events.drop_input_after(last_other);
+        // Focus is read when the OS watch reports a change, every `FOCUS_FALLBACK` at most, and
+        // on the first tick. Any other tick reuses the last read: on a platform with a watch,
+        // the loop's only focus query at rest is the two-second fallback. A driver without one
+        // keeps the old read-every-tick cost, since nothing else would notice a switch.
+        if !watched
+            || last_focus_read.is_none_or(|at| at.elapsed() >= FOCUS_FALLBACK)
+            || focus.generation() != seen_focus
+        {
+            // Taken before the read: a change recorded while it runs is newer than its answer,
+            // so the next tick reads again instead of treating that change as seen.
+            let reading = focus.generation();
+            let read_started = SystemTime::now();
+            match driver.focused_app() {
+                Ok(app) => {
+                    let own = app.pid == Some(own_pid);
+                    front = Some((app.pid, app.name.clone(), app.window_title.clone()));
+                    // The window's display, not the cursor's: a keyboard switch moves no pointer.
+                    let display = app.display.map(|display| display.0);
+                    let mut b = lock(buffer);
+                    let was = b.listening();
+                    // Input since the last read was judged with the old answer: once Tweakie is
+                    // found in front, it may have been clicks on Tweakie's own panel. The
+                    // watch's own timestamp is when focus moved, so input before it stays with
+                    // the app it was typed in; a fallback read can only fall back to the last
+                    // read that saw another app.
+                    if own && !b.own_front {
+                        b.events
+                            .drop_input_after(focus.watched_at(app.pid).unwrap_or(last_other));
+                    }
+                    if !own {
+                        last_other = now;
+                    }
+                    b.own_front = own;
+                    let excluded = update_access(&mut b, &app, now);
+                    if !was && b.listening() {
+                        b.active_since = now;
+                    }
+                    b.note("focus", None);
+                    // An excluded app is never named: a generic focus event keeps the timeline
+                    // without its app or window title (#164). A focus seen before the last clear
+                    // (start, pause, list change) is not recorded: it may belong to an app that
+                    // is now excluded, and the loop can reach this line after the buffer was
+                    // scrubbed.
+                    if !own && now >= b.active_since {
+                        let (name, title) = if excluded {
+                            (None, None)
+                        } else {
+                            (app.name, app.window_title)
+                        };
+                        b.events.focus(now, name, title, display);
+                    }
+                    // Published while the buffer lock is held, as before: a tail that wakes on it
+                    // reads the same policy answer this read used.
+                    focus.note(app.pid, read_started);
+                    seen_focus = reading;
+                    last_focus_read = Some(Instant::now());
                 }
-                if !own {
-                    last_other = now;
+                Err(e) => {
+                    let mut b = lock(buffer);
+                    mark_focus_unknown(&mut b, &e);
+                    front = None;
+                    // Retried on the next tick, as the driver may recover at once.
+                    last_focus_read = None;
+                    seen_focus = reading;
                 }
-                b.own_front = own;
-                let excluded = update_access(&mut b, &app, now);
-                if !was && b.listening() {
-                    b.active_since = now;
-                }
-                b.note("focus", None);
-                // An excluded app is never named: a generic focus event keeps the timeline
-                // without its app or window title (#164). A focus seen before the last clear
-                // (start, pause, list change) is not recorded: it may belong to an app that is
-                // now excluded, and the loop can reach this line after the buffer was scrubbed.
-                if !own && now >= b.active_since {
-                    let (name, title) = if excluded {
-                        (None, None)
-                    } else {
-                        (app.name, app.window_title)
-                    };
-                    b.events.focus(now, name, title, display);
-                }
-                Some(front)
             }
-            Err(e) => {
-                let mut b = lock(buffer);
-                mark_focus_unknown(&mut b, &e);
-                None
-            }
-        };
+        }
 
         // An unreadable focus holds off: the app cannot be checked against the excluded list.
         // An excluded app in front does not: its pixels are left out by the driver and its name
@@ -870,6 +959,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &Stop, config: &Reco
             };
             let capture_started = SystemTime::now();
             let policy_revision = driver.capture_policy_revision();
+            let focus_generation = focus.generation();
             // Set when the main capture found a focus move, policy change or pause: the screens
             // of other displays are not worth taking this tick either.
             let mut hold_off = false;
@@ -877,7 +967,9 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &Stop, config: &Reco
                 Ok(_) if driver.capture_policy_revision() != policy_revision => hold_off = true,
                 // A frame taken while focus moved may show the next window: dropped, so it is
                 // never picked as the screen before that switch.
-                Ok(_) if front.is_some() && moved(driver, front.as_ref()) => hold_off = true,
+                Ok(_) if focus_moved(driver, focus, watched, front.as_ref(), focus_generation) => {
+                    hold_off = true;
+                }
                 // A pause that began during the capture: the frame may show the password field
                 // or the lock screen, so it is dropped with everything else.
                 Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
@@ -951,9 +1043,17 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &Stop, config: &Reco
                     };
                     let capture_started = SystemTime::now();
                     let policy_revision = driver.capture_policy_revision();
+                    let focus_generation = focus.generation();
                     match driver.screenshot(&request) {
                         Ok(_) if driver.capture_policy_revision() != policy_revision => {}
-                        Ok(_) if front.is_some() && moved(driver, front.as_ref()) => {}
+                        Ok(_)
+                            if focus_moved(
+                                driver,
+                                focus,
+                                watched,
+                                front.as_ref(),
+                                focus_generation,
+                            ) => {}
                         Ok(_) if check_pause(driver, buffer, SystemTime::now()) => {
                             last_frame = None;
                             break;
@@ -1053,6 +1153,23 @@ pub(crate) fn moved(driver: &dyn OsDriver, before: Option<&Front>) -> bool {
         // it, since it may show a denied app that the next poll no longer sees.
         (Err(_), Some(_)) => true,
         _ => false,
+    }
+}
+
+/// Whether focus moved since `generation` was taken, just before a capture. With an OS watch
+/// the hub already knows; without one, as on a test driver, the driver is asked again — once per
+/// capture, the price of having no event source.
+fn focus_moved(
+    driver: &dyn OsDriver,
+    focus: &FocusEvents,
+    watched: bool,
+    front: Option<&Front>,
+    generation: u64,
+) -> bool {
+    if watched {
+        focus.generation() != generation
+    } else {
+        moved(driver, front)
     }
 }
 
