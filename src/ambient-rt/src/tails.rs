@@ -30,6 +30,9 @@ const FAST_WINDOW: Duration = Duration::from_secs(2);
 /// The longest a wait on the shared focus source goes without reading focus itself, so a missed
 /// OS event still starts the tail.
 const FOCUS_FALLBACK: Duration = Duration::from_secs(2);
+/// How long a wait on the shared focus source sleeps before it looks at its cancel flag again:
+/// the source's wait is not cancel-aware, so a cancel can otherwise go unnoticed for a fallback.
+const CANCEL_CHECK: Duration = Duration::from_millis(100);
 
 /// The Recorder operations tails need. The real [`Recorder`] implements it; tests use a fake.
 pub trait TailSource: Send + Sync {
@@ -228,6 +231,11 @@ fn wait_for_leave_events(
     fallback: Duration,
     cancel: &Cancel,
 ) -> Option<SystemTime> {
+    // A cancel that beat the wait must not start a tail, even one the seed read below would
+    // find: the caller has already lost interest.
+    if cancel.is_cancelled() {
+        return None;
+    }
     let started = Instant::now();
     // Taken before the seed read: a change recorded while the read runs is newer than its answer
     // and must still be handled rather than counted as seen.
@@ -237,12 +245,16 @@ fn wait_for_leave_events(
     let read_started = SystemTime::now();
     match driver.focused_app() {
         Ok(app) if app.pid.is_some_and(|pid| pid != own) => {
-            return Some(focus.watched_at(app.pid).unwrap_or(read_started));
+            return (!cancel.is_cancelled())
+                .then(|| focus.watched_at(app.pid).unwrap_or(read_started));
         }
         Ok(app) => focus.note(app.pid, read_started),
         // Unreadable focus is not a departure. The fallback below tries again.
         Err(_) => {}
     }
+    // The next fallback read is due one `fallback` after the seed read. The event wait is taken
+    // in short slices so a cancel set during it ends the tail at once instead of at the fallback.
+    let mut next_fallback = Instant::now() + fallback;
     loop {
         if cancel.is_cancelled() {
             return None;
@@ -251,30 +263,38 @@ fn wait_for_leave_events(
         if left.is_zero() {
             return None;
         }
-        let generation = focus.wait(seen, fallback.min(left));
-        if focus.is_closed() {
-            return None;
-        }
-        if generation != seen {
-            seen = generation;
-            // A change names the app that became frontmost. One it cannot name is not a
-            // departure, and neither is a return to Tweakie: keep waiting for the next one.
-            if let Some(change) = focus.latest()
-                && change.pid.is_some_and(|pid| pid != own)
-            {
-                return Some(change.at);
+        let until_fallback = next_fallback.saturating_duration_since(Instant::now());
+        if !until_fallback.is_zero() {
+            let generation = focus.wait(seen, until_fallback.min(CANCEL_CHECK).min(left));
+            if focus.is_closed() || cancel.is_cancelled() {
+                return None;
+            }
+            if generation != seen {
+                seen = generation;
+                // A change names the app that became frontmost. One it cannot name is not a
+                // departure, and neither is a return to Tweakie: keep waiting for the next one.
+                if let Some(change) = focus.latest()
+                    && change.pid.is_some_and(|pid| pid != own)
+                {
+                    return Some(change.at);
+                }
             }
             continue;
         }
         // No event for a whole fallback interval: read focus directly, so a switch the watch
         // missed still starts the tail. A change recorded during the read stays unseen, so the
-        // loop handles it next instead of waiting the interval out.
+        // loop handles it next instead of waiting the interval out. When the watch dated the
+        // switch while this read ran, its time wins: the read only proves it happened by now.
         let reading = focus.generation();
         let read_started = SystemTime::now();
+        next_fallback = Instant::now() + fallback;
         if let Ok(app) = driver.focused_app() {
             focus.note(app.pid, read_started);
             if app.pid.is_some_and(|pid| pid != own) {
-                return Some(read_started);
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                return Some(focus.watched_at(app.pid).unwrap_or(read_started));
             }
         }
         seen = reading;
@@ -381,6 +401,9 @@ mod tests {
         app: String,
         /// The watch callbacks, so a test can deliver a switch the way the platform would.
         callbacks: Mutex<Vec<FocusCallback>>,
+        /// Runs inside every `focused_app` read, before it answers: the read has already begun
+        /// when it runs, as it has when a switch lands mid-read.
+        during_read: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     impl FakeFocus {
@@ -389,6 +412,7 @@ mod tests {
                 pid: AtomicU32::new(pid),
                 app: "Xcode".into(),
                 callbacks: Mutex::new(Vec::new()),
+                during_read: Mutex::new(None),
             }
         }
 
@@ -418,6 +442,11 @@ mod tests {
             ))
         }
         fn focused_app(&self) -> Result<FocusedApp> {
+            let during = self.during_read.lock().unwrap();
+            if let Some(during) = during.as_ref() {
+                during();
+            }
+            drop(during);
             Ok(FocusedApp {
                 name: Some(self.app.clone()),
                 pid: Some(self.pid.load(Ordering::Relaxed)),
@@ -520,6 +549,87 @@ mod tests {
             .is_some()
         );
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_switch_dated_by_the_watch_while_the_fallback_read_runs_keeps_its_time() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        // The seed read answers "still here"; the fallback read is the one that races a switch.
+        let reads = Arc::new(AtomicU32::new(0));
+        let seen = reads.clone();
+        let watcher = driver.clone();
+        *driver.during_read.lock().unwrap() = Some(Box::new(move || {
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                return;
+            }
+            watcher.pid.store(own + 1, Ordering::Relaxed);
+            watcher.change(Some(own + 1));
+        }));
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            &Cancel::default(),
+        )
+        .expect("a departure");
+        // The read proved the switch only by its end; the watch dated it when it happened.
+        let dated = focus.latest().expect("the switch");
+        assert_eq!(dated.observed, Observed::Event);
+        assert_eq!(left_at, dated.at, "the watch's time wins over the read's");
+    }
+
+    #[test]
+    fn a_cancel_that_beat_the_wait_does_not_start_a_tail() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own + 1));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        assert!(
+            wait_for_leave_events(
+                &*driver,
+                &focus,
+                own,
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                &cancel,
+            )
+            .is_none(),
+            "focus is away, but the caller cancelled"
+        );
+    }
+
+    #[test]
+    fn a_cancel_ends_the_event_wait_before_its_fallback() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let cancel = Cancel::default();
+        let canceller = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        assert!(
+            wait_for_leave_events(
+                &*driver,
+                &focus,
+                own,
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                &cancel,
+            )
+            .is_none()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the cancel wakes the wait, not the fallback"
+        );
     }
 
     #[test]

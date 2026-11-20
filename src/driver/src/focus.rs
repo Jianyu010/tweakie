@@ -154,9 +154,14 @@ impl FocusEvents {
     /// Removes the OS watch and wakes every waiter. The source keeps its last change, so a
     /// caller can still read it; [`Self::is_closed`] now answers `true`.
     pub fn close(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
+        {
+            // The flag changes under the lock `wait` parks with: a waiter that has just checked
+            // it cannot miss this notification and sleep out its timeout.
+            let _latest = lock(&self.inner.latest);
+            self.inner.closed.store(true, Ordering::SeqCst);
+            self.inner.cv.notify_all();
+        }
         let watch = lock(&self.inner.watch).take();
-        self.inner.cv.notify_all();
         if let Some((driver, id)) = watch {
             let _ = driver.unwatch_focus(id);
         }
@@ -169,9 +174,10 @@ impl Inner {
     }
 
     /// Records a change and wakes waiters; `only_on_change` skips a reading that repeats the
-    /// last pid, so a fallback poll of an unchanged app costs nothing, and a reading older than
-    /// the latest event. The check and the store share the lock with `wait`, so a change cannot
-    /// slip between them.
+    /// last pid, so a fallback poll of an unchanged app costs nothing, and a reading dated before
+    /// the latest change, event or reading — two callers reading at once can finish out of
+    /// order, and the older answer must not win. The check and the store share the lock with
+    /// `wait`, so a change cannot slip between them.
     fn publish(&self, pid: Option<u32>, at: SystemTime, only_on_change: bool) {
         {
             let mut latest = lock(&self.latest);
@@ -185,7 +191,6 @@ impl Inner {
             };
             if let Some(change) = *latest
                 && only_on_change
-                && change.observed == Observed::Event
                 && change.at > at
             {
                 return;
@@ -345,6 +350,19 @@ mod tests {
         let change = focus.latest().unwrap();
         assert_eq!(change.observed, Observed::Poll);
         assert!(SystemTime::now().duration_since(change.at).unwrap() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_slower_fallback_read_does_not_overwrite_a_newer_reading() {
+        let focus = FocusEvents::detached();
+        let early = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let late = early + Duration::from_secs(1);
+        focus.note(Some(7), early);
+        focus.note(Some(9), late);
+        // Two callers read at once and finish out of order: the older answer comes second.
+        focus.note(Some(11), early);
+        assert_eq!(focus.latest().unwrap().pid, Some(9));
+        assert_eq!(focus.generation(), 2, "the stale reading is no change");
     }
 
     #[test]

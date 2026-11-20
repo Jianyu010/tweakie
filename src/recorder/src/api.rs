@@ -911,11 +911,18 @@ mod tests {
     fn an_idle_recording_loop_does_not_query_focus() {
         let driver = Arc::new(FakeDriver::default());
         driver.focus_watch_enabled.store(true, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        // No frame is due after the first: a capture re-reads focus once when it ends, but the
+        // loop itself must not ask again. The fallback is two seconds away.
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                frame_interval: Duration::from_secs(30),
+                ..fast()
+            },
+        );
         r.start();
-        assert!(eventually(|| !r.snapshot(window()).events.is_empty()));
-        // The loop ticks every 5 ms; the focus fallback is two seconds. Nothing may be asked in
-        // between.
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        // The loop ticks every 5 ms. Nothing may be asked in between.
         let reads = driver.focus_reads.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(
@@ -1213,6 +1220,30 @@ mod tests {
             clip.frames[1].at >= switched,
             "no frame of Xcode before the switch to it"
         );
+    }
+
+    #[test]
+    fn a_frame_taken_across_a_late_focus_event_is_dropped() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.focus_watch_enabled.store(true, Ordering::Relaxed);
+        *driver.app.lock().unwrap() = "Safari".into();
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
+        driver.picture.store(1, Ordering::Relaxed);
+        // The capture sees the switch, but the watch's event for it is still in flight, as a
+        // hook thread scheduled late delivers it: only a read taken after the capture can tell
+        // that this frame is of the new window.
+        *driver.switch_during_capture.lock().unwrap() = Some("Xcode".into());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            r.snapshot(window()).frames.len(),
+            1,
+            "the frame that raced the switch is dropped"
+        );
+        // The late event arrives, the loop reads focus again, and later frames are kept.
+        driver.announce_focus();
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 2));
     }
 
     #[test]

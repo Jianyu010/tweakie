@@ -803,8 +803,9 @@ fn run(
     // The last read that saw another app in front: input after it may already be on Tweakie
     // when the switch itself cannot be dated.
     let mut last_other = SystemTime::now();
-    // Whether the hub's OS watch carries changes; without one, every capture re-reads focus so
-    // a switch during it still drops the frame.
+    // Whether the hub's OS watch carries changes. Another app in front is then found through the
+    // hub rather than by a per-tick read; every capture still re-reads focus once, so a switch
+    // whose event is still in flight when the frame comes back still drops it.
     let watched = focus.is_watched();
     // The hub's generation at the last full read, and when that read finished. `None` until
     // the first read, after a pause and after an error: each of those reads again at once.
@@ -1156,9 +1157,12 @@ pub(crate) fn moved(driver: &dyn OsDriver, before: Option<&Front>) -> bool {
     }
 }
 
-/// Whether focus moved since `generation` was taken, just before a capture. With an OS watch
-/// the hub already knows; without one, as on a test driver, the driver is asked again — once per
-/// capture, the price of having no event source.
+/// Whether focus moved since `generation` was taken, just before a capture. A change the watch
+/// has already reported answers at once. Otherwise the driver is asked once more, after the
+/// frame is taken: the switch may have landed after this tick's focus read and the event for it
+/// may still be in flight, and only a read taken after the capture can show that it is not the
+/// window the frame belongs to. That read rides the capture cadence (one per frame), not the
+/// tick's.
 fn focus_moved(
     driver: &dyn OsDriver,
     focus: &FocusEvents,
@@ -1166,11 +1170,10 @@ fn focus_moved(
     front: Option<&Front>,
     generation: u64,
 ) -> bool {
-    if watched {
-        focus.generation() != generation
-    } else {
-        moved(driver, front)
+    if watched && focus.generation() != generation {
+        return true;
     }
+    moved(driver, front)
 }
 
 /// Blocks out the rest of the tick; a stop wakes it at once instead of after another step.

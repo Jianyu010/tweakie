@@ -20,8 +20,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId, MSG, PostThreadMessageW,
-    WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -112,6 +112,13 @@ impl Manager {
         if posted.is_err() {
             return Ok(());
         }
+        // Called from the hook's own callback, as when the last focus listener is dropped inside
+        // it: the thread cannot pump this message until the callback returns, so waiting here
+        // would stall it until the release timeout. It exits on its own once the callback is done.
+        // SAFETY: `GetCurrentThreadId` is always safe and names the calling thread.
+        if unsafe { GetCurrentThreadId() } == registration.thread_id {
+            return Ok(());
+        }
         match registration.released.recv_timeout(RELEASE_TIMEOUT) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => Ok(()),
             Err(RecvTimeoutError::Timeout) => Err(DriverError::Os {
@@ -167,9 +174,17 @@ fn run_hook(
         return;
     }
     lock(&CALLBACKS).insert(key(hook), on_change);
-    let _ = ready.send(Ok(id));
 
     let mut message = MSG::default();
+    // Create this thread's message queue before announcing readiness: `WM_QUIT` posted to a
+    // thread without one is lost, and the caller would wait out its release timeout while the
+    // hook stays alive. `PM_NOREMOVE` leaves the queue as it is.
+    // SAFETY: called on the thread that will pump messages.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
+    let _ = ready.send(Ok(id));
+
     // SAFETY: a message loop on the thread that installed the out-of-context hook.
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
 
