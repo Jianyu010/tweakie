@@ -11,5 +11,5 @@ mod tables;
 
 pub use tables::{
     ActivationResponse, ActivationRule, ActivationRules, BudgetRules, DebounceRules, PersonaRules,
-    PrivacyRules, RuleError, RuleSet,
+    PrivacyRules, ProactiveRules, RuleError, RuleSet, UsageRules,
 };
