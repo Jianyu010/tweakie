@@ -43,8 +43,8 @@ use std::time::{Duration, SystemTime};
 
 use common::one_line;
 use contracts::{
-    Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Issue, IssueKind,
-    Provenance, Redaction, RedactionStatus, Tier, Trust,
+    BodyAnchor, Budget, CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle,
+    Issue, IssueKind, Provenance, Redaction, RedactionStatus, Tier, Trust,
 };
 use serde::{Deserialize, Serialize};
 
@@ -441,6 +441,201 @@ impl ReaderReport {
         &self.content
     }
 
+    /// The anchor this report most plausibly means (spec §2.4): selection, then viewport, then
+    /// page, then line, then timecode, else the head. Each anchor is gated by its reader kind, so
+    /// a PDF is never sliced by a `line` key and a web page is never sliced by a `page` key.
+    pub fn preferred_anchor(&self) -> BodyAnchor {
+        if self
+            .attention_value("selection")
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            return BodyAnchor::Selection;
+        }
+        match self.kind {
+            ReaderKind::WebPage => {
+                if let Some(pct) = self.position_f64("viewport_scroll_pct")
+                    && pct.is_finite()
+                {
+                    return BodyAnchor::Viewport {
+                        scroll_pct: pct.clamp(0.0, 1.0),
+                    };
+                }
+            }
+            ReaderKind::Pdf => {
+                if let Some(page) = self.position_u64("page").filter(|page| *page > 0)
+                    && let Ok(page) = u32::try_from(page)
+                {
+                    return BodyAnchor::Page { page };
+                }
+            }
+            ReaderKind::Document => {
+                if let Some(line) = self.position_u64("line").filter(|line| *line > 0) {
+                    return BodyAnchor::Line { line };
+                }
+            }
+            ReaderKind::Video | ReaderKind::Audio => {
+                if let Some(anchor_s) = self.timecode() {
+                    return BodyAnchor::Timecode { anchor_s };
+                }
+            }
+            ReaderKind::ScreenText => {}
+        }
+        BodyAnchor::Head
+    }
+
+    /// Slice the kept window around `anchor`, returning the body and the anchor actually used.
+    ///
+    /// `content_total_chars` stays the original document length; only `content_included_chars`
+    /// and `content_truncated` change, exactly as `bound_content` would have set them (spec
+    /// §2.4.1③). A missing or unlocatable anchor falls back to [`BodyAnchor::Head`] and records a
+    /// `Downgraded` issue, so the summary can show why the body starts at the top.
+    ///
+    /// This consumes the window once: call it before `into_evidence` and do not slice again, or
+    /// offsets would be relative to the already-sliced text.
+    pub fn slice_body(&mut self, anchor: BodyAnchor, chars: usize) -> (String, BodyAnchor) {
+        let cap = chars.min(MAX_INLINE_CONTENT_CHARS);
+        let body: Vec<char> = self.content.chars().collect();
+        let len = body.len();
+        if cap == 0 || len == 0 {
+            return (String::new(), BodyAnchor::Head);
+        }
+        let (start, used) = match self.locate_anchor(anchor, cap, len) {
+            Some(located) => located,
+            None => {
+                if anchor != BodyAnchor::Head {
+                    self.issues.push(Issue::new(
+                        IssueKind::Downgraded,
+                        "the requested body anchor is not in this reader report; the body starts \
+                         at the head",
+                    ));
+                }
+                (0, BodyAnchor::Head)
+            }
+        };
+        let start = start.min(len);
+        let end = (start + cap).min(len);
+        let text: String = body[start..end].iter().collect();
+        self.content = text.clone();
+        self.content_included_chars = text.chars().count();
+        self.content_truncated |= start > 0 || end < len;
+        (text, used)
+    }
+
+    /// Where the anchor puts the slice, and what anchor was actually usable. `None` means the
+    /// anchor is absent, malformed, or belongs to another reader kind.
+    fn locate_anchor(
+        &self,
+        anchor: BodyAnchor,
+        cap: usize,
+        len: usize,
+    ) -> Option<(usize, BodyAnchor)> {
+        match anchor {
+            BodyAnchor::Selection => {
+                let selection = self.attention_value("selection")?.trim();
+                if selection.is_empty() {
+                    return None;
+                }
+                let byte = self.content.find(selection)?;
+                let at = self.content[..byte].chars().count();
+                Some((at.saturating_sub(cap / 2), BodyAnchor::Selection))
+            }
+            BodyAnchor::Viewport { scroll_pct } => {
+                if self.kind != ReaderKind::WebPage || !scroll_pct.is_finite() {
+                    return None;
+                }
+                // The live page reader appends the actual viewport text; prefer it to a ratio.
+                const MARKER: &str = "\n--- viewport ---\n";
+                let start = match self.content.find(MARKER) {
+                    Some(marker) => self.content[..marker + MARKER.len()].chars().count(),
+                    None => (scroll_pct.clamp(0.0, 1.0) * len as f64).round() as usize,
+                };
+                Some((
+                    start.min(len),
+                    BodyAnchor::Viewport {
+                        scroll_pct: scroll_pct.clamp(0.0, 1.0),
+                    },
+                ))
+            }
+            BodyAnchor::Page { page } => {
+                if self.kind != ReaderKind::Pdf || page == 0 {
+                    return None;
+                }
+                let reported = self.position_u64("page")?;
+                if u32::try_from(reported).ok()? != page {
+                    return None;
+                }
+                // PDF content is already exactly the current page; do not re-window by a ratio.
+                Some((0, BodyAnchor::Page { page }))
+            }
+            BodyAnchor::Line { line } => {
+                if self.kind != ReaderKind::Document || line == 0 {
+                    return None;
+                }
+                if let Some(text) = self
+                    .position_value("line_text")
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    && let Some(byte) = self.content.find(text)
+                {
+                    let at = self.content[..byte].chars().count();
+                    return Some((at, BodyAnchor::Line { line }));
+                }
+                let mut number = 1;
+                for (index, c) in self.content.chars().enumerate() {
+                    if number == line {
+                        return Some((index, BodyAnchor::Line { line }));
+                    }
+                    if c == '\n' {
+                        number += 1;
+                    }
+                }
+                None
+            }
+            BodyAnchor::Timecode { anchor_s } => {
+                if !matches!(self.kind, ReaderKind::Video | ReaderKind::Audio) {
+                    return None;
+                }
+                let reported = self.timecode()?;
+                if (reported - anchor_s).abs() > 0.5 {
+                    return None;
+                }
+                // The caption/transcript window is already centered on the moment.
+                Some((0, BodyAnchor::Timecode { anchor_s: reported }))
+            }
+            BodyAnchor::Head => Some((0, BodyAnchor::Head)),
+        }
+    }
+
+    fn position_value(&self, name: &str) -> Option<&str> {
+        self.position
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| field.value.as_str())
+    }
+
+    fn attention_value(&self, name: &str) -> Option<&str> {
+        self.attention
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| field.value.as_str())
+    }
+
+    fn position_f64(&self, name: &str) -> Option<f64> {
+        self.position_value(name)?.trim().parse().ok()
+    }
+
+    fn position_u64(&self, name: &str) -> Option<u64> {
+        self.position_value(name)?.trim().parse().ok()
+    }
+
+    /// The trusted playback moment the caption/transcript window was centered on.
+    fn timecode(&self) -> Option<f64> {
+        ["caption.anchor_s", "transcript.anchor_s"]
+            .into_iter()
+            .find_map(|name| self.position_f64(name))
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+    }
+
     /// Render the stable metadata block and bounded content window.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -761,6 +956,194 @@ mod tests {
         let (_, rendered) = text.split_once("---\n").unwrap();
         assert_eq!(report.content(), rendered);
         assert_eq!(report.content(), "page three text");
+    }
+
+    #[test]
+    fn a_selection_anchor_puts_the_selection_inside_the_slice() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "highlighted sentence")
+        .content_window(
+            format!(
+                "{} highlighted sentence {}",
+                "x".repeat(100),
+                "y".repeat(100)
+            ),
+            4_096,
+        );
+        let (body, anchor) = report.slice_body(BodyAnchor::Selection, 80);
+        assert_eq!(anchor, BodyAnchor::Selection);
+        assert_eq!(body.chars().count(), 80);
+        assert!(body.contains("highlighted sentence"), "{body}");
+        assert_eq!(report.content_total_chars, 222);
+        assert_eq!(report.content_included_chars, 80);
+        assert!(report.content_truncated);
+    }
+
+    #[test]
+    fn a_viewport_anchor_slices_around_the_scroll_ratio() {
+        let text = format!("{}MIDDLE{}", "a".repeat(400), "b".repeat(594));
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.4000")
+        .content_window(text, 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, 100);
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.4 });
+        assert!(body.starts_with("MIDDLE"), "{body}");
+    }
+
+    #[test]
+    fn the_live_viewport_section_wins_over_the_ratio() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.9000")
+        .content_window("body text\n--- viewport ---\nVISIBLE TEXT", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.9 }, 100);
+        assert_eq!(anchor, BodyAnchor::Viewport { scroll_pct: 0.9 });
+        assert!(body.starts_with("VISIBLE TEXT"), "{body}");
+    }
+
+    #[test]
+    fn a_page_anchor_uses_the_page_the_report_already_holds() {
+        let mut report = report();
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 3 }, 16);
+        assert_eq!(body, "page three text");
+        assert_eq!(anchor, BodyAnchor::Page { page: 3 });
+        assert!(!report.content_truncated);
+    }
+
+    #[test]
+    fn an_unknown_page_falls_back_to_head_with_an_issue() {
+        let mut report = report();
+        let (body, anchor) = report.slice_body(BodyAnchor::Page { page: 2 }, 16);
+        assert_eq!(body, "page three text");
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Downgraded)
+        );
+    }
+
+    #[test]
+    fn a_line_anchor_prefers_the_reported_line_text() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .position("line", "2")
+        .position("line_text", "line two")
+        .content_window("line one\nline two\nline three", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 2 }, 8);
+        assert_eq!(anchor, BodyAnchor::Line { line: 2 });
+        assert_eq!(body, "line two");
+    }
+
+    #[test]
+    fn a_line_anchor_counts_newlines_when_no_line_text_is_reported() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .position("line", "3")
+        .content_window("line one\nline two\nline three", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Line { line: 3 }, 10);
+        assert_eq!(anchor, BodyAnchor::Line { line: 3 });
+        assert_eq!(body, "line three");
+    }
+
+    #[test]
+    fn a_timecode_anchor_takes_the_already_centered_window_from_the_front() {
+        let mut report = ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
+            .position("caption.anchor_s", "42.000")
+            .content_window("[00:00:12.000 - 00:00:42.000] words", 4_096);
+        let (body, anchor) = report.slice_body(BodyAnchor::Timecode { anchor_s: 42.0 }, 9);
+        assert_eq!(anchor, BodyAnchor::Timecode { anchor_s: 42.0 });
+        assert_eq!(body, "[00:00:12");
+    }
+
+    #[test]
+    fn slicing_reuses_the_content_accounting() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .content_window("a".repeat(1_000), 2_000);
+        let (body, anchor) = report.slice_body(BodyAnchor::Head, 100);
+        assert_eq!(anchor, BodyAnchor::Head);
+        assert_eq!(body.chars().count(), 100);
+        assert_eq!(report.content_total_chars, 1_000);
+        assert_eq!(report.content_included_chars, 100);
+        assert!(report.content_truncated);
+    }
+
+    #[test]
+    fn slicing_never_splits_a_character() {
+        let mut report = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .content_window("日本語のテキスト".repeat(10), 4_096);
+        let (body, _) = report.slice_body(BodyAnchor::Head, 7);
+        assert_eq!(body.chars().count(), 7);
+        assert_eq!(report.content_included_chars, 7);
+    }
+
+    #[test]
+    fn preferred_anchor_follows_the_documented_priority() {
+        let selection = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .attention("selection", "sel")
+        .position("viewport_scroll_pct", "0.5000")
+        .content_window("sel body", 100);
+        assert_eq!(selection.preferred_anchor(), BodyAnchor::Selection);
+
+        let viewport = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.5000")
+        .content_window("body", 100);
+        assert_eq!(
+            viewport.preferred_anchor(),
+            BodyAnchor::Viewport { scroll_pct: 0.5 }
+        );
+
+        assert_eq!(report().preferred_anchor(), BodyAnchor::Selection);
+        let pdf = ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("file:///tmp/a.pdf"))
+            .position("page", "3")
+            .content_window("page three", 100);
+        assert_eq!(pdf.preferred_anchor(), BodyAnchor::Page { page: 3 });
+
+        let document = ReaderReport::new(
+            ReaderKind::Document,
+            ReaderLocator::file("file:///tmp/a.txt"),
+        )
+        .position("line", "7")
+        .content_window("lines", 100);
+        assert_eq!(document.preferred_anchor(), BodyAnchor::Line { line: 7 });
+
+        let video = ReaderReport::new(ReaderKind::Video, ReaderLocator::url("https://v/a"))
+            .position("caption.anchor_s", "12.500")
+            .content_window("captions", 100);
+        assert_eq!(
+            video.preferred_anchor(),
+            BodyAnchor::Timecode { anchor_s: 12.5 }
+        );
+
+        let screen = ReaderReport::new(ReaderKind::ScreenText, ReaderLocator::none())
+            .position("window", "Notepad")
+            .content_window("text", 100);
+        assert_eq!(screen.preferred_anchor(), BodyAnchor::Head);
     }
 
     #[test]
