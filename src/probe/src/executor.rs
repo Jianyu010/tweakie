@@ -234,9 +234,18 @@ pub(crate) fn run(
                     // whole rung: every item here is low and comes from the same tool.
                     if let Some(first) = kept.first() {
                         let tier = tier_label(first.tier);
+                        // Items of one tier are named; a rung that mixed tiers is described
+                        // without naming the first one's, which would be wrong for the rest.
+                        let mixed = kept.iter().any(|item| tier_label(item.tier) != tier);
                         if kept.len() == 1 {
                             execution
                                 .note(format!("{}: kept a low-confidence {tier} item", step.tool));
+                        } else if mixed {
+                            execution.note(format!(
+                                "{}: kept {} low-confidence items",
+                                step.tool,
+                                kept.len()
+                            ));
                         } else {
                             execution.note(format!(
                                 "{}: kept {} low-confidence {tier} items",
@@ -251,7 +260,13 @@ pub(crate) fn run(
                     }
                 } else {
                     let untried = plan.steps.len() - index - 1;
-                    let tier = tier_label(kept[0].tier);
+                    // The tier named is the one that answered, which a composite rung's low
+                    // items need not share.
+                    let answering = kept
+                        .iter()
+                        .find(|item| item.provenance.confidence != Confidence::Low)
+                        .unwrap_or(&kept[0]);
+                    let tier = tier_label(answering.tier);
                     if kept.len() == 1 {
                         execution.note(format!(
                             "{}: answered at the {tier} tier; {untried} later tier(s) not tried",
@@ -825,6 +840,61 @@ mod tests {
             .filter(|event| event.message == "readers: kept 2 low-confidence text items")
             .count();
         assert_eq!(notes, 1, "one note names the rung: {:?}", execution.trace);
+    }
+
+    #[test]
+    fn a_rung_with_low_items_of_two_tiers_names_neither_tier() {
+        // The executor is generic: a composite rung may keep low items of different tiers, and
+        // naming the first one's tier would misdescribe the rest.
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::UiTree, "readers", Confidence::Low, "partial tree"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message == "readers: kept 2 low-confidence items"),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn the_answer_names_the_tier_of_the_item_that_answered() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::UiTree, "readers", Confidence::High, "tree"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert!(
+            execution.trace.iter().any(|event| event
+                .message
+                .contains("answered at the UI tree tier with 2 items")),
+            "{:?}",
+            execution.trace
+        );
     }
 
     #[test]
