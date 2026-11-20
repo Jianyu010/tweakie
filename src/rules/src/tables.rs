@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use contracts::ProbeTrigger;
+use contracts::{ImageConsent, ProbeTrigger};
 
 /// The whole `Rules (Data)` configuration: one table per concern.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -17,10 +17,14 @@ pub struct RuleSet {
     pub debounce: DebounceRules,
     /// Token, time and cost ceilings per lane and per theme session.
     pub budgets: BudgetRules,
+    /// Proactive looks and the text rings that feed them.
+    pub proactive: ProactiveRules,
     /// How much the Persona voice may speak (and what it may never spend).
     pub persona: PersonaRules,
     /// The privacy gates every capture honours.
     pub privacy: PrivacyRules,
+    /// Usage-ledger retention and the money the settings view shows.
+    pub usage: UsageRules,
 }
 
 impl RuleSet {
@@ -88,6 +92,8 @@ impl RuleSet {
                 "budgets.session-token-budget must be > 0".into(),
             ));
         }
+        errors.extend(validate_proactive(&self.proactive));
+        errors.extend(validate_usage(&self.usage));
         for app in &self.privacy.denied_apps {
             if app.trim().is_empty() {
                 errors.push(RuleError::Invalid(
@@ -122,6 +128,126 @@ impl RuleSet {
             None => Ok(self),
         }
     }
+}
+
+/// The `[proactive]` ranges and both §4.2 products: the interval's own rate and the cap.
+fn validate_proactive(p: &ProactiveRules) -> Vec<RuleError> {
+    let mut errors = Vec::new();
+    for (name, value, min, max) in [
+        ("proactive.look-every-secs", p.look_every_secs, 60, 3600),
+        ("proactive.body-chars", p.body_chars as u64, 200, 2000),
+        (
+            "proactive.dialogue-body-chars",
+            p.dialogue_body_chars as u64,
+            400,
+            4000,
+        ),
+        (
+            "proactive.text-span-chars",
+            p.text_span_chars as u64,
+            200,
+            800,
+        ),
+        ("proactive.text-span-keep", p.text_span_keep as u64, 3, 12),
+        (
+            "proactive.text-span-settle-secs",
+            p.text_span_settle_secs,
+            2,
+            30,
+        ),
+        (
+            "proactive.digest-span-chars",
+            p.digest_span_chars as u64,
+            100,
+            500,
+        ),
+        (
+            "proactive.digest-spans-per-call",
+            p.digest_spans_per_call as u64,
+            0,
+            4,
+        ),
+        ("proactive.history-looks", p.history_looks as u64, 0, 12),
+        (
+            "proactive.max-calls-per-hour",
+            p.max_calls_per_hour as u64,
+            0,
+            10,
+        ),
+        (
+            "proactive.max-bubbles-per-day",
+            p.max_bubbles_per_day as u64,
+            0,
+            20,
+        ),
+        ("proactive.dedup-topic-mins", p.dedup_topic_mins, 0, 60),
+        ("proactive.text-floor", p.text_floor as u64, 0, 600),
+    ] {
+        if !(min..=max).contains(&value) {
+            errors.push(RuleError::Invalid(format!(
+                "{name} must be in {min}..={max} (got {value})"
+            )));
+        }
+    }
+
+    let per_call = p.estimated_tokens_per_call();
+    if per_call == 0 {
+        return errors;
+    }
+    // The settings view estimates from the interval (`looks_per_hour`); the cap is a second,
+    // independent product. Either one can exceed the budget, so both are checked.
+    if p.estimated_tokens_per_hour() > p.max_tokens_per_hour {
+        if p.max_tokens_per_hour == 0 {
+            errors.push(RuleError::Invalid(
+                "proactive: looks exceed max-tokens-per-hour 0; set a budget above 0".into(),
+            ));
+        } else {
+            let fits = p.max_tokens_per_hour / per_call;
+            let hint = if fits == 0 {
+                "lower body-chars or raise max-tokens-per-hour".to_string()
+            } else {
+                format!(
+                    "raise look-every-secs to ≥{}",
+                    3600u64.div_ceil(fits as u64)
+                )
+            };
+            errors.push(RuleError::Invalid(format!(
+                "proactive: {} looks/h × ≈{per_call} tokens = ≈{}/h exceeds max-tokens-per-hour \
+                 {}; {hint}",
+                p.looks_per_hour(),
+                p.estimated_tokens_per_hour(),
+                p.max_tokens_per_hour
+            )));
+        }
+    }
+    if p.capped_tokens_per_hour() > p.max_tokens_per_hour {
+        let fit = p.max_tokens_per_hour / per_call;
+        errors.push(RuleError::Invalid(format!(
+            "proactive: max-calls-per-hour {} × ≈{per_call} tokens/look = ≈{}/h exceeds \
+             max-tokens-per-hour {}; lower max-calls-per-hour to ≤{fit}",
+            p.max_calls_per_hour,
+            p.capped_tokens_per_hour(),
+            p.max_tokens_per_hour
+        )));
+    }
+    errors
+}
+
+fn validate_usage(u: &UsageRules) -> Vec<RuleError> {
+    let mut errors = Vec::new();
+    for (name, price) in [
+        ("usage.price-per-m-input", u.price_per_m_input),
+        ("usage.price-per-m-output", u.price_per_m_output),
+    ] {
+        if let Some(price) = price
+            && (!price.is_finite() || price < 0.0)
+        {
+            errors.push(RuleError::Invalid(format!(
+                "{name} must be a finite non-negative number (got {price})"
+            )));
+        }
+    }
+    errors
 }
 
 /// Why a rule file was rejected.
@@ -272,6 +398,106 @@ impl Default for BudgetRules {
     }
 }
 
+/// The proactive look and text-ring settings (spec §2.6). Every key is a cost/experience
+/// trade-off the user may change; [`RuleSet::validate`] checks the ranges and the §4.2 products.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ProactiveRules {
+    /// Whether the judge may look and send body text to the cloud. Default false.
+    pub enabled: bool,
+    /// Seconds between routine looks. Default 900 (range 60–3600).
+    pub look_every_secs: u64,
+    /// Body characters one look sends. Default 400 (range 200–2000).
+    pub body_chars: usize,
+    /// Body characters a dialogue turn sends. Default 1500 (range 400–4000).
+    pub dialogue_body_chars: usize,
+    /// Characters stored per text-ring span. Default 400 (range 200–800).
+    pub text_span_chars: usize,
+    /// Spans kept in the ring; must cover one look interval. Default 6 (range 3–12).
+    pub text_span_keep: usize,
+    /// A window must stay stable this long before its body is read. Default 5 s (range 2–30).
+    pub text_span_settle_secs: u64,
+    /// Characters sent per digest span. Default 250 (range 100–500).
+    pub digest_span_chars: usize,
+    /// Digest spans sent per look. Default 2 (range 0–4).
+    pub digest_spans_per_call: usize,
+    /// Past looks kept for "what have I been up to". Default 6 (range 0–12).
+    pub history_looks: usize,
+    /// Look calls allowed per rolling hour, including early triggers. Default 6 (range 0–10).
+    pub max_calls_per_hour: usize,
+    /// Bubbles allowed per day. Default 5 (range 0–20).
+    pub max_bubbles_per_day: usize,
+    /// The same topic stays quiet this long. Default 10 min (range 0–60).
+    pub dedup_topic_mins: u64,
+    /// Rolling hourly token ceiling. Default 20 000.
+    pub max_tokens_per_hour: usize,
+    /// Below this body length the fallback image is attached. Default 200 (range 0–600).
+    pub text_floor: usize,
+    /// Whether an image may be sent, and when. Default fallback.
+    pub image_consent: ImageConsent,
+}
+
+impl Default for ProactiveRules {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            look_every_secs: 900,
+            body_chars: 400,
+            dialogue_body_chars: 1500,
+            text_span_chars: 400,
+            text_span_keep: 6,
+            text_span_settle_secs: 5,
+            digest_span_chars: 250,
+            digest_spans_per_call: 2,
+            history_looks: 6,
+            max_calls_per_hour: 6,
+            max_bubbles_per_day: 5,
+            dedup_topic_mins: 10,
+            max_tokens_per_hour: 20_000,
+            text_floor: 200,
+            image_consent: ImageConsent::Fallback,
+        }
+    }
+}
+
+impl ProactiveRules {
+    /// The §4.2 per-call estimate in tokens, before provider pricing.
+    pub fn estimated_tokens_per_call(&self) -> usize {
+        150usize
+            .saturating_add(40)
+            .saturating_add(250)
+            .saturating_add(self.body_chars)
+            .saturating_add(
+                self.digest_spans_per_call
+                    .saturating_mul(self.digest_span_chars),
+            )
+            .saturating_add(60)
+            .saturating_add(33usize.saturating_mul(self.history_looks))
+            .saturating_add(60)
+    }
+
+    /// Looks per hour implied by the interval, rounded up: the settings view shows the estimate
+    /// from this, and validation uses the same worst case.
+    pub fn looks_per_hour(&self) -> usize {
+        if self.look_every_secs == 0 {
+            return 0;
+        }
+        usize::try_from(3600u64.div_ceil(self.look_every_secs)).unwrap_or(usize::MAX)
+    }
+
+    /// The hourly estimate the settings view shows: interval rate × per-call cost.
+    pub fn estimated_tokens_per_hour(&self) -> usize {
+        self.looks_per_hour()
+            .saturating_mul(self.estimated_tokens_per_call())
+    }
+
+    /// The hard-cap product: `max-calls-per-hour` × per-call cost.
+    pub fn capped_tokens_per_hour(&self) -> usize {
+        self.max_calls_per_hour
+            .saturating_mul(self.estimated_tokens_per_call())
+    }
+}
+
 /// The Persona voice's limits: it may not chatter, and cuteness never costs an LLM call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -315,6 +541,38 @@ impl Default for PrivacyRules {
     }
 }
 
+/// Usage-ledger retention and display (spec §7.1). Only hourly buckets may be written to disk;
+/// prices are user-supplied and `None` means the view does not price anything.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UsageRules {
+    /// Write the hourly buckets to disk so the hourly cap survives a restart. Default true.
+    pub persist: bool,
+    /// Days the hourly buckets are kept; 0 keeps today only. Default 30.
+    pub retain_days: u64,
+    /// Records kept in the in-memory detail ring. Default 200.
+    pub detail_keep: usize,
+    /// Show money in the usage view. Default true.
+    pub show_cost: bool,
+    /// Price per million input tokens, in the user's currency. Default `None`.
+    pub price_per_m_input: Option<f64>,
+    /// Price per million output tokens, in the user's currency. Default `None`.
+    pub price_per_m_output: Option<f64>,
+}
+
+impl Default for UsageRules {
+    fn default() -> Self {
+        Self {
+            persist: true,
+            retain_days: 30,
+            detail_keep: 200,
+            show_cost: true,
+            price_per_m_input: None,
+            price_per_m_output: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,7 +588,94 @@ mod tests {
         assert!(!set.persona.persona_rewrite_requires_model);
         assert!(set.privacy.respect_capture_pause);
         assert!(!set.privacy.ambient_capture_enabled);
+        assert_eq!(set.proactive, ProactiveRules::default());
+        assert_eq!(set.usage, UsageRules::default());
         assert!(set.validate().is_empty());
+    }
+
+    #[test]
+    fn proactive_defaults_match_the_frozen_table() {
+        let p = ProactiveRules::default();
+        assert!(!p.enabled);
+        assert_eq!(p.look_every_secs, 900);
+        assert_eq!(p.body_chars, 400);
+        assert_eq!(p.dialogue_body_chars, 1500);
+        assert_eq!(p.text_span_chars, 400);
+        assert_eq!(p.text_span_keep, 6);
+        assert_eq!(p.text_span_settle_secs, 5);
+        assert_eq!(p.digest_span_chars, 250);
+        assert_eq!(p.digest_spans_per_call, 2);
+        assert_eq!(p.history_looks, 6);
+        assert_eq!(p.max_calls_per_hour, 6);
+        assert_eq!(p.max_bubbles_per_day, 5);
+        assert_eq!(p.dedup_topic_mins, 10);
+        assert_eq!(p.max_tokens_per_hour, 20_000);
+        assert_eq!(p.text_floor, 200);
+        assert_eq!(p.image_consent, ImageConsent::Fallback);
+        // §4.2: fixed 150+40+250+60+60 + body 400 + spans 500 + history 198.
+        assert_eq!(p.estimated_tokens_per_call(), 1_658);
+        assert_eq!(p.looks_per_hour(), 4);
+        assert_eq!(p.estimated_tokens_per_hour(), 6_632);
+        assert_eq!(p.capped_tokens_per_hour(), 9_948);
+    }
+
+    #[test]
+    fn usage_defaults_match_the_frozen_table() {
+        let u = UsageRules::default();
+        assert!(u.persist);
+        assert_eq!(u.retain_days, 30);
+        assert_eq!(u.detail_keep, 200);
+        assert!(u.show_cost);
+        assert_eq!(u.price_per_m_input, None);
+        assert_eq!(u.price_per_m_output, None);
+    }
+
+    #[test]
+    fn a_sixty_second_look_with_a_large_body_is_rejected_with_a_pairing_hint() {
+        let err = RuleSet::from_toml("[proactive]\nlook-every-secs = 60\nbody-chars = 2000\n")
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("≈195480/h"), "{text}");
+        assert!(text.contains("look-every-secs to ≥600"), "{text}");
+    }
+
+    #[test]
+    fn the_hourly_cap_is_checked_independently_of_the_interval() {
+        let err = RuleSet::from_toml("[proactive]\nbody-chars = 2000\nmax-calls-per-hour = 10\n")
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("lower max-calls-per-hour to ≤6"), "{text}");
+    }
+
+    #[test]
+    fn proactive_ranges_are_enforced() {
+        for (key, value) in [
+            ("look-every-secs", "59"),
+            ("body-chars", "199"),
+            ("text-span-keep", "2"),
+            ("digest-spans-per-call", "5"),
+            ("text-floor", "601"),
+        ] {
+            let text = format!("[proactive]\n{key} = {value}\n");
+            assert!(
+                matches!(RuleSet::from_toml(&text), Err(RuleError::Invalid(_))),
+                "{key}={value} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_prices_must_be_finite_and_non_negative() {
+        assert!(matches!(
+            RuleSet::from_json("{\"usage\": {\"price-per-m-input\": -1.0}}"),
+            Err(RuleError::Invalid(_))
+        ));
+        let set = RuleSet::from_json(
+            "{\"usage\": {\"price-per-m-input\": 3.0, \"price-per-m-output\": 15.0}}",
+        )
+        .unwrap();
+        assert_eq!(set.usage.price_per_m_input, Some(3.0));
+        assert_eq!(set.usage.price_per_m_output, Some(15.0));
     }
 
     #[test]
