@@ -13,12 +13,14 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use common::Cancel;
-use contracts::{Budget, Evidence, Issue, IssueKind, ObserveRequest, ToolManifest};
+use contracts::{
+    Budget, Evidence, Issue, IssueKind, ObserveRequest, SideEffect, Tier, ToolManifest,
+};
 use driver::OsDriver;
 use protocols::api::{ReaderContext, ReaderRegistry, read_reader_context};
 
 use crate::connector::HighCost;
-use crate::ports::{ToolFailure, ToolRegistryPort};
+use crate::ports::{ToolFailure, ToolOutcome, ToolRegistryPort};
 
 /// What one capture's readers produced: Evidence to merge into the bundle and notes to merge
 /// into the observation's issues. Evidence never replaces the Recorder snapshot; it is appended.
@@ -190,25 +192,58 @@ fn budget_for(
     Ok(budget)
 }
 
+/// The one hunt rung that runs every reader (spec §2.4.1①).
+///
+/// Every reader declares `Tier::Text`, and the ladder takes only the first tool on a rung, so
+/// one manifest per reader would schedule only one of them. This rung names every reader
+/// instead: one manifest, and its invocation runs them all through `ReaderRegistry::capture`.
+pub const READERS_TOOL: &str = "readers";
+
 /// One reader registry bound to one capture's context, in the `ToolRegistryPort` shape.
 ///
-/// The Hunter's tools are asked by manifest name with a JSON argument object; reader manifests
-/// take no arguments, so `args` is accepted and ignored. Build a port from an `Arc` registry
-/// and a finished context, then hand it to [`crate::api::Ports`] like any other L2 tool set.
+/// The Hunter's tools are asked by manifest name with a JSON argument object; this rung takes no
+/// arguments, so `args` is accepted and ignored. Build a port from an `Arc` registry and a
+/// finished context, then hand it to [`crate::api::Ports`] like any other L2 tool set.
 pub struct ReaderToolPort {
     registry: Arc<ReaderRegistry>,
     context: ReaderContext,
+    allow_high_cost: bool,
+    chars: Option<usize>,
 }
 
 impl ReaderToolPort {
     pub fn new(registry: Arc<ReaderRegistry>, context: ReaderContext) -> Self {
-        Self { registry, context }
+        Self {
+            registry,
+            context,
+            allow_high_cost: true,
+            chars: None,
+        }
+    }
+
+    /// The capture's admission verdict and requested body length, when the caller has them. The
+    /// rung applies both to every reader it runs.
+    pub fn with_limits(mut self, allow_high_cost: bool, chars: Option<usize>) -> Self {
+        self.allow_high_cost = allow_high_cost;
+        self.chars = chars;
+        self
     }
 }
 
 impl ToolRegistryPort for ReaderToolPort {
     fn catalog(&self) -> Vec<ToolManifest> {
-        self.registry.catalog()
+        if self.registry.is_empty() {
+            return Vec::new();
+        }
+        vec![ToolManifest {
+            name: READERS_TOOL.into(),
+            description: "the text the focused app shows, read by every reader that applies \
+                          (web, document, PDF, video, audio, accessibility)"
+                .into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            tier: Tier::Text,
+            side_effect: SideEffect::ReadsUserState,
+        }]
     }
 
     fn invoke(
@@ -217,10 +252,22 @@ impl ToolRegistryPort for ReaderToolPort {
         _args: &serde_json::Value,
         budget: Budget,
         cancel: &Cancel,
-    ) -> Result<Evidence, ToolFailure> {
-        self.registry
-            .invoke(tool, &self.context, budget, cancel, None)
-            .map_err(|failure| ToolFailure::spent(failure.issue, failure.spent))
+    ) -> Result<ToolOutcome, ToolFailure> {
+        if tool != READERS_TOOL {
+            return Err(Issue::unsupported("probe.readers.invoke").into());
+        }
+        let captured = self.registry.capture(
+            &self.context,
+            budget,
+            cancel,
+            self.allow_high_cost,
+            self.chars,
+        );
+        Ok(ToolOutcome {
+            evidence: captured.evidence,
+            // A reader that failed is one item's absence, not a failed step.
+            issues: captured.issues,
+        })
     }
 }
 
@@ -552,21 +599,51 @@ mod tests {
     }
 
     #[test]
-    fn the_port_adapter_catalogs_and_invokes_the_registry() {
+    fn the_port_offers_one_composite_rung_for_every_reader() {
+        // Six readers all declare `Tier::Text` and the ladder takes one tool per rung, so the
+        // port must offer a single rung, not one per reader.
         let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
-        let port =
-            ReaderToolPort::new(Arc::new(registry(reader.clone())), ReaderContext::default());
-        assert_eq!(port.catalog()[0].name, "pdf_reader");
-        let evidence = port
+        let port = ReaderToolPort::new(Arc::new(registry(reader)), ReaderContext::default());
+        let catalog = port.catalog();
+        assert_eq!(catalog.len(), 1, "{catalog:?}");
+        assert_eq!(catalog[0].name, READERS_TOOL);
+        assert_eq!(catalog[0].tier, Tier::Text);
+        assert_eq!(catalog[0].side_effect, SideEffect::ReadsUserState);
+
+        let empty = ReaderToolPort::new(
+            Arc::new(ReaderRegistry::default()),
+            ReaderContext::default(),
+        );
+        assert!(empty.catalog().is_empty(), "no readers means no rung");
+    }
+
+    #[test]
+    fn one_invocation_runs_every_reader_and_keeps_every_item() {
+        let first = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let second = Arc::new(FakeReader::new("webpage_reader", Behavior::Ok));
+        let failing = Arc::new(FakeReader::new("audio_analyzer", Behavior::Fail));
+        let port = ReaderToolPort::new(
+            Arc::new(ReaderRegistry::new(vec![
+                first.clone(),
+                second.clone(),
+                failing,
+            ])),
+            ReaderContext::default(),
+        );
+        let outcome = port
             .invoke(
-                "pdf_reader",
+                READERS_TOOL,
                 &serde_json::json!({}),
                 Budget::default(),
                 &Cancel::default(),
             )
             .unwrap();
-        assert_eq!(evidence.tier, Tier::Text);
-        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second.calls.load(Ordering::SeqCst), 1);
+        assert!(!outcome.evidence.is_empty());
+        assert!(outcome.evidence.iter().all(|item| item.tier == Tier::Text));
+        // The failed reader is a note, not a failed rung.
+        assert!(!outcome.issues.is_empty());
 
         let unknown = port
             .invoke(

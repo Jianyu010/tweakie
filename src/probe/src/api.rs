@@ -21,9 +21,11 @@ pub use crate::connector::{
 pub use crate::context_extractor::{Extraction, extract as extract_context};
 pub use crate::ports::{
     CapturePolicy, EvidenceCachePort, MediaPort, MediaPriority, MediaPutPolicy, MediaRead,
-    ModelPort, Ports, RecorderPort, ToolFailure, ToolRegistryPort,
+    ModelPort, Ports, RecorderPort, ToolFailure, ToolOutcome, ToolRegistryPort,
 };
-pub use crate::readers::{ReaderExtraction, ReaderToolPort, capture_readers, capture_readers_from};
+pub use crate::readers::{
+    READERS_TOOL, ReaderExtraction, ReaderToolPort, capture_readers, capture_readers_from,
+};
 pub use crate::sensing::{capture_scene, capture_scene_traced};
 pub use crate::server::{
     MAX_MEDIA_CHUNK_BYTES, ProbeDaemon, ProbeService, read_frame, write_frame,
@@ -157,7 +159,7 @@ mod tests {
             _: &serde_json::Value,
             _: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, ToolFailure> {
+        ) -> Result<ToolOutcome, ToolFailure> {
             Err(Issue::unsupported("fake.invoke").into())
         }
     }
@@ -211,9 +213,9 @@ mod tests {
             _: &serde_json::Value,
             _: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, ToolFailure> {
+        ) -> Result<ToolOutcome, ToolFailure> {
             assert_eq!(tool, "ui_tree");
-            self.answer.clone()
+            self.answer.clone().map(ToolOutcome::one)
         }
     }
 
@@ -312,8 +314,8 @@ mod tests {
             _: &serde_json::Value,
             _: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, ToolFailure> {
-            Ok(shot("h-screen", 3))
+        ) -> Result<ToolOutcome, ToolFailure> {
+            Ok(ToolOutcome::one(shot("h-screen", 3)))
         }
     }
 
@@ -410,7 +412,7 @@ mod tests {
             _: &serde_json::Value,
             _: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, ToolFailure> {
+        ) -> Result<ToolOutcome, ToolFailure> {
             panic!("no step must run");
         }
     }

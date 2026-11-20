@@ -2,7 +2,9 @@
 //!
 //! The plan holds one step per tier, cheapest first, chained in order. The executor runs them
 //! until one yields evidence it can rely on, so a complete UI tree never also pays for a
-//! screenshot. The fallback verdicts are #170 §3's:
+//! screenshot. A step may yield several items (the reader rung runs every reader at once); all
+//! of them are kept, and the step answers if any of them is medium or high confidence. The
+//! fallback verdicts are #170 §3's:
 //!
 //! - **Empty** or **failed** (unsupported, denied, any error): keep what earlier rungs found,
 //!   note why, and try the next rung. The tool's own issue keeps its kind, next to a
@@ -161,64 +163,94 @@ pub(crate) fn run(
             narrowed(step, left_tokens, left_cost, left_actions, deadline),
             cancel,
         ) {
-            Ok(evidence) if assembler::is_empty(&evidence) => {
-                // The tool ran and spent what it spent, even though it found nothing to keep.
-                charge(&evidence.cost, &mut left_cost, &mut left_actions);
-                execution.note(format!("{}: found nothing", step.tool));
-                // Finding nothing on the last tier is not a downgrade: there is nowhere to fall.
-                if plan.steps.get(index + 1).is_some() {
-                    descent = Some((index, IssueKind::Downgraded, "found nothing".into()));
-                }
-            }
-            Ok(evidence) => {
-                // An image above what is left cannot be kept: the assembler fits text by
-                // truncation but drops an image, which would end the walk with nothing.
-                if let Some((cost, left)) = overspent(left_tokens, &evidence, target) {
-                    let tier = tier_label(evidence.tier);
-                    // The image is not kept, but gathering it still spent the tool's cost.
+            Ok(outcome) => {
+                // A step may yield several items: the reader rung runs every reader at once.
+                // Its notes say what could not be read without failing the step.
+                execution.issues.extend(outcome.issues);
+                let mut kept: Vec<Evidence> = Vec::new();
+                let mut found_nothing = false;
+                // The rung answers when it yields any medium- or high-confidence item; it only
+                // descends when every item it kept was low (a composite rung can mix those).
+                let mut all_low = true;
+                for evidence in outcome.evidence {
+                    // The tool ran and spent what it spent for every item it produced, even one
+                    // it cannot keep.
                     charge(&evidence.cost, &mut left_cost, &mut left_actions);
-                    execution.note(format!(
-                        "{}: an image costing ~{cost} tokens does not fit the ~{left} left",
-                        step.tool
-                    ));
-                    // The fact is recorded at once: whether the walk can go on does not change
-                    // that this image was dropped (F11). Only the "trying the next tier" trace
-                    // waits for that tier to run.
-                    let mut message = format!(
-                        "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left"
-                    );
-                    if plan.steps.get(index + 1).is_some() {
-                        pending = Some(Pending::Overspent(index));
-                    } else {
-                        message.push_str("; it was the last tier");
+                    if assembler::is_empty(&evidence) {
+                        found_nothing = true;
+                        continue;
                     }
-                    execution
-                        .issues
-                        .push(Issue::new(IssueKind::OverBudget, message));
+                    // An image above what is left cannot be kept: the assembler fits text by
+                    // truncation but drops an image, which would end the walk with nothing.
+                    if let Some((cost, left)) = overspent(left_tokens, &evidence, target) {
+                        let tier = tier_label(evidence.tier);
+                        execution.note(format!(
+                            "{}: an image costing ~{cost} tokens does not fit the ~{left} left",
+                            step.tool
+                        ));
+                        // The fact is recorded at once: whether the walk can go on does not
+                        // change that this image was dropped (F11). Only the "trying the next
+                        // tier" trace waits for that tier to run.
+                        let mut message = format!(
+                            "the {tier} tier's image needs ~{cost} tokens, more than the ~{left} left"
+                        );
+                        if plan.steps.get(index + 1).is_some() {
+                            pending = Some(Pending::Overspent(index));
+                        } else {
+                            message.push_str("; it was the last tier");
+                        }
+                        execution
+                            .issues
+                            .push(Issue::new(IssueKind::OverBudget, message));
+                        continue;
+                    }
+                    left_tokens = spend(left_tokens, assembler::estimate_tokens(&evidence, target));
+                    all_low &= evidence.provenance.confidence == Confidence::Low;
+                    kept.push(evidence);
+                }
+                if kept.is_empty() {
+                    // Finding nothing on the last tier is not a downgrade: there is nowhere to
+                    // fall. An image that did not fit already left its own note and issue.
+                    if found_nothing {
+                        execution.note(format!("{}: found nothing", step.tool));
+                        if plan.steps.get(index + 1).is_some() {
+                            descent = Some((index, IssueKind::Downgraded, "found nothing".into()));
+                        }
+                    }
                     continue;
                 }
-                left_tokens = spend(left_tokens, assembler::estimate_tokens(&evidence, target));
-                charge(&evidence.cost, &mut left_cost, &mut left_actions);
-                if evidence.provenance.confidence == Confidence::Low {
-                    // The kept item is a fact; "trying the next tier" is announced only once that
+                if all_low {
+                    // The kept items are facts; "trying the next tier" is announced only once that
                     // tier actually runs (F9), and the last tier has none.
-                    execution.note(format!(
-                        "{}: kept a low-confidence {} item",
-                        step.tool,
-                        tier_label(evidence.tier)
-                    ));
-                    execution.evidence.push(evidence);
+                    for evidence in &kept {
+                        if evidence.provenance.confidence == Confidence::Low {
+                            execution.note(format!(
+                                "{}: kept a low-confidence {} item",
+                                step.tool,
+                                tier_label(evidence.tier)
+                            ));
+                        }
+                    }
+                    execution.evidence.extend(kept);
                     if plan.steps.get(index + 1).is_some() {
                         pending = Some(Pending::LowConfidence(index));
                     }
                 } else {
                     let untried = plan.steps.len() - index - 1;
-                    execution.note(format!(
-                        "{}: answered at the {} tier; {untried} later tier(s) not tried",
-                        step.tool,
-                        tier_label(evidence.tier)
-                    ));
-                    execution.evidence.push(evidence);
+                    let tier = tier_label(kept[0].tier);
+                    if kept.len() == 1 {
+                        execution.note(format!(
+                            "{}: answered at the {tier} tier; {untried} later tier(s) not tried",
+                            step.tool
+                        ));
+                    } else {
+                        execution.note(format!(
+                            "{}: answered at the {tier} tier with {} items; {untried} later tier(s) not tried",
+                            step.tool,
+                            kept.len()
+                        ));
+                    }
+                    execution.evidence.extend(kept);
                     return execution;
                 }
             }
@@ -382,6 +414,7 @@ mod tests {
 
     use super::*;
     use crate::plan::is_image;
+    use crate::ports::ToolOutcome;
 
     type Answer = Box<dyn Fn(&str) -> Result<Evidence, ToolFailure> + Send + Sync>;
 
@@ -423,10 +456,10 @@ mod tests {
             _: &serde_json::Value,
             budget: Budget,
             _: &Cancel,
-        ) -> Result<Evidence, ToolFailure> {
+        ) -> Result<ToolOutcome, ToolFailure> {
             self.calls.lock().unwrap().push(tool.into());
             self.budgets.lock().unwrap().push(budget);
-            (self.answer)(tool)
+            (self.answer)(tool).map(ToolOutcome::one)
         }
     }
 
@@ -531,6 +564,125 @@ mod tests {
                 .trace
                 .iter()
                 .any(|event| event.message.contains("2 later tier(s) not tried"))
+        );
+    }
+
+    /// A registry that answers one call with a whole outcome, for a rung that yields several
+    /// items (the composite reader rung).
+    struct Multi {
+        outcome: Mutex<Option<Result<ToolOutcome, ToolFailure>>>,
+    }
+
+    impl Multi {
+        fn new(evidence: Vec<Evidence>) -> Self {
+            Self {
+                outcome: Mutex::new(Some(Ok(ToolOutcome {
+                    evidence,
+                    issues: Vec::new(),
+                }))),
+            }
+        }
+    }
+
+    impl ToolRegistryPort for Multi {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            Vec::new()
+        }
+
+        fn invoke(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<ToolOutcome, ToolFailure> {
+            // One rung runs once; a later rung has nothing to answer with.
+            self.outcome
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Err(Issue::unsupported("multi.invoke.after.first").into()))
+        }
+    }
+
+    #[test]
+    fn a_rung_with_several_items_keeps_them_all_and_ends_the_walk() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::High, "pdf body"),
+            evidence(Tier::Text, "readers", Confidence::High, "page body"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert_eq!(execution.evidence.len(), 2, "every reader's item is kept");
+        assert!(
+            execution.trace.iter().any(|event| event
+                .message
+                .contains("with 2 items; 1 later tier(s) not tried")),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn one_sure_item_ends_the_walk_even_beside_a_low_confidence_one() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::Text, "readers", Confidence::High, "page body"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert_eq!(execution.evidence.len(), 2);
+        assert!(
+            execution
+                .trace
+                .iter()
+                .any(|event| event.message.contains("answered at the text tier")),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn a_rung_with_only_low_items_falls_through() {
+        let registry = Multi::new(vec![
+            evidence(Tier::Text, "readers", Confidence::Low, "unsaved body"),
+            evidence(Tier::Text, "readers", Confidence::Low, "stale body"),
+        ]);
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+        );
+        assert_eq!(execution.evidence.len(), 2, "the low items are kept too");
+        assert!(
+            execution.trace.iter().any(|event| event.message
+                == "trying the UI tree tier after a low-confidence item at the text tier"),
+            "{:?}",
+            execution.trace
         );
     }
 
