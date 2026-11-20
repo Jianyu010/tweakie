@@ -2,12 +2,16 @@
 //! movement (a wake-up for a caller that reads the cursor itself), and the pause check (Secure
 //! Input, screen lock).
 //!
-//! One CGEventTap serves every watcher. It runs on its own thread with its own run loop and only
-//! forwards raw points and the window the event belongs to — for a click also that window's
-//! owner process, read next to the window number so a menu torn down by the click still names
-//! its app (#164). The tap is disabled by the system if its callback is slow, so the AX hit-test
-//! that names the element under a click runs on a second worker thread, and only names it when
-//! the element is still the click's own app's (#164). Key events are never in the tap's mask.
+//! Two listen-only CGEventTaps, on one thread and run loop, keep the two kinds of watch apart.
+//! The input tap (clicks and scrolls) is enabled only while an input watcher exists, and forwards
+//! raw points and the window the event belongs to — for a click also that window's owner process,
+//! read next to the window number so a menu torn down by the click still names its app (#164).
+//! The motion tap (pointer moves only) is enabled only while a motion watcher exists, and only
+//! wakes listeners. A system-disabled tap is re-enabled only while its own kind of watcher is
+//! still present, so recording being off observes no click or scroll. The tap is disabled by the
+//! system if its callback is slow, so the AX hit-test that names the element under a click runs
+//! on a second worker thread, and only names it when the element is still the click's own app's
+//! (#164). Key events are never in either tap's mask.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -91,11 +95,22 @@ static LAST_MOTION: Mutex<Option<Instant>> = Mutex::new(None);
 /// refused while Accessibility was off) is tried again on the next watch. Held across a whole
 /// watch or unwatch, so enabling and disabling the tap never interleave.
 static STARTED: Mutex<bool> = Mutex::new(false);
-/// The tap's mach port, to enable and disable it.
-static TAP_PORT: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
-/// Whether anyone is watching: the tap is enabled only then, and re-enabled after the system
-/// disables it only then.
-static WANTED: AtomicBool = AtomicBool::new(false);
+/// The input tap's mach port, to enable and disable it.
+static INPUT_PORT: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
+/// The motion tap's mach port.
+static MOTION_PORT: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
+/// Whether an input watcher exists: the input tap is enabled only then, so clicks and scrolls
+/// are not observed while recording is off.
+static WANTED_INPUT: AtomicBool = AtomicBool::new(false);
+/// Whether a motion watcher exists: the motion tap is enabled only then.
+static WANTED_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// What one tap's callback needs: the sender the input tap hands raw events to, and the tap's
+/// own port so the system can be asked to re-enable it. The motion tap has no sender.
+struct TapState {
+    tx: Option<SyncSender<Raw>>,
+    port: AtomicPtr<CFMachPort>,
+}
 
 pub fn watch(on_event: InputEventCallback) -> Result<WatchId> {
     let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -109,12 +124,12 @@ pub fn watch(on_event: InputEventCallback) -> Result<WatchId> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, on_event);
-    set_enabled(true);
+    set_input_enabled(true);
     Ok(WatchId(id))
 }
 
-/// Watches pointer movement. The tap carries moves already; a listener is called at most once
-/// per `MOTION_INTERVAL` and should only unpark a thread.
+/// Watches pointer movement through its own listen-only tap, which carries no other event type.
+/// A listener is called at most once per `MOTION_INTERVAL` and should only unpark a thread.
 pub fn watch_motion(on_move: MotionCallback) -> Result<WatchId> {
     let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
     if !*started {
@@ -127,12 +142,13 @@ pub fn watch_motion(on_move: MotionCallback) -> Result<WatchId> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, on_move);
-    set_enabled(true);
+    set_motion_enabled(true);
     Ok(WatchId(id))
 }
 
-/// The tap thread lives for the process, but the last unwatch disables the tap, so no click or
-/// scroll reaches Tweakie while nobody is recording.
+/// The tap thread lives for the process, but the last input unwatch disables the input tap, so no
+/// click or scroll reaches Tweakie while nobody is recording. The motion tap is separate and is
+/// only ever enabled while a motion watcher exists.
 pub fn unwatch(id: WatchId) -> Result<()> {
     let _started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
     let empty = {
@@ -143,8 +159,8 @@ pub fn unwatch(id: WatchId) -> Result<()> {
         callbacks.remove(&id.0);
         callbacks.is_empty()
     };
-    if empty && !motion_watching() {
-        set_enabled(false);
+    if empty {
+        set_input_enabled(false);
     }
     Ok(())
 }
@@ -156,31 +172,24 @@ pub fn unwatch_motion(id: WatchId) -> Result<()> {
         motion.remove(&id.0);
         motion.is_empty()
     };
-    if empty && !input_watching() {
-        set_enabled(false);
+    if empty {
+        set_motion_enabled(false);
     }
     Ok(())
 }
 
-fn input_watching() -> bool {
-    !watchers()
-        .callbacks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
+fn set_input_enabled(on: bool) {
+    WANTED_INPUT.store(on, Ordering::Release);
+    set_tap_enabled(&INPUT_PORT, on);
 }
 
-fn motion_watching() -> bool {
-    !watchers()
-        .motion
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
+fn set_motion_enabled(on: bool) {
+    WANTED_MOTION.store(on, Ordering::Release);
+    set_tap_enabled(&MOTION_PORT, on);
 }
 
-fn set_enabled(on: bool) {
-    WANTED.store(on, Ordering::Release);
-    let port = TAP_PORT.load(Ordering::Acquire);
+fn set_tap_enabled(port: &AtomicPtr<CFMachPort>, on: bool) {
+    let port = port.load(Ordering::Acquire);
     // SAFETY: the port was stored by the tap thread and is never released.
     if let Some(port) = unsafe { port.as_ref() } {
         CGEvent::tap_enable(port, on);
@@ -207,38 +216,63 @@ fn start() -> Result<()> {
 }
 
 fn run_tap(tx: SyncSender<Raw>, ready: Sender<std::result::Result<(), DriverError>>) {
-    let mask: CGEventMask = [
+    let input_mask: CGEventMask = [
         CGEventType::LeftMouseDown,
         CGEventType::RightMouseDown,
         CGEventType::OtherMouseDown,
         CGEventType::ScrollWheel,
-        // Motion is in the mask whether or not a motion watcher exists yet: a tap's mask is
-        // fixed when it is created, and a later watcher must not need a second tap.
-        CGEventType::MouseMoved,
     ]
     .iter()
     .fold(0, |m, t| m | (1u64 << t.0));
-    // The sender lives as long as the tap: this thread never returns while the run loop runs.
-    let user_info = Box::into_raw(Box::new(tx)).cast::<c_void>();
-    // SAFETY: `callback` matches CGEventTapCallBack; `user_info` points at a leaked Sender that
-    // outlives the tap.
-    let port = unsafe {
+    // The motion tap subscribes to nothing else, so while recording is off it observes no click
+    // or scroll, only the pointer movement the companion loop needs.
+    let motion_mask: CGEventMask = 1u64 << CGEventType::MouseMoved.0;
+    // Both states live as long as the taps: this thread never returns while the run loop runs.
+    let input_state = Box::into_raw(Box::new(TapState {
+        tx: Some(tx),
+        port: AtomicPtr::new(ptr::null_mut()),
+    }));
+    let motion_state = Box::into_raw(Box::new(TapState {
+        tx: None,
+        port: AtomicPtr::new(ptr::null_mut()),
+    }));
+    // SAFETY: `callback` matches CGEventTapCallBack; each `user_info` points at a leaked TapState
+    // that outlives its tap.
+    let Some(input_port) = (unsafe {
         CGEvent::tap_create(
             CGEventTapLocation::SessionEventTap,
             CGEventTapPlacement::TailAppendEventTap,
             CGEventTapOptions::ListenOnly,
-            mask,
+            input_mask,
             Some(callback),
-            user_info,
+            input_state.cast::<c_void>(),
         )
-    };
-    let Some(port) = port else {
+    }) else {
         let _ = ready.send(Err(os(
             "could not watch clicks (the system refused the event tap)",
         )));
         return;
     };
-    let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
+    // SAFETY: same contract as above.
+    let Some(motion_port) = (unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::TailAppendEventTap,
+            CGEventTapOptions::ListenOnly,
+            motion_mask,
+            Some(callback),
+            motion_state.cast::<c_void>(),
+        )
+    }) else {
+        let _ = ready.send(Err(os(
+            "could not watch pointer movement (the system refused the event tap)",
+        )));
+        return;
+    };
+    let (Some(input_source), Some(motion_source)) = (
+        CFMachPort::new_run_loop_source(None, Some(&input_port), 0),
+        CFMachPort::new_run_loop_source(None, Some(&motion_port), 0),
+    ) else {
         let _ = ready.send(Err(os("could not watch clicks (no run loop source)")));
         return;
     };
@@ -248,9 +282,28 @@ fn run_tap(tx: SyncSender<Raw>, ready: Sender<std::result::Result<(), DriverErro
     };
     // SAFETY: reading an immutable framework constant.
     let mode = unsafe { kCFRunLoopCommonModes };
-    run_loop.add_source(Some(&source), mode);
-    CGEvent::tap_enable(&port, true);
-    TAP_PORT.store(CFRetained::as_ptr(&port).as_ptr(), Ordering::Release);
+    run_loop.add_source(Some(&input_source), mode);
+    run_loop.add_source(Some(&motion_source), mode);
+    // SAFETY: the states were allocated just above and are never freed; only this thread writes
+    // their port fields.
+    unsafe {
+        (*input_state)
+            .port
+            .store(CFRetained::as_ptr(&input_port).as_ptr(), Ordering::Release);
+        (*motion_state)
+            .port
+            .store(CFRetained::as_ptr(&motion_port).as_ptr(), Ordering::Release);
+    }
+    INPUT_PORT.store(CFRetained::as_ptr(&input_port).as_ptr(), Ordering::Release);
+    MOTION_PORT.store(CFRetained::as_ptr(&motion_port).as_ptr(), Ordering::Release);
+    // A watcher may have been registered while the tap was starting; enable only the kinds that
+    // are wanted, so the other tap never observes anything.
+    if WANTED_INPUT.load(Ordering::Acquire) {
+        CGEvent::tap_enable(&input_port, true);
+    }
+    if WANTED_MOTION.load(Ordering::Acquire) {
+        CGEvent::tap_enable(&motion_port, true);
+    }
     let _ = ready.send(Ok(()));
     CFRunLoop::run();
 }
@@ -261,14 +314,22 @@ unsafe extern "C-unwind" fn callback(
     event: NonNull<CGEvent>,
     user_info: *mut c_void,
 ) -> *mut CGEvent {
-    // SAFETY: set in `run_tap` to a leaked SyncSender<Raw> that is never freed.
-    let tx = unsafe { &*user_info.cast::<SyncSender<Raw>>() };
+    // SAFETY: set in `run_tap` to a leaked TapState that is never freed.
+    let state = unsafe { &*user_info.cast::<TapState>() };
+    let input = state.tx.as_ref();
     match kind {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
-            if !WANTED.load(Ordering::Acquire) {
+            // Re-enable this tap only while its own kind of watcher is still present, so a
+            // system reset cannot turn the input tap back on after recording stopped.
+            let wanted = if input.is_some() {
+                WANTED_INPUT.load(Ordering::Acquire)
+            } else {
+                WANTED_MOTION.load(Ordering::Acquire)
+            };
+            if !wanted {
                 return event.as_ptr();
             }
-            let port = TAP_PORT.load(Ordering::Acquire);
+            let port = state.port.load(Ordering::Acquire);
             // SAFETY: the port was stored by the tap thread and is never released.
             if let Some(port) = unsafe { port.as_ref() } {
                 CGEvent::tap_enable(port, true);
@@ -301,6 +362,10 @@ unsafe extern "C-unwind" fn callback(
             }
         }
         CGEventType::ScrollWheel => {
+            // Only the input tap carries this kind; without an input watcher nothing is built.
+            let Some(tx) = input else {
+                return event.as_ptr();
+            };
             // SAFETY: the system passes a valid event for the duration of the callback.
             let event = unsafe { event.as_ref() };
             let point = CGEvent::location(Some(event));
@@ -312,6 +377,10 @@ unsafe extern "C-unwind" fn callback(
             });
         }
         _ => {
+            // Only the input tap carries this kind; without an input watcher nothing is built.
+            let Some(tx) = input else {
+                return event.as_ptr();
+            };
             // SAFETY: the system passes a valid event for the duration of the callback.
             let event = unsafe { event.as_ref() };
             let point = CGEvent::location(Some(event));

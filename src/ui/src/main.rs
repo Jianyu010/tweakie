@@ -1434,12 +1434,16 @@ const COMPANION_NEAR_DISTANCE: f64 = 200.0;
 /// per 50 ms; a driver that cannot watch motion leaves the tier timer as the only wake.
 struct PointerWake {
     thread: std::sync::Mutex<Option<std::thread::Thread>>,
+    /// How many wakes the watch has delivered. A far sample that sees the pointer move without
+    /// this growing is how the loop learns the watch stopped delivering.
+    wakes: std::sync::atomic::AtomicU64,
 }
 
 impl PointerWake {
     fn new() -> Self {
         Self {
             thread: std::sync::Mutex::new(None),
+            wakes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1449,6 +1453,7 @@ impl PointerWake {
     }
 
     fn wake(&self) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(thread) = self
             .thread
             .lock()
@@ -1457,6 +1462,49 @@ impl PointerWake {
         {
             thread.unpark();
         }
+    }
+
+    fn delivered(&self) -> u64 {
+        self.wakes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Whether the motion watch is still delivering. The far tier is only safe while a wake can cut
+/// its sleep short; if the watch stops (permission revoked, hook removed, driver torn down) the
+/// loop must return to the fast tier for good, because the far sleep would again be the only
+/// sampler between the pointer and the cat.
+struct MotionLiveness {
+    /// The previous far sample and the wake count it saw.
+    last_far: Option<((f64, f64), u64)>,
+    alive: bool,
+}
+
+impl MotionLiveness {
+    fn new(alive: bool) -> Self {
+        Self {
+            last_far: None,
+            alive,
+        }
+    }
+
+    /// Feed one cursor sample. A far pointer that moved since the previous far sample without a
+    /// wake in between means no wake arrived during a whole far sleep, so the watch is dead.
+    fn observe(&mut self, cursor: (f64, f64), near: bool, wakes: u64) {
+        if near || !self.alive {
+            self.last_far = None;
+            return;
+        }
+        if let Some((previous, previous_wakes)) = self.last_far
+            && wakes == previous_wakes
+            && cursor != previous
+        {
+            self.alive = false;
+        }
+        self.last_far = Some((cursor, wakes));
+    }
+
+    fn alive(&self) -> bool {
+        self.alive
     }
 }
 
@@ -1561,8 +1609,9 @@ fn start_companion_loop(app: AppHandle) {
         });
         // The slow tier is only safe when something can cut its sleep short. A driver without a
         // motion watch keeps the old 60 ms cadence rather than risk a fast approach crossing the
-        // ring unseen. The watch is unregistered when the process ends.
-        let woken = motion_watch.is_ok();
+        // ring unseen, and a watch that stops delivering is detected and falls back the same way.
+        // The watch is unregistered when the process ends.
+        let mut liveness = MotionLiveness::new(motion_watch.is_ok());
         let _motion_watch = motion_watch;
 
         loop {
@@ -1576,7 +1625,7 @@ fn start_companion_loop(app: AppHandle) {
             // while it is far away. A moving pointer wakes the park early in every tier.
             let sleep_ms = if gliding || teleporting {
                 16
-            } else if pointer_near || !woken {
+            } else if pointer_near || !liveness.alive() {
                 COMPANION_NEAR_MS
             } else {
                 COMPANION_FAR_MS
@@ -1626,6 +1675,12 @@ fn start_companion_loop(app: AppHandle) {
                             )))
                 }
             };
+            // A far pointer is sampled twice a second; if it moved between two far samples
+            // without the watch delivering a wake, the watch is gone and the far tier is no
+            // longer safe, so the loop keeps the fast cadence from then on.
+            if let Some(cursor) = cursor_logical {
+                liveness.observe(cursor, pointer_near, wake.delivered());
+            }
             // The teleport state machine runs on the frame loop, not the slower geometry poll:
             // the departure/arrival windows are short, and the window moves exactly once at Swap.
             // Bind the action before matching: a temporary guard in a `match` scrutinee would
@@ -2478,6 +2533,53 @@ mod tests {
         let slept = started.elapsed();
         waker.join().unwrap();
         assert!(slept < Duration::from_secs(5), "park slept {slept:?}");
+    }
+
+    #[test]
+    fn pointer_wake_counts_deliveries() {
+        let wake = PointerWake::new();
+        assert_eq!(wake.delivered(), 0);
+        wake.wake();
+        wake.wake();
+        assert_eq!(wake.delivered(), 2);
+    }
+
+    #[test]
+    fn a_far_pointer_that_moves_without_a_wake_proves_the_watch_dead() {
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        // No wake and no movement: inconclusive, so still alive.
+        liveness.observe((10.0, 10.0), false, 0);
+        assert!(liveness.alive());
+        // No wake while the pointer moved across a whole far sleep: the watch is gone.
+        liveness.observe((40.0, 10.0), false, 0);
+        assert!(!liveness.alive());
+    }
+
+    #[test]
+    fn a_wake_between_far_samples_keeps_the_watch_alive() {
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        liveness.observe((40.0, 10.0), false, 3);
+        assert!(liveness.alive());
+    }
+
+    #[test]
+    fn a_near_sample_restarts_the_far_baseline() {
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        // The pair on either side of a near sample must not be compared.
+        liveness.observe((40.0, 10.0), true, 0);
+        liveness.observe((70.0, 10.0), false, 0);
+        assert!(liveness.alive(), "a near sample must reset the far baseline");
+    }
+
+    #[test]
+    fn a_missing_motion_watch_never_reaches_the_far_tier() {
+        let mut liveness = MotionLiveness::new(false);
+        liveness.observe((10.0, 10.0), false, 0);
+        liveness.observe((10.0, 10.0), false, 0);
+        assert!(!liveness.alive());
     }
 
     #[test]
