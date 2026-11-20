@@ -137,6 +137,18 @@ pub fn capture_readers_from(
     }
 }
 
+/// Adds one item's cost to a spend total, saturating and leaving an unreported axis alone, as
+/// `ReaderRegistry` does for failed readers: a cancelled rung dropped the item but the work that
+/// produced it was still paid for.
+fn include_spent(total: &mut Budget, spent: &Budget) {
+    if let Some(cost) = spent.cost_micro_usd {
+        total.cost_micro_usd = Some(total.cost_micro_usd.unwrap_or(0).saturating_add(cost));
+    }
+    if let Some(actions) = spent.actions {
+        total.actions = Some(total.actions.unwrap_or(0).saturating_add(actions));
+    }
+}
+
 /// A reader or context-read failure is optional work: it must not trip the daemon's "failed
 /// capture" publish gate. The note keeps its explanation but is downgraded, like a skipped
 /// adapter channel. An `Expired` locator or a reader's own `Cancelled` sub-operation is optional
@@ -274,15 +286,19 @@ impl ToolRegistryPort for ReaderToolPort {
         // A cancelled hunt stops mid-rung: partial evidence is dropped and the step fails with
         // `Cancelled`, so a cancelled capture is never presented as an answered step (the same
         // rule as `capture_readers_from`). What the readers spent before the cancellation still
-        // counts against the hunt.
+        // counts against the hunt, including the cost of the evidence being dropped here.
         let capture_cancelled = cancel.is_cancelled();
         if capture_cancelled {
+            let mut spent = captured.spent;
+            for item in &captured.evidence {
+                include_spent(&mut spent, &item.cost);
+            }
             return Err(ToolFailure::spent(
                 Issue::new(
                     IssueKind::Cancelled,
                     "cancelled while the readers were running",
                 ),
-                captured.spent,
+                spent,
             ));
         }
         // A reader that failed is one item's absence, not a failed step: its issue is reported as

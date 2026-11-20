@@ -77,6 +77,12 @@ fn add_spent(total: &mut Budget, spent: &Budget) {
     }
 }
 
+/// Whether a capped axis of the budget is used up. An axis without a cap (`None`) never is: it
+/// means unlimited, not zero.
+fn exhausted(left: &Budget) -> bool {
+    left.cost_micro_usd == Some(0) || left.actions == Some(0)
+}
+
 /// Take what one reader spent out of the capture's remaining budget, so the readers that follow
 /// see the true remainder instead of the whole cap each. A spent amount the caller did not
 /// report, or one larger than the remainder, leaves the axis at zero rather than overdrawing it.
@@ -416,6 +422,9 @@ impl ReaderRegistry {
         // Specific readers run first. A fallback reader (the generic accessibility read) only
         // runs when none of them produced evidence for this capture (#240).
         for fallback_pass in [false, true] {
+            if exhausted(&left) {
+                break;
+            }
             if fallback_pass {
                 if cancel.is_cancelled()
                     || deadline.is_some_and(|deadline| Instant::now() >= deadline)
@@ -474,6 +483,19 @@ impl ReaderRegistry {
                     out.issues.push(Issue::new(
                         IssueKind::OverBudget,
                         format!("the reader deadline passed before {}", manifest.name),
+                    ));
+                    break;
+                }
+                // A reader that spent the last of a capped axis leaves nothing for the rest: the
+                // next reader would be handed a zero cap, and reader code is not trusted to
+                // refuse it, so the capture stops as the executor does.
+                if exhausted(&left) {
+                    out.issues.push(Issue::new(
+                        IssueKind::OverBudget,
+                        format!(
+                            "the capture's budget is spent; {} was not tried",
+                            manifest.name
+                        ),
                     ));
                     break;
                 }
@@ -1344,6 +1366,43 @@ mod tests {
         );
         assert_eq!(out.spent.cost_micro_usd, Some(60));
         assert_eq!(out.evidence.len(), 1);
+    }
+
+    #[test]
+    fn a_spent_cost_cap_stops_the_readers_that_follow() {
+        // The first reader spends the whole cost cap and fails. Reader code is third-party and is
+        // not trusted to refuse a zero budget, so the capture stops instead of handing the next
+        // reader nothing and letting it work anyway (F13).
+        let mut first = FakeReader::new("first_reader", ReaderKind::Document);
+        first.behaviour = Behaviour::FailSpending(100);
+        let second = FakeReader::new("second_reader", ReaderKind::Document);
+        let calls = Arc::clone(&second.calls);
+        let seen = Arc::clone(&second.seen_cost);
+        let registry = ReaderRegistry::new(vec![Arc::new(first), Arc::new(second)]);
+        let out = registry.capture(
+            &context(),
+            Budget {
+                cost_micro_usd: Some(100),
+                ..Budget::default()
+            },
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the second reader never runs"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(
+            out.issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget
+                    && issue.message.contains("second_reader")),
+            "{:?}",
+            out.issues
+        );
     }
 
     #[test]
