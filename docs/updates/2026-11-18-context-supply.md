@@ -9,4 +9,8 @@
   hourly bucket), and the empty-body image fallback is an explicit executor guarantee rather
   than a confidence downgrade. Section 15 records how the two external reviews were adjudicated
   against the code, and the ordered build plan lands beside the spec as
-  docs/plans/2026-11-19-context-supply-steps.md. Status: `Proposed`. Refs #297.
+  docs/plans/2026-11-19-context-supply-steps.md. Frozen on 2026-11-20 after the maintainer
+  decision round: the body is read after the freeze in parallel with typing, and a submit joins
+  that in-flight read instead of starting a second one behind #240's foreground gate (§3.0); the
+  five open §11 items are decided (Dwell 20/60 minutes, `text-floor` 200, the three-source status
+  line, and a new ADR-0010 amending ADR-0003). Status: `Accepted`. Refs #297.
