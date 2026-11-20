@@ -178,19 +178,25 @@ impl ReaderRegistry {
     /// Invoke one reader by manifest name. The result is one `Evidence` text item; every failure
     /// is a [`ReaderFailure`], never a panic. The reader's own `budget.time` is a hard limit: a
     /// call that returns later is discarded and reported as `OverBudget`.
+    ///
+    /// `chars` is how much body the caller wants for this round, applied here and not later: this
+    /// is the reversal of the 11-18 conclusion, because `into_evidence` consumes the report and
+    /// positions like a scroll ratio cannot be mapped to characters afterwards (spec §2.7③).
+    /// `None` keeps the reader's own window.
     pub fn invoke(
         &self,
         tool: &str,
         context: &ReaderContext,
         budget: Budget,
         cancel: &Cancel,
+        chars: Option<usize>,
     ) -> Result<Evidence, ReaderFailure> {
         let reader = match self.reader(tool) {
             Ok(Some(reader)) => reader,
             Ok(None) => return Err(ReaderFailure::new(Issue::unsupported(tool))),
             Err(issue) => return Err(ReaderFailure::new(issue)),
         };
-        self.invoke_reader(reader, tool, context, budget, cancel)
+        self.invoke_reader(reader, tool, context, budget, cancel, chars)
     }
 
     /// Invoke this exact registered reader. `capture` uses it so two readers that share a
@@ -202,6 +208,7 @@ impl ReaderRegistry {
         context: &ReaderContext,
         budget: Budget,
         cancel: &Cancel,
+        chars: Option<usize>,
     ) -> Result<Evidence, ReaderFailure> {
         let manifest = match guarded(tool, || reader.manifest()) {
             Ok(manifest) => manifest,
@@ -298,6 +305,13 @@ impl ReaderRegistry {
                     "reader-{}-{tool}",
                     self.next_handle.fetch_add(1, Ordering::Relaxed)
                 ));
+                // Slice before `into_evidence`, while the report still owns its body and the
+                // anchor labels that name a position in it.
+                let mut report = report;
+                if let Some(chars) = chars {
+                    let anchor = report.preferred_anchor();
+                    let _ = report.slice_body(anchor, chars);
+                }
                 Ok(report.into_evidence(handle, elapsed))
             }
             Err(failure) => Err(failure),
@@ -306,12 +320,15 @@ impl ReaderRegistry {
 
     /// Run every applicable read-only reader once, stopping at cancellation or the overall time
     /// budget. A failed reader contributes only its issue; the others still run.
+    /// `chars` is passed to every reader invocation (see [`Self::invoke`]); a capture that wants
+    /// each body windowed to one budget for the round passes it here.
     pub fn capture(
         &self,
         context: &ReaderContext,
         budget: Budget,
         cancel: &Cancel,
         allow_high_cost: bool,
+        chars: Option<usize>,
     ) -> ReaderCapture {
         let mut out = ReaderCapture::default();
         let started = Instant::now();
@@ -433,7 +450,7 @@ impl ReaderRegistry {
                         .map(|deadline| deadline.saturating_duration_since(Instant::now())),
                     ..budget
                 };
-                match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel) {
+                match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel, chars) {
                     Ok(evidence) => out.evidence.push(evidence),
                     Err(failure) => {
                         // Only the capture's own limits stop the remaining readers: a reader that
@@ -531,6 +548,7 @@ mod tests {
         Ok,
         File,
         Live,
+        Long,
         LocatorOnly,
         Fail,
         Panic,
@@ -627,6 +645,11 @@ mod tests {
                 )
                 .origin(crate::readers::report::ContentOrigin::AppLive)
                 .content_window("live text", 1024)),
+                Behaviour::Long => Ok(ReaderReport::new(
+                    self.kind,
+                    crate::readers::report::ReaderLocator::url("https://example.test"),
+                )
+                .content_window("x".repeat(2_000), 4_096)),
                 Behaviour::LocatorOnly => Ok(ReaderReport::new(
                     self.kind,
                     crate::readers::report::ReaderLocator::url("https://example.test/private"),
@@ -673,7 +696,7 @@ mod tests {
         let mut reader = FakeReader::new("document_reader", ReaderKind::Document);
         reader.behaviour = behaviour;
         let registry = ReaderRegistry::new(vec![Arc::new(reader)]);
-        let out = registry.capture(context, Budget::default(), &Cancel::default(), true);
+        let out = registry.capture(context, Budget::default(), &Cancel::default(), true, None);
         assert_eq!(out.evidence.len(), 1, "{:?}", out.issues);
         match &out.evidence[0].content {
             EvidenceContent::Text(text) => text.clone(),
@@ -743,6 +766,7 @@ mod tests {
                 &context(),
                 Budget::default(),
                 &Cancel::default(),
+                None,
             )
             .unwrap();
         assert_eq!(evidence.tier, Tier::Text);
@@ -755,6 +779,30 @@ mod tests {
     }
 
     #[test]
+    fn a_requested_char_count_slices_the_body_before_into_evidence() {
+        let mut reader = FakeReader::new("document_reader", ReaderKind::Document);
+        reader.behaviour = Behaviour::Long;
+        let registry = ReaderRegistry::new(vec![Arc::new(reader)]);
+        let evidence = registry
+            .invoke(
+                "document_reader",
+                &context(),
+                Budget::default(),
+                &Cancel::default(),
+                Some(400),
+            )
+            .unwrap();
+        let EvidenceContent::Text(text) = evidence.content else {
+            panic!("expected text evidence");
+        };
+        let body = text.split_once("\n---\n").unwrap().1;
+        assert_eq!(body.chars().count(), 400);
+        // The total stays the document's own count; only the included window changed.
+        assert!(text.contains("content.chars: 2000"), "{text}");
+        assert!(text.contains("content.included_chars: 400"), "{text}");
+    }
+
+    #[test]
     fn capture_runs_each_applicable_reader_once() {
         let first = Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf));
         let second = Arc::new(FakeReader {
@@ -763,7 +811,13 @@ mod tests {
         });
         let calls = first.calls.clone();
         let registry = ReaderRegistry::new(vec![first, second]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert_eq!(captured.evidence.len(), 1);
         assert!(captured.issues.is_empty(), "{:?}", captured.issues);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -781,7 +835,13 @@ mod tests {
         });
         let fallback_calls = fallback.calls.clone();
         let registry = ReaderRegistry::new(vec![specific, fallback]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert_eq!(captured.evidence.len(), 2, "{:?}", captured.issues);
         assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
         let fallback_text = match &captured.evidence[1].content {
@@ -817,7 +877,13 @@ mod tests {
         });
         let success = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
         let registry = ReaderRegistry::new(vec![failure, success]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert_eq!(captured.evidence.len(), 1);
         assert_eq!(captured.issues.len(), 1);
         assert_eq!(captured.issues[0].kind, IssueKind::Failed);
@@ -841,7 +907,13 @@ mod tests {
             Arc::new(FakeReader::new("pdf_reader", ReaderKind::Pdf)),
         ];
         let registry = ReaderRegistry::new(readers);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), false);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            false,
+            None,
+        );
         assert_eq!(captured.evidence.len(), 1, "the healthy reader still runs");
         assert_eq!(captured.issues.len(), 3);
         assert!(
@@ -878,7 +950,13 @@ mod tests {
         let failing_calls = failing.calls.clone();
         let fallback_calls = fallback.calls.clone();
         let registry = ReaderRegistry::new(vec![broken, mutating, failing, fallback]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert!(captured.evidence.is_empty());
         assert_eq!(
             captured
@@ -927,7 +1005,8 @@ mod tests {
                     "pdf_reader",
                     &context(),
                     Budget::default(),
-                    &Cancel::default()
+                    &Cancel::default(),
+                    None
                 )
                 .is_ok()
         );
@@ -940,7 +1019,13 @@ mod tests {
             ..FakeReader::new("broken_reader", ReaderKind::Pdf)
         })]);
         let failure = registry
-            .invoke("missing", &context(), Budget::default(), &Cancel::default())
+            .invoke(
+                "missing",
+                &context(),
+                Budget::default(),
+                &Cancel::default(),
+                None,
+            )
             .unwrap_err();
         assert_eq!(failure.issue.kind, IssueKind::Failed);
         assert!(registry.capability_for("missing").is_err());
@@ -955,7 +1040,13 @@ mod tests {
         let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
         let later_calls = later.calls.clone();
         let registry = ReaderRegistry::new(vec![panicking, later]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert_eq!(captured.issues.len(), 1);
         assert_eq!(captured.issues[0].kind, IssueKind::Failed);
         assert_eq!(captured.evidence.len(), 1, "the capture itself survives");
@@ -969,7 +1060,7 @@ mod tests {
         let registry = ReaderRegistry::new(vec![reader]);
         let cancel = Cancel::default();
         cancel.cancel();
-        let captured = registry.capture(&context(), Budget::default(), &cancel, true);
+        let captured = registry.capture(&context(), Budget::default(), &cancel, true, None);
         assert!(captured.evidence.is_empty());
         assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -988,7 +1079,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             trip.cancel();
         });
-        let captured = registry.capture(&context(), Budget::default(), &cancel, true);
+        let captured = registry.capture(&context(), Budget::default(), &cancel, true, None);
         assert!(captured.evidence.is_empty());
         assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
     }
@@ -1008,6 +1099,7 @@ mod tests {
             },
             &Cancel::default(),
             true,
+            None,
         );
         assert!(captured.evidence.is_empty());
         assert_eq!(captured.issues[0].kind, IssueKind::OverBudget);
@@ -1021,7 +1113,13 @@ mod tests {
         });
         let calls = reader.calls.clone();
         let registry = ReaderRegistry::new(vec![reader]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert!(captured.evidence.is_empty());
         assert_eq!(captured.issues[0].kind, IssueKind::Unsupported);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1036,7 +1134,13 @@ mod tests {
         let audio_calls = audio.calls.clone();
         let pdf_calls = pdf.calls.clone();
         let registry = ReaderRegistry::new(vec![video, audio, pdf]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), false);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            false,
+            None,
+        );
         assert_eq!(captured.evidence.len(), 1);
         assert_eq!(video_calls.load(Ordering::SeqCst), 0);
         assert_eq!(audio_calls.load(Ordering::SeqCst), 0);
@@ -1059,7 +1163,13 @@ mod tests {
         let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
         let later_calls = later.calls.clone();
         let registry = ReaderRegistry::new(vec![cancelling, later]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert_eq!(captured.issues.len(), 1);
         assert_eq!(captured.issues[0].kind, IssueKind::Cancelled);
         assert_eq!(
@@ -1079,7 +1189,13 @@ mod tests {
         let later = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
         let later_calls = later.calls.clone();
         let registry = ReaderRegistry::new(vec![limited, later]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert_eq!(captured.issues.len(), 1);
         assert_eq!(captured.issues[0].kind, IssueKind::OverBudget);
         assert_eq!(
@@ -1102,6 +1218,7 @@ mod tests {
                 &context(),
                 Budget::default(),
                 &Cancel::default(),
+                None,
             )
             .unwrap();
         let EvidenceContent::Text(text) = &evidence.content else {
@@ -1117,7 +1234,13 @@ mod tests {
         let first_calls = first.calls.clone();
         let second_calls = second.calls.clone();
         let registry = ReaderRegistry::new(vec![first, second]);
-        let captured = registry.capture(&context(), Budget::default(), &Cancel::default(), true);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
         assert_eq!(captured.evidence.len(), 2);
         assert!(captured.issues.is_empty(), "{:?}", captured.issues);
         assert_eq!(first_calls.load(Ordering::SeqCst), 1);

@@ -317,7 +317,8 @@ mod tests {
         let fallback = Arc::new(reader(Ok(tree())));
         let registry = ReaderRegistry::new(vec![fallback]);
         let context = context();
-        let captured = registry.capture(&context, Budget::default(), &Cancel::default(), true);
+        let captured =
+            registry.capture(&context, Budget::default(), &Cancel::default(), true, None);
         assert_eq!(captured.evidence.len(), 1);
 
         // With a specific reader that succeeds, the generic read is skipped with a note.
@@ -329,7 +330,8 @@ mod tests {
         });
         let fallback = Arc::new(reader(Ok(tree())));
         let registry = ReaderRegistry::new(vec![fallback, specific]);
-        let captured = registry.capture(&context, Budget::default(), &Cancel::default(), true);
+        let captured =
+            registry.capture(&context, Budget::default(), &Cancel::default(), true, None);
         assert_eq!(captured.evidence.len(), 1);
         assert!(
             captured
@@ -350,7 +352,8 @@ mod tests {
         });
         let fallback = Arc::new(reader(Ok(tree())));
         let registry = ReaderRegistry::new(vec![fallback, specific]);
-        let captured = registry.capture(&context, Budget::default(), &Cancel::default(), true);
+        let captured =
+            registry.capture(&context, Budget::default(), &Cancel::default(), true, None);
         assert_eq!(captured.evidence.len(), 1);
         assert!(captured.evidence[0].provenance.tool == SCREEN_TEXT_TOOL);
     }

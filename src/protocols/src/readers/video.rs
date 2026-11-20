@@ -2413,6 +2413,7 @@ mod tests {
                 &context(Some(&video), None),
                 Budget::default(),
                 &Cancel::default(),
+                None,
             )
             .expect("video evidence");
         assert_eq!(evidence.provenance.tool, VIDEO_TOOL);

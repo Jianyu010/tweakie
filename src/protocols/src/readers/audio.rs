@@ -2280,6 +2280,7 @@ mod tests {
                 &context(Some(&audio), None),
                 Budget::default(),
                 &Cancel::default(),
+                None,
             )
             .expect("audio evidence");
         assert_eq!(evidence.provenance.tool, AUDIO_TOOL);

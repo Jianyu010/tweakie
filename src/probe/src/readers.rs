@@ -116,7 +116,7 @@ pub fn capture_readers_from(
     };
 
     let allow_high_cost = matches!(high_cost, HighCost::Allowed);
-    let captured = registry.capture(&context, budget, cancel, allow_high_cost);
+    let captured = registry.capture(&context, budget, cancel, allow_high_cost, None);
     let capture_cancelled = cancel.is_cancelled();
     issues.extend(
         captured
@@ -219,7 +219,7 @@ impl ToolRegistryPort for ReaderToolPort {
         cancel: &Cancel,
     ) -> Result<Evidence, ToolFailure> {
         self.registry
-            .invoke(tool, &self.context, budget, cancel)
+            .invoke(tool, &self.context, budget, cancel, None)
             .map_err(|failure| ToolFailure::spent(failure.issue, failure.spent))
     }
 }
