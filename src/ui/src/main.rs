@@ -1453,7 +1453,8 @@ impl PointerWake {
     }
 
     fn wake(&self) {
-        self.wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.wakes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(thread) = self
             .thread
             .lock()
@@ -2571,7 +2572,10 @@ mod tests {
         // The pair on either side of a near sample must not be compared.
         liveness.observe((40.0, 10.0), true, 0);
         liveness.observe((70.0, 10.0), false, 0);
-        assert!(liveness.alive(), "a near sample must reset the far baseline");
+        assert!(
+            liveness.alive(),
+            "a near sample must reset the far baseline"
+        );
     }
 
     #[test]
