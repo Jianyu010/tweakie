@@ -1667,13 +1667,16 @@ fn start_companion_loop(app: AppHandle) {
             } else {
                 COMPANION_FAR_MS
             };
-            let park_started = now_ms();
+            // A monotonic clock: a wall-clock step during the park must not turn a full far
+            // sleep into a short one or the reverse.
+            let park_started = std::time::Instant::now();
             std::thread::park_timeout(Duration::from_millis(sleep_ms));
+            let parked_ms = u64::try_from(park_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
             let now = now_ms();
             // What the park actually did, not what it was asked for: a stale wake token from
             // the previous iteration makes a far-tier park return at once.
-            let far_sleep = far_sample_after(sleep_ms, now.saturating_sub(park_started));
+            let far_sleep = far_sample_after(sleep_ms, parked_ms);
             let dt_ms = now.saturating_sub(last_frame_ms).clamp(8, 60);
             last_frame_ms = now;
 
