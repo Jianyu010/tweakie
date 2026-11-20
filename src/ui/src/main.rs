@@ -1497,13 +1497,20 @@ impl MotionLiveness {
         }
     }
 
-    /// Feed one cursor sample. A far pointer that moved since the previous far sample without a
-    /// wake in between means no wake arrived during a whole far sleep; after two of those in a
-    /// row the watch is dead.
+    /// Forget the previous sample: the next far sample starts a new baseline. Called for an
+    /// iteration that did not sleep the far tier (gliding, teleporting, a near pointer, an
+    /// unknown cursor), because those samples are closer together than the wake coalescing.
+    fn reset(&mut self) {
+        self.last_far = None;
+        self.misses = 0;
+    }
+
+    /// Feed one cursor sample taken after a far sleep. A far pointer that moved since the
+    /// previous such sample without a wake in between means no wake arrived during a whole far
+    /// sleep; after two of those in a row the watch is dead.
     fn observe(&mut self, cursor: (f64, f64), near: bool, wakes: u64) {
         if near || !self.alive {
-            self.last_far = None;
-            self.misses = 0;
+            self.reset();
             return;
         }
         if let Some((previous, previous_wakes)) = self.last_far
@@ -1647,6 +1654,7 @@ fn start_companion_loop(app: AppHandle) {
             } else {
                 COMPANION_FAR_MS
             };
+            let far_sleep = sleep_ms == COMPANION_FAR_MS;
             std::thread::park_timeout(Duration::from_millis(sleep_ms));
 
             let now = now_ms();
@@ -1694,9 +1702,13 @@ fn start_companion_loop(app: AppHandle) {
             };
             // A far pointer is sampled twice a second; if it moved between two far samples
             // without the watch delivering a wake, the watch is gone and the far tier is no
-            // longer safe, so the loop keeps the fast cadence from then on.
-            if let Some(cursor) = cursor_logical {
+            // longer safe, so the loop keeps the fast cadence from then on. Only a sample taken
+            // after a far sleep counts: gliding and teleporting iterate every 16 ms, faster
+            // than the drivers coalesce wakes to 50 ms, so their samples start no comparison.
+            if far_sleep && let Some(cursor) = cursor_logical {
                 liveness.observe(cursor, pointer_near, wake.delivered());
+            } else {
+                liveness.reset();
             }
             // The teleport state machine runs on the frame loop, not the slower geometry poll:
             // the departure/arrival windows are short, and the window moves exactly once at Swap.
@@ -2568,6 +2580,18 @@ mod tests {
         let mut liveness = MotionLiveness::new(true);
         liveness.observe((10.0, 10.0), false, 0);
         liveness.observe((40.0, 10.0), false, 0);
+        assert!(liveness.alive());
+    }
+
+    #[test]
+    fn a_fast_interaction_iteration_does_not_accumulate_misses() {
+        // Gliding/teleport iterations sleep 16 ms, faster than the drivers coalesce wakes to
+        // 50 ms, so their samples must start no comparison rather than look like misses.
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        liveness.observe((40.0, 10.0), false, 0);
+        liveness.reset();
+        liveness.observe((70.0, 10.0), false, 0);
         assert!(liveness.alive());
     }
 
