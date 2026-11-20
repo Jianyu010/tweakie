@@ -388,6 +388,7 @@ mod tests {
                 max_screenshot_age_mins: 10,
                 media_fetch: false,
                 max_media_chunk_bytes: 0,
+                freeze: false,
                 issues: vec![],
             }
         }
@@ -696,6 +697,7 @@ mod tests {
                     max_screenshot_age_mins: 0,
                     media_fetch: true,
                     max_media_chunk_bytes: MIN_MEDIA_CHUNK_BYTES,
+                    freeze: false,
                     issues: vec![],
                 }),
             )
@@ -749,6 +751,7 @@ mod tests {
                     max_screenshot_age_mins: 0,
                     media_fetch: true,
                     max_media_chunk_bytes: MIN_MEDIA_CHUNK_BYTES - 1,
+                    freeze: false,
                     issues: vec![],
                 }),
             )
@@ -793,6 +796,7 @@ mod tests {
                     max_screenshot_age_mins: 0,
                     media_fetch: true,
                     max_media_chunk_bytes: MIN_MEDIA_CHUNK_BYTES,
+                    freeze: false,
                     issues: vec![],
                 }),
             )

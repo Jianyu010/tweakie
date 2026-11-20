@@ -496,6 +496,10 @@ impl<S: ProbeService> ProbeDaemon<S> {
                             capabilities.max_media_chunk_bytes = 0;
                         }
                     }
+                    // Same rule for Freeze: only a daemon that minted a freeze token accepts the
+                    // message, and only then advertises it. A client that does not see the flag
+                    // never sends a frame this Probe's parser would reject.
+                    capabilities.freeze = self.freeze_token.is_some();
                     write_frame(&writer, &ProbeMessage::Capabilities(capabilities))?;
                 }
                 ProbeMessage::FetchMedia(request) => {
@@ -1037,6 +1041,7 @@ mod tests {
                 max_screenshot_age_mins: crate::connector::MAX_SCREENSHOT_AGE_MINS,
                 media_fetch: false,
                 max_media_chunk_bytes: 0,
+                freeze: false,
                 issues: vec![],
             }
         }
@@ -1136,6 +1141,7 @@ mod tests {
                 max_screenshot_age_mins: crate::connector::MAX_SCREENSHOT_AGE_MINS,
                 media_fetch: false,
                 max_media_chunk_bytes: 0,
+                freeze: false,
                 issues: vec![],
             }
         }
@@ -1222,6 +1228,38 @@ mod tests {
         let response = freeze(start_freeze("secret"), "secret");
         assert_eq!(response.issues[0].kind, IssueKind::Unsupported);
         assert!(response.payload.reader.is_none());
+    }
+
+    #[test]
+    fn a_freeze_frame_that_omits_the_token_and_policy_is_refused_not_dropped() {
+        let mut client = Client::connect(start_freeze("secret"));
+        client.send_raw(r#"{"type":"freeze","request_id":"f"}"#);
+        match client.recv() {
+            ProbeMessage::Frozen(response) => {
+                assert_eq!(response.request_id, "f");
+                assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+            }
+            other => panic!("expected Frozen, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn freeze_is_advertised_only_by_a_daemon_with_a_launch_token() {
+        let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
+        assert!(!capabilities(start(service).0).freeze);
+        assert!(capabilities(start_freeze("secret")).freeze);
+    }
+
+    fn capabilities(addr: SocketAddr) -> Capabilities {
+        let mut client = Client::connect(addr);
+        client.send(&ProbeMessage::GetCapabilities(GetCapabilitiesRequest {
+            request_id: "c".into(),
+            protocol_version: contracts::PROTOCOL_VERSION,
+        }));
+        match client.recv() {
+            ProbeMessage::Capabilities(capabilities) => capabilities,
+            other => panic!("expected Capabilities, got {other:?}"),
+        }
     }
 
     fn fetch_chunk(
@@ -1501,6 +1539,15 @@ mod tests {
 
         fn send(&self, message: &ProbeMessage) {
             write_frame(&self.writer, message).unwrap();
+        }
+
+        /// Write a frame the typed sender cannot produce, e.g. one a peer built leniently.
+        fn send_raw(&self, json: &str) {
+            let body = json.as_bytes();
+            let mut frame = Vec::with_capacity(body.len() + 4);
+            frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frame.extend_from_slice(body);
+            self.writer.lock().unwrap().write_all(&frame).unwrap();
         }
 
         fn recv(&mut self) -> ProbeMessage {

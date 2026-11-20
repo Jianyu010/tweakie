@@ -95,6 +95,9 @@ pub struct FreezeRequest {
     /// The per-launch bearer; never logged. Empty means the caller sent no token.
     #[serde(default)]
     pub token: String,
+    /// Serde-defaulted so a frame that omits it still reaches the guard and is refused with an
+    /// issue, instead of failing to parse and closing the connection. The default grants no app.
+    #[serde(default)]
     pub policy: CapturePolicySnapshot,
 }
 
@@ -184,6 +187,11 @@ pub struct Capabilities {
     /// The largest raw chunk a `MediaChunk` may carry, zero when `media_fetch` is off.
     #[serde(default)]
     pub max_media_chunk_bytes: u32,
+    /// Whether this Probe accepts `Freeze`. Serde-defaulted off, so a client that has not seen
+    /// the flag — including one talking to a Probe older than the message — never sends one and
+    /// never meets the frame parser's unknown-type close.
+    #[serde(default)]
+    pub freeze: bool,
     pub issues: Vec<Issue>,
 }
 
@@ -382,6 +390,7 @@ mod tests {
                 max_screenshot_age_mins: 10,
                 media_fetch: true,
                 max_media_chunk_bytes: 4 * 1024 * 1024,
+                freeze: true,
                 issues: vec![],
             }),
             ProbeMessage::FetchMedia(FetchMediaRequest {
@@ -488,12 +497,13 @@ mod tests {
     }
 
     #[test]
-    fn an_older_capabilities_payload_defaults_media_fetch_off() {
+    fn an_older_capabilities_payload_defaults_media_fetch_and_freeze_off() {
         let json = r#"{"request_id":"r","protocol_version":1,"captures":[],
             "max_video_duration_secs":60,"max_screenshot_age_mins":10,"issues":[]}"#;
         let capabilities: Capabilities = serde_json::from_str(json).unwrap();
         assert!(!capabilities.media_fetch);
         assert_eq!(capabilities.max_media_chunk_bytes, 0);
+        assert!(!capabilities.freeze);
     }
 
     #[test]
@@ -540,15 +550,21 @@ mod tests {
             );
         }
 
-        // An older or careless peer that omits the token and the optional policy fields sends
-        // no credential and grants no app; the pause flag stays on.
-        let lenient: FreezeRequest =
-            serde_json::from_str(r#"{"request_id":"r","policy":{}}"#).unwrap();
+        // A frame that omits the token and the whole policy still parses: it sends no credential
+        // and grants no app, so the daemon's guard refuses it instead of the parser dropping the
+        // connection. The pause flag stays on.
+        let lenient: FreezeRequest = serde_json::from_str(r#"{"request_id":"r"}"#).unwrap();
         assert!(lenient.token.is_empty());
+        assert_eq!(lenient.policy, CapturePolicySnapshot::default());
         assert!(lenient.policy.allow.is_empty());
         assert_eq!(lenient.policy.revision, 0);
         assert!(lenient.policy.respect_pause);
-        assert!(CapturePolicySnapshot::default().respect_pause);
+        // A partial policy object keeps the same defaults per field.
+        let partial: FreezeRequest =
+            serde_json::from_str(r#"{"request_id":"r","policy":{"allow":["msedge"]}}"#).unwrap();
+        assert_eq!(partial.policy.allow, ["msedge"]);
+        assert_eq!(partial.policy.revision, 0);
+        assert!(partial.policy.respect_pause);
     }
 
     #[test]
