@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -157,9 +157,56 @@ pub(crate) struct Recording {
 }
 
 struct Running {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     thread: JoinHandle<()>,
     watch: Option<WatchId>,
+}
+
+/// The recorder thread's stop signal: a flag the loop checks and a condvar that wakes the
+/// loop out of its tick sleep instead of letting it step every 20 ms.
+struct Stop {
+    stopped: AtomicBool,
+    /// Guards the moment a wait starts against the moment `stop` sets the flag, so a stop is
+    /// never lost between the flag check and the wait.
+    signal: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Stop {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            signal: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn stop(&self) {
+        // Take the lock so a waiter that just checked the flag cannot slip into a wait after
+        // the notification (it holds the same lock until `wait_timeout` releases it).
+        let _guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopped.store(true, Ordering::Relaxed);
+        self.cv.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Blocks until `deadline` or a stop, whichever comes first.
+    fn wait_until(&self, deadline: Instant) {
+        let mut guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.is_stopped() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, _timeout) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
 }
 
 fn lock(m: &Mutex<Buffer>) -> MutexGuard<'_, Buffer> {
@@ -334,7 +381,7 @@ impl Recording {
                 None
             }
         };
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::new());
         let thread = {
             let (driver, buffer, stop, config) = (
                 self.driver.clone(),
@@ -361,7 +408,7 @@ impl Recording {
         // First, so input reported from here on is dropped even before the watch is removed.
         lock(&self.buffer).recording = false;
         if let Some(r) = state.take() {
-            r.stop.store(true, Ordering::Relaxed);
+            r.stop.stop();
             if let Some(id) = r.watch {
                 let _ = self.driver.unwatch_input(id);
             }
@@ -685,7 +732,7 @@ impl Drop for Recording {
     }
 }
 
-fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config: &RecorderConfig) {
+fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &Stop, config: &RecorderConfig) {
     let own_pid = std::process::id();
     let mut last_frame: Option<Instant> = None;
     // The last poll that saw another app in front: input after it may already be on Tweakie.
@@ -698,7 +745,7 @@ fn run(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, stop: &AtomicBool, config:
     // The display the cursor was on at the last main capture; kept across ticks so sparse
     // thinning still prefers it when this tick did not capture the main display.
     let mut main_display: Option<u64> = None;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.is_stopped() {
         let started = Instant::now();
         let now = SystemTime::now();
 
@@ -996,12 +1043,9 @@ pub(crate) fn moved(driver: &dyn OsDriver, before: Option<&Front>) -> bool {
     }
 }
 
-/// Sleeps out the rest of the tick in short steps, so a stop is noticed quickly.
-fn sleep_rest(started: Instant, tick: Duration, stop: &AtomicBool) {
-    let step = Duration::from_millis(20).min(tick);
-    while started.elapsed() < tick && !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(step);
-    }
+/// Blocks out the rest of the tick; a stop wakes it at once instead of after another step.
+fn sleep_rest(started: Instant, tick: Duration, stop: &Stop) {
+    stop.wait_until(started + tick);
 }
 
 fn driver_issue(what: &str, error: &DriverError) -> Issue {
@@ -1041,5 +1085,47 @@ mod tests {
             !may_buffer(&b, started, revision),
             "an unknown pause state holds off"
         );
+    }
+
+    #[test]
+    fn a_tick_wait_ends_at_its_deadline() {
+        let stop = Stop::new();
+        let started = Instant::now();
+        sleep_rest(started, Duration::from_millis(30), &stop);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(30),
+            "the tick sleep ended early: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(1), "slept {elapsed:?}");
+        assert!(!stop.is_stopped());
+    }
+
+    #[test]
+    fn a_stop_wakes_a_waiting_tick_within_fifty_milliseconds() {
+        let stop = Arc::new(Stop::new());
+        let waiting = {
+            let stop = stop.clone();
+            // Far longer than the test can run, so only the stop can end it in time.
+            std::thread::spawn(move || stop.wait_until(Instant::now() + Duration::from_secs(30)))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        let stopped_at = Instant::now();
+        stop.stop();
+        waiting.join().unwrap();
+        assert!(
+            stopped_at.elapsed() < Duration::from_millis(50),
+            "stop took {:?}",
+            stopped_at.elapsed()
+        );
+    }
+
+    #[test]
+    fn waiting_after_a_stop_returns_at_once() {
+        let stop = Stop::new();
+        stop.stop();
+        let started = Instant::now();
+        stop.wait_until(started + Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }
