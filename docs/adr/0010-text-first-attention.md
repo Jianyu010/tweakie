@@ -58,7 +58,9 @@ Keep ADR-0003's buffer as a component, but change what it stores and what an ask
    ADR-0003's capture-level rule (#164): the driver consults `CapturePolicy` before any pixels are
    read, so an excluded target is never grabbed into memory and never reaches an encoder; a check
    after encoding would already have captured it. A look never trades a denied body for a
-   screenshot that would show the same window's pixels.
+   screenshot that would show the same window's pixels. The `MediaRef` points at an in-memory,
+   TTL-bounded item (`MediaLocation::Memory`), so the fallback image never lands in history or on
+   disk.
 4. **The clip carries events and spans; the tail becomes target-only during the gray release.**
    `AttentionClip` gains `spans`. `AttentionTail.frames` stays empty and the tail keeps
    `returned_to`, its events and its issues; the plan records the quality trade-off. If the S4-2
@@ -80,7 +82,9 @@ so it is never written to history or to a usage record; ADR-0009 records only `b
 **Consent is not unchanged, because the data type is not.** The onboarding and menu copy that
 enables the recorder must name document body text as well as pixels, and the menu-bar indicator
 and one-click pause must cover the ring. The implementation step that reads bodies ships that
-copy in the same PR; `text_ring = false` removes the read entirely.
+copy in the same PR; `text_ring = false` removes the read entirely, clears the ring and
+increments its generation, so spans captured before the switch and reads in flight cannot reach
+a later payload.
 
 ## Consequences
 
