@@ -1,5 +1,6 @@
 //! Probe IPC contract (RFC #198, issue #192): the strict message schema spoken over the
-//! loopback `TCP (protobuf + gRPC)` link between `AmbientRT` and the `sub-system: Probe`.
+//! loopback TCP link between `AmbientRT` and the `sub-system: Probe` — a 4-byte big-endian
+//! length followed by one JSON-encoded message (`server::read_frame` / `write_frame`).
 //! Field names are fixed here once so the two processes can never drift apart
 //! (e.g. `video_enabled: bool` vs `enabled_video: 1`).
 
@@ -36,6 +37,88 @@ pub enum ProbeMessage {
     Heartbeat(Heartbeat),
     FetchMedia(FetchMediaRequest),
     MediaChunk(MediaChunk),
+    /// A recorder state change, sent only when something happens (spec §6). Boxed to keep the
+    /// envelope small.
+    Presence(Box<PresenceSample>),
+    /// Freeze the sensors for one look. Carries the per-launch bearer and the policy the Probe
+    /// must apply before reading any pixel or body text.
+    Freeze(FreezeRequest),
+    /// The frozen look; metadata only (an [`ImagePart`] holds a `MediaRef`), bytes via
+    /// `FetchMedia`.
+    Frozen(Box<FreezeResponse>),
+}
+
+/// The focus and pause state at a recorder event (spec §6). About 200 bytes; never sent on a
+/// timer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresenceSample {
+    pub at: SystemTime,
+    /// Stable app id (bundle id / executable path); `None` for an excluded or unknown app.
+    pub app_id: Option<String>,
+    pub app_name: Option<String>,
+    pub window_title: Option<String>,
+    /// Milliseconds since the last keyboard or mouse input.
+    pub idle_ms: u64,
+    /// Secure Input, lock or the user's pause.
+    pub paused: bool,
+}
+
+/// The wire form of the driver's default-deny capture policy (ADR-0003 #177, ADR-0010): only
+/// the named stable ids may be captured; an empty list denies everything, Tweakie always.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturePolicySnapshot {
+    /// Stable ids (bundle ids / executable paths) allowed to appear.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// The caller's policy revision. The Probe refuses a freeze built on a stale revision.
+    #[serde(default)]
+    pub revision: u64,
+    /// Honour Secure Input, lock and the user's pause. Default true.
+    #[serde(default = "default_true")]
+    pub respect_pause: bool,
+}
+
+impl Default for CapturePolicySnapshot {
+    fn default() -> Self {
+        Self {
+            allow: Vec::new(),
+            revision: 0,
+            respect_pause: true,
+        }
+    }
+}
+
+/// One freeze. Only the sensors are frozen here; the body read runs beside it (spec §3.0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FreezeRequest {
+    pub request_id: RequestId,
+    /// The per-launch bearer; never logged. Empty means the caller sent no token.
+    #[serde(default)]
+    pub token: String,
+    /// Serde-defaulted so a frame that omits it still reaches the guard and is refused with an
+    /// issue, instead of failing to parse and closing the connection. The default grants no app.
+    #[serde(default)]
+    pub policy: CapturePolicySnapshot,
+}
+
+/// The frozen look and why parts of it are missing. `screen` is present when a fallback image
+/// was taken, so the caller can map the payload's fractional cursor without fetching bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FreezeResponse {
+    pub request_id: RequestId,
+    pub payload: crate::ContextPayload,
+    #[serde(default)]
+    pub screen: Option<ScreenMeta>,
+    #[serde(default)]
+    pub issues: Vec<Issue>,
+}
+
+/// Geometry of the display the fallback image was taken from, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScreenMeta {
+    pub display: u64,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// A request for one byte range of an ephemeral media item the Probe holds. The server clamps
@@ -104,6 +187,11 @@ pub struct Capabilities {
     /// The largest raw chunk a `MediaChunk` may carry, zero when `media_fetch` is off.
     #[serde(default)]
     pub max_media_chunk_bytes: u32,
+    /// Whether this Probe accepts `Freeze`. Serde-defaulted off, so a client that has not seen
+    /// the flag — including one talking to a Probe older than the message — never sends one and
+    /// never meets the frame parser's unknown-type close.
+    #[serde(default)]
+    pub freeze: bool,
     pub issues: Vec<Issue>,
 }
 
@@ -302,6 +390,7 @@ mod tests {
                 max_screenshot_age_mins: 10,
                 media_fetch: true,
                 max_media_chunk_bytes: 4 * 1024 * 1024,
+                freeze: true,
                 issues: vec![],
             }),
             ProbeMessage::FetchMedia(FetchMediaRequest {
@@ -349,6 +438,33 @@ mod tests {
                 sent_at: SystemTime::UNIX_EPOCH,
                 lease_secs: 5,
             }),
+            ProbeMessage::Presence(Box::new(PresenceSample {
+                at: SystemTime::UNIX_EPOCH,
+                app_id: Some("msedge".into()),
+                app_name: Some("Edge".into()),
+                window_title: Some("Example".into()),
+                idle_ms: 1_500,
+                paused: false,
+            })),
+            ProbeMessage::Freeze(FreezeRequest {
+                request_id: "r".into(),
+                token: "secret".into(),
+                policy: CapturePolicySnapshot {
+                    allow: vec!["msedge".into()],
+                    revision: 7,
+                    respect_pause: true,
+                },
+            }),
+            ProbeMessage::Frozen(Box::new(FreezeResponse {
+                request_id: "r".into(),
+                payload: crate::ContextPayload::default(),
+                screen: Some(ScreenMeta {
+                    display: 3,
+                    width: 1_512,
+                    height: 982,
+                }),
+                issues: vec![],
+            })),
         ];
         for message in messages {
             let json = serde_json::to_string(&message).unwrap();
@@ -381,12 +497,13 @@ mod tests {
     }
 
     #[test]
-    fn an_older_capabilities_payload_defaults_media_fetch_off() {
+    fn an_older_capabilities_payload_defaults_media_fetch_and_freeze_off() {
         let json = r#"{"request_id":"r","protocol_version":1,"captures":[],
             "max_video_duration_secs":60,"max_screenshot_age_mins":10,"issues":[]}"#;
         let capabilities: Capabilities = serde_json::from_str(json).unwrap();
         assert!(!capabilities.media_fetch);
         assert_eq!(capabilities.max_media_chunk_bytes, 0);
+        assert!(!capabilities.freeze);
     }
 
     #[test]
@@ -404,6 +521,50 @@ mod tests {
         assert!(json.contains(r#""bytes":"AP8Q""#), "{json}");
         let back: MediaChunk = serde_json::from_str(&json).unwrap();
         assert_eq!(back, chunk);
+    }
+
+    #[test]
+    fn freeze_wire_names_and_defaults_are_fixed() {
+        let request = ProbeMessage::Freeze(FreezeRequest {
+            request_id: "r".into(),
+            token: "secret".into(),
+            policy: CapturePolicySnapshot {
+                allow: vec!["msedge".into()],
+                revision: 7,
+                respect_pause: true,
+            },
+        });
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""type":"freeze""#), "{json}");
+        for field in [
+            "request_id",
+            "token",
+            "policy",
+            "allow",
+            "revision",
+            "respect_pause",
+        ] {
+            assert!(
+                json.contains(&format!("\"{field}\"")),
+                "missing {field} in {json}"
+            );
+        }
+
+        // A frame that omits the token and the whole policy still parses: it sends no credential
+        // and grants no app, so the daemon's guard refuses it instead of the parser dropping the
+        // connection. The pause flag stays on.
+        let lenient: FreezeRequest = serde_json::from_str(r#"{"request_id":"r"}"#).unwrap();
+        assert!(lenient.token.is_empty());
+        assert_eq!(lenient.policy, CapturePolicySnapshot::default());
+        assert!(lenient.policy.allow.is_empty());
+        assert_eq!(lenient.policy.revision, 0);
+        assert!(lenient.policy.respect_pause);
+        // A partial policy object keeps the same defaults per field.
+        let partial: FreezeRequest =
+            serde_json::from_str(r#"{"request_id":"r","policy":{"allow":["msedge"]}}"#).unwrap();
+        assert_eq!(partial.policy.allow, ["msedge"]);
+        assert_eq!(partial.policy.revision, 0);
+        assert!(partial.policy.respect_pause);
     }
 
     #[test]

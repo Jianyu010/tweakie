@@ -408,6 +408,7 @@ impl ProbeService for DaemonService {
             // The daemon's transport advertises fetch once a launch token is configured.
             media_fetch: false,
             max_media_chunk_bytes: 0,
+            freeze: false,
             issues: vec![],
         }
     }
