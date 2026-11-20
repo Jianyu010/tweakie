@@ -1583,6 +1583,7 @@ mod tests {
                 &context("https://example.test/article"),
                 Budget::default(),
                 &Cancel::default(),
+                None,
             )
             .expect("evidence");
         assert_eq!(evidence.provenance.tool, WEBPAGE_TOOL);

@@ -1926,7 +1926,13 @@ mod tests {
         let context = context_for(&pdf.path);
         let registry = crate::readers::registry::ReaderRegistry::new(vec![Arc::new(reader)]);
         let evidence = registry
-            .invoke(PDF_TOOL, &context, Budget::default(), &Cancel::default())
+            .invoke(
+                PDF_TOOL,
+                &context,
+                Budget::default(),
+                &Cancel::default(),
+                None,
+            )
             .expect("evidence");
         assert_eq!(evidence.provenance.tool, PDF_TOOL);
         assert_eq!(evidence.trust, contracts::Trust::Untrusted);
