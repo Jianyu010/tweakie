@@ -28,6 +28,8 @@ use crate::ports::{ToolFailure, ToolOutcome, ToolRegistryPort};
 pub struct ReaderExtraction {
     pub evidence: Vec<Evidence>,
     pub issues: Vec<Issue>,
+    /// Cost and actions readers spent on work that failed. Kept evidence carries its own cost.
+    pub spent: Budget,
 }
 
 impl ReaderExtraction {
@@ -104,6 +106,7 @@ pub fn capture_readers_from(
         return ReaderExtraction {
             evidence: Vec::new(),
             issues,
+            spent: Budget::default(),
         };
     }
     let budget = match budget_for(request, started, SystemTime::now()) {
@@ -113,6 +116,7 @@ pub fn capture_readers_from(
             return ReaderExtraction {
                 evidence: Vec::new(),
                 issues,
+                spent: Budget::default(),
             };
         }
     };
@@ -129,6 +133,7 @@ pub fn capture_readers_from(
     ReaderExtraction {
         evidence: captured.evidence,
         issues,
+        spent: captured.spent,
     }
 }
 
@@ -212,11 +217,14 @@ pub struct ReaderToolPort {
 }
 
 impl ReaderToolPort {
+    /// The high-cost readers stay off until [`Self::with_limits`] passes the capture's admission
+    /// verdict: a port built without one must not run the video and audio readers, matching the
+    /// default-deny lease the capture path uses.
     pub fn new(registry: Arc<ReaderRegistry>, context: ReaderContext) -> Self {
         Self {
             registry,
             context,
-            allow_high_cost: true,
+            allow_high_cost: false,
             chars: None,
         }
     }
@@ -267,6 +275,9 @@ impl ToolRegistryPort for ReaderToolPort {
             evidence: captured.evidence,
             // A reader that failed is one item's absence, not a failed step.
             issues: captured.issues,
+            // What failed readers spent still counts against the hunt, as a failed step's own
+            // spend does (`ToolFailure::spent`).
+            spent: captured.spent,
         })
     }
 }

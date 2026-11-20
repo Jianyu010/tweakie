@@ -142,6 +142,10 @@ pub trait ModelPort: Send + Sync {
 pub struct ToolOutcome {
     pub evidence: Vec<Evidence>,
     pub issues: Vec<Issue>,
+    /// Cost and actions spent on work that produced only a note: a composite rung's reader
+    /// that did its work and then failed. Kept items carry their own cost; the walk charges
+    /// both, so a rung cannot spend the hunt's budget without the walk noticing.
+    pub spent: Budget,
 }
 
 impl ToolOutcome {
@@ -150,6 +154,7 @@ impl ToolOutcome {
         Self {
             evidence: vec![evidence],
             issues: Vec::new(),
+            spent: Budget::default(),
         }
     }
 }

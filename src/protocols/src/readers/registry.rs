@@ -66,6 +66,17 @@ impl From<Issue> for ReaderFailure {
     }
 }
 
+/// Add what one failed reader spent to the capture's running total. An unreported axis adds
+/// nothing; a total that would overflow its type saturates rather than wraps.
+fn add_spent(total: &mut Budget, spent: &Budget) {
+    if let Some(cost) = spent.cost_micro_usd {
+        total.cost_micro_usd = Some(total.cost_micro_usd.unwrap_or(0).saturating_add(cost));
+    }
+    if let Some(actions) = spent.actions {
+        total.actions = Some(total.actions.unwrap_or(0).saturating_add(actions));
+    }
+}
+
 /// Call reader-supplied code behind a panic boundary. A reader is third-party code, so a panic
 /// in any of its trait calls is one `Failed` note naming the reader, never a failed capture; the
 /// daemon's outer catch stays as the last resort for the daemon's own code.
@@ -119,6 +130,10 @@ pub struct ReaderCatalogEntry {
 pub struct ReaderCapture {
     pub evidence: Vec<Evidence>,
     pub issues: Vec<Issue>,
+    /// Cost and actions failed readers spent before they failed. A kept item carries its own
+    /// cost; this is the work that produced only a note, so a caller tracking the hunt's budget
+    /// can charge it too.
+    pub spent: Budget,
 }
 
 /// The one registry every Probe capture consults. Readers are independent siblings; only this
@@ -461,6 +476,7 @@ impl ReaderRegistry {
                             deadline.is_some_and(|deadline| Instant::now() >= deadline);
                         let stop = cancel.is_cancelled()
                             || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
+                        add_spent(&mut out.spent, &failure.spent);
                         out.issues.push(failure.issue);
                         if stop {
                             break;
