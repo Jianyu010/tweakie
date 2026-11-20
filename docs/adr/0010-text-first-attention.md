@@ -33,26 +33,52 @@ Keep ADR-0003's buffer as a component, but change what it stores and what an ask
    reads the foreground document's body on a stable switch and appends a bounded span (default
    400 chars, 6 spans) to an in-memory ring. The ring is memory only and clears on capture pause,
    allowlist change, policy revision, session switch/exit and process exit.
+
+   **Only an allowed, non-private, non-Tweakie target contributes a span.** A private browser
+   window and Tweakie's own windows contribute at most the bare focus event, exactly as in
+   ADR-0003; the ring never receives their body, title, URL or selection. The CapturePolicy
+   check happens before the read, not after it.
+
+   **A clear also invalidates reads already in flight.** The ring carries a generation counter:
+   each of the five clears increments it; a read records the generation when it starts and appends
+   its span only if the generation is still the same. A read that finishes after a pause,
+   revocation, policy revision or session switch is dropped, so text from the old policy cannot
+   re-enter the fresh ring. This mirrors ADR-0003's rule that a policy revision discards in-flight
+   captures.
 3. **Frames become fallback, not the track.** An ask carries at most one image: a current-screen
    screenshot (or cursor crop) when the body is below `text-floor` (default 200 chars), the
    reader produced nothing, the app is on the `AppClass::Visual` list, or the user asked about a
    visual referent. `ImagePart` carries a `MediaRef`, never inline bytes.
-4. **The clip carries events and spans.** `AttentionClip` gains `spans`; `AttentionTail.frames`
-   stays empty during the gray release and is removed, with a `PROTOCOL_VERSION` bump, once the
-   frame track is deleted (plan S5-6).
-5. **The four ADR-0003 motives still hold.** Events identify the last click and one of several
-   windows more precisely than a frame; movement between displays, windows or pages is a
-   timeline; "scrolled to a figure" is covered by the fallback screenshot and, if the S4 gate
-   fails, by an intermediate state of at most four stable keyframes before any deletion.
+4. **The clip carries events and spans; the tail becomes target-only during the gray release.**
+   `AttentionClip` gains `spans`. `AttentionTail.frames` stays empty and the tail keeps
+   `returned_to`, its events and its issues; the plan records the quality trade-off. If the S4-2
+   tail scenario needs visual evidence, a tail span or the keyframe branch lands before S5-6
+   rather than restoring the dense frame tiers.
 
-Privacy is unchanged from ADR-0003: memory only, no frame or body text in history, default-deny
-app access, and the same pauses and tails. Body text is more sensitive than pixels, so it is
-never written to history or to a usage record; ADR-0009 records only `body_chars`.
+5. **The four ADR-0003 motives still hold, with one honest exception.** Events identify the last
+   click and one of several windows more precisely than a frame; movement between displays,
+   windows or pages is a timeline; selected-then-deselected text is a selection event; a paused
+   video is covered by its position/timecode and, when the app is on `AppClass::Visual`, by the
+   fallback image. **"Just scrolled past a figure" is not covered by the current-screen
+   fallback** (the figure is no longer on screen). That case is the S4-2 gate scenario; if it
+   fails, the intermediate state of at most four stable keyframes lands before any deletion.
+
+Storage and clearing are unchanged from ADR-0003: memory only, no frame or body text in history,
+default-deny app access, and the same pauses and tails. Body text is more sensitive than pixels,
+so it is never written to history or to a usage record; ADR-0009 records only `body_chars`.
+
+**Consent is not unchanged, because the data type is not.** The onboarding and menu copy that
+enables the recorder must name document body text as well as pixels, and the menu-bar indicator
+and one-click pause must cover the ring. The implementation step that reads bodies ships that
+copy in the same PR; `text_ring = false` removes the read entirely.
 
 ## Consequences
 
-- After the default flip (plan S5-4), frame encoding and the dense-tier budget disappear; idle
-  busy wakeups go from about 67/s to 0, and an ask's images drop from four to 0–1.
+- After the default flip (plan S5-4), frame encoding and the dense-tier budget disappear, and an
+  ask's images drop from four to 0–1. The metric is **busy wakeups 0**: the 60 ms companion loop
+  and the 20 ms recorder stepping are event-driven (S2). Planned wakes remain — the recorder tick
+  (about 4/s before frame deletion, ≤1.5/s after) and the privacy probe at ≤1/s (spec §2.7②/§7);
+  removing frame encoding does not remove the pause, focus or tail polling.
 - Quality now depends on reader coverage. The S4 gate must show C (text plus fallback image) at
   ≥95% of B (screenshot-only) and at ≤50% of B's tokens before the frame track is gated. Apps
   that fail go on `AppClass::Visual` and keep the image.
@@ -60,8 +86,8 @@ never written to history or to a usage record; ADR-0009 records only `body_chars
   the keyframe branch (at most four stable keyframes) lands first; deletion waits for two
   consecutive releases that meet the metrics (plan S5-5/S5-6).
 - ADR-0003 remains in force for everything not superseded here: the rolling buffer, tails,
-  privacy and default-deny clauses. This ADR is the third amendment to ADR-0003 and appears as
-  `amended by 0010` there.
+  privacy and default-deny clauses. This ADR is the third amendment to ADR-0003; ADR-0003 records
+  it as a proposed amendment that takes effect on this ADR's acceptance.
 
 ## References
 

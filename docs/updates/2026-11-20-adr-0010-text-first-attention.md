@@ -4,6 +4,7 @@
   most one fallback image instead of a frame set. The four ADR-0003 motives are covered by
   events plus body text, with the screenshot fallback and, if the gate fails, an intermediate
   state of at most four stable keyframes. The ADR is `Proposed`; ADR-0003 stays in force for
-  everything not superseded and is marked `amended by 0010`. See
+  everything not superseded and records a proposed amendment by 0010, effective on acceptance.
+  See
   [the spec](../specs/2026-11-18-context-supply.md) and
   [ADR-0010](../adr/0010-text-first-attention.md).

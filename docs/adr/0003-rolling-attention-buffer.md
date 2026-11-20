@@ -1,19 +1,22 @@
 # ADR-0003: A rolling, in-memory attention buffer
 
 - Status: Accepted (2026-10-22, #79); amended 2026-10-29 (#164: an excluded app is masked, not
-  a pause), 2026-10-30 (#177: default-deny app access) and 2026-11-20 by
-  [ADR-0010](0010-text-first-attention.md) (text-first payload)
+  a pause) and 2026-10-30 (#177: default-deny app access); amendment proposed 2026-11-20 by
+  [ADR-0010](0010-text-first-attention.md) (text-first payload; effective on its acceptance)
 - Date: 2026-10-22 (revised 2026-10-22, #79: tiers, cursor crops, the tail after submit; revised
   2026-10-29, #164: capture-level exclusion; revised 2026-10-30, #177: explicit allowances;
-  revised 2026-11-20, #297: a text-first payload replaces the dense/sparse frame tiers)
+  proposed 2026-11-20, #297, effective when ADR-0010 is accepted: a text-first payload replaces
+  the dense/sparse frame tiers)
 - Supersedes: AGENTS.md §4 invariant 6 ("Capture on demand, before any Tweakie UI
   appears")
 - Spec: `docs/specs/2026-10-22-layered-architecture.md` (issue #50)
 
-> **Amendment 2026-11-20 (ADR-0010).** The rolling, in-memory buffer, its tails and its privacy
-> rules below remain in force. What changes is the evidence: an event track plus an in-memory
-> text-span ring replace the dense and sparse frame tiers, and a frame is carried only as
-> fallback. Read the frame-tier rules below together with ADR-0010.
+> **Proposed amendment 2026-11-20 (ADR-0010, not yet accepted).** Until ADR-0010 is accepted,
+> everything below remains in force as written. On acceptance, the rolling, in-memory buffer, its
+> tails and its privacy rules stay in force, but the evidence changes: an event track plus an
+> in-memory text-span ring replace the dense and sparse frame tiers, a frame is carried only as
+> fallback, and the consent copy below also names document body text, not only pixels. Read the
+> frame-tier rules below together with ADR-0010.
 
 ## Context
 
