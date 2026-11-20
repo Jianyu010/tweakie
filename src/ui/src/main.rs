@@ -35,8 +35,8 @@ use tauri::{
 use crate::companion::{
     AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE, ChatboxSide,
     CompanionCoordinator, CompanionStep, HIGHLIGHT, TeleportAction, TeleportDecision, TeleportGate,
-    follow_chatbox_side, is_cursor_over_avatar_body, normalize_to_screen_rect,
-    place_chatbox_near_avatar, place_chatbox_on_side,
+    follow_chatbox_side, is_cursor_near_avatar, is_cursor_over_avatar_body,
+    normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
 use crate::settings::Settings;
 use serde::Serialize;
@@ -751,33 +751,40 @@ fn pointer_over_attends(inside: bool, moved: bool, was_attending: bool) -> bool 
 /// Whether the pointer is over the open chatbox at its current position. The card is not a focus
 /// target for this signal: hovering it still counts as attention, and the caller treats it as
 /// mechanical only.
+/// The open chatbox's logical rect, or `None` when it is closed or cannot be placed. The same
+/// placement the window uses, so hit-testing and proximity agree with what is drawn.
+fn chatbox_rect(
+    state: &App,
+    monitors: &[MonitorInfo],
+    cursor_monitor: Option<MonitorInfo>,
+) -> Option<ScreenRect> {
+    let side = (*lock(&state.chatbox_side))?;
+    let avatar = *lock(&state.displayed_avatar);
+    // Mirror `place_chatbox`: a cached monitor from a display that was unplugged or rescaled is
+    // ignored and the card moves to the first connected display, so the hit test must use the
+    // same fallback or hovering the visible card would stop counting as attendance.
+    let monitor = monitor_holding(monitors, *lock(&state.displayed_monitor), avatar)
+        .or_else(|| monitors.first().copied())?;
+    // Mixed-DPI logical rects can overlap, so a bare point test could hit the card's logical rect
+    // while the pointer is physically on another display. The cursor's own monitor must match.
+    if let Some(cursor_monitor) = cursor_monitor
+        && !same_physical_monitor(&cursor_monitor, &monitor)
+    {
+        return None;
+    }
+    let size = *lock(&state.chatbox_size);
+    Some(place_chatbox_on_side(avatar, size, monitor.work_rect, side))
+}
+
 fn chatbox_contains(
     state: &App,
     monitors: &[MonitorInfo],
     cursor_monitor: Option<MonitorInfo>,
     point: (f64, f64),
 ) -> bool {
-    let Some(side) = *lock(&state.chatbox_side) else {
+    let Some(rect) = chatbox_rect(state, monitors, cursor_monitor) else {
         return false;
     };
-    let avatar = *lock(&state.displayed_avatar);
-    // Mirror `place_chatbox`: a cached monitor from a display that was unplugged or rescaled is
-    // ignored and the card moves to the first connected display, so the hit test must use the
-    // same fallback or hovering the visible card would stop counting as attendance.
-    let Some(monitor) = monitor_holding(monitors, *lock(&state.displayed_monitor), avatar)
-        .or_else(|| monitors.first().copied())
-    else {
-        return false;
-    };
-    // Mixed-DPI logical rects can overlap, so a bare point test could hit the card's logical rect
-    // while the pointer is physically on another display. The cursor's own monitor must match.
-    if let Some(cursor_monitor) = cursor_monitor
-        && !same_physical_monitor(&cursor_monitor, &monitor)
-    {
-        return false;
-    }
-    let size = *lock(&state.chatbox_size);
-    let rect = place_chatbox_on_side(avatar, size, monitor.work_rect, side);
     point.0 >= rect.x
         && point.0 < rect.x + rect.width
         && point.1 >= rect.y
@@ -1410,6 +1417,114 @@ fn should_emit_avatar_view(prev: Option<&AvatarView>, next: &AvatarView) -> bool
         || prev.speed.abs_diff(next.speed) >= 35
 }
 
+/// The companion loop's stationary cadence while the pointer is near the cat: hit-testing for
+/// click-through must respond as the cursor approaches the transparent window.
+const COMPANION_NEAR_MS: u64 = 60;
+/// The stationary cadence while the pointer is far from the cat. The old loop ran every 60 ms
+/// everywhere (16.7 wakes/s); a far pointer only needs the slow tier, which keeps its neighbours
+/// (teleport windows, panel placement) checked twice a second. Only used when a pointer-motion
+/// watch can wake the loop early.
+const COMPANION_FAR_MS: u64 = 500;
+/// How close, in logical pixels, the pointer must be to the cat window to keep the fast tier.
+const COMPANION_NEAR_DISTANCE: f64 = 200.0;
+
+/// Wakes the companion loop when the pointer moves. The far tier's long sleep decides where to
+/// sleep from the previous sample, so without a wake a fast approach could cross the ring inside
+/// one sleep and click on a window still set to click through. The driver coalesces wakes to one
+/// per 50 ms; a driver that cannot watch motion leaves the tier timer as the only wake.
+struct PointerWake {
+    thread: std::sync::Mutex<Option<std::thread::Thread>>,
+    /// How many wakes the watch has delivered. A far sample that sees the pointer move without
+    /// this growing is how the loop learns the watch stopped delivering.
+    wakes: std::sync::atomic::AtomicU64,
+}
+
+impl PointerWake {
+    fn new() -> Self {
+        Self {
+            thread: std::sync::Mutex::new(None),
+            wakes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Called once by the loop thread, before the watch starts delivering.
+    fn attach(&self) {
+        *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current());
+    }
+
+    fn wake(&self) {
+        self.wakes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            thread.unpark();
+        }
+    }
+
+    fn delivered(&self) -> u64 {
+        self.wakes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// How many consecutive far samples may disagree before the watch is judged dead. One is not
+/// enough: a sample taken exactly as the park expires can race the wake it was waiting for, and a
+/// display rescale can move the logical cursor without the pointer moving. Two sleeps in a row
+/// with movement and no wake is no race.
+const MOTION_DEAD_MISSES: u8 = 2;
+
+/// Whether the motion watch is still delivering. The far tier is only safe while a wake can cut
+/// its sleep short; if the watch stops (permission revoked, hook removed, driver torn down) the
+/// loop must return to the fast tier for good, because the far sleep would again be the only
+/// sampler between the pointer and the cat.
+struct MotionLiveness {
+    /// The previous far sample and the wake count it saw.
+    last_far: Option<((f64, f64), u64)>,
+    /// Consecutive far samples that showed movement with no wake.
+    misses: u8,
+    alive: bool,
+}
+
+impl MotionLiveness {
+    fn new(alive: bool) -> Self {
+        Self {
+            last_far: None,
+            misses: 0,
+            alive,
+        }
+    }
+
+    /// Feed one cursor sample. A far pointer that moved since the previous far sample without a
+    /// wake in between means no wake arrived during a whole far sleep; after two of those in a
+    /// row the watch is dead.
+    fn observe(&mut self, cursor: (f64, f64), near: bool, wakes: u64) {
+        if near || !self.alive {
+            self.last_far = None;
+            self.misses = 0;
+            return;
+        }
+        if let Some((previous, previous_wakes)) = self.last_far
+            && wakes == previous_wakes
+            && cursor != previous
+        {
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= MOTION_DEAD_MISSES {
+                self.alive = false;
+            }
+        } else {
+            self.misses = 0;
+        }
+        self.last_far = Some((cursor, wakes));
+    }
+
+    fn alive(&self) -> bool {
+        self.alive
+    }
+}
+
 fn start_companion_loop(app: AppHandle) {
     // Wire OS click and scroll events into AttentionWorkingSet for click-heat & hover-scroll
     // attention scoring, plus subtle cat reactions.
@@ -1496,6 +1611,25 @@ fn start_companion_loop(app: AppHandle) {
         // used if the monitor list changes while the cat is mid-poof.
         let mut teleport_gate = TeleportGate::default();
         let mut teleport_target_monitor: Option<MonitorInfo> = None;
+        // Whether the last sample saw the pointer within the ring around the cat. The tier
+        // decision for this iteration uses the previous sample, which is the point of the two
+        // tiers: a far pointer is sampled rarely, and only once it is near does the loop speed up.
+        // Start fast so the first placement is not delayed by the slow tier.
+        let mut pointer_near = true;
+        // The far tier's sleep is cut short by pointer movement, so a fast approach cannot cross
+        // the ring unseen. Without a motion watch the tier timer is the only wake, as before.
+        let wake = Arc::new(PointerWake::new());
+        wake.attach();
+        let motion_watch = app.state::<App>().driver.watch_motion({
+            let wake = wake.clone();
+            Arc::new(move || wake.wake())
+        });
+        // The slow tier is only safe when something can cut its sleep short. A driver without a
+        // motion watch keeps the old 60 ms cadence rather than risk a fast approach crossing the
+        // ring unseen, and a watch that stops delivering is detected and falls back the same way.
+        // The watch is unregistered when the process ends.
+        let mut liveness = MotionLiveness::new(motion_watch.is_ok());
+        let _motion_watch = motion_watch;
 
         loop {
             let gliding = motion.is_gliding();
@@ -1503,11 +1637,17 @@ fn start_companion_loop(app: AppHandle) {
                 let state = app.state::<App>();
                 lock(&state.companion).is_teleporting()
             };
-            // Poll at 60fps while gliding or teleporting and ~16Hz (60ms) when stationary so
-            // transparent-pixel click-through hit-testing responds immediately as the cursor
-            // approaches the cat.
-            let sleep_ms = if gliding || teleporting { 16 } else { 60 };
-            std::thread::sleep(Duration::from_millis(sleep_ms));
+            // 60fps while gliding or teleporting; 16Hz while the stationary pointer is near the
+            // cat so transparent-pixel click-through hit-testing responds as it approaches; 2Hz
+            // while it is far away. A moving pointer wakes the park early in every tier.
+            let sleep_ms = if gliding || teleporting {
+                16
+            } else if pointer_near || !liveness.alive() {
+                COMPANION_NEAR_MS
+            } else {
+                COMPANION_FAR_MS
+            };
+            std::thread::park_timeout(Duration::from_millis(sleep_ms));
 
             let now = now_ms();
             let dt_ms = now.saturating_sub(last_frame_ms).clamp(8, 60);
@@ -1529,6 +1669,35 @@ fn start_companion_loop(app: AppHandle) {
             let cursor_monitor = cursor_info
                 .and_then(|(_, idx, _)| idx)
                 .and_then(|i| monitors.get(i).copied());
+            // A failed cursor read is unknown, not far: one missing sample must not slow the loop
+            // down for another interval after readings recover.
+            pointer_near = match cursor_logical {
+                None => true,
+                Some(cursor) => {
+                    // Mixed-DPI logical spaces overlap, so only a pointer on the cat's own
+                    // display can be near it; an unknown monitor on either side is not a reason
+                    // to declare the pointer far.
+                    let same_display = match (*lock(&state.displayed_monitor), cursor_monitor) {
+                        (Some(avatar), Some(cursor)) => same_physical_monitor(&avatar, &cursor),
+                        _ => true,
+                    };
+                    same_display
+                        && (is_cursor_near_avatar(
+                            cursor,
+                            current_avatar_rect,
+                            COMPANION_NEAR_DISTANCE,
+                        ) || (chatbox_open
+                            && chatbox_rect(&state, &monitors, cursor_monitor).is_some_and(
+                                |rect| is_cursor_near_avatar(cursor, rect, COMPANION_NEAR_DISTANCE),
+                            )))
+                }
+            };
+            // A far pointer is sampled twice a second; if it moved between two far samples
+            // without the watch delivering a wake, the watch is gone and the far tier is no
+            // longer safe, so the loop keeps the fast cadence from then on.
+            if let Some(cursor) = cursor_logical {
+                liveness.observe(cursor, pointer_near, wake.delivered());
+            }
             // The teleport state machine runs on the frame loop, not the slower geometry poll:
             // the departure/arrival windows are short, and the window moves exactly once at Swap.
             // Bind the action before matching: a temporary guard in a `match` scrutinee would
@@ -2363,6 +2532,85 @@ mod tests {
             phys_rect: phys,
             scale,
         }
+    }
+
+    #[test]
+    fn a_pointer_wake_cuts_the_loop_park_short() {
+        let wake = Arc::new(PointerWake::new());
+        wake.attach();
+        let waker = {
+            let wake = wake.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                wake.wake();
+            })
+        };
+        let started = std::time::Instant::now();
+        std::thread::park_timeout(Duration::from_secs(30));
+        let slept = started.elapsed();
+        waker.join().unwrap();
+        assert!(slept < Duration::from_secs(5), "park slept {slept:?}");
+    }
+
+    #[test]
+    fn pointer_wake_counts_deliveries() {
+        let wake = PointerWake::new();
+        assert_eq!(wake.delivered(), 0);
+        wake.wake();
+        wake.wake();
+        assert_eq!(wake.delivered(), 2);
+    }
+
+    #[test]
+    fn one_far_sample_without_a_wake_is_not_proof_of_a_dead_watch() {
+        // A sample racing the wake it waited for, or a display rescale, moves the logical
+        // cursor once; a single disagreement must not discard the far tier for good.
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        liveness.observe((40.0, 10.0), false, 0);
+        assert!(liveness.alive());
+    }
+
+    #[test]
+    fn two_far_samples_that_moved_without_a_wake_prove_the_watch_dead() {
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        // No wake and no movement: inconclusive, so still alive.
+        liveness.observe((10.0, 10.0), false, 0);
+        assert!(liveness.alive());
+        // Two consecutive far sleeps with movement and no wake: the watch is gone.
+        liveness.observe((40.0, 10.0), false, 0);
+        liveness.observe((70.0, 10.0), false, 0);
+        assert!(!liveness.alive());
+    }
+
+    #[test]
+    fn a_wake_between_far_samples_keeps_the_watch_alive() {
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        liveness.observe((40.0, 10.0), false, 3);
+        assert!(liveness.alive());
+    }
+
+    #[test]
+    fn a_near_sample_restarts_the_far_baseline() {
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        // The pair on either side of a near sample must not be compared.
+        liveness.observe((40.0, 10.0), true, 0);
+        liveness.observe((70.0, 10.0), false, 0);
+        assert!(
+            liveness.alive(),
+            "a near sample must reset the far baseline"
+        );
+    }
+
+    #[test]
+    fn a_missing_motion_watch_never_reaches_the_far_tier() {
+        let mut liveness = MotionLiveness::new(false);
+        liveness.observe((10.0, 10.0), false, 0);
+        liveness.observe((10.0, 10.0), false, 0);
+        assert!(!liveness.alive());
     }
 
     #[test]
