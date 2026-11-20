@@ -225,8 +225,17 @@ fn run_tap(tx: SyncSender<Raw>, ready: Sender<std::result::Result<(), DriverErro
     .iter()
     .fold(0, |m, t| m | (1u64 << t.0));
     // The motion tap subscribes to nothing else, so while recording is off it observes no click
-    // or scroll, only the pointer movement the companion loop needs.
-    let motion_mask: CGEventMask = 1u64 << CGEventType::MouseMoved.0;
+    // or scroll, only the pointer movement the companion loop needs. A drag is movement too:
+    // macOS reports it as `*MouseDragged`, never as `MouseMoved`, so a missed drag would leave
+    // the loop with no wake while the pointer is being moved.
+    let motion_mask: CGEventMask = [
+        CGEventType::MouseMoved,
+        CGEventType::LeftMouseDragged,
+        CGEventType::RightMouseDragged,
+        CGEventType::OtherMouseDragged,
+    ]
+    .iter()
+    .fold(0, |m, t| m | (1u64 << t.0));
     // Both states live as long as the taps: this thread never returns while the run loop runs.
     let input_state = Box::into_raw(Box::new(TapState {
         tx: Some(tx),
@@ -335,9 +344,14 @@ unsafe extern "C-unwind" fn callback(
                 CGEvent::tap_enable(port, true);
             }
         }
-        CGEventType::MouseMoved => {
+        CGEventType::MouseMoved
+        | CGEventType::LeftMouseDragged
+        | CGEventType::RightMouseDragged
+        | CGEventType::OtherMouseDragged => {
             // Moved events arrive at display rate; one wake per interval is enough, and the
-            // listeners only unpark a thread. Collect before calling so no lock is held then.
+            // listeners only unpark a thread. A drag is the same wake, and it never reaches the
+            // input tap: the input mask does not carry it. Collect before calling so no lock is
+            // held then.
             let due = {
                 let mut last = LAST_MOTION.lock().unwrap_or_else(|e| e.into_inner());
                 match *last {

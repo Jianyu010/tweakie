@@ -1470,6 +1470,12 @@ impl PointerWake {
     }
 }
 
+/// How many consecutive far samples may disagree before the watch is judged dead. One is not
+/// enough: a sample taken exactly as the park expires can race the wake it was waiting for, and a
+/// display rescale can move the logical cursor without the pointer moving. Two sleeps in a row
+/// with movement and no wake is no race.
+const MOTION_DEAD_MISSES: u8 = 2;
+
 /// Whether the motion watch is still delivering. The far tier is only safe while a wake can cut
 /// its sleep short; if the watch stops (permission revoked, hook removed, driver torn down) the
 /// loop must return to the fast tier for good, because the far sleep would again be the only
@@ -1477,6 +1483,8 @@ impl PointerWake {
 struct MotionLiveness {
     /// The previous far sample and the wake count it saw.
     last_far: Option<((f64, f64), u64)>,
+    /// Consecutive far samples that showed movement with no wake.
+    misses: u8,
     alive: bool,
 }
 
@@ -1484,22 +1492,30 @@ impl MotionLiveness {
     fn new(alive: bool) -> Self {
         Self {
             last_far: None,
+            misses: 0,
             alive,
         }
     }
 
     /// Feed one cursor sample. A far pointer that moved since the previous far sample without a
-    /// wake in between means no wake arrived during a whole far sleep, so the watch is dead.
+    /// wake in between means no wake arrived during a whole far sleep; after two of those in a
+    /// row the watch is dead.
     fn observe(&mut self, cursor: (f64, f64), near: bool, wakes: u64) {
         if near || !self.alive {
             self.last_far = None;
+            self.misses = 0;
             return;
         }
         if let Some((previous, previous_wakes)) = self.last_far
             && wakes == previous_wakes
             && cursor != previous
         {
-            self.alive = false;
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= MOTION_DEAD_MISSES {
+                self.alive = false;
+            }
+        } else {
+            self.misses = 0;
         }
         self.last_far = Some((cursor, wakes));
     }
@@ -2546,14 +2562,25 @@ mod tests {
     }
 
     #[test]
-    fn a_far_pointer_that_moves_without_a_wake_proves_the_watch_dead() {
+    fn one_far_sample_without_a_wake_is_not_proof_of_a_dead_watch() {
+        // A sample racing the wake it waited for, or a display rescale, moves the logical
+        // cursor once; a single disagreement must not discard the far tier for good.
+        let mut liveness = MotionLiveness::new(true);
+        liveness.observe((10.0, 10.0), false, 0);
+        liveness.observe((40.0, 10.0), false, 0);
+        assert!(liveness.alive());
+    }
+
+    #[test]
+    fn two_far_samples_that_moved_without_a_wake_prove_the_watch_dead() {
         let mut liveness = MotionLiveness::new(true);
         liveness.observe((10.0, 10.0), false, 0);
         // No wake and no movement: inconclusive, so still alive.
         liveness.observe((10.0, 10.0), false, 0);
         assert!(liveness.alive());
-        // No wake while the pointer moved across a whole far sleep: the watch is gone.
+        // Two consecutive far sleeps with movement and no wake: the watch is gone.
         liveness.observe((40.0, 10.0), false, 0);
+        liveness.observe((70.0, 10.0), false, 0);
         assert!(!liveness.alive());
     }
 
