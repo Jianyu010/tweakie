@@ -18,6 +18,10 @@ use protocols::api::{ReaderContext, ReaderRegistry};
 /// the Quick lane's reader work is part of the ask's remaining budget, not a new one.
 pub const READER_BUDGET: Duration = Duration::from_secs(2);
 
+/// How long the completion task waits past the deadline for the worker to store a result that
+/// arrived just after it. Submit does not get this grace: the ask's budget is already spent.
+pub const LATE_READ_GRACE: Duration = Duration::from_millis(250);
+
 /// What one look's reader read found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReaderRead {
@@ -69,13 +73,20 @@ impl ReaderJob {
         });
         let worker = Arc::clone(&job);
         std::thread::spawn(move || {
+            // The capture gets the job's remaining time, not a fresh full budget: a reader that
+            // consumes its whole budget must still return before `join`'s deadline, so the
+            // result is stored in time to be applied.
+            let remaining = worker
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
             // A reader panic must not leave the panel on `reading…` forever: the worker turns it
             // into an empty read that still carries the context sample's notes.
             let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 worker.registry.capture(
                     &worker.context,
                     Budget {
-                        time: Some(READER_BUDGET),
+                        time: Some(remaining),
                         ..Budget::default()
                     },
                     &worker.cancel,
@@ -95,8 +106,13 @@ impl ReaderJob {
                     issues: context_issues,
                 },
             };
-            lock(&worker.done).read = Some(read);
-            worker.finished.store(true, Ordering::Release);
+            // Store the flag under the same lock: `wait` returns as soon as it sees `read`, so
+            // a caller that joined successfully must also see `is_finished()`.
+            {
+                let mut done = lock(&worker.done);
+                done.read = Some(read);
+                worker.finished.store(true, Ordering::Release);
+            }
             worker.ready.notify_all();
         });
         job
@@ -127,6 +143,12 @@ impl ReaderJob {
     /// [`Self::join`], which the submit's reader rung still calls after this flag is set.
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+
+    /// [`Self::join`], plus a short grace: a worker that stored its result a moment after the
+    /// deadline is still applied, instead of the panel keeping an empty body until submit.
+    pub fn join_with_grace(&self, grace: Duration) -> Option<ReaderRead> {
+        self.join().or_else(|| self.wait(grace))
     }
 
     /// Waits for the read's remaining budget (never a fresh two seconds). `None` means the read
@@ -412,6 +434,11 @@ mod tests {
             job.try_take(),
             Some(joined.clone()),
             "the display check did not take the result"
+        );
+        assert_eq!(
+            job.join_with_grace(LATE_READ_GRACE),
+            Some(joined.clone()),
+            "the completion task's grace still sees the read"
         );
         assert_eq!(
             job.join(),

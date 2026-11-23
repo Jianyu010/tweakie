@@ -44,7 +44,7 @@ use crate::companion::{
     follow_chatbox_side, is_cursor_near_avatar, is_cursor_over_avatar_body,
     normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
-use crate::reader_job::ReaderJob;
+use crate::reader_job::{LATE_READ_GRACE, ReaderJob};
 use crate::settings::Settings;
 use serde::Serialize;
 
@@ -673,10 +673,12 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
             let wait = Arc::clone(&job);
             let current = Arc::clone(&job);
             tauri::async_runtime::spawn(async move {
-                let read = tauri::async_runtime::spawn_blocking(move || wait.join())
-                    .await
-                    .ok()
-                    .flatten();
+                let read = tauri::async_runtime::spawn_blocking(move || {
+                    wait.join_with_grace(LATE_READ_GRACE)
+                })
+                .await
+                .ok()
+                .flatten();
                 let Some(read) = read else { return };
                 let state = handle.state::<App>();
                 // Only the conversation this look opened still wants its read: a new look, a
