@@ -184,10 +184,13 @@ impl Ledger {
         self.hour_totals(at).tokens
     }
 
-    /// Whether a call may spend more in the hour containing `at`. The check is inclusive: a
-    /// bucket already at the limit refuses another call.
+    /// Whether the dialogue side may spend more in the hour containing `at`. It counts every
+    /// mode except the judge's [`UsageMode::Proactive`] spending, which has its own cap in
+    /// [`Self::within_judge_budget`]: the limits share the buckets but never each other's
+    /// allowance. The check is inclusive: a bucket already at the limit refuses another call.
     pub fn within_hour_budget(&self, at: SystemTime, max_tokens: u64) -> bool {
-        self.hour_tokens(at) < max_tokens
+        let judge_tokens = self.hour_totals_for(at, UsageMode::Proactive).tokens;
+        self.hour_tokens(at).saturating_sub(judge_tokens) < max_tokens
     }
 
     /// One mode's totals for the hour containing `at`. This is the shared-data, split-limit
@@ -387,15 +390,17 @@ mod tests {
     }
 
     #[test]
-    fn the_hourly_budget_sees_every_mode() {
+    fn the_dialogue_budget_ignores_the_judges_spending() {
         let hour = current_hour();
         let mut ledger = Ledger::memory();
         ledger.charge(record(hour + 1, UsageMode::Dialogue, 700, 0));
         ledger.charge(record(hour + 2, UsageMode::Proactive, 300, 0));
 
-        assert!(ledger.within_hour_budget(at(hour + 3), 1_001));
-        assert!(!ledger.within_hour_budget(at(hour + 3), 1_000));
-        assert!(!ledger.within_hour_budget(at(hour + 3), 999));
+        // The panel's all-mode totals still show both calls; the dialogue budget sees 700.
+        assert_eq!(ledger.hour_totals(at(hour + 3)).tokens, 1_000);
+        assert!(ledger.within_hour_budget(at(hour + 3), 701));
+        assert!(!ledger.within_hour_budget(at(hour + 3), 700));
+        assert!(!ledger.within_hour_budget(at(hour + 3), 699));
         assert!(ledger.within_hour_budget(at(hour + 3_600 + 3), 1));
     }
 
@@ -451,6 +456,10 @@ mod tests {
             "the judge's spending is not the dialogue side's"
         );
         assert_eq!(ledger.bucket(hour, UsageMode::Dialogue).calls, 0);
+        assert!(
+            ledger.within_hour_budget(at(hour + 8), 1),
+            "judge spending does not fill the dialogue side's budget"
+        );
         assert_eq!(
             ledger.hour_totals(at(hour + 8)).calls,
             JUDGE_MAX_CALLS_PER_HOUR,
