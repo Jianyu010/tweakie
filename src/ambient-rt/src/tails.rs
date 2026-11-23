@@ -265,7 +265,16 @@ fn wait_for_leave_events(
         }
         let left = limit.saturating_sub(started.elapsed());
         if left.is_zero() {
-            return None;
+            // The fallback reads fit only the wait's first half when the limit is shorter than
+            // the fallback (the return tail's grace): a switch in the second half whose watch
+            // event was missed would end the wait with no tail. Read once more at the deadline,
+            // as the polling did before the watch.
+            let read_started = SystemTime::now();
+            let departure = read_departure(driver, focus, own, read_started);
+            if focus.is_closed() || cancel.is_cancelled() {
+                return None;
+            }
+            return departure;
         }
         let until_fallback = next_fallback.saturating_duration_since(Instant::now());
         if !until_fallback.is_zero() {
@@ -292,16 +301,33 @@ fn wait_for_leave_events(
         let reading = focus.generation();
         let read_started = SystemTime::now();
         next_fallback = Instant::now() + fallback;
-        if let Ok(app) = driver.focused_app() {
-            focus.note(app.pid, read_started);
-            if app.pid.is_some_and(|pid| pid != own) {
-                if cancel.is_cancelled() {
-                    return None;
-                }
-                return Some(focus.watched_at(app.pid).unwrap_or(read_started));
+        if let Some(left_at) = read_departure(driver, focus, own, read_started) {
+            if cancel.is_cancelled() {
+                return None;
             }
+            return Some(left_at);
         }
         seen = reading;
+    }
+}
+
+/// One direct focus read. A departure from `own` returns the watch's own time for the switch
+/// when the watch dated one during the read, else the moment the read began; a read that fails
+/// or still shows Tweakie is not a departure.
+fn read_departure(
+    driver: &dyn OsDriver,
+    focus: &FocusEvents,
+    own: u32,
+    read_started: SystemTime,
+) -> Option<SystemTime> {
+    match driver.focused_app() {
+        Ok(app) => {
+            focus.note(app.pid, read_started);
+            app.pid
+                .is_some_and(|pid| pid != own)
+                .then(|| focus.watched_at(app.pid).unwrap_or(read_started))
+        }
+        Err(_) => None,
     }
 }
 
@@ -608,6 +634,39 @@ mod tests {
             &Cancel::default(),
         );
         assert!(left_at.is_some(), "a missed event still starts the tail");
+    }
+
+    #[test]
+    fn a_return_tail_still_starts_when_the_watch_misses_a_late_switch() {
+        // The read at the grace's midpoint sees Tweakie; the switch lands in its second half and
+        // the watch never reports it. The deadline read must still find it (F9).
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let reads = Arc::new(AtomicU32::new(0));
+        let seen = reads.clone();
+        let watcher = driver.clone();
+        *driver.during_read.lock().unwrap() = Some(Box::new(move || {
+            // The seed and midpoint reads answer "still here"; the deadline read finds the
+            // switch.
+            if seen.fetch_add(1, Ordering::Relaxed) == 2 {
+                watcher.pid.store(own + 1, Ordering::Relaxed);
+            }
+        }));
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            GRACE,
+            FOCUS_FALLBACK,
+            &Cancel::default(),
+        );
+        assert!(left_at.is_some(), "the deadline read still starts the tail");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            3,
+            "seed, midpoint and deadline reads"
+        );
     }
 
     #[test]
