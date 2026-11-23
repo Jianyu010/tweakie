@@ -29,7 +29,9 @@ pub use evidence::{
     CaptureMethod, Confidence, Evidence, EvidenceContent, EvidenceHandle, Image, ImageRegion,
     Provenance, Redaction, RedactionStatus, Tier, Trust,
 };
-pub use hunt::{ContextBundle, HuntOutcome, HuntPlan, HuntRequest, HuntStep, TargetModel};
+pub use hunt::{
+    ContextBundle, DEFAULT_TEXT_FLOOR, HuntOutcome, HuntPlan, HuntRequest, HuntStep, TargetModel,
+};
 pub use issue::{Issue, IssueKind};
 pub use media::{
     ArtifactDescriptor, EphemeralMediaDescriptor, LeaseId, MediaId, MediaKind, MediaLocation,

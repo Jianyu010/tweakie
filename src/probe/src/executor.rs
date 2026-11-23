@@ -12,6 +12,13 @@
 //!   written only when the next rung actually runs; a rung left by a budget stop is explained by
 //!   its own `OverBudget` note, and the last tier has nowhere to fall, so it earns no note.
 //! - **Low confidence**: keep the item *and* try the next rung; the assembler ranks both.
+//! - **A short body still gets pixels**: when a rung answered early but the reader body the walk
+//!   kept is shorter than the hunt's `text-floor`, the screenshot rung is forced even though the
+//!   answer was confident (spec §2.4.1②). A login wall is the case: the page body is empty, the
+//!   UI tree is medium confidence, and without this the image never comes back. The forced step
+//!   is budgeted like any other; confidence is deliberately not consulted. A ladder with no
+//!   reader rung has only the UI tree as text, so that text is what the floor measures: a thin
+//!   tree gets the pixels too, while a text-rich tree needs no image.
 //! - **Over budget**: stop, and every rung that was not tried gets an [`IssueKind::OverBudget`]
 //!   note, so "not done" is explainable. An image whose real price is above what is left is not
 //!   kept, and the walk goes on: the assembler cannot truncate an image.
@@ -39,6 +46,7 @@ use contracts::{
 use crate::assembler;
 use crate::plan::tier_label;
 use crate::ports::{ToolFailure, ToolRegistryPort};
+use crate::readers::body_chars;
 
 /// What the walk produced: the items to assemble, what it could not do, and the trail.
 #[derive(Default)]
@@ -82,12 +90,17 @@ enum Stop {
 }
 
 /// Runs `plan`'s steps in order and returns what they found.
+///
+/// `text_floor` is the hunt's `proactive.text-floor` (spec §2.4.1②): a reader body shorter than
+/// this forces the screenshot rung after an early answer, whatever confidence answered. Zero
+/// turns the floor off.
 pub(crate) fn run(
     plan: &HuntPlan,
     tools: &dyn ToolRegistryPort,
     target: TargetModel,
     budget: Budget,
     cancel: &Cancel,
+    text_floor: usize,
 ) -> Execution {
     let mut execution = Execution::default();
     // A duration too large to add is no practical deadline, never a panic on the ask path.
@@ -109,6 +122,9 @@ pub(crate) fn run(
     // Traces that are only true once the next rung runs: a low-confidence item is followed by it,
     // or an image did not fit and the walk moves on (F9, F11).
     let mut pending: Vec<Pending> = Vec::new();
+    // The rung that answered and what it answered with, once one did; the walk is finalised after
+    // the loop so the floor can force a screenshot before the answer is summarised.
+    let mut answered: Option<(usize, Tier, usize)> = None;
 
     for (index, step) in plan.steps.iter().enumerate() {
         untried_from = index;
@@ -292,28 +308,17 @@ pub(crate) fn run(
                     }
                     execution.evidence.extend(kept);
                 } else {
-                    let untried = plan.steps.len() - index - 1;
                     // The tier named is the one that answered, which a composite rung's low
                     // items need not share.
                     let answering = kept
                         .iter()
                         .find(|item| item.provenance.confidence != Confidence::Low)
                         .unwrap_or(&kept[0]);
-                    let tier = tier_label(answering.tier);
-                    if kept.len() == 1 {
-                        execution.note(format!(
-                            "{}: answered at the {tier} tier; {untried} later tier(s) not tried",
-                            step.tool
-                        ));
-                    } else {
-                        execution.note(format!(
-                            "{}: answered at the {tier} tier with {} items; {untried} later tier(s) not tried",
-                            step.tool,
-                            kept.len()
-                        ));
-                    }
+                    let tier = answering.tier;
+                    let count = kept.len();
                     execution.evidence.extend(kept);
-                    return execution;
+                    answered = Some((index, tier, count));
+                    break;
                 }
             }
             Err(ToolFailure { issue, spent }) => {
@@ -339,6 +344,44 @@ pub(crate) fn run(
                 }
             }
         }
+    }
+
+    if let Some((index, tier, count)) = answered {
+        // The floor is checked after the whole answer is kept, on the reader body as rendered.
+        // The assembler can still truncate that text under a tight budget; the executor cannot
+        // see that, and explaining it is assembly's job (S3-5).
+        let forced = force_screenshot(
+            plan,
+            tools,
+            target,
+            text_floor,
+            index,
+            &mut left_tokens,
+            &mut left_cost,
+            &mut left_actions,
+            deadline,
+            cancel,
+            &mut execution,
+        );
+        // Every tier after the answering one was skipped by the early answer except the forced
+        // screenshot; the note counts them from the answer, not from the forced rung, so the
+        // rungs between the two are not silently reported as tried.
+        // `as` rather than `usize::from`: the workspace's MSRV is 1.88, and the conversion's
+        // availability on that toolchain is not worth relying on for one bit.
+        let forced_ran = forced.is_some() as usize;
+        let untried = plan.steps.len() - index - 1 - forced_ran;
+        let tool = &plan.steps[index].tool;
+        let mut message = if count == 1 {
+            format!("{tool}: answered at the {} tier", tier_label(tier))
+        } else {
+            format!(
+                "{tool}: answered at the {} tier with {count} items",
+                tier_label(tier)
+            )
+        };
+        message.push_str(&format!("; {untried} later tier(s) not tried"));
+        execution.note(message);
+        return execution;
     }
 
     let Some(stop) = stop else {
@@ -415,6 +458,141 @@ pub(crate) fn run(
         }
     }
     execution
+}
+
+/// Force the screenshot rung when the early answer's reader body is below `text_floor` (spec
+/// §2.4.1②). Returns the index of the rung it ran, or `None` when the floor does not apply.
+///
+/// Confidence is deliberately not consulted: a login wall can answer at the UI tree tier with a
+/// medium-confidence tree and an empty page body, and that is exactly the case this exists for.
+/// The body measured is the reader body when the ladder has a reader rung (spec §2.4.1②); a
+/// ladder without one has only the UI tree as text, and that is measured instead. The forced step
+/// is bounded like any other — a cancellation skips it, and a spent budget is explained, never
+/// exceeded.
+#[allow(clippy::too_many_arguments)]
+fn force_screenshot(
+    plan: &HuntPlan,
+    tools: &dyn ToolRegistryPort,
+    target: TargetModel,
+    text_floor: usize,
+    answered_at: usize,
+    left_tokens: &mut Option<u64>,
+    left_cost: &mut Option<u64>,
+    left_actions: &mut Option<u32>,
+    deadline: Option<Instant>,
+    cancel: &Cancel,
+    execution: &mut Execution,
+) -> Option<usize> {
+    if text_floor == 0 || !target.supports_images || cancel.is_cancelled() {
+        return None;
+    }
+    let reader = plan.steps.iter().any(|step| step.tier == Tier::Text);
+    let body = best_body(&execution.evidence, reader);
+    if body >= text_floor {
+        return None;
+    }
+    let index = plan
+        .steps
+        .iter()
+        .enumerate()
+        .find(|(index, step)| *index > answered_at && step.tier == Tier::Screenshot)
+        .map(|(index, _)| index)?;
+    let step = &plan.steps[index];
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        execution.issues.push(Issue::new(
+            IssueKind::OverBudget,
+            "the hunt's time budget ran out before the screenshot a short body needs",
+        ));
+        return None;
+    }
+    let spent = [
+        (*left_tokens == Some(0)).then_some("token"),
+        (*left_cost == Some(0)).then_some("cost"),
+        (*left_actions == Some(0)).then_some("action"),
+    ]
+    .into_iter()
+    .flatten()
+    .next();
+    if let Some(axis) = spent {
+        execution.issues.push(Issue::new(
+            IssueKind::OverBudget,
+            format!(
+                "the hunt's {axis} budget is spent; the screenshot a short body needs was not taken"
+            ),
+        ));
+        return None;
+    }
+    execution.note(format!(
+        "the body is {body} chars, below the floor of {text_floor}; forcing the {} tier",
+        tier_label(Tier::Screenshot)
+    ));
+    match tools.invoke(
+        &step.tool,
+        &step.args,
+        narrowed(step, *left_tokens, *left_cost, *left_actions, deadline),
+        cancel,
+    ) {
+        Ok(outcome) => {
+            execution.issues.extend(outcome.issues);
+            charge(&outcome.spent, left_cost, left_actions);
+            let mut kept = 0usize;
+            let mut dropped = false;
+            for evidence in outcome.evidence {
+                charge(&evidence.cost, left_cost, left_actions);
+                if assembler::is_empty(&evidence) {
+                    continue;
+                }
+                if let Some((cost, left)) = overspent(*left_tokens, &evidence, target) {
+                    dropped = true;
+                    execution.issues.push(Issue::new(
+                        IssueKind::OverBudget,
+                        format!(
+                            "the screenshot a short body needs costs ~{cost} tokens, more than the ~{left} left"
+                        ),
+                    ));
+                    continue;
+                }
+                *left_tokens = spend(*left_tokens, assembler::estimate_tokens(&evidence, target));
+                kept += 1;
+                execution.evidence.push(evidence);
+            }
+            if kept > 0 {
+                execution.note(format!(
+                    "{}: kept the screenshot a short body needs",
+                    step.tool
+                ));
+            } else if !dropped {
+                execution.note(format!("{}: found nothing for the short body", step.tool));
+            }
+        }
+        Err(ToolFailure { issue, spent }) => {
+            execution.note(format!("{}: {}", step.tool, issue.message));
+            let cancelled = issue.kind == IssueKind::Cancelled;
+            execution.issues.push(issue);
+            charge(&spent, left_cost, left_actions);
+            if cancelled {
+                execution.note("the hunt was cancelled while the forced screenshot ran".into());
+            }
+        }
+    }
+    Some(index)
+}
+
+/// The longest body the walk kept, in characters; zero when it kept no text. `reader` is whether
+/// the ladder has a reader rung: then only its body counts, because a JS-only page's UI tree can
+/// be full of chrome while the page body is empty — exactly what the floor exists to catch. A
+/// ladder without a reader rung has no page body, so its UI tree's text is what the bundle
+/// carries and what the floor measures.
+fn best_body(evidence: &[Evidence], reader: bool) -> usize {
+    evidence
+        .iter()
+        .filter(|item| !reader || item.tier == Tier::Text)
+        .filter_map(|item| match &item.content {
+            EvidenceContent::Text(text) => Some(body_chars(text)),
+            EvidenceContent::Image(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// The budget one step may see: the tightest of what the step allows and what the hunt has left,
@@ -619,7 +797,8 @@ mod tests {
         budget: Budget,
         cancel: &Cancel,
     ) -> Execution {
-        run(plan, registry, TargetModel::default(), budget, cancel)
+        // The floor has its own tests below; the ladder tests keep it off.
+        run(plan, registry, TargetModel::default(), budget, cancel, 0)
     }
 
     #[test]
@@ -698,6 +877,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
+            0,
         );
         assert_eq!(execution.evidence.len(), 2, "every reader's item is kept");
         assert!(
@@ -731,6 +911,7 @@ mod tests {
             TargetModel::default(),
             budget,
             &Cancel::default(),
+            0,
         );
         assert!(execution.evidence.is_empty());
         assert!(
@@ -775,6 +956,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
+            0,
         );
         assert_eq!(execution.evidence.len(), 2);
         assert!(
@@ -803,6 +985,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
+            0,
         );
         assert_eq!(execution.evidence.len(), 2, "the low items are kept too");
         assert!(
@@ -846,6 +1029,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
+            0,
         );
         assert!(
             execution
@@ -892,6 +1076,7 @@ mod tests {
                 ..Budget::default()
             },
             &Cancel::default(),
+            0,
         );
         assert!(
             execution
@@ -927,6 +1112,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
+            0,
         );
         let notes = execution
             .trace
@@ -954,6 +1140,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
+            0,
         );
         assert!(
             execution
@@ -992,6 +1179,7 @@ mod tests {
             TargetModel::default(),
             Budget::default(),
             &Cancel::default(),
+            0,
         );
         assert!(
             execution.trace.iter().any(|event| event
@@ -1021,6 +1209,7 @@ mod tests {
                 ..Budget::default()
             },
             &Cancel::default(),
+            0,
         );
         let messages: Vec<&str> = execution
             .trace
@@ -1753,5 +1942,286 @@ mod tests {
         assert!(execution.evidence.is_empty());
         assert!(execution.issues.is_empty());
         assert!(execution.trace.is_empty());
+    }
+
+    /// A reader block shaped like `ReaderReport::render`: metadata, the delimiter, the body.
+    /// The body count is reported in `content.included_chars`, as the real block does.
+    fn block(body: &str, confidence: Confidence) -> Evidence {
+        let chars = body.chars().count();
+        let mut text = format!(
+            "schema: {}\nkind: webpage\nlocator.type: url\n\
+             locator.value: https://example.com/login\ncontent.freshness: live\n\
+             content.origin: live\ncontent.chars: {chars}\ncontent.included_chars: {chars}\n\
+             content.truncated: false\n---\n",
+            protocols::api::READER_BLOCK_SCHEMA,
+        );
+        text.push_str(body);
+        evidence(Tier::Text, "readers", confidence, &text)
+    }
+
+    fn has_image(execution: &Execution) -> bool {
+        execution
+            .evidence
+            .iter()
+            .any(|item| matches!(&item.content, EvidenceContent::Image(_)))
+    }
+
+    fn answered_plan() -> HuntPlan {
+        plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+            step(3, Tier::Screenshot, "screenshot"),
+        ])
+    }
+
+    #[test]
+    fn a_body_below_the_floor_forces_the_screenshot_after_a_sure_answer() {
+        // The login-wall case (spec §2.4.1②): the page body is empty, the UI tree is confident,
+        // and without the floor the ladder stops before the screenshot and the image never comes.
+        let registry = Registry::new(|tool| match tool {
+            "readers" => Ok(block("", Confidence::Low)),
+            "ui_tree" => Ok(evidence(
+                Tier::UiTree,
+                "ui_tree",
+                Confidence::High,
+                "Sign in\nEmail\nPassword",
+            )),
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other} must not run"),
+        });
+        let execution = run(
+            &answered_plan(),
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
+        assert!(has_image(&execution), "{:?}", execution.evidence);
+        assert!(
+            execution.trace.iter().any(|event| event.message.contains(
+                "the body is 0 chars, below the floor of 200; forcing the screenshot tier"
+            )),
+            "{:?}",
+            execution.trace
+        );
+        assert!(
+            execution.trace.iter().any(|event| event.message
+                == "ui_tree: answered at the UI tree tier; 0 later tier(s) not tried"),
+            "the answer note counts the forced rung as tried: {:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn the_forced_rung_does_not_hide_the_middle_tiers_it_skipped() {
+        // The answer lands at the UI tree; the forced screenshot jumps over the ocr and crop
+        // rungs. Those were never tried, and the answer note must say so instead of counting
+        // everything up to the screenshot as tried.
+        let registry = Registry::new(|tool| match tool {
+            "readers" => Ok(block("", Confidence::Low)),
+            "ui_tree" => Ok(evidence(
+                Tier::UiTree,
+                "ui_tree",
+                Confidence::High,
+                "Sign in\nEmail\nPassword",
+            )),
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+            step(3, Tier::Ocr, "ocr"),
+            step(4, Tier::Crop, "crop"),
+            step(5, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
+        assert!(
+            execution.trace.iter().any(|event| event.message
+                == "ui_tree: answered at the UI tree tier; 2 later tier(s) not tried"),
+            "{:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn a_body_at_the_floor_does_not_force_a_screenshot() {
+        let long = "a".repeat(200);
+        let registry = Registry::new(move |tool| match tool {
+            "readers" => Ok(block(&long, Confidence::High)),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["readers"]);
+        assert!(!has_image(&execution));
+    }
+
+    #[test]
+    fn a_failed_reader_still_forces_the_fallback_image() {
+        // JS-only pages: the reader cannot fetch the body, the UI tree answers, and the image
+        // must still come back.
+        let registry = Registry::new(|tool| match tool {
+            "readers" => Err(Issue::new(IssueKind::Failed, "the fetch timed out").into()),
+            "ui_tree" => Ok(evidence(
+                Tier::UiTree,
+                "ui_tree",
+                Confidence::High,
+                "Loading",
+            )),
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other} must not run"),
+        });
+        let execution = run(
+            &answered_plan(),
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
+        assert!(has_image(&execution), "{:?}", execution.evidence);
+    }
+
+    #[test]
+    fn a_readerless_ladder_still_gets_pixels_for_a_thin_tree() {
+        // Without a reader rung the UI tree is the only text the bundle carries. The login-wall
+        // shape must not lose its image just because no reader was available to measure.
+        let registry = Registry::new(|tool| match tool {
+            "ui_tree" => Ok(evidence(
+                Tier::UiTree,
+                "ui_tree",
+                Confidence::High,
+                "Sign in\nEmail\nPassword",
+            )),
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::UiTree, "ui_tree"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["ui_tree", "screenshot"]);
+        assert!(has_image(&execution), "{:?}", execution.evidence);
+    }
+
+    #[test]
+    fn a_readerless_ladder_with_a_full_tree_needs_no_image() {
+        // A native app's tree is its text: when it is rich enough, the image is not forced.
+        let full = "t".repeat(200);
+        let registry = Registry::new(move |tool| match tool {
+            "ui_tree" => Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, &full)),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::UiTree, "ui_tree"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["ui_tree"]);
+        assert!(!has_image(&execution));
+    }
+
+    #[test]
+    fn a_screenshot_the_ladder_already_tried_is_not_repeated() {
+        // The short text rung falls through to the screenshot, whose image is the answer:
+        // forcing it again would pay for a second capture.
+        let registry = Registry::new(|tool| match tool {
+            "readers" => Ok(block("", Confidence::Low)),
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["readers", "screenshot"]);
+        assert!(has_image(&execution));
+    }
+
+    #[test]
+    fn a_spent_budget_explains_the_missing_forced_image() {
+        let readers = block("", Confidence::Low);
+        let tree = evidence(Tier::UiTree, "ui_tree", Confidence::High, "tree");
+        let spent = assembler::estimate_tokens(&readers, TargetModel::default())
+            + assembler::estimate_tokens(&tree, TargetModel::default());
+        let registry = Registry::new(move |tool| match tool {
+            "readers" => Ok(readers.clone()),
+            "ui_tree" => Ok(tree.clone()),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+            step(3, Tier::Screenshot, "screenshot"),
+        ]);
+        let budget = Budget {
+            tokens: Some(spent),
+            ..Budget::default()
+        };
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            budget,
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["readers", "ui_tree"]);
+        assert!(
+            execution
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::OverBudget
+                    && issue
+                        .message
+                        .contains("screenshot a short body needs was not taken")),
+            "{:?}",
+            execution.issues
+        );
     }
 }

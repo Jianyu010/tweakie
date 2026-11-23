@@ -17,7 +17,7 @@ use contracts::{
     Budget, Evidence, Issue, IssueKind, ObserveRequest, SideEffect, Tier, ToolManifest,
 };
 use driver::OsDriver;
-use protocols::api::{ReaderContext, ReaderRegistry, read_reader_context};
+use protocols::api::{READER_BLOCK_SCHEMA, ReaderContext, ReaderRegistry, read_reader_context};
 
 use crate::connector::HighCost;
 use crate::ports::{ToolFailure, ToolOutcome, ToolRegistryPort};
@@ -207,6 +207,39 @@ fn budget_for(
     let mut budget = request.budget;
     budget.time = left;
     Ok(budget)
+}
+
+/// Split a reader evidence text into its metadata block (without the newline before the `---`
+/// delimiter) and the content body. Returns `None` for legacy context text.
+pub(crate) fn reader_block(text: &str) -> Option<(&str, &str)> {
+    // The delimiter is a whole line of its own. Metadata values pass through `one_line`, which
+    // keeps dashes, so an app-controlled URL or title ending in `---` must not split the block
+    // early: the rest of the metadata would then be treated as the opaque body and skip a
+    // subscriber's URL/selection filtering (or count as readable text for the floor).
+    let boundary = text.find("\n---\n")?;
+    let metadata = &text[..boundary];
+    let schema = metadata.lines().next()?;
+    if schema.strip_prefix("schema: ") != Some(READER_BLOCK_SCHEMA) {
+        return None;
+    }
+    Some((metadata, &text[boundary + "\n---\n".len()..]))
+}
+
+/// The readable body a text item carries, in characters (spec §2.4.1②).
+///
+/// A reader block reports its body length as `content.included_chars`, the same number the
+/// summary shows as "正文 N/M"; the metadata block is not body, so an empty page cannot pass the
+/// floor on its own. A plain text item's body is all of its text. The reader report's own
+/// accounting is reused rather than a second count being invented (spec §2.4.1③).
+pub(crate) fn body_chars(text: &str) -> usize {
+    match reader_block(text) {
+        Some((metadata, body)) => metadata
+            .lines()
+            .find_map(|line| line.strip_prefix("content.included_chars: "))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or_else(|| body.chars().count()),
+        None => text.trim().chars().count(),
+    }
 }
 
 /// The one hunt rung that runs every reader (spec §2.4.1①).

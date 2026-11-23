@@ -22,6 +22,7 @@ use rules::DebounceRules;
 
 use crate::connector::{Connector, Decision, HighCost};
 use crate::ports::MediaRead;
+use crate::readers::reader_block;
 
 /// A fetch response that carries no bytes and ends the transfer, with the reason.
 fn chunk_without_bytes(request: &FetchMediaRequest, issue: Issue) -> ProbeMessage {
@@ -292,22 +293,6 @@ fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> Observ
         *text = keep.join("\n");
     }
     event
-}
-
-/// Split a reader evidence text into its metadata block (without the newline before the `---`
-/// delimiter) and the content body. Returns `None` for legacy context text.
-fn reader_block(text: &str) -> Option<(&str, &str)> {
-    // The delimiter is a whole line of its own. Metadata values pass through `one_line`, which
-    // keeps dashes, so an app-controlled URL or title ending in `---` must not split the block
-    // early: the rest of the metadata would then be treated as the opaque body and skip the
-    // subscriber's URL/selection filtering.
-    let boundary = text.find("\n---\n")?;
-    let metadata = &text[..boundary];
-    let schema = metadata.lines().next()?;
-    if schema.strip_prefix("schema: ") != Some(protocols::api::READER_BLOCK_SCHEMA) {
-        return None;
-    }
-    Some((metadata, &text[boundary + "\n---\n".len()..]))
 }
 
 /// Whether the subscriber's own `denied_apps` list names the app whose content a reader block

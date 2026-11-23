@@ -4,9 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AttentionClip, AttentionTail, Budget, Evidence, Issue, Tier, TraceEvent};
 
+/// The default `proactive.text-floor` rule (spec §2.4.1②, §2.6): below this many body characters
+/// the hunt still takes the fallback screenshot, whatever confidence the earlier rungs gave.
+pub const DEFAULT_TEXT_FLOOR: usize = 200;
+
 /// What the Runtime asks the Hunter for: the question, the clip taken before any Tweakie UI
 /// appeared, and what the model that receives the bundle can take.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HuntRequest {
     pub question: String,
     /// Shared, not copied: a clip holds the recorder's frames (up to ~15 MB) and the Runtime
@@ -19,6 +23,28 @@ pub struct HuntRequest {
     /// a rung that replaces the screen (a UI tree) does not remove what was always sent.
     #[serde(default)]
     pub seed: Vec<Evidence>,
+    /// The `proactive.text-floor` rule for this hunt: when the reader body is shorter than this,
+    /// the executor forces the screenshot rung even if a later tier already answered (spec
+    /// §2.4.1②). Zero turns the floor off. The ask and the proactive look share the rule.
+    #[serde(default = "text_floor_default")]
+    pub text_floor: usize,
+}
+
+impl Default for HuntRequest {
+    fn default() -> Self {
+        Self {
+            question: String::new(),
+            clip: Arc::default(),
+            target: TargetModel::default(),
+            seed: Vec::new(),
+            text_floor: DEFAULT_TEXT_FLOOR,
+        }
+    }
+}
+
+/// `serde` needs a function, and the deserialized default must match [`HuntRequest::default`].
+fn text_floor_default() -> usize {
+    DEFAULT_TEXT_FLOOR
 }
 
 /// The model receiving the assembled bundle (#4). The assembler drops tiers the model cannot
@@ -92,5 +118,30 @@ impl HuntOutcome {
             issues: vec![issue],
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_text_floor_defaults_to_the_rule_value() {
+        assert_eq!(DEFAULT_TEXT_FLOOR, 200);
+        assert_eq!(HuntRequest::default().text_floor, DEFAULT_TEXT_FLOOR);
+        // A request serialized before the field existed keeps the rule default.
+        let mut value = serde_json::to_value(HuntRequest::default()).unwrap();
+        value.as_object_mut().unwrap().remove("text_floor");
+        let back: HuntRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(back.text_floor, DEFAULT_TEXT_FLOOR);
+        // Zero is an explicit "no floor", not "missing".
+        let value = serde_json::json!({
+            "question": "",
+            "clip": serde_json::to_value(AttentionClip::default()).unwrap(),
+            "target": TargetModel::default(),
+            "text_floor": 0,
+        });
+        let explicit: HuntRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(explicit.text_floor, 0);
     }
 }

@@ -40,6 +40,10 @@ pub struct HuntInput<'a> {
     /// The previous finished turn's baseline, captured when the ask began. When it is still a
     /// valid base, the description-backed text becomes a diff of what changed (#4, slice F).
     pub previous: Option<DiffBaseline>,
+    /// The `proactive.text-floor` rule for this hunt (spec §2.4.1②). The ask and the proactive
+    /// look share it: a caller that has loaded the rule table passes its value, and until the UI
+    /// does (S6-1) callers pass [`contracts::DEFAULT_TEXT_FLOOR`], the rule's own default.
+    pub text_floor: usize,
 }
 
 /// Runs the lane's hunt and returns the assembled bundle plus its issues and trace. Every full
@@ -61,6 +65,7 @@ pub fn hunt(
         recording,
         cache_session,
         previous,
+        text_floor,
     } = input;
     let target = lane.target(supports_images);
     let mut budget = lane.budget();
@@ -92,6 +97,7 @@ pub fn hunt(
             clip,
             target,
             seed: v0_seed(packet),
+            text_floor,
         },
         budget,
         cancel,
@@ -319,6 +325,7 @@ mod tests {
                 recording,
                 cache_session,
                 previous: None,
+                text_floor: contracts::DEFAULT_TEXT_FLOOR,
             },
             cache,
             Cancel::default(),
@@ -435,6 +442,7 @@ mod tests {
                 recording: false,
                 cache_session,
                 previous: None,
+                text_floor: contracts::DEFAULT_TEXT_FLOOR,
             },
             cache.clone(),
             Cancel::default(),
@@ -472,6 +480,7 @@ mod tests {
                 recording: false,
                 cache_session: stale,
                 previous: None,
+                text_floor: contracts::DEFAULT_TEXT_FLOOR,
             },
             cache.clone(),
             Cancel::default(),
@@ -500,6 +509,7 @@ mod tests {
                 recording: false,
                 cache_session,
                 previous: None,
+                text_floor: contracts::DEFAULT_TEXT_FLOOR,
             },
             cache.clone(),
             Cancel::default(),
@@ -551,6 +561,7 @@ mod tests {
                 recording: false,
                 cache_session,
                 previous: Some(baseline),
+                text_floor: contracts::DEFAULT_TEXT_FLOOR,
             },
             cache,
             Cancel::default(),
