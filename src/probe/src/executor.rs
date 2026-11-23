@@ -16,8 +16,9 @@
 //!   kept is shorter than the hunt's `text-floor`, the screenshot rung is forced even though the
 //!   answer was confident (spec §2.4.1②). A login wall is the case: the page body is empty, the
 //!   UI tree is medium confidence, and without this the image never comes back. The forced step
-//!   is budgeted like any other; confidence is deliberately not consulted. A ladder with no text
-//!   rung has no body to measure, so its early answer is left alone (#4, slice C).
+//!   is budgeted like any other; confidence is deliberately not consulted. A ladder with no
+//!   reader rung has only the UI tree as text, so that text is what the floor measures: a thin
+//!   tree gets the pixels too, while a text-rich tree needs no image.
 //! - **Over budget**: stop, and every rung that was not tried gets an [`IssueKind::OverBudget`]
 //!   note, so "not done" is explainable. An image whose real price is above what is left is not
 //!   kept, and the walk goes on: the assembler cannot truncate an image.
@@ -464,9 +465,9 @@ pub(crate) fn run(
 ///
 /// Confidence is deliberately not consulted: a login wall can answer at the UI tree tier with a
 /// medium-confidence tree and an empty page body, and that is exactly the case this exists for.
-/// The floor only applies to a text-first ladder: without a text rung there is no body to
-/// measure, and an early answer there is complete on its own (#4, slice C). The forced step is
-/// bounded like any other — a cancellation skips it, and a spent budget is explained, never
+/// The body measured is the reader body when the ladder has a reader rung (spec §2.4.1②); a
+/// ladder without one has only the UI tree as text, and that is measured instead. The forced step
+/// is bounded like any other — a cancellation skips it, and a spent budget is explained, never
 /// exceeded.
 #[allow(clippy::too_many_arguments)]
 fn force_screenshot(
@@ -485,10 +486,8 @@ fn force_screenshot(
     if text_floor == 0 || !target.supports_images || cancel.is_cancelled() {
         return None;
     }
-    if !plan.steps.iter().any(|step| step.tier == Tier::Text) {
-        return None;
-    }
-    let body = best_body(&execution.evidence);
+    let reader = plan.steps.iter().any(|step| step.tier == Tier::Text);
+    let body = best_body(&execution.evidence, reader);
     if body >= text_floor {
         return None;
     }
@@ -579,11 +578,15 @@ fn force_screenshot(
     Some(index)
 }
 
-/// The longest reader body the walk kept, in characters; zero when no text rung produced one.
-fn best_body(evidence: &[Evidence]) -> usize {
+/// The longest body the walk kept, in characters; zero when it kept no text. `reader` is whether
+/// the ladder has a reader rung: then only its body counts, because a JS-only page's UI tree can
+/// be full of chrome while the page body is empty — exactly what the floor exists to catch. A
+/// ladder without a reader rung has no page body, so its UI tree's text is what the bundle
+/// carries and what the floor measures.
+fn best_body(evidence: &[Evidence], reader: bool) -> usize {
     evidence
         .iter()
-        .filter(|item| item.tier == Tier::Text)
+        .filter(|item| !reader || item.tier == Tier::Text)
         .filter_map(|item| match &item.content {
             EvidenceContent::Text(text) => Some(body_chars(text)),
             EvidenceContent::Image(_) => None,
@@ -2102,11 +2105,41 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_without_a_text_rung_keeps_its_early_answer_alone() {
-        // A UI tree that answers alone is complete (#4, slice C); the floor measures a reader
-        // body, and this ladder never reads one.
+    fn a_readerless_ladder_still_gets_pixels_for_a_thin_tree() {
+        // Without a reader rung the UI tree is the only text the bundle carries. The login-wall
+        // shape must not lose its image just because no reader was available to measure.
         let registry = Registry::new(|tool| match tool {
-            "ui_tree" => Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, "tree")),
+            "ui_tree" => Ok(evidence(
+                Tier::UiTree,
+                "ui_tree",
+                Confidence::High,
+                "Sign in\nEmail\nPassword",
+            )),
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::UiTree, "ui_tree"),
+            step(2, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["ui_tree", "screenshot"]);
+        assert!(has_image(&execution), "{:?}", execution.evidence);
+    }
+
+    #[test]
+    fn a_readerless_ladder_with_a_full_tree_needs_no_image() {
+        // A native app's tree is its text: when it is rich enough, the image is not forced.
+        let full = "t".repeat(200);
+        let registry = Registry::new(move |tool| match tool {
+            "ui_tree" => Ok(evidence(Tier::UiTree, "ui_tree", Confidence::High, &full)),
             other => panic!("{other} must not run"),
         });
         let plan = plan(vec![
