@@ -1,6 +1,6 @@
 # ADR-0010: A text-first attention payload; an event ring and a text ring replace dense frames
 
-- Status: Proposed
+- Status: Accepted (2026-11-23, #309)
 - Date: 2026-11-20
 - Amends: ADR-0003 (a rolling, in-memory attention buffer)
 
@@ -100,8 +100,8 @@ a later payload.
   the keyframe branch (at most four stable keyframes) lands first; deletion waits for two
   consecutive releases that meet the metrics (plan S5-5/S5-6).
 - ADR-0003 remains in force for everything not superseded here: the rolling buffer, tails,
-  privacy and default-deny clauses. This ADR is the third amendment to ADR-0003; ADR-0003 records
-  it as a proposed amendment that takes effect on this ADR's acceptance.
+  privacy and default-deny clauses. This ADR is the third amendment to ADR-0003, effective from
+  its acceptance (2026-11-23); ADR-0003 records it as an amendment.
 
 ## References
 
