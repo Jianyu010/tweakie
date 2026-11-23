@@ -132,20 +132,26 @@ fn normalize(mut verdict: Verdict) -> Verdict {
     verdict
 }
 
-/// Collapse the bubble's text to a single clean line and apply [`MAX_LINE_CHARS`]. Whitespace,
-/// control and format (Cf) characters become spaces, runs of spaces collapse, and the result is
-/// cut after the limit. The limit counts Unicode scalar values, which is what the schema's
-/// `maxLength` counts.
+/// Collapse the bubble's text to a single clean line and apply [`MAX_LINE_CHARS`]. A line with
+/// nothing visible in it becomes empty. Otherwise whitespace runs collapse to one space, control
+/// characters and format (Cf) characters are dropped, and the result is cut after the limit.
+/// ZWNJ/ZWJ are kept inside visible text because they shape joiners, emoji sequences and scripts
+/// such as Persian; a line made only of them is still empty. The limit counts Unicode scalar
+/// values, which is what the schema's `maxLength` counts.
 fn one_line(line: &str) -> String {
+    let has_visible = line
+        .chars()
+        .any(|c| !c.is_whitespace() && !c.is_control() && !is_format(c));
+    if !has_visible {
+        return String::new();
+    }
     let flat: String = line
         .chars()
-        .map(|c| {
-            if c.is_whitespace() || c.is_control() || is_format(c) {
-                ' '
-            } else {
-                c
-            }
+        .filter(|c| {
+            c.is_whitespace()
+                || (!c.is_control() && (!is_format(*c) || matches!(c, '\u{200c}' | '\u{200d}')))
         })
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect();
     let words: Vec<&str> = flat.split_whitespace().collect();
     words.join(" ").chars().take(MAX_LINE_CHARS).collect()
@@ -262,7 +268,17 @@ mod tests {
             line: "a\u{202e}b".into(),
             why: String::new(),
         });
-        assert_eq!(bidi.line, "a b", "bidi controls are dropped");
+        assert_eq!(bidi.line, "ab", "bidi controls are dropped, not spaced");
+
+        let joined = normalize(Verdict {
+            speak: true,
+            line: "👩\u{200d}💻 می\u{200c}خواهم".into(),
+            why: String::new(),
+        });
+        assert_eq!(
+            joined.line, "👩\u{200d}💻 می\u{200c}خواهم",
+            "joiners inside visible text are preserved"
+        );
     }
 
     #[test]
