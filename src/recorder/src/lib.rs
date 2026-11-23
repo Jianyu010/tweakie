@@ -2,9 +2,10 @@
 //! frames, ~3 min of frames tied to events, ~10 min of events, and the tail after the user leaves
 //! Tweakie. [`api`] is the only public surface.
 //!
-//! Built so far (#100, #120, #128, #131, #177): the dense and sparse tiers and the event track
-//! (focus, clicks, scrolls) through the OS driver, Secure Input and lock pauses, return and post
-//! tails, cursor crops, other displays, and the default-deny app allowlist shared with Settings.
+//! Built so far (#100, #120, #128, #131, #177, #327): the dense and sparse tiers and the event
+//! track (focus, clicks, scrolls) through the OS driver, Secure Input and lock pauses, return and
+//! post tails, cursor crops, other displays, the default-deny app allowlist shared with Settings,
+//! and the text-span ring (spec §2.2) that keeps the last read bodies beside the event track.
 
 pub mod api;
 
