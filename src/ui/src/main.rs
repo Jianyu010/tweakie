@@ -722,7 +722,11 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                     return;
                 }
                 let mut session = lock(&state.session);
-                if let Some(payload) = session.payload_mut() {
+                // A reader part the ladder wrote is the one the hunt used for this ask; a
+                // grace-caught pre-read must not replace it behind the model's back.
+                if let Some(payload) = session.payload_mut()
+                    && payload.reader.is_none()
+                {
                     reader_job::apply_read(payload, &read);
                 }
                 drop(session);
