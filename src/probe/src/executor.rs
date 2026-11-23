@@ -365,7 +365,9 @@ pub(crate) fn run(
         // Every tier after the answering one was skipped by the early answer except the forced
         // screenshot; the note counts them from the answer, not from the forced rung, so the
         // rungs between the two are not silently reported as tried.
-        let forced_ran = usize::from(forced.is_some());
+        // `as` rather than `usize::from`: the workspace's MSRV is 1.88, and the conversion's
+        // availability on that toolchain is not worth relying on for one bit.
+        let forced_ran = forced.is_some() as usize;
         let untried = plan.steps.len() - index - 1 - forced_ran;
         let tool = &plan.steps[index].tool;
         let mut message = if count == 1 {
