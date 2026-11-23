@@ -6,6 +6,9 @@
 //! the caller's view. They need no Accessibility permission — NSWorkspace posts on the main
 //! thread, where the app's run loop lives.
 //!
+//! Activating Tweakie itself is filtered out: clicking the panel makes it frontmost, and the
+//! caller's window list does not change.
+//!
 //! Moving a window inside one Space posts nothing this driver can hear without an AX observer
 //! per app, so the caller's fallback read covers it, as [`super::focus`] leaves a window switch
 //! inside one app to its fallback.
@@ -44,29 +47,59 @@ static WATCHERS: LazyLock<Mutex<Watchers>> = LazyLock::new(|| {
 pub fn watch(on_change: GeometryCallback) -> Result<WatchId> {
     autoreleasepool(|_| {
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let plain = on_change.clone();
         let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-            autoreleasepool(|_| on_change());
+            autoreleasepool(|_| plain());
         });
-        // SAFETY: reading immutable framework constants.
-        let names = unsafe {
+        // Activation has no skip-own-process flag: clicking Tweakie's own panel makes it the
+        // frontmost app, and the callback would wake a read nothing changed. Ask who was
+        // activated and stay quiet for ourselves, matching `WINEVENT_SKIPOWNPROCESS` on Windows.
+        let activation = on_change.clone();
+        let own_activation = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+            autoreleasepool(|_| {
+                let activated = NSWorkspace::sharedWorkspace()
+                    .frontmostApplication()
+                    .and_then(|app| u32::try_from(app.processIdentifier()).ok());
+                if activated != Some(std::process::id()) {
+                    activation();
+                }
+            });
+        });
+        // SAFETY: the names are framework constants and every observer is for all apps. The
+        // queue is `None`, so each block runs on the thread that posts — NSWorkspace posts on
+        // the main thread. Its captured callback is `Send + Sync`; the block itself is not
+        // movable across threads, which holds because only the posting (main) thread runs it.
+        let raw = unsafe {
             [
-                NSWorkspaceActiveSpaceDidChangeNotification,
-                NSWorkspaceDidActivateApplicationNotification,
-                NSWorkspaceDidHideApplicationNotification,
-                NSWorkspaceDidUnhideApplicationNotification,
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                    None,
+                    None,
+                    &block,
+                ),
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceDidActivateApplicationNotification),
+                    None,
+                    None,
+                    &own_activation,
+                ),
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceDidHideApplicationNotification),
+                    None,
+                    None,
+                    &block,
+                ),
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceDidUnhideApplicationNotification),
+                    None,
+                    None,
+                    &block,
+                ),
             ]
-        };
-        let mut raw = Vec::new();
-        for name in names {
-            // SAFETY: the name is a framework constant and the observer is for every app. The
-            // queue is `None`, so the block runs on the thread that posts — NSWorkspace posts on
-            // the main thread. Its captured callback is `Send + Sync`; the block itself is not
-            // movable across threads, which holds because only the posting (main) thread runs it.
-            let observer = unsafe {
-                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
-            };
-            raw.push(Retained::into_raw(observer) as usize);
         }
+        .map(|observer| Retained::into_raw(observer) as usize)
+        .into_iter()
+        .collect::<Vec<_>>();
         let mut watchers = lock();
         let id = watchers.next.fetch_add(1, Ordering::Relaxed);
         watchers.tokens.insert(id, raw);

@@ -1486,6 +1486,17 @@ impl GeometryWake {
     }
 }
 
+/// What one window-geometry read found. The companion ticks on its own cadence and uses the
+/// latest read; only the read itself is event-driven, so a tick performs no OS query and its
+/// decisions (chatbox, teleport, working set) do not wait for a window event.
+#[derive(Default)]
+struct GeometrySnapshot {
+    z_windows: Vec<WindowFrame>,
+    focused_app: Option<String>,
+    focused_win_info: Option<(String, ScreenRect)>,
+    focused_monitor_idx: Option<usize>,
+}
+
 /// Whether this iteration re-reads the window geometry: when no view has been emitted yet, every
 /// fallback period even without an event, or after a change once the throttle allows. A change
 /// seen too soon after the last read stays marked, so a later iteration reads it.
@@ -1670,7 +1681,11 @@ fn start_companion_loop(app: AppHandle) {
     std::thread::spawn(move || {
         let _keep_watch = _input_watch;
         let mut motion = AvatarMotionController::new();
+        // The window-geometry read is event-driven; the companion tick is not (it performs no OS
+        // query) and keeps its own cadence over the latest read.
         let mut last_poll_ms: u64 = 0;
+        let mut last_tick_ms: u64 = 0;
+        let mut geometry_snapshot = GeometrySnapshot::default();
         let mut last_frame_ms: u64 = now_ms();
         let mut last_emitted_view: Option<AvatarView> = None;
         let mut current_avatar_rect = ScreenRect {
@@ -1972,16 +1987,10 @@ fn start_companion_loop(app: AppHandle) {
                 if monitors.is_empty() {
                     continue;
                 }
-                let cursor_pt = cursor_logical.unwrap_or((0.0, 0.0));
-                let cursor_mon_idx = cursor_info.and_then(|(_, idx, _)| idx);
-
-                // Build z_windows with exact global logical coordinates across all displays.
+                // Build the window frames with exact global logical coordinates across all
+                // displays. This is the only part of the loop that queries the window list.
                 let raw_windows = state.driver.visible_windows().unwrap_or_default();
-                let mut z_windows = Vec::new();
-                let mut focused_app = None;
-                let mut focused_win_info: Option<(String, ScreenRect)> = None;
-                let mut focused_monitor_idx: Option<usize> = None;
-
+                let mut snapshot = GeometrySnapshot::default();
                 for w in &raw_windows {
                     let Ok(bounds) = state.driver.display_bounds(w.display) else {
                         continue;
@@ -1997,33 +2006,52 @@ fn start_companion_loop(app: AppHandle) {
                         .app
                         .clone()
                         .unwrap_or_else(|| format!("win-{}", w.window_id));
-                    if w.focused && focused_app.is_none() {
-                        focused_app = Some(app_id.clone());
-                        focused_win_info = Some((app_id.clone(), global_win_rect));
-                        focused_monitor_idx = monitor_for_bounds(&monitors, disp_rect);
+                    if w.focused && snapshot.focused_app.is_none() {
+                        snapshot.focused_app = Some(app_id.clone());
+                        snapshot.focused_win_info = Some((app_id.clone(), global_win_rect));
+                        snapshot.focused_monitor_idx = monitor_for_bounds(&monitors, disp_rect);
                     }
-                    z_windows.push(WindowFrame {
+                    snapshot.z_windows.push(WindowFrame {
                         rect: global_win_rect,
                         app: app_id,
                     });
                 }
 
-                if focused_app.is_none()
-                    && let Some(first) = z_windows.first()
+                if snapshot.focused_app.is_none()
+                    && let Some(first) = snapshot.z_windows.first()
                 {
-                    focused_app = Some(first.app.clone());
-                    focused_win_info = Some((first.app.clone(), first.rect));
+                    snapshot.focused_app = Some(first.app.clone());
+                    snapshot.focused_win_info = Some((first.app.clone(), first.rect));
                 }
-                if focused_app.is_none()
+                if snapshot.focused_app.is_none()
                     && let Ok(fg) = state.driver.focused_app()
                 {
-                    focused_app = fg.id.or(fg.name);
+                    snapshot.focused_app = fg.id.or(fg.name);
                 }
+                geometry_snapshot = snapshot;
+            }
+
+            // The companion still ticks at the 240/420 ms cadence it had with the timer: a tick
+            // runs no OS query, so it is not what this change removed, and its decisions must not
+            // wait for a window event. It uses the latest geometry read; only that read is
+            // event-driven, and the fallback above bounds its staleness.
+            let tick_interval = if gliding { 420 } else { 240 };
+            if now.saturating_sub(last_tick_ms) >= tick_interval || last_emitted_view.is_none() {
+                last_tick_ms = now;
+                if monitors.is_empty() {
+                    continue;
+                }
+                let cursor_pt = cursor_logical.unwrap_or((0.0, 0.0));
+                let cursor_mon_idx = cursor_info.and_then(|(_, idx, _)| idx);
+                let z_windows = &geometry_snapshot.z_windows;
+                let focused_app = geometry_snapshot.focused_app.clone();
+                let focused_win_info = geometry_snapshot.focused_win_info.clone();
 
                 // Determine active monitor: the focused window's own display (resolved from the
                 // driver's display, since mixed-DPI logical rects can overlap); else the monitor
                 // containing its center; else the cursor's; else the primary monitor.
-                let active_monitor = focused_monitor_idx
+                let active_monitor = geometry_snapshot
+                    .focused_monitor_idx
                     .and_then(|i| monitors.get(i).copied())
                     .or_else(|| {
                         focused_win_info.and_then(|(_, r)| {
@@ -2050,7 +2078,7 @@ fn start_companion_loop(app: AppHandle) {
                     now,
                     active_monitor.work_rect,
                     cursor_pt,
-                    &z_windows,
+                    z_windows,
                     focused_app.as_deref(),
                     None,
                 );

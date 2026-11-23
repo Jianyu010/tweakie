@@ -164,18 +164,19 @@ pub trait OsDriver: Send + Sync {
     }
 
     /// Watch window geometry without changing it. `on_change` runs on a driver-owned thread when
-    /// a window moved, was resized, shown or hidden, so a caller that scores occlusion from
-    /// [`OsDriver::visible_windows`] re-reads it on change instead of on a timer. Wakes are
-    /// coalesced to at most about once per 50 ms while windows move. The callback carries
-    /// nothing: the list is the source of truth, and a caller reads it itself. Tweakie's own
-    /// windows never wake it. Platforms that cannot watch return [`DriverError::Unsupported`];
-    /// callers keep a slow fallback read.
+    /// a window moved, was resized, shown, hidden, closed or reordered, so a caller that scores
+    /// occlusion from [`OsDriver::visible_windows`] re-reads it on change instead of on a timer.
+    /// Every change wakes the caller: a callback that pays per call throttles its own work and
+    /// keeps the change marked, because a dropped trailing event would leave the list stale. The
+    /// callback carries nothing: the list is the source of truth, and a caller reads it itself.
+    /// Tweakie's own windows never wake it. Platforms that cannot watch return
+    /// [`DriverError::Unsupported`]; callers keep a slow fallback read.
     ///
-    /// Windows hooks `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_SHOW` and `EVENT_OBJECT_HIDE`
-    /// for top-level windows. macOS observes the virtual-desktop (Space) change and app
-    /// activation/hide/unhide notifications — the workspace events available without
-    /// Accessibility permission; a window moved inside one Space is left to the caller's
-    /// fallback.
+    /// Windows hooks `EVENT_OBJECT_SHOW`, `HIDE`, `LOCATIONCHANGE`, `DESTROY` and `REORDER` for
+    /// top-level windows and skips Tweakie's own process. macOS observes the virtual-desktop
+    /// (Space) change and app activation/hide/unhide notifications — the workspace events
+    /// available without Accessibility permission; activating Tweakie itself does not wake it,
+    /// and a window moved inside one Space is left to the caller's fallback.
     fn watch_geometry(&self, on_change: GeometryCallback) -> Result<WatchId> {
         let _ = on_change;
         Err(DriverError::unsupported("watch_geometry", self.platform()))

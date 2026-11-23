@@ -1,4 +1,4 @@
-//! A listen-only watch of window geometry (`EVENT_OBJECT_LOCATIONCHANGE` / `SHOW` / `HIDE`).
+//! A listen-only watch of window geometry (move, resize, show, hide, close and z-order).
 //!
 //! One out-of-context WinEvent hook runs on its own thread with a message loop
 //! ([`super::winevent`]). A caller that scores occlusion from `visible_windows` re-reads that
@@ -9,26 +9,23 @@
 //! a busy loop that also changes nothing the caller reads (`visible_windows` never lists
 //! Tweakie).
 //!
-//! Wakes are coalesced to one per [`COALESCE`] on the hook thread: a drag posts many location
-//! changes per frame, and a re-read that often is wasted work. A caller keeps a slow fallback
-//! read anyway, because the last event of a drag can fall inside a coalescing window and because
+//! Every change wakes the caller once, with no coalescing here: a throttle that dropped an event
+//! inside its window would also drop the last event of a drag, and no move follows to replace it,
+//! so the caller would keep a stale list until its fallback. A caller that pays per read throttles
+//! its reads itself and keeps the change marked. The caller keeps a slow fallback anyway, because
 //! remote-desktop sessions and display changes can drop events.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
 use driver::{GeometryCallback, Result, WatchId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
+    EVENT_OBJECT_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 use crate::winevent;
-
-/// The shortest gap between two wakes while windows move.
-const COALESCE: Duration = Duration::from_millis(50);
 
 /// Geometry watches owned by this driver. The contract's "unknown ids are ignored" lives here,
 /// so a second caller cannot disturb the first.
@@ -40,28 +37,16 @@ pub(crate) struct Manager {
 
 impl Manager {
     pub(crate) fn watch(&self, on_change: GeometryCallback) -> Result<WatchId> {
-        // The hook thread delivers one event at a time, so a plain last-wake stamp is enough.
-        let last = Arc::new(Mutex::new(None::<Instant>));
         let handler: winevent::Handler = Arc::new(move |event, _hwnd| {
-            if !watched(event) {
-                return;
+            if watched(event) {
+                on_change();
             }
-            let now = Instant::now();
-            let mut last = lock(&last);
-            if !due(*last, now) {
-                return;
-            }
-            *last = Some(now);
-            drop(last);
-            on_change();
         });
         let raw = self.next_id.fetch_add(1, Ordering::Relaxed);
-        // One hook covers SHOW through LOCATIONCHANGE; the handler keeps only the three events
-        // that change geometry (the range also carries focus, selection and state changes).
         let watch = winevent::start(
             "watch_geometry",
             "tweakie-geometry-hook",
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_LOCATIONCHANGE,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             handler,
@@ -92,16 +77,17 @@ impl Drop for Manager {
     }
 }
 
+/// Which events of the hook's range change what `visible_windows` would report. Focus, selection
+/// and state changes arrive in the same range and are not geometry.
 fn watched(event: u32) -> bool {
     matches!(
         event,
-        EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE
+        EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_LOCATIONCHANGE
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_REORDER
     )
-}
-
-/// Whether a wake at `now` may be delivered after one at `previous`.
-fn due(previous: Option<Instant>, now: Instant) -> bool {
-    previous.is_none_or(|previous| now.saturating_duration_since(previous) >= COALESCE)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,22 +99,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_drag_wakes_once_per_coalescing_window() {
-        let start = Instant::now();
-        assert!(due(None, start));
-        assert!(!due(Some(start), start + COALESCE / 2));
-        assert!(!due(
-            Some(start),
-            start + COALESCE - Duration::from_millis(1)
-        ));
-        assert!(due(Some(start), start + COALESCE));
-    }
-
-    #[test]
-    fn only_geometry_events_wake() {
-        assert!(watched(EVENT_OBJECT_SHOW));
-        assert!(watched(EVENT_OBJECT_HIDE));
-        assert!(watched(EVENT_OBJECT_LOCATIONCHANGE));
+    fn every_geometry_change_wakes_once() {
+        for event in [
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_REORDER,
+        ] {
+            assert!(watched(event), "{event:#x} changes the window list");
+        }
         assert!(!watched(0));
     }
 }
