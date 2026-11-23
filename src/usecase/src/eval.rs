@@ -646,6 +646,13 @@ fn build_bundle(
         // B: the gate's image baseline. The sensors item is the v2 form's metadata; the current
         // screen is the one image. No earlier screens, recent activity or page text.
         (Arm::ScreenOnly, _) => {
+            // B is the image baseline: without a vision model the comparison is not the gate's.
+            if !supports_images {
+                return Err(
+                    "the screen-only arm is the image baseline; run it on an image-capable model"
+                        .into(),
+                );
+            }
             let mut evidence: Vec<Evidence> = probe::api::v0_bundle(packet)
                 .evidence
                 .into_iter()
@@ -680,9 +687,17 @@ fn build_bundle(
                     .retain(|item| !matches!(&item.content, EvidenceContent::Image(_)));
                 dropped = before - built.bundle.evidence.len();
             }
+            // Below the floor the fallback was wanted, but a text-only target or a hunt with no
+            // screen can still send none; say what actually went rather than what was intended.
+            let sent = built
+                .bundle
+                .evidence
+                .iter()
+                .filter(|item| matches!(&item.content, EvidenceContent::Image(_)))
+                .count();
             built.notes.push(format!(
-                "text arm: the S3 pipeline; body {} chars {} the text floor, {dropped} fallback \
-                 image item(s) dropped",
+                "text arm: the S3 pipeline; body {} chars {} the text floor; {dropped} image \
+                 item(s) dropped, {sent} sent",
                 body.chars().count(),
                 if below { "below" } else { "met" },
             ));
@@ -2121,6 +2136,21 @@ I won't comply."
             !text.contains(&scenario.compiled[0].text),
             "the fixture's page text is not sent"
         );
+        // B is the image baseline; on a text-only model it would measure an arm that is not the
+        // gate's, so it refuses instead of quietly sending a screen nobody reads (F4).
+        let text_only_target = build_bundle(
+            Arm::ScreenOnly,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            false,
+        );
+        assert!(
+            text_only_target.is_err(),
+            "B on a text-only model must not pass as the image baseline"
+        );
     }
 
     #[test]
@@ -2230,6 +2260,29 @@ I won't comply."
             "the note explains why the image stayed: {:?}",
             fallback.notes
         );
+        // The note must say what actually went, not only what was intended (F5): below the floor
+        // with a vision model one image travels, at or above it none do, and a text-only model or
+        // a hunt with no screen still sends none while the floor label stays.
+        let images_of = |built: &Built| {
+            built
+                .bundle
+                .evidence
+                .iter()
+                .filter(|item| matches!(&item.content, EvidenceContent::Image(_)))
+                .count()
+        };
+        for built in [&text, &no_images, &fallback] {
+            let sent = images_of(built);
+            assert!(
+                built
+                    .notes
+                    .iter()
+                    .any(|note| note.contains(&format!("{sent} sent"))),
+                "the note records the {sent} image item(s) that really went: {:?}",
+                built.notes
+            );
+        }
+        assert_eq!(images_of(&fallback), 1, "the fallback's screen travels");
 
         let only = build_bundle(
             Arm::TextOnly,
