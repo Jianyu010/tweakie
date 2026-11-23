@@ -312,6 +312,19 @@ fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> 
         && policy_revision == b.policy.revision()
 }
 
+/// Clears the buffer when another in-process writer published a capture-policy revision this
+/// buffer has not seen: its frames and bodies may belong to an app that is no longer allowed.
+/// Call with the buffer lock held, as every writer publishes under it (the lock order is
+/// buffer-then-driver), so the cached revision never moves without the clear.
+fn sync_policy(b: &mut Buffer, driver: &dyn OsDriver, now: SystemTime) {
+    let revision = driver.capture_policy_revision();
+    if b.policy_revision != revision {
+        b.clear();
+        b.policy_revision = revision;
+        b.active_since = now;
+    }
+}
+
 /// Whether this tail captured `display` during the tail and found its screen unchanged.
 fn tail_saw_unchanged(b: &Buffer, tail: Option<&TailCapture>, display: u64) -> bool {
     tail.is_some_and(|tail| {
@@ -382,18 +395,9 @@ impl Recording {
             return false;
         }
         let mut b = lock(&self.buffer);
-        // Read the revision under the buffer lock, as `set_allowed_apps` publishes it: a value
-        // read before the lock could be written back after a concurrent allowlist change and
-        // leave the buffer on a revision the driver has already left (the lock order is
-        // buffer-then-driver, as it is for every writer).
-        let revision = self.driver.capture_policy_revision();
-        if b.policy_revision != revision {
-            // Another writer changed the allowlist without going through this Recorder: the ring
-            // may hold text from an app that is no longer allowed.
-            b.clear();
-            b.policy_revision = revision;
-            b.active_since = now;
-        }
+        // Another writer may have changed the allowlist without going through this Recorder: the
+        // ring may hold text from an app that is no longer allowed.
+        sync_policy(&mut b, &*self.driver, now);
         if !b.listening() {
             return false;
         }
@@ -428,16 +432,11 @@ impl Recording {
         // Hold the buffer lock across publication and clearing. A snapshot therefore returns
         // either the old buffer before the change or the cleared buffer after it, never a mixture.
         self.driver.set_allowed_apps(apps);
-        let revision = self.driver.capture_policy_revision();
         // Clear whenever the buffer is not on the driver's current revision, whether this save
         // advanced it or a writer outside this Recorder did. The cached revision must never move
         // without a clear: a no-op save after a foreign change would otherwise hide that change
         // and keep bodies read under the old policy.
-        if b.policy_revision != revision {
-            b.clear();
-            b.active_since = now;
-        }
-        b.policy_revision = revision;
+        sync_policy(&mut b, &*self.driver, now);
         match front {
             Ok(app) => {
                 update_access(&mut b, &app, now);
@@ -601,7 +600,10 @@ impl Recording {
         // An excluded app in front does not empty the clip: its pixels are already left out and
         // its name and input never entered the buffer (#164).
         let hold = check_pause(&*self.driver, &self.buffer, now);
-        let b = lock(&self.buffer);
+        let mut b = lock(&self.buffer);
+        // The clip is a read of the ring too: a revision another writer published since the last
+        // entry may have revoked the app those bodies came from, so clear before handing any out.
+        sync_policy(&mut b, &*self.driver, now);
         // Nothing stamped before the last clear leaves, even when the loop pushed it after the
         // clear: a focus read that began earlier may name an app that is now excluded.
         let cutoff = cutoff.max(b.cleared_at);

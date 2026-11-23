@@ -2178,6 +2178,25 @@ mod tests {
     }
 
     #[test]
+    fn a_revision_published_elsewhere_clears_the_clip_before_a_snapshot_hands_it_back() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "read under the old allowlist", 1)));
+        assert_eq!(r.snapshot(window()).spans.len(), 1);
+
+        // Another writer revokes access without going through this Recorder. The next read of the
+        // ring -- including the clip the model sees -- must not hand the body back.
+        driver.set_allowed_apps(vec!["com.apple.mail".into()]);
+        let clip = r.snapshot(window());
+        assert!(
+            clip.spans.is_empty(),
+            "bodies from an app that may no longer be allowed must not reach the clip"
+        );
+        r.stop();
+    }
+
+    #[test]
     fn a_noop_allowlist_save_does_not_hide_a_foreign_revision_change() {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
