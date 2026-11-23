@@ -265,16 +265,39 @@ fn wait_for_leave_events(
         }
         let left = limit.saturating_sub(started.elapsed());
         if left.is_zero() {
+            if focus.is_closed() {
+                return None;
+            }
+            // A departure the watch recorded before this check but that the loop has not consumed
+            // yet is the same answer the event branch would give, and its own time wins.
+            let generation = focus.generation();
+            if generation != seen
+                && let Some(change) = focus.latest()
+                && change.pid.is_some_and(|pid| pid != own)
+            {
+                return Some(change.at);
+            }
             // The fallback reads fit only the wait's first half when the limit is shorter than
             // the fallback (the return tail's grace): a switch in the second half whose watch
             // event was missed would end the wait with no tail. Read once more at the deadline,
             // as the polling did before the watch.
             let read_started = SystemTime::now();
-            let departure = read_departure(driver, focus, own, read_started);
+            let departure = read_departure(driver, focus, own, generation, read_started);
             if focus.is_closed() || cancel.is_cancelled() {
                 return None;
             }
-            return departure;
+            if departure.is_some() {
+                return departure;
+            }
+            // A departure recorded while the read ran is the last thing this wait can see: the
+            // read above left the change unconsumed rather than erasing it.
+            if focus.generation() != generation
+                && let Some(change) = focus.latest()
+                && change.pid.is_some_and(|pid| pid != own)
+            {
+                return Some(change.at);
+            }
+            return None;
         }
         let until_fallback = next_fallback.saturating_duration_since(Instant::now());
         if !until_fallback.is_zero() {
@@ -301,7 +324,7 @@ fn wait_for_leave_events(
         let reading = focus.generation();
         let read_started = SystemTime::now();
         next_fallback = Instant::now() + fallback;
-        if let Some(left_at) = read_departure(driver, focus, own, read_started) {
+        if let Some(left_at) = read_departure(driver, focus, own, reading, read_started) {
             if cancel.is_cancelled() {
                 return None;
             }
@@ -314,18 +337,24 @@ fn wait_for_leave_events(
 /// One direct focus read. A departure from `own` returns the watch's own time for the switch
 /// when the watch dated one during the read, else the moment the read began; a read that fails
 /// or still shows Tweakie is not a departure.
+///
+/// The reading is published only when no change arrived while it ran: a poll that still shows
+/// Tweakie must not erase a departure the watch recorded meanwhile (the caller consumes that
+/// change next, and at the deadline this is the last chance to see it).
 fn read_departure(
     driver: &dyn OsDriver,
     focus: &FocusEvents,
     own: u32,
+    reading: u64,
     read_started: SystemTime,
 ) -> Option<SystemTime> {
     match driver.focused_app() {
         Ok(app) => {
-            focus.note(app.pid, read_started);
-            app.pid
-                .is_some_and(|pid| pid != own)
-                .then(|| focus.watched_at(app.pid).unwrap_or(read_started))
+            let departed = app.pid.is_some_and(|pid| pid != own);
+            if departed || focus.generation() == reading {
+                focus.note(app.pid, read_started);
+            }
+            departed.then(|| focus.watched_at(app.pid).unwrap_or(read_started))
         }
         Err(_) => None,
     }
@@ -666,6 +695,60 @@ mod tests {
             reads.load(Ordering::Relaxed),
             3,
             "seed, midpoint and deadline reads"
+        );
+    }
+
+    #[test]
+    fn a_departure_the_watch_recorded_at_the_deadline_still_starts_the_tail() {
+        // The seed read answers "still here", but the watch reported a departure while it ran
+        // and the wait reaches its deadline without consuming it (F13). The recorded event must
+        // win over the direct read, and must not be erased by it.
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let reads = Arc::new(AtomicU32::new(0));
+        let seen = reads.clone();
+        let watcher = driver.clone();
+        *driver.during_read.lock().unwrap() = Some(Box::new(move || {
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                watcher.change(Some(own + 1));
+            }
+        }));
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            Duration::ZERO,
+            FOCUS_FALLBACK,
+            &Cancel::default(),
+        );
+        assert!(
+            left_at.is_some(),
+            "the recorded departure still starts the tail"
+        );
+        assert_eq!(
+            focus.latest().expect("the switch").observed,
+            Observed::Event,
+            "the direct read did not overwrite the watch's event"
+        );
+    }
+
+    #[test]
+    fn a_reading_that_still_shows_tweakie_does_not_erase_a_recorded_departure() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        focus.note(Some(own), SystemTime::now());
+        let reading = focus.generation();
+        driver.change(Some(own + 1));
+        // The read starts after the event, so a plain note would be dated later and overwrite it.
+        thread::sleep(Duration::from_millis(2));
+        let read_started = SystemTime::now();
+        assert!(read_departure(&*driver, &focus, own, reading, read_started).is_none());
+        assert_eq!(
+            focus.latest().expect("the switch").observed,
+            Observed::Event,
+            "a poll that still shows Tweakie must not erase the departure"
         );
     }
 
