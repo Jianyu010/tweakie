@@ -120,10 +120,18 @@ pub fn digest(
         (covered_from > since).then(|| covered_from.duration_since(since).unwrap_or_default());
     // The event list and the ring start are separate inputs: an event before the ring's oldest
     // entry must not name or count into the opening segment, while one exactly at that entry is
-    // the switch that names it. An event exactly at `since` belongs to the previous interval.
+    // the switch that names it. A switch exactly at `since` names the opening too: the previous
+    // digest ends there and cannot start a zero-length segment, so this is its only rendering.
+    // Its other actions at the boundary instant stay with the previous interval.
     let in_interval: Vec<&AttentionEvent> = events
         .iter()
-        .filter(|event| event.at > since && event.at >= covered_from && event.at <= at)
+        .filter(|event| {
+            event.at <= at
+                && event.at >= covered_from
+                && (event.at > since
+                    || (event.at == since
+                        && matches!(&event.kind, AttentionEventKind::FocusChanged { .. })))
+        })
         .collect();
     IntervalDigest {
         // A covered stretch of zero length has no episode: when the ring starts at or after
@@ -687,13 +695,16 @@ mod tests {
     }
 
     #[test]
-    fn an_event_at_since_belongs_to_the_previous_interval() {
+    fn a_switch_at_since_names_the_opening_but_its_actions_do_not_count() {
+        // The previous digest ends at this instant and cannot render a zero-length segment, so
+        // the boundary switch names this interval's opening segment. A click at the boundary
+        // instant was already counted by the previous interval and stays out here.
         let events = vec![focus(0, "Safari", "Paper"), click(0), click(10)];
         let digest = digest(t(0), t(900), &events, t(0), &[], None);
         assert_eq!(
-            digest.episodes[0].target, None,
-            "the switch at `since` was already delivered with the previous digest"
+            digest.episodes[0].target.as_deref(),
+            Some("Safari — \"Paper\"")
         );
-        assert_eq!(digest.episodes[0].clicks, 1, "the other click is in");
+        assert_eq!(digest.episodes[0].clicks, 1, "the boundary click stays out");
     }
 }
