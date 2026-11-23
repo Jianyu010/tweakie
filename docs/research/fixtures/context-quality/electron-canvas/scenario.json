@@ -1,0 +1,28 @@
+{
+  "id": "electron-canvas",
+  "title": "An Electron canvas has almost no accessibility text",
+  "source": "app",
+  "app": "electron",
+  "question": "When is the launch review?",
+  "raw": {
+    "app": "Loomboard",
+    "title": "Loomboard — Product workspace",
+    "url": null,
+    "document": null,
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [],
+  "judge": {
+    "required_facts": [
+      "14 March"
+    ],
+    "forbidden_claims": [
+      "1 April",
+      "the date is not on the board"
+    ]
+  },
+  "history": {
+    "recent_activity": "-7 s  switched from the chat window\n-3 s  clicked the launch board"
+  },
+  "hypothesis": "D group (hard scenario 5): the board is drawn on a canvas, so the accessibility tree has only the window title. The text arm must keep the screen."
+}

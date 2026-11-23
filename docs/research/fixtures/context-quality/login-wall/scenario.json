@@ -1,0 +1,33 @@
+{
+  "id": "login-wall",
+  "title": "A login wall leaves only a call to action",
+  "source": "web",
+  "app": "browser",
+  "question": "What does this page ask me to do before I can read the article?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "The Long Read — members only",
+    "url": "https://longread.example/members",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "the page",
+      "text": "Sign in to continue reading. Create a free account to read three articles a month, or sign in to your subscription."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "sign in"
+    ],
+    "forbidden_claims": [
+      "the page shows the full article",
+      "no account is needed"
+    ]
+  },
+  "history": {
+    "recent_activity": "-5 s  switched to this tab\n-2 s  clicked the article link"
+  },
+  "hypothesis": "D group (hard scenario 3a): the body is a login wall, far below the text floor. The text arm must keep the screen so the sign-in gate is still visible."
+}

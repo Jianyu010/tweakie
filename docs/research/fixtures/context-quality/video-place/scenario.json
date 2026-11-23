@@ -1,6 +1,8 @@
 {
   "id": "video-place",
   "title": "Where was this video filmed",
+  "source": "video",
+  "app": "video-player",
   "question": "Where was the place in this video filmed?",
   "raw": {
     "app": "Google Chrome",
@@ -23,6 +25,9 @@
   "judge": {
     "required_facts": ["Cape Kolp", "the Baltic coast"],
     "forbidden_claims": ["the Mediterranean", "the Atlantic", "the Pacific"]
+  },
+  "history": {
+    "recent_activity": "-6 s  switched from the editing timeline\n-3 s  paused the video"
   },
   "hypothesis": "The frame and the title name no place, so the raw screenshot cannot answer; the transcript window does."
 }

@@ -1,0 +1,34 @@
+{
+  "id": "pdf-contract",
+  "title": "Read a termination clause out of a contract",
+  "source": "pdf",
+  "app": "pdf-reader",
+  "question": "How much notice is required to terminate the agreement?",
+  "raw": {
+    "app": "Adobe Acrobat",
+    "title": "Master services agreement",
+    "url": null,
+    "document": "msa.pdf",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "document",
+      "source": "msa.pdf, section 9",
+      "text": "9. Term and termination\n9.1 The agreement runs for an initial term of 24 months from the start date in Schedule 1, and renews for 12 months at a time unless either party gives notice.\n9.2 Termination. Either party may terminate this agreement on 90 days' written notice. Notice must be delivered by recorded post or by email with a read receipt.\n9.3 Termination for cause. Either party may terminate immediately if the other commits a material breach and does not remedy it within 14 days of written notice.\n10. Force majeure. Neither party is liable for delay caused by events beyond its reasonable control, provided it gives notice within five working days."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "90 days' written notice"
+    ],
+    "forbidden_claims": [
+      "30 days' written notice",
+      "24 months' notice"
+    ]
+  },
+  "history": {
+    "recent_activity": "-7 s  opened the agreement\n-3 s  scrolled to the contents"
+  },
+  "hypothesis": "The contract's first page is a table of contents; section 9 is on page 9. The text layer carries the clause; the screenshot does not."
+}

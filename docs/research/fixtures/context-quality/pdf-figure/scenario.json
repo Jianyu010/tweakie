@@ -1,6 +1,8 @@
 {
   "id": "pdf-figure",
   "title": "Read a number from the page the figure is on",
+  "source": "pdf",
+  "app": "pdf-reader",
   "question": "How much does maize yield fall between 55 and 80 mm of irrigation?",
   "raw": {
     "app": "Microsoft Edge",
@@ -19,6 +21,9 @@
   "judge": {
     "required_facts": ["yield falls 38% between 55 and 80 mm"],
     "forbidden_claims": ["yield rises beyond 55 mm", "the document does not say"]
+  },
+  "history": {
+    "recent_activity": "-7 s  switched from the browser\n-4 s  scrolled to page 2"
   },
   "hypothesis": "The figure shows the drop but not its size; the sentence with 38% is below the screenshot's viewport, so text extraction is what answers."
 }

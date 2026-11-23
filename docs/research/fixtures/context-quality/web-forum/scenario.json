@@ -1,0 +1,33 @@
+{
+  "id": "web-forum",
+  "title": "Follow a thread to its accepted answer",
+  "source": "web",
+  "app": "browser",
+  "question": "How did the original poster fix the flickering?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Flickering on a second monitor — solved",
+    "url": "https://forum.example/t/flicker-4821",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://forum.example/t/flicker-4821",
+      "text": "Accepted answer\nOriginal poster: Turning off hardware acceleration in Settings → System fixed it. The flicker stopped immediately, and the machine has stayed stable for a week. A cable swap and a driver update did nothing on their own.\nEarlier replies\nReply 3: Try a different cable first; dock cables fail quietly.\nReply 7: Check whether the panel runs at 60 Hz through the dock. Some docks only pass 30 Hz.\nReply 11: If software rendering is acceptable for your work, disabling hardware acceleration is the fastest test."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "disabling hardware acceleration"
+    ],
+    "forbidden_claims": [
+      "buying a new monitor",
+      "replacing the dock"
+    ]
+  },
+  "history": {
+    "recent_activity": "-10 s  opened the thread from search\n-4 s  scrolled to the accepted answer"
+  },
+  "hypothesis": "The accepted answer is below the fold behind a long thread header. The raw screenshot shows the question; the text carries the accepted answer."
+}

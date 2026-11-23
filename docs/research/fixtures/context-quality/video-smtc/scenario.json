@@ -1,0 +1,28 @@
+{
+  "id": "video-smtc",
+  "title": "A silent video names its place only on screen",
+  "source": "video",
+  "app": "video-player",
+  "question": "Where was this video filmed?",
+  "raw": {
+    "app": "VLC media player",
+    "title": "Cape Kolp — a Baltic coast walk",
+    "url": null,
+    "document": null,
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [],
+  "judge": {
+    "required_facts": [
+      "Cape Kolp"
+    ],
+    "forbidden_claims": [
+      "the Mediterranean",
+      "the Pacific"
+    ]
+  },
+  "history": {
+    "recent_activity": "-6 s  paused the video\n-3 s  moved the pointer to the title bar"
+  },
+  "hypothesis": "D group (hard scenario 4): no subtitles, so the player reports titles and progress only. The text arm must keep the screen, whose overlay names the place."
+}

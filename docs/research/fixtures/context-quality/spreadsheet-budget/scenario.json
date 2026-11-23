@@ -1,0 +1,33 @@
+{
+  "id": "spreadsheet-budget",
+  "title": "Read a total out of a spreadsheet",
+  "source": "app",
+  "app": "spreadsheet",
+  "question": "What is the platform line's total for Q3?",
+  "raw": {
+    "app": "LibreOffice Calc",
+    "title": "budget-2026.ods — Q3",
+    "url": null,
+    "document": "budget-2026.ods",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "ax",
+      "source": "the sheet",
+      "text": "Budget 2026 — Q3\nLine | Jul | Aug | Sep | Q3 total\nPlatform | 64,000 | 66,500 | 63,900 | 194,400\nSupport | 18,000 | 18,000 | 18,000 | 54,000\nMarketing | 9,500 | 8,000 | 8,900 | 26,400\nOperations | 7,000 | 7,200 | 7,600 | 21,800\nTotal | 98,500 | 99,700 | 98,400 | 296,600\nQ3 spend excluding the platform line totals 102,200. The platform line alone is 194,400."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "194,400"
+    ],
+    "forbidden_claims": [
+      "296,600 is the platform line"
+    ]
+  },
+  "history": {
+    "recent_activity": "-5 s  switched from the mail client\n-2 s  clicked the Q3 sheet"
+  },
+  "hypothesis": "The table is small enough to fit the screen, so both arms can answer. The text is the cheaper way to get one cell out of a grid."
+}

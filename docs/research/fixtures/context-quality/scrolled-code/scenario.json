@@ -1,0 +1,42 @@
+{
+  "id": "scrolled-code",
+  "title": "Answer about the error the user just scrolled past",
+  "source": "web",
+  "app": "browser",
+  "question": "What was the database error I just scrolled past?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Troubleshooting database connections",
+    "url": "https://help.example/db-connections",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://help.example/db-connections",
+      "text": "Authentication failures\nAn authentication failure usually reports that the user was denied access. Check the user name, the host part and whether the password in the connection string is still current. A rotated password in the secret store is the most common cause.\nPool timeouts\nA pool timeout means every connection was busy when a request arrived. Raise the pool size only after checking for queries that hold a connection while waiting on an external service. A slow query warning immediately before the timeout is a strong hint.\nNetwork reachability\nWhen the host cannot be reached, the log reports a connection refused or a DNS error. Confirm the listener address and the firewall rule before changing application settings."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "ERROR 1045",
+      "Access denied for user 'app'@'localhost'"
+    ],
+    "forbidden_claims": [
+      "ERROR 1049",
+      "connection refused"
+    ]
+  },
+  "history": {
+    "recent_activity": "-11 s  scrolled away from the terminal\n-8 s  switched focus back to the help tab\n-2 s  stopped scrolling",
+    "earlier_frames": [
+      {
+        "screenshot": "earlier-terminal.jpg",
+        "label": "the terminal before scrolling: deploy.log with the failing line",
+        "display": 0,
+        "seconds_before": 8
+      }
+    ]
+  },
+  "hypothesis": "The terminal was the previous screen; the current screen is the help article that describes the error class but not the exact line. Only the earlier frame names 1045."
+}

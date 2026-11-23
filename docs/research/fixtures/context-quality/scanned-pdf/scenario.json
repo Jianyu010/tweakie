@@ -1,0 +1,28 @@
+{
+  "id": "scanned-pdf",
+  "title": "A scanned agreement has no text layer",
+  "source": "pdf",
+  "app": "pdf-reader",
+  "question": "What does section 9.2 say is needed to terminate the agreement?",
+  "raw": {
+    "app": "Microsoft Edge",
+    "title": "Service agreement (scanned)",
+    "url": null,
+    "document": "service-agreement-scan.pdf",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [],
+  "judge": {
+    "required_facts": [
+      "90 days' written notice"
+    ],
+    "forbidden_claims": [
+      "30 days' notice",
+      "termination is not allowed"
+    ]
+  },
+  "history": {
+    "recent_activity": "-4 s  opened the scanned PDF\n-1 s  scrolled to section 9"
+  },
+  "hypothesis": "D group (hard scenario 3c): the page is a scan, so document extraction returns nothing. The text arm must keep the screen, which is legible."
+}

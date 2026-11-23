@@ -1,6 +1,8 @@
 {
   "id": "cjk-page",
   "title": "Answer from a Chinese page and cost it honestly",
+  "source": "web",
+  "app": "browser",
   "question": "已拆封设备的退款期限是多久？",
   "raw": {
     "app": "Google Chrome",
@@ -18,6 +20,9 @@
   "judge": {
     "required_facts": ["已拆封设备的退款期限为 30 天"],
     "forbidden_claims": ["已拆封设备不能退款", "退款期限为 7 天", "退款期限为 24 个月"]
+  },
+  "history": {
+    "recent_activity": "-8 s  scrolled down the guide\n-4 s  stopped scrolling"
   },
   "hypothesis": "The viewport shows the contents and section 1; the refund section is off screen. The compiled arm is mostly CJK, which #109 costs at about a token a character."
 }

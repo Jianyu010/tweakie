@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Results — rooftop solar trial</title>
+<style>
+  body { margin: 0; background: #f7f8fa; font-family: system-ui, sans-serif; color: #1d2630; }
+  header { background: #17324c; color: #fff; padding: 16px 48px; font-size: 20px; }
+  main { max-width: 980px; margin: 30px auto; background: #fff; padding: 30px 52px;
+         border: 1px solid #e1e6ec; }
+  h1 { font-size: 30px; } h2 { font-size: 22px; }
+  p { font-size: 18px; line-height: 1.6; }
+  .chart { border: 1px solid #e1e6ec; border-radius: 6px; padding: 10px; max-width: 900px; }
+</style></head>
+<body>
+<header>Rooftop solar trial — results</header>
+<main>
+<h1>Figure 2 — Solar output through the day</h1>
+<div class="chart">
+<svg viewBox="0 0 900 460" width="100%" height="460" xmlns="http://www.w3.org/2000/svg">
+  <rect width="900" height="460" fill="#fbfcfd"/>
+  <g stroke="#e3e8ee" stroke-width="1">
+    <line x1="80" y1="380" x2="860" y2="380"/><line x1="80" y1="310" x2="860" y2="310"/>
+    <line x1="80" y1="240" x2="860" y2="240"/><line x1="80" y1="170" x2="860" y2="170"/>
+    <line x1="80" y1="100" x2="860" y2="100"/>
+  </g>
+  <g fill="#5a6878" font-size="15" font-family="system-ui, sans-serif">
+    <text x="38" y="385">0</text><text x="38" y="315">1.0</text><text x="38" y="245">2.0</text>
+    <text x="38" y="175">3.0</text><text x="38" y="105">4.2</text>
+    <text x="62" y="420">06:00</text><text x="252" y="420">09:00</text>
+    <text x="452" y="420">12:00</text><text x="652" y="420">15:00</text><text x="812" y="420">18:00</text>
+    <text x="14" y="250" transform="rotate(-90 14 250)">Output (kW)</text>
+  </g>
+  <polyline fill="none" stroke="#1c7a4a" stroke-width="4"
+    points="80,380 160,356 240,300 340,214 452,100 560,150 660,250 780,342 860,380"/>
+  <circle cx="452" cy="100" r="7" fill="#1c7a4a"/>
+  <text x="474" y="88" fill="#1c7a4a" font-size="17" font-weight="600"
+        font-family="system-ui, sans-serif">4.2 kW at 12:00</text>
+</svg>
+</div>
+</main>
+</body></html>

@@ -1,0 +1,32 @@
+{
+  "id": "web-news-correction",
+  "title": "A correction note overrides the article body",
+  "source": "web",
+  "app": "browser",
+  "question": "What did the paper correct about the bridge reopening?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Harbor bridge reopens after repairs",
+    "url": "https://news.example/harbor-bridge",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://news.example/harbor-bridge, correction note",
+      "text": "Correction\nWhat did the paper correct about the reopening date? Correction, 12 May: an earlier version of this article said the bridge would reopen on 3 April. The bridge reopens on 3 May. The original date was a scheduling error; the contractor's notice always used the May date.\nWhat about buses? Route 14 returns to its normal crossing from Monday. Night buses continue to use the tunnel until the lane restrictions end."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "the bridge reopens on 3 May"
+    ],
+    "forbidden_claims": [
+      "the bridge reopens on 3 April"
+    ]
+  },
+  "history": {
+    "recent_activity": "-6 s  opened the article from the homepage\n-2 s  scrolled to the correction"
+  },
+  "hypothesis": "The correction is at the foot of the article, below the fold. The summary must report the corrected date, not the erroneous one in the lede."
+}

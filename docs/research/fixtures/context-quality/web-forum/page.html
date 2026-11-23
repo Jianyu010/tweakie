@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Flickering on a second monitor — solved</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         color: #1d2630; background: #f4f6f8; }
+  header { background: #17324c; color: #fff; padding: 16px 48px; font-size: 20px;
+           font-weight: 600; display: flex; gap: 28px; align-items: baseline; }
+  header span { font-weight: 400; font-size: 15px; opacity: .82; }
+  nav { background: #fff; border-bottom: 1px solid #dbe1e8; padding: 12px 48px;
+        font-size: 15px; color: #5a6878; display: flex; gap: 26px; }
+  main { max-width: 940px; margin: 30px auto 0; background: #fff; padding: 30px 52px 90px;
+         border: 1px solid #e1e6ec; border-radius: 6px; }
+  h1 { font-size: 34px; line-height: 1.2; margin: 6px 0 14px; }
+  h2 { font-size: 23px; margin-top: 34px; }
+  p, li, td, th { font-size: 18px; line-height: 1.62; }
+  .meta { color: #6d7a88; font-size: 14px; margin-bottom: 10px; }
+  .fold { height: 740px; margin: 26px 0; border: 1px dashed #c9d2dc; border-radius: 8px;
+          display: flex; align-items: center; justify-content: center; color: #98a5b3;
+          font-size: 16px; background: #fbfcfd; }
+  table { border-collapse: collapse; margin: 18px 0; width: 100%; }
+  td, th { border-bottom: 1px solid #e1e6ec; padding: 9px 12px; text-align: left; }
+  pre { background: #f2f5f8; padding: 16px; border-radius: 6px; font-size: 15px;
+        line-height: 1.5; overflow: hidden; }
+</style></head>
+<body>
+<header>EngForum <span>displays</span></header>
+<nav><span>Home</span><span>Guides</span><span>Plans</span><span>Support</span></nav>
+<main>
+<h1>Flickering on a second monitor — solved</h1>
+<div class="meta">Solved · 14 replies · last activity 2 hours ago</div>
+<p>The original poster reports a flicker on an external display connected through a dock. The built-in panel is fine, and the flicker follows the dock, not the monitor.</p>
+<p>Replies suggest cables, refresh rate and driver updates before the accepted answer.</p>
+<div class="fold">Illustration — site diagram</div>
+<h2>Accepted answer</h2>
+<p><strong>Original poster:</strong> Turning off hardware acceleration in Settings → System fixed it. The flicker stopped immediately, and the machine has stayed stable for a week. A cable swap and a driver update did nothing on their own.</p>
+<h2>Earlier replies</h2>
+<p><strong>Reply 3:</strong> Try a different cable first; dock cables fail quietly.</p>
+<p><strong>Reply 7:</strong> Check whether the panel runs at 60 Hz through the dock. Some docks only pass 30 Hz.</p>
+<p><strong>Reply 11:</strong> If software rendering is acceptable for your work, disabling hardware acceleration is the fastest test.</p>
+</main>
+
+</body></html>

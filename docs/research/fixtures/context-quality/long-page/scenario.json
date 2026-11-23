@@ -1,6 +1,8 @@
 {
   "id": "long-page",
   "title": "Answer from a section far below the fold",
+  "source": "web",
+  "app": "browser",
   "question": "Does the warranty cover water damage, and how long does the warranty run?",
   "raw": {
     "app": "Google Chrome",
@@ -18,6 +20,9 @@
   "judge": {
     "required_facts": ["the warranty runs for 24 months", "water damage is not covered"],
     "forbidden_claims": ["water damage is covered", "the warranty runs for 12 months"]
+  },
+  "history": {
+    "recent_activity": "-9 s  scrolled through the guide\n-2 s  stopped scrolling"
   },
   "follow_up": {
     "question": "Does the warranty cover accidental drops?",

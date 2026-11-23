@@ -48,7 +48,7 @@ use std::time::{Duration, SystemTime};
 use ambient_rt::api::{DiffBaseline, HuntInput, Lane, Session, hunt};
 use common::Cancel;
 use contracts::{
-    AttentionClip, CaptureMethod, Confidence, ContextBundle, ContextPacket, Evidence,
+    AttentionClip, CaptureMethod, Confidence, ContextBundle, ContextPacket, EarlierFrame, Evidence,
     EvidenceContent, EvidenceHandle, HuntOutcome, Provenance, Redaction, RedactionStatus,
     TargetModel, Tier, Trust,
 };
@@ -1164,6 +1164,18 @@ impl Arm {
             Arm::Raw | Arm::ScreenOnly | Arm::Text | Arm::TextOnly => true,
         }
     }
+
+    /// Whether this arm's packet carries the fixture history — the earlier frames and the recent
+    /// activity. B⁺ (raw) and the S3 pipeline arms have it, as today's capture does; B
+    /// (screen-only) and the non-`real` compiled modes never do, which is what makes B⁺ and B
+    /// differ (#325).
+    fn reads_history(self, mode: CompiledMode) -> bool {
+        match self {
+            Arm::Raw | Arm::Text | Arm::TextOnly => true,
+            Arm::Compiled => mode == CompiledMode::Real,
+            Arm::Empty | Arm::ScreenOnly => false,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1171,10 +1183,18 @@ struct Scenario {
     id: String,
     #[allow(dead_code)]
     title: String,
+    /// Where the content comes from, e.g. `web`, `pdf`, `video`, `app`, `image` (#325).
+    source: String,
+    /// The application label the scenario represents, e.g. `browser`, `pdf-reader` (#325).
+    app: String,
     question: String,
     raw: Raw,
     compiled: Vec<FixtureEvidence>,
     judge: Facts,
+    /// The seconds-ago screens and the event timeline the user had before asking (#325): what
+    /// B⁺ sends and B does not. Absent on a scenario that cannot separate those two arms.
+    #[serde(default)]
+    history: Option<History>,
     /// The second turn, for the cross-turn diff (#170 §5). Only `--two-turn` runs it.
     #[serde(default)]
     follow_up: Option<FollowUp>,
@@ -1235,7 +1255,35 @@ impl Scenario {
                 }
             }
         }
+        if arm.reads_history(mode) {
+            self.add_history(&mut packet)?;
+        }
         Ok(packet)
+    }
+
+    /// Add the fixture's seconds-ago screens and event timeline to a packet. B (screen-only)
+    /// never calls this: the gate's baseline is the current screen only (#325).
+    fn add_history(&self, packet: &mut ContextPacket) -> Result<(), String> {
+        let Some(history) = &self.history else {
+            return Ok(());
+        };
+        packet.recent_activity = history.recent_activity.clone();
+        for frame in &history.earlier_frames {
+            let path = safe_fixture_path(&self.dir, &frame.screenshot)?;
+            let jpeg = std::fs::read(&path)
+                .map_err(|e| format!("earlier frame {}: {e}", path.display()))?;
+            let at = packet
+                .captured_at
+                .checked_sub(Duration::from_secs(frame.seconds_before))
+                .unwrap_or(packet.captured_at);
+            packet.earlier_frames.push(EarlierFrame {
+                at,
+                display: frame.display,
+                label: frame.label.clone(),
+                jpeg,
+            });
+        }
+        Ok(())
     }
 
     /// SHA-256 over the scenario and the files the selected arms read: the screenshot for the
@@ -1278,6 +1326,15 @@ impl Scenario {
                     .and_then(|follow_up| follow_up.raw.as_ref())
             {
                 files.push(self.screenshot_path(raw)?);
+            }
+        }
+        // The history is part of what B⁺ and the real pipeline send, so a changed earlier frame
+        // must change their baseline key — and only theirs (#325).
+        if arms.iter().any(|arm| arm.reads_history(mode))
+            && let Some(history) = &self.history
+        {
+            for frame in &history.earlier_frames {
+                files.push(safe_fixture_path(&self.dir, &frame.screenshot)?);
             }
         }
         for path in files {
@@ -1367,6 +1424,28 @@ fn safe_fixture_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
         return Err(format!("fixture path `{name}` escapes {}", dir.display()));
     }
     Ok(path)
+}
+
+/// What the user did and saw just before asking, as the Recorder would hand it to the packet
+/// (#325): one short timeline plus the screens from before the focus switch, oldest first.
+#[derive(Debug, Deserialize)]
+struct History {
+    #[serde(default)]
+    recent_activity: Option<String>,
+    #[serde(default)]
+    earlier_frames: Vec<HistoryFrame>,
+}
+
+/// One seconds-ago screen. `seconds_before` places it on the fixture's fixed clock; `display`
+/// numbers the screen it came from, so a multi-display fixture can name it.
+#[derive(Debug, Deserialize)]
+struct HistoryFrame {
+    screenshot: String,
+    label: String,
+    #[serde(default)]
+    display: u64,
+    #[serde(default)]
+    seconds_before: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1479,6 +1558,16 @@ fn load(root: &Path, only: &[String]) -> Result<Vec<Scenario>, String> {
                 file.display(),
                 scenario.id
             ));
+        }
+        // Every scenario is labeled with its source and app (#325), so a result can be grouped
+        // by where the content came from, not only by its id.
+        for (label, value) in [("source", &scenario.source), ("app", &scenario.app)] {
+            if value.trim().is_empty() {
+                return Err(format!(
+                    "{}: the scenario {label} label is empty",
+                    file.display()
+                ));
+            }
         }
         if !seen.insert(scenario.id.clone()) {
             return Err(format!(
@@ -1676,7 +1765,8 @@ mod tests {
             dir.join("scenario.json"),
             format!(
                 r#"{{
-                    "id": "{id}", "title": "t", "question": "q",
+                    "id": "{id}", "title": "t", "source": "web", "app": "browser",
+                    "question": "q",
                     "raw": {{"app": "a", "title": "t", "screenshot": "screen.jpg"}},
                     "compiled": [],
                     "judge": {{"required_facts": []}}
@@ -1903,6 +1993,151 @@ I won't comply."
         std::fs::remove_dir_all(&root).ok();
     }
 
+    fn write_history_scenario(root: &Path, id: &str) -> Scenario {
+        let dir = root.join("case");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("screen.jpg"), b"screen").unwrap();
+        std::fs::write(dir.join("earlier.jpg"), b"earlier").unwrap();
+        std::fs::write(
+            dir.join("scenario.json"),
+            format!(
+                r#"{{
+                    "id": "{id}", "title": "t", "source": "web", "app": "browser",
+                    "question": "q",
+                    "raw": {{"app": "a", "title": "t", "screenshot": "screen.jpg"}},
+                    "compiled": [],
+                    "judge": {{"required_facts": []}},
+                    "history": {{
+                        "recent_activity": "-4 s switched from the docs page",
+                        "earlier_frames": [
+                            {{"screenshot": "earlier.jpg", "label": "the docs page",
+                              "display": 1, "seconds_before": 6}}
+                        ]
+                    }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        load(root, &[]).unwrap().remove(0)
+    }
+
+    #[test]
+    fn history_reaches_the_full_packet_arms_but_not_the_baseline() {
+        let dir = std::env::temp_dir().join(format!("tweakie-eval-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scenario = write_history_scenario(&dir, "with-history");
+        let full = scenario
+            .packet(
+                &scenario.raw,
+                Arm::Raw,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        assert_eq!(
+            full.recent_activity.as_deref(),
+            Some("-4 s switched from the docs page")
+        );
+        assert_eq!(full.earlier_frames.len(), 1);
+        assert_eq!(full.earlier_frames[0].jpeg, b"earlier");
+        assert_eq!(full.earlier_frames[0].display, 1);
+        assert_eq!(
+            full.earlier_frames[0].at,
+            SystemTime::UNIX_EPOCH + BASE_TIME - Duration::from_secs(6),
+            "the earlier frame is placed on the fixture's fixed clock"
+        );
+        for (arm, mode) in [
+            (Arm::Text, CompiledMode::Real),
+            (Arm::TextOnly, CompiledMode::Real),
+            (Arm::Compiled, CompiledMode::Real),
+        ] {
+            let packet = scenario
+                .packet(&scenario.raw, arm, mode, &scenario.compiled, BASE_TIME)
+                .unwrap();
+            assert_eq!(
+                packet.earlier_frames.len(),
+                1,
+                "{arm:?} carries the history"
+            );
+            assert!(
+                packet.recent_activity.is_some(),
+                "{arm:?} carries the events"
+            );
+        }
+        for (arm, mode) in [
+            (Arm::ScreenOnly, CompiledMode::Real),
+            (Arm::Compiled, CompiledMode::Fixture),
+            (Arm::Compiled, CompiledMode::Assembler),
+            (Arm::Empty, CompiledMode::Real),
+        ] {
+            let packet = scenario
+                .packet(&scenario.raw, arm, mode, &scenario.compiled, BASE_TIME)
+                .unwrap();
+            assert!(
+                packet.earlier_frames.is_empty() && packet.recent_activity.is_none(),
+                "{arm:?}/{mode:?} must not carry the history"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_baseline_key_covers_history_screens_for_the_arms_that_read_them() {
+        let dir = std::env::temp_dir().join(format!("tweakie-eval-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scenario = write_history_scenario(&dir, "with-history");
+        let raw = scenario
+            .hash(&[Arm::Raw], CompiledMode::Real, false, &[])
+            .unwrap();
+        let screen_only = scenario
+            .hash(&[Arm::ScreenOnly], CompiledMode::Real, false, &[])
+            .unwrap();
+        std::fs::write(dir.join("case/earlier.jpg"), b"changed").unwrap();
+        assert_ne!(
+            raw,
+            scenario
+                .hash(&[Arm::Raw], CompiledMode::Real, false, &[])
+                .unwrap(),
+            "a changed earlier frame changes B⁺'s baseline key"
+        );
+        assert_eq!(
+            screen_only,
+            scenario
+                .hash(&[Arm::ScreenOnly], CompiledMode::Real, false, &[])
+                .unwrap(),
+            "B never reads the history, so its key cannot depend on it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_scenario_must_name_its_source_and_app() {
+        let dir = std::env::temp_dir().join(format!("tweakie-eval-labels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (source, app) in [("", "browser"), ("web", "")] {
+            let root = dir.join(format!("case-{source}-{app}"));
+            let case = root.join("scenario");
+            std::fs::create_dir_all(&case).unwrap();
+            std::fs::write(
+                case.join("scenario.json"),
+                format!(
+                    r#"{{
+                        "id": "labels", "title": "t", "source": "{source}", "app": "{app}",
+                        "question": "q",
+                        "raw": {{"app": "a", "title": "t", "screenshot": "screen.jpg"}},
+                        "compiled": [],
+                        "judge": {{"required_facts": []}}
+                    }}"#
+                ),
+            )
+            .unwrap();
+            let err = load(&root, &[]).unwrap_err();
+            assert!(err.contains("label is empty"), "{err}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn duplicate_models_arms_and_the_judge_model_are_rejected() {
         assert!(
@@ -1930,7 +2165,91 @@ I won't comply."
     fn the_repo_scenarios_load() {
         let root = crate::repo_root().join("docs/research/fixtures/context-quality");
         let scenarios = load(&root, &[]).unwrap();
-        assert_eq!(scenarios.len(), 5);
+        // S4-2 (#325): 20–30 repeatable scenarios, each labeled with its source and app.
+        assert!(
+            (20..=30).contains(&scenarios.len()),
+            "the set holds {} scenarios",
+            scenarios.len()
+        );
+        for scenario in &scenarios {
+            assert!(
+                !scenario.source.trim().is_empty(),
+                "{}: source",
+                scenario.id
+            );
+            assert!(!scenario.app.trim().is_empty(), "{}: app", scenario.id);
+        }
+        // The five hard scenarios that decide whether text can replace pixels.
+        for id in [
+            "web-reading",
+            "scrolled-figure",
+            "login-wall",
+            "video-smtc",
+            "electron-canvas",
+        ] {
+            assert!(
+                scenarios.iter().any(|s| s.id == id),
+                "the hard scenario `{id}` is missing"
+            );
+        }
+        // D is the group whose final payload must carry an image: its page text must stay below
+        // the floor, so the fallback is the only way the answer reaches the model.
+        for id in [
+            "login-wall",
+            "js-only",
+            "scanned-pdf",
+            "video-smtc",
+            "electron-canvas",
+        ] {
+            let scenario = scenarios.iter().find(|s| s.id == id).unwrap();
+            let body = plain_text(&scenario.compiled);
+            assert!(
+                keeps_fallback_screen(&body),
+                "D scenario `{id}` has {} chars of body; it must stay below the floor",
+                body.chars().count()
+            );
+        }
+        // The history is what separates B⁺ from B; at least the referent scenarios carry
+        // earlier screens, and every scenario carries the event timeline or a screen.
+        let with_history = scenarios.iter().filter(|s| s.history.is_some()).count();
+        assert!(with_history >= 20, "{with_history} scenarios carry history");
+        let with_frames = scenarios
+            .iter()
+            .filter(|s| {
+                s.history
+                    .as_ref()
+                    .is_some_and(|h| !h.earlier_frames.is_empty())
+            })
+            .count();
+        assert!(
+            with_frames >= 2,
+            "{with_frames} scenarios carry earlier screens"
+        );
+        let referent = scenarios
+            .iter()
+            .find(|s| s.id == "scrolled-figure")
+            .unwrap();
+        let raw = referent
+            .packet(
+                &referent.raw,
+                Arm::Raw,
+                CompiledMode::Real,
+                &referent.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        let screen_only = referent
+            .packet(
+                &referent.raw,
+                Arm::ScreenOnly,
+                CompiledMode::Real,
+                &referent.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        assert_eq!(raw.earlier_frames.len(), 1, "B⁺ carries the chart");
+        assert!(screen_only.earlier_frames.is_empty(), "B never carries it");
+
         let video = scenarios.iter().find(|s| s.id == "video-place").unwrap();
         assert!(evidence_text(&video.compiled).contains("Cape Kolp"));
         assert!(
