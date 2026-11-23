@@ -118,9 +118,12 @@ pub fn digest(
     let covered_from = since.max(ring_since).min(at);
     let gap =
         (covered_from > since).then(|| covered_from.duration_since(since).unwrap_or_default());
+    // The event list and the ring start are separate inputs: an event before the ring's oldest
+    // entry must not name or count into the opening segment, while one exactly at that entry is
+    // the switch that names it. An event exactly at `since` belongs to the previous interval.
     let in_interval: Vec<&AttentionEvent> = events
         .iter()
-        .filter(|event| event.at > since && event.at <= at)
+        .filter(|event| event.at > since && event.at >= covered_from && event.at <= at)
         .collect();
     IntervalDigest {
         // A covered stretch of zero length has no episode: when the ring starts at or after
@@ -281,7 +284,12 @@ fn episodes(from: SystemTime, at: SystemTime, events: &[&AttentionEvent]) -> Vec
                 // after `since`: it names the opening segment instead of being dropped. A second
                 // switch at the same instant would only make a zero-length segment, so it is
                 // folded into the name we already have.
-                if let Some(current) = episodes.last_mut() {
+                // A switch at `at` itself starts nothing: its segment would have zero length
+                // and take a line from a real one. The current segment already ends at `at`, and
+                // an instant has no duration worth a line.
+                if let Some(current) = episodes.last_mut()
+                    && event.at < at
+                {
                     if event.at > current.from {
                         current.to = event.at;
                         episodes.push(Episode::new(event.at, at, window_name(app, window_title)));
@@ -559,6 +567,52 @@ mod tests {
     }
 
     #[test]
+    fn an_event_before_the_evidence_start_does_not_name_the_opening_segment() {
+        // The collector can hold events the ring already dropped. The opening segment starts at
+        // the ring's oldest instant, so an earlier switch cannot name it and its actions cannot
+        // count into it even though the archive still has them.
+        let events = vec![
+            focus(100, "Old", "dropped"),
+            click(110),
+            focus(300, "Safari", "Paper"),
+            click(320),
+        ];
+        let digest = digest(t(0), t(900), &events, t(300), &[], None);
+        let first = &digest.episodes[0];
+        assert_eq!(first.from, t(300));
+        assert_eq!(first.target.as_deref(), Some("Safari — \"Paper\""));
+        assert_eq!(first.clicks, 1, "only the click inside the covered stretch");
+        assert_eq!(digest.episodes.len(), 1);
+        let rendered = digest.render();
+        assert!(!rendered.contains("dropped"), "{rendered}");
+    }
+
+    #[test]
+    fn a_switch_at_the_interval_end_starts_no_zero_length_episode() {
+        let events = vec![
+            focus(60, "Safari", "Paper"),
+            click(120),
+            focus(900, "Xcode", "main.rs"),
+        ];
+        let digest = digest(t(0), t(900), &events, t(0), &[], None);
+        assert_eq!(digest.episodes.len(), 2, "{:?}", digest.episodes);
+        let last = digest.episodes.last().unwrap();
+        assert_eq!(last.from, t(60));
+        assert_eq!(last.to, t(900));
+        assert_eq!(last.target.as_deref(), Some("Safari — \"Paper\""));
+        assert!(
+            digest
+                .episodes
+                .iter()
+                .all(|episode| episode.from < episode.to),
+            "no zero-length segment: {:?}",
+            digest.episodes
+        );
+        let rendered = digest.render();
+        assert!(!rendered.contains("10:15–10:15"), "{rendered}");
+    }
+
+    #[test]
     fn a_focus_change_at_the_ring_start_names_the_opening_segment() {
         // The ring's oldest event is the switch itself. It belongs to this interval, so the
         // opening segment must carry its target instead of saying "no focus change recorded".
@@ -586,7 +640,7 @@ mod tests {
         let rendered = digest.render();
         assert_eq!(rendered.lines().count(), MAX_EPISODES);
         assert!(
-            rendered.contains("11 windows"),
+            rendered.contains("10 windows"),
             "the folded line counts the nameable windows, not the opening stretch: {rendered}"
         );
         assert!(
