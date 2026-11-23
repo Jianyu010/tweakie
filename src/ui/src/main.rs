@@ -631,7 +631,7 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
             };
             // The reason settles once the reader's body is known (§3.0); the consent is the
             // `image_consent` rule's default until the UI loads the rule table (S6-1).
-            let (image, _issues) = probe::api::image_part(
+            let (image, image_issues) = probe::api::image_part(
                 &context,
                 &*media,
                 &capture,
@@ -639,7 +639,16 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 contracts::ImageConsent::Fallback,
                 probe::api::SCREENSHOT_TTL,
             );
-            probe::api::assemble_payload(&context, &clip, None, image)
+            let mut payload = probe::api::assemble_payload(&context, &clip, None, image);
+            // A store that refuses the put would otherwise be silent: the request still attaches
+            // the packet's screenshot in S3-5a, so the panel must be able to say why the payload
+            // has no image of its own.
+            for issue in &image_issues {
+                if !payload.sensors.capture_issues.contains(&issue.message) {
+                    payload.sensors.capture_issues.push(issue.message.clone());
+                }
+            }
+            payload
         };
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
@@ -664,19 +673,19 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 let Some(read) = read else { return };
                 let state = handle.state::<App>();
                 // Only the conversation this look opened still wants its read: a new look, a
-                // resume or a cancel has taken the slot by now.
-                let still_current = lock(&state.reader_job)
-                    .as_ref()
-                    .is_some_and(|job| Arc::ptr_eq(job, &current));
-                if !still_current {
+                // resume or a cancel has taken the slot by now. The slot is held across the
+                // payload write, so a look started between the check and the write cannot
+                // receive this one's reader part (#354 review F4).
+                let slot = lock(&state.reader_job);
+                if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
                     return;
                 }
-                {
-                    let mut session = lock(&state.session);
-                    if let Some(payload) = session.payload_mut() {
-                        reader_job::apply_read(payload, &read);
-                    }
+                let mut session = lock(&state.session);
+                if let Some(payload) = session.payload_mut() {
+                    reader_job::apply_read(payload, &read);
                 }
+                drop(session);
+                drop(slot);
                 commands::emit_panel(&handle);
             });
         }
