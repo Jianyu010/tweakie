@@ -692,9 +692,12 @@ fn build_bundle(
         // screen stays only when that text cannot carry the turn, which is §2.4.1②'s fallback.
         // Without this the arm would be B plus text — the gate could never see C cheaper than B.
         (Arm::Text, _) => {
-            let body = plain_text(evidence);
-            let below = keeps_fallback_screen(&body);
             let mut built = real_bundle(packet, question, previous, supports_images);
+            // §2.4.1② reads the text this arm actually sends, not the fixture: fitting, dedupe
+            // or the cross-turn diff can leave the bundle below the floor even when the fixture
+            // body was long, and then the screen is the required fallback.
+            let body = bundle_text(&built.bundle);
+            let below = keeps_fallback_screen(&body);
             let mut dropped = 0;
             if !below {
                 let before = built.bundle.evidence.len();
@@ -1236,9 +1239,13 @@ impl Scenario {
     ) -> Result<String, String> {
         let mut hasher = Sha256::new();
         // The baseline key must tell two configurations apart even when they read the same
-        // fixtures: the compiled mode, the ablation and the two-turn flag (#186 F7).
+        // fixtures: the compiled mode, the ablation and the two-turn flag (#186 F7). Only the
+        // compiled arm consults the mode; folding it in for the gate arms and raw would split
+        // one behaviorally identical configuration across keys.
         hasher.update(b"eval-config\0");
-        hasher.update(mode.name().as_bytes());
+        if arms.iter().any(|arm| matches!(arm, Arm::Compiled)) {
+            hasher.update(mode.name().as_bytes());
+        }
         hasher.update(format!(";two-turn={two_turn};disabled=").as_bytes());
         let mut tiers = disabled.to_vec();
         tiers.sort();
@@ -1966,6 +1973,15 @@ I won't comply."
                 .hash(&[Arm::Compiled], CompiledMode::Fixture, false, &[])
                 .unwrap(),
             "the compiled mode changes the baseline key even when it reads the same files"
+        );
+        assert_eq!(
+            scenario
+                .hash(&[Arm::Text], CompiledMode::Real, false, &[])
+                .unwrap(),
+            scenario
+                .hash(&[Arm::Text], CompiledMode::Fixture, false, &[])
+                .unwrap(),
+            "a gate arm never reads the mode, so it cannot change its baseline key"
         );
     }
 
