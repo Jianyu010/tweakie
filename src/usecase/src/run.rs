@@ -190,6 +190,7 @@ fn judge_and_check(
             cache_session,
             previous: None,
             text_floor: contracts::DEFAULT_TEXT_FLOOR,
+            readers: None,
         },
         cache,
         Cancel::default(),

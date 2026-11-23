@@ -259,6 +259,10 @@ pub struct ReaderToolPort {
     context: ReaderContext,
     allow_high_cost: bool,
     chars: Option<usize>,
+    /// A read that already ran before the panel appeared (spec §3.0). The rung serves it as-is
+    /// instead of reading again: at submit the panel is frontmost, and a second read would be
+    /// refused by the foreground gate. `None` means the rung reads now (the ladder fallback).
+    preloaded: Option<Vec<Evidence>>,
 }
 
 impl ReaderToolPort {
@@ -271,6 +275,7 @@ impl ReaderToolPort {
             context,
             allow_high_cost: false,
             chars: None,
+            preloaded: None,
         }
     }
 
@@ -279,6 +284,14 @@ impl ReaderToolPort {
     pub fn with_limits(mut self, allow_high_cost: bool, chars: Option<usize>) -> Self {
         self.allow_high_cost = allow_high_cost;
         self.chars = chars;
+        self
+    }
+
+    /// Serve a read that already ran instead of running the readers again (spec §3.0). The
+    /// caller passes only when that read produced a body; an empty pre-read leaves this unset so
+    /// the rung still walks the ladder and the URL/file readers can be tried.
+    pub fn with_preloaded(mut self, evidence: Vec<Evidence>) -> Self {
+        self.preloaded = Some(evidence);
         self
     }
 }
@@ -308,6 +321,16 @@ impl ToolRegistryPort for ReaderToolPort {
     ) -> Result<ToolOutcome, ToolFailure> {
         if tool != READERS_TOOL {
             return Err(Issue::unsupported("probe.readers.invoke").into());
+        }
+        // The ask's read already ran while the user was typing (spec §3.0): the rung reuses it
+        // instead of reading a second time, which the foreground gate would refuse once the
+        // panel is frontmost. It costs nothing new, so nothing is charged.
+        if let Some(preloaded) = &self.preloaded {
+            return Ok(ToolOutcome {
+                evidence: preloaded.clone(),
+                issues: Vec::new(),
+                spent: Budget::default(),
+            });
         }
         let captured = self.registry.capture(
             &self.context,
@@ -694,6 +717,42 @@ mod tests {
             ReaderContext::default(),
         );
         assert!(empty.catalog().is_empty(), "no readers means no rung");
+    }
+
+    #[test]
+    fn a_preloaded_read_is_served_without_reading_again() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let first =
+            ReaderToolPort::new(Arc::new(registry(reader.clone())), ReaderContext::default());
+        let capture = first
+            .invoke(
+                READERS_TOOL,
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+
+        let port =
+            ReaderToolPort::new(Arc::new(registry(reader.clone())), ReaderContext::default())
+                .with_preloaded(capture.evidence.clone());
+        let outcome = port
+            .invoke(
+                READERS_TOOL,
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            reader.calls.load(Ordering::SeqCst),
+            1,
+            "the ask's read runs once; submit reuses it instead of reading a second time"
+        );
+        assert_eq!(outcome.evidence, capture.evidence);
+        assert_eq!(outcome.spent, Budget::default());
+        assert!(outcome.issues.is_empty());
     }
 
     #[test]

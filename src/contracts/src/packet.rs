@@ -3,6 +3,7 @@ use std::time::SystemTime;
 use common::{one_line, rfc3339_utc};
 use serde::{Deserialize, Serialize};
 
+use crate::payload::ContextPayload;
 use crate::{AttentionEvent, AttentionEventKind, AttentionTail};
 
 /// Everything Tweakie knows about "what the user is looking at" at the moment they asked.
@@ -21,6 +22,15 @@ pub struct ContextPacket {
     /// Cursor position as fractions (0..=1) of the screenshot, origin top-left.
     pub cursor_in_screenshot: Option<(f64, f64)>,
     pub screenshot_jpeg: Option<Vec<u8>>,
+    /// The captured JPEG's real pixel dimensions, as the driver recorded them. Zero when there
+    /// is no screenshot; the `ContextPayload` image part prices from these (#297 §2.5).
+    pub screenshot_width: u32,
+    pub screenshot_height: u32,
+    /// The display the screenshot was taken from, as the driver numbers them.
+    pub screenshot_display: Option<u64>,
+    /// Milliseconds since the last keyboard or mouse input, from `OsDriver::idle_time` (#301).
+    /// Zero when the driver cannot report it.
+    pub idle_ms: u64,
     /// What the user did in the last moments before asking, as a short timeline (ADR-0003):
     /// focus switches, clicks, scrolls. `None` when the Recorder is off.
     pub recent_activity: Option<String>,
@@ -50,6 +60,10 @@ impl Default for ContextPacket {
             selected_text: None,
             cursor_in_screenshot: None,
             screenshot_jpeg: None,
+            screenshot_width: 0,
+            screenshot_height: 0,
+            screenshot_display: None,
+            idle_ms: 0,
             recent_activity: None,
             earlier_frames: Vec::new(),
             return_tail: None,
@@ -113,6 +127,52 @@ impl ContextPacket {
             after_asking: self.return_tail.is_some(),
             previous_tail: self.post_tail.is_some(),
             issues: self
+                .capture_issues
+                .iter()
+                .filter_map(|issue| one_line_field(issue))
+                .collect(),
+        }
+    }
+
+    /// The panel's status facts, built from the payload the model will see (spec §3.1).
+    ///
+    /// The payload cannot supply two display-only facts the frame track still owns until S5:
+    /// how many earlier screens were captured and whether an after-asking tail exists. Those
+    /// stay on the packet, which is what the panel's existing fields show; every other value is
+    /// read from `payload` so the status line and the request cannot disagree.
+    pub fn from_payload(payload: &ContextPayload, packet: &ContextPacket) -> ContextSummary {
+        ContextSummary {
+            app: payload.sensors.app_name.as_deref().and_then(one_line_field),
+            title: payload
+                .sensors
+                .window_title
+                .as_deref()
+                .and_then(one_line_field),
+            document: payload
+                .sensors
+                .document_path
+                .as_deref()
+                .and_then(file_name)
+                .and_then(one_line_field),
+            host: payload
+                .sensors
+                .url
+                .as_deref()
+                .and_then(url_host)
+                .and_then(one_line_field),
+            selected_chars: payload
+                .sensors
+                .selected_text
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map(|text| text.chars().count()),
+            screenshot: payload.image.is_some(),
+            recent_activity: !payload.recorder.events.is_empty(),
+            earlier_screens: packet.earlier_frames.len(),
+            after_asking: packet.return_tail.is_some(),
+            previous_tail: payload.tail.is_some(),
+            issues: payload
+                .sensors
                 .capture_issues
                 .iter()
                 .filter_map(|issue| one_line_field(issue))

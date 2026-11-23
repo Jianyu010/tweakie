@@ -19,6 +19,10 @@ pub use crate::connector::{
     MAX_VIDEO_DURATION_SECS, mint_observation_id,
 };
 pub use crate::context_extractor::{Extraction, extract as extract_context};
+pub use crate::payload::{
+    DIALOGUE_BODY_CHARS, LOOK_BODY_CHARS, SCREENSHOT_TTL, assemble_payload, dialogue_image_reason,
+    first_body, image_part, reader_part,
+};
 pub use crate::ports::{
     CapturePolicy, EvidenceCachePort, MediaPort, MediaPriority, MediaPutPolicy, MediaRead,
     ModelPort, Ports, RecorderPort, ToolFailure, ToolOutcome, ToolRegistryPort,

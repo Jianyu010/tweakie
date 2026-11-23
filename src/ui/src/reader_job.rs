@@ -1,0 +1,288 @@
+//! The look's one reader read (spec §3.0, #322).
+//!
+//! The context is sampled and the readers are started before any Tweakie UI appears; submit then
+//! joins that read instead of reading again, because by then the panel is frontmost and the
+//! foreground gate would refuse a second look. A read that finished while the user typed updates
+//! the payload so the panel's status line can show it before the question is asked.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use ambient_rt::api::Cancel;
+use contracts::{Budget, ContextPayload, Evidence, Issue};
+use probe::api::{DIALOGUE_BODY_CHARS, ToolRegistryPort};
+use protocols::api::{ReaderContext, ReaderRegistry};
+
+/// How long the readers get after the context sample. The same ceiling bounds a submit's join:
+/// the Quick lane's reader work is part of the ask's remaining budget, not a new one.
+pub const READER_BUDGET: Duration = Duration::from_secs(2);
+
+/// What one look's reader read found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReaderRead {
+    pub evidence: Vec<Evidence>,
+    pub issues: Vec<Issue>,
+}
+
+struct Done {
+    read: Option<ReaderRead>,
+}
+
+/// One look's reader read, running on its own thread and joined at submit.
+pub struct ReaderJob {
+    registry: Arc<ReaderRegistry>,
+    context: ReaderContext,
+    cancel: Cancel,
+    /// When the read must be finished by. A submit that arrives later gets whatever it found;
+    /// the reader itself was bounded by the same budget and is exiting.
+    deadline: Instant,
+    done: Mutex<Done>,
+    ready: Condvar,
+}
+
+impl ReaderJob {
+    /// Starts the read. `context` must have been sampled before any Tweakie UI appeared;
+    /// `context_issues` are the notes that sample produced, so a failed identity read is visible
+    /// with the reader's own notes instead of looking like an app with nothing to read.
+    pub fn start(
+        registry: Arc<ReaderRegistry>,
+        context: ReaderContext,
+        context_issues: Vec<Issue>,
+    ) -> Arc<Self> {
+        let job = Arc::new(Self {
+            registry,
+            context,
+            cancel: Cancel::default(),
+            deadline: Instant::now() + READER_BUDGET,
+            done: Mutex::new(Done { read: None }),
+            ready: Condvar::new(),
+        });
+        let worker = Arc::clone(&job);
+        std::thread::spawn(move || {
+            let captured = worker.registry.capture(
+                &worker.context,
+                Budget {
+                    time: Some(READER_BUDGET),
+                    ..Budget::default()
+                },
+                &worker.cancel,
+                // The ask path has no admission lease, so the high-cost video and audio readers
+                // stay off, as they do for a port built without one (spec §2.4.1).
+                false,
+                Some(DIALOGUE_BODY_CHARS),
+            );
+            lock(&worker.done).read = Some(ReaderRead {
+                evidence: captured.evidence,
+                issues: context_issues.into_iter().chain(captured.issues).collect(),
+            });
+            worker.ready.notify_all();
+        });
+        job
+    }
+
+    /// The context the read used. The ladder fallback for an empty read runs against it, so it
+    /// needs no second look at the OS.
+    pub fn context(&self) -> &ReaderContext {
+        &self.context
+    }
+
+    /// Stops the read between readers. A read that already finished keeps its result.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// The read if it already finished.
+    pub fn try_take(&self) -> Option<ReaderRead> {
+        lock(&self.done).read.clone()
+    }
+
+    /// Waits for the read's remaining budget (never a fresh two seconds). `None` means the read
+    /// is still inside a reader and the caller should fall back to the ladder.
+    pub fn join(&self) -> Option<ReaderRead> {
+        let left = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        self.wait(left)
+    }
+
+    fn wait(&self, budget: Duration) -> Option<ReaderRead> {
+        let done = lock(&self.done);
+        if done.read.is_some() {
+            return done.read.clone();
+        }
+        let (done, _) = self
+            .ready
+            .wait_timeout(done, budget)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        done.read.clone()
+    }
+}
+
+/// Writes a finished read into the payload: the reader part, the image's reason once the body is
+/// known, and the read's notes. Kept here so the ask's completion and submit agree.
+pub fn apply_read(payload: &mut ContextPayload, read: &ReaderRead) {
+    apply_bundle(payload, &read.evidence, &read.issues);
+}
+
+/// [`apply_read`] for the hunt's outcome: whatever the reader rung read, pre-read or ladder,
+/// arrives as bundle evidence and issues.
+pub fn apply_bundle(payload: &mut ContextPayload, evidence: &[Evidence], issues: &[Issue]) {
+    payload.reader = probe::api::first_body(evidence);
+    let chars = payload
+        .reader
+        .as_ref()
+        .map(|part| part.body.chars().count());
+    if let Some(image) = &mut payload.image {
+        image.reason = probe::api::dialogue_image_reason(chars, contracts::DEFAULT_TEXT_FLOOR);
+    }
+    for issue in issues {
+        if !payload.sensors.capture_issues.contains(&issue.message) {
+            payload.sensors.capture_issues.push(issue.message.clone());
+        }
+    }
+}
+
+/// The reader rung for this ask: the pre-read served as-is when it found a body, and otherwise the
+/// ladder bound to the pre-UI context. `None` when there is nothing to ask.
+pub fn reader_port(job: Arc<ReaderJob>) -> Option<Arc<dyn ToolRegistryPort>> {
+    let read = job.join();
+    let port = probe::api::ReaderToolPort::new(Arc::clone(&job.registry), job.context().clone())
+        .with_limits(false, Some(DIALOGUE_BODY_CHARS));
+    match read {
+        Some(read) if !read.evidence.is_empty() => {
+            Some(Arc::new(port.with_preloaded(read.evidence)))
+        }
+        _ => Some(Arc::new(port)),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::SystemTime;
+
+    use contracts::{
+        ImageConsent, ImagePart, ImageReason, ImageRegion, MediaKind, MediaLocation, MediaRef, Tier,
+    };
+    use protocols::api::{Reader, ReaderKind, ReaderLocator, ReaderReport};
+
+    use super::*;
+
+    /// Longer than `DEFAULT_TEXT_FLOOR` (200), so carrying it is the user's own text rather than
+    /// a reason to look at the screenshot.
+    const LONG_BODY: &str = "This page explains the fold in enough detail that the text floor \
+        is met without the screenshot. The paragraph keeps going so the body is comfortably \
+        over two hundred characters: the reader reports what the page said, the payload shows \
+        how much of it survived the slice, and the image stays only as the user's own dialogue \
+        turn rather than as a fallback for a read that found nothing at all.";
+
+    struct FakeReader {
+        body: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Reader for FakeReader {
+        fn manifest(&self) -> contracts::ToolManifest {
+            contracts::ToolManifest {
+                name: "webpage_reader".into(),
+                description: "fake reader".into(),
+                input_schema: serde_json::json!({}),
+                tier: Tier::Text,
+                side_effect: contracts::SideEffect::ReadsUserState,
+            }
+        }
+
+        fn kind(&self) -> ReaderKind {
+            ReaderKind::WebPage
+        }
+
+        fn applies(&self, _: &ReaderContext) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _: &ReaderContext,
+            _: contracts::Budget,
+            _: &Cancel,
+        ) -> Result<ReaderReport, protocols::api::ReaderFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ReaderReport::new(
+                ReaderKind::WebPage,
+                ReaderLocator::url("https://example.com"),
+            )
+            .content_window(self.body, 16 * 1024))
+        }
+    }
+
+    fn image_payload() -> ContextPayload {
+        ContextPayload {
+            sensors: contracts::SensorsPart::default(),
+            recorder: contracts::RecorderPart::default(),
+            reader: None,
+            image: Some(ImagePart {
+                media: MediaRef {
+                    id: "media-1".into(),
+                    kind: MediaKind::Screenshot,
+                    location: MediaLocation::Memory,
+                    ttl: None,
+                    size_bytes: 3,
+                    created_at: SystemTime::now(),
+                    issues: Vec::new(),
+                },
+                width: 100,
+                height: 100,
+                display: 0,
+                region: ImageRegion::FullDisplay,
+                cursor: None,
+                reason: ImageReason::TextTooShort,
+                consent: ImageConsent::Fallback,
+            }),
+            tail: None,
+        }
+    }
+
+    #[test]
+    fn a_job_reads_once_and_the_payload_keeps_the_body() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader.clone()])),
+            ReaderContext::default(),
+            Vec::new(),
+        );
+        let read = job.join().expect("the read finished inside its budget");
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+
+        let mut payload = image_payload();
+        apply_read(&mut payload, &read);
+        let part = payload.reader.expect("the body reaches the payload");
+        assert_eq!(part.body, LONG_BODY);
+        assert_eq!(
+            payload.image.expect("image kept").reason,
+            ImageReason::UserAsked,
+            "a body at the floor is the user's own text, not a failed read"
+        );
+    }
+
+    #[test]
+    fn a_short_body_leaves_the_screenshot_as_the_fallback_reason() {
+        let mut payload = image_payload();
+        apply_bundle(&mut payload, &[], &[]);
+        assert!(payload.reader.is_none());
+        assert_eq!(
+            payload.image.expect("image kept").reason,
+            ImageReason::TextTooShort
+        );
+    }
+}

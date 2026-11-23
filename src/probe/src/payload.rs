@@ -1,0 +1,447 @@
+//! The `ContextPayload` assembler (spec §2, #322): every part of one look in the shape the
+//! model will see. This is pure assembly — it reads no OS API and stores no pixels itself; the
+//! caller passes the packet captured before any Tweakie UI appeared, the reader part it already
+//! read (spec §3.0), and the image part it stored through the media port.
+//!
+//! The payload is assembled beside the old fields rather than replacing them: `ContextSummary`
+//! is built from it, while the panel and the request keep reading the packet until S3-5b/S4.
+
+use std::time::Duration;
+
+use contracts::{
+    AttentionClip, BodyAnchor, ContextPacket, ContextPayload, Evidence, EvidenceContent, Freshness,
+    ImageConsent, ImagePart, ImageReason, ImageRegion, Issue, MediaKind, ReaderPart, RecorderPart,
+    SensorsPart,
+};
+
+use crate::ports::{CapturePolicy, MediaPort};
+use crate::readers::reader_block;
+
+/// The dialogue turn's body window (spec §2.6 `dialogue-body-chars`).
+pub const DIALOGUE_BODY_CHARS: usize = 1_500;
+
+/// The proactive look's body window (spec §2.6 `body-chars`).
+pub const LOOK_BODY_CHARS: usize = 400;
+
+/// How long the payload's image stays in the media store: long enough for one turn, never
+/// written to disk.
+pub const SCREENSHOT_TTL: Duration = Duration::from_secs(300);
+
+/// Assemble the payload. `clip` supplies the recorder's event ring; the text ring has no
+/// producer yet, so `spans` is empty until S5. `reader` and `image` are what the caller already
+/// gathered: the reader part from [`reader_part`], the image part from [`image_part`].
+pub fn assemble_payload(
+    packet: &ContextPacket,
+    clip: &AttentionClip,
+    reader: Option<ReaderPart>,
+    image: Option<ImagePart>,
+) -> ContextPayload {
+    let tail = packet.post_tail.clone();
+    ContextPayload {
+        sensors: SensorsPart {
+            captured_at: packet.captured_at,
+            app_name: packet.app_name.clone(),
+            app_id: packet.app_id.clone(),
+            window_title: packet.window_title.clone(),
+            document_path: packet.document_path.clone(),
+            url: packet.url.clone(),
+            selected_text: packet.selected_text.clone(),
+            cursor: packet.cursor_in_screenshot,
+            idle_ms: packet.idle_ms,
+            capture_issues: packet.capture_issues.clone(),
+        },
+        recorder: RecorderPart {
+            events: clip.events.clone(),
+            spans: Vec::new(),
+            tail: tail.clone(),
+        },
+        reader,
+        image,
+        tail,
+    }
+}
+
+/// Rebuild the payload's reader part from one reader `Evidence` item. The registry consumes the
+/// `ReaderReport` into the rendered block before it returns, so the block is the structured
+/// record that survives; every field is read from it, including the anchor the slice used
+/// (`content.anchor`). `None` when the item is not a reader block.
+pub fn reader_part(evidence: &Evidence) -> Option<ReaderPart> {
+    let EvidenceContent::Text(text) = &evidence.content else {
+        return None;
+    };
+    let (metadata, body) = reader_block(text)?;
+    let mut locator_kind = None;
+    let mut locator_value = None;
+    let mut position = Vec::new();
+    let mut attention = Vec::new();
+    let mut freshness = Freshness::Unknown;
+    let mut total_chars = 0;
+    let mut truncated = false;
+    let mut anchor = BodyAnchor::Head;
+    for line in metadata.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        match key {
+            "locator.type" => locator_kind = Some(value.to_owned()),
+            "locator.value" => locator_value = Some(value.to_owned()),
+            "content.freshness" => freshness = parse_freshness(value),
+            "content.chars" => total_chars = value.trim().parse().unwrap_or(0),
+            "content.truncated" => truncated = value.trim() == "true",
+            "content.anchor" => anchor = parse_anchor(value).unwrap_or(BodyAnchor::Head),
+            _ => {
+                if let Some(name) = key.strip_prefix("position.") {
+                    position.push((name.to_owned(), value.to_owned()));
+                } else if let Some(name) = key.strip_prefix("attention.") {
+                    attention.push((name.to_owned(), value.to_owned()));
+                }
+            }
+        }
+    }
+    Some(ReaderPart {
+        tool: evidence.provenance.tool.clone(),
+        locator: (locator_kind?, locator_value?),
+        position,
+        attention,
+        freshness,
+        body: body.to_owned(),
+        total_chars,
+        truncated,
+        anchor,
+    })
+}
+
+/// The reader part the payload should carry: the first item that produced a body. A reader that
+/// ran and found nothing does not make a part with an empty body; the ladder already has its
+/// chance at submit, and an empty body would tell the status line "read 0 of 0".
+pub fn first_body(evidence: &[Evidence]) -> Option<ReaderPart> {
+    evidence
+        .iter()
+        .filter_map(reader_part)
+        .find(|part| !part.body.trim().is_empty())
+}
+
+/// Store the captured screenshot behind a `MediaRef` and describe it as the payload's one image.
+/// The bytes never enter the payload (ADR-0008); a store that refuses the put yields no image,
+/// with its issues. `reason` is [`dialogue_image_reason`] once the body is known.
+pub fn image_part(
+    packet: &ContextPacket,
+    media: &dyn MediaPort,
+    capture: &CapturePolicy<'_>,
+    reason: ImageReason,
+    consent: ImageConsent,
+    ttl: Duration,
+) -> (Option<ImagePart>, Vec<Issue>) {
+    let Some(bytes) = packet.screenshot_jpeg.as_deref() else {
+        return (None, Vec::new());
+    };
+    let (media_ref, issues) = media.put_ephemeral(MediaKind::Screenshot, bytes, ttl, capture);
+    if media_ref.id.is_empty() {
+        return (None, issues);
+    }
+    let image = ImagePart {
+        media: media_ref,
+        width: packet.screenshot_width,
+        height: packet.screenshot_height,
+        display: packet.screenshot_display.unwrap_or(0),
+        region: ImageRegion::FullDisplay,
+        cursor: packet.cursor_in_screenshot,
+        reason,
+        consent,
+    };
+    (Some(image), issues)
+}
+
+/// Why a dialogue turn carries its image. Until the S4 gate decides what is sent, the ask path
+/// attaches the screenshot to every turn; a body below the floor is the strongest reason, and a
+/// sufficient body leaves the image recorded as part of the user's dialogue turn rather than
+/// pretending a reader failed.
+pub fn dialogue_image_reason(body_chars: Option<usize>, text_floor: usize) -> ImageReason {
+    match body_chars {
+        Some(chars) if chars > 0 && chars >= text_floor => ImageReason::UserAsked,
+        _ => ImageReason::TextTooShort,
+    }
+}
+
+fn parse_freshness(value: &str) -> Freshness {
+    match value.trim() {
+        "live" => Freshness::Live,
+        "saved" => Freshness::Saved,
+        "stale" => Freshness::Stale,
+        _ => Freshness::Unknown,
+    }
+}
+
+/// The inverse of `protocols`' `content.anchor` encoding (kept in step there).
+fn parse_anchor(value: &str) -> Option<BodyAnchor> {
+    let value = value.trim();
+    if value == "selection" {
+        return Some(BodyAnchor::Selection);
+    }
+    if value == "head" {
+        return Some(BodyAnchor::Head);
+    }
+    if let Some(rest) = value.strip_prefix("viewport:") {
+        return rest
+            .parse()
+            .ok()
+            .map(|scroll_pct| BodyAnchor::Viewport { scroll_pct });
+    }
+    if let Some(rest) = value.strip_prefix("page:") {
+        return rest.parse().ok().map(|page| BodyAnchor::Page { page });
+    }
+    if let Some(rest) = value.strip_prefix("line:") {
+        return rest.parse().ok().map(|line| BodyAnchor::Line { line });
+    }
+    value
+        .strip_prefix("timecode:")
+        .and_then(|rest| rest.parse().ok())
+        .map(|anchor_s| BodyAnchor::Timecode { anchor_s })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use contracts::{
+        AttentionEvent, AttentionEventKind, AttentionTail, Budget, CaptureMethod, Confidence,
+        EvidenceHandle, MediaLocation, MediaRef, Provenance, Redaction, RedactionStatus, TailKind,
+        Tier, Trust, TtlPolicy,
+    };
+    use protocols::api::{Freshness as ProtocolFreshness, ReaderKind, ReaderLocator, ReaderReport};
+
+    use super::*;
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn packet() -> ContextPacket {
+        ContextPacket {
+            captured_at: at(10),
+            app_name: Some("Edge".into()),
+            app_id: Some("msedge".into()),
+            window_title: Some("Example".into()),
+            document_path: Some("C:/notes.md".into()),
+            url: Some("https://example.com/a".into()),
+            selected_text: Some("the fold".into()),
+            cursor_in_screenshot: Some((0.25, 0.5)),
+            screenshot_jpeg: Some(vec![1, 2, 3]),
+            screenshot_width: 1512,
+            screenshot_height: 982,
+            screenshot_display: Some(7),
+            idle_ms: 1_500,
+            capture_issues: vec!["accessibility off".into()],
+            post_tail: Some(AttentionTail {
+                kind: TailKind::Post,
+                left_at: at(9),
+                returned_to: None,
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues: Vec::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn reader_evidence() -> Evidence {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/a"),
+        )
+        .position("viewport_scroll_pct", "0.4")
+        .attention("selection", "the fold")
+        .freshness(ProtocolFreshness::Stale)
+        .content_window("first second third fourth", 16 * 1024);
+        report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, 40);
+        report.into_evidence(EvidenceHandle("reader-0".into()), Duration::from_millis(1))
+    }
+
+    #[test]
+    fn every_part_is_filled_from_the_packet_and_clip() {
+        let clip = AttentionClip {
+            events: vec![AttentionEvent {
+                at: at(9),
+                kind: AttentionEventKind::FocusChanged {
+                    display: None,
+                    display_since: None,
+                    app: Some("Edge".into()),
+                    window_title: Some("Example".into()),
+                },
+            }],
+            ..Default::default()
+        };
+        let payload = assemble_payload(&packet(), &clip, None, None);
+        assert_eq!(payload.sensors.captured_at, at(10));
+        assert_eq!(payload.sensors.app_name.as_deref(), Some("Edge"));
+        assert_eq!(payload.sensors.app_id.as_deref(), Some("msedge"));
+        assert_eq!(payload.sensors.window_title.as_deref(), Some("Example"));
+        assert_eq!(
+            payload.sensors.document_path.as_deref(),
+            Some("C:/notes.md")
+        );
+        assert_eq!(
+            payload.sensors.url.as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(payload.sensors.selected_text.as_deref(), Some("the fold"));
+        assert_eq!(payload.sensors.cursor, Some((0.25, 0.5)));
+        assert_eq!(payload.sensors.idle_ms, 1_500);
+        assert_eq!(payload.sensors.capture_issues, ["accessibility off"]);
+        assert_eq!(payload.recorder.events.len(), 1);
+        assert!(
+            payload.recorder.spans.is_empty(),
+            "the text ring lands in S5"
+        );
+        assert!(payload.recorder.tail.is_some());
+        assert!(payload.tail.is_some(), "the previous turn's post tail");
+        assert!(payload.reader.is_none());
+        assert!(payload.image.is_none());
+    }
+
+    #[test]
+    fn a_reader_block_becomes_a_reader_part() {
+        let part = reader_part(&reader_evidence()).expect("a reader block");
+        assert_eq!(part.tool, "webpage_reader");
+        assert_eq!(part.locator, ("url".into(), "https://example.com/a".into()));
+        assert_eq!(
+            part.position,
+            [("viewport_scroll_pct".into(), "0.4".into())]
+        );
+        assert_eq!(part.attention, [("selection".into(), "the fold".into())]);
+        assert_eq!(part.freshness, Freshness::Stale);
+        assert_eq!(part.body, "first second third fourth");
+        assert_eq!(part.total_chars, 25);
+        assert!(!part.truncated);
+        assert_eq!(part.anchor, BodyAnchor::Viewport { scroll_pct: 0.4 });
+    }
+
+    fn text_evidence(text: &str) -> Evidence {
+        Evidence {
+            handle: EvidenceHandle("plain".into()),
+            tier: Tier::Text,
+            content: EvidenceContent::Text(text.into()),
+            provenance: Provenance {
+                tool: "plain_text".into(),
+                source: None,
+                at: at(1),
+                method: CaptureMethod::Adapter,
+                confidence: Confidence::High,
+            },
+            trust: Trust::Untrusted,
+            redaction: Redaction {
+                status: RedactionStatus::None,
+            },
+            cost: Budget::default(),
+            estimate_tokens: None,
+        }
+    }
+
+    #[test]
+    fn the_first_item_with_a_body_is_the_reader_part() {
+        let no_block = text_evidence("plain text, no reader block");
+        let with_body = reader_evidence();
+        assert!(first_body(&[no_block, with_body]).is_some());
+        assert!(first_body(&[]).is_none());
+    }
+
+    #[test]
+    fn a_legacy_text_item_has_no_reader_part() {
+        assert!(reader_part(&text_evidence("plain text, no reader block")).is_none());
+    }
+
+    #[test]
+    fn an_image_part_uses_the_real_dimensions_and_stores_the_bytes() {
+        let media = FakeMedia;
+        let (image, issues) = image_part(
+            &packet(),
+            &media,
+            &CapturePolicy::default(),
+            ImageReason::TextTooShort,
+            ImageConsent::Fallback,
+            SCREENSHOT_TTL,
+        );
+        let image = image.expect("stored");
+        assert!(issues.is_empty());
+        assert_eq!(image.width, 1512);
+        assert_eq!(image.height, 982);
+        assert_eq!(image.display, 7);
+        assert_eq!(image.region, ImageRegion::FullDisplay);
+        assert_eq!(image.cursor, Some((0.25, 0.5)));
+        assert_eq!(image.media.kind, MediaKind::Screenshot);
+        assert_eq!(image.media.size_bytes, 3);
+    }
+
+    #[test]
+    fn no_screenshot_makes_no_image() {
+        let packet = ContextPacket::default();
+        let (image, issues) = image_part(
+            &packet,
+            &FakeMedia,
+            &CapturePolicy::default(),
+            ImageReason::TextTooShort,
+            ImageConsent::Fallback,
+            SCREENSHOT_TTL,
+        );
+        assert!(image.is_none());
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn the_dialogue_reason_follows_the_body() {
+        assert_eq!(dialogue_image_reason(None, 40), ImageReason::TextTooShort);
+        assert_eq!(
+            dialogue_image_reason(Some(0), 40),
+            ImageReason::TextTooShort
+        );
+        assert_eq!(
+            dialogue_image_reason(Some(39), 40),
+            ImageReason::TextTooShort
+        );
+        assert_eq!(dialogue_image_reason(Some(40), 40), ImageReason::UserAsked);
+    }
+
+    #[test]
+    fn anchors_round_trip_through_the_block_encoding() {
+        for anchor in [
+            BodyAnchor::Selection,
+            BodyAnchor::Viewport { scroll_pct: 0.4 },
+            BodyAnchor::Page { page: 3 },
+            BodyAnchor::Line { line: 42 },
+            BodyAnchor::Timecode { anchor_s: 12.5 },
+            BodyAnchor::Head,
+        ] {
+            let encoded = protocols::api::anchor_label(anchor);
+            assert_eq!(parse_anchor(&encoded), Some(anchor), "{encoded}");
+        }
+    }
+
+    /// A store that accepts every put and reports the bytes it was given.
+    struct FakeMedia;
+
+    impl MediaPort for FakeMedia {
+        fn put_ephemeral(
+            &self,
+            kind: MediaKind,
+            bytes: &[u8],
+            ttl: Duration,
+            _: &CapturePolicy<'_>,
+        ) -> (MediaRef, Vec<Issue>) {
+            (
+                MediaRef {
+                    id: "media-1".into(),
+                    kind,
+                    location: MediaLocation::Memory,
+                    ttl: Some(TtlPolicy {
+                        created_at: SystemTime::now(),
+                        duration: ttl,
+                    }),
+                    size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                    created_at: SystemTime::now(),
+                    issues: Vec::new(),
+                },
+                Vec::new(),
+            )
+        }
+    }
+}

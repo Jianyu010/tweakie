@@ -8,6 +8,7 @@
 
 mod commands;
 mod companion;
+mod reader_job;
 mod settings;
 
 use std::path::PathBuf;
@@ -18,12 +19,17 @@ use ambient_rt::api::{
     AnalysisResult, Cancel, InteractionKind, Ledger, PanelState, PostTail, Session, Tails,
     WindowFrame, system_proxy,
 };
-use contracts::{AttentionTail, OutputGrade, ScreenRect};
+use contracts::{AttentionTail, OutputGrade, PrivacyPolicy, ScreenRect};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
 use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
 };
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
+use protocols::api::{
+    AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
+    NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader,
+    WebPageReader, WpsPositionProvider,
+};
 use recorder::api::Recorder;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -38,6 +44,7 @@ use crate::companion::{
     follow_chatbox_side, is_cursor_near_avatar, is_cursor_over_avatar_body,
     normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
+use crate::reader_job::ReaderJob;
 use crate::settings::Settings;
 use serde::Serialize;
 
@@ -50,6 +57,9 @@ const PANEL_COMPACT_HEIGHT: f64 = 200.0;
 const TRAY: &str = "tweakie";
 /// How far back an ask reads the recent-activity buffer: all of it (the event track's extent).
 const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
+/// How long sampling the reader context may take before the panel opens (spec §3.0): a copy of
+/// the focused app's identity, not a read.
+const READER_CONTEXT_BUDGET: Duration = Duration::from_millis(100);
 /// How long a pointer-over latch survives failed cursor reads before it is treated as lost.
 const CHATBOX_HOVER_HOLD_MS: u64 = 250;
 #[cfg(target_os = "macos")]
@@ -62,6 +72,28 @@ fn current_driver() -> Arc<dyn OsDriver> {
     return Arc::new(driver_windows::WindowsDriver::new());
     #[allow(unreachable_code)]
     Arc::new(driver::UnsupportedDriver)
+}
+
+/// The read-only readers one look consults, in the order the ladder tries them (spec §2.4.1①).
+/// The generic accessible-text reader stays last: it runs only when no specific reader produced
+/// evidence (#240). The WPS adapter serves both the document reader's live position and the PDF
+/// reader's page seam.
+fn build_readers(driver: Arc<dyn OsDriver>) -> Arc<ReaderRegistry> {
+    let wps = Arc::new(WpsPositionProvider::new(driver.clone()));
+    Arc::new(ReaderRegistry::new(vec![
+        Arc::new(WebPageReader::new()),
+        Arc::new(VideoReader::new()),
+        Arc::new(AudioReader::new()),
+        Arc::new(PdfReader::with_page_provider(wps.clone())),
+        Arc::new(DocumentReader::with_position_provider(Arc::new(
+            LivePositionProviders::new(vec![
+                Arc::new(OfficePositionProvider::new()),
+                wps as Arc<dyn protocols::api::DocumentPositionProvider>,
+                Arc::new(NotepadPositionProvider::new(driver.clone())),
+            ]),
+        ))),
+        Arc::new(AccessibleTextReader::new(driver)),
+    ]))
 }
 
 /// App-wide state, managed by Tauri.
@@ -81,6 +113,12 @@ pub struct App {
     /// lazily, so constructing it writes nothing; in-process capture will inject it through
     /// `ambient_rt::api::media_port` once the desktop Probe client lands (#242).
     pub media: Arc<Mutex<MediaManager>>,
+    /// The read-only readers one look consults (spec §2.4.1). Built once; a look samples its
+    /// own context and asks them before the panel appears.
+    pub readers: Arc<ReaderRegistry>,
+    /// The look's reader read still running; submit joins it instead of reading a second time
+    /// once the panel is frontmost (spec §3.0).
+    pub reader_job: Mutex<Option<Arc<ReaderJob>>>,
     pub task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// The in-memory recent-activity buffer (ADR-0003); runs only while the setting is on.
     pub recorder: Arc<Recorder>,
@@ -221,7 +259,16 @@ impl App {
     pub fn cancel_tails(&self) {
         self.cancel_return_tail();
         self.cancel_hunt();
+        self.cancel_reader_job();
         drop(lock(&self.post_tail).take());
+    }
+
+    /// Stops the look's reader read. A finished result goes with the slot: the conversation it
+    /// described is ending, so the payload it would update is ending too.
+    pub fn cancel_reader_job(&self) {
+        if let Some(job) = lock(&self.reader_job).take() {
+            job.cancel();
+        }
     }
 
     pub fn save_settings(&self) -> Result<(), String> {
@@ -495,43 +542,69 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
         // normal path copies no frame.
         let recorder = Arc::clone(&state.recorder);
         let driver = state.driver.clone();
-        let (context, clip) = match tauri::async_runtime::spawn_blocking(move || {
-            probe::api::capture_scene(&*driver, || {
-                recorder
-                    .is_recording()
-                    .then(|| recorder.snapshot(ATTENTION_WINDOW))
-            })
-        })
-        .await
-        {
-            Ok(pair) => pair,
-            Err(error) => {
-                eprintln!("tweakie: capture panicked: {error}");
-                // Re-take the snapshot off the async thread, and let a second panic land in
-                // this JoinError too: the fallback then leaves an empty packet instead of
-                // taking the app down.
-                let recorder = Arc::clone(&state.recorder);
-                match tauri::async_runtime::spawn_blocking(move || {
+        let (context, clip, reader_context, reader_context_issues) =
+            match tauri::async_runtime::spawn_blocking(move || {
+                let (context, clip) = probe::api::capture_scene(&*driver, || {
                     recorder
                         .is_recording()
                         .then(|| recorder.snapshot(ATTENTION_WINDOW))
-                })
-                .await
-                {
-                    Ok(clip) => {
-                        let mut context = contracts::ContextPacket::default();
-                        if let Some(clip) = &clip {
-                            probe::api::attach_attention(&mut context, clip);
+                });
+                // What the readers may see, sampled beside the capture and before the panel
+                // appears (spec §3.0). The driver's allowlist has already gated the capture, so
+                // the default policy describes this look; the budget bounds the driver calls.
+                let policy = PrivacyPolicy::default();
+                let budget = contracts::Budget {
+                    time: Some(READER_CONTEXT_BUDGET),
+                    ..contracts::Budget::default()
+                };
+                let (reader_context, reader_context_issues) = protocols::api::read_reader_context(
+                    &*driver,
+                    &policy,
+                    budget,
+                    &Cancel::default(),
+                );
+                (context, clip, reader_context, reader_context_issues)
+            })
+            .await
+            {
+                Ok(triple) => triple,
+                Err(error) => {
+                    eprintln!("tweakie: capture panicked: {error}");
+                    // Re-take the snapshot off the async thread, and let a second panic land in
+                    // this JoinError too: the fallback then leaves an empty packet instead of
+                    // taking the app down.
+                    let recorder = Arc::clone(&state.recorder);
+                    match tauri::async_runtime::spawn_blocking(move || {
+                        recorder
+                            .is_recording()
+                            .then(|| recorder.snapshot(ATTENTION_WINDOW))
+                    })
+                    .await
+                    {
+                        Ok(clip) => {
+                            let mut context = contracts::ContextPacket::default();
+                            if let Some(clip) = &clip {
+                                probe::api::attach_attention(&mut context, clip);
+                            }
+                            (
+                                context,
+                                clip,
+                                protocols::api::ReaderContext::default(),
+                                Vec::new(),
+                            )
                         }
-                        (context, clip)
-                    }
-                    Err(error) => {
-                        eprintln!("tweakie: the fallback snapshot panicked too: {error}");
-                        (contracts::ContextPacket::default(), None)
+                        Err(error) => {
+                            eprintln!("tweakie: the fallback snapshot panicked too: {error}");
+                            (
+                                contracts::ContextPacket::default(),
+                                None,
+                                protocols::api::ReaderContext::default(),
+                                Vec::new(),
+                            )
+                        }
                     }
                 }
-            }
-        };
+            };
         commands::abort_task(&state);
         // A new ask starts a new conversation: the previous one's handles expire with its cache
         // (#4, slice E), so a stale handle can never reach this ask's evidence.
@@ -544,9 +617,69 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
             show_panel_with_prefill(&app, prefill);
             return;
         }
+        // The payload is assembled from the same capture (spec §2). The request still reads the
+        // packet in S3-5a; the panel's status line reads the payload, and the readers fill its
+        // one text part as the read finishes.
+        let clip = clip.unwrap_or_default();
+        let payload = {
+            let media = ambient_rt::api::media_port(Arc::clone(&state.media));
+            let denied: Vec<String> = Vec::new();
+            let capture = probe::api::CapturePolicy {
+                paused: false,
+                denied_apps: &denied,
+                frontmost_app: context.app_id.as_deref(),
+            };
+            // The reason settles once the reader's body is known (§3.0); the consent is the
+            // `image_consent` rule's default until the UI loads the rule table (S6-1).
+            let (image, _issues) = probe::api::image_part(
+                &context,
+                &*media,
+                &capture,
+                contracts::ImageReason::TextTooShort,
+                contracts::ImageConsent::Fallback,
+                probe::api::SCREENSHOT_TTL,
+            );
+            probe::api::assemble_payload(&context, &clip, None, image)
+        };
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
-        lock(&state.session).reset_with_clip(context, clip.unwrap_or_default());
+        lock(&state.session).reset_with_payload(context, clip, payload);
+        // The readers are started now, before the panel appears: at submit the panel is
+        // frontmost and a second look would be refused (spec §3.0).
+        if !state.readers.is_empty() {
+            let job = ReaderJob::start(
+                Arc::clone(&state.readers),
+                reader_context,
+                reader_context_issues,
+            );
+            *lock(&state.reader_job) = Some(Arc::clone(&job));
+            let handle = app.clone();
+            let wait = Arc::clone(&job);
+            let current = Arc::clone(&job);
+            tauri::async_runtime::spawn(async move {
+                let read = tauri::async_runtime::spawn_blocking(move || wait.join())
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(read) = read else { return };
+                let state = handle.state::<App>();
+                // Only the conversation this look opened still wants its read: a new look, a
+                // resume or a cancel has taken the slot by now.
+                let still_current = lock(&state.reader_job)
+                    .as_ref()
+                    .is_some_and(|job| Arc::ptr_eq(job, &current));
+                if !still_current {
+                    return;
+                }
+                {
+                    let mut session = lock(&state.session);
+                    if let Some(payload) = session.payload_mut() {
+                        reader_job::apply_read(payload, &read);
+                    }
+                }
+                commands::emit_panel(&handle);
+            });
+        }
         drop(change);
         show_panel_with_prefill(&app, prefill);
     });
@@ -2396,6 +2529,7 @@ fn main() {
     let driver = current_driver();
     let recorder = Arc::new(Recorder::new(driver.clone()));
     let tails = Tails::new(driver.clone(), recorder.clone());
+    let readers = build_readers(driver.clone());
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::panel_state,
@@ -2457,6 +2591,8 @@ fn main() {
                 session: Mutex::new(Session::with_ledger(ledger)),
                 evidence_cache: Arc::new(EvidenceCache::new()),
                 media: Arc::new(Mutex::new(MediaManager::new(media_base))),
+                readers,
+                reader_job: Mutex::new(None),
                 task: Mutex::new(None),
                 recorder,
                 tails,

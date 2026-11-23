@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use contracts::{
-    AttentionClip, AttentionTail, ContextBundle, ContextPacket, ContextSummary, TailKind,
-    UsageMode, UsageOutcome, UsageRecord, UsageTrigger,
+    AttentionClip, AttentionTail, ContextBundle, ContextPacket, ContextPayload, ContextSummary,
+    TailKind, UsageMode, UsageOutcome, UsageRecord, UsageTrigger,
 };
 use media_manager::api::{Conversation, ConversationTurn};
 use model_call::api::{AgentOutput, AskRequest};
@@ -22,6 +22,11 @@ pub struct Session {
     /// step (#4, slice D). Empty when the recorder was off or the app had none. Shared, because
     /// it can hold the recorder's frames (up to ~15 MB) and a submit must not copy them.
     clip: Arc<AttentionClip>,
+    /// The assembled payload the status line reads (spec §3.1). The packet stays for the
+    /// request and history; the payload is what the model will see, including the reader body
+    /// that arrives after the panel is open. `None` before S3-5 assembles one (and for a
+    /// conversation created without a capture).
+    payload: Option<ContextPayload>,
     /// What the user did right after asking, once the tail settles. It is not part of the packet:
     /// it becomes `ContextBundle::return_tail` of this turn's request (#4, slice D).
     return_tail: Option<AttentionTail>,
@@ -112,6 +117,7 @@ impl Session {
         Self {
             context: ContextPacket::default(),
             clip: Arc::new(AttentionClip::default()),
+            payload: None,
             return_tail: None,
             conversation: Conversation::default(),
             baseline: None,
@@ -170,7 +176,32 @@ impl Session {
     pub fn reset_with_clip(&mut self, context: ContextPacket, clip: AttentionClip) {
         self.context = context;
         self.clip = Arc::new(clip);
+        self.payload = None;
         self.new_conversation();
+    }
+
+    /// Opens a new conversation with the payload assembled from the same capture. The status
+    /// line reads the payload; the request still reads the packet (S3-5a).
+    pub fn reset_with_payload(
+        &mut self,
+        context: ContextPacket,
+        clip: AttentionClip,
+        payload: ContextPayload,
+    ) {
+        self.context = context;
+        self.clip = Arc::new(clip);
+        self.payload = Some(payload);
+        self.new_conversation();
+    }
+
+    /// Replaces the payload, e.g. after a capture was retaken before the panel appeared.
+    pub fn set_payload(&mut self, payload: ContextPayload) {
+        self.payload = Some(payload);
+    }
+
+    /// The payload for this ask, when one was assembled.
+    pub fn payload_mut(&mut self) -> Option<&mut ContextPayload> {
+        self.payload.as_mut()
     }
 
     /// The context captured when the panel opened, for the Runtime's hunt.
@@ -431,7 +462,10 @@ impl Session {
     pub fn snapshot(&self, notes: Vec<String>) -> PanelState {
         PanelState {
             chip: self.context.chip_summary(),
-            context: self.context.summary(),
+            context: match &self.payload {
+                Some(payload) => ContextPacket::from_payload(payload, &self.context),
+                None => self.context.summary(),
+            },
             notes,
             turns: self
                 .conversation
@@ -474,7 +508,7 @@ mod tests {
 
     use contracts::{
         AttentionEvent, AttentionEventKind, AttentionTail, EarlierFrame, FocusTarget, Frame,
-        FrameTier, TailKind,
+        FrameTier, RecorderPart, SensorsPart, TailKind,
     };
     use media_manager::api::ConversationStore;
 
@@ -503,6 +537,32 @@ mod tests {
     /// The bundle the hunt produced, as the app hands it over; the session only adds the tail.
     fn bundle(s: &Session) -> ContextBundle {
         probe::api::v0_bundle(s.context())
+    }
+
+    #[test]
+    fn the_status_line_reads_the_assembled_payload_when_one_exists() {
+        let mut s = session();
+        assert_eq!(
+            s.snapshot(Vec::new()).context.app.as_deref(),
+            Some("Preview"),
+            "without a payload the packet still supplies the chip"
+        );
+
+        s.set_payload(ContextPayload {
+            sensors: SensorsPart {
+                app_name: Some("Slack".into()),
+                selected_text: Some("hello".into()),
+                ..Default::default()
+            },
+            recorder: RecorderPart::default(),
+            reader: None,
+            image: None,
+            tail: None,
+        });
+
+        let shown = s.snapshot(Vec::new());
+        assert_eq!(shown.context.app.as_deref(), Some("Slack"));
+        assert_eq!(shown.context.selected_chars, Some(5));
     }
 
     #[test]
