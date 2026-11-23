@@ -161,6 +161,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     // so the rule's default applies until S6-1 wires it.
                     text_floor: contracts::DEFAULT_TEXT_FLOOR,
                     readers,
+                    // The ask's answer is read beside the screen the user was on.
+                    keep_screen: true,
+                    visual_app: rules::AppRules::default()
+                        .is_visual(hunting.app_id.as_deref(), hunting.app_name.as_deref()),
                 },
                 cache,
                 hunt_cancel,

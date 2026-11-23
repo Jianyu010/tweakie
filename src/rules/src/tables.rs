@@ -23,6 +23,8 @@ pub struct RuleSet {
     pub persona: PersonaRules,
     /// The privacy gates every capture honours.
     pub privacy: PrivacyRules,
+    /// How apps are classed for the image policy: the `Visual` list from the S4 gate.
+    pub apps: AppRules,
     /// Usage-ledger retention and the money the settings view shows.
     pub usage: UsageRules,
 }
@@ -93,6 +95,7 @@ impl RuleSet {
             ));
         }
         errors.extend(validate_proactive(&self.proactive));
+        errors.extend(validate_apps(&self.apps));
         errors.extend(validate_usage(&self.usage));
         for app in &self.privacy.denied_apps {
             if app.trim().is_empty() {
@@ -128,6 +131,40 @@ impl RuleSet {
             None => Ok(self),
         }
     }
+}
+
+/// The `[apps]` list: a maintained set of measured failures, so a blank or duplicated entry is a
+/// data bug rather than a permissive default.
+fn validate_apps(apps: &AppRules) -> Vec<RuleError> {
+    let mut errors = Vec::new();
+    if apps.visual.len() > 256 {
+        errors.push(RuleError::Invalid(
+            "apps.visual must hold at most 256 entries".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for entry in &apps.visual {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            errors.push(RuleError::Invalid(
+                "apps.visual must not contain empty entries".into(),
+            ));
+        } else if entry.chars().count() > 128 {
+            errors.push(RuleError::Invalid(format!(
+                "apps.visual entry `{}…` is longer than 128 characters",
+                entry.chars().take(24).collect::<String>()
+            )));
+        } else if entry.chars().any(char::is_control) {
+            errors.push(RuleError::Invalid(format!(
+                "apps.visual entry `{entry}` contains a control character"
+            )));
+        } else if !seen.insert(entry.to_lowercase()) {
+            errors.push(RuleError::Invalid(format!(
+                "apps.visual lists `{entry}` twice"
+            )));
+        }
+    }
+    errors
 }
 
 /// The `[proactive]` ranges and both §4.2 products: the interval's own rate and the cap.
@@ -541,6 +578,65 @@ impl Default for PrivacyRules {
     }
 }
 
+/// How an app reads for the image policy (spec §9). The gate never turns "whether the body is
+/// enough" into a global threshold: an app whose text read fails it is classed `Visual`, and
+/// every turn for that app keeps the screen beside the text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppClass {
+    /// The text read carries the answer; the image is only the below-floor fallback.
+    #[default]
+    Text,
+    /// The text read does not carry the answer (a canvas, a game, a remote desktop, an Electron
+    /// shell drawn by hand): the screen is always sent, whatever the body length.
+    Visual,
+}
+
+/// The app-id list behind [`AppClass::Visual`] (spec §9). Entries are app ids (macOS bundle id,
+/// Windows AppUserModelID or executable path) or app display names; a class is a maintained list
+/// of measured failures, not a preference the user is asked to guess.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AppRules {
+    /// Apps whose text read failed the S4 gate; those apps always send the screen. Matching
+    /// ignores case, and an executable path matches when its last component equals the entry, so
+    /// `code.exe` covers `C:\Program Files\…\Code.exe`. Default empty: the built-in table names
+    /// an app only after a gate run shows its text read failing.
+    pub visual: Vec<String>,
+}
+
+impl AppRules {
+    /// The class for one captured app. `app_id` is checked first, then the display name; `None`
+    /// or an empty value never matches.
+    pub fn classify(&self, app_id: Option<&str>, app_name: Option<&str>) -> AppClass {
+        if self.matches(app_id) || self.matches(app_name) {
+            AppClass::Visual
+        } else {
+            AppClass::Text
+        }
+    }
+
+    /// Whether the captured app belongs in the `Visual` class.
+    pub fn is_visual(&self, app_id: Option<&str>, app_name: Option<&str>) -> bool {
+        self.classify(app_id, app_name) == AppClass::Visual
+    }
+
+    fn matches(&self, app: Option<&str>) -> bool {
+        let Some(app) = app.map(str::trim).filter(|app| !app.is_empty()) else {
+            return false;
+        };
+        let last = app.rsplit(['/', '\\']).next().unwrap_or(app);
+        self.visual.iter().any(|entry| {
+            let entry = entry.trim();
+            !entry.is_empty() && (eq_ignore_case(app, entry) || eq_ignore_case(last, entry))
+        })
+    }
+}
+
+fn eq_ignore_case(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// Usage-ledger retention and display (spec §7.1). Only hourly buckets may be written to disk;
 /// prices are user-supplied and `None` means the view does not price anything.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -589,6 +685,7 @@ mod tests {
         assert!(set.privacy.respect_capture_pause);
         assert!(!set.privacy.ambient_capture_enabled);
         assert_eq!(set.proactive, ProactiveRules::default());
+        assert_eq!(set.apps, AppRules::default());
         assert_eq!(set.usage, UsageRules::default());
         assert!(set.validate().is_empty());
     }
@@ -748,6 +845,56 @@ mod tests {
             RuleSet::from_json("{\"privacy\": {\"denied-apps\": [\"  \"]}}"),
             Err(RuleError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn the_visual_list_matches_ids_names_and_executable_paths() {
+        let apps = AppRules {
+            visual: vec!["com.example.canvas".into(), "WindowsTerminal.exe".into()],
+        };
+        assert_eq!(
+            apps.classify(Some("com.example.canvas"), None),
+            AppClass::Visual
+        );
+        assert_eq!(
+            apps.classify(None, Some("windows terminal")),
+            AppClass::Text
+        );
+        assert_eq!(
+            apps.classify(
+                Some(r"C:\Program Files\WindowsApps\WindowsTerminal.exe"),
+                None
+            ),
+            AppClass::Visual,
+            "an executable path matches its last component"
+        );
+        assert_eq!(
+            apps.classify(Some("C:\\Apps\\COD.EXE"), Some("Code")),
+            AppClass::Text,
+            "the match is not a substring"
+        );
+        assert_eq!(apps.classify(Some("  "), None), AppClass::Text);
+        assert_eq!(
+            AppRules::default().classify(Some("com.apple.Safari"), Some("Safari")),
+            AppClass::Text,
+            "the built-in list names no app until a gate run puts one there"
+        );
+    }
+
+    #[test]
+    fn a_visual_list_loads_and_rejects_blank_or_duplicate_entries() {
+        let set = RuleSet::from_toml("[apps]\nvisual = [\"Notion.exe\", \"notion.exe\"]\n");
+        assert!(
+            matches!(set, Err(RuleError::Invalid(ref e)) if e.contains("twice")),
+            "{set:?}"
+        );
+        let set = RuleSet::from_toml("[apps]\nvisual = [\"  \"]\n");
+        assert!(matches!(set, Err(RuleError::Invalid(_))), "{set:?}");
+        let set =
+            RuleSet::from_toml("[apps]\nvisual = [\"Notion.exe\"]\n").expect("a measured app");
+        assert_eq!(set.apps.visual, vec!["Notion.exe".to_string()]);
+        assert!(set.apps.is_visual(Some("notion.exe"), None));
+        assert_eq!(RuleSet::from_toml(&set.to_toml().unwrap()).unwrap(), set);
     }
 
     #[test]

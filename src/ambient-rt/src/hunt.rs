@@ -48,6 +48,13 @@ pub struct HuntInput<'a> {
     /// bound to the context sampled before the UI appeared. `None` leaves the catalog with the
     /// screen only.
     pub readers: Option<Arc<dyn ToolRegistryPort>>,
+    /// Whether the request itself carries the screen: the ask's answer is read beside the screen
+    /// the user was on, so a text rung adds text rather than replacing it (S3-5a). A proactive
+    /// look passes `false` and takes the ladder's usual replacement rule.
+    pub keep_screen: bool,
+    /// The `apps` rule classed the captured app as `Visual` (spec §9): its text read failed the
+    /// gate, so the screen stays beside the text on every turn, whatever the body length.
+    pub visual_app: bool,
 }
 
 /// Runs the lane's hunt and returns the assembled bundle plus its issues and trace. Every full
@@ -71,6 +78,8 @@ pub fn hunt(
         previous,
         text_floor,
         readers,
+        keep_screen,
+        visual_app,
     } = input;
     let target = lane.target(supports_images);
     let mut budget = lane.budget();
@@ -82,10 +91,12 @@ pub fn hunt(
             .tokens
             .map(|tokens| tokens.saturating_sub(target.image_tokens));
     }
-    // The ask path serves its pre-read as a text rung and still sends the screen it was on: the
+    // The ask serves its pre-read as a text rung and still sends the screen it was on: the
     // pre-read adds text beside the screen rather than replacing it (S3-5a). A follow-up with no
-    // pre-read keeps the ladder's usual replacement rule.
-    let keep_screen = readers.is_some();
+    // pre-read keeps the ladder's usual replacement rule. A `Visual` app (spec §9) keeps the
+    // screen on every turn: its text read is the one that failed the gate, so a long body is not
+    // evidence the image is unnecessary.
+    let keep_screen = keep_screen || visual_app;
     let tools = Arc::new(PacketTools {
         screen: v0_screen(packet),
         readers,
@@ -347,6 +358,8 @@ mod tests {
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
                 readers: None,
+                keep_screen: true,
+                visual_app: false,
             },
             cache,
             Cancel::default(),
@@ -414,6 +427,17 @@ mod tests {
     /// The pre-read's rung for a long body, with the ask's image target. A body above the text
     /// floor must not cost the ask the screen it was on (F10).
     fn hunt_with_body(packet: &ContextPacket, supports_images: bool) -> HuntOutcome {
+        hunt_with_body_and_class(packet, supports_images, true, false)
+    }
+
+    /// A reader rung with a body above the floor, for one keep-screen decision: the ask's
+    /// `keep_screen`, and whether the `apps` rule classed the captured app as `Visual`.
+    fn hunt_with_body_and_class(
+        packet: &ContextPacket,
+        supports_images: bool,
+        keep_screen: bool,
+        visual_app: bool,
+    ) -> HuntOutcome {
         let mut item = v0_seed(packet).into_iter().next().expect("a seed item");
         item.content = EvidenceContent::Text("the page body says what the page said. ".repeat(40));
         let cache = Arc::new(media_manager::api::EvidenceCache::new());
@@ -433,6 +457,8 @@ mod tests {
                     item,
                     calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 })),
+                keep_screen,
+                visual_app,
             },
             cache,
             Cancel::default(),
@@ -460,6 +486,35 @@ mod tests {
                 .any(|event| event.message.contains("the request keeps the screen")),
             "{:?}",
             out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_visual_app_keeps_its_screen_even_when_the_body_is_long() {
+        let text_only_look = hunt_with_body_and_class(&packet(), true, false, false);
+        assert!(
+            text_only_look
+                .bundle
+                .evidence
+                .iter()
+                .all(|item| !matches!(item.content, EvidenceContent::Image(_))),
+            "a look that does not carry the screen takes the ladder's replacement rule"
+        );
+        let visual = hunt_with_body_and_class(&packet(), true, false, true);
+        let images: Vec<_> = visual
+            .bundle
+            .evidence
+            .iter()
+            .filter(|item| matches!(item.content, EvidenceContent::Image(_)))
+            .collect();
+        assert_eq!(
+            images.len(),
+            1,
+            "a `Visual` app keeps the screen whatever the body length"
+        );
+        assert_eq!(
+            images[0].provenance.source.as_deref(),
+            Some("Current screen")
         );
     }
 
@@ -493,6 +548,8 @@ mod tests {
                 cache_session,
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                keep_screen: true,
+                visual_app: false,
                 readers: Some(Arc::new(ReaderTools {
                     item,
                     calls: Arc::clone(&calls),
@@ -598,6 +655,8 @@ mod tests {
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
                 readers: None,
+                keep_screen: true,
+                visual_app: false,
             },
             cache.clone(),
             Cancel::default(),
@@ -637,6 +696,8 @@ mod tests {
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
                 readers: None,
+                keep_screen: true,
+                visual_app: false,
             },
             cache.clone(),
             Cancel::default(),
@@ -667,6 +728,8 @@ mod tests {
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
                 readers: None,
+                keep_screen: true,
+                visual_app: false,
             },
             cache.clone(),
             Cancel::default(),
@@ -720,6 +783,8 @@ mod tests {
                 previous: Some(baseline),
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
                 readers: None,
+                keep_screen: true,
+                visual_app: false,
             },
             cache,
             Cancel::default(),

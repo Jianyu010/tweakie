@@ -223,8 +223,15 @@ pub fn apply_bundle(payload: &mut ContextPayload, evidence: &[Evidence], issues:
         .reader
         .as_ref()
         .map(|part| part.body.chars().count());
+    // The `apps` rule's built-in list classes the captured app; a `Visual` app keeps the image
+    // reason regardless of what the reader returned (spec §9).
+    let visual = rules::AppRules::default().is_visual(
+        payload.sensors.app_id.as_deref(),
+        payload.sensors.app_name.as_deref(),
+    );
     if let Some(image) = &mut payload.image {
-        image.reason = probe::api::dialogue_image_reason(chars, contracts::DEFAULT_TEXT_FLOOR);
+        image.reason =
+            probe::api::dialogue_image_reason(chars, contracts::DEFAULT_TEXT_FLOOR, visual);
     }
     for issue in issues {
         if !payload.sensors.capture_issues.contains(&issue.message) {

@@ -191,6 +191,11 @@ fn judge_and_check(
             previous: None,
             text_floor: contracts::DEFAULT_TEXT_FLOOR,
             readers: None,
+            keep_screen: true,
+            // The `apps` rule's built-in list; a run against a configured table passes its
+            // class instead (S4-3).
+            visual_app: rules::AppRules::default()
+                .is_visual(packet.app_id.as_deref(), packet.app_name.as_deref()),
         },
         cache,
         Cancel::default(),

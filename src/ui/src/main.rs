@@ -642,7 +642,12 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 &context,
                 &*media,
                 &capture,
-                contracts::ImageReason::TextTooShort,
+                probe::api::dialogue_image_reason(
+                    None,
+                    contracts::DEFAULT_TEXT_FLOOR,
+                    rules::AppRules::default()
+                        .is_visual(context.app_id.as_deref(), context.app_name.as_deref()),
+                ),
                 contracts::ImageConsent::Fallback,
                 probe::api::SCREENSHOT_TTL,
             );
