@@ -2052,13 +2052,21 @@ fn start_companion_loop(app: AppHandle) {
                 // A failed read keeps the last good snapshot: it says nothing about the desktop,
                 // and replacing it with an empty list would treat the screen as blank until the
                 // next event or the fallback.
-                if let Ok(raw_windows) = state.driver.visible_windows()
-                    && keep_geometry_read(
+                let accepted_windows = match state.driver.visible_windows() {
+                    Ok(raw_windows) => keep_geometry_read(
                         raw_windows.is_empty(),
                         !geometry_snapshot.z_windows.is_empty(),
                         &mut empty_geometry_reads,
                     )
-                {
+                    .then_some(raw_windows),
+                    Err(_) => {
+                        // A failure is silence, not confirmation of an empty desktop: restart
+                        // the streak so an empty read on either side cannot pair with another.
+                        empty_geometry_reads = 0;
+                        None
+                    }
+                };
+                if let Some(raw_windows) = accepted_windows {
                     let mut snapshot = GeometrySnapshot::default();
                     for w in &raw_windows {
                         let Ok(bounds) = state.driver.display_bounds(w.display) else {
