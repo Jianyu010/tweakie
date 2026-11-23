@@ -174,10 +174,13 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   const recorder = c.recorder ?? { events: 0 };
   const place = [c.app, c.document || c.host || c.title].filter(Boolean).join(" · ");
   const reading = state?.reading === true;
-  const body = reading
-    ? "Body reading…"
-    : reader
-      ? `Body ${compact(reader.bodyChars)}/${compact(reader.totalChars)}`
+  // A payload that already carries the read wins over the flag: the completion task can apply
+  // a read between the snapshot taking `reading` and the panel seeing it, and the pill must not
+  // contradict the details in that gap.
+  const body = reader
+    ? `Body ${compact(reader.bodyChars)}/${compact(reader.totalChars)}`
+    : reading
+      ? "Body reading…"
       : "Body 0";
   const events = `Events ${Number(recorder.events ?? 0).toLocaleString()}`;
   const image = c.screenshot && state?.vision === true ? "Image" : "No image";

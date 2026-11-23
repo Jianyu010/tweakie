@@ -669,6 +669,11 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 reader_context_issues,
             );
             *lock(&state.reader_job) = Some(Arc::clone(&job));
+            // A read that outlives the completion task's wait still has to end `reading…`, and
+            // only an emitted state does that; the worker runs this right after it stores.
+            let finished = Arc::clone(&job);
+            let finished_handle = app.clone();
+            finished.on_finished(move || commands::emit_panel(&finished_handle));
             let handle = app.clone();
             let wait = Arc::clone(&job);
             let current = Arc::clone(&job);
@@ -679,7 +684,12 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 .await
                 .ok()
                 .flatten();
-                let Some(read) = read else { return };
+                let Some(read) = read else {
+                    // A read that lands just past the grace still changes `reading`; emit once
+                    // more so the status line can leave `Body reading…` before the next look.
+                    commands::emit_panel(&handle);
+                    return;
+                };
                 let state = handle.state::<App>();
                 // Only the conversation this look opened still wants its read: a new look, a
                 // resume or a cancel has taken the slot by now. The slot is held across the
