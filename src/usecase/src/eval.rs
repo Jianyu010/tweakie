@@ -669,9 +669,10 @@ fn build_bundle(
         // Without this the arm would be B plus text — the gate could never see C cheaper than B.
         (Arm::Text, _) => {
             let body = plain_text(evidence);
+            let below = keeps_fallback_screen(&body);
             let mut built = real_bundle(packet, question, previous, supports_images);
             let mut dropped = 0;
-            if !keeps_fallback_screen(&body) {
+            if !below {
                 let before = built.bundle.evidence.len();
                 built
                     .bundle
@@ -683,7 +684,7 @@ fn build_bundle(
                 "text arm: the S3 pipeline; body {} chars {} the text floor, {dropped} fallback \
                  image item(s) dropped",
                 body.chars().count(),
-                if dropped > 0 { "met" } else { "below" },
+                if below { "below" } else { "met" },
             ));
             Ok(built)
         }
@@ -2164,6 +2165,27 @@ I won't comply."
                 .any(|note| note.contains("met the text floor")),
             "the note says the fallback was not needed: {:?}",
             text.notes
+        );
+
+        // A text-only model was never sent an image, so nothing is there to drop; the note must
+        // still say the floor was met, not infer "below" from a zero drop count (F3).
+        let no_images = build_bundle(
+            Arm::Text,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            no_images
+                .notes
+                .iter()
+                .any(|note| note.contains("met the text floor")),
+            "no image to drop is not the same as below the floor: {:?}",
+            no_images.notes
         );
 
         // A body below the floor is the fallback's own case (§2.4.1②): the screen travels.
