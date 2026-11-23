@@ -75,7 +75,8 @@ pub struct Digest {
     pub events: Vec<AttentionEvent>,
     /// The body hash the interval ended with, when a body was read.
     pub body_hash: Option<u64>,
-    /// Whether the interval ended with an idle return.
+    /// Whether the interval ended with an idle return, including one latched while a cost gate
+    /// was closed.
     pub idle_return: bool,
     /// What brought the look forward, or that the interval ran out.
     pub reason: LookReason,
@@ -95,6 +96,9 @@ pub struct JudgeSchedule {
     last_body_hash: Option<u64>,
     /// The dwell tier last acted on, with the focus it belonged to: a new focus starts over.
     last_dwell: Option<(SystemTime, u64)>,
+    /// A return seen while a cost gate was closed. It stays latched so the next look that may
+    /// run reports it; unlike events there is no ring to carry it.
+    pending_idle: bool,
     /// Sends inside the trailing hour, for the `max-calls-per-hour` gate.
     calls: VecDeque<SystemTime>,
 }
@@ -121,6 +125,7 @@ impl JudgeSchedule {
             last_look: None,
             last_body_hash: None,
             last_dwell: None,
+            pending_idle: false,
             calls: VecDeque::new(),
         }
     }
@@ -141,6 +146,17 @@ impl JudgeSchedule {
             return None;
         };
         self.prune_calls(now);
+
+        // A first readable body becomes the baseline even when the look is suppressed: the
+        // `None -> Some` transition is not a change, but comparing later bodies against `None`
+        // would hide every later change for the session. The read that produced it is kept.
+        if self.last_body_hash.is_none() {
+            self.last_body_hash = signals.body_hash;
+        }
+        // A return inside a cost gap must survive it; the next look reports the interval that
+        // contains it. Events wait in the ring, the body hash in the baseline; this fact has
+        // nowhere else to live.
+        self.pending_idle |= signals.idle_return;
 
         // The cost gates: spacing and the rolling-hour cap. Neither is a judgment.
         if self
@@ -173,7 +189,7 @@ impl JudgeSchedule {
             _ => false,
         };
         let burst = switch_burst(&events, now);
-        let idle_return = signals.idle_return;
+        let idle_return = self.pending_idle;
         // The empty update: nothing happened, the body is the one last seen, and nobody came
         // back. This suppression is the only local one and applies to every trigger, Dwell
         // included: a look with nothing to carry would buy a "nothing changed" (spec §4.1.1).
@@ -198,6 +214,7 @@ impl JudgeSchedule {
 
         self.since = Some(now);
         self.last_look = Some(now);
+        self.pending_idle = false;
         // Keep the last known hash across a failed read: a temporary None is not a baseline.
         if signals.body_hash.is_some() {
             self.last_body_hash = signals.body_hash;
@@ -847,6 +864,113 @@ mod tests {
             )
             .expect("coming back is the moment to speak");
         assert_eq!(digest.reason, LookReason::IdleReturn);
+    }
+
+    #[test]
+    fn a_first_read_after_an_unreadable_start_becomes_the_baseline() {
+        let mut schedule = JudgeSchedule::new(&rules(3_600, 6));
+        assert!(
+            schedule
+                .due(
+                    at(0),
+                    LookSignals {
+                        body_hash: None,
+                        ..Default::default()
+                    }
+                )
+                .is_none()
+        );
+        assert!(
+            schedule
+                .due(
+                    at(60),
+                    LookSignals {
+                        body_hash: Some(7),
+                        ..Default::default()
+                    }
+                )
+                .is_none(),
+            "the first readable body is a baseline, not a change"
+        );
+        let digest = schedule
+            .due(
+                at(120),
+                LookSignals {
+                    body_hash: Some(8),
+                    ..Default::default()
+                },
+            )
+            .expect("a later body differs from the adopted baseline");
+        assert_eq!(digest.reason, LookReason::ContentChanged);
+    }
+
+    #[test]
+    fn an_idle_return_inside_a_cost_gap_is_carried_by_the_next_look() {
+        let mut schedule = JudgeSchedule::new(&rules(3_600, 6));
+        assert!(
+            schedule
+                .due(
+                    at(0),
+                    LookSignals {
+                        body_hash: Some(7),
+                        ..Default::default()
+                    }
+                )
+                .is_none()
+        );
+        assert!(
+            schedule
+                .due(
+                    at(60),
+                    LookSignals {
+                        body_hash: Some(8),
+                        ..Default::default()
+                    }
+                )
+                .is_some(),
+            "the first look runs; its body baseline is 8"
+        );
+        assert!(
+            schedule
+                .due(
+                    at(300),
+                    LookSignals {
+                        body_hash: Some(8),
+                        idle_return: true,
+                        ..Default::default()
+                    }
+                )
+                .is_none(),
+            "the return lands inside the ten-minute gap"
+        );
+        let digest = schedule
+            .due(
+                at(700),
+                LookSignals {
+                    body_hash: Some(8),
+                    ..Default::default()
+                },
+            )
+            .expect("the return is not lost to the gate");
+        assert_eq!(digest.reason, LookReason::IdleReturn);
+        assert!(digest.idle_return);
+        assert_eq!(digest.since, at(60), "the interval covers the return");
+        assert!(
+            digest.events.is_empty(),
+            "the return is the only fact to carry"
+        );
+        assert!(
+            schedule
+                .due(
+                    at(1_300),
+                    LookSignals {
+                        body_hash: Some(8),
+                        ..Default::default()
+                    }
+                )
+                .is_none(),
+            "the latched return is cleared by the look that carried it"
+        );
     }
 
     #[test]
