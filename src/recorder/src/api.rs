@@ -2197,6 +2197,29 @@ mod tests {
     }
 
     #[test]
+    fn a_revision_published_elsewhere_clears_the_tail_before_it_hands_anything_back() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        // Another writer revokes access without going through this Recorder: the frames and
+        // events buffered under the old allowlist must not leave in a tail either.
+        driver.set_allowed_apps(vec!["com.apple.mail".into()]);
+        let tail = r.tail(
+            TailKind::Post,
+            SystemTime::now() - Duration::from_secs(1),
+            Duration::from_millis(60),
+            Cancel::default(),
+        );
+        assert!(
+            tail.frames.is_empty() && tail.events.is_empty(),
+            "buffered content from before a foreign policy change must not leave in a tail"
+        );
+        r.stop();
+    }
+
+    #[test]
     fn a_noop_allowlist_save_does_not_hide_a_foreign_revision_change() {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());

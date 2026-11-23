@@ -314,15 +314,19 @@ fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> 
 
 /// Clears the buffer when another in-process writer published a capture-policy revision this
 /// buffer has not seen: its frames and bodies may belong to an app that is no longer allowed.
-/// Call with the buffer lock held, as every writer publishes under it (the lock order is
-/// buffer-then-driver), so the cached revision never moves without the clear.
-fn sync_policy(b: &mut Buffer, driver: &dyn OsDriver, now: SystemTime) {
+/// Call with the buffer lock held, as this Recorder's writers publish under it (the lock order is
+/// buffer-then-driver), so the cached revision never moves without the clear. Returns the
+/// revision the buffer is now on, so a reader can check it again after copying (#328 F3): a
+/// writer outside this Recorder does not take our lock, and a change landing mid-copy must not
+/// let the copied frames or bodies escape.
+fn sync_policy(b: &mut Buffer, driver: &dyn OsDriver, now: SystemTime) -> u64 {
     let revision = driver.capture_policy_revision();
     if b.policy_revision != revision {
         b.clear();
         b.policy_revision = revision;
         b.active_since = now;
     }
+    revision
 }
 
 /// Whether this tail captured `display` during the tail and found its screen unchanged.
@@ -603,7 +607,7 @@ impl Recording {
         let mut b = lock(&self.buffer);
         // The clip is a read of the ring too: a revision another writer published since the last
         // entry may have revoked the app those bodies came from, so clear before handing any out.
-        sync_policy(&mut b, &*self.driver, now);
+        let revision = sync_policy(&mut b, &*self.driver, now);
         // Nothing stamped before the last clear leaves, even when the loop pushed it after the
         // clear: a focus read that began earlier may name an app that is now excluded.
         let cutoff = cutoff.max(b.cleared_at);
@@ -618,15 +622,30 @@ impl Recording {
                 ..Default::default()
             };
         }
+        let frames = b.frames.since(cutoff);
+        let events = b.events.since(cutoff);
+        // The ring is already the last few bodies and is cleared by its own policies, so it
+        // needs no cutoff: the newest `text-span-keep` are what the clip carries.
+        let spans = text_ring::recent(b.spans.spans(), self.config.text_span_keep);
+        let displays = b.attached.clone();
+        // A writer outside this Recorder can publish a revision between the check above and these
+        // copies. The revision only moves forward, so re-reading it after the copies tells whether
+        // one landed in the window; such a clip is dropped rather than handed to the model.
+        if self.driver.capture_policy_revision() != revision {
+            b.clear();
+            return AttentionClip {
+                hotkey_at: Some(now),
+                issues,
+                ..Default::default()
+            };
+        }
         AttentionClip {
             hotkey_at: Some(now),
             submitted_at: None,
-            frames: b.frames.since(cutoff),
-            events: b.events.since(cutoff),
-            // The ring is already the last few bodies and is cleared by its own policies, so it
-            // needs no cutoff: the newest `text-span-keep` are what the clip carries.
-            spans: text_ring::recent(b.spans.spans(), self.config.text_span_keep),
-            displays: b.attached.clone(),
+            frames,
+            events,
+            spans,
+            displays,
             tail: None,
             issues,
         }
@@ -768,7 +787,10 @@ impl Recording {
         // Asked again here, so a pause that began during the tail clears the buffer before any
         // of it leaves; a tail obeys the same privacy rules as the buffer.
         let hold = check_pause(&*self.driver, &self.buffer, now);
-        let b = lock(&self.buffer);
+        let mut b = lock(&self.buffer);
+        // The tail is another read of the buffer: a revision another writer published during it
+        // may have revoked the app whose frames and events are about to leave.
+        let revision = sync_policy(&mut b, &*self.driver, now);
         // The same cutoff as a snapshot: a late push stamped before the last clear stays out.
         let from = left_at.max(b.cleared_at);
         issues.extend(b.notes.iter().map(|(_, issue)| issue.clone()));
@@ -865,12 +887,25 @@ impl Recording {
                 }
             }
         };
+        let events = b.events.since(from);
+        // As in a snapshot: a revision published mid-copy voids the tail, never partially.
+        if self.driver.capture_policy_revision() != revision {
+            b.clear();
+            return AttentionTail {
+                kind,
+                left_at,
+                returned_to: None,
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues,
+            };
+        }
         AttentionTail {
             kind,
             left_at,
             returned_to,
             frames,
-            events: b.events.since(from),
+            events,
             issues,
         }
     }
