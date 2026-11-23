@@ -1,10 +1,14 @@
-//! The usage ledger: hourly buckets, a memory-only detail ring and the hourly budget query
-//! (context supply v2 §7.1, ADR-0009).
+//! The usage ledger: hourly buckets, a memory-only detail ring and the hourly budget queries
+//! (context supply v2 §4.1.1, §7.1, ADR-0009).
 //!
 //! Only counts are kept. The detail ring holds [`UsageRecord`]s in memory for the current run
 //! (the "recent calls" list); the persisted half is one [`UsageBucket`] per `(hour, mode)`,
 //! written through `media-manager`'s [`UsageStore`]. The point of persisting the bucket is that
 //! an hourly token budget cannot be bypassed by restarting the app.
+//!
+//! The judge reads the same buckets through a mode-scoped view: [`Ledger::within_judge_budget`]
+//! counts only [`UsageMode::Proactive`] calls, so its own cap cannot spend the dialogue side's
+//! allowance.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,6 +22,14 @@ pub const DEFAULT_DETAIL_KEEP: usize = 200;
 
 /// How many hours of buckets are kept. The design's proposed `retain-days` default (30 days).
 pub const DEFAULT_RETAIN_HOURS: u64 = 30 * 24;
+
+/// The proactive judge's call cap per hour (`max-calls-per-hour`, spec §4.1.1): with the 900 s
+/// interval this leaves room for early triggers and still binds before the token bucket.
+pub const JUDGE_MAX_CALLS_PER_HOUR: u64 = 6;
+
+/// The proactive judge's token cap per hour (`max-tokens-per-hour`, spec §7.1). A typical call
+/// is ≈1.7k, so six calls sit around half this bucket.
+pub const JUDGE_MAX_TOKENS_PER_HOUR: u64 = 20_000;
 
 const SECONDS_PER_HOUR: u64 = 3_600;
 
@@ -172,10 +184,36 @@ impl Ledger {
         self.hour_totals(at).tokens
     }
 
-    /// Whether a call may spend more in the hour containing `at`. The check is inclusive: a
-    /// bucket already at the limit refuses another call.
+    /// Whether the dialogue side may spend more in the hour containing `at`. It counts every
+    /// mode except the judge's [`UsageMode::Proactive`] spending, which has its own cap in
+    /// [`Self::within_judge_budget`]: the limits share the buckets but never each other's
+    /// allowance. The check is inclusive: a bucket already at the limit refuses another call.
     pub fn within_hour_budget(&self, at: SystemTime, max_tokens: u64) -> bool {
-        self.hour_tokens(at) < max_tokens
+        let judge_tokens = self.hour_totals_for(at, UsageMode::Proactive).tokens;
+        self.hour_tokens(at).saturating_sub(judge_tokens) < max_tokens
+    }
+
+    /// One mode's totals for the hour containing `at`. This is the shared-data, split-limit
+    /// view: the judge and the dialogue side read the same buckets but never each other's totals.
+    pub fn hour_totals_for(&self, at: SystemTime, mode: UsageMode) -> HourTotals {
+        let bucket = self.bucket(hour_start(at), mode);
+        HourTotals {
+            calls: bucket.calls,
+            tokens: bucket.total_tokens(),
+        }
+    }
+
+    /// The proactive judge's spend in the hour containing `at`.
+    pub fn judge_hour_totals(&self, at: SystemTime) -> HourTotals {
+        self.hour_totals_for(at, UsageMode::Proactive)
+    }
+
+    /// Whether the judge may make another call in the hour containing `at`. Both caps are
+    /// inclusive: an hour already at six calls or twenty thousand tokens refuses the next call.
+    /// A refused look is silence, never a hard failure.
+    pub fn within_judge_budget(&self, at: SystemTime) -> bool {
+        let totals = self.judge_hour_totals(at);
+        totals.calls < JUDGE_MAX_CALLS_PER_HOUR && totals.tokens < JUDGE_MAX_TOKENS_PER_HOUR
     }
 
     /// Removes buckets whose hour starts before `before_hour`, in memory and on disk.
@@ -352,16 +390,106 @@ mod tests {
     }
 
     #[test]
-    fn the_hourly_budget_sees_every_mode() {
+    fn the_dialogue_budget_ignores_the_judges_spending() {
         let hour = current_hour();
         let mut ledger = Ledger::memory();
         ledger.charge(record(hour + 1, UsageMode::Dialogue, 700, 0));
         ledger.charge(record(hour + 2, UsageMode::Proactive, 300, 0));
 
-        assert!(ledger.within_hour_budget(at(hour + 3), 1_001));
-        assert!(!ledger.within_hour_budget(at(hour + 3), 1_000));
-        assert!(!ledger.within_hour_budget(at(hour + 3), 999));
+        // The panel's all-mode totals still show both calls; the dialogue budget sees 700.
+        assert_eq!(ledger.hour_totals(at(hour + 3)).tokens, 1_000);
+        assert!(ledger.within_hour_budget(at(hour + 3), 701));
+        assert!(!ledger.within_hour_budget(at(hour + 3), 700));
+        assert!(!ledger.within_hour_budget(at(hour + 3), 699));
         assert!(ledger.within_hour_budget(at(hour + 3_600 + 3), 1));
+    }
+
+    #[test]
+    fn the_judge_refuses_a_seventh_call_in_the_same_hour() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        for n in 0..JUDGE_MAX_CALLS_PER_HOUR {
+            assert!(ledger.within_judge_budget(at(hour + 1 + n)));
+            ledger.charge(record(hour + 1 + n, UsageMode::Proactive, 100, 10));
+        }
+
+        assert_eq!(
+            ledger.judge_hour_totals(at(hour + 8)).calls,
+            JUDGE_MAX_CALLS_PER_HOUR
+        );
+        assert!(!ledger.within_judge_budget(at(hour + 8)));
+        assert!(
+            ledger.within_judge_budget(at(hour + 3_600 + 8)),
+            "a new hour starts empty"
+        );
+    }
+
+    #[test]
+    fn the_judge_token_bucket_bites_before_the_call_cap() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(hour + 1, UsageMode::Proactive, 9_990, 10));
+        assert!(ledger.within_judge_budget(at(hour + 2)));
+
+        ledger.charge(record(hour + 2, UsageMode::Proactive, 9_990, 10));
+        let totals = ledger.judge_hour_totals(at(hour + 3));
+        assert_eq!(totals.tokens, JUDGE_MAX_TOKENS_PER_HOUR);
+        assert!(
+            totals.calls < JUDGE_MAX_CALLS_PER_HOUR,
+            "the bucket, not the frequency cap, is what refused"
+        );
+        assert!(!ledger.within_judge_budget(at(hour + 3)));
+    }
+
+    #[test]
+    fn judge_spending_leaves_the_dialogue_side_alone() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        for n in 0..JUDGE_MAX_CALLS_PER_HOUR {
+            ledger.charge(record(hour + 1 + n, UsageMode::Proactive, 3_000, 0));
+        }
+        assert!(!ledger.within_judge_budget(at(hour + 8)));
+
+        assert_eq!(
+            ledger.hour_totals_for(at(hour + 8), UsageMode::Dialogue),
+            HourTotals::default(),
+            "the judge's spending is not the dialogue side's"
+        );
+        assert_eq!(ledger.bucket(hour, UsageMode::Dialogue).calls, 0);
+        assert!(
+            ledger.within_hour_budget(at(hour + 8), 1),
+            "judge spending does not fill the dialogue side's budget"
+        );
+        assert_eq!(
+            ledger.hour_totals(at(hour + 8)).calls,
+            JUDGE_MAX_CALLS_PER_HOUR,
+            "both modes still share one ledger"
+        );
+    }
+
+    #[test]
+    fn the_judge_cap_survives_a_restart() {
+        let hour = current_hour();
+        let path = unique_temp_dir("ledger-judge-restart").join("usage.sqlite3");
+        {
+            let (mut ledger, issues) = Ledger::open(&path);
+            assert!(issues.is_empty(), "{issues:?}");
+            for n in 0..JUDGE_MAX_CALLS_PER_HOUR {
+                ledger.charge(record(hour + 1 + n, UsageMode::Proactive, 100, 10));
+            }
+        }
+
+        let (ledger, issues) = Ledger::open(&path);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            ledger.judge_hour_totals(at(hour + 1)).calls,
+            JUDGE_MAX_CALLS_PER_HOUR
+        );
+        assert!(
+            !ledger.within_judge_budget(at(hour + 8)),
+            "restarting must not refill the judge's hourly bucket"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
