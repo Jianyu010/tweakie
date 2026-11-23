@@ -24,9 +24,10 @@
 //!   does the text carry on its own"; it is not part of the gate.
 //!
 //! B⁺ stays the existing **raw** arm (today's full packet), measuring what dropping the frames
-//! costs. D is not an arm: it is a scenario group (login wall, JS-only, scanned PDF, silent
-//! video, Electron canvas) that runs the **text** pipeline and asserts the final payload still
-//! carries an image.
+//! costs. A fixture without history makes B⁺ equal B; S4-2's scenario set adds earlier frames and
+//! events so the comparison is exercised. D is not an arm: it is a scenario group (login wall,
+//! JS-only, scanned PDF, silent video, Electron canvas) that runs the **text** pipeline and
+//! asserts the final payload still carries an image.
 //!
 //! `--disable-tier` drops one tier's items from the fitted bundle, for a per-tier ablation. `--two-turn`
 //! runs a scenario's `follow_up` after its first turn: on the `real` arm the runtime turns the
