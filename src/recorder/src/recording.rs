@@ -368,8 +368,12 @@ impl Recording {
         if check_pause(&*self.driver, &self.buffer, now) {
             return false;
         }
-        let revision = self.driver.capture_policy_revision();
         let mut b = lock(&self.buffer);
+        // Read the revision under the buffer lock, as `set_allowed_apps` publishes it: a value
+        // read before the lock could be written back after a concurrent allowlist change and
+        // leave the buffer on a revision the driver has already left (the lock order is
+        // buffer-then-driver, as it is for every writer).
+        let revision = self.driver.capture_policy_revision();
         if b.policy_revision != revision {
             // Another writer changed the allowlist without going through this Recorder: the ring
             // may hold text from an app that is no longer allowed.
@@ -380,7 +384,10 @@ impl Recording {
         if !b.listening() {
             return false;
         }
-        if span.at < b.spans_cleared_at || span.at < b.active_since {
+        // A read stamped exactly at the clear or resume moment is dropped too: on a coarse clock
+        // it may be the read the clear was meant to stop. A backward wall-clock step between the
+        // read and the clear cannot be told apart by time alone; the clear still empties the ring.
+        if span.at <= b.spans_cleared_at || span.at <= b.active_since {
             return false;
         }
         b.spans.record(span)
