@@ -45,16 +45,20 @@ impl TextRing {
     }
 
     /// Records one span. A span whose target and body hash match a span already in the ring
-    /// refreshes that entry's time instead of adding a duplicate: the page did not change, so it
-    /// stays one entry. Returns whether the ring now holds a new body.
+    /// refreshes that entry instead of adding a duplicate: the page did not change, so it stays
+    /// one entry. The refreshed entry moves to the back, because the ring is read by position: a
+    /// page the user came back to is the newest one, even though it was first seen earlier.
+    /// Returns whether the ring now holds a new body.
     pub(crate) fn record(&mut self, mut span: TextSpan) -> bool {
         span.text = truncate_chars(span.text, self.max_chars);
-        if let Some(existing) = self
+        if let Some(index) = self
             .spans
-            .iter_mut()
-            .find(|old| old.target == span.target && old.hash == span.hash)
+            .iter()
+            .position(|old| old.target == span.target && old.hash == span.hash)
         {
+            let mut existing = self.spans.remove(index).expect("found by position");
             existing.at = span.at;
+            self.spans.push_back(existing);
             return false;
         }
         self.spans.push_back(span);
@@ -137,6 +141,22 @@ mod tests {
         assert!(!ring.record(again), "an unchanged page is not a new entry");
         assert_eq!(ring.len(), 1);
         assert_eq!(ring.spans()[0].at, at(9), "the revisit refreshes its time");
+    }
+
+    #[test]
+    fn a_page_the_user_came_back_to_becomes_the_newest_entry() {
+        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        ring.record(span("a.example", "page a", 1));
+        ring.record(span("b.example", "page b", 2));
+        // The body is unchanged, so this is one entry — but its position is now the newest.
+        assert!(!ring.record(span("a.example", "page a", 1)));
+        let texts: Vec<_> = ring.spans().iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["page b", "page a"]);
+        assert_eq!(
+            recent(ring.spans(), 1)[0].text,
+            "page a",
+            "the newest slice is the page just revisited"
+        );
     }
 
     #[test]
