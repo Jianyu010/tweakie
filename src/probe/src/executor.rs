@@ -346,8 +346,9 @@ pub(crate) fn run(
     }
 
     if let Some((index, tier, count)) = answered {
-        // The floor is checked after the whole answer is kept, so the body it measures is the
-        // one the bundle would carry.
+        // The floor is checked after the whole answer is kept, on the reader body as rendered.
+        // The assembler can still truncate that text under a tight budget; the executor cannot
+        // see that, and explaining it is assembly's job (S3-5).
         let forced = force_screenshot(
             plan,
             tools,
@@ -361,10 +362,11 @@ pub(crate) fn run(
             cancel,
             &mut execution,
         );
-        // A forced rung was tried, so it is no longer "not tried"; the note below counts what
-        // remains after it.
-        let tried = forced.unwrap_or(index);
-        let untried = plan.steps.len() - tried - 1;
+        // Every tier after the answering one was skipped by the early answer except the forced
+        // screenshot; the note counts them from the answer, not from the forced rung, so the
+        // rungs between the two are not silently reported as tried.
+        let forced_ran = usize::from(forced.is_some());
+        let untried = plan.steps.len() - index - 1 - forced_ran;
         let tool = &plan.steps[index].tool;
         let mut message = if count == 1 {
             format!("{tool}: answered at the {} tier", tier_label(tier))
@@ -2003,6 +2005,46 @@ mod tests {
             execution.trace.iter().any(|event| event.message
                 == "ui_tree: answered at the UI tree tier; 0 later tier(s) not tried"),
             "the answer note counts the forced rung as tried: {:?}",
+            execution.trace
+        );
+    }
+
+    #[test]
+    fn the_forced_rung_does_not_hide_the_middle_tiers_it_skipped() {
+        // The answer lands at the UI tree; the forced screenshot jumps over the ocr and crop
+        // rungs. Those were never tried, and the answer note must say so instead of counting
+        // everything up to the screenshot as tried.
+        let registry = Registry::new(|tool| match tool {
+            "readers" => Ok(block("", Confidence::Low)),
+            "ui_tree" => Ok(evidence(
+                Tier::UiTree,
+                "ui_tree",
+                Confidence::High,
+                "Sign in\nEmail\nPassword",
+            )),
+            "screenshot" => Ok(image(Tier::Screenshot, "screenshot")),
+            other => panic!("{other} must not run"),
+        });
+        let plan = plan(vec![
+            step(1, Tier::Text, "readers"),
+            step(2, Tier::UiTree, "ui_tree"),
+            step(3, Tier::Ocr, "ocr"),
+            step(4, Tier::Crop, "crop"),
+            step(5, Tier::Screenshot, "screenshot"),
+        ]);
+        let execution = run(
+            &plan,
+            &registry,
+            TargetModel::default(),
+            Budget::default(),
+            &Cancel::default(),
+            200,
+        );
+        assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
+        assert!(
+            execution.trace.iter().any(|event| event.message
+                == "ui_tree: answered at the UI tree tier; 2 later tier(s) not tried"),
+            "{:?}",
             execution.trace
         );
     }
