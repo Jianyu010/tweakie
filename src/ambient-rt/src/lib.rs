@@ -11,6 +11,7 @@ mod core;
 mod diff;
 mod harness;
 mod hunt;
+mod judge_schedule;
 mod lanes;
 mod ledger;
 mod media_port;
