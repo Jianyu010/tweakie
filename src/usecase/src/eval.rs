@@ -704,10 +704,10 @@ fn build_bundle(
         // Without this the arm would be B plus text — the gate could never see C cheaper than B.
         (Arm::Text, _) => {
             let mut built = real_bundle(packet, question, previous, supports_images);
-            // §2.4.1② reads the text this arm actually sends, not the fixture: fitting, dedupe
-            // or the cross-turn diff can leave the bundle below the floor even when the fixture
-            // body was long, and then the screen is the required fallback.
-            let body = bundle_text(&built.bundle);
+            // §2.4.1② reads the page text this arm actually sends, not the fixture and not the
+            // metadata: fitting, dedupe or the cross-turn diff can leave the bundle below the
+            // floor even when the fixture body was long, and then the screen is required.
+            let body = body_text(&built.bundle);
             let below = keeps_fallback_screen(&body);
             let mut dropped = 0;
             if !below {
@@ -1316,6 +1316,28 @@ fn plain_text(evidence: &[FixtureEvidence]) -> String {
 /// below the floor, and above it the text is expected to carry the turn on its own.
 fn keeps_fallback_screen(body: &str) -> bool {
     body.chars().count() < contracts::DEFAULT_TEXT_FLOOR
+}
+
+/// The page/evidence text a bundle carries, without the sensors metadata (app, title, URL,
+/// document path), the recorder's activity line or the after-asking tail. Those are not a page
+/// body: counting them would let a thin page cross the §2.4.1② floor on structural text alone
+/// and drop the fallback screen the gate's D group exists to check.
+fn body_text(bundle: &ContextBundle) -> String {
+    bundle
+        .evidence
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item.provenance.tool.as_str(),
+                "sensors" | "recorder" | "attention_tail"
+            )
+        })
+        .filter_map(|item| match &item.content {
+            EvidenceContent::Text(text) => Some(text.as_str()),
+            EvidenceContent::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Resolve a fixture file and require the result to stay under its scenario directory. Absolute
@@ -2140,6 +2162,54 @@ I won't comply."
             ))
             .is_ok(),
             "the issue's spelling is accepted too"
+        );
+    }
+
+    #[test]
+    fn the_text_arm_measures_the_body_without_metadata() {
+        // A D-type page (a login wall with a long URL and path) can carry enough sensors
+        // metadata and recorder activity to cross the floor on its own. §2.4.1② must look at
+        // the page text, or the fallback screen is dropped exactly where D needs it (F11).
+        let item = |tool: &str, text: &str| {
+            FixtureEvidence {
+                tool: tool.into(),
+                source: "test".into(),
+                text: text.into(),
+                tier: Tier::Text,
+            }
+            .to_evidence(SystemTime::UNIX_EPOCH)
+        };
+        let bundle = ContextBundle {
+            evidence: vec![
+                item(
+                    "sensors",
+                    "app: Example\ntitle: Sign in to continue\nurl: \
+                     https://example.com/account/security/sessions?return=%2Fsettings%2Fsecurity%2Fhistory\n",
+                ),
+                item(
+                    "recorder",
+                    "-6 s switched to Example\n-5 s clicked the password field\n-3 s scrolled \
+                     down\n-1 s clicked Sign in\n",
+                ),
+                item("selected_text", "Sign in to continue."),
+            ],
+            return_tail: None,
+        };
+        let whole = bundle_text(&bundle);
+        assert!(
+            whole.chars().count() >= contracts::DEFAULT_TEXT_FLOOR,
+            "the fixture must cross the floor on metadata alone: {} chars",
+            whole.chars().count()
+        );
+        let body = body_text(&bundle);
+        assert!(
+            body.chars().count() < contracts::DEFAULT_TEXT_FLOOR,
+            "the page body is thin: {} chars",
+            body.chars().count()
+        );
+        assert!(
+            keeps_fallback_screen(&body),
+            "the fallback screen stays on a thin body"
         );
     }
 
