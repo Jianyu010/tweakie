@@ -4,6 +4,9 @@
 pub use crate::behavior_engine::{BehaviorEngine, GeometrySnapshot, GeometrySource, WindowFrame};
 pub use crate::core::{Core, CoreDecision, CoreOutcome};
 pub use crate::diff::DiffBaseline;
+pub use crate::digest::{
+    Coverage, Episode, IntervalDigest, MAX_EPISODES, MAX_SPANS, SPAN_CHARS, SpanExcerpt, digest,
+};
 pub use crate::harness::context_engine::{
     AssembledContext, ContextEngine, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
 };
