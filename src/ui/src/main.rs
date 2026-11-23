@@ -677,7 +677,9 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
             let finished = Arc::downgrade(&job);
             let finished_handle = app.clone();
             job.on_finished(move || {
-                let Some(current) = finished.upgrade() else { return };
+                let Some(current) = finished.upgrade() else {
+                    return;
+                };
                 let state = finished_handle.state::<App>();
                 let slot = lock(&state.reader_job);
                 if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
