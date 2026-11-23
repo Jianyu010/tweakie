@@ -6,8 +6,9 @@
 //! the caller's view. They need no Accessibility permission — NSWorkspace posts on the main
 //! thread, where the app's run loop lives.
 //!
-//! Activating Tweakie itself is filtered out: clicking the panel makes it frontmost, and the
-//! caller's window list does not change.
+//! Notifications that name Tweakie itself are filtered out, including its own activation (clicking
+//! the panel makes it frontmost) and its own hide or unhide: the caller's window list does not
+//! change.
 //!
 //! Moving a window inside one Space posts nothing this driver can hear without an AX observer
 //! per app, so the caller's fallback read covers it, as [`super::focus`] leaves a window switch
@@ -23,7 +24,7 @@ use driver::{GeometryCallback, Result, WatchId};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
-    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSRunningApplication, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
     NSWorkspaceDidUnhideApplicationNotification,
 };
@@ -51,17 +52,17 @@ pub fn watch(on_change: GeometryCallback) -> Result<WatchId> {
         let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
             autoreleasepool(|_| plain());
         });
-        // Activation has no skip-own-process flag: clicking Tweakie's own panel makes it the
-        // frontmost app, and the callback would wake a read nothing changed. Ask who was
-        // activated and stay quiet for ourselves, matching `WINEVENT_SKIPOWNPROCESS` on Windows.
-        let activation = on_change.clone();
-        let own_activation = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+        // Neither activation nor hide/unhide has a skip-own-process flag: clicking Tweakie's
+        // panel makes it frontmost and hiding it hides Tweakie, and either would wake a read
+        // nothing changed. Ask the notification which app it is about and stay quiet for
+        // ourselves, matching `WINEVENT_SKIPOWNPROCESS` on Windows.
+        let filtered = on_change.clone();
+        let own_filtered = RcBlock::new(move |notification: NonNull<NSNotification>| {
             autoreleasepool(|_| {
-                let activated = NSWorkspace::sharedWorkspace()
-                    .frontmostApplication()
-                    .and_then(|app| u32::try_from(app.processIdentifier()).ok());
-                if activated != Some(std::process::id()) {
-                    activation();
+                // SAFETY: NSWorkspace passes the notification for the duration of the call.
+                let notification = unsafe { notification.as_ref() };
+                if !own_app(notification) {
+                    filtered();
                 }
             });
         });
@@ -81,19 +82,19 @@ pub fn watch(on_change: GeometryCallback) -> Result<WatchId> {
                     Some(NSWorkspaceDidActivateApplicationNotification),
                     None,
                     None,
-                    &own_activation,
+                    &own_filtered,
                 ),
                 center.addObserverForName_object_queue_usingBlock(
                     Some(NSWorkspaceDidHideApplicationNotification),
                     None,
                     None,
-                    &block,
+                    &own_filtered,
                 ),
                 center.addObserverForName_object_queue_usingBlock(
                     Some(NSWorkspaceDidUnhideApplicationNotification),
                     None,
                     None,
-                    &block,
+                    &own_filtered,
                 ),
             ]
         }
@@ -105,6 +106,21 @@ pub fn watch(on_change: GeometryCallback) -> Result<WatchId> {
         watchers.tokens.insert(id, raw);
         Ok(WatchId(id))
     })
+}
+
+/// Whether the notification is about Tweakie itself. The app notifications (`didActivate`,
+/// `didHide`, `didUnhide`) carry the `NSRunningApplication` as their object; asking the
+/// notification, not `frontmostApplication`, matters because a queued notification can run after
+/// the frontmost app changed again. Space changes carry no app object and are never ours.
+fn own_app(notification: &NSNotification) -> bool {
+    notification
+        .object()
+        .and_then(|object| {
+            object
+                .downcast_ref::<NSRunningApplication>()
+                .map(NSRunningApplication::processIdentifier)
+        })
+        .is_some_and(|pid| u32::try_from(pid).ok() == Some(std::process::id()))
 }
 
 pub fn unwatch(id: WatchId) -> Result<()> {

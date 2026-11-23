@@ -9,6 +9,9 @@
 //! a busy loop that also changes nothing the caller reads (`visible_windows` never lists
 //! Tweakie).
 //!
+//! Only top-level windows wake the caller: a child control's move, show or hide is not a change
+//! of the window list the caller reads.
+//!
 //! Every change wakes the caller once, with no coalescing here: a throttle that dropped an event
 //! inside its window would also drop the last event of a drag, and no move follows to replace it,
 //! so the caller would keep a stale list until its fallback. A caller that pays per read throttles
@@ -20,9 +23,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use driver::{GeometryCallback, Result, WatchId};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
-    EVENT_OBJECT_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_SHOW, GA_ROOT, GetAncestor, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 use crate::winevent;
@@ -37,8 +41,11 @@ pub(crate) struct Manager {
 
 impl Manager {
     pub(crate) fn watch(&self, on_change: GeometryCallback) -> Result<WatchId> {
-        let handler: winevent::Handler = Arc::new(move |event, _hwnd| {
-            if watched(event) {
+        let handler: winevent::Handler = Arc::new(move |event, hwnd| {
+            // Only top-level windows appear in `visible_windows`; a child control's own move,
+            // show or hide wakes nothing the caller reads. `winevent` already dropped element
+            // events, but a child HWND's window-level events carry the same object ids.
+            if watched(event) && top_level(hwnd) {
                 on_change();
             }
         });
@@ -90,6 +97,15 @@ fn watched(event: u32) -> bool {
     )
 }
 
+/// Whether the event names a top-level window, the only kind `visible_windows` lists. A window
+/// already destroyed when its out-of-context event is delivered no longer answers `GetAncestor`;
+/// a null root keeps the wake, because a destroyed window does change the list.
+fn top_level(hwnd: HWND) -> bool {
+    // SAFETY: `GetAncestor` only follows window links; a stale or missing handle yields null.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    root.0.is_null() || root == hwnd
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
@@ -110,5 +126,12 @@ mod tests {
             assert!(watched(event), "{event:#x} changes the window list");
         }
         assert!(!watched(0));
+    }
+
+    #[test]
+    fn a_window_that_no_longer_answers_keeps_its_wake() {
+        // A destroyed window is the most common stale handle: `GetAncestor` returns null for
+        // it, and dropping that wake would lose the close until the fallback.
+        assert!(top_level(HWND::default()));
     }
 }

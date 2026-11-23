@@ -1444,9 +1444,17 @@ const GEOMETRY_GLIDE_MS: u64 = 420;
 /// a wake during a read only means one more read, and several changes between two reads are all
 /// covered by the later one. Unlike the pointer watch, a geometry watch that stops delivering
 /// needs no detection of its own — the fallback read bounds its staleness.
+///
+/// The unpark itself is throttled to [`GEOMETRY_MIN_MS`]: a drag delivers events at 60 Hz or
+/// more, and every unpark runs the whole loop body (monitor and cursor queries, the companion
+/// tick), not only the read. A suppressed unpark leaves the change marked, and the iteration the
+/// loop parks for anyway reads it; only the read needs to keep up, not the loop.
 struct GeometryWake {
     thread: std::sync::Mutex<Option<std::thread::Thread>>,
     dirty: std::sync::atomic::AtomicBool,
+    /// When `wake` last unparked the loop, in the same clock as `now_ms`. Wall-clock corrections
+    /// only stretch or shrink one throttle window.
+    last_unpark_ms: std::sync::atomic::AtomicU64,
 }
 
 impl GeometryWake {
@@ -1454,6 +1462,7 @@ impl GeometryWake {
         Self {
             thread: std::sync::Mutex::new(None),
             dirty: std::sync::atomic::AtomicBool::new(false),
+            last_unpark_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1463,7 +1472,18 @@ impl GeometryWake {
     }
 
     fn wake(&self) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        self.dirty.store(true, Ordering::Release);
+        let now = now_ms();
+        let last = self.last_unpark_ms.load(Ordering::Relaxed);
+        if !unpark_allowed(last, now)
+            || self
+                .last_unpark_ms
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
         if let Some(thread) = self
             .thread
             .lock()
@@ -1494,7 +1514,18 @@ struct GeometrySnapshot {
     z_windows: Vec<WindowFrame>,
     focused_app: Option<String>,
     focused_win_info: Option<(String, ScreenRect)>,
-    focused_monitor_idx: Option<usize>,
+    /// The focused window's display, as the driver reported it. Kept as the display's own rect,
+    /// not as an index or a `MonitorInfo`: the display list is re-read on every tick, and an index
+    /// from read time could name another display after a hotplug or rearrangement.
+    focused_display: Option<ScreenRect>,
+}
+
+/// Whether a geometry wake may unpark the loop now: at most once per [`GEOMETRY_MIN_MS`]. The
+/// dirty flag carries a suppressed wake, and the loop's own park timeout (at most
+/// [`COMPANION_FAR_MS`]) reads it, so a burst never starves the change. `wrapping_sub` keeps the
+/// wake live if the wall clock is corrected backwards.
+fn unpark_allowed(last_ms: u64, now_ms: u64) -> bool {
+    now_ms.wrapping_sub(last_ms) >= GEOMETRY_MIN_MS
 }
 
 /// Whether this iteration re-reads the window geometry: when no view has been emitted yet, every
@@ -2009,7 +2040,7 @@ fn start_companion_loop(app: AppHandle) {
                     if w.focused && snapshot.focused_app.is_none() {
                         snapshot.focused_app = Some(app_id.clone());
                         snapshot.focused_win_info = Some((app_id.clone(), global_win_rect));
-                        snapshot.focused_monitor_idx = monitor_for_bounds(&monitors, disp_rect);
+                        snapshot.focused_display = Some(disp_rect);
                     }
                     snapshot.z_windows.push(WindowFrame {
                         rect: global_win_rect,
@@ -2049,9 +2080,12 @@ fn start_companion_loop(app: AppHandle) {
 
                 // Determine active monitor: the focused window's own display (resolved from the
                 // driver's display, since mixed-DPI logical rects can overlap); else the monitor
-                // containing its center; else the cursor's; else the primary monitor.
+                // containing its center; else the cursor's; else the primary monitor. The
+                // display is matched against the current monitor list, so a list that changed
+                // since the read cannot mis-map a cached index.
                 let active_monitor = geometry_snapshot
-                    .focused_monitor_idx
+                    .focused_display
+                    .and_then(|rect| monitor_for_bounds(&monitors, rect))
                     .and_then(|i| monitors.get(i).copied())
                     .or_else(|| {
                         focused_win_info.and_then(|(_, r)| {
@@ -2791,6 +2825,18 @@ mod tests {
     fn a_lost_geometry_event_is_covered_by_the_fallback() {
         assert!(!geometry_due(10_000, 11_999, false, false, true));
         assert!(geometry_due(10_000, 12_000, false, false, true));
+    }
+
+    #[test]
+    fn a_geometry_burst_unparks_the_loop_at_most_once_per_floor() {
+        // The first wake always unparks (no unpark has happened yet), then the burst inside the
+        // floor is carried by the dirty flag instead of running the whole loop body.
+        assert!(unpark_allowed(0, 5_000));
+        assert!(!unpark_allowed(5_000, 5_050));
+        assert!(!unpark_allowed(5_000, 5_099));
+        assert!(unpark_allowed(5_000, 5_100));
+        // A wall clock corrected backwards must not stop wakes until it catches up again.
+        assert!(unpark_allowed(5_000, 4_000));
     }
 
     #[test]
