@@ -22,7 +22,9 @@ pub struct AttentionClip {
     /// The text-span ring (spec §2.2): the last bodies the Probe read, oldest first, at most
     /// `text-span-keep` of them. What the pages the user left said, where the frame track once
     /// answered what they looked like. Memory only, and cleared with the ring's policies before
-    /// it can reach a clip.
+    /// it can reach a clip. Defaults to empty, so a clip serialized before this field existed
+    /// still loads.
+    #[serde(default)]
     pub spans: Vec<crate::TextSpan>,
     /// The displays attached when the clip was frozen. Empty when the driver cannot list them;
     /// events may still name a display that was unplugged since.
@@ -187,5 +189,16 @@ mod tests {
         );
         let back: AttentionClip = serde_json::from_str(&json).expect("a clip deserializes");
         assert_eq!(back.spans, clip.spans, "the bodies survive the round trip");
+    }
+
+    #[test]
+    fn a_clip_from_before_the_spans_field_still_loads() {
+        let clip = AttentionClip::default();
+        let mut value = serde_json::to_value(&clip).expect("a clip serializes");
+        let fields = value.as_object_mut().expect("an object");
+        fields.remove("spans").expect("the field is there");
+        let back: AttentionClip =
+            serde_json::from_value(value).expect("an older clip serializes without spans");
+        assert!(back.spans.is_empty(), "a missing ring reads as empty");
     }
 }
