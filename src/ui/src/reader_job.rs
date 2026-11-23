@@ -9,8 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ambient_rt::api::Cancel;
-use contracts::{Budget, ContextPayload, Evidence, Issue};
-use probe::api::{DIALOGUE_BODY_CHARS, ToolRegistryPort};
+use contracts::{Budget, ContextPayload, Evidence, Issue, ToolManifest};
+use probe::api::{DIALOGUE_BODY_CHARS, ToolFailure, ToolOutcome, ToolRegistryPort};
 use protocols::api::{ReaderContext, ReaderRegistry};
 
 /// How long the readers get after the context sample. The same ceiling bounds a submit's join:
@@ -154,11 +154,15 @@ pub fn apply_bundle(payload: &mut ContextPayload, evidence: &[Evidence], issues:
 
 /// The reader rung for this ask: the pre-read served as-is when it found a body, and otherwise the
 /// ladder bound to the pre-UI context. `None` when there is nothing to ask.
-pub fn reader_port(job: Arc<ReaderJob>) -> Option<Arc<dyn ToolRegistryPort>> {
+///
+/// The rung's port records the notes it reports, so the payload can take just those instead of
+/// every hunt diagnostic, and only when the rung actually ran: a follow-up ask has no look and
+/// therefore no reader, and must keep the reader part its payload already carries (F8).
+pub fn reader_port(job: Arc<ReaderJob>) -> Option<ReaderRung> {
     let read = job.join();
     let port = probe::api::ReaderToolPort::new(Arc::clone(&job.registry), job.context().clone())
         .with_limits(false, Some(DIALOGUE_BODY_CHARS));
-    match read {
+    let port: Arc<dyn ToolRegistryPort> = match read {
         Some(read) => {
             // Decide on a body, not on whether evidence came back: a reader that ran and found
             // nothing still returns an item, and serving it would end the ladder before the
@@ -167,9 +171,69 @@ pub fn reader_port(job: Arc<ReaderJob>) -> Option<Arc<dyn ToolRegistryPort>> {
             let evidence = probe::api::first_body(&read.evidence)
                 .is_some()
                 .then_some(read.evidence);
-            Some(Arc::new(port.with_preloaded(evidence, read.issues)))
+            Arc::new(port.with_preloaded(evidence, read.issues))
         }
-        None => Some(Arc::new(port)),
+        None => Arc::new(port),
+    };
+    let reported = Arc::new(Mutex::new(None));
+    Some(ReaderRung {
+        port: Arc::new(ReportNotes {
+            port,
+            reported: Arc::clone(&reported),
+        }),
+        reported,
+    })
+}
+
+/// The reader rung and what it reported. `port` goes to the hunt; `reported` decides whether the
+/// payload may be updated at all.
+pub struct ReaderRung {
+    port: Arc<dyn ToolRegistryPort>,
+    reported: Arc<Mutex<Option<Vec<Issue>>>>,
+}
+
+impl ReaderRung {
+    /// The port to hand [`ambient_rt::api::HuntInput::readers`].
+    pub fn port(&self) -> Arc<dyn ToolRegistryPort> {
+        Arc::clone(&self.port)
+    }
+
+    /// The notes of the rung's invocation, or `None` when the hunt never called it. Only an
+    /// invocation means the bundle's reader evidence is this ask's; without one the payload keeps
+    /// what it had.
+    pub fn reported(&self) -> Option<Vec<Issue>> {
+        lock(&self.reported).clone()
+    }
+}
+
+/// Records what the wrapped port reports on each invocation, for [`ReaderRung::reported`].
+struct ReportNotes {
+    port: Arc<dyn ToolRegistryPort>,
+    reported: Arc<Mutex<Option<Vec<Issue>>>>,
+}
+
+impl ToolRegistryPort for ReportNotes {
+    fn catalog(&self) -> Vec<ToolManifest> {
+        self.port.catalog()
+    }
+
+    fn invoke(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        budget: Budget,
+        cancel: &Cancel,
+    ) -> Result<ToolOutcome, ToolFailure> {
+        let outcome = self.port.invoke(tool, args, budget, cancel);
+        let reported = match &outcome {
+            Ok(outcome) => outcome.issues.clone(),
+            Err(failure) => vec![failure.issue.clone()],
+        };
+        match &mut *lock(&self.reported) {
+            Some(notes) => notes.extend(reported),
+            slot @ None => *slot = Some(reported),
+        }
+        outcome
     }
 }
 
@@ -322,8 +386,13 @@ mod tests {
             1,
             "a reader that found nothing still returns an item, which is why the choice is by body"
         );
-        let port = reader_port(job).expect("a rung for the ask");
-        let outcome = port
+        let rung = reader_port(job).expect("a rung for the ask");
+        assert!(
+            rung.reported().is_none(),
+            "nothing is reported before the hunt runs the rung, so a payload update keeps what it had"
+        );
+        let outcome = rung
+            .port()
             .invoke(
                 probe::api::READERS_TOOL,
                 &serde_json::json!({}),
@@ -343,6 +412,11 @@ mod tests {
                 .any(|issue| issue.message == "the identity read failed"),
             "the pre-read's notes survive the ladder walk: {:?}",
             outcome.issues
+        );
+        assert_eq!(
+            rung.reported().expect("the invocation is recorded"),
+            outcome.issues,
+            "the payload takes exactly what the rung reported, not every hunt diagnostic"
         );
     }
 }

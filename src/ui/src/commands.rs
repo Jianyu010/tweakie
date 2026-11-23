@@ -145,8 +145,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             // Join the read started before the panel appeared (spec §3.0); an empty pre-read
             // leaves the ladder bound to the pre-UI context.
-            let readers = reader_job.and_then(crate::reader_job::reader_port);
-            hunt(
+            let rung = reader_job.and_then(crate::reader_job::reader_port);
+            let readers = rung.as_ref().map(crate::reader_job::ReaderRung::port);
+            let outcome = hunt(
                 HuntInput {
                     packet: &hunting,
                     clip,
@@ -163,7 +164,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 },
                 cache,
                 hunt_cancel,
-            )
+            );
+            // The rung comes back so the payload takes only its notes, and only if it ran.
+            (outcome, rung)
         });
         // The grace and the tail block; keep them off the async workers.
         let tail = if recording {
@@ -223,26 +226,33 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         }
         // Build the fallback only for a run that still owns its slot: an abandoned run's bundle
         // is never sent, so it must not spend the cache's room or copy its images (#4).
-        let outcome = match hunted {
-            Ok(outcome) => outcome,
+        let (outcome, rung) = match hunted {
+            Ok(pair) => pair,
             // A panicked or cancelled hunt must not cost the ask its context: send the capture
             // unfiltered and say why (#4).
-            Err(e) => fallback(
-                &packet,
-                Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
-                state.evidence_cache.as_ref(),
-                cache_session,
+            Err(e) => (
+                fallback(
+                    &packet,
+                    Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
+                    state.evidence_cache.as_ref(),
+                    cache_session,
+                ),
+                None,
             ),
         };
         // The payload's reader part follows what the rung actually read: the pre-read served
-        // as-is, or the ladder fallback when it found nothing (spec §3.0). The image's reason
-        // settles here too, once the body is known.
+        // as-is, or the ladder fallback when it found nothing (spec §3.0). Only a rung that ran
+        // updates it, and only with its own notes: a follow-up ask has no look, so it keeps the
+        // reader part and must not take the hunt's unrelated diagnostics as capture problems (F8).
         {
             let mut session = lock(&state.session);
             if session.run_id() == run
                 && let Some(payload) = session.payload_mut()
+                && let Some(issues) = rung
+                    .as_ref()
+                    .and_then(crate::reader_job::ReaderRung::reported)
             {
-                crate::reader_job::apply_bundle(payload, &outcome.bundle.evidence, &outcome.issues);
+                crate::reader_job::apply_bundle(payload, &outcome.bundle.evidence, &issues);
             }
         }
         let notes: Vec<String> = outcome
