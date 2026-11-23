@@ -1428,6 +1428,85 @@ const COMPANION_FAR_MS: u64 = 500;
 /// How close, in logical pixels, the pointer must be to the cat window to keep the fast tier.
 const COMPANION_NEAR_DISTANCE: f64 = 200.0;
 
+/// The fallback period of the window-geometry read. Window events (a move, resize, show or hide
+/// on Windows; a Space or app switch on macOS) wake the loop instead; this bounds how stale the
+/// panel can become when an event is lost — remote desktop, display hotplug, or a driver that
+/// cannot watch at all.
+const GEOMETRY_FALLBACK_MS: u64 = 2_000;
+/// The shortest gap between event-driven geometry reads while the cat is stationary. A drag
+/// delivers many wakes; rebuilding the window list on each is wasted work.
+const GEOMETRY_MIN_MS: u64 = 100;
+/// The same gap while a walk is on screen: the window-list query feeds O(n²) occlusion scoring,
+/// and it must not stutter a mid-stride walk.
+const GEOMETRY_GLIDE_MS: u64 = 420;
+
+/// Wakes the companion loop when the window geometry may have changed. One flag, not a counter:
+/// a wake during a read only means one more read, and several changes between two reads are all
+/// covered by the later one. Unlike the pointer watch, a geometry watch that stops delivering
+/// needs no detection of its own — the fallback read bounds its staleness.
+struct GeometryWake {
+    thread: std::sync::Mutex<Option<std::thread::Thread>>,
+    dirty: std::sync::atomic::AtomicBool,
+}
+
+impl GeometryWake {
+    fn new() -> Self {
+        Self {
+            thread: std::sync::Mutex::new(None),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Called once by the loop thread, before a watch starts delivering.
+    fn attach(&self) {
+        *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current());
+    }
+
+    fn wake(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            thread.unpark();
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Called by the loop thread once it has read the geometry. A wake that lands after this
+    /// marks the change again and is read on the next iteration.
+    fn clear(&self) {
+        self.dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether this iteration re-reads the window geometry: when no view has been emitted yet, every
+/// fallback period even without an event, or after a change once the throttle allows. A change
+/// seen too soon after the last read stays marked, so a later iteration reads it.
+fn geometry_due(
+    last_poll_ms: u64,
+    now_ms: u64,
+    dirty: bool,
+    gliding: bool,
+    have_view: bool,
+) -> bool {
+    if !have_view || now_ms.saturating_sub(last_poll_ms) >= GEOMETRY_FALLBACK_MS {
+        return true;
+    }
+    let floor = if gliding {
+        GEOMETRY_GLIDE_MS
+    } else {
+        GEOMETRY_MIN_MS
+    };
+    dirty && now_ms.saturating_sub(last_poll_ms) >= floor
+}
+
 /// Wakes the companion loop when the pointer moves. The far tier's long sleep decides where to
 /// sleep from the previous sample, so without a wake a fast approach could cross the ring inside
 /// one sleep and click on a window still set to click through. The driver coalesces wakes to one
@@ -1650,6 +1729,24 @@ fn start_companion_loop(app: AppHandle) {
         // The watch is unregistered when the process ends.
         let mut liveness = MotionLiveness::new(motion_watch.is_ok());
         let _motion_watch = motion_watch;
+        // Window geometry wakes the loop: the visible-window list and its occlusion scoring are
+        // re-read on a move/resize/show/hide (Windows) or a Space/app switch (macOS), with the
+        // 2 s fallback below bounding staleness when an event is lost. A click raises a window
+        // without moving it, so the frontmost-app change wakes the same read through the focus
+        // watch (independent of the recorder's; watches do not disturb each other). A driver
+        // without either watch leaves the fallback as the only reader.
+        let geometry_wake = Arc::new(GeometryWake::new());
+        geometry_wake.attach();
+        let geometry_watch = app.state::<App>().driver.watch_geometry({
+            let wake = geometry_wake.clone();
+            Arc::new(move || wake.wake())
+        });
+        let focus_watch = app.state::<App>().driver.watch_focus({
+            let wake = geometry_wake.clone();
+            Arc::new(move |_| wake.wake())
+        });
+        // Unregistered when the process ends.
+        let _geometry_watches = (geometry_watch, focus_watch);
 
         loop {
             let gliding = motion.is_gliding();
@@ -1859,10 +1956,18 @@ fn start_companion_loop(app: AppHandle) {
             }
             chatbox_was_attended = chatbox_attended;
 
-            // Poll OS window geometry every ~240ms when stationary (or every ~420ms while actively
-            // gliding so expensive window-list queries do not stutter a mid-stride walk/run).
-            let poll_interval = if gliding { 420 } else { 240 };
-            if now.saturating_sub(last_poll_ms) >= poll_interval || last_emitted_view.is_none() {
+            // Read OS window geometry on an OS event instead of on a timer: a settled desktop
+            // costs the fallback read every 2 s and nothing else. The throttle keeps a drag from
+            // rebuilding the list on every wake, and the wider glide floor keeps the O(n²)
+            // occlusion scoring from stuttering a mid-stride walk.
+            if geometry_due(
+                last_poll_ms,
+                now,
+                geometry_wake.dirty(),
+                gliding,
+                last_emitted_view.is_some(),
+            ) {
+                geometry_wake.clear();
                 last_poll_ms = now;
                 if monitors.is_empty() {
                     continue;
@@ -2641,6 +2746,38 @@ mod tests {
             !far_sample_after(COMPANION_NEAR_MS, COMPANION_NEAR_MS),
             "a near sleep is never a far sample however long it took"
         );
+    }
+
+    #[test]
+    fn a_geometry_event_reads_the_window_list_once_the_throttle_allows() {
+        // Nothing changed and no fallback due: no OS query.
+        assert!(!geometry_due(10_000, 10_500, false, false, true));
+        // A move arrives: one read, then the next wake inside the throttle waits...
+        assert!(geometry_due(10_000, 10_500, true, false, true));
+        assert!(!geometry_due(10_500, 10_550, true, false, true));
+        // ...and the waiting wake is read once the floor passes, without another event.
+        assert!(geometry_due(10_500, 10_600, true, false, true));
+    }
+
+    #[test]
+    fn a_lost_geometry_event_is_covered_by_the_fallback() {
+        assert!(!geometry_due(10_000, 11_999, false, false, true));
+        assert!(geometry_due(10_000, 12_000, false, false, true));
+    }
+
+    #[test]
+    fn a_gliding_geometry_read_keeps_its_wider_floor() {
+        // A window drag during a walk does not rebuild the O(n²) occlusion scoring every 100 ms.
+        assert!(!geometry_due(10_000, 10_300, true, true, true));
+        assert!(geometry_due(10_000, 10_420, true, true, true));
+        // The fallback still applies while gliding.
+        assert!(geometry_due(10_000, 12_000, false, true, true));
+    }
+
+    #[test]
+    fn the_first_geometry_view_is_read_at_once() {
+        assert!(geometry_due(0, 0, false, false, false));
+        assert!(geometry_due(0, 0, true, true, false));
     }
 
     #[test]

@@ -163,6 +163,30 @@ pub trait OsDriver: Send + Sync {
         Err(DriverError::unsupported("visible_windows", self.platform()))
     }
 
+    /// Watch window geometry without changing it. `on_change` runs on a driver-owned thread when
+    /// a window moved, was resized, shown or hidden, so a caller that scores occlusion from
+    /// [`OsDriver::visible_windows`] re-reads it on change instead of on a timer. Wakes are
+    /// coalesced to at most about once per 50 ms while windows move. The callback carries
+    /// nothing: the list is the source of truth, and a caller reads it itself. Tweakie's own
+    /// windows never wake it. Platforms that cannot watch return [`DriverError::Unsupported`];
+    /// callers keep a slow fallback read.
+    ///
+    /// Windows hooks `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_OBJECT_SHOW` and `EVENT_OBJECT_HIDE`
+    /// for top-level windows. macOS observes the virtual-desktop (Space) change and app
+    /// activation/hide/unhide notifications — the workspace events available without
+    /// Accessibility permission; a window moved inside one Space is left to the caller's
+    /// fallback.
+    fn watch_geometry(&self, on_change: GeometryCallback) -> Result<WatchId> {
+        let _ = on_change;
+        Err(DriverError::unsupported("watch_geometry", self.platform()))
+    }
+
+    /// Stop a watch started by [`OsDriver::watch_geometry`]. Unknown ids are ignored.
+    fn unwatch_geometry(&self, id: WatchId) -> Result<()> {
+        let _ = id;
+        Ok(())
+    }
+
     // ---- UI tree -----------------------------------------------------------------------
 
     /// Accessibility tree of the focused window (AX on macOS, UI Automation on Windows). A
@@ -891,6 +915,11 @@ pub type MotionCallback = Arc<dyn Fn() + Send + Sync>;
 /// when the platform could not name it; it carries no content, so a caller reads what it needs
 /// from [`OsDriver::focused_app`] only when it cares about the change.
 pub type FocusCallback = Arc<dyn Fn(Option<u32>) + Send + Sync>;
+
+/// Called when the window geometry a caller reads with [`OsDriver::visible_windows`] may have
+/// changed. It carries no geometry: it is a wake-up, so no window list is built unless the
+/// caller reads it.
+pub type GeometryCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WatchId(pub u32);

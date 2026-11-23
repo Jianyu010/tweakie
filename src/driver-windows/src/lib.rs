@@ -18,6 +18,7 @@
 mod browser;
 mod credential;
 mod focus;
+mod geometry;
 mod hotkey;
 mod idle;
 mod input;
@@ -27,16 +28,17 @@ mod proxy;
 mod screen;
 mod screenshot;
 mod uia;
+mod winevent;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use driver::{
     CapturePolicy, CaretRequest, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp,
-    HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback, MotionCallback, OsDriver,
-    PauseReason, Permission, PermissionStatus, Platform, ProcessIdentity, Rect, Result, Screenshot,
-    ScreenshotRequest, SystemProxy, TextCaret, UiNode, UiTreeRequest, VisibleWindow, WatchId,
-    WindowId,
+    GeometryCallback, HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback,
+    MotionCallback, OsDriver, PauseReason, Permission, PermissionStatus, Platform, ProcessIdentity,
+    Rect, Result, Screenshot, ScreenshotRequest, SystemProxy, TextCaret, UiNode, UiTreeRequest,
+    VisibleWindow, WatchId, WindowId,
 };
 
 #[derive(Debug)]
@@ -48,6 +50,7 @@ pub struct WindowsDriver {
     hit_test: Arc<uia::Uia>,
     input: input::Manager,
     focus: focus::Manager,
+    geometry: geometry::Manager,
     policy: CapturePolicy,
 }
 
@@ -60,6 +63,7 @@ impl Default for WindowsDriver {
             hit_test: Arc::new(uia::Uia::new()),
             input: input::Manager::default(),
             focus: focus::Manager::default(),
+            geometry: geometry::Manager::default(),
             policy: CapturePolicy::default(),
         }
     }
@@ -270,6 +274,16 @@ impl OsDriver for WindowsDriver {
     // Posts WM_QUIT to that thread, which unhooks and exits.
     fn unwatch_focus(&self, id: WatchId) -> Result<()> {
         self.focus.unwatch(id)
+    }
+
+    // An out-of-context hook over SHOW..LOCATIONCHANGE on its own thread, coalesced to one wake
+    // per 50 ms; it never builds a window list itself.
+    fn watch_geometry(&self, on_change: GeometryCallback) -> Result<WatchId> {
+        self.geometry.watch(on_change)
+    }
+
+    fn unwatch_geometry(&self, id: WatchId) -> Result<()> {
+        self.geometry.unwatch(id)
     }
 
     // The current session's lock state from WTS; Windows has no Secure Input equivalent.
