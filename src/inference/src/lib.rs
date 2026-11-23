@@ -10,4 +10,5 @@
 pub mod api;
 
 mod clients;
+mod judge;
 mod schema;
