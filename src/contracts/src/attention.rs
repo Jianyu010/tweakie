@@ -19,6 +19,13 @@ pub struct AttentionClip {
     /// was on screen, so after a long dwell its `at` can be older than its tier's extent.
     pub frames: Vec<Frame>,
     pub events: Vec<AttentionEvent>,
+    /// The text-span ring (spec §2.2): the last bodies the Probe read, oldest first, at most
+    /// `text-span-keep` of them. What the pages the user left said, where the frame track once
+    /// answered what they looked like. Memory only, and cleared with the ring's policies before
+    /// it can reach a clip. Defaults to empty, so a clip serialized before this field existed
+    /// still loads.
+    #[serde(default)]
+    pub spans: Vec<crate::TextSpan>,
     /// The displays attached when the clip was frozen. Empty when the driver cannot list them;
     /// events may still name a display that was unplugged since.
     pub displays: Vec<u64>,
@@ -151,4 +158,47 @@ pub struct FocusHypothesis {
     pub region: Option<(f64, f64, f64, f64)>,
     /// 0..=1.
     pub score: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BodyAnchor, TargetKey, TextSpan};
+
+    #[test]
+    fn a_clip_round_trips_its_spans() {
+        let clip = AttentionClip {
+            spans: vec![TextSpan {
+                at: SystemTime::now(),
+                target: TargetKey {
+                    app_id: Some("com.apple.Safari".into()),
+                    host: Some("example.com".into()),
+                    document: None,
+                },
+                text: "what the page said".into(),
+                total_chars: 18,
+                anchor: BodyAnchor::Head,
+                hash: 7,
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&clip).expect("a clip serializes");
+        assert!(
+            json.contains("\"spans\""),
+            "the text ring is part of the clip: {json}"
+        );
+        let back: AttentionClip = serde_json::from_str(&json).expect("a clip deserializes");
+        assert_eq!(back.spans, clip.spans, "the bodies survive the round trip");
+    }
+
+    #[test]
+    fn a_clip_from_before_the_spans_field_still_loads() {
+        let clip = AttentionClip::default();
+        let mut value = serde_json::to_value(&clip).expect("a clip serializes");
+        let fields = value.as_object_mut().expect("an object");
+        fields.remove("spans").expect("the field is there");
+        let back: AttentionClip =
+            serde_json::from_value(value).expect("an older clip serializes without spans");
+        assert!(back.spans.is_empty(), "a missing ring reads as empty");
+    }
 }

@@ -59,6 +59,15 @@ pub struct RecorderConfig {
     /// Whether the text-span ring records bodies the Probe reads (spec §2.2). Off leaves only
     /// the event ring, so "what did the page before say?" is lost but nothing else changes.
     pub text_ring: bool,
+    /// How many of the newest spans a snapshot carries (`text-span-keep`, default 6): enough to
+    /// cover the pages read in one judging interval.
+    pub text_span_keep: usize,
+    /// Per-span body cap (`text-span-chars`, default 400): what the ring stores of each read.
+    pub text_span_chars: usize,
+    /// How long a page must stay still before the Probe reads it (`text-span-settle-secs`,
+    /// default 5). The recorder keeps the setting; the Probe's sampling loop reads it when it
+    /// lands (plan S6).
+    pub text_span_settle_secs: u64,
 }
 
 impl Default for RecorderConfig {
@@ -68,11 +77,15 @@ impl Default for RecorderConfig {
             frame_interval: Duration::from_millis(500),
             dense: Duration::from_secs(10),
             sparse: Duration::from_secs(180),
-            events: Duration::from_secs(600),
+            // Events outlive a judging interval with room to spare (900 s × 1.5, spec §5.1).
+            events: Duration::from_secs(1_800),
             max_dimension: 1280,
             other_frame_interval: Duration::from_secs(2),
             cursor_crop_size: Some((800, 600)),
             text_ring: true,
+            text_span_keep: 6,
+            text_span_chars: text_ring::MAX_SPAN_CHARS,
+            text_span_settle_secs: 5,
         }
     }
 }
@@ -133,7 +146,7 @@ impl Buffer {
         Self {
             frames: Frames::new(config.dense, config.sparse),
             events: EventTrack::new(config.events),
-            spans: TextRing::new(text_ring::MAX_SPAN_CHARS),
+            spans: TextRing::new(config.text_span_chars),
             policy_revision,
             paused: None,
             blind: false,
@@ -299,6 +312,23 @@ fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> 
         && policy_revision == b.policy.revision()
 }
 
+/// Clears the buffer when another in-process writer published a capture-policy revision this
+/// buffer has not seen: its frames and bodies may belong to an app that is no longer allowed.
+/// Call with the buffer lock held, as this Recorder's writers publish under it (the lock order is
+/// buffer-then-driver), so the cached revision never moves without the clear. Returns the
+/// revision the buffer is now on, so a reader can check it again after copying (#328 F3): a
+/// writer outside this Recorder does not take our lock, and a change landing mid-copy must not
+/// let the copied frames or bodies escape.
+fn sync_policy(b: &mut Buffer, driver: &dyn OsDriver, now: SystemTime) -> u64 {
+    let revision = driver.capture_policy_revision();
+    if b.policy_revision != revision {
+        b.clear();
+        b.policy_revision = revision;
+        b.active_since = now;
+    }
+    revision
+}
+
 /// Whether this tail captured `display` during the tail and found its screen unchanged.
 fn tail_saw_unchanged(b: &Buffer, tail: Option<&TailCapture>, display: u64) -> bool {
     tail.is_some_and(|tail| {
@@ -369,18 +399,9 @@ impl Recording {
             return false;
         }
         let mut b = lock(&self.buffer);
-        // Read the revision under the buffer lock, as `set_allowed_apps` publishes it: a value
-        // read before the lock could be written back after a concurrent allowlist change and
-        // leave the buffer on a revision the driver has already left (the lock order is
-        // buffer-then-driver, as it is for every writer).
-        let revision = self.driver.capture_policy_revision();
-        if b.policy_revision != revision {
-            // Another writer changed the allowlist without going through this Recorder: the ring
-            // may hold text from an app that is no longer allowed.
-            b.clear();
-            b.policy_revision = revision;
-            b.active_since = now;
-        }
+        // Another writer may have changed the allowlist without going through this Recorder: the
+        // ring may hold text from an app that is no longer allowed.
+        sync_policy(&mut b, &*self.driver, now);
         if !b.listening() {
             return false;
         }
@@ -401,8 +422,8 @@ impl Recording {
         b.spans_cleared_at = SystemTime::now();
     }
 
-    /// The newest `keep` ring entries, oldest first. Tests read the ring through here; S5-2
-    /// replaces this with spans carried in the attention clip.
+    /// The newest `keep` ring entries, oldest first. Tests that care about the ring itself read it
+    /// through here; a snapshot carries the same bodies in its clip, under the pause hold.
     #[cfg(test)]
     pub(crate) fn spans(&self, keep: usize) -> Vec<TextSpan> {
         text_ring::recent(lock(&self.buffer).spans.spans(), keep)
@@ -415,16 +436,11 @@ impl Recording {
         // Hold the buffer lock across publication and clearing. A snapshot therefore returns
         // either the old buffer before the change or the cleared buffer after it, never a mixture.
         self.driver.set_allowed_apps(apps);
-        let revision = self.driver.capture_policy_revision();
         // Clear whenever the buffer is not on the driver's current revision, whether this save
         // advanced it or a writer outside this Recorder did. The cached revision must never move
         // without a clear: a no-op save after a foreign change would otherwise hide that change
         // and keep bodies read under the old policy.
-        if b.policy_revision != revision {
-            b.clear();
-            b.active_since = now;
-        }
-        b.policy_revision = revision;
+        sync_policy(&mut b, &*self.driver, now);
         match front {
             Ok(app) => {
                 update_access(&mut b, &app, now);
@@ -588,7 +604,10 @@ impl Recording {
         // An excluded app in front does not empty the clip: its pixels are already left out and
         // its name and input never entered the buffer (#164).
         let hold = check_pause(&*self.driver, &self.buffer, now);
-        let b = lock(&self.buffer);
+        let mut b = lock(&self.buffer);
+        // The clip is a read of the ring too: a revision another writer published since the last
+        // entry may have revoked the app those bodies came from, so clear before handing any out.
+        let revision = sync_policy(&mut b, &*self.driver, now);
         // Nothing stamped before the last clear leaves, even when the loop pushed it after the
         // clear: a focus read that began earlier may name an app that is now excluded.
         let cutoff = cutoff.max(b.cleared_at);
@@ -603,12 +622,33 @@ impl Recording {
                 ..Default::default()
             };
         }
+        let frames = b.frames.since(cutoff);
+        let events = b.events.since(cutoff);
+        // The ring is already the last few bodies and is cleared by its own policies, so it
+        // needs no cutoff: the newest `text-span-keep` are what the clip carries.
+        let spans = text_ring::recent(b.spans.spans(), self.config.text_span_keep);
+        let displays = b.attached.clone();
+        // A writer outside this Recorder can publish a revision between the check above and these
+        // copies. The revision only moves forward, so re-reading it after the copies tells whether
+        // one landed in the window; such a clip is dropped rather than handed to the model.
+        if self.driver.capture_policy_revision() != revision {
+            // Move the buffer onto the new revision in the same step. Clearing without updating
+            // the cached revision would make the next read clear a second time, discarding frames
+            // the loop legitimately captured under the new list in between (F5).
+            sync_policy(&mut b, &*self.driver, now);
+            return AttentionClip {
+                hotkey_at: Some(now),
+                issues,
+                ..Default::default()
+            };
+        }
         AttentionClip {
             hotkey_at: Some(now),
             submitted_at: None,
-            frames: b.frames.since(cutoff),
-            events: b.events.since(cutoff),
-            displays: b.attached.clone(),
+            frames,
+            events,
+            spans,
+            displays,
             tail: None,
             issues,
         }
@@ -750,7 +790,10 @@ impl Recording {
         // Asked again here, so a pause that began during the tail clears the buffer before any
         // of it leaves; a tail obeys the same privacy rules as the buffer.
         let hold = check_pause(&*self.driver, &self.buffer, now);
-        let b = lock(&self.buffer);
+        let mut b = lock(&self.buffer);
+        // The tail is another read of the buffer: a revision another writer published during it
+        // may have revoked the app whose frames and events are about to leave.
+        let revision = sync_policy(&mut b, &*self.driver, now);
         // The same cutoff as a snapshot: a late push stamped before the last clear stays out.
         let from = left_at.max(b.cleared_at);
         issues.extend(b.notes.iter().map(|(_, issue)| issue.clone()));
@@ -847,12 +890,26 @@ impl Recording {
                 }
             }
         };
+        let events = b.events.since(from);
+        // As in a snapshot: a revision published mid-copy voids the tail, never partially, and
+        // the buffer moves onto the new revision so nothing clears a second time (F5).
+        if self.driver.capture_policy_revision() != revision {
+            sync_policy(&mut b, &*self.driver, now);
+            return AttentionTail {
+                kind,
+                left_at,
+                returned_to: None,
+                frames: Vec::new(),
+                events: Vec::new(),
+                issues,
+            };
+        }
         AttentionTail {
             kind,
             left_at,
             returned_to,
             frames,
-            events: b.events.since(from),
+            events,
             issues,
         }
     }
@@ -1291,6 +1348,20 @@ fn driver_issue(what: &str, error: &DriverError) -> Issue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_settings_cover_a_judging_interval() {
+        let config = RecorderConfig::default();
+        assert!(
+            config.events >= Duration::from_secs(1_800),
+            "events must outlive a 900 s judging interval with room to spare: {:?}",
+            config.events
+        );
+        assert!(config.text_ring, "the text ring is on by default");
+        assert_eq!(config.text_span_keep, 6, "enough for one judging interval");
+        assert_eq!(config.text_span_chars, 400);
+        assert_eq!(config.text_span_settle_secs, 5);
+    }
 
     #[test]
     fn a_frame_from_before_a_pause_never_enters_the_buffer() {
