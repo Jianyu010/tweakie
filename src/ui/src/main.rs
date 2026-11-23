@@ -1533,6 +1533,24 @@ fn unpark_allowed(last_ms: u64, now_ms: u64) -> bool {
 /// seen too soon after the last read stays marked, so a later iteration reads it. `wrapping_sub`
 /// matches [`unpark_allowed`]: a wall clock corrected backwards must not disable the read — and
 /// with it the fallback that exists to self-heal — until the clock catches up.
+/// Whether a geometry read may replace the cached snapshot. A failed enumeration says nothing
+/// about the desktop, and on macOS a denied enumeration is indistinguishable from an empty one
+/// (the driver returns an empty list), so the first unexplained empty read keeps the last good
+/// snapshot; a second consecutive one is the desktop really being empty. A non-empty read always
+/// replaces and resets the streak.
+fn keep_geometry_read(
+    raw_is_empty: bool,
+    previous_has_windows: bool,
+    empty_reads: &mut u32,
+) -> bool {
+    if !raw_is_empty {
+        *empty_reads = 0;
+        return true;
+    }
+    *empty_reads = empty_reads.saturating_add(1);
+    !(previous_has_windows && *empty_reads == 1)
+}
+
 fn geometry_due(
     last_poll_ms: u64,
     now_ms: u64,
@@ -1719,6 +1737,7 @@ fn start_companion_loop(app: AppHandle) {
         let mut last_poll_ms: u64 = 0;
         let mut last_tick_ms: u64 = 0;
         let mut geometry_snapshot = GeometrySnapshot::default();
+        let mut empty_geometry_reads: u32 = 0;
         let mut last_frame_ms: u64 = now_ms();
         let mut last_emitted_view: Option<AvatarView> = None;
         let mut current_avatar_rect = ScreenRect {
@@ -2030,46 +2049,56 @@ fn start_companion_loop(app: AppHandle) {
                 }
                 // Build the window frames with exact global logical coordinates across all
                 // displays. This is the only part of the loop that queries the window list.
-                let raw_windows = state.driver.visible_windows().unwrap_or_default();
-                let mut snapshot = GeometrySnapshot::default();
-                for w in &raw_windows {
-                    let Ok(bounds) = state.driver.display_bounds(w.display) else {
-                        continue;
-                    };
-                    let disp_rect = ScreenRect {
-                        x: bounds.x,
-                        y: bounds.y,
-                        width: bounds.width,
-                        height: bounds.height,
-                    };
-                    let global_win_rect = normalize_to_screen_rect(w.rect, disp_rect);
-                    let app_id = w
-                        .app
-                        .clone()
-                        .unwrap_or_else(|| format!("win-{}", w.window_id));
-                    if w.focused && snapshot.focused_app.is_none() {
-                        snapshot.focused_app = Some(app_id.clone());
-                        snapshot.focused_win_info = Some((app_id.clone(), global_win_rect));
-                        snapshot.focused_display = Some(disp_rect);
+                // A failed read keeps the last good snapshot: it says nothing about the desktop,
+                // and replacing it with an empty list would treat the screen as blank until the
+                // next event or the fallback.
+                if let Ok(raw_windows) = state.driver.visible_windows()
+                    && keep_geometry_read(
+                        raw_windows.is_empty(),
+                        !geometry_snapshot.z_windows.is_empty(),
+                        &mut empty_geometry_reads,
+                    )
+                {
+                    let mut snapshot = GeometrySnapshot::default();
+                    for w in &raw_windows {
+                        let Ok(bounds) = state.driver.display_bounds(w.display) else {
+                            continue;
+                        };
+                        let disp_rect = ScreenRect {
+                            x: bounds.x,
+                            y: bounds.y,
+                            width: bounds.width,
+                            height: bounds.height,
+                        };
+                        let global_win_rect = normalize_to_screen_rect(w.rect, disp_rect);
+                        let app_id = w
+                            .app
+                            .clone()
+                            .unwrap_or_else(|| format!("win-{}", w.window_id));
+                        if w.focused && snapshot.focused_app.is_none() {
+                            snapshot.focused_app = Some(app_id.clone());
+                            snapshot.focused_win_info = Some((app_id.clone(), global_win_rect));
+                            snapshot.focused_display = Some(disp_rect);
+                        }
+                        snapshot.z_windows.push(WindowFrame {
+                            rect: global_win_rect,
+                            app: app_id,
+                        });
                     }
-                    snapshot.z_windows.push(WindowFrame {
-                        rect: global_win_rect,
-                        app: app_id,
-                    });
-                }
 
-                if snapshot.focused_app.is_none()
-                    && let Some(first) = snapshot.z_windows.first()
-                {
-                    snapshot.focused_app = Some(first.app.clone());
-                    snapshot.focused_win_info = Some((first.app.clone(), first.rect));
+                    if snapshot.focused_app.is_none()
+                        && let Some(first) = snapshot.z_windows.first()
+                    {
+                        snapshot.focused_app = Some(first.app.clone());
+                        snapshot.focused_win_info = Some((first.app.clone(), first.rect));
+                    }
+                    if snapshot.focused_app.is_none()
+                        && let Ok(fg) = state.driver.focused_app()
+                    {
+                        snapshot.focused_app = fg.id.or(fg.name);
+                    }
+                    geometry_snapshot = snapshot;
                 }
-                if snapshot.focused_app.is_none()
-                    && let Ok(fg) = state.driver.focused_app()
-                {
-                    snapshot.focused_app = fg.id.or(fg.name);
-                }
-                geometry_snapshot = snapshot;
             }
 
             // The companion still ticks at the 240/420 ms cadence it had with the timer: a tick
@@ -2831,6 +2860,21 @@ mod tests {
         assert!(!geometry_due(10_500, 10_550, true, false, true));
         // ...and the waiting wake is read once the floor passes, without another event.
         assert!(geometry_due(10_500, 10_600, true, false, true));
+    }
+
+    #[test]
+    fn an_unexplained_empty_geometry_read_keeps_the_last_windows() {
+        let mut empty_reads = 0;
+        // The first empty read over a non-empty snapshot cannot be told apart from a denied
+        // enumeration, so it keeps what the companion had.
+        assert!(!keep_geometry_read(true, true, &mut empty_reads));
+        // A second consecutive empty read is the desktop really being empty.
+        assert!(keep_geometry_read(true, true, &mut empty_reads));
+        // A non-empty read is always taken and restarts the streak.
+        assert!(keep_geometry_read(false, true, &mut empty_reads));
+        assert_eq!(empty_reads, 0);
+        // With nothing cached there is nothing to protect.
+        assert!(keep_geometry_read(true, false, &mut empty_reads));
     }
 
     #[test]
