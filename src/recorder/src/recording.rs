@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use common::Cancel;
 use contracts::{
     AttentionClip, AttentionEventKind, AttentionTail, CursorCrop, FocusTarget, Frame, FrameTier,
-    Issue, IssueKind, TailKind,
+    Issue, IssueKind, TailKind, TextSpan,
 };
 use driver::{
     CapturePolicy, CursorCropRequest, DisplayId, DriverError, FocusEvents, FocusedApp, InputEvent,
@@ -23,6 +23,7 @@ use driver::{
 use crate::events::EventTrack;
 use crate::frames::Frames;
 use crate::pause;
+use crate::text_ring::{self, TextRing};
 
 /// How often a tail checks whether focus came back to Tweakie or the caller cancelled.
 const TAIL_POLL: Duration = Duration::from_millis(25);
@@ -55,6 +56,9 @@ pub struct RecorderConfig {
     /// Size in physical pixels of the full-resolution crop around the cursor on the display
     /// under it (ADR-0003); `None` records no crops.
     pub cursor_crop_size: Option<(u32, u32)>,
+    /// Whether the text-span ring records bodies the Probe reads (spec §2.2). Off leaves only
+    /// the event ring, so "what did the page before say?" is lost but nothing else changes.
+    pub text_ring: bool,
 }
 
 impl Default for RecorderConfig {
@@ -68,6 +72,7 @@ impl Default for RecorderConfig {
             max_dimension: 1280,
             other_frame_interval: Duration::from_secs(2),
             cursor_crop_size: Some((800, 600)),
+            text_ring: true,
         }
     }
 }
@@ -75,6 +80,13 @@ impl Default for RecorderConfig {
 struct Buffer {
     frames: Frames,
     events: EventTrack,
+    /// Bodies the Probe read while the page stayed still (spec §2.2). The Probe fills it; the
+    /// recorder only stores and clears.
+    spans: TextRing,
+    /// The driver's capture-policy revision this buffer's contents belong to. A revision this
+    /// Recorder did not publish itself (another in-process writer) clears the ring on the next
+    /// read, so text from an app that is no longer allowed cannot be handed back.
+    policy_revision: u64,
     paused: Option<PauseReason>,
     /// The driver cannot say when to pause: recording holds off, since it cannot keep the promise
     /// to stop for password fields and the lock screen.
@@ -112,10 +124,12 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn new(config: &RecorderConfig, policy: CapturePolicy) -> Self {
+    fn new(config: &RecorderConfig, policy: CapturePolicy, policy_revision: u64) -> Self {
         Self {
             frames: Frames::new(config.dense, config.sparse),
             events: EventTrack::new(config.events),
+            spans: TextRing::new(text_ring::MAX_SPAN_CHARS),
+            policy_revision,
             paused: None,
             blind: false,
             own_front: false,
@@ -133,6 +147,9 @@ impl Buffer {
     fn clear(&mut self) {
         self.frames.clear();
         self.events.clear();
+        // The bodies are the most sensitive thing here: they go with the same events (pause,
+        // allowlist, policy revision, a new recording session), never linger to be read later.
+        self.spans.clear();
         self.cleared_at = SystemTime::now();
     }
 
@@ -297,7 +314,11 @@ fn note_unchanged_screen(b: &mut Buffer, display: u64) {
 impl Recording {
     pub(crate) fn new(driver: Arc<dyn OsDriver>, config: RecorderConfig) -> Self {
         Self {
-            buffer: Arc::new(Mutex::new(Buffer::new(&config, driver.capture_policy()))),
+            buffer: Arc::new(Mutex::new(Buffer::new(
+                &config,
+                driver.capture_policy(),
+                driver.capture_policy_revision(),
+            ))),
             driver,
             config,
             state: Mutex::new(None),
@@ -322,6 +343,49 @@ impl Recording {
             .map(|running| running.focus.clone())
     }
 
+    /// Records one body the Probe read while a page stayed still (spec §2.2). The caller slices
+    /// it; the ring caps it as a guard. A pause that began since the loop's last tick, or a
+    /// policy revision another writer published, clears the ring before anything is stored.
+    /// Returns whether a new body entered; an unchanged target refreshes its entry instead.
+    pub(crate) fn record_span(&self, span: TextSpan) -> bool {
+        if !self.config.text_ring {
+            return false;
+        }
+        // The loop may be up to one tick behind a pause (a password field, the lock screen), and
+        // a body read just before it must not land in the ring. `check_pause` clears the ring
+        // when the pause begins.
+        let now = SystemTime::now();
+        if check_pause(&*self.driver, &self.buffer, now) {
+            return false;
+        }
+        let revision = self.driver.capture_policy_revision();
+        let mut b = lock(&self.buffer);
+        if b.policy_revision != revision {
+            // Another writer changed the allowlist without going through this Recorder: the ring
+            // may hold text from an app that is no longer allowed.
+            b.clear();
+            b.policy_revision = revision;
+            b.active_since = now;
+        }
+        if !b.listening() {
+            return false;
+        }
+        b.spans.record(span)
+    }
+
+    /// Clears the text ring. The app calls this when the conversation switches: the ring answers
+    /// "what did the page before say?" within one look, not across sessions (spec §2.2, D6).
+    pub(crate) fn clear_spans(&self) {
+        lock(&self.buffer).spans.clear();
+    }
+
+    /// The newest `keep` ring entries, oldest first. Tests read the ring through here; S5-2
+    /// replaces this with spans carried in the attention clip.
+    #[cfg(test)]
+    pub(crate) fn spans(&self, keep: usize) -> Vec<TextSpan> {
+        text_ring::recent(lock(&self.buffer).spans.spans(), keep)
+    }
+
     pub(crate) fn set_allowed_apps(&self, apps: Vec<String>) {
         let front = self.driver.focused_app();
         let now = SystemTime::now();
@@ -330,11 +394,13 @@ impl Recording {
         // either the old buffer before the change or the cleared buffer after it, never a mixture.
         let before = self.driver.capture_policy_revision();
         self.driver.set_allowed_apps(apps);
-        let changed = self.driver.capture_policy_revision() != before;
+        let revision = self.driver.capture_policy_revision();
+        let changed = revision != before;
         if changed {
             b.clear();
             b.active_since = now;
         }
+        b.policy_revision = revision;
         match front {
             Ok(app) => {
                 update_access(&mut b, &app, now);
@@ -369,6 +435,7 @@ impl Recording {
             b.tail_displays.clear();
             b.recording = true;
             b.active_since = now;
+            b.policy_revision = self.driver.capture_policy_revision();
             // An excluded app already in front is known before the first tick. Focus it cannot
             // read holds recording off instead of guessing. The reading is published so a tail
             // armed before the first tick starts from it.
@@ -1203,7 +1270,11 @@ mod tests {
 
     #[test]
     fn a_frame_from_before_a_pause_never_enters_the_buffer() {
-        let mut b = Buffer::new(&RecorderConfig::default(), CapturePolicy::default());
+        let mut b = Buffer::new(
+            &RecorderConfig::default(),
+            CapturePolicy::default(),
+            CapturePolicy::default().revision(),
+        );
         let started = SystemTime::now();
         b.active_since = started - Duration::from_secs(1);
         let revision = b.policy.revision();

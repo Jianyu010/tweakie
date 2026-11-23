@@ -12,3 +12,4 @@ mod events;
 mod frames;
 mod pause;
 mod recording;
+mod text_ring;
