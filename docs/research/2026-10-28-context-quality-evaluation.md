@@ -1,8 +1,9 @@
 # Context-quality evaluation: raw screen versus compiled context
 
 - Status: design, fixtures, a first one-repeat baseline (2026-10-28, issue #15), the compiler's
-  three evaluation modes (#4, slice G), and a paced three-repeat baseline (§9, 2026-11-02). The
-  relay limits requests, so the baseline ran one cell at a time.
+  three evaluation modes (#4, slice G), a paced three-repeat baseline (§9, 2026-11-02), and the
+  S3 gate arms `screen-only`/`text`/`text-only` (#324). The relay limits requests, so the
+  baseline ran one cell at a time.
 - Related: #4 (compiler v1), #12 (provenance and trust tags), #14 (YouTube and PDF adapters),
   #109 (script-aware token estimates), #152 (provider token usage), #81 (the use-case reservoir).
 - Fixtures: [`fixtures/context-quality/`](fixtures/context-quality/SOURCES.md).
@@ -37,6 +38,28 @@ one-repeat baseline used it.
 
 The empty arm gives the prompt-plus-question baseline: subtracting its input tokens from a cell's
 input tokens attributes the rest to evidence, which is what #15 §5 criterion 4 needs.
+
+### The S3 gate arms
+
+The context-supply v2 gate (spec §9, #324) adds three named arms. They are additive: `raw`,
+`compiled` and `empty` keep their meaning.
+
+| Arm | Flag | What the model receives | Role |
+|---|---|---|---|
+| **B — screen-only** | `screen-only` | the current screen plus its metadata (app, title, URL/document); no earlier screens, recent activity or page text | the image baseline the gate is measured against |
+| **B⁺ — raw** | `raw` | today's full `ContextPacket`: screenshot, metadata, earlier frames and events | measures the cost of dropping the frames; not part of the gate. A fixture without history makes B⁺ equal B; S4-2's scenario set adds earlier frames and events so the comparison is exercised |
+| **C — text** | `text` | the S3 pipeline: the page text, with the current screen only when that text is below the floor (the §2.4.1② fallback) | the gate's candidate |
+| **A — text-only** | `text-only` | the same pipeline with every image dropped | diagnostic only: how much the text carries alone; not part of the gate |
+
+The gate itself is the S3 quality criterion:
+
+- **C's quality ≥ B's 95%, and C's tokens ≤ B's 50%.**
+- **D's quality ≥ B's 95%.** D is not an arm. It is a scenario group — login wall, JS-only,
+  scanned PDF, video without subtitles, Electron canvas — that runs the **C** pipeline and
+  asserts the final payload still carries an image (the S3-4 forced fallback). A D scenario that
+  passes without an image proves the fallback is broken, not that the text sufficed.
+- An individual app that fails the gate is added to `AppClass::Visual` and always gets an image;
+  the result is a maintained list, not a global threshold.
 
 The scenario files also separate the arms from the runner: the raw arm's fields and screenshot
 and the compiled arm's evidence are data, so the same fixtures work in a live Windows run (where
@@ -171,6 +194,9 @@ cargo run -p usecase -- eval \
 # the compiler alone, and one two-turn diff measurement
 cargo run -p usecase -- eval ... --compiled-mode assembler --scenario long-page
 cargo run -p usecase -- eval ... --compiled-mode real --two-turn --scenario long-page
+
+# the S3 gate: B (screen-only), B+ (raw), C (text), A (text-only diagnostic)
+cargo run -p usecase -- eval ... --arms screen-only,raw,text,text-only
 ```
 
 - The first version reads the committed `screen.jpg` on every platform. Capturing the fixture

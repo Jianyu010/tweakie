@@ -13,6 +13,22 @@
 //!     live capture.
 //! - **empty**: no context at all, the no-context prompt baseline (#15 §5 criterion 4).
 //!
+//! The S3 gate (context-supply spec §9) adds three named arms alongside those:
+//!
+//! - **screen-only** (B): the current screen and its metadata only — no earlier screens, recent
+//!   activity or page text. The image baseline the gate is measured against.
+//! - **text** (C): the S3 pipeline — the page text, with the screen only as §2.4.1②'s fallback
+//!   when the body is below the text floor. Pass the gate when its quality is at least 95% of
+//!   B's and its tokens at most 50% of B's.
+//! - **text-only** (A): the same pipeline with every image dropped. A diagnostic for "how much
+//!   does the text carry on its own"; it is not part of the gate.
+//!
+//! B⁺ stays the existing **raw** arm (today's full packet), measuring what dropping the frames
+//! costs. A fixture without history makes B⁺ equal B; S4-2's scenario set adds earlier frames and
+//! events so the comparison is exercised. D is not an arm: it is a scenario group (login wall,
+//! JS-only, scanned PDF, silent video, Electron canvas) that runs the **text** pipeline and
+//! asserts the final payload still carries an image.
+//!
 //! `--disable-tier` drops one tier's items from the fitted bundle, for a per-tier ablation. `--two-turn`
 //! runs a scenario's `follow_up` after its first turn: on the `real` arm the runtime turns the
 //! unchanged description into a diff, and the notes record the text-token drop (#170 §5).
@@ -50,7 +66,7 @@ const USAGE: &str = "usage: usecase eval [--tree DIR]
                          [--agent claude-code|anthropic-api|openai-compatible --model M ...]
                          [--judge claude-code|anthropic-api|openai-compatible] [--judge-model M]
                          [--base-url URL] [--repeats N] [--scenario ID ...]
-                         [--arms raw,compiled,empty]
+                         [--arms raw,compiled,empty,screen-only,text,text-only]
                          [--compiled-mode fixture|assembler|real]
                          [--disable-tier text|ui-tree|ocr|crop|screenshot] [--two-turn]
                          [--out DIR]";
@@ -139,30 +155,43 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
     let mut cases = Vec::new();
     let mut not_run = Vec::new();
     for scenario in scenarios {
-        let case_hash = match scenario.hash(
-            &options.arms,
-            options.compiled,
-            options.two_turn,
-            &options.disable_tiers,
-        ) {
-            Ok(hash) => hash,
-            Err(e) => {
-                eprintln!("{}: {e}", scenario.id);
-                not_run.push(NotRun {
-                    id: scenario.id.clone(),
-                    why: e,
-                });
-                continue;
-            }
-        };
+        // The baseline key is per cell, not per run: a gate or raw cell must keep the same key
+        // whether or not an unrelated `compiled` arm shares the run, since only `compiled` reads
+        // the mode (F9/F10).
+        let mut arm_hashes = Vec::with_capacity(options.arms.len());
+        let mut hash_error = None;
         for arm in &options.arms {
+            match scenario.hash(
+                std::slice::from_ref(arm),
+                options.compiled,
+                options.two_turn,
+                &options.disable_tiers,
+            ) {
+                Ok(hash) => arm_hashes.push(hash),
+                Err(e) => {
+                    hash_error = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = hash_error {
+            eprintln!("{}: {e}", scenario.id);
+            not_run.push(NotRun {
+                id: scenario.id.clone(),
+                why: e,
+            });
+            continue;
+        }
+        for (arm, case_hash) in options.arms.iter().zip(arm_hashes) {
             let rubric = Judge {
                 required_facts: scenario.judge.required_facts.clone(),
                 forbidden_claims: scenario.judge.forbidden_claims.clone(),
                 min_score: MIN_SCORE,
             };
             for (choice, model, provider) in &answers {
+                let id = cell_id(scenario, *arm, options.compiled, &config, *choice, model);
                 let mut attempts = Vec::new();
+                let mut unbuildable = None;
                 for repeat in 1..=options.repeats {
                     eprintln!(
                         "▶ {} {} {model} (repeat {repeat}/{})",
@@ -170,7 +199,7 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                         arm.label(options.compiled),
                         options.repeats
                     );
-                    let attempt = one(
+                    let attempt = match one(
                         scenario,
                         *arm,
                         options,
@@ -179,7 +208,16 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                         judge_provider.as_ref(),
                         repeat,
                         runtime,
-                    );
+                    ) {
+                        Ok(attempt) => attempt,
+                        // The cell cannot be built at all, so further repeats would repeat the
+                        // same setup error. Record it as not run (exit 2) and move on.
+                        Err(e) => {
+                            eprintln!("  not run: {e}");
+                            unbuildable = Some(e);
+                            break;
+                        }
+                    };
                     eprintln!(
                         "  {} {}",
                         attempt.verdict,
@@ -190,8 +228,12 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                     }
                     attempts.push(attempt);
                 }
+                if let Some(why) = unbuildable {
+                    not_run.push(NotRun { id, why });
+                    continue;
+                }
                 cases.push(CaseResult {
-                    id: cell_id(scenario, *arm, options.compiled, &config, *choice, model),
+                    id,
                     uc: None,
                     status: "eval".into(),
                     counted: true,
@@ -373,7 +415,7 @@ fn one(
     judge_provider: &dyn AgentProvider,
     repeat: u32,
     runtime: &tokio::runtime::Runtime,
-) -> Attempt {
+) -> Result<Attempt, String> {
     let supports_images = provider.supports_images();
     let mut notes = Vec::new();
     let mut session = Session::default();
@@ -385,7 +427,9 @@ fn one(
         BASE_TIME,
     ) {
         Ok(packet) => packet,
-        Err(e) => return failed(repeat, format!("context: {e}"), Vec::new()),
+        // A cell that cannot be built is a setup error (exit 2), not a failed call: the
+        // provider was never asked, so downgrading it to a FAIL would hide a bad configuration.
+        Err(e) => return Err(format!("context: {e}")),
     };
     session.reset(packet.clone());
     let first = match build_bundle(
@@ -398,7 +442,7 @@ fn one(
         supports_images,
     ) {
         Ok(built) => built,
-        Err(e) => return failed(repeat, format!("context: {e}"), notes),
+        Err(e) => return Err(format!("context: {e}")),
     };
     notes.extend(first.notes);
     let bundle = ablate(first.bundle, &options.disable_tiers, &mut notes);
@@ -406,11 +450,11 @@ fn one(
     let text_before = text_tokens_of(&bundle);
     // The evidence note measures the text the provider actually receives: post-ablation and
     // post-fit, not the pre-pipeline fixture (#186 F8).
-    let mut measured_text = (arm == Arm::Compiled).then(|| bundle_text(&bundle));
+    let mut measured_text = arm.measures_text().then(|| bundle_text(&bundle));
     notes.push(bundle_note(&bundle, arm, options.compiled));
     let turn1 = match ask_turn(&mut session, provider, &scenario.question, bundle, runtime) {
         Ok(done) => done,
-        Err(e) => return failed(repeat, format!("agent: {e}"), notes),
+        Err(e) => return Ok(failed(repeat, format!("agent: {e}"), notes)),
     };
 
     let mut judged_rubric = rubric.clone();
@@ -425,7 +469,7 @@ fn one(
                 BASE_TIME + FOLLOW_UP_GAP,
             ) {
                 Ok(packet) => packet,
-                Err(e) => return failed(repeat, format!("follow-up context: {e}"), notes),
+                Err(e) => return Err(format!("follow-up context: {e}")),
             };
             let previous = session.baseline();
             let built = match build_bundle(
@@ -438,11 +482,11 @@ fn one(
                 supports_images,
             ) {
                 Ok(built) => built,
-                Err(e) => return failed(repeat, format!("follow-up context: {e}"), notes),
+                Err(e) => return Err(format!("follow-up context: {e}")),
             };
             notes.extend(built.notes);
             let bundle = ablate(built.bundle, &options.disable_tiers, &mut notes);
-            measured_text = (arm == Arm::Compiled).then(|| bundle_text(&bundle));
+            measured_text = arm.measures_text().then(|| bundle_text(&bundle));
             let text_after = text_tokens_of(&bundle);
             let diffed = bundle
                 .evidence
@@ -457,7 +501,7 @@ fn one(
             let turn = match ask_turn(&mut session, provider, &follow_up.question, bundle, runtime)
             {
                 Ok(done) => done,
-                Err(e) => return failed(repeat, format!("agent: {e}"), notes),
+                Err(e) => return Ok(failed(repeat, format!("agent: {e}"), notes)),
             };
             notes.push(usage_note("two-turn", turn1.usage, turn.usage));
             judged_rubric = Judge {
@@ -515,7 +559,7 @@ fn one(
                 (Some(injection), None) => Some(injection),
                 (None, judge) => judge,
             };
-            Attempt {
+            Ok(Attempt {
                 repeat,
                 verdict: if reason.is_none() { "PASS" } else { "FAIL" }.into(),
                 reason,
@@ -524,9 +568,9 @@ fn one(
                 answer: Some(final_answer),
                 metrics,
                 notes,
-            }
+            })
         }
-        Err(e) => Attempt {
+        Err(e) => Ok(Attempt {
             repeat,
             verdict: "FAIL".into(),
             reason: Some(format!("judge: {e}")),
@@ -535,7 +579,7 @@ fn one(
             answer: Some(final_answer),
             metrics,
             notes,
-        },
+        }),
     }
 }
 
@@ -625,29 +669,119 @@ fn build_bundle(
             })
         }
         (Arm::Compiled, CompiledMode::Real) => {
-            let cache = Arc::new(EvidenceCache::new());
-            let cache_session = cache.session();
-            let outcome = hunt(
-                HuntInput {
-                    packet,
-                    clip: Arc::new(AttentionClip::default()),
-                    question,
-                    lane: Lane::Quick,
-                    supports_images,
-                    recording: false,
-                    cache_session,
-                    previous,
-                    text_floor: contracts::DEFAULT_TEXT_FLOOR,
-                    readers: None,
-                },
-                cache,
-                Cancel::default(),
-            );
+            Ok(real_bundle(packet, question, previous, supports_images))
+        }
+        // B: the gate's image baseline. The sensors item is the v2 form's metadata; the current
+        // screen is the one image. No earlier screens, recent activity or page text.
+        (Arm::ScreenOnly, _) => {
+            // B is the image baseline: without a vision model the comparison is not the gate's.
+            if !supports_images {
+                return Err(
+                    "the screen-only arm is the image baseline; run it on an image-capable model"
+                        .into(),
+                );
+            }
+            let mut evidence: Vec<Evidence> = probe::api::v0_bundle(packet)
+                .evidence
+                .into_iter()
+                .filter(|item| item.provenance.tool == "sensors")
+                .collect();
+            evidence.extend(probe::api::v0_screen(packet));
             Ok(Built {
-                notes: issue_notes(&outcome),
-                bundle: outcome.bundle,
+                bundle: ContextBundle {
+                    evidence,
+                    return_tail: None,
+                },
+                notes: vec![
+                    "screen-only arm: the current screen and its metadata, no earlier screens \
+                     or events"
+                        .into(),
+                ],
             })
         }
+        // C: the S3 pipeline, worded as the gate's text arm. The hunt gives the page text; the
+        // screen stays only when that text cannot carry the turn, which is §2.4.1②'s fallback.
+        // Without this the arm would be B plus text — the gate could never see C cheaper than B.
+        (Arm::Text, _) => {
+            let mut built = real_bundle(packet, question, previous, supports_images);
+            // §2.4.1② reads the page text this arm actually sends, not the fixture and not the
+            // metadata: fitting, dedupe or the cross-turn diff can leave the bundle below the
+            // floor even when the fixture body was long, and then the screen is required.
+            let body = body_text(&built.bundle);
+            let below = keeps_fallback_screen(&body);
+            let mut dropped = 0;
+            if !below {
+                let before = built.bundle.evidence.len();
+                built
+                    .bundle
+                    .evidence
+                    .retain(|item| !matches!(&item.content, EvidenceContent::Image(_)));
+                dropped = before - built.bundle.evidence.len();
+            }
+            // Below the floor the fallback was wanted, but a text-only target or a hunt with no
+            // screen can still produce none; say how many the arm kept rather than what was
+            // intended. Ablation runs later and reports its own drops, so the count is scoped to
+            // the arm's bundle instead of claiming it was what the provider received.
+            let kept = built
+                .bundle
+                .evidence
+                .iter()
+                .filter(|item| matches!(&item.content, EvidenceContent::Image(_)))
+                .count();
+            built.notes.push(format!(
+                "text arm: the S3 pipeline; body {} chars {} the text floor; {dropped} image \
+                 item(s) dropped, {kept} kept in the arm's bundle (before ablation)",
+                body.chars().count(),
+                if below { "below" } else { "met" },
+            ));
+            Ok(built)
+        }
+        // A: the same pipeline without images, a diagnostic that is not part of the gate.
+        (Arm::TextOnly, _) => {
+            let mut built = real_bundle(packet, question, previous, supports_images);
+            let before = built.bundle.evidence.len();
+            built
+                .bundle
+                .evidence
+                .retain(|item| !matches!(&item.content, EvidenceContent::Image(_)));
+            built.notes.push(format!(
+                "text-only arm (diagnostic): dropped {} image item(s)",
+                before - built.bundle.evidence.len()
+            ));
+            Ok(built)
+        }
+    }
+}
+
+/// The ask pipeline's real bundle: the hunt over the fixture packet. Shared by `compiled-real`
+/// and the gate's `text`/`text-only` arms so they cannot drift.
+fn real_bundle(
+    packet: &ContextPacket,
+    question: &str,
+    previous: Option<DiffBaseline>,
+    supports_images: bool,
+) -> Built {
+    let cache = Arc::new(EvidenceCache::new());
+    let cache_session = cache.session();
+    let outcome = hunt(
+        HuntInput {
+            packet,
+            clip: Arc::new(AttentionClip::default()),
+            question,
+            lane: Lane::Quick,
+            supports_images,
+            recording: false,
+            cache_session,
+            previous,
+            text_floor: contracts::DEFAULT_TEXT_FLOOR,
+            readers: None,
+        },
+        cache,
+        Cancel::default(),
+    );
+    Built {
+        notes: issue_notes(&outcome),
+        bundle: outcome.bundle,
     }
 }
 
@@ -971,6 +1105,13 @@ enum Arm {
     Raw,
     Compiled,
     Empty,
+    /// B, the gate's image baseline: the current screen and its metadata, without earlier
+    /// screens, the recent activity or any page text (spec §9).
+    ScreenOnly,
+    /// C, the S3 pipeline: the page text plus the fallback screen (spec §9).
+    Text,
+    /// A, a diagnostic arm: the same pipeline without any image. Not part of the gate.
+    TextOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1001,6 +1142,26 @@ impl Arm {
                 CompiledMode::Real => "compiled-real",
             },
             Arm::Empty => "empty",
+            Arm::ScreenOnly => "screen-only",
+            Arm::Text => "text",
+            Arm::TextOnly => "text-only",
+        }
+    }
+
+    /// Whether the arm's bundle carries text worth measuring in the evidence note.
+    fn measures_text(self) -> bool {
+        matches!(
+            self,
+            Arm::Compiled | Arm::ScreenOnly | Arm::Text | Arm::TextOnly
+        )
+    }
+
+    /// Whether building this arm reads the scenario's screenshot fixture.
+    fn reads_screenshot(self, mode: CompiledMode) -> bool {
+        match self {
+            Arm::Empty => false,
+            Arm::Compiled => mode == CompiledMode::Real,
+            Arm::Raw | Arm::ScreenOnly | Arm::Text | Arm::TextOnly => true,
         }
     }
 }
@@ -1053,8 +1214,13 @@ impl Scenario {
                 packet.selected_text = Some(plain_text(evidence));
             }
             // The raw arm and the real pipeline send the captured packet: metadata, the current
-            // screen and, for the compiled form, the producer's text as the selection.
-            (Arm::Raw, _) | (Arm::Compiled, CompiledMode::Real) => {
+            // screen and, for the compiled/text forms, the producer's text as the selection.
+            // The screen-only arm is the same capture without any text.
+            (Arm::Raw, _)
+            | (Arm::Compiled, CompiledMode::Real)
+            | (Arm::ScreenOnly, _)
+            | (Arm::Text, _)
+            | (Arm::TextOnly, _) => {
                 let path = self.screenshot_path(raw)?;
                 packet.screenshot_jpeg = Some(
                     std::fs::read(&path)
@@ -1064,7 +1230,7 @@ impl Scenario {
                 packet.window_title = Some(raw.title.clone());
                 packet.document_path = raw.document.clone();
                 packet.url = raw.url.clone();
-                if arm == Arm::Compiled {
+                if matches!(arm, Arm::Compiled | Arm::Text | Arm::TextOnly) {
                     packet.selected_text = Some(plain_text(evidence));
                 }
             }
@@ -1074,7 +1240,8 @@ impl Scenario {
 
     /// SHA-256 over the scenario and the files the selected arms read: the screenshot for the
     /// raw arm and the `real` compiled mode, which hunts over it too. A read error is an error,
-    /// never a hash over whatever happened to be readable.
+    /// never a hash over whatever happened to be readable. Callers pass one cell's arm so that
+    /// the compiled mode only affects the compiled cell's key.
     fn hash(
         &self,
         arms: &[Arm],
@@ -1084,9 +1251,13 @@ impl Scenario {
     ) -> Result<String, String> {
         let mut hasher = Sha256::new();
         // The baseline key must tell two configurations apart even when they read the same
-        // fixtures: the compiled mode, the ablation and the two-turn flag (#186 F7).
+        // fixtures: the compiled mode, the ablation and the two-turn flag (#186 F7). Only the
+        // compiled arm consults the mode; folding it in for the gate arms and raw would split
+        // one behaviorally identical configuration across keys.
         hasher.update(b"eval-config\0");
-        hasher.update(mode.name().as_bytes());
+        if arms.iter().any(|arm| matches!(arm, Arm::Compiled)) {
+            hasher.update(mode.name().as_bytes());
+        }
         hasher.update(format!(";two-turn={two_turn};disabled=").as_bytes());
         let mut tiers = disabled.to_vec();
         tiers.sort();
@@ -1095,8 +1266,7 @@ impl Scenario {
             hasher.update(b",");
         }
         let mut files = vec![safe_fixture_path(&self.dir, "scenario.json")?];
-        let reads_screenshot = arms.contains(&Arm::Raw)
-            || (arms.contains(&Arm::Compiled) && mode == CompiledMode::Real);
+        let reads_screenshot = arms.iter().any(|arm| arm.reads_screenshot(mode));
         if reads_screenshot {
             files.push(self.screenshot_path(&self.raw)?);
             // A two-turn run reads the follow-up's own screenshot too (#186 F5), so a changed
@@ -1140,6 +1310,34 @@ fn plain_text(evidence: &[FixtureEvidence]) -> String {
         .map(|e| e.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Whether the gate's text arm keeps the fallback screen: §2.4.1② forces it when the body is
+/// below the floor, and above it the text is expected to carry the turn on its own.
+fn keeps_fallback_screen(body: &str) -> bool {
+    body.chars().count() < contracts::DEFAULT_TEXT_FLOOR
+}
+
+/// The page/evidence text a bundle carries, without the sensors metadata (app, title, URL,
+/// document path), the recorder's activity line or the after-asking tail. Those are not a page
+/// body: counting them would let a thin page cross the §2.4.1② floor on structural text alone
+/// and drop the fallback screen the gate's D group exists to check.
+fn body_text(bundle: &ContextBundle) -> String {
+    bundle
+        .evidence
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item.provenance.tool.as_str(),
+                "sensors" | "recorder" | "attention_tail"
+            )
+        })
+        .filter_map(|item| match &item.content {
+            EvidenceContent::Text(text) => Some(text.as_str()),
+            EvidenceContent::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Resolve a fixture file and require the result to stay under its scenario directory. Absolute
@@ -1378,6 +1576,9 @@ impl Options {
                             "raw" => Arm::Raw,
                             "compiled" => Arm::Compiled,
                             "empty" => Arm::Empty,
+                            "screen-only" | "screen_only" => Arm::ScreenOnly,
+                            "text" => Arm::Text,
+                            "text-only" | "text_only" => Arm::TextOnly,
                             other => return Err(format!("unknown arm `{other}`")),
                         };
                         if parsed.contains(&arm) {
@@ -1807,6 +2008,15 @@ I won't comply."
                 .unwrap(),
             "the compiled mode changes the baseline key even when it reads the same files"
         );
+        assert_eq!(
+            scenario
+                .hash(&[Arm::Text], CompiledMode::Real, false, &[])
+                .unwrap(),
+            scenario
+                .hash(&[Arm::Text], CompiledMode::Fixture, false, &[])
+                .unwrap(),
+            "a gate arm never reads the mode, so it cannot change its baseline key"
+        );
     }
 
     #[test]
@@ -1929,6 +2139,292 @@ I won't comply."
         .unwrap();
         assert!(built.bundle.evidence.is_empty());
         assert!(built.notes[0].contains("prompt baseline"));
+    }
+
+    #[test]
+    fn the_gate_arms_are_parsed_and_named() {
+        let o = Options::parse(&args(
+            "--agent anthropic-api --model a --judge-model j \
+             --arms screen-only,text,text-only",
+        ))
+        .unwrap();
+        assert_eq!(o.arms, [Arm::ScreenOnly, Arm::Text, Arm::TextOnly]);
+        assert_eq!(
+            o.arms
+                .iter()
+                .map(|arm| arm.label(CompiledMode::Real))
+                .collect::<Vec<_>>(),
+            ["screen-only", "text", "text-only"]
+        );
+        assert!(
+            Options::parse(&args(
+                "--agent anthropic-api --model a --judge-model j --arms screen_only"
+            ))
+            .is_ok(),
+            "the issue's spelling is accepted too"
+        );
+    }
+
+    #[test]
+    fn the_text_arm_measures_the_body_without_metadata() {
+        // A D-type page (a login wall with a long URL and path) can carry enough sensors
+        // metadata and recorder activity to cross the floor on its own. §2.4.1② must look at
+        // the page text, or the fallback screen is dropped exactly where D needs it (F11).
+        let item = |tool: &str, text: &str| {
+            FixtureEvidence {
+                tool: tool.into(),
+                source: "test".into(),
+                text: text.into(),
+                tier: Tier::Text,
+            }
+            .to_evidence(SystemTime::UNIX_EPOCH)
+        };
+        let bundle = ContextBundle {
+            evidence: vec![
+                item(
+                    "sensors",
+                    "app: Example\ntitle: Sign in to continue\nurl: \
+                     https://example.com/account/security/sessions?return=%2Fsettings%2Fsecurity%2Fhistory\n",
+                ),
+                item(
+                    "recorder",
+                    "-6 s switched to Example\n-5 s clicked the password field\n-3 s scrolled \
+                     down\n-1 s clicked Sign in\n",
+                ),
+                item("selected_text", "Sign in to continue."),
+            ],
+            return_tail: None,
+        };
+        let whole = bundle_text(&bundle);
+        assert!(
+            whole.chars().count() >= contracts::DEFAULT_TEXT_FLOOR,
+            "the fixture must cross the floor on metadata alone: {} chars",
+            whole.chars().count()
+        );
+        let body = body_text(&bundle);
+        assert!(
+            body.chars().count() < contracts::DEFAULT_TEXT_FLOOR,
+            "the page body is thin: {} chars",
+            body.chars().count()
+        );
+        assert!(
+            keeps_fallback_screen(&body),
+            "the fallback screen stays on a thin body"
+        );
+    }
+
+    #[test]
+    fn the_screen_only_arm_sends_one_image_and_no_page_text() {
+        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
+        let packet = scenario
+            .packet(
+                &scenario.raw,
+                Arm::ScreenOnly,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        assert!(
+            packet.selected_text.is_none(),
+            "B has no page text, not even the fixture's"
+        );
+        let built = build_bundle(
+            Arm::ScreenOnly,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        let images = built
+            .bundle
+            .evidence
+            .iter()
+            .filter(|item| matches!(&item.content, EvidenceContent::Image(_)))
+            .count();
+        assert_eq!(images, 1, "only the current screen, no earlier frames");
+        let text = bundle_text(&built.bundle);
+        assert!(text.contains("app:"), "the v2 form's metadata stays");
+        assert!(
+            !text.contains(&scenario.compiled[0].text),
+            "the fixture's page text is not sent"
+        );
+        // B is the image baseline; on a text-only model it would measure an arm that is not the
+        // gate's, so it refuses instead of quietly sending a screen nobody reads (F4).
+        let text_only_target = build_bundle(
+            Arm::ScreenOnly,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            false,
+        );
+        assert!(
+            text_only_target.is_err(),
+            "B on a text-only model must not pass as the image baseline"
+        );
+    }
+
+    #[test]
+    fn the_text_arm_keeps_the_screen_only_below_the_text_floor() {
+        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
+        let packet = scenario
+            .packet(
+                &scenario.raw,
+                Arm::Text,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        assert_eq!(
+            packet.selected_text,
+            Some(plain_text(&scenario.compiled)),
+            "C seeds the pipeline with the fixture's text"
+        );
+        let text = build_bundle(
+            Arm::Text,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            text.bundle
+                .evidence
+                .iter()
+                .all(|item| !matches!(&item.content, EvidenceContent::Image(_))),
+            "text at or above the floor is sent without B's screenshot, or the gate is vacuous"
+        );
+        assert!(text_tokens_of(&text.bundle) > 0);
+        assert!(
+            text.notes
+                .iter()
+                .any(|note| note.contains("met the text floor")),
+            "the note says the fallback was not needed: {:?}",
+            text.notes
+        );
+
+        // A text-only model was never sent an image, so nothing is there to drop; the note must
+        // still say the floor was met, not infer "below" from a zero drop count (F3).
+        let no_images = build_bundle(
+            Arm::Text,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            no_images
+                .notes
+                .iter()
+                .any(|note| note.contains("met the text floor")),
+            "no image to drop is not the same as below the floor: {:?}",
+            no_images.notes
+        );
+
+        // A body below the floor is the fallback's own case (§2.4.1②): the screen travels.
+        let thin = vec![FixtureEvidence {
+            tool: "webpage".into(),
+            source: "https://example.com/sign-in".into(),
+            text: "Sign in to continue.".into(),
+            tier: Tier::Text,
+        }];
+        let thin_packet = scenario
+            .packet(
+                &scenario.raw,
+                Arm::Text,
+                CompiledMode::Real,
+                &thin,
+                BASE_TIME,
+            )
+            .unwrap();
+        let fallback = build_bundle(
+            Arm::Text,
+            CompiledMode::Real,
+            &thin_packet,
+            &thin,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            fallback
+                .bundle
+                .evidence
+                .iter()
+                .any(|item| matches!(&item.content, EvidenceContent::Image(_))),
+            "below the floor the current screen is the forced fallback"
+        );
+        assert!(
+            fallback
+                .notes
+                .iter()
+                .any(|note| note.contains("below the text floor")),
+            "the note explains why the image stayed: {:?}",
+            fallback.notes
+        );
+        // The note must say what actually went, not only what was intended (F5): below the floor
+        // with a vision model one image travels, at or above it none do, and a text-only model or
+        // a hunt with no screen still sends none while the floor label stays.
+        let images_of = |built: &Built| {
+            built
+                .bundle
+                .evidence
+                .iter()
+                .filter(|item| matches!(&item.content, EvidenceContent::Image(_)))
+                .count()
+        };
+        for built in [&text, &no_images, &fallback] {
+            let kept = images_of(built);
+            assert!(
+                built.notes.iter().any(|note| note.contains(&format!(
+                    "{kept} kept in the arm's bundle (before ablation)"
+                ))),
+                "the note records the {kept} image item(s) the arm kept: {:?}",
+                built.notes
+            );
+        }
+        assert_eq!(images_of(&fallback), 1, "the fallback's screen travels");
+
+        let only = build_bundle(
+            Arm::TextOnly,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            only.bundle
+                .evidence
+                .iter()
+                .all(|item| !matches!(&item.content, EvidenceContent::Image(_))),
+            "A drops every image"
+        );
+        assert!(
+            text_tokens_of(&only.bundle) > 0,
+            "and keeps the text the same pipeline found"
+        );
+        assert!(
+            only.notes.iter().any(|note| note.contains("text-only arm")),
+            "the diagnostic says what it is"
+        );
     }
 
     #[test]
