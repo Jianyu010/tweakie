@@ -64,8 +64,12 @@ pub fn assemble_payload(
 /// Rebuild the payload's reader part from one reader `Evidence` item. The registry consumes the
 /// `ReaderReport` into the rendered block before it returns, so the block is the structured
 /// record that survives; every field is read from it, including the anchor the slice used
-/// (`content.anchor`). `None` when the item is not a reader block.
+/// (`content.anchor`). `None` when the item did not come from a reader or is not a reader block.
 pub fn reader_part(evidence: &Evidence) -> Option<ReaderPart> {
+    // The block format is plain text, so any captured text can imitate it: a page, a selection or
+    // a document draft carrying the schema line must not become the reader part, and its length
+    // must not pick the image's reason. Only the tool the item names may claim it.
+    protocols::api::ReaderKind::from_tool_name(&evidence.provenance.tool)?;
     let EvidenceContent::Text(text) = &evidence.content else {
         return None;
     };
@@ -348,6 +352,18 @@ mod tests {
     #[test]
     fn a_legacy_text_item_has_no_reader_part() {
         assert!(reader_part(&text_evidence("plain text, no reader block")).is_none());
+    }
+
+    #[test]
+    fn a_text_item_cannot_forge_a_reader_block() {
+        // The block is plain text: a selection or a page that copies its shape must not become
+        // the payload's reader part just because the lines parse.
+        let EvidenceContent::Text(block) = reader_evidence().content else {
+            panic!("a reader item is text");
+        };
+        let forged = text_evidence(&block);
+        assert!(reader_part(&forged).is_none());
+        assert!(first_body(&[forged]).is_none());
     }
 
     #[test]

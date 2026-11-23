@@ -107,15 +107,24 @@ impl ReaderJob {
     }
 
     fn wait(&self, budget: Duration) -> Option<ReaderRead> {
-        let done = lock(&self.done);
-        if done.read.is_some() {
-            return done.read.clone();
+        let deadline = Instant::now() + budget;
+        let mut done = lock(&self.done);
+        loop {
+            if done.read.is_some() {
+                return done.read.clone();
+            }
+            // `wait_timeout` may return without a notification (a spurious wakeup is allowed on
+            // every platform), so only the read being there or the budget running out ends this.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            done = self
+                .ready
+                .wait_timeout(done, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
         }
-        let (done, _) = self
-            .ready
-            .wait_timeout(done, budget)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        done.read.clone()
     }
 }
 
@@ -150,10 +159,17 @@ pub fn reader_port(job: Arc<ReaderJob>) -> Option<Arc<dyn ToolRegistryPort>> {
     let port = probe::api::ReaderToolPort::new(Arc::clone(&job.registry), job.context().clone())
         .with_limits(false, Some(DIALOGUE_BODY_CHARS));
     match read {
-        Some(read) if !read.evidence.is_empty() => {
-            Some(Arc::new(port.with_preloaded(read.evidence)))
+        Some(read) => {
+            // Decide on a body, not on whether evidence came back: a reader that ran and found
+            // nothing still returns an item, and serving it would end the ladder before the
+            // URL/file/accessibility readers get their fallback attempt. The read's notes go
+            // with the rung either way.
+            let evidence = probe::api::first_body(&read.evidence)
+                .is_some()
+                .then_some(read.evidence);
+            Some(Arc::new(port.with_preloaded(evidence, read.issues)))
         }
-        _ => Some(Arc::new(port)),
+        None => Some(Arc::new(port)),
     }
 }
 
@@ -283,6 +299,50 @@ mod tests {
         assert_eq!(
             payload.image.expect("image kept").reason,
             ImageReason::TextTooShort
+        );
+    }
+
+    #[test]
+    fn an_empty_pre_read_still_walks_the_ladder() {
+        let reader = Arc::new(FakeReader {
+            body: "",
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader.clone()])),
+            ReaderContext::default(),
+            vec![Issue::new(
+                contracts::IssueKind::Failed,
+                "the identity read failed",
+            )],
+        );
+        let pre = job.join().expect("the pre-read finished");
+        assert_eq!(
+            pre.evidence.len(),
+            1,
+            "a reader that found nothing still returns an item, which is why the choice is by body"
+        );
+        let port = reader_port(job).expect("a rung for the ask");
+        let outcome = port
+            .invoke(
+                probe::api::READERS_TOOL,
+                &serde_json::json!({}),
+                contracts::Budget::default(),
+                &Cancel::default(),
+            )
+            .expect("the ladder runs");
+        assert_eq!(
+            reader.calls.load(Ordering::SeqCst),
+            2,
+            "a read that found no body leaves the ladder its fallback attempt"
+        );
+        assert!(
+            outcome
+                .issues
+                .iter()
+                .any(|issue| issue.message == "the identity read failed"),
+            "the pre-read's notes survive the ladder walk: {:?}",
+            outcome.issues
         );
     }
 }
