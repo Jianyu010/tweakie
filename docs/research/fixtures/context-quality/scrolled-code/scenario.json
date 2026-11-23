@@ -28,13 +28,13 @@
     ]
   },
   "history": {
-    "recent_activity": "-11 s  scrolled away from the terminal\n-8 s  switched focus back to the help tab\n-2 s  stopped scrolling",
+    "recent_activity": "-12 s  the terminal showed the failing line\n-11 s  scrolled away from the terminal\n-8 s  switched focus back to the help tab\n-2 s  stopped scrolling",
     "earlier_frames": [
       {
         "screenshot": "earlier-terminal.jpg",
         "label": "the terminal before scrolling: deploy.log with the failing line",
         "display": 0,
-        "seconds_before": 8
+        "seconds_before": 12
       }
     ]
   },
