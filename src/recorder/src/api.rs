@@ -450,8 +450,12 @@ mod tests {
     }
 
     fn span(host: &str, body: &str, hash: u64) -> TextSpan {
+        span_at(host, body, hash, SystemTime::now())
+    }
+
+    fn span_at(host: &str, body: &str, hash: u64, at: SystemTime) -> TextSpan {
         TextSpan {
-            at: SystemTime::now(),
+            at,
             target: TargetKey {
                 app_id: Some("com.apple.preview".into()),
                 host: Some(host.into()),
@@ -2110,7 +2114,7 @@ mod tests {
     }
 
     #[test]
-    fn a_revision_published_elsewhere_clears_the_ring_on_the_next_body() {
+    fn a_revision_published_elsewhere_clears_the_ring_before_a_body_can_enter() {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
@@ -2118,13 +2122,76 @@ mod tests {
 
         // Another in-process writer replaces the allowlist without going through this Recorder.
         driver.set_allowed_apps(vec!["com.apple.mail".into()]);
-        assert!(r.record_span(span("example.com", "after", 2)));
+        // A body read before the change was noticed is dropped, not stored under the new policy.
+        assert!(!r.record_span(span("example.com", "read before the change was seen", 2)));
+        assert!(
+            r.recording.spans(10).is_empty(),
+            "text from an app that may no longer be allowed must not be handed back"
+        );
+        // A body read after the change is the ring's next entry.
+        assert!(r.record_span(span("example.com", "after", 3)));
         let spans = r.recording.spans(10);
         assert_eq!(spans.len(), 1);
-        assert_eq!(
-            spans[0].text, "after",
-            "the stale body is dropped before the new one enters"
-        );
+        assert_eq!(spans[0].text, "after");
+        r.stop();
+    }
+
+    #[test]
+    fn a_body_read_before_the_conversation_switched_never_enters() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "previous conversation", 1)));
+
+        r.clear_spans();
+        // The Probe may deliver a read that began before the switch: it must not re-enter.
+        assert!(!r.record_span(span_at(
+            "example.com",
+            "read before the switch",
+            2,
+            SystemTime::now() - Duration::from_secs(1)
+        )));
+        assert!(r.recording.spans(10).is_empty());
+        assert!(r.record_span(span("example.com", "after the switch", 3)));
+        assert_eq!(r.recording.spans(10).len(), 1);
+        r.stop();
+    }
+
+    #[test]
+    fn a_body_read_before_a_pause_ended_never_enters() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "before the pause", 1)));
+
+        *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
+        assert!(eventually(|| {
+            r.snapshot(window())
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("paused"))
+        }));
+        *driver.paused.lock().unwrap() = None;
+        // Recording resumes when the loop sees the unpause; a body read during the pause arrives
+        // with an earlier time and is refused even though the ring is listening again.
+        assert!(eventually(|| r.record_span(span(
+            "example.com",
+            "after the pause",
+            2
+        ))));
+        assert!(!r.record_span(span_at(
+            "example.com",
+            "read during the pause",
+            3,
+            SystemTime::now() - Duration::from_secs(30)
+        )));
+        let texts: Vec<_> = r
+            .recording
+            .spans(10)
+            .iter()
+            .map(|span| span.text.clone())
+            .collect();
+        assert_eq!(texts, ["after the pause"]);
         r.stop();
     }
 

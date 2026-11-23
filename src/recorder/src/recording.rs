@@ -116,6 +116,11 @@ struct Buffer {
     /// earlier may name an app that is now excluded. Unlike `active_since`, leaving an excluded
     /// app does not move it: the safe stretch from before the visit stays in the clip (#164).
     cleared_at: SystemTime,
+    /// When the text ring was last cleared, whatever cleared it (pause, allowlist, revision,
+    /// conversation switch, a new session). A body carries the time it was read, so a read that
+    /// began before this moment never enters it: the Probe may deliver a span after the clear,
+    /// and a body read in the old conversation or behind a password field must not come back.
+    spans_cleared_at: SystemTime,
     /// Between `start` and `stop`. A callback the driver was already running when recording
     /// stopped checks it, so it cannot refill the buffer `stop` just cleared.
     recording: bool,
@@ -139,6 +144,7 @@ impl Buffer {
             tail_displays: Vec::new(),
             active_since: SystemTime::UNIX_EPOCH,
             cleared_at: SystemTime::UNIX_EPOCH,
+            spans_cleared_at: SystemTime::UNIX_EPOCH,
             recording: false,
             notes: Vec::new(),
         }
@@ -151,6 +157,7 @@ impl Buffer {
         // allowlist, policy revision, a new recording session), never linger to be read later.
         self.spans.clear();
         self.cleared_at = SystemTime::now();
+        self.spans_cleared_at = self.cleared_at;
     }
 
     /// Whether input may be recorded right now. An excluded app in front does not stop it: the
@@ -346,6 +353,9 @@ impl Recording {
     /// Records one body the Probe read while a page stayed still (spec §2.2). The caller slices
     /// it; the ring caps it as a guard. A pause that began since the loop's last tick, or a
     /// policy revision another writer published, clears the ring before anything is stored.
+    /// A span read before the ring was last cleared, or before recording last resumed, is
+    /// refused even though it arrives after the clear: the Probe may deliver it late, and a body
+    /// from the old conversation or from behind a password field must not come back.
     /// Returns whether a new body entered; an unchanged target refreshes its entry instead.
     pub(crate) fn record_span(&self, span: TextSpan) -> bool {
         if !self.config.text_ring {
@@ -370,13 +380,18 @@ impl Recording {
         if !b.listening() {
             return false;
         }
+        if span.at < b.spans_cleared_at || span.at < b.active_since {
+            return false;
+        }
         b.spans.record(span)
     }
 
     /// Clears the text ring. The app calls this when the conversation switches: the ring answers
     /// "what did the page before say?" within one look, not across sessions (spec §2.2, D6).
     pub(crate) fn clear_spans(&self) {
-        lock(&self.buffer).spans.clear();
+        let mut b = lock(&self.buffer);
+        b.spans.clear();
+        b.spans_cleared_at = SystemTime::now();
     }
 
     /// The newest `keep` ring entries, oldest first. Tests read the ring through here; S5-2
