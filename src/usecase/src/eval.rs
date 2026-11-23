@@ -155,23 +155,34 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
     let mut cases = Vec::new();
     let mut not_run = Vec::new();
     for scenario in scenarios {
-        let case_hash = match scenario.hash(
-            &options.arms,
-            options.compiled,
-            options.two_turn,
-            &options.disable_tiers,
-        ) {
-            Ok(hash) => hash,
-            Err(e) => {
-                eprintln!("{}: {e}", scenario.id);
-                not_run.push(NotRun {
-                    id: scenario.id.clone(),
-                    why: e,
-                });
-                continue;
-            }
-        };
+        // The baseline key is per cell, not per run: a gate or raw cell must keep the same key
+        // whether or not an unrelated `compiled` arm shares the run, since only `compiled` reads
+        // the mode (F9/F10).
+        let mut arm_hashes = Vec::with_capacity(options.arms.len());
+        let mut hash_error = None;
         for arm in &options.arms {
+            match scenario.hash(
+                std::slice::from_ref(arm),
+                options.compiled,
+                options.two_turn,
+                &options.disable_tiers,
+            ) {
+                Ok(hash) => arm_hashes.push(hash),
+                Err(e) => {
+                    hash_error = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = hash_error {
+            eprintln!("{}: {e}", scenario.id);
+            not_run.push(NotRun {
+                id: scenario.id.clone(),
+                why: e,
+            });
+            continue;
+        }
+        for (arm, case_hash) in options.arms.iter().zip(arm_hashes) {
             let rubric = Judge {
                 required_facts: scenario.judge.required_facts.clone(),
                 forbidden_claims: scenario.judge.forbidden_claims.clone(),
@@ -1229,7 +1240,8 @@ impl Scenario {
 
     /// SHA-256 over the scenario and the files the selected arms read: the screenshot for the
     /// raw arm and the `real` compiled mode, which hunts over it too. A read error is an error,
-    /// never a hash over whatever happened to be readable.
+    /// never a hash over whatever happened to be readable. Callers pass one cell's arm so that
+    /// the compiled mode only affects the compiled cell's key.
     fn hash(
         &self,
         arms: &[Arm],
