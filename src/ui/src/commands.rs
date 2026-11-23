@@ -381,6 +381,8 @@ pub fn new_conversation(app: AppHandle, state: State<'_, App>) {
     lock(&state.hunt_trace).take();
     // So do its handles: the new conversation's items start a new cache session (#4, slice E).
     state.evidence_cache.clear();
+    // The text ring describes the pages before one look; a new conversation starts with none.
+    state.recorder.clear_spans();
     lock(&state.session).new_conversation();
     // The cat stops showing the previous answer's activity with the conversation that produced it.
     lock(&state.companion).set_chat_activity(None);
@@ -459,6 +461,8 @@ pub fn resume(app: AppHandle, state: State<'_, App>, id: String) -> Result<(), S
     lock(&state.hunt_trace).take();
     // And its handles are gone with the session that minted them (#4, slice E).
     state.evidence_cache.clear();
+    // Bodies do not carry across conversations, including into a resumed one.
+    state.recorder.clear_spans();
     if can_resume {
         lock(&state.session).resume(past);
     } else {

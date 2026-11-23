@@ -1570,6 +1570,147 @@ const COMPANION_FAR_MS: u64 = 500;
 /// How close, in logical pixels, the pointer must be to the cat window to keep the fast tier.
 const COMPANION_NEAR_DISTANCE: f64 = 200.0;
 
+/// The fallback period of the window-geometry read. Window events (a move, resize, show or hide
+/// on Windows; a Space or app switch on macOS) wake the loop instead; this bounds how stale the
+/// panel can become when an event is lost — remote desktop, display hotplug, or a driver that
+/// cannot watch at all.
+const GEOMETRY_FALLBACK_MS: u64 = 2_000;
+/// The shortest gap between event-driven geometry reads while the cat is stationary. A drag
+/// delivers many wakes; rebuilding the window list on each is wasted work.
+const GEOMETRY_MIN_MS: u64 = 100;
+/// The same gap while a walk is on screen: the window-list query feeds O(n²) occlusion scoring,
+/// and it must not stutter a mid-stride walk.
+const GEOMETRY_GLIDE_MS: u64 = 420;
+
+/// Wakes the companion loop when the window geometry may have changed. One flag, not a counter:
+/// a wake during a read only means one more read, and several changes between two reads are all
+/// covered by the later one. Unlike the pointer watch, a geometry watch that stops delivering
+/// needs no detection of its own — the fallback read bounds its staleness.
+///
+/// The unpark itself is throttled to [`GEOMETRY_MIN_MS`]: a drag delivers events at 60 Hz or
+/// more, and every unpark runs the whole loop body (monitor and cursor queries, the companion
+/// tick), not only the read. A suppressed unpark leaves the change marked, and the iteration the
+/// loop parks for anyway reads it; only the read needs to keep up, not the loop.
+struct GeometryWake {
+    thread: std::sync::Mutex<Option<std::thread::Thread>>,
+    dirty: std::sync::atomic::AtomicBool,
+    /// When `wake` last unparked the loop, in the same clock as `now_ms`. Wall-clock corrections
+    /// only stretch or shrink one throttle window.
+    last_unpark_ms: std::sync::atomic::AtomicU64,
+}
+
+impl GeometryWake {
+    fn new() -> Self {
+        Self {
+            thread: std::sync::Mutex::new(None),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            last_unpark_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Called once by the loop thread, before a watch starts delivering.
+    fn attach(&self) {
+        *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current());
+    }
+
+    fn wake(&self) {
+        use std::sync::atomic::Ordering;
+        self.dirty.store(true, Ordering::Release);
+        let now = now_ms();
+        let last = self.last_unpark_ms.load(Ordering::Relaxed);
+        if !unpark_allowed(last, now)
+            || self
+                .last_unpark_ms
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        if let Some(thread) = self
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            thread.unpark();
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Called by the loop thread once it has read the geometry. A wake that lands after this
+    /// marks the change again and is read on the next iteration.
+    fn clear(&self) {
+        self.dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What one window-geometry read found. The companion ticks on its own cadence and uses the
+/// latest read; only the read itself is event-driven, so a tick performs no OS query and its
+/// decisions (chatbox, teleport, working set) do not wait for a window event.
+#[derive(Default)]
+struct GeometrySnapshot {
+    z_windows: Vec<WindowFrame>,
+    focused_app: Option<String>,
+    focused_win_info: Option<(String, ScreenRect)>,
+    /// The focused window's display, as the driver reported it. Kept as the display's own rect,
+    /// not as an index or a `MonitorInfo`: the display list is re-read on every tick, and an index
+    /// from read time could name another display after a hotplug or rearrangement.
+    focused_display: Option<ScreenRect>,
+}
+
+/// Whether a geometry wake may unpark the loop now: at most once per [`GEOMETRY_MIN_MS`]. The
+/// dirty flag carries a suppressed wake, and the loop's own park timeout (at most
+/// [`COMPANION_FAR_MS`]) reads it, so a burst never starves the change. `wrapping_sub` keeps the
+/// wake live if the wall clock is corrected backwards.
+fn unpark_allowed(last_ms: u64, now_ms: u64) -> bool {
+    now_ms.wrapping_sub(last_ms) >= GEOMETRY_MIN_MS
+}
+
+/// Whether this iteration re-reads the window geometry: when no view has been emitted yet, every
+/// fallback period even without an event, or after a change once the throttle allows. A change
+/// seen too soon after the last read stays marked, so a later iteration reads it. `wrapping_sub`
+/// matches [`unpark_allowed`]: a wall clock corrected backwards must not disable the read — and
+/// with it the fallback that exists to self-heal — until the clock catches up.
+/// Whether a geometry read may replace the cached snapshot. A failed enumeration says nothing
+/// about the desktop, and on macOS a denied enumeration is indistinguishable from an empty one
+/// (the driver returns an empty list), so the first unexplained empty read keeps the last good
+/// snapshot; a second consecutive one is the desktop really being empty. A non-empty read always
+/// replaces and resets the streak.
+fn keep_geometry_read(
+    raw_is_empty: bool,
+    previous_has_windows: bool,
+    empty_reads: &mut u32,
+) -> bool {
+    if !raw_is_empty {
+        *empty_reads = 0;
+        return true;
+    }
+    *empty_reads = empty_reads.saturating_add(1);
+    !(previous_has_windows && *empty_reads == 1)
+}
+
+fn geometry_due(
+    last_poll_ms: u64,
+    now_ms: u64,
+    dirty: bool,
+    gliding: bool,
+    have_view: bool,
+) -> bool {
+    if !have_view || now_ms.wrapping_sub(last_poll_ms) >= GEOMETRY_FALLBACK_MS {
+        return true;
+    }
+    let floor = if gliding {
+        GEOMETRY_GLIDE_MS
+    } else {
+        GEOMETRY_MIN_MS
+    };
+    dirty && now_ms.wrapping_sub(last_poll_ms) >= floor
+}
+
 /// Wakes the companion loop when the pointer moves. The far tier's long sleep decides where to
 /// sleep from the previous sample, so without a wake a fast approach could cross the ring inside
 /// one sleep and click on a window still set to click through. The driver coalesces wakes to one
@@ -1733,7 +1874,12 @@ fn start_companion_loop(app: AppHandle) {
     std::thread::spawn(move || {
         let _keep_watch = _input_watch;
         let mut motion = AvatarMotionController::new();
+        // The window-geometry read is event-driven; the companion tick is not (it performs no OS
+        // query) and keeps its own cadence over the latest read.
         let mut last_poll_ms: u64 = 0;
+        let mut last_tick_ms: u64 = 0;
+        let mut geometry_snapshot = GeometrySnapshot::default();
+        let mut empty_geometry_reads: u32 = 0;
         let mut last_frame_ms: u64 = now_ms();
         let mut last_emitted_view: Option<AvatarView> = None;
         let mut current_avatar_rect = ScreenRect {
@@ -1792,6 +1938,32 @@ fn start_companion_loop(app: AppHandle) {
         // The watch is unregistered when the process ends.
         let mut liveness = MotionLiveness::new(motion_watch.is_ok());
         let _motion_watch = motion_watch;
+        // Window geometry wakes the loop: the visible-window list and its occlusion scoring are
+        // re-read on a move/resize/show/hide (Windows) or a Space/app switch (macOS), with the
+        // 2 s fallback below bounding staleness when an event is lost. A click raises a window
+        // without moving it, so the frontmost-app change wakes the same read through the focus
+        // watch (independent of the recorder's; watches do not disturb each other); a change to
+        // Tweakie's own window is filtered out, as the geometry watch filters it. A driver
+        // without either watch leaves the fallback as the only reader.
+        let geometry_wake = Arc::new(GeometryWake::new());
+        geometry_wake.attach();
+        let geometry_watch = app.state::<App>().driver.watch_geometry({
+            let wake = geometry_wake.clone();
+            Arc::new(move || wake.wake())
+        });
+        let focus_watch = app.state::<App>().driver.watch_focus({
+            let wake = geometry_wake.clone();
+            Arc::new(move |pid| {
+                // A foreground change to Tweakie's own window moves nothing that
+                // `visible_windows` lists; the geometry watch already skips own-process
+                // events, and this keeps the focus-driven wake as restricted.
+                if pid != Some(std::process::id()) {
+                    wake.wake();
+                }
+            })
+        });
+        // Unregistered when the process ends.
+        let _geometry_watches = (geometry_watch, focus_watch);
 
         loop {
             let gliding = motion.is_gliding();
@@ -2001,66 +2173,110 @@ fn start_companion_loop(app: AppHandle) {
             }
             chatbox_was_attended = chatbox_attended;
 
-            // Poll OS window geometry every ~240ms when stationary (or every ~420ms while actively
-            // gliding so expensive window-list queries do not stutter a mid-stride walk/run).
-            let poll_interval = if gliding { 420 } else { 240 };
-            if now.saturating_sub(last_poll_ms) >= poll_interval || last_emitted_view.is_none() {
+            // Read OS window geometry on an OS event instead of on a timer: a settled desktop
+            // costs the fallback read every 2 s and nothing else. The throttle keeps a drag from
+            // rebuilding the list on every wake, and the wider glide floor keeps the O(n²)
+            // occlusion scoring from stuttering a mid-stride walk.
+            if geometry_due(
+                last_poll_ms,
+                now,
+                geometry_wake.dirty(),
+                gliding,
+                last_emitted_view.is_some(),
+            ) {
+                geometry_wake.clear();
                 last_poll_ms = now;
+                if monitors.is_empty() {
+                    continue;
+                }
+                // Build the window frames with exact global logical coordinates across all
+                // displays. This is the only part of the loop that queries the window list.
+                // A failed read keeps the last good snapshot: it says nothing about the desktop,
+                // and replacing it with an empty list would treat the screen as blank until the
+                // next event or the fallback.
+                let accepted_windows = match state.driver.visible_windows() {
+                    Ok(raw_windows) => keep_geometry_read(
+                        raw_windows.is_empty(),
+                        !geometry_snapshot.z_windows.is_empty(),
+                        &mut empty_geometry_reads,
+                    )
+                    .then_some(raw_windows),
+                    Err(_) => {
+                        // A failure is silence, not confirmation of an empty desktop: restart
+                        // the streak so an empty read on either side cannot pair with another.
+                        empty_geometry_reads = 0;
+                        None
+                    }
+                };
+                if let Some(raw_windows) = accepted_windows {
+                    let mut snapshot = GeometrySnapshot::default();
+                    for w in &raw_windows {
+                        let Ok(bounds) = state.driver.display_bounds(w.display) else {
+                            continue;
+                        };
+                        let disp_rect = ScreenRect {
+                            x: bounds.x,
+                            y: bounds.y,
+                            width: bounds.width,
+                            height: bounds.height,
+                        };
+                        let global_win_rect = normalize_to_screen_rect(w.rect, disp_rect);
+                        let app_id = w
+                            .app
+                            .clone()
+                            .unwrap_or_else(|| format!("win-{}", w.window_id));
+                        if w.focused && snapshot.focused_app.is_none() {
+                            snapshot.focused_app = Some(app_id.clone());
+                            snapshot.focused_win_info = Some((app_id.clone(), global_win_rect));
+                            snapshot.focused_display = Some(disp_rect);
+                        }
+                        snapshot.z_windows.push(WindowFrame {
+                            rect: global_win_rect,
+                            app: app_id,
+                        });
+                    }
+
+                    if snapshot.focused_app.is_none()
+                        && let Some(first) = snapshot.z_windows.first()
+                    {
+                        snapshot.focused_app = Some(first.app.clone());
+                        snapshot.focused_win_info = Some((first.app.clone(), first.rect));
+                    }
+                    if snapshot.focused_app.is_none()
+                        && let Ok(fg) = state.driver.focused_app()
+                    {
+                        snapshot.focused_app = fg.id.or(fg.name);
+                    }
+                    geometry_snapshot = snapshot;
+                }
+            }
+
+            // The companion still ticks at the 240/420 ms cadence it had with the timer: a tick
+            // runs no OS query, so it is not what this change removed, and its decisions must not
+            // wait for a window event. It uses the latest geometry read; only that read is
+            // event-driven, and the fallback above bounds its staleness. `wrapping_sub`, as in
+            // the geometry schedule: a wall clock corrected backwards ticks at once instead of
+            // freezing the decisions until the clock catches up.
+            let tick_interval = if gliding { 420 } else { 240 };
+            if now.wrapping_sub(last_tick_ms) >= tick_interval || last_emitted_view.is_none() {
+                last_tick_ms = now;
                 if monitors.is_empty() {
                     continue;
                 }
                 let cursor_pt = cursor_logical.unwrap_or((0.0, 0.0));
                 let cursor_mon_idx = cursor_info.and_then(|(_, idx, _)| idx);
-
-                // Build z_windows with exact global logical coordinates across all displays.
-                let raw_windows = state.driver.visible_windows().unwrap_or_default();
-                let mut z_windows = Vec::new();
-                let mut focused_app = None;
-                let mut focused_win_info: Option<(String, ScreenRect)> = None;
-                let mut focused_monitor_idx: Option<usize> = None;
-
-                for w in &raw_windows {
-                    let Ok(bounds) = state.driver.display_bounds(w.display) else {
-                        continue;
-                    };
-                    let disp_rect = ScreenRect {
-                        x: bounds.x,
-                        y: bounds.y,
-                        width: bounds.width,
-                        height: bounds.height,
-                    };
-                    let global_win_rect = normalize_to_screen_rect(w.rect, disp_rect);
-                    let app_id = w
-                        .app
-                        .clone()
-                        .unwrap_or_else(|| format!("win-{}", w.window_id));
-                    if w.focused && focused_app.is_none() {
-                        focused_app = Some(app_id.clone());
-                        focused_win_info = Some((app_id.clone(), global_win_rect));
-                        focused_monitor_idx = monitor_for_bounds(&monitors, disp_rect);
-                    }
-                    z_windows.push(WindowFrame {
-                        rect: global_win_rect,
-                        app: app_id,
-                    });
-                }
-
-                if focused_app.is_none()
-                    && let Some(first) = z_windows.first()
-                {
-                    focused_app = Some(first.app.clone());
-                    focused_win_info = Some((first.app.clone(), first.rect));
-                }
-                if focused_app.is_none()
-                    && let Ok(fg) = state.driver.focused_app()
-                {
-                    focused_app = fg.id.or(fg.name);
-                }
+                let z_windows = &geometry_snapshot.z_windows;
+                let focused_app = geometry_snapshot.focused_app.clone();
+                let focused_win_info = geometry_snapshot.focused_win_info.clone();
 
                 // Determine active monitor: the focused window's own display (resolved from the
                 // driver's display, since mixed-DPI logical rects can overlap); else the monitor
-                // containing its center; else the cursor's; else the primary monitor.
-                let active_monitor = focused_monitor_idx
+                // containing its center; else the cursor's; else the primary monitor. The
+                // display is matched against the current monitor list, so a list that changed
+                // since the read cannot mis-map a cached index.
+                let active_monitor = geometry_snapshot
+                    .focused_display
+                    .and_then(|rect| monitor_for_bounds(&monitors, rect))
                     .and_then(|i| monitors.get(i).copied())
                     .or_else(|| {
                         focused_win_info.and_then(|(_, r)| {
@@ -2087,7 +2303,7 @@ fn start_companion_loop(app: AppHandle) {
                     now,
                     active_monitor.work_rect,
                     cursor_pt,
-                    &z_windows,
+                    z_windows,
                     focused_app.as_deref(),
                     None,
                 );
@@ -2786,6 +3002,69 @@ mod tests {
             !far_sample_after(COMPANION_NEAR_MS, COMPANION_NEAR_MS),
             "a near sleep is never a far sample however long it took"
         );
+    }
+
+    #[test]
+    fn a_geometry_event_reads_the_window_list_once_the_throttle_allows() {
+        // Nothing changed and no fallback due: no OS query.
+        assert!(!geometry_due(10_000, 10_500, false, false, true));
+        // A move arrives: one read, then the next wake inside the throttle waits...
+        assert!(geometry_due(10_000, 10_500, true, false, true));
+        assert!(!geometry_due(10_500, 10_550, true, false, true));
+        // ...and the waiting wake is read once the floor passes, without another event.
+        assert!(geometry_due(10_500, 10_600, true, false, true));
+    }
+
+    #[test]
+    fn an_unexplained_empty_geometry_read_keeps_the_last_windows() {
+        let mut empty_reads = 0;
+        // The first empty read over a non-empty snapshot cannot be told apart from a denied
+        // enumeration, so it keeps what the companion had.
+        assert!(!keep_geometry_read(true, true, &mut empty_reads));
+        // A second consecutive empty read is the desktop really being empty.
+        assert!(keep_geometry_read(true, true, &mut empty_reads));
+        // A non-empty read is always taken and restarts the streak.
+        assert!(keep_geometry_read(false, true, &mut empty_reads));
+        assert_eq!(empty_reads, 0);
+        // With nothing cached there is nothing to protect.
+        assert!(keep_geometry_read(true, false, &mut empty_reads));
+    }
+
+    #[test]
+    fn a_lost_geometry_event_is_covered_by_the_fallback() {
+        assert!(!geometry_due(10_000, 11_999, false, false, true));
+        assert!(geometry_due(10_000, 12_000, false, false, true));
+        // A wall clock corrected backwards must not freeze the read until it catches up: both
+        // the fallback and the throttled branch read on the next iteration.
+        assert!(geometry_due(10_000, 5_000, false, false, true));
+        assert!(geometry_due(10_000, 9_950, true, false, true));
+    }
+
+    #[test]
+    fn a_geometry_burst_unparks_the_loop_at_most_once_per_floor() {
+        // The first wake always unparks (no unpark has happened yet), then the burst inside the
+        // floor is carried by the dirty flag instead of running the whole loop body.
+        assert!(unpark_allowed(0, 5_000));
+        assert!(!unpark_allowed(5_000, 5_050));
+        assert!(!unpark_allowed(5_000, 5_099));
+        assert!(unpark_allowed(5_000, 5_100));
+        // A wall clock corrected backwards must not stop wakes until it catches up again.
+        assert!(unpark_allowed(5_000, 4_000));
+    }
+
+    #[test]
+    fn a_gliding_geometry_read_keeps_its_wider_floor() {
+        // A window drag during a walk does not rebuild the O(n²) occlusion scoring every 100 ms.
+        assert!(!geometry_due(10_000, 10_300, true, true, true));
+        assert!(geometry_due(10_000, 10_420, true, true, true));
+        // The fallback still applies while gliding.
+        assert!(geometry_due(10_000, 12_000, false, true, true));
+    }
+
+    #[test]
+    fn the_first_geometry_view_is_read_at_once() {
+        assert!(geometry_due(0, 0, false, false, false));
+        assert!(geometry_due(0, 0, true, true, false));
     }
 
     #[test]

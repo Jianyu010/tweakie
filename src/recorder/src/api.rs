@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::Cancel;
-use contracts::{AttentionClip, AttentionTail, TailKind};
+use contracts::{AttentionClip, AttentionTail, TailKind, TextSpan};
 use driver::{FocusEvents, OsDriver};
 
 pub use crate::recording::RecorderConfig;
@@ -50,13 +50,27 @@ impl Recorder {
 
     /// Replaces the stable app ids whose pixels and text may reach model-bound context (#177,
     /// ADR-0003). Empty means no app is allowed; unidentified apps are always excluded. Any
-    /// change clears the buffer, since it may hold content captured under the old allowances.
+    /// change clears the buffer, since it may hold content captured under the old allowances;
+    /// so does a save with the same list when another writer changed the policy first.
     /// Recording continues around an excluded app: the driver leaves its pixels out, its focus
     /// event is generic, a tail has an unnamed `returned_to`, and its clicks and scrolls are
     /// dropped. The list is kept across [`Recorder::stop`] and [`Recorder::start`], and shared
     /// with the driver's on-demand capture.
     pub fn set_allowed_apps(&self, apps: Vec<String>) {
         self.recording.set_allowed_apps(apps);
+    }
+
+    /// Records one body the Probe read while a page stayed still (spec §2.2, #327). The Probe
+    /// slices the body; the recorder stores it in memory only, deduplicates an unchanged target,
+    /// and drops it under the ring's clearing policies. Returns whether a new body entered.
+    pub fn record_span(&self, span: TextSpan) -> bool {
+        self.recording.record_span(span)
+    }
+
+    /// Clears the text ring. The app calls this when the conversation switches: bodies do not
+    /// carry across sessions (spec §2.2, D6).
+    pub fn clear_spans(&self) {
+        self.recording.clear_spans();
     }
 
     /// The last `window` of every tier (dense and sparse frames, oldest first; events), frozen
@@ -87,7 +101,7 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{AttentionEventKind, FrameTier, IssueKind};
+    use contracts::{AttentionEventKind, BodyAnchor, FrameTier, IssueKind, TargetKey};
     use driver::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -113,6 +127,9 @@ mod tests {
         policy: TestPolicy,
         /// The pause check fails, as on a driver that cannot read it.
         pause_fails: std::sync::atomic::AtomicBool,
+        /// Publishes a foreign allowlist change on the Nth upcoming revision read (0 = off), so
+        /// a test can land one between two reads of a single operation.
+        revoke_in: std::sync::atomic::AtomicUsize,
         /// The focus check fails, as on a transient driver or permission error.
         focus_fails: std::sync::atomic::AtomicBool,
         /// The focused app has no name or id, as when a UWP app's hosted process cannot be
@@ -257,6 +274,16 @@ mod tests {
         }
         fn capture_policy(&self) -> CapturePolicy {
             self.policy.0.clone()
+        }
+        fn capture_policy_revision(&self) -> u64 {
+            let left = self.revoke_in.load(Ordering::Relaxed);
+            if left != 0 {
+                self.revoke_in.store(left - 1, Ordering::Relaxed);
+                if left == 1 {
+                    self.policy.0.set(vec!["com.apple.mail".into()]);
+                }
+            }
+            self.policy.0.revision()
         }
         fn permissions(&self) -> Vec<PermissionStatus> {
             vec![]
@@ -436,12 +463,31 @@ mod tests {
         Duration::from_secs(600)
     }
 
+    fn span(host: &str, body: &str, hash: u64) -> TextSpan {
+        span_at(host, body, hash, SystemTime::now())
+    }
+
+    fn span_at(host: &str, body: &str, hash: u64, at: SystemTime) -> TextSpan {
+        TextSpan {
+            at,
+            target: TargetKey {
+                app_id: Some("com.apple.preview".into()),
+                host: Some(host.into()),
+                document: None,
+            },
+            text: body.into(),
+            total_chars: body.chars().count(),
+            anchor: BodyAnchor::Head,
+            hash,
+        }
+    }
+
     #[test]
     fn off_by_default_and_says_so() {
         let r = Recorder::new(Arc::new(FakeDriver::default()));
         assert!(!r.is_recording());
         let clip = r.snapshot(window());
-        assert!(clip.frames.is_empty() && clip.events.is_empty());
+        assert!(clip.frames.is_empty() && clip.events.is_empty() && clip.spans.is_empty());
         assert_eq!(clip.issues[0].message, "recent activity is off");
     }
 
@@ -2020,5 +2066,295 @@ mod tests {
             );
             r.stop();
         }
+    }
+
+    #[test]
+    fn a_body_is_recorded_once_until_the_conversation_switches() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "first", 1)));
+        assert!(
+            !r.record_span(span("example.com", "first", 1)),
+            "an unchanged page stays one entry"
+        );
+        assert!(r.record_span(span("example.com", "second", 2)));
+        assert_eq!(r.recording.spans(10).len(), 2);
+
+        r.clear_spans();
+        assert!(
+            r.recording.spans(10).is_empty(),
+            "a conversation switch leaves no history"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_snapshot_carries_the_newest_bodies_oldest_first() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                text_span_keep: 2,
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(r.record_span(span("first.example", "page one", 1)));
+        assert!(r.record_span(span("second.example", "page two", 2)));
+        assert!(r.record_span(span("third.example", "page three", 3)));
+
+        let texts: Vec<_> = r
+            .snapshot(window())
+            .spans
+            .iter()
+            .map(|span| span.text.clone())
+            .collect();
+        assert_eq!(
+            texts,
+            ["page two", "page three"],
+            "the clip carries the newest text-span-keep bodies, oldest first"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_clip_carries_no_body_until_one_is_read() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.snapshot(window()).spans.is_empty());
+        assert!(r.record_span(span("example.com", "first", 1)));
+        assert_eq!(r.snapshot(window()).spans.len(), 1);
+        r.stop();
+    }
+
+    #[test]
+    fn a_body_is_not_recorded_while_the_recorder_is_stopped() {
+        let r = Recorder::with_config(Arc::new(FakeDriver::default()), fast());
+        assert!(!r.record_span(span("example.com", "first", 1)));
+        assert!(r.recording.spans(10).is_empty());
+    }
+
+    #[test]
+    fn a_pause_clears_the_ring_before_a_body_can_enter() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "first", 1)));
+
+        *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
+        assert!(
+            !r.record_span(span("example.com", "typed into a password field", 2)),
+            "the read just before a pause does not land in the ring"
+        );
+        assert!(r.recording.spans(10).is_empty());
+        r.stop();
+    }
+
+    #[test]
+    fn a_policy_change_clears_the_ring() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "first", 1)));
+
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
+        assert!(
+            r.recording.spans(10).is_empty(),
+            "text from an app that is no longer allowed must not be handed back"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_revision_published_elsewhere_clears_the_ring_before_a_body_can_enter() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "before", 1)));
+
+        // Another in-process writer replaces the allowlist without going through this Recorder.
+        driver.set_allowed_apps(vec!["com.apple.mail".into()]);
+        // A body read before the change was noticed is dropped, not stored under the new policy.
+        assert!(!r.record_span(span("example.com", "read before the change was seen", 2)));
+        assert!(
+            r.recording.spans(10).is_empty(),
+            "text from an app that may no longer be allowed must not be handed back"
+        );
+        // A body read after the change is the ring's next entry.
+        assert!(r.record_span(span("example.com", "after", 3)));
+        let spans = r.recording.spans(10);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "after");
+        r.stop();
+    }
+
+    #[test]
+    fn a_revision_published_elsewhere_clears_the_clip_before_a_snapshot_hands_it_back() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "read under the old allowlist", 1)));
+        assert_eq!(r.snapshot(window()).spans.len(), 1);
+
+        // Another writer revokes access without going through this Recorder. The next read of the
+        // ring -- including the clip the model sees -- must not hand the body back.
+        driver.set_allowed_apps(vec!["com.apple.mail".into()]);
+        let clip = r.snapshot(window());
+        assert!(
+            clip.spans.is_empty(),
+            "bodies from an app that may no longer be allowed must not reach the clip"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_revision_change_mid_snapshot_is_absorbed_once() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                // No further capture after the first, so only the snapshot reads the revision.
+                frame_interval: Duration::from_secs(60),
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        // The snapshot's first read (sync_policy) sees the old list; the second (the re-check
+        // after the copies) publishes the new one, so this clip is voided.
+        driver.revoke_in.store(2, Ordering::Relaxed);
+        let clip = r.snapshot(window());
+        assert!(
+            clip.frames.is_empty() && clip.spans.is_empty(),
+            "a copy made across a policy change is dropped"
+        );
+
+        // The voided clip moved the buffer onto the new revision in the same step. A stale cache
+        // would clear again on this read and refuse a body read after the change (F5).
+        assert!(
+            r.record_span(span("example.com", "after the change", 1)),
+            "a body read after the change is accepted at once"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_revision_published_elsewhere_clears_the_tail_before_it_hands_anything_back() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        // Another writer revokes access without going through this Recorder: the frames and
+        // events buffered under the old allowlist must not leave in a tail either.
+        driver.set_allowed_apps(vec!["com.apple.mail".into()]);
+        let tail = r.tail(
+            TailKind::Post,
+            SystemTime::now() - Duration::from_secs(1),
+            Duration::from_millis(60),
+            Cancel::default(),
+        );
+        assert!(
+            tail.frames.is_empty() && tail.events.is_empty(),
+            "buffered content from before a foreign policy change must not leave in a tail"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_noop_allowlist_save_does_not_hide_a_foreign_revision_change() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "before", 1)));
+
+        // Another writer changes the driver's policy; this Recorder has not seen it yet.
+        driver.set_allowed_apps(vec!["com.apple.mail".into()]);
+        // The app saves the same list again through this Recorder. That save publishes nothing
+        // new, but it must not quietly adopt the foreign revision without clearing.
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
+        assert!(
+            r.recording.spans(10).is_empty(),
+            "a save that changes nothing here still clears a revision it had not seen"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_body_read_before_the_conversation_switched_never_enters() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "previous conversation", 1)));
+
+        r.clear_spans();
+        // The Probe may deliver a read that began before the switch: it must not re-enter.
+        assert!(!r.record_span(span_at(
+            "example.com",
+            "read before the switch",
+            2,
+            SystemTime::now() - Duration::from_secs(1)
+        )));
+        assert!(r.recording.spans(10).is_empty());
+        assert!(r.record_span(span("example.com", "after the switch", 3)));
+        assert_eq!(r.recording.spans(10).len(), 1);
+        r.stop();
+    }
+
+    #[test]
+    fn a_body_read_before_a_pause_ended_never_enters() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "before the pause", 1)));
+
+        *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
+        assert!(eventually(|| {
+            r.snapshot(window())
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("paused"))
+        }));
+        *driver.paused.lock().unwrap() = None;
+        // Recording resumes when the loop sees the unpause; a body read during the pause arrives
+        // with an earlier time and is refused even though the ring is listening again.
+        assert!(eventually(|| r.record_span(span(
+            "example.com",
+            "after the pause",
+            2
+        ))));
+        assert!(!r.record_span(span_at(
+            "example.com",
+            "read during the pause",
+            3,
+            SystemTime::now() - Duration::from_secs(30)
+        )));
+        let texts: Vec<_> = r
+            .recording
+            .spans(10)
+            .iter()
+            .map(|span| span.text.clone())
+            .collect();
+        assert_eq!(texts, ["after the pause"]);
+        r.stop();
+    }
+
+    #[test]
+    fn the_ring_off_records_no_body() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                text_ring: false,
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(!r.record_span(span("example.com", "first", 1)));
+        assert!(r.recording.spans(10).is_empty());
+        r.stop();
     }
 }
