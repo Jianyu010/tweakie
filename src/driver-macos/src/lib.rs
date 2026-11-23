@@ -11,6 +11,7 @@
 mod ax;
 mod browser;
 mod focus;
+mod geometry;
 mod hotkey;
 mod idle;
 mod input;
@@ -21,10 +22,11 @@ mod screen;
 use std::time::Duration;
 
 use driver::{
-    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp, HotKey,
-    HotKeyCallback, HotKeyId, InputAction, InputEventCallback, MotionCallback, OsDriver,
-    PauseReason, Permission, PermissionState, PermissionStatus, Platform, Result, RunningApp,
-    Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, VisibleWindow, WatchId,
+    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp,
+    GeometryCallback, HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback,
+    MotionCallback, OsDriver, PauseReason, Permission, PermissionState, PermissionStatus, Platform,
+    Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest,
+    VisibleWindow, WatchId,
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
@@ -120,6 +122,16 @@ impl OsDriver for MacDriver {
 
     fn unwatch_focus(&self, id: WatchId) -> Result<()> {
         focus::unwatch(id)
+    }
+
+    // Space switches and app activation/hide/unhide come from the same NSWorkspace; a window
+    // moved inside one Space is left to the caller's fallback.
+    fn watch_geometry(&self, on_change: GeometryCallback) -> Result<WatchId> {
+        geometry::watch(on_change)
+    }
+
+    fn unwatch_geometry(&self, id: WatchId) -> Result<()> {
+        geometry::unwatch(id)
     }
 
     // NSWorkspace needs the host's main run loop to notice app switches; Tweakie's app runs
