@@ -13,6 +13,20 @@
 //!     live capture.
 //! - **empty**: no context at all, the no-context prompt baseline (#15 §5 criterion 4).
 //!
+//! The S3 gate (context-supply spec §9) adds three named arms alongside those:
+//!
+//! - **screen-only** (B): the current screen and its metadata only — no earlier screens, recent
+//!   activity or page text. The image baseline the gate is measured against.
+//! - **text** (C): the S3 pipeline — the page text plus the fallback screen. Pass the gate when
+//!   its quality is at least 95% of B's and its tokens at most 50% of B's.
+//! - **text-only** (A): the same pipeline with every image dropped. A diagnostic for "how much
+//!   does the text carry on its own"; it is not part of the gate.
+//!
+//! B⁺ stays the existing **raw** arm (today's full packet), measuring what dropping the frames
+//! costs. D is not an arm: it is a scenario group (login wall, JS-only, scanned PDF, silent
+//! video, Electron canvas) that runs the **text** pipeline and asserts the final payload still
+//! carries an image.
+//!
 //! `--disable-tier` drops one tier's items from the fitted bundle, for a per-tier ablation. `--two-turn`
 //! runs a scenario's `follow_up` after its first turn: on the `real` arm the runtime turns the
 //! unchanged description into a diff, and the notes record the text-token drop (#170 §5).
@@ -50,7 +64,7 @@ const USAGE: &str = "usage: usecase eval [--tree DIR]
                          [--agent claude-code|anthropic-api|openai-compatible --model M ...]
                          [--judge claude-code|anthropic-api|openai-compatible] [--judge-model M]
                          [--base-url URL] [--repeats N] [--scenario ID ...]
-                         [--arms raw,compiled,empty]
+                         [--arms raw,compiled,empty,screen-only,text,text-only]
                          [--compiled-mode fixture|assembler|real]
                          [--disable-tier text|ui-tree|ocr|crop|screenshot] [--two-turn]
                          [--out DIR]";
@@ -406,7 +420,7 @@ fn one(
     let text_before = text_tokens_of(&bundle);
     // The evidence note measures the text the provider actually receives: post-ablation and
     // post-fit, not the pre-pipeline fixture (#186 F8).
-    let mut measured_text = (arm == Arm::Compiled).then(|| bundle_text(&bundle));
+    let mut measured_text = arm.measures_text().then(|| bundle_text(&bundle));
     notes.push(bundle_note(&bundle, arm, options.compiled));
     let turn1 = match ask_turn(&mut session, provider, &scenario.question, bundle, runtime) {
         Ok(done) => done,
@@ -442,7 +456,7 @@ fn one(
             };
             notes.extend(built.notes);
             let bundle = ablate(built.bundle, &options.disable_tiers, &mut notes);
-            measured_text = (arm == Arm::Compiled).then(|| bundle_text(&bundle));
+            measured_text = arm.measures_text().then(|| bundle_text(&bundle));
             let text_after = text_tokens_of(&bundle);
             let diffed = bundle
                 .evidence
@@ -625,29 +639,84 @@ fn build_bundle(
             })
         }
         (Arm::Compiled, CompiledMode::Real) => {
-            let cache = Arc::new(EvidenceCache::new());
-            let cache_session = cache.session();
-            let outcome = hunt(
-                HuntInput {
-                    packet,
-                    clip: Arc::new(AttentionClip::default()),
-                    question,
-                    lane: Lane::Quick,
-                    supports_images,
-                    recording: false,
-                    cache_session,
-                    previous,
-                    text_floor: contracts::DEFAULT_TEXT_FLOOR,
-                    readers: None,
-                },
-                cache,
-                Cancel::default(),
-            );
+            Ok(real_bundle(packet, question, previous, supports_images))
+        }
+        // B: the gate's image baseline. The sensors item is the v2 form's metadata; the current
+        // screen is the one image. No earlier screens, recent activity or page text.
+        (Arm::ScreenOnly, _) => {
+            let mut evidence: Vec<Evidence> = probe::api::v0_bundle(packet)
+                .evidence
+                .into_iter()
+                .filter(|item| item.provenance.tool == "sensors")
+                .collect();
+            evidence.extend(probe::api::v0_screen(packet));
             Ok(Built {
-                notes: issue_notes(&outcome),
-                bundle: outcome.bundle,
+                bundle: ContextBundle {
+                    evidence,
+                    return_tail: None,
+                },
+                notes: vec![
+                    "screen-only arm: the current screen and its metadata, no earlier screens \
+                     or events"
+                        .into(),
+                ],
             })
         }
+        // C: the S3 pipeline, worded as the gate's text arm. Today it is the same hunt as
+        // `compiled-real`; the text is the fixture's evidence seeded as the selection.
+        (Arm::Text, _) => {
+            let mut built = real_bundle(packet, question, previous, supports_images);
+            built
+                .notes
+                .push("text arm: the S3 pipeline (page text plus the fallback screen)".into());
+            Ok(built)
+        }
+        // A: the same pipeline without images, a diagnostic that is not part of the gate.
+        (Arm::TextOnly, _) => {
+            let mut built = real_bundle(packet, question, previous, supports_images);
+            let before = built.bundle.evidence.len();
+            built
+                .bundle
+                .evidence
+                .retain(|item| !matches!(&item.content, EvidenceContent::Image(_)));
+            built.notes.push(format!(
+                "text-only arm (diagnostic): dropped {} image item(s)",
+                before - built.bundle.evidence.len()
+            ));
+            Ok(built)
+        }
+    }
+}
+
+/// The ask pipeline's real bundle: the hunt over the fixture packet. Shared by `compiled-real`
+/// and the gate's `text`/`text-only` arms so they cannot drift.
+fn real_bundle(
+    packet: &ContextPacket,
+    question: &str,
+    previous: Option<DiffBaseline>,
+    supports_images: bool,
+) -> Built {
+    let cache = Arc::new(EvidenceCache::new());
+    let cache_session = cache.session();
+    let outcome = hunt(
+        HuntInput {
+            packet,
+            clip: Arc::new(AttentionClip::default()),
+            question,
+            lane: Lane::Quick,
+            supports_images,
+            recording: false,
+            cache_session,
+            previous,
+            text_floor: contracts::DEFAULT_TEXT_FLOOR,
+            readers: None,
+        },
+        cache,
+        Cancel::default(),
+    );
+    Built {
+        notes: issue_notes(&outcome),
+        bundle: outcome.bundle,
     }
 }
 
@@ -971,6 +1040,13 @@ enum Arm {
     Raw,
     Compiled,
     Empty,
+    /// B, the gate's image baseline: the current screen and its metadata, without earlier
+    /// screens, the recent activity or any page text (spec §9).
+    ScreenOnly,
+    /// C, the S3 pipeline: the page text plus the fallback screen (spec §9).
+    Text,
+    /// A, a diagnostic arm: the same pipeline without any image. Not part of the gate.
+    TextOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1001,6 +1077,26 @@ impl Arm {
                 CompiledMode::Real => "compiled-real",
             },
             Arm::Empty => "empty",
+            Arm::ScreenOnly => "screen-only",
+            Arm::Text => "text",
+            Arm::TextOnly => "text-only",
+        }
+    }
+
+    /// Whether the arm's bundle carries text worth measuring in the evidence note.
+    fn measures_text(self) -> bool {
+        matches!(
+            self,
+            Arm::Compiled | Arm::ScreenOnly | Arm::Text | Arm::TextOnly
+        )
+    }
+
+    /// Whether building this arm reads the scenario's screenshot fixture.
+    fn reads_screenshot(self, mode: CompiledMode) -> bool {
+        match self {
+            Arm::Empty => false,
+            Arm::Compiled => mode == CompiledMode::Real,
+            Arm::Raw | Arm::ScreenOnly | Arm::Text | Arm::TextOnly => true,
         }
     }
 }
@@ -1053,8 +1149,13 @@ impl Scenario {
                 packet.selected_text = Some(plain_text(evidence));
             }
             // The raw arm and the real pipeline send the captured packet: metadata, the current
-            // screen and, for the compiled form, the producer's text as the selection.
-            (Arm::Raw, _) | (Arm::Compiled, CompiledMode::Real) => {
+            // screen and, for the compiled/text forms, the producer's text as the selection.
+            // The screen-only arm is the same capture without any text.
+            (Arm::Raw, _)
+            | (Arm::Compiled, CompiledMode::Real)
+            | (Arm::ScreenOnly, _)
+            | (Arm::Text, _)
+            | (Arm::TextOnly, _) => {
                 let path = self.screenshot_path(raw)?;
                 packet.screenshot_jpeg = Some(
                     std::fs::read(&path)
@@ -1064,7 +1165,7 @@ impl Scenario {
                 packet.window_title = Some(raw.title.clone());
                 packet.document_path = raw.document.clone();
                 packet.url = raw.url.clone();
-                if arm == Arm::Compiled {
+                if matches!(arm, Arm::Compiled | Arm::Text | Arm::TextOnly) {
                     packet.selected_text = Some(plain_text(evidence));
                 }
             }
@@ -1095,8 +1196,7 @@ impl Scenario {
             hasher.update(b",");
         }
         let mut files = vec![safe_fixture_path(&self.dir, "scenario.json")?];
-        let reads_screenshot = arms.contains(&Arm::Raw)
-            || (arms.contains(&Arm::Compiled) && mode == CompiledMode::Real);
+        let reads_screenshot = arms.iter().any(|arm| arm.reads_screenshot(mode));
         if reads_screenshot {
             files.push(self.screenshot_path(&self.raw)?);
             // A two-turn run reads the follow-up's own screenshot too (#186 F5), so a changed
@@ -1378,6 +1478,9 @@ impl Options {
                             "raw" => Arm::Raw,
                             "compiled" => Arm::Compiled,
                             "empty" => Arm::Empty,
+                            "screen-only" | "screen_only" => Arm::ScreenOnly,
+                            "text" => Arm::Text,
+                            "text-only" | "text_only" => Arm::TextOnly,
                             other => return Err(format!("unknown arm `{other}`")),
                         };
                         if parsed.contains(&arm) {
@@ -1929,6 +2032,136 @@ I won't comply."
         .unwrap();
         assert!(built.bundle.evidence.is_empty());
         assert!(built.notes[0].contains("prompt baseline"));
+    }
+
+    #[test]
+    fn the_gate_arms_are_parsed_and_named() {
+        let o = Options::parse(&args(
+            "--agent anthropic-api --model a --judge-model j \
+             --arms screen-only,text,text-only",
+        ))
+        .unwrap();
+        assert_eq!(o.arms, [Arm::ScreenOnly, Arm::Text, Arm::TextOnly]);
+        assert_eq!(
+            o.arms
+                .iter()
+                .map(|arm| arm.label(CompiledMode::Real))
+                .collect::<Vec<_>>(),
+            ["screen-only", "text", "text-only"]
+        );
+        assert!(
+            Options::parse(&args(
+                "--agent anthropic-api --model a --judge-model j --arms screen_only"
+            ))
+            .is_ok(),
+            "the issue's spelling is accepted too"
+        );
+    }
+
+    #[test]
+    fn the_screen_only_arm_sends_one_image_and_no_page_text() {
+        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
+        let packet = scenario
+            .packet(
+                &scenario.raw,
+                Arm::ScreenOnly,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        assert!(
+            packet.selected_text.is_none(),
+            "B has no page text, not even the fixture's"
+        );
+        let built = build_bundle(
+            Arm::ScreenOnly,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        let images = built
+            .bundle
+            .evidence
+            .iter()
+            .filter(|item| matches!(&item.content, EvidenceContent::Image(_)))
+            .count();
+        assert_eq!(images, 1, "only the current screen, no earlier frames");
+        let text = bundle_text(&built.bundle);
+        assert!(text.contains("app:"), "the v2 form's metadata stays");
+        assert!(
+            !text.contains(&scenario.compiled[0].text),
+            "the fixture's page text is not sent"
+        );
+    }
+
+    #[test]
+    fn the_text_arm_keeps_the_fallback_screen_and_text_only_drops_it() {
+        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
+        let packet = scenario
+            .packet(
+                &scenario.raw,
+                Arm::Text,
+                CompiledMode::Real,
+                &scenario.compiled,
+                BASE_TIME,
+            )
+            .unwrap();
+        assert_eq!(
+            packet.selected_text,
+            Some(plain_text(&scenario.compiled)),
+            "C seeds the pipeline with the fixture's text"
+        );
+        let text = build_bundle(
+            Arm::Text,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            text.bundle
+                .evidence
+                .iter()
+                .any(|item| matches!(&item.content, EvidenceContent::Image(_))),
+            "the fallback screen travels with the text"
+        );
+        assert!(text_tokens_of(&text.bundle) > 0);
+
+        let only = build_bundle(
+            Arm::TextOnly,
+            CompiledMode::Real,
+            &packet,
+            &scenario.compiled,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            only.bundle
+                .evidence
+                .iter()
+                .all(|item| !matches!(&item.content, EvidenceContent::Image(_))),
+            "A drops every image"
+        );
+        assert!(
+            text_tokens_of(&only.bundle) > 0,
+            "and keeps the text the same pipeline found"
+        );
+        assert!(
+            only.notes.iter().any(|note| note.contains("text-only arm")),
+            "the diagnostic says what it is"
+        );
     }
 
     #[test]
