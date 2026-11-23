@@ -5,6 +5,7 @@
 //! foreground gate would refuse a second look. A read that finished while the user typed updates
 //! the payload so the panel's status line can show it before the question is asked.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,10 @@ pub struct ReaderJob {
     deadline: Instant,
     done: Mutex<Done>,
     ready: Condvar,
+    /// Set once the worker has stored its result (or its panic fallback). The panel reads this
+    /// to say `reading…`; taking the result itself stays exclusively `join`'s business, because
+    /// submit still needs it after the completion task has applied it.
+    finished: AtomicBool,
 }
 
 impl ReaderJob {
@@ -60,25 +65,38 @@ impl ReaderJob {
             deadline: Instant::now() + READER_BUDGET,
             done: Mutex::new(Done { read: None }),
             ready: Condvar::new(),
+            finished: AtomicBool::new(false),
         });
         let worker = Arc::clone(&job);
         std::thread::spawn(move || {
-            let captured = worker.registry.capture(
-                &worker.context,
-                Budget {
-                    time: Some(READER_BUDGET),
-                    ..Budget::default()
+            // A reader panic must not leave the panel on `reading…` forever: the worker turns it
+            // into an empty read that still carries the context sample's notes.
+            let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker.registry.capture(
+                    &worker.context,
+                    Budget {
+                        time: Some(READER_BUDGET),
+                        ..Budget::default()
+                    },
+                    &worker.cancel,
+                    // The ask path has no admission lease, so the high-cost video and audio
+                    // readers stay off, as they do for a port built without one (spec §2.4.1).
+                    false,
+                    Some(DIALOGUE_BODY_CHARS),
+                )
+            }));
+            let read = match captured {
+                Ok(captured) => ReaderRead {
+                    evidence: captured.evidence,
+                    issues: context_issues.into_iter().chain(captured.issues).collect(),
                 },
-                &worker.cancel,
-                // The ask path has no admission lease, so the high-cost video and audio readers
-                // stay off, as they do for a port built without one (spec §2.4.1).
-                false,
-                Some(DIALOGUE_BODY_CHARS),
-            );
-            lock(&worker.done).read = Some(ReaderRead {
-                evidence: captured.evidence,
-                issues: context_issues.into_iter().chain(captured.issues).collect(),
-            });
+                Err(_) => ReaderRead {
+                    evidence: Vec::new(),
+                    issues: context_issues,
+                },
+            };
+            lock(&worker.done).read = Some(read);
+            worker.finished.store(true, Ordering::Release);
             worker.ready.notify_all();
         });
         job
@@ -103,6 +121,12 @@ impl ReaderJob {
     /// The read if it already finished.
     pub fn try_take(&self) -> Option<ReaderRead> {
         lock(&self.done).read.clone()
+    }
+
+    /// Whether the worker has stored its result. Non-destructive: the result stays available to
+    /// [`Self::join`], which the submit's reader rung still calls after this flag is set.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
     }
 
     /// Waits for the read's remaining budget (never a fresh two seconds). `None` means the read
@@ -368,6 +392,31 @@ mod tests {
             payload.image.expect("image kept").reason,
             ImageReason::UserAsked,
             "a body at the floor is the user's own text, not a failed read"
+        );
+    }
+
+    #[test]
+    fn the_finished_flag_never_consumes_the_read() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader])),
+            ReaderContext::default(),
+            Vec::new(),
+        );
+        let joined = job.join().expect("the read finished inside its budget");
+        assert!(job.is_finished(), "the panel can leave `reading…`");
+        assert_eq!(
+            job.try_take(),
+            Some(joined.clone()),
+            "the display check did not take the result"
+        );
+        assert_eq!(
+            job.join(),
+            Some(joined),
+            "submit can still join the same read"
         );
     }
 

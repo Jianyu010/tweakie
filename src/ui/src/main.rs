@@ -349,11 +349,11 @@ impl App {
             .as_ref()
             .is_some_and(|provider| provider.supports_images());
         // Read the reader job before the session lock: the completion task takes the job slot
-        // and then the session, so this order never deadlocks. A finished read counts as
-        // arrived even before its payload write is emitted.
+        // and then the session, so this order never deadlocks. `is_finished` is a non-destructive
+        // check: the read itself stays with `join`, which submit's reader rung calls later.
         let reading = lock(&self.reader_job)
             .as_ref()
-            .is_some_and(|job| job.try_take().is_none());
+            .is_some_and(|job| !job.is_finished());
         let session = lock(&self.session);
         let mut snapshot = session.snapshot(self.panel_notes_for(session.run_id()));
         snapshot.vision = vision;
