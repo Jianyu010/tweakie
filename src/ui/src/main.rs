@@ -2075,9 +2075,11 @@ fn start_companion_loop(app: AppHandle) {
             // The companion still ticks at the 240/420 ms cadence it had with the timer: a tick
             // runs no OS query, so it is not what this change removed, and its decisions must not
             // wait for a window event. It uses the latest geometry read; only that read is
-            // event-driven, and the fallback above bounds its staleness.
+            // event-driven, and the fallback above bounds its staleness. `wrapping_sub`, as in
+            // the geometry schedule: a wall clock corrected backwards ticks at once instead of
+            // freezing the decisions until the clock catches up.
             let tick_interval = if gliding { 420 } else { 240 };
-            if now.saturating_sub(last_tick_ms) >= tick_interval || last_emitted_view.is_none() {
+            if now.wrapping_sub(last_tick_ms) >= tick_interval || last_emitted_view.is_none() {
                 last_tick_ms = now;
                 if monitors.is_empty() {
                     continue;
