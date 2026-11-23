@@ -32,6 +32,9 @@ struct Done {
 pub struct ReaderJob {
     registry: Arc<ReaderRegistry>,
     context: ReaderContext,
+    /// The notes the pre-UI context sample produced. Kept here, not only in the thread's result,
+    /// so the fallback after a join timeout still carries them (F11).
+    context_issues: Vec<Issue>,
     cancel: Cancel,
     /// When the read must be finished by. A submit that arrives later gets whatever it found;
     /// the reader itself was bounded by the same budget and is exiting.
@@ -52,6 +55,7 @@ impl ReaderJob {
         let job = Arc::new(Self {
             registry,
             context,
+            context_issues: context_issues.clone(),
             cancel: Cancel::default(),
             deadline: Instant::now() + READER_BUDGET,
             done: Mutex::new(Done { read: None }),
@@ -84,6 +88,11 @@ impl ReaderJob {
     /// needs no second look at the OS.
     pub fn context(&self) -> &ReaderContext {
         &self.context
+    }
+
+    /// The sample's notes, so a fallback that never sees the read still reports them.
+    pub fn context_issues(&self) -> &[Issue] {
+        &self.context_issues
     }
 
     /// Stops the read between readers. A read that already finished keeps its result.
@@ -160,6 +169,13 @@ pub fn apply_bundle(payload: &mut ContextPayload, evidence: &[Evidence], issues:
 /// therefore no reader, and must keep the reader part its payload already carries (F8).
 pub fn reader_port(job: Arc<ReaderJob>) -> Option<ReaderRung> {
     let read = job.join();
+    Some(rung_from(&job, read))
+}
+
+/// The rung for a read that finished, or for one that did not (`None`, the join timeout): the
+/// latter is the bare ladder, with the context sample's notes carried so a failed identity read
+/// is still visible (F11).
+fn rung_from(job: &ReaderJob, read: Option<ReaderRead>) -> ReaderRung {
     let port = probe::api::ReaderToolPort::new(Arc::clone(&job.registry), job.context().clone())
         .with_limits(false, Some(DIALOGUE_BODY_CHARS));
     let port: Arc<dyn ToolRegistryPort> = match read {
@@ -173,16 +189,16 @@ pub fn reader_port(job: Arc<ReaderJob>) -> Option<ReaderRung> {
                 .then_some(read.evidence);
             Arc::new(port.with_preloaded(evidence, read.issues))
         }
-        None => Arc::new(port),
+        None => Arc::new(port.with_preloaded(None, job.context_issues().to_vec())),
     };
     let reported = Arc::new(Mutex::new(None));
-    Some(ReaderRung {
+    ReaderRung {
         port: Arc::new(ReportNotes {
             port,
             reported: Arc::clone(&reported),
         }),
         reported,
-    })
+    }
 }
 
 /// The reader rung and what it reported. `port` goes to the hunt; `reported` decides whether the
@@ -363,6 +379,41 @@ mod tests {
         assert_eq!(
             payload.image.expect("image kept").reason,
             ImageReason::TextTooShort
+        );
+    }
+
+    #[test]
+    fn a_timed_out_pre_read_still_carries_the_sample_notes() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader])),
+            ReaderContext::default(),
+            vec![Issue::new(
+                contracts::IssueKind::Failed,
+                "the identity read failed",
+            )],
+        );
+        // The read itself is not waited on: `None` is what a join timeout hands the rung.
+        let rung = rung_from(&job, None);
+        let outcome = rung
+            .port()
+            .invoke(
+                probe::api::READERS_TOOL,
+                &serde_json::json!({}),
+                contracts::Budget::default(),
+                &Cancel::default(),
+            )
+            .expect("the ladder runs");
+        assert!(
+            outcome
+                .issues
+                .iter()
+                .any(|issue| issue.message == "the identity read failed"),
+            "the fallback still reports a failed identity read: {:?}",
+            outcome.issues
         );
     }
 
