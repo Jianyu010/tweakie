@@ -5,11 +5,11 @@
 //! local value judgment can creep into the signature.
 //!
 //! Baseline is "a look when the interval is due". Early triggers (`Dwell`, `SwitchBurst`,
-//! `ContentChanged`, `IdleReturn`) may bring the look forward, but never past the cost gates:
-//! [`MIN_LOOK_GAP`] between looks and `max-calls-per-hour` in a rolling hour. The one local
-//! suppression is the empty update — no events, the same body hash, and no idle return — because
-//! sending it would buy a "nothing changed" (spec §4.1.1), not because the model was not to see
-//! something interesting.
+//! `ContentChanged`, `IdleReturn`) may bring the look forward when something happened, but never
+//! past the cost gates: [`MIN_LOOK_GAP`] between looks and `max-calls-per-hour` in a rolling
+//! hour. The one local suppression is the empty update — no events, the same body hash, and no
+//! idle return — and it applies to every trigger, Dwell included: sending it would buy a
+//! "nothing changed" (spec §4.1.1), not because the model was not to see something interesting.
 //!
 //! The interval's facts stay in the event ring (0 tokens); [`Digest`] is the narrow projection
 //! the judge call will carry. S6-2 fills it with episodes, spans, delta and history.
@@ -70,7 +70,8 @@ pub struct Digest {
     pub at: SystemTime,
     /// The interval's start: the previous look, or the schedule's start.
     pub since: SystemTime,
-    /// Every event in `[since, at]`, oldest first.
+    /// Every event in `(since, at]`, oldest first: an event at the previous look's instant was
+    /// already delivered with that digest.
     pub events: Vec<AttentionEvent>,
     /// The body hash the interval ended with, when a body was read.
     pub body_hash: Option<u64>,
@@ -103,11 +104,13 @@ impl JudgeSchedule {
     /// range or zero calls per hour still yields a schedule; zero simply never fires.
     pub fn new(rules: &ProactiveRules) -> Self {
         let max_calls = rules.max_calls_per_hour;
+        // The rules may allow up to ten calls an hour, but the six-per-hour spacing is the hard
+        // floor: a looser `max-calls-per-hour` must not compress looks below it.
         let min_gap = match max_calls {
             0 => Duration::MAX,
             calls => {
                 let secs = 3_600u64.div_ceil(u64::try_from(calls).unwrap_or(u64::MAX));
-                Duration::from_secs(secs.max(1))
+                MIN_LOOK_GAP.max(Duration::from_secs(secs.max(1)))
             }
         };
         Self {
@@ -153,10 +156,13 @@ impl JudgeSchedule {
         let events: Vec<AttentionEvent> = signals
             .events
             .iter()
-            .filter(|event| event.at >= since)
+            .filter(|event| event.at > since && event.at <= now)
             .cloned()
             .collect();
-        let body_changed = signals.body_hash != self.last_body_hash;
+        // `None` is "no body to compare", not a hash value: a failed read must not look like a
+        // change, and it keeps the last known hash as the baseline.
+        let body_changed =
+            matches!((self.last_body_hash, signals.body_hash), (Some(a), Some(b)) if a != b);
         let interval_due = now.duration_since(since).unwrap_or_default() >= self.look_every;
         let dwell = signals.focus_since.map(|focus| dwell_tier(now, focus));
         let dwell_crossed = match (signals.focus_since, dwell) {
@@ -169,8 +175,13 @@ impl JudgeSchedule {
         let burst = switch_burst(&events, now);
         let idle_return = signals.idle_return;
         // The empty update: nothing happened, the body is the one last seen, and nobody came
-        // back. A quiet interval sends nothing; the next change carries the whole stretch.
+        // back. This suppression is the only local one and applies to every trigger, Dwell
+        // included: a look with nothing to carry would buy a "nothing changed" (spec §4.1.1).
+        // The interval stays open, so the next change carries the whole stretch.
         let empty = events.is_empty() && !body_changed && !idle_return;
+        if empty {
+            return None;
+        }
         let reason = if idle_return {
             LookReason::IdleReturn
         } else if burst {
@@ -179,7 +190,7 @@ impl JudgeSchedule {
             LookReason::Dwell
         } else if body_changed {
             LookReason::ContentChanged
-        } else if interval_due && !empty {
+        } else if interval_due {
             LookReason::Interval
         } else {
             return None;
@@ -187,7 +198,10 @@ impl JudgeSchedule {
 
         self.since = Some(now);
         self.last_look = Some(now);
-        self.last_body_hash = signals.body_hash;
+        // Keep the last known hash across a failed read: a temporary None is not a baseline.
+        if signals.body_hash.is_some() {
+            self.last_body_hash = signals.body_hash;
+        }
         self.last_dwell = signals.focus_since.zip(dwell);
         self.calls.push_back(now);
         Some(Digest {
@@ -557,11 +571,21 @@ mod tests {
                 )
                 .is_none()
         );
+        // The dwell is a timing trigger, not an exemption from the empty filter: something in
+        // the interval must be worth carrying. A scroll is one such thing; a focus change would
+        // reset the dwell.
+        let scroll = |at_secs: u64| {
+            let mut event = focus("Safari", "Paper");
+            event.at = at(at_secs);
+            event.kind = AttentionEventKind::Scroll { display: 1 };
+            event
+        };
         assert!(
             schedule
                 .due(
                     at(1_199),
                     LookSignals {
+                        events: std::slice::from_ref(&scroll(1_190)),
                         body_hash: Some(7),
                         focus_since: Some(at(0)),
                         ..Default::default()
@@ -574,12 +598,13 @@ mod tests {
             .due(
                 at(1_200),
                 LookSignals {
+                    events: std::slice::from_ref(&scroll(1_190)),
                     body_hash: Some(7),
                     focus_since: Some(at(0)),
                     ..Default::default()
                 },
             )
-            .expect("twenty minutes at one place is worth a look");
+            .expect("twenty minutes at one place with activity is worth a look");
         assert_eq!(first.reason, LookReason::Dwell);
         // The next allowed check is the cost gap away; the 20-minute tier has been spent.
         assert!(
@@ -587,6 +612,7 @@ mod tests {
                 .due(
                     at(1_800),
                     LookSignals {
+                        events: std::slice::from_ref(&scroll(1_190)),
                         body_hash: Some(7),
                         focus_since: Some(at(0)),
                         ..Default::default()
@@ -599,6 +625,7 @@ mod tests {
             .due(
                 at(3_600),
                 LookSignals {
+                    events: std::slice::from_ref(&scroll(3_590)),
                     body_hash: Some(7),
                     focus_since: Some(at(0)),
                     ..Default::default()
@@ -606,6 +633,193 @@ mod tests {
             )
             .expect("the sixty-minute tier fires once");
         assert_eq!(second.reason, LookReason::Dwell);
+    }
+
+    #[test]
+    fn a_static_dwell_sends_nothing() {
+        let mut schedule = JudgeSchedule::new(&rules(3_600, 6));
+        assert!(
+            schedule
+                .due(
+                    at(0),
+                    LookSignals {
+                        body_hash: Some(7),
+                        focus_since: Some(at(0)),
+                        ..Default::default()
+                    }
+                )
+                .is_none()
+        );
+        assert!(
+            schedule
+                .due(
+                    at(1_200),
+                    LookSignals {
+                        body_hash: Some(7),
+                        focus_since: Some(at(0)),
+                        ..Default::default()
+                    }
+                )
+                .is_none(),
+            "a dwell with no event and the same body is still an empty update"
+        );
+        let digest = schedule
+            .due(
+                at(1_300),
+                LookSignals {
+                    events: &[focus_at(1_290, "Safari", "Paper")],
+                    body_hash: Some(7),
+                    focus_since: Some(at(0)),
+                    ..Default::default()
+                },
+            )
+            .expect("the change after a static dwell is a reason to look");
+        assert_eq!(digest.reason, LookReason::Dwell);
+    }
+
+    #[test]
+    fn a_digest_covers_events_after_the_previous_look_and_up_to_now() {
+        let mut schedule = JudgeSchedule::new(&rules(900, 6));
+        assert!(
+            schedule
+                .due(
+                    at(0),
+                    LookSignals {
+                        body_hash: Some(7),
+                        ..Default::default()
+                    }
+                )
+                .is_none()
+        );
+        let boundary = focus_at(900, "Safari", "Paper");
+        let first = schedule
+            .due(
+                at(900),
+                LookSignals {
+                    events: std::slice::from_ref(&boundary),
+                    body_hash: Some(7),
+                    ..Default::default()
+                },
+            )
+            .expect("the interval is due");
+        assert_eq!(first.events, vec![boundary.clone()]);
+        let later = focus_at(1_000, "Safari", "Paper");
+        let future = focus_at(2_000, "Safari", "Paper");
+        let second = schedule
+            .due(
+                at(1_800),
+                LookSignals {
+                    events: &[boundary, later.clone(), future],
+                    body_hash: Some(7),
+                    ..Default::default()
+                },
+            )
+            .expect("the next interval is due");
+        assert_eq!(
+            second.events,
+            vec![later],
+            "the boundary event belongs to the previous digest, the future one to the next"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_body_is_not_a_content_change() {
+        let mut schedule = JudgeSchedule::new(&rules(3_600, 6));
+        assert!(
+            schedule
+                .due(
+                    at(0),
+                    LookSignals {
+                        body_hash: Some(7),
+                        ..Default::default()
+                    }
+                )
+                .is_none()
+        );
+        assert!(
+            schedule
+                .due(
+                    at(60),
+                    LookSignals {
+                        body_hash: None,
+                        ..Default::default()
+                    }
+                )
+                .is_none(),
+            "a failed read is not a change"
+        );
+        assert!(
+            schedule
+                .due(
+                    at(120),
+                    LookSignals {
+                        body_hash: Some(7),
+                        ..Default::default()
+                    }
+                )
+                .is_none(),
+            "the baseline survived the failed read"
+        );
+        let digest = schedule
+            .due(
+                at(180),
+                LookSignals {
+                    body_hash: Some(8),
+                    ..Default::default()
+                },
+            )
+            .expect("a different body is a change");
+        assert_eq!(digest.reason, LookReason::ContentChanged);
+    }
+
+    #[test]
+    fn a_loose_call_rule_still_keeps_the_ten_minute_floor() {
+        let mut schedule = JudgeSchedule::new(&rules(60, 12));
+        assert!(
+            schedule
+                .due(
+                    at(0),
+                    LookSignals {
+                        body_hash: Some(7),
+                        ..Default::default()
+                    }
+                )
+                .is_none()
+        );
+        assert!(
+            schedule
+                .due(
+                    at(60),
+                    LookSignals {
+                        body_hash: Some(8),
+                        ..Default::default()
+                    }
+                )
+                .is_some()
+        );
+        assert!(
+            schedule
+                .due(
+                    at(599),
+                    LookSignals {
+                        body_hash: Some(9),
+                        ..Default::default()
+                    }
+                )
+                .is_none(),
+            "twelve calls an hour may not compress looks below ten minutes"
+        );
+        assert!(
+            schedule
+                .due(
+                    at(660),
+                    LookSignals {
+                        body_hash: Some(9),
+                        ..Default::default()
+                    }
+                )
+                .is_some()
+        );
     }
 
     #[test]
