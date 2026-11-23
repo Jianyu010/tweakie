@@ -31,6 +31,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+mod focus;
+
+pub use focus::{Change, FocusEvents, Observed};
+
 pub type Result<T> = std::result::Result<T, DriverError>;
 
 /// The one trait every platform implements. Methods are grouped by the areas of issue #11:
@@ -241,6 +245,27 @@ pub trait OsDriver: Send + Sync {
 
     /// Stop a watch started by [`OsDriver::watch_motion`]. Unknown ids are ignored.
     fn unwatch_motion(&self, id: WatchId) -> Result<()> {
+        let _ = id;
+        Ok(())
+    }
+
+    /// Watch the frontmost app without changing it. `on_change` runs on a driver-owned thread
+    /// when another window becomes the foreground one, with the frontmost app's pid (`None`
+    /// when the platform cannot name it). Callers that need more re-read [`OsDriver::focused_app`]
+    /// — one OS query per change instead of one per poll. Platforms that cannot watch focus
+    /// return [`DriverError::Unsupported`]; callers keep a slow fallback read.
+    ///
+    /// Windows reports every foreground-window change (`EVENT_SYSTEM_FOREGROUND`), including a
+    /// switch between windows of one app. macOS reports app activation (NSWorkspace), the
+    /// source `focused_app` already reads; a window switch inside one app is left to the
+    /// caller's fallback.
+    fn watch_focus(&self, on_change: FocusCallback) -> Result<WatchId> {
+        let _ = on_change;
+        Err(DriverError::unsupported("watch_focus", self.platform()))
+    }
+
+    /// Stop a watch started by [`OsDriver::watch_focus`]. Unknown ids are ignored.
+    fn unwatch_focus(&self, id: WatchId) -> Result<()> {
         let _ = id;
         Ok(())
     }
@@ -861,6 +886,11 @@ pub type InputEventCallback = Arc<dyn Fn(InputEvent) + Send + Sync>;
 /// Called while the pointer moves. It carries no point: it is a wake-up for a caller that reads
 /// the cursor itself, so a moving pointer never costs a query the caller did not ask for.
 pub type MotionCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Called when another window becomes the frontmost one. It carries that app's pid, or `None`
+/// when the platform could not name it; it carries no content, so a caller reads what it needs
+/// from [`OsDriver::focused_app`] only when it cares about the change.
+pub type FocusCallback = Arc<dyn Fn(Option<u32>) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WatchId(pub u32);

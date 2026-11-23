@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use common::Cancel;
 use contracts::{AttentionClip, AttentionTail, TailKind};
-use driver::OsDriver;
+use driver::{FocusEvents, OsDriver};
 
 pub use crate::recording::RecorderConfig;
 use crate::recording::Recording;
@@ -40,6 +40,12 @@ impl Recorder {
 
     pub fn is_recording(&self) -> bool {
         self.recording.is_running()
+    }
+
+    /// The running session's focus source: one OS watch shared with the recording loop. A tail
+    /// waits on it instead of polling `focused_app`; `None` when recording is off.
+    pub fn focus_events(&self) -> Option<FocusEvents> {
+        self.recording.focus()
     }
 
     /// Replaces the stable app ids whose pixels and text may reach model-bound context (#177,
@@ -137,6 +143,12 @@ mod tests {
         /// The driver cannot tell the focused window's display.
         window_display_unknown: std::sync::atomic::AtomicBool,
         displays: Mutex<Vec<u64>>,
+        /// How many times focus was read, for the tests that count OS queries.
+        focus_reads: std::sync::atomic::AtomicUsize,
+        /// Offers a focus watch, as Windows and macOS do. Off by default, so the other tests
+        /// keep the no-watch behaviour they were written against.
+        focus_watch_enabled: std::sync::atomic::AtomicBool,
+        focus_callbacks: Mutex<Vec<driver::FocusCallback>>,
     }
 
     impl FakeDriver {
@@ -213,6 +225,21 @@ mod tests {
             *self.app.lock().unwrap() = name.into();
             *self.app_id.lock().unwrap() = Some(id.into());
             self.nameless.store(false, Ordering::Relaxed);
+            self.announce_focus();
+        }
+
+        /// Delivers a focus event, as the platform's watch does when the frontmost app changes.
+        fn announce_focus(&self) {
+            let pid = Some(if self.own_front.load(Ordering::Relaxed) {
+                std::process::id()
+            } else {
+                1
+            });
+            let callbacks: Vec<driver::FocusCallback> =
+                self.focus_callbacks.lock().unwrap().clone();
+            for callback in callbacks {
+                callback(pid);
+            }
         }
 
         /// The frontmost app cannot be named or identified.
@@ -238,6 +265,7 @@ mod tests {
             Ok(())
         }
         fn focused_app(&self) -> Result<FocusedApp> {
+            self.focus_reads.fetch_add(1, Ordering::Relaxed);
             if self.focus_fails.load(Ordering::Relaxed) {
                 return Err(DriverError::Os {
                     operation: "focused_app",
@@ -361,6 +389,16 @@ mod tests {
         fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
             *self.input.lock().unwrap() = Some(on_event);
             Ok(WatchId(1))
+        }
+        fn watch_focus(&self, on_change: driver::FocusCallback) -> Result<WatchId> {
+            if !self.focus_watch_enabled.load(Ordering::Relaxed) {
+                return Err(DriverError::unsupported("watch_focus", Platform::Other));
+            }
+            self.focus_callbacks.lock().unwrap().push(on_change);
+            Ok(WatchId(2))
+        }
+        fn unwatch_focus(&self, _: WatchId) -> Result<()> {
+            Ok(())
         }
         fn capture_pause(&self) -> Result<Option<PauseReason>> {
             if self.pause_fails.load(Ordering::Relaxed) {
@@ -870,6 +908,53 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_recording_loop_does_not_query_focus() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.focus_watch_enabled.store(true, Ordering::Relaxed);
+        // No frame is due after the first: a capture re-reads focus once when it ends, but the
+        // loop itself must not ask again. The fallback is two seconds away.
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                frame_interval: Duration::from_secs(30),
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        // The loop ticks every 5 ms. Nothing may be asked in between.
+        let reads = driver.focus_reads.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            driver.focus_reads.load(Ordering::Relaxed),
+            reads,
+            "a loop with a focus watch reads it only when it changes"
+        );
+    }
+
+    #[test]
+    fn a_focus_event_is_read_at_once() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.focus_watch_enabled.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).events.is_empty()));
+
+        // No switch since the last read, so only the watch's event can drive this one well
+        // before the two-second fallback.
+        driver.switch_to("Mail", "com.apple.mail");
+        let switched = Instant::now();
+        assert!(eventually(|| {
+            r.snapshot(window()).events.iter().any(|e| {
+                matches!(&e.kind, AttentionEventKind::FocusChanged { app: Some(app), .. }
+                    if app == "Mail")
+            })
+        }));
+        assert!(switched.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn a_failed_focus_read_after_a_capture_drops_the_frame() {
         let driver = FakeDriver::default();
         driver.switch_to("Mail", "com.apple.mail");
@@ -1135,6 +1220,39 @@ mod tests {
             clip.frames[1].at >= switched,
             "no frame of Xcode before the switch to it"
         );
+    }
+
+    #[test]
+    fn a_frame_taken_across_a_late_focus_event_is_dropped() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.focus_watch_enabled.store(true, Ordering::Relaxed);
+        *driver.app.lock().unwrap() = "Safari".into();
+        // Slow enough that no second Safari frame can be taken between the first one and the
+        // switch, so the frame count below is exact rather than a race with the loop.
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                frame_interval: Duration::from_millis(500),
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
+        driver.picture.store(1, Ordering::Relaxed);
+        // The capture sees the switch, but the watch's event for it is still in flight, as a
+        // hook thread scheduled late delivers it: only a read taken after the capture can tell
+        // that this frame is of the new window.
+        *driver.switch_during_capture.lock().unwrap() = Some("Xcode".into());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            r.snapshot(window()).frames.len(),
+            1,
+            "the frame that raced the switch is dropped"
+        );
+        // The re-read that found the switch also forces the next tick to read focus, even if the
+        // event never arrives: frames are kept again instead of being dropped until the 2 s
+        // fallback (F10).
+        assert!(eventually(|| r.snapshot(window()).frames.len() == 2));
     }
 
     #[test]

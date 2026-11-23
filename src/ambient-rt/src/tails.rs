@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::Cancel;
 use contracts::{AttentionTail, TailKind};
-use driver::OsDriver;
+use driver::{FocusEvents, OsDriver};
 use recorder::api::Recorder;
 
 /// How long the user has to leave Tweakie for a return tail.
@@ -27,10 +27,19 @@ const POLL: Duration = Duration::from_millis(50);
 const SLOW_POLL: Duration = Duration::from_millis(150);
 /// How long the post watcher keeps the fast poll before backing off.
 const FAST_WINDOW: Duration = Duration::from_secs(2);
+/// The longest a wait on the shared focus source goes without reading focus itself, so a missed
+/// OS event still starts the tail.
+const FOCUS_FALLBACK: Duration = Duration::from_secs(2);
+/// How long a wait on the shared focus source sleeps before it looks at its cancel flag again:
+/// the source's wait is not cancel-aware, so a cancel can otherwise go unnoticed for a fallback.
+const CANCEL_CHECK: Duration = Duration::from_millis(100);
 
 /// The Recorder operations tails need. The real [`Recorder`] implements it; tests use a fake.
 pub trait TailSource: Send + Sync {
     fn is_recording(&self) -> bool;
+    /// The recorder's shared focus source, when it is running: tails wait on its OS watch
+    /// instead of polling. `None` falls back to polling `focused_app`.
+    fn focus_events(&self) -> Option<FocusEvents>;
     fn tail(
         &self,
         kind: TailKind,
@@ -43,6 +52,10 @@ pub trait TailSource: Send + Sync {
 impl TailSource for Recorder {
     fn is_recording(&self) -> bool {
         Recorder::is_recording(self)
+    }
+
+    fn focus_events(&self) -> Option<FocusEvents> {
+        Recorder::focus_events(self)
     }
 
     fn tail(
@@ -118,15 +131,7 @@ impl Tails {
         if !self.recorder.is_recording() {
             return None;
         }
-        let left_at = wait_for_leave_with(
-            || self.driver.focused_app().ok().and_then(|app| app.pid),
-            process::id(),
-            grace,
-            poll,
-            poll,
-            grace,
-            &cancel,
-        )?;
+        let left_at = self.wait_for_leave(grace, poll, poll, grace, &cancel)?;
         useful(
             self.recorder
                 .tail(TailKind::Return, left_at, length, cancel),
@@ -143,18 +148,40 @@ impl Tails {
         if !self.recorder.is_recording() {
             return None;
         }
-        let left_at = wait_for_leave_with(
-            || self.driver.focused_app().ok().and_then(|app| app.pid),
-            process::id(),
-            limit,
-            poll,
-            SLOW_POLL,
-            FAST_WINDOW,
-            &cancel,
-        )?;
+        let left_at = self.wait_for_leave(limit, poll, SLOW_POLL, FAST_WINDOW, &cancel)?;
         let stopped = cancel.clone();
         let tail = useful(self.recorder.tail(TailKind::Post, left_at, length, cancel));
         if stopped.is_cancelled() { None } else { tail }
+    }
+
+    /// Waits for focus to leave Tweakie: on the recorder's shared OS watch, which reports the
+    /// switch at once, or by polling `focused_app` when the recorder has no source (recording
+    /// off is handled by the caller).
+    fn wait_for_leave(
+        &self,
+        limit: Duration,
+        poll: Duration,
+        slow: Duration,
+        fast_for: Duration,
+        cancel: &Cancel,
+    ) -> Option<SystemTime> {
+        let own = process::id();
+        match self.recorder.focus_events().filter(FocusEvents::is_watched) {
+            Some(focus) => {
+                wait_for_leave_events(&*self.driver, &focus, own, limit, FOCUS_FALLBACK, cancel)
+            }
+            // No source, or one the platform gave no watch: polling is the only way to see a
+            // switch.
+            None => wait_for_leave_with(
+                || self.driver.focused_app().ok().and_then(|app| app.pid),
+                own,
+                limit,
+                poll,
+                slow,
+                fast_for,
+                cancel,
+            ),
+        }
     }
 }
 
@@ -188,6 +215,149 @@ impl Drop for PostTail {
 fn useful(tail: AttentionTail) -> Option<AttentionTail> {
     (tail.returned_to.is_some() || !tail.frames.is_empty() || !tail.events.is_empty())
         .then_some(tail)
+}
+
+/// Waits until `focus` reports a pid other than `own`, then returns when the switch happened:
+/// the watch's own timestamp when it saw it, else the moment a fallback read found it. Waits on
+/// the event with one fallback read every `fallback`, so a missed event still starts the tail.
+/// `None` on cancel, after `limit`, or when the source closes (recording stopped). A pid the
+/// driver cannot read (`None`) is not a departure: it would otherwise start a tail on a driver
+/// that is simply failing.
+fn wait_for_leave_events(
+    driver: &dyn OsDriver,
+    focus: &FocusEvents,
+    own: u32,
+    limit: Duration,
+    fallback: Duration,
+    cancel: &Cancel,
+) -> Option<SystemTime> {
+    // A cancel that beat the wait must not start a tail, even one the seed read below would
+    // find: the caller has already lost interest.
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let started = Instant::now();
+    // Taken before the seed read: a change recorded while the read runs is newer than its answer
+    // and must still be handled rather than counted as seen.
+    let mut seen = focus.generation();
+    // A departure before the wait began still counts: the user may have switched away while the
+    // ask was being prepared. The watch dates it exactly; the read only dates it by now.
+    let read_started = SystemTime::now();
+    match driver.focused_app() {
+        Ok(app) if app.pid.is_some_and(|pid| pid != own) => {
+            return (!cancel.is_cancelled())
+                .then(|| focus.watched_at(app.pid).unwrap_or(read_started));
+        }
+        Ok(app) => focus.note(app.pid, read_started),
+        // Unreadable focus is not a departure. The fallback below tries again.
+        Err(_) => {}
+    }
+    // The next fallback read is due after the seed read. A wait shorter than `fallback` — the
+    // return tail's grace — still gets a direct read: one at its midpoint, so a switch the watch
+    // missed can start the tail before the wait ends instead of losing it. The event wait is
+    // taken in short slices so a cancel set during it ends the tail at once instead of at the
+    // fallback.
+    let fallback = fallback.min(limit / 2);
+    let mut next_fallback = Instant::now() + fallback;
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            if focus.is_closed() {
+                return None;
+            }
+            // A departure the watch recorded before this check but that the loop has not consumed
+            // yet is the same answer the event branch would give, and its own time wins.
+            let generation = focus.generation();
+            if generation != seen
+                && let Some(change) = focus.latest()
+                && change.pid.is_some_and(|pid| pid != own)
+            {
+                return Some(change.at);
+            }
+            // The fallback reads fit only the wait's first half when the limit is shorter than
+            // the fallback (the return tail's grace): a switch in the second half whose watch
+            // event was missed would end the wait with no tail. Read once more at the deadline,
+            // as the polling did before the watch.
+            let read_started = SystemTime::now();
+            let departure = read_departure(driver, focus, own, generation, read_started);
+            if focus.is_closed() || cancel.is_cancelled() {
+                return None;
+            }
+            if departure.is_some() {
+                return departure;
+            }
+            // A departure recorded while the read ran is the last thing this wait can see: the
+            // read above left the change unconsumed rather than erasing it.
+            if focus.generation() != generation
+                && let Some(change) = focus.latest()
+                && change.pid.is_some_and(|pid| pid != own)
+            {
+                return Some(change.at);
+            }
+            return None;
+        }
+        let until_fallback = next_fallback.saturating_duration_since(Instant::now());
+        if !until_fallback.is_zero() {
+            let generation = focus.wait(seen, until_fallback.min(CANCEL_CHECK).min(left));
+            if focus.is_closed() || cancel.is_cancelled() {
+                return None;
+            }
+            if generation != seen {
+                seen = generation;
+                // A change names the app that became frontmost. One it cannot name is not a
+                // departure, and neither is a return to Tweakie: keep waiting for the next one.
+                if let Some(change) = focus.latest()
+                    && change.pid.is_some_and(|pid| pid != own)
+                {
+                    return Some(change.at);
+                }
+            }
+            continue;
+        }
+        // No event for a whole fallback interval: read focus directly, so a switch the watch
+        // missed still starts the tail. A change recorded during the read stays unseen, so the
+        // loop handles it next instead of waiting the interval out. When the watch dated the
+        // switch while this read ran, its time wins: the read only proves it happened by now.
+        let reading = focus.generation();
+        let read_started = SystemTime::now();
+        next_fallback = Instant::now() + fallback;
+        if let Some(left_at) = read_departure(driver, focus, own, reading, read_started) {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            return Some(left_at);
+        }
+        seen = reading;
+    }
+}
+
+/// One direct focus read. A departure from `own` returns the watch's own time for the switch
+/// when the watch dated one during the read, else the moment the read began; a read that fails
+/// or still shows Tweakie is not a departure.
+///
+/// The reading is published only when no change arrived while it ran: a poll that still shows
+/// Tweakie must not erase a departure the watch recorded meanwhile (the caller consumes that
+/// change next, and at the deadline this is the last chance to see it).
+fn read_departure(
+    driver: &dyn OsDriver,
+    focus: &FocusEvents,
+    own: u32,
+    reading: u64,
+    read_started: SystemTime,
+) -> Option<SystemTime> {
+    match driver.focused_app() {
+        Ok(app) => {
+            let departed = app.pid.is_some_and(|pid| pid != own);
+            if departed || focus.generation() == reading {
+                focus.note(app.pid, read_started);
+            }
+            departed.then(|| focus.watched_at(app.pid).unwrap_or(read_started))
+        }
+        Err(_) => None,
+    }
 }
 
 /// Waits until `focus` reports a pid other than `own`, then returns the moment it was seen.
@@ -288,6 +458,11 @@ mod tests {
     struct FakeFocus {
         pid: AtomicU32,
         app: String,
+        /// The watch callbacks, so a test can deliver a switch the way the platform would.
+        callbacks: Mutex<Vec<FocusCallback>>,
+        /// Runs inside every `focused_app` read, before it answers: the read has already begun
+        /// when it runs, as it has when a switch lands mid-read.
+        during_read: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     impl FakeFocus {
@@ -295,7 +470,20 @@ mod tests {
             Self {
                 pid: AtomicU32::new(pid),
                 app: "Xcode".into(),
+                callbacks: Mutex::new(Vec::new()),
+                during_read: Mutex::new(None),
             }
+        }
+
+        fn change(&self, pid: Option<u32>) {
+            let callback = self
+                .callbacks
+                .lock()
+                .unwrap()
+                .first()
+                .cloned()
+                .expect("a focus watch");
+            callback(pid);
         }
     }
 
@@ -313,6 +501,11 @@ mod tests {
             ))
         }
         fn focused_app(&self) -> Result<FocusedApp> {
+            let during = self.during_read.lock().unwrap();
+            if let Some(during) = during.as_ref() {
+                during();
+            }
+            drop(during);
             Ok(FocusedApp {
                 name: Some(self.app.clone()),
                 pid: Some(self.pid.load(Ordering::Relaxed)),
@@ -352,6 +545,309 @@ mod tests {
         fn secret_delete(&self, _: &str) -> Result<()> {
             Ok(())
         }
+        fn watch_focus(&self, on_change: FocusCallback) -> Result<WatchId> {
+            self.callbacks.lock().unwrap().push(on_change);
+            Ok(WatchId(1))
+        }
+        fn unwatch_focus(&self, _: WatchId) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_os_event_ends_the_leave_wait_at_the_switch() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let watcher = driver.clone();
+        let switch = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            watcher.pid.store(own + 1, Ordering::Relaxed);
+            watcher.change(Some(own + 1));
+            SystemTime::now()
+        });
+        // The fallback is far beyond the limit: only the event can end this wait in time.
+        let started = Instant::now();
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            &Cancel::default(),
+        )
+        .expect("a departure");
+        let switched_at = switch.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The watch's own time for the switch, not the moment this thread noticed.
+        assert!(left_at <= switched_at);
+        assert!(left_at >= switched_at - Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_switch_the_watch_missed_is_caught_by_the_fallback_read() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        // No watch: only the fallback read can notice the switch.
+        let focus = FocusEvents::detached();
+        let watcher = driver.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            watcher.pid.store(own + 1, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        assert!(
+            wait_for_leave_events(
+                &*driver,
+                &focus,
+                own,
+                Duration::from_secs(5),
+                Duration::from_millis(30),
+                &Cancel::default(),
+            )
+            .is_some()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_switch_dated_by_the_watch_while_the_fallback_read_runs_keeps_its_time() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        // The seed read answers "still here"; the fallback read is the one that races a switch.
+        let reads = Arc::new(AtomicU32::new(0));
+        let seen = reads.clone();
+        let watcher = driver.clone();
+        *driver.during_read.lock().unwrap() = Some(Box::new(move || {
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                return;
+            }
+            watcher.pid.store(own + 1, Ordering::Relaxed);
+            watcher.change(Some(own + 1));
+        }));
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            &Cancel::default(),
+        )
+        .expect("a departure");
+        // The read proved the switch only by its end; the watch dated it when it happened.
+        let dated = focus.latest().expect("the switch");
+        assert_eq!(dated.observed, Observed::Event);
+        assert_eq!(left_at, dated.at, "the watch's time wins over the read's");
+    }
+
+    #[test]
+    fn a_return_tail_still_starts_when_the_watch_misses_the_switch() {
+        // The return tail's whole wait is shorter than the usual fallback. A direct read inside
+        // that wait still starts it, as the pre-watch polling did (F9).
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let watcher = driver.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            watcher.pid.store(own + 1, Ordering::Relaxed);
+            // The watch never reports the switch.
+        });
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            Duration::from_millis(750),
+            FOCUS_FALLBACK,
+            &Cancel::default(),
+        );
+        assert!(left_at.is_some(), "a missed event still starts the tail");
+    }
+
+    #[test]
+    fn a_return_tail_still_starts_when_the_watch_misses_a_late_switch() {
+        // The read at the grace's midpoint sees Tweakie; the switch lands in its second half and
+        // the watch never reports it. The deadline read must still find it (F9).
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let reads = Arc::new(AtomicU32::new(0));
+        let seen = reads.clone();
+        let watcher = driver.clone();
+        *driver.during_read.lock().unwrap() = Some(Box::new(move || {
+            // The seed and midpoint reads answer "still here"; the deadline read finds the
+            // switch.
+            if seen.fetch_add(1, Ordering::Relaxed) == 2 {
+                watcher.pid.store(own + 1, Ordering::Relaxed);
+            }
+        }));
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            GRACE,
+            FOCUS_FALLBACK,
+            &Cancel::default(),
+        );
+        assert!(left_at.is_some(), "the deadline read still starts the tail");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            3,
+            "seed, midpoint and deadline reads"
+        );
+    }
+
+    #[test]
+    fn a_departure_the_watch_recorded_at_the_deadline_still_starts_the_tail() {
+        // The seed read answers "still here", but the watch reported a departure while it ran
+        // and the wait reaches its deadline without consuming it (F13). The recorded event must
+        // win over the direct read, and must not be erased by it.
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let reads = Arc::new(AtomicU32::new(0));
+        let seen = reads.clone();
+        let watcher = driver.clone();
+        *driver.during_read.lock().unwrap() = Some(Box::new(move || {
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                watcher.change(Some(own + 1));
+            }
+        }));
+        let left_at = wait_for_leave_events(
+            &*driver,
+            &focus,
+            own,
+            Duration::ZERO,
+            FOCUS_FALLBACK,
+            &Cancel::default(),
+        );
+        assert!(
+            left_at.is_some(),
+            "the recorded departure still starts the tail"
+        );
+        assert_eq!(
+            focus.latest().expect("the switch").observed,
+            Observed::Event,
+            "the direct read did not overwrite the watch's event"
+        );
+    }
+
+    #[test]
+    fn a_reading_that_still_shows_tweakie_does_not_erase_a_recorded_departure() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        focus.note(Some(own), SystemTime::now());
+        let reading = focus.generation();
+        driver.change(Some(own + 1));
+        // The read starts after the event, so a plain note would be dated later and overwrite it.
+        thread::sleep(Duration::from_millis(2));
+        let read_started = SystemTime::now();
+        assert!(read_departure(&*driver, &focus, own, reading, read_started).is_none());
+        assert_eq!(
+            focus.latest().expect("the switch").observed,
+            Observed::Event,
+            "a poll that still shows Tweakie must not erase the departure"
+        );
+    }
+
+    #[test]
+    fn a_cancel_that_beat_the_wait_does_not_start_a_tail() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own + 1));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        assert!(
+            wait_for_leave_events(
+                &*driver,
+                &focus,
+                own,
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                &cancel,
+            )
+            .is_none(),
+            "focus is away, but the caller cancelled"
+        );
+    }
+
+    #[test]
+    fn a_cancel_ends_the_event_wait_before_its_fallback() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let cancel = Cancel::default();
+        let canceller = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        assert!(
+            wait_for_leave_events(
+                &*driver,
+                &focus,
+                own,
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                &cancel,
+            )
+            .is_none()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the cancel wakes the wait, not the fallback"
+        );
+    }
+
+    #[test]
+    fn a_return_to_tweakie_is_not_a_departure() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let watcher = driver.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            watcher.change(Some(own));
+        });
+        assert!(
+            wait_for_leave_events(
+                &*driver,
+                &focus,
+                own,
+                Duration::from_millis(80),
+                Duration::from_secs(30),
+                &Cancel::default(),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_closed_source_ends_the_leave_wait() {
+        let own = process::id();
+        let driver = Arc::new(FakeFocus::new(own));
+        let focus = FocusEvents::start(driver.clone(), None);
+        let closed = focus.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            closed.close();
+        });
+        let started = Instant::now();
+        assert!(
+            wait_for_leave_events(
+                &*driver,
+                &focus,
+                own,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &Cancel::default(),
+            )
+            .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     struct FakeTails {
@@ -362,6 +858,10 @@ mod tests {
     impl TailSource for FakeTails {
         fn is_recording(&self) -> bool {
             self.recording
+        }
+
+        fn focus_events(&self) -> Option<FocusEvents> {
+            None
         }
 
         fn tail(
@@ -488,6 +988,10 @@ mod tests {
     impl TailSource for SlowTail {
         fn is_recording(&self) -> bool {
             true
+        }
+
+        fn focus_events(&self) -> Option<FocusEvents> {
+            None
         }
 
         fn tail(

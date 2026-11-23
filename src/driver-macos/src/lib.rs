@@ -10,6 +10,7 @@
 
 mod ax;
 mod browser;
+mod focus;
 mod hotkey;
 mod idle;
 mod input;
@@ -20,10 +21,10 @@ mod screen;
 use std::time::Duration;
 
 use driver::{
-    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback,
-    HotKeyId, InputAction, InputEventCallback, MotionCallback, OsDriver, PauseReason, Permission,
-    PermissionState, PermissionStatus, Platform, Result, RunningApp, Screenshot, ScreenshotRequest,
-    SystemProxy, UiNode, UiTreeRequest, VisibleWindow, WatchId,
+    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp, HotKey,
+    HotKeyCallback, HotKeyId, InputAction, InputEventCallback, MotionCallback, OsDriver,
+    PauseReason, Permission, PermissionState, PermissionStatus, Platform, Result, RunningApp,
+    Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest, VisibleWindow, WatchId,
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
@@ -109,6 +110,16 @@ impl OsDriver for MacDriver {
             })?,
         }
         Ok(())
+    }
+
+    // App activation, read from the same NSWorkspace the focus watch observes. Switching
+    // between windows of one app does not activate it; the Recorder's fallback covers that.
+    fn watch_focus(&self, on_change: FocusCallback) -> Result<WatchId> {
+        focus::watch(on_change)
+    }
+
+    fn unwatch_focus(&self, id: WatchId) -> Result<()> {
+        focus::unwatch(id)
     }
 
     // NSWorkspace needs the host's main run loop to notice app switches; Tweakie's app runs
