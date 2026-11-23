@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use contracts::{ImageConsent, ProbeTrigger};
+use contracts::{DEFAULT_TEXT_FLOOR, ImageConsent, ProbeTrigger};
 
 /// The whole `Rules (Data)` configuration: one table per concern.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -454,7 +454,7 @@ impl Default for ProactiveRules {
             max_bubbles_per_day: 5,
             dedup_topic_mins: 10,
             max_tokens_per_hour: 20_000,
-            text_floor: 200,
+            text_floor: DEFAULT_TEXT_FLOOR,
             image_consent: ImageConsent::Fallback,
         }
     }

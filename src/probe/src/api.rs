@@ -47,7 +47,12 @@ impl Hunter {
     /// is the deterministic ladder over the catalog (#4, slice C). The executor gathers what it
     /// can and explains what it could not; the assembler ranks, dedupes and fits the budget.
     pub fn hunt(&self, request: HuntRequest, budget: Budget, cancel: Cancel) -> HuntOutcome {
-        let HuntRequest { target, seed, .. } = request;
+        let HuntRequest {
+            target,
+            seed,
+            text_floor,
+            ..
+        } = request;
         let catalog = self.ports.tools.catalog();
         let planned = plan::build(&catalog, target);
         let execution = executor::run(
@@ -56,6 +61,7 @@ impl Hunter {
             target,
             budget,
             &cancel,
+            text_floor,
         );
         // The seed is not a rung: it is what the Runtime already had, ranked and fitted with the
         // hunted evidence under the same budget (#4, slice D). The hunted items come first: the
@@ -543,5 +549,97 @@ mod tests {
         );
         assert!(out.bundle.evidence.is_empty());
         assert_eq!(out.issues[0].kind, IssueKind::Unsupported);
+    }
+
+    /// The D-group shape (spec §2.4.1②): a reader rung whose body is empty, a UI tree that
+    /// answers with confidence, and a screen rung the ladder would otherwise never reach.
+    struct LoginWall;
+
+    fn short_reader() -> Evidence {
+        Evidence {
+            handle: EvidenceHandle("h-reader".into()),
+            tier: Tier::Text,
+            content: EvidenceContent::Text(format!(
+                "schema: {}\nkind: webpage\nlocator.type: url\n\
+                 locator.value: https://example.com/login\ncontent.freshness: live\n\
+                 content.origin: live\ncontent.chars: 0\ncontent.included_chars: 0\n\
+                 content.truncated: false\n---\n",
+                protocols::api::READER_BLOCK_SCHEMA
+            )),
+            provenance: Provenance {
+                tool: "readers".into(),
+                source: Some("https://example.com/login".into()),
+                at: SystemTime::UNIX_EPOCH,
+                method: CaptureMethod::Adapter,
+                confidence: Confidence::Low,
+            },
+            trust: Trust::Untrusted,
+            redaction: Redaction {
+                status: RedactionStatus::None,
+            },
+            cost: Budget::default(),
+            estimate_tokens: None,
+        }
+    }
+
+    impl ToolRegistryPort for LoginWall {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            vec![
+                ToolManifest {
+                    name: "readers".into(),
+                    description: "every reader".into(),
+                    input_schema: serde_json::json!({}),
+                    tier: Tier::Text,
+                    side_effect: SideEffect::ReadsUserState,
+                },
+                tree_manifest(),
+                ToolManifest {
+                    name: "screenshot".into(),
+                    description: "the display".into(),
+                    input_schema: serde_json::json!({}),
+                    tier: Tier::Screenshot,
+                    side_effect: SideEffect::ReadsUserState,
+                },
+            ]
+        }
+
+        fn invoke(
+            &self,
+            tool: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<ToolOutcome, ToolFailure> {
+            match tool {
+                "readers" => Ok(ToolOutcome::one(short_reader())),
+                "ui_tree" => Ok(ToolOutcome::one(tree())),
+                "screenshot" => Ok(ToolOutcome::one(shot("h-forced", 7))),
+                other => panic!("{other} must not run"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_body_still_puts_the_screen_in_the_bundle() {
+        // The acceptance is the bundle, not the trace: the forced rung's image must survive
+        // assembly beside the reader's item and the answering tree.
+        let h = hunter(Arc::new(LoginWall));
+        let out = h.hunt(HuntRequest::default(), Budget::default(), Cancel::default());
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .any(|item| matches!(&item.content, EvidenceContent::Image(_))),
+            "the screen a short body needs reaches the bundle: {:?}",
+            out.bundle.evidence
+        );
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .any(|item| item.tier == Tier::Text),
+            "the reader's item is kept beside it: {:?}",
+            out.bundle.evidence
+        );
     }
 }

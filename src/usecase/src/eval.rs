@@ -637,6 +637,7 @@ fn build_bundle(
                     recording: false,
                     cache_session,
                     previous,
+                    text_floor: contracts::DEFAULT_TEXT_FLOOR,
                 },
                 cache,
                 Cancel::default(),

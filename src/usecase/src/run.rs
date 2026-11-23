@@ -189,6 +189,7 @@ fn judge_and_check(
             recording: false,
             cache_session,
             previous: None,
+            text_floor: contracts::DEFAULT_TEXT_FLOOR,
         },
         cache,
         Cancel::default(),

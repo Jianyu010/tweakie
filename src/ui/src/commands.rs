@@ -149,6 +149,9 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     recording,
                     cache_session,
                     previous,
+                    // The `proactive.text-floor` rule; the UI does not load the rule table yet,
+                    // so the rule's default applies until S6-1 wires it.
+                    text_floor: contracts::DEFAULT_TEXT_FLOOR,
                 },
                 cache,
                 hunt_cancel,
