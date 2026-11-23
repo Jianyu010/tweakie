@@ -37,7 +37,9 @@ pub use media::{
     ArtifactDescriptor, EphemeralMediaDescriptor, LeaseId, MediaId, MediaKind, MediaLocation,
     MediaRef, MetadataKind, MetadataRecord, TtlPolicy,
 };
-pub use packet::{ContextPacket, ContextSummary, EarlierFrame, describe_tail};
+pub use packet::{
+    ContextPacket, ContextSummary, EarlierFrame, ReaderSummary, RecorderSummary, describe_tail,
+};
 pub use payload::{
     BodyAnchor, ContextPayload, Freshness, ImageConsent, ImagePart, ImageReason, ReaderPart,
     RecorderPart, SensorsPart, TargetKey, TextSpan, Verdict,

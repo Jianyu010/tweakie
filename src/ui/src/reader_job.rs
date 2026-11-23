@@ -5,6 +5,7 @@
 //! foreground gate would refuse a second look. A read that finished while the user typed updates
 //! the payload so the panel's status line can show it before the question is asked.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,10 @@ use protocols::api::{ReaderContext, ReaderRegistry};
 /// the Quick lane's reader work is part of the ask's remaining budget, not a new one.
 pub const READER_BUDGET: Duration = Duration::from_secs(2);
 
+/// How long the completion task waits past the deadline for the worker to store a result that
+/// arrived just after it. Submit does not get this grace: the ask's budget is already spent.
+pub const LATE_READ_GRACE: Duration = Duration::from_millis(250);
+
 /// What one look's reader read found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReaderRead {
@@ -26,6 +31,10 @@ pub struct ReaderRead {
 
 struct Done {
     read: Option<ReaderRead>,
+    /// Run once the read is stored (or immediately when it already is). The panel registers an
+    /// emit here, because a read that lands after the completion task's wait has no other event
+    /// to take `Body reading…` off the status line.
+    after: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// One look's reader read, running on its own thread and joined at submit.
@@ -41,6 +50,10 @@ pub struct ReaderJob {
     deadline: Instant,
     done: Mutex<Done>,
     ready: Condvar,
+    /// Set once the worker has stored its result (or its panic fallback). The panel reads this
+    /// to say `reading…`; taking the result itself stays exclusively `join`'s business, because
+    /// submit still needs it after the completion task has applied it.
+    finished: AtomicBool,
 }
 
 impl ReaderJob {
@@ -58,28 +71,62 @@ impl ReaderJob {
             context_issues: context_issues.clone(),
             cancel: Cancel::default(),
             deadline: Instant::now() + READER_BUDGET,
-            done: Mutex::new(Done { read: None }),
+            done: Mutex::new(Done {
+                read: None,
+                after: None,
+            }),
             ready: Condvar::new(),
+            finished: AtomicBool::new(false),
         });
         let worker = Arc::clone(&job);
         std::thread::spawn(move || {
-            let captured = worker.registry.capture(
-                &worker.context,
-                Budget {
-                    time: Some(READER_BUDGET),
-                    ..Budget::default()
+            // The capture gets the job's remaining time, not a fresh full budget: a reader that
+            // consumes its whole budget must still return before `join`'s deadline, so the
+            // result is stored in time to be applied.
+            let remaining = worker
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            // A reader panic must not leave the panel on `reading…` forever: the worker turns it
+            // into an empty read that still carries the context sample's notes.
+            let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker.registry.capture(
+                    &worker.context,
+                    Budget {
+                        time: Some(remaining),
+                        ..Budget::default()
+                    },
+                    &worker.cancel,
+                    // The ask path has no admission lease, so the high-cost video and audio
+                    // readers stay off, as they do for a port built without one (spec §2.4.1).
+                    false,
+                    Some(DIALOGUE_BODY_CHARS),
+                )
+            }));
+            let read = match captured {
+                Ok(captured) => ReaderRead {
+                    evidence: captured.evidence,
+                    issues: context_issues.into_iter().chain(captured.issues).collect(),
                 },
-                &worker.cancel,
-                // The ask path has no admission lease, so the high-cost video and audio readers
-                // stay off, as they do for a port built without one (spec §2.4.1).
-                false,
-                Some(DIALOGUE_BODY_CHARS),
-            );
-            lock(&worker.done).read = Some(ReaderRead {
-                evidence: captured.evidence,
-                issues: context_issues.into_iter().chain(captured.issues).collect(),
-            });
+                Err(_) => ReaderRead {
+                    evidence: Vec::new(),
+                    issues: context_issues,
+                },
+            };
+            // Store the flag under the same lock: `wait` returns as soon as it sees `read`, so
+            // a caller that joined successfully must also see `is_finished()`. The completion
+            // callback is taken under the lock but run after it, so it cannot deadlock on
+            // `try_take` or a panel snapshot.
+            let after = {
+                let mut done = lock(&worker.done);
+                done.read = Some(read);
+                worker.finished.store(true, Ordering::Release);
+                done.after.take()
+            };
             worker.ready.notify_all();
+            if let Some(after) = after {
+                after();
+            }
         });
         job
     }
@@ -103,6 +150,31 @@ impl ReaderJob {
     /// The read if it already finished.
     pub fn try_take(&self) -> Option<ReaderRead> {
         lock(&self.done).read.clone()
+    }
+
+    /// Whether the worker has stored its result. Non-destructive: the result stays available to
+    /// [`Self::join`], which the submit's reader rung still calls after this flag is set.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Runs `after` once the worker has stored its result, or immediately when it already has.
+    /// The panel uses this to emit one more state: a read that lands past the completion task's
+    /// wait still ends `Body reading…`, and nothing else would re-render it.
+    pub fn on_finished(&self, after: impl FnOnce() + Send + 'static) {
+        let mut done = lock(&self.done);
+        if done.read.is_some() {
+            drop(done);
+            after();
+        } else {
+            done.after = Some(Box::new(after));
+        }
+    }
+
+    /// [`Self::join`], plus a short grace: a worker that stored its result a moment after the
+    /// deadline is still applied, instead of the panel keeping an empty body until submit.
+    pub fn join_with_grace(&self, grace: Duration) -> Option<ReaderRead> {
+        self.join().or_else(|| self.wait(grace))
     }
 
     /// Waits for the read's remaining budget (never a fresh two seconds). `None` means the read
@@ -283,6 +355,8 @@ mod tests {
     struct FakeReader {
         body: &'static str,
         calls: Arc<AtomicUsize>,
+        /// How long the read holds the worker before returning.
+        delay: Duration,
     }
 
     impl Reader for FakeReader {
@@ -311,6 +385,7 @@ mod tests {
             _: &Cancel,
         ) -> Result<ReaderReport, protocols::api::ReaderFailure> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
             Ok(ReaderReport::new(
                 ReaderKind::WebPage,
                 ReaderLocator::url("https://example.com"),
@@ -351,6 +426,7 @@ mod tests {
         let reader = Arc::new(FakeReader {
             body: LONG_BODY,
             calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
         });
         let job = ReaderJob::start(
             Arc::new(ReaderRegistry::new(vec![reader.clone()])),
@@ -372,6 +448,96 @@ mod tests {
     }
 
     #[test]
+    fn the_finished_flag_never_consumes_the_read() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader])),
+            ReaderContext::default(),
+            Vec::new(),
+        );
+        let joined = job.join().expect("the read finished inside its budget");
+        assert!(job.is_finished(), "the panel can leave `reading…`");
+        assert_eq!(
+            job.try_take(),
+            Some(joined.clone()),
+            "the display check did not take the result"
+        );
+        assert_eq!(
+            job.join_with_grace(LATE_READ_GRACE),
+            Some(joined.clone()),
+            "the completion task's grace still sees the read"
+        );
+        assert_eq!(
+            job.join(),
+            Some(joined),
+            "submit can still join the same read"
+        );
+    }
+
+    #[test]
+    fn a_notice_fires_once_the_read_is_stored() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(100),
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader])),
+            ReaderContext::default(),
+            Vec::new(),
+        );
+        // Registered while the reader still runs: the worker fires it after storing, not before.
+        // `join` can return before the notice runs, so the channel is what waits for it.
+        let seen = Arc::new(Mutex::new(None));
+        let notice = Arc::clone(&job);
+        let seen_in_notice = Arc::clone(&seen);
+        let (ran, ran_rx) = std::sync::mpsc::channel();
+        job.on_finished(move || {
+            *lock(&seen_in_notice) = Some(notice.is_finished());
+            let _ = ran.send(());
+        });
+        job.join().expect("the read finished inside its budget");
+        ran_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the notice runs once the read is stored");
+        assert_eq!(
+            *lock(&seen),
+            Some(true),
+            "the panel's emit sees the stored read and can leave `reading…`"
+        );
+        assert!(
+            job.is_finished(),
+            "the notice does not consume the result submit still joins"
+        );
+    }
+
+    #[test]
+    fn a_notice_registered_after_the_read_runs_immediately() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader])),
+            ReaderContext::default(),
+            Vec::new(),
+        );
+        let joined = job.join().expect("the read finished inside its budget");
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fired);
+        job.on_finished(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(fired.load(Ordering::SeqCst), 1, "no worker left to notify");
+        assert_eq!(job.try_take(), Some(joined), "the read is still there");
+    }
+
+    #[test]
     fn a_short_body_leaves_the_screenshot_as_the_fallback_reason() {
         let mut payload = image_payload();
         apply_bundle(&mut payload, &[], &[]);
@@ -387,6 +553,7 @@ mod tests {
         let reader = Arc::new(FakeReader {
             body: LONG_BODY,
             calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
         });
         let job = ReaderJob::start(
             Arc::new(ReaderRegistry::new(vec![reader])),
@@ -422,6 +589,7 @@ mod tests {
         let reader = Arc::new(FakeReader {
             body: "",
             calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
         });
         let job = ReaderJob::start(
             Arc::new(ReaderRegistry::new(vec![reader.clone()])),

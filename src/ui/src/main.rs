@@ -44,7 +44,7 @@ use crate::companion::{
     follow_chatbox_side, is_cursor_near_avatar, is_cursor_over_avatar_body,
     normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
-use crate::reader_job::ReaderJob;
+use crate::reader_job::{LATE_READ_GRACE, ReaderJob};
 use crate::settings::Settings;
 use serde::Serialize;
 
@@ -348,9 +348,16 @@ impl App {
         let vision = lock(&self.provider)
             .as_ref()
             .is_some_and(|provider| provider.supports_images());
+        // Read the reader job before the session lock: the completion task takes the job slot
+        // and then the session, so this order never deadlocks. `is_finished` is a non-destructive
+        // check: the read itself stays with `join`, which submit's reader rung calls later.
+        let reading = lock(&self.reader_job)
+            .as_ref()
+            .is_some_and(|job| !job.is_finished());
         let session = lock(&self.session);
         let mut snapshot = session.snapshot(self.panel_notes_for(session.run_id()));
         snapshot.vision = vision;
+        snapshot.reading = reading;
         snapshot
     }
 
@@ -662,15 +669,49 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 reader_context_issues,
             );
             *lock(&state.reader_job) = Some(Arc::clone(&job));
+            // A read that outlives the completion task's wait still has to end `reading…`, and
+            // only an emitted state does that. The worker runs this right after it stores, but
+            // the emit must come after the read reaches the payload: before that the panel
+            // would show `Body 0` for a read it already has. A reader part submit's ladder
+            // already wrote is kept; the notice fills an empty one only.
+            let finished = Arc::downgrade(&job);
+            let finished_handle = app.clone();
+            job.on_finished(move || {
+                let Some(current) = finished.upgrade() else {
+                    return;
+                };
+                let state = finished_handle.state::<App>();
+                let slot = lock(&state.reader_job);
+                if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
+                    return;
+                }
+                let mut session = lock(&state.session);
+                if let Some(payload) = session.payload_mut()
+                    && payload.reader.is_none()
+                    && let Some(read) = current.try_take()
+                {
+                    reader_job::apply_read(payload, &read);
+                }
+                drop(session);
+                drop(slot);
+                commands::emit_panel(&finished_handle);
+            });
             let handle = app.clone();
             let wait = Arc::clone(&job);
             let current = Arc::clone(&job);
             tauri::async_runtime::spawn(async move {
-                let read = tauri::async_runtime::spawn_blocking(move || wait.join())
-                    .await
-                    .ok()
-                    .flatten();
-                let Some(read) = read else { return };
+                let read = tauri::async_runtime::spawn_blocking(move || {
+                    wait.join_with_grace(LATE_READ_GRACE)
+                })
+                .await
+                .ok()
+                .flatten();
+                let Some(read) = read else {
+                    // A read that lands just past the grace still changes `reading`; emit once
+                    // more so the status line can leave `Body reading…` before the next look.
+                    commands::emit_panel(&handle);
+                    return;
+                };
                 let state = handle.state::<App>();
                 // Only the conversation this look opened still wants its read: a new look, a
                 // resume or a cancel has taken the slot by now. The slot is held across the
@@ -681,7 +722,11 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                     return;
                 }
                 let mut session = lock(&state.session);
-                if let Some(payload) = session.payload_mut() {
+                // A reader part the ladder wrote is the one the hunt used for this ask; a
+                // grace-caught pre-read must not replace it behind the model's back.
+                if let Some(payload) = session.payload_mut()
+                    && payload.reader.is_none()
+                {
                     reader_job::apply_read(payload, &read);
                 }
                 drop(session);
