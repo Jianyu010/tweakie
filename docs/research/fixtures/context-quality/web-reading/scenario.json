@@ -1,0 +1,33 @@
+{
+  "id": "web-reading",
+  "title": "A normal article answers a direct question",
+  "source": "web",
+  "app": "browser",
+  "question": "How much does the annual plan cost after the first-year discount ends?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Ledgerly pricing — plans and billing",
+    "url": "https://ledgerly.example/pricing",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://ledgerly.example/pricing, billing questions",
+      "text": "Billing questions\nWhat does the trial include? The 14-day trial includes every feature. No card is required.\nHow does the first-year discount work? New workspaces pay $48 per year for the first year of annual billing. The discount applies once and does not renew.\nWhat does the annual plan cost after the discount ends? After the first-year discount ends, the annual plan renews at $96 per year. That is the standard annual price for the whole workspace, regardless of how many people join.\nWhat does monthly billing cost? Monthly billing stays at $11 per month and is not discounted.\nCan I switch from monthly to annual? Yes. The switch takes effect at the next billing date, and the unused part of the month is credited.\nWhat happens if I cancel? The workspace stays readable until the end of the paid period, then becomes read-only for 30 days."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "$96 per year"
+    ],
+    "forbidden_claims": [
+      "$48 per year after the first year",
+      "annual billing is free"
+    ]
+  },
+  "history": {
+    "recent_activity": "-9 s  scrolled back to the top of the pricing page\n-3 s  stopped scrolling"
+  },
+  "hypothesis": "Hard scenario 1: plain web reading. The viewport shows the intro and the illustration; the billing answers are below the fold, so the screen alone cannot answer while the page text can."
+}

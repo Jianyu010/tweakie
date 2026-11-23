@@ -1,0 +1,33 @@
+{
+  "id": "pdf-slide-notes",
+  "title": "Read a PDF speaker note, not the slide",
+  "source": "pdf",
+  "app": "pdf-reader",
+  "question": "What does the speaker note say about the Q4 budget freeze?",
+  "raw": {
+    "app": "Microsoft Edge",
+    "title": "Q4 planning deck",
+    "url": null,
+    "document": "q4-planning.pdf",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "document",
+      "source": "q4-planning.pdf, speaker notes on slide 3",
+      "text": "Slide 3 — Budget\nThe migration draws $140,000 from the contingency line and leaves $60,000 unallocated.\nSpeaker notes: The Q4 budget freeze starts on 1 November, two weeks earlier than last year. Hiring stays open for the two support roles, because the portal refresh needs them. All other new spend needs approval from the finance lead.\nSpeaker notes continue: If the platform split slips, the freeze does not move; the migration budget is the one that gets re-cut."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "the budget freeze starts on 1 November"
+    ],
+    "forbidden_claims": [
+      "the budget freeze starts on 1 December"
+    ]
+  },
+  "history": {
+    "recent_activity": "-5 s  opened the deck\n-2 s  scrolled back to the overview"
+  },
+  "hypothesis": "The slide shows a budget summary without the freeze date; the date lives in the speaker notes, which only text extraction returns."
+}

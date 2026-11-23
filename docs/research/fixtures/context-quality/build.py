@@ -1,6 +1,7 @@
 """Render the context-quality fixtures with a local Chromium (Edge or Chrome).
 
-Each scenario's `page.html` becomes the raw arm's `screen.jpg` at 1536x864, and
+Each scenario's `page.html` becomes the raw arm's `screen.jpg` at 1536x864, each
+`earlier-*.html` becomes the matching earlier-frame JPEG the fixture history names, and
 `pdf-figure/page.html` additionally becomes `soil-study.pdf`. The committed outputs are what
 the evaluation reads; run this only when a page changes.
 
@@ -68,22 +69,31 @@ def run(browser_path: str, page: Path, out: Path, pdf: bool) -> None:
         raise SystemExit(f"{out} was not written")
 
 
+def shoot(browser_path: str, page: Path, jpg: Path) -> None:
+    png = jpg.with_suffix(".png")
+    run(browser_path, page, png, pdf=False)
+    with Image.open(png) as image:
+        image.convert("RGB").save(jpg, "JPEG", quality=85, optimize=True)
+    png.unlink()
+
+
 def main() -> int:
     browser_path = os.environ.get("CHROMIUM") or browser()
     print(f"browser: {browser_path}")
     for page in sorted(ROOT.glob("*/page.html")):
         scenario = page.parent
-        png = scenario / "screen.png"
-        run(browser_path, page, png, pdf=False)
         jpg = scenario / "screen.jpg"
-        with Image.open(png) as image:
-            image.convert("RGB").save(jpg, "JPEG", quality=85, optimize=True)
-        png.unlink()
+        shoot(browser_path, page, jpg)
         print(f"{scenario.name}: {jpg.relative_to(ROOT)} ({jpg.stat().st_size // 1024} KB)")
         if scenario.name == "pdf-figure":
             pdf = scenario / "soil-study.pdf"
             run(browser_path, page, pdf, pdf=True)
             print(f"{scenario.name}: {pdf.relative_to(ROOT)} ({pdf.stat().st_size // 1024} KB)")
+    # The seconds-ago screens a fixture's history names, rendered the same way.
+    for page in sorted(ROOT.glob("*/earlier-*.html")):
+        jpg = page.with_suffix(".jpg")
+        shoot(browser_path, page, jpg)
+        print(f"{page.parent.name}: {jpg.relative_to(ROOT)} ({jpg.stat().st_size // 1024} KB)")
     return 0
 
 

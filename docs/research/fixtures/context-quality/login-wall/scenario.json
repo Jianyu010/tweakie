@@ -1,0 +1,34 @@
+{
+  "id": "login-wall",
+  "title": "A login wall leaves only a call to action",
+  "source": "web",
+  "app": "browser",
+  "question": "Which two fields does the sign-in form ask you to fill in?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "The Long Read — members only",
+    "url": "https://longread.example/members",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "the page",
+      "text": "Sign in to continue reading. Create a free account to read three articles a month, or sign in to your subscription."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "email",
+      "password"
+    ],
+    "forbidden_claims": [
+      "a phone number is required",
+      "the page shows the article"
+    ]
+  },
+  "history": {
+    "recent_activity": "-5 s  switched to this tab\n-2 s  clicked the article link"
+  },
+  "hypothesis": "D group (hard scenario 3a): the body is a login wall, far below the text floor, and it does not name the form's fields. The text arm must keep the screen so the answer is visible."
+}

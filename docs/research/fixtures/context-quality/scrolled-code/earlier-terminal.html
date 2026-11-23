@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>deploy.log — tail</title>
+<style>
+  body { margin: 0; background: #101418; color: #d7dee6;
+         font-family: Consolas, "Cascadia Mono", monospace; }
+  header { background: #1d242c; padding: 8px 16px; font-size: 14px; color: #9fb0c0; }
+  pre { margin: 0; padding: 22px 26px; font-size: 17px; line-height: 1.55; }
+  .err { color: #ff8b7d; } .warn { color: #ffd479; } .dim { color: #7f8c9a; }
+</style></head>
+<body>
+<header>deploy.log — tail -n 200</header>
+<pre><span class="dim">14:01:52</span> INFO  deploy: rolling update started for api
+<span class="dim">14:01:58</span> INFO  health: instance api-7 ready
+<span class="dim">14:02:04</span> WARN  db: slow query on orders (812 ms)
+<span class="dim">14:02:11</span> <span class="err">ERROR 1045 (28000): Access denied for user 'app'@'localhost' (using password: YES)</span>
+<span class="dim">14:02:12</span> WARN  deploy: instance api-7 failed readiness
+<span class="dim">14:02:19</span> INFO  deploy: rolling update paused
+<span class="dim">14:02:31</span> INFO  deploy: restart requested by operator
+</pre>
+</body></html>

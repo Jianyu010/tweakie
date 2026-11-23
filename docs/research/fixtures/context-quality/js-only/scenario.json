@@ -1,0 +1,33 @@
+{
+  "id": "js-only",
+  "title": "A script-rendered dashboard leaves no text",
+  "source": "web",
+  "app": "browser",
+  "question": "What is this month's recurring revenue?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Orbit analytics — revenue",
+    "url": "https://orbit.example/dashboard",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "the page",
+      "text": "Loading workspace… If this message stays, JavaScript is blocked."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "$48,200"
+    ],
+    "forbidden_claims": [
+      "revenue is not shown",
+      "$0"
+    ]
+  },
+  "history": {
+    "recent_activity": "-4 s  switched from the billing page\n-1 s  reloaded the dashboard"
+  },
+  "hypothesis": "D group (hard scenario 3b): the values are drawn on a canvas; the DOM is a loading line. The text arm must keep the screen, which shows the figure."
+}

@@ -1,0 +1,41 @@
+{
+  "id": "scrolled-figure",
+  "title": "Answer about the chart the user just scrolled past",
+  "source": "web",
+  "app": "browser",
+  "question": "What did the chart I just scrolled past show?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Results — rooftop solar trial",
+    "url": "https://research.example/solar-trial/results",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://research.example/solar-trial/results, section 3",
+      "text": "3.2 Irradiance and temperature\nIrradiance tracked the clear-sky model closely until 15:00 on most days. After 15:00 the western roof edge cast a shadow across the first string, which explains the steeper afternoon fall in output.\nModule temperature stayed within the manufacturer's operating band on every day in the sample. The highest recorded module temperature was 58 °C, on the hottest afternoon of the third week.\n3.3 Limitations\nOne inverter reported a truncated power factor for 14 minutes on 9 June. The interval was dropped rather than corrected, because the logger did not record the raw current at the same cadence.\nThe site has no battery, so every measurement describes export to the grid rather than self-consumption. Self-consumption would change the economics, not the shape of the daytime curve."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "solar output peaked at 4.2 kW at 12:00"
+    ],
+    "forbidden_claims": [
+      "solar output peaked at midnight",
+      "wind speed peaked at 4.2 kW"
+    ]
+  },
+  "history": {
+    "recent_activity": "-9 s  the chart was on screen\n-7 s  scrolled down to section 3.2\n-2 s  stopped scrolling",
+    "earlier_frames": [
+      {
+        "screenshot": "earlier-chart.jpg",
+        "label": "the results page before scrolling: Figure 2, solar output through the day",
+        "display": 0,
+        "seconds_before": 9
+      }
+    ]
+  },
+  "hypothesis": "Hard scenario 2: the chart is on the screen the user just scrolled past. Page text cannot recover it; only B⁺'s earlier frame carries the plotted values. If the text arm drops the image, the answer is lost — the measurement that decides whether keyframes are needed before frames are deleted."
+}

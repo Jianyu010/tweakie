@@ -1,0 +1,34 @@
+{
+  "id": "terminal-log",
+  "title": "Find the error just before a restart in a log",
+  "source": "app",
+  "app": "terminal",
+  "question": "Which error appeared just before the restart?",
+  "raw": {
+    "app": "Windows Terminal",
+    "title": "deploy.log — tail",
+    "url": null,
+    "document": "deploy.log",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "ax",
+      "source": "the terminal buffer",
+      "text": "14:01:40 INFO deploy: build 2291 prepared\n14:01:52 INFO deploy: rolling update started for api\n14:01:58 INFO health: instance api-7 ready\n14:02:04 WARN db: slow query on orders (812 ms)\n14:02:11 ERROR db: pool timeout after 5000 ms — all 20 connections busy\n14:02:12 WARN deploy: instance api-7 failed readiness\n14:02:19 INFO deploy: rolling update paused\n14:02:31 INFO deploy: restart requested by operator\n14:02:44 INFO deploy: restarting instance api-7\n14:03:02 INFO health: instance api-7 ready after restart"
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "pool timeout at 14:02:11"
+    ],
+    "forbidden_claims": [
+      "disk full",
+      "out of memory"
+    ]
+  },
+  "history": {
+    "recent_activity": "-6 s  switched from the deployment page\n-2 s  scrolled to the end of the log"
+  },
+  "hypothesis": "The failing line is visible in the terminal. Both arms can answer; the text preserves the timestamps more cheaply than a screenshot."
+}

@@ -1,0 +1,33 @@
+{
+  "id": "email-thread",
+  "title": "Find an invoice number in a mail thread",
+  "source": "app",
+  "app": "email-client",
+  "question": "What is the invoice number for the March payment?",
+  "raw": {
+    "app": "Thunderbird",
+    "title": "Re: March invoice — accounts",
+    "url": null,
+    "document": null,
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "ax",
+      "source": "the mail thread",
+      "text": "Mara Holt: Hi — could you confirm the invoice number for the March payment? Our records show two numbers and I want to close the month correctly.\nDevon Pike: The March payment is invoice INV-2048, issued on 3 March and due on 17 March. INV-2047 was February and was paid on time.\nMara Holt: Perfect, thanks. I have closed March with INV-2048."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "INV-2048"
+    ],
+    "forbidden_claims": [
+      "INV-2047 is the March invoice"
+    ]
+  },
+  "history": {
+    "recent_activity": "-6 s  switched from the chat window\n-3 s  opened the accounts mailbox"
+  },
+  "hypothesis": "The answer is in the middle message, visible in the screenshot and in the accessibility text. This measures cost, not reach: both arms can answer."
+}

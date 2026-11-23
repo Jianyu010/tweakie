@@ -1,0 +1,33 @@
+{
+  "id": "web-table",
+  "title": "Read one cell out of a comparison table",
+  "source": "web",
+  "app": "browser",
+  "question": "Which plan includes single sign-on?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Bright Metrics — compare plans",
+    "url": "https://brightmetrics.example/plans",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://brightmetrics.example/plans, feature table and notes",
+      "text": "Feature table\nSeats: Starter 1, Personal 3, Team 25.\nData retention: Starter 7 days, Personal 90 days, Team 24 months.\nAlert rules: Starter 5, Personal 25, Team unlimited.\nSingle sign-on (SSO): Starter —, Personal —, Team included.\nAudit log export: Starter —, Personal —, Team included.\nWhich plan includes single sign-on? Single sign-on (SSO) is included on the Team plan only. Starter and Personal do not offer SSO, even as an add-on.\nWhat about audit logs? Audit log export is also a Team plan feature, so an auditor can pull every alert change without asking the workspace owner."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "the Team plan"
+    ],
+    "forbidden_claims": [
+      "the Starter plan includes single sign-on",
+      "the Personal plan includes single sign-on"
+    ]
+  },
+  "history": {
+    "recent_activity": "-7 s  switched from the dashboard\n-3 s  scrolled back to the top"
+  },
+  "hypothesis": "The table is below the fold. The text extraction preserves the rows, so the answer is a single cell; the screenshot shows only the intro."
+}

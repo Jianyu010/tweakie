@@ -1,0 +1,33 @@
+{
+  "id": "web-recipe",
+  "title": "Read an oven temperature below the fold",
+  "source": "web",
+  "app": "browser",
+  "question": "At what temperature should the rye loaf bake?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Hearth & Grain — dark rye loaf",
+    "url": "https://hearth.example/recipes/dark-rye",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://hearth.example/recipes/dark-rye",
+      "text": "Baking\nAt what temperature should the rye loaf bake? Bake at 230 °C for the first 15 minutes with steam, then lower the oven to 200 °C for the remaining 40 minutes. The loaf is done when the internal temperature reaches 96 °C.\nCooling. Leave the loaf in the switched-off oven with the door ajar for 10 minutes, then cool fully on a rack before slicing. Cutting warm rye gives a gummy crumb.\nIngredients: 400 g dark rye flour, 200 g bread flour, 400 g water, 160 g rye starter, 12 g salt."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "230 °C"
+    ],
+    "forbidden_claims": [
+      "180 °C",
+      "250 °C"
+    ]
+  },
+  "history": {
+    "recent_activity": "-5 s  scrolled back to the top of the recipe\n-2 s  stopped scrolling"
+  },
+  "hypothesis": "The method is below a large header illustration. The temperature appears only in the text; the screenshot shows ingredients and a photo placeholder."
+}

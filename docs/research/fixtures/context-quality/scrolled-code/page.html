@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Troubleshooting database connections</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         color: #1d2630; background: #f4f6f8; }
+  header { background: #17324c; color: #fff; padding: 16px 48px; font-size: 20px;
+           font-weight: 600; display: flex; gap: 28px; align-items: baseline; }
+  header span { font-weight: 400; font-size: 15px; opacity: .82; }
+  nav { background: #fff; border-bottom: 1px solid #dbe1e8; padding: 12px 48px;
+        font-size: 15px; color: #5a6878; display: flex; gap: 26px; }
+  main { max-width: 940px; margin: 30px auto 0; background: #fff; padding: 30px 52px 90px;
+         border: 1px solid #e1e6ec; border-radius: 6px; }
+  h1 { font-size: 34px; line-height: 1.2; margin: 6px 0 14px; }
+  h2 { font-size: 23px; margin-top: 34px; }
+  p, li, td, th { font-size: 18px; line-height: 1.62; }
+  .meta { color: #6d7a88; font-size: 14px; margin-bottom: 10px; }
+  .fold { height: 740px; margin: 26px 0; border: 1px dashed #c9d2dc; border-radius: 8px;
+          display: flex; align-items: center; justify-content: center; color: #98a5b3;
+          font-size: 16px; background: #fbfcfd; }
+  table { border-collapse: collapse; margin: 18px 0; width: 100%; }
+  td, th { border-bottom: 1px solid #e1e6ec; padding: 9px 12px; text-align: left; }
+  pre { background: #f2f5f8; padding: 16px; border-radius: 6px; font-size: 15px;
+        line-height: 1.5; overflow: hidden; }
+</style></head>
+<body>
+<header>Help Center <span>database</span></header>
+<nav><span>Home</span><span>Guides</span><span>Plans</span><span>Support</span></nav>
+<main>
+<h1>Troubleshooting database connections</h1>
+<div class="meta">Updated 12 November 2026</div>
+<p>Most connection failures fall into three groups: authentication, pooling and network reachability. Work through the groups in that order.</p>
+<p>Each group below lists the symptoms a log usually shows and the first check to run.</p>
+
+<h2>Authentication failures</h2>
+<p>An authentication failure usually reports that the user was denied access. Check the user name, the host part and whether the password in the connection string is still current. A rotated password in the secret store is the most common cause.</p>
+<h2>Pool timeouts</h2>
+<p>A pool timeout means every connection was busy when a request arrived. Raise the pool size only after checking for queries that hold a connection while waiting on an external service. A slow query warning immediately before the timeout is a strong hint.</p>
+<h2>Network reachability</h2>
+<p>When the host cannot be reached, the log reports a connection refused or a DNS error. Confirm the listener address and the firewall rule before changing application settings.</p>
+</main>
+
+</body></html>

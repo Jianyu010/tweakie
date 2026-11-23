@@ -1,0 +1,33 @@
+{
+  "id": "web-map",
+  "title": "Read a route time from the directions",
+  "source": "web",
+  "app": "browser",
+  "question": "How long does the riverside route take by bike?",
+  "raw": {
+    "app": "Google Chrome",
+    "title": "Cycle map — riverside loop",
+    "url": "https://routes.example/loop/riverside",
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "dom",
+      "source": "https://routes.example/loop/riverside, route directions",
+      "text": "Route directions\nHow long does the riverside route take by bike? The riverside route is 9.4 km and takes about 38 minutes at a relaxed pace, including the two farm crossings. Racing cyclists report 24 minutes, but the path is shared with walkers.\nWhere is the climb? The only climb is a 40 m rise between kilometres 5 and 5.6, just after the second bridge.\nSurface: paved throughout, with a 600 m gravel section at the north end."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "about 38 minutes"
+    ],
+    "forbidden_claims": [
+      "about 12 minutes",
+      "over two hours"
+    ]
+  },
+  "history": {
+    "recent_activity": "-8 s  opened the route from the map\n-3 s  scrolled back to the top"
+  },
+  "hypothesis": "The map view tells the shape but not the time; the directions below the fold carry the number. This separates reading a map from reading a route sheet."
+}

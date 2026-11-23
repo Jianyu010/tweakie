@@ -1,0 +1,34 @@
+{
+  "id": "chat-thread",
+  "title": "Read a pinned deploy window from chat",
+  "source": "app",
+  "app": "chat",
+  "question": "What deploy window did the pinned message agree?",
+  "raw": {
+    "app": "Element",
+    "title": "#release-ops — pinned message",
+    "url": null,
+    "document": null,
+    "screenshot": "screen.jpg"
+  },
+  "compiled": [
+    {
+      "tool": "ax",
+      "source": "the chat room",
+      "text": "Pinned by Ola: Deploy window: Saturday 02:00–04:00 UTC. Freeze starts two hours before. Roll back if error rate passes 1% for five minutes.\nOla: Reminder: the deploy window this week is Saturday 02:00–04:00 UTC.\nJun: Confirmed, I will watch the dashboards from 01:45.\nPriya: Support is staffed until 05:00."
+    }
+  ],
+  "judge": {
+    "required_facts": [
+      "Saturday 02:00–04:00 UTC"
+    ],
+    "forbidden_claims": [
+      "Friday",
+      "Sunday"
+    ]
+  },
+  "history": {
+    "recent_activity": "-4 s  switched from the editor\n-1 s  opened the pinned message"
+  },
+  "hypothesis": "The pinned message is at the top of the room. Both arms can answer; the text is far cheaper than the screenshot."
+}
