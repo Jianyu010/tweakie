@@ -133,10 +133,11 @@ fn normalize(mut verdict: Verdict) -> Verdict {
 }
 
 /// Collapse the bubble's text to a single clean line and apply [`MAX_LINE_CHARS`]. A line with
-/// nothing visible in it becomes empty. Otherwise whitespace runs collapse to one space, control
-/// characters and format (Cf) characters are dropped, and the result is cut after the limit.
-/// ZWNJ/ZWJ are kept inside visible text because they shape joiners, emoji sequences and scripts
-/// such as Persian; a line made only of them is still empty. The limit counts Unicode scalar
+/// nothing visible in it becomes empty. Otherwise whitespace and zero-width spaces (U+200B, a
+/// word-break opportunity) become one space, other control and format (Cf) characters are
+/// dropped, and the result is cut after the limit. ZWNJ/ZWJ are kept inside visible text because
+/// they shape joiners, emoji sequences and scripts such as Persian; a line made only of them is
+/// still empty. The limit counts Unicode scalar
 /// values, which is what the schema's `maxLength` counts.
 fn one_line(line: &str) -> String {
     let has_visible = line
@@ -148,10 +149,17 @@ fn one_line(line: &str) -> String {
     let flat: String = line
         .chars()
         .filter(|c| {
-            c.is_whitespace()
+            *c == '\u{200b}'
+                || c.is_whitespace()
                 || (!c.is_control() && (!is_format(*c) || matches!(c, '\u{200c}' | '\u{200d}')))
         })
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .map(|c| {
+            if c.is_whitespace() || c == '\u{200b}' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let words: Vec<&str> = flat.split_whitespace().collect();
     words.join(" ").chars().take(MAX_LINE_CHARS).collect()
@@ -252,6 +260,16 @@ mod tests {
         });
         assert_eq!(verdict.line, "Try the other tab");
         assert!(verdict.speak);
+
+        let zero_width_space = normalize(Verdict {
+            speak: true,
+            line: "Try\u{200b}the".into(),
+            why: String::new(),
+        });
+        assert_eq!(
+            zero_width_space.line, "Try the",
+            "a zero-width space is a word break, not a joiner"
+        );
 
         for line in ["\u{200b}", "\u{200d}", "\u{00ad}", "\u{2060}", "\u{202e}"] {
             let invisible = normalize(Verdict {
