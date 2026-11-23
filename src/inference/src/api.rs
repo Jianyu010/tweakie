@@ -8,6 +8,7 @@ pub use crate::clients::{
     ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_MODEL, Backend, DEFAULT_MAX_TOKENS, InferenceConfig,
     OPENAI_BASE_URL,
 };
+pub use crate::judge::{JudgeInput, MAX_LINE_CHARS, judge};
 pub use crate::schema::Schema;
 
 /// One-shot structured model calls. Unconfigured until [`Inference::new`] is given a backend and
@@ -38,10 +39,24 @@ impl Inference {
         budget: Budget,
         cancel: Cancel,
     ) -> Result<T, Issue> {
+        self.infer_with_system("", prompt, images, budget, cancel)
+    }
+
+    /// [`Inference::infer`] with a system prompt. The judge uses this so its short instructions
+    /// are a role of their own rather than part of the user turn (#335); an empty `system` is
+    /// exactly [`Inference::infer`].
+    pub fn infer_with_system<T: Schema>(
+        &self,
+        system: &str,
+        prompt: &str,
+        images: &[Vec<u8>],
+        budget: Budget,
+        cancel: Cancel,
+    ) -> Result<T, Issue> {
         let Some(client) = &self.client else {
             return Err(Issue::unsupported("inference.infer"));
         };
-        client.infer(prompt, images, budget, &cancel)
+        client.infer(system, prompt, images, budget, &cancel)
     }
 }
 
@@ -165,6 +180,63 @@ mod tests {
         assert_eq!(request["model"], "mock-model");
         assert_eq!(request["tools"][0]["name"], "answer");
         assert_eq!(request["tool_choice"]["type"], "tool");
+    }
+
+    #[test]
+    fn a_system_prompt_is_a_role_of_its_own_on_both_backends() {
+        let (base, server) = serve_once(
+            r#"{"choices":[{"message":{"tool_calls":[{"type":"function","function":{"name":"answer","arguments":"{\"value\":1}"}}]}}]}"#,
+        );
+        let inference = Inference::new(InferenceConfig {
+            backend: Backend::OpenAiCompatible,
+            base_url: Some(format!("{base}/v1")),
+            model: Some("mock-model".into()),
+            api_key: Some("sk-test".into()),
+            max_tokens: 128,
+        })
+        .expect("configured");
+        let answer: Answer = inference
+            .infer_with_system(
+                "judge rules",
+                "what?",
+                &[],
+                Budget::default(),
+                Cancel::default(),
+            )
+            .expect("an answer");
+        assert_eq!(answer, Answer { value: 1 });
+        let request = server.join().expect("server");
+        assert_eq!(request["messages"][0]["role"], "system");
+        assert_eq!(request["messages"][0]["content"], "judge rules");
+        assert_eq!(request["messages"][1]["role"], "user");
+
+        let (base, server) =
+            serve_once(r#"{"content":[{"type":"tool_use","name":"answer","input":{"value":2}}]}"#);
+        let inference = Inference::new(InferenceConfig {
+            backend: Backend::Anthropic,
+            base_url: Some(base),
+            model: Some("mock-model".into()),
+            api_key: Some("sk-test".into()),
+            max_tokens: 128,
+        })
+        .expect("configured");
+        let answer: Answer = inference
+            .infer_with_system(
+                "judge rules",
+                "what?",
+                &[],
+                Budget::default(),
+                Cancel::default(),
+            )
+            .expect("an answer");
+        assert_eq!(answer, Answer { value: 2 });
+        let request = server.join().expect("server");
+        assert_eq!(request["system"], "judge rules");
+        assert_eq!(
+            request["messages"].as_array().map(Vec::len),
+            Some(1),
+            "the system prompt is not a message on Anthropic"
+        );
     }
 
     /// A one-shot HTTP server on loopback: answers every call with `body` and hands back the

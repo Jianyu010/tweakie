@@ -188,6 +188,7 @@ impl Client {
 
     pub(crate) fn infer<T: Schema>(
         &self,
+        system: &str,
         prompt: &str,
         images: &[Vec<u8>],
         budget: Budget,
@@ -203,7 +204,7 @@ impl Client {
                 "inference: no token budget",
             ));
         }
-        let mut request = self.request(prompt, images, T::json_schema());
+        let mut request = self.request(system, prompt, images, T::json_schema());
         // The answer is the whole output of the call: cap it by the token budget when the caller
         // set one, so a small budget cannot be overspent by a long structured answer.
         if let Some(tokens) = budget.tokens {
@@ -245,14 +246,20 @@ impl Client {
         })
     }
 
-    fn request(&self, prompt: &str, images: &[Vec<u8>], schema: Value) -> Request {
+    fn request(&self, system: &str, prompt: &str, images: &[Vec<u8>], schema: Value) -> Request {
         match self.backend {
-            Backend::Anthropic => self.anthropic_request(prompt, images, schema),
-            Backend::OpenAiCompatible => self.openai_request(prompt, images, schema),
+            Backend::Anthropic => self.anthropic_request(system, prompt, images, schema),
+            Backend::OpenAiCompatible => self.openai_request(system, prompt, images, schema),
         }
     }
 
-    fn anthropic_request(&self, prompt: &str, images: &[Vec<u8>], schema: Value) -> Request {
+    fn anthropic_request(
+        &self,
+        system: &str,
+        prompt: &str,
+        images: &[Vec<u8>],
+        schema: Value,
+    ) -> Request {
         let mut content = Vec::with_capacity(images.len() + 1);
         for jpeg in images {
             content.push(json!({
@@ -265,6 +272,21 @@ impl Client {
             }));
         }
         content.push(json!({ "type": "text", "text": prompt }));
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens.max(1),
+            "messages": [{ "role": "user", "content": content }],
+            "tools": [{
+                "name": ANSWER_TOOL,
+                "description": "Return the answer as structured data.",
+                "input_schema": schema,
+            }],
+            "tool_choice": { "type": "tool", "name": ANSWER_TOOL },
+        });
+        // Anthropic carries the system prompt as a top-level field, not a message.
+        if !system.is_empty() {
+            body["system"] = json!(system);
+        }
         Request {
             url: self.url.clone(),
             headers: vec![
@@ -272,21 +294,17 @@ impl Client {
                 ("x-api-key", self.api_key.clone().unwrap_or_default()),
                 ("anthropic-version", "2023-06-01".into()),
             ],
-            body: json!({
-                "model": self.model,
-                "max_tokens": self.max_tokens.max(1),
-                "messages": [{ "role": "user", "content": content }],
-                "tools": [{
-                    "name": ANSWER_TOOL,
-                    "description": "Return the answer as structured data.",
-                    "input_schema": schema,
-                }],
-                "tool_choice": { "type": "tool", "name": ANSWER_TOOL },
-            }),
+            body,
         }
     }
 
-    fn openai_request(&self, prompt: &str, images: &[Vec<u8>], schema: Value) -> Request {
+    fn openai_request(
+        &self,
+        system: &str,
+        prompt: &str,
+        images: &[Vec<u8>],
+        schema: Value,
+    ) -> Request {
         let mut content = Vec::with_capacity(images.len() + 1);
         for jpeg in images {
             content.push(json!({
@@ -299,13 +317,18 @@ impl Client {
         if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
             headers.push(("authorization", format!("Bearer {key}")));
         }
+        let mut messages = Vec::with_capacity(2);
+        if !system.is_empty() {
+            messages.push(json!({ "role": "system", "content": system }));
+        }
+        messages.push(json!({ "role": "user", "content": content }));
         Request {
             url: self.url.clone(),
             headers,
             body: json!({
                 "model": self.model,
                 "max_tokens": self.max_tokens.max(1),
-                "messages": [{ "role": "user", "content": content }],
+                "messages": messages,
                 "tools": [{
                     "type": "function",
                     "function": {
@@ -600,6 +623,7 @@ mod tests {
     fn anthropic_request_forces_the_answer_tool() {
         let client = Client::new(config(Backend::Anthropic)).expect("client");
         let request = client.request(
+            "",
             "describe this",
             &[vec![0xFF, 0xD8]],
             json!({ "type": "object" }),
@@ -630,7 +654,7 @@ mod tests {
     #[test]
     fn openai_request_forces_the_answer_function() {
         let client = Client::new(config(Backend::OpenAiCompatible)).expect("client");
-        let request = client.request("describe this", &[], json!({ "type": "object" }));
+        let request = client.request("", "describe this", &[], json!({ "type": "object" }));
         assert_eq!(request.url, "https://api.example.com/v1/chat/completions");
         assert_eq!(request.body["tools"][0]["type"], "function");
         assert_eq!(
@@ -836,7 +860,7 @@ mod tests {
         })
         .expect("client");
         let issue = client
-            .infer::<Answer>("q", &[], Budget::default(), &Cancel::default())
+            .infer::<Answer>("", "q", &[], Budget::default(), &Cancel::default())
             .expect_err("a redirect is not followed");
         assert!(issue.message.contains("HTTP 302"), "{issue}");
     }
@@ -849,7 +873,7 @@ mod tests {
             ..Budget::default()
         };
         let issue = client
-            .infer::<Answer>("q", &[], budget, &Cancel::default())
+            .infer::<Answer>("", "q", &[], budget, &Cancel::default())
             .expect_err("no budget");
         assert_eq!(issue.kind, IssueKind::OverBudget);
         assert!(issue.message.contains("no token budget"), "{issue}");
@@ -952,7 +976,7 @@ mod tests {
         })
         .expect("client");
         let issue = client
-            .infer::<Answer>("q", &[], Budget::default(), &Cancel::default())
+            .infer::<Answer>("", "q", &[], Budget::default(), &Cancel::default())
             .expect_err("nothing listens there");
         assert!(!issue.message.contains("sk-secret"), "{issue}");
         assert!(!issue.message.contains("key="), "{issue}");
