@@ -48,7 +48,7 @@ The context-supply v2 gate (spec §9, #324) adds three named arms. They are addi
 |---|---|---|---|
 | **B — screen-only** | `screen-only` | the current screen plus its metadata (app, title, URL/document); no earlier screens, recent activity or page text | the image baseline the gate is measured against |
 | **B⁺ — raw** | `raw` | today's full `ContextPacket`: screenshot, metadata, earlier frames and events | measures the cost of dropping the frames; not part of the gate |
-| **C — text** | `text` | the S3 pipeline: page text plus the fallback screen | the gate's candidate |
+| **C — text** | `text` | the S3 pipeline: the page text, with the current screen only when that text is below the floor (the §2.4.1② fallback) | the gate's candidate |
 | **A — text-only** | `text-only` | the same pipeline with every image dropped | diagnostic only: how much the text carries alone; not part of the gate |
 
 The gate itself is the S3 quality criterion:

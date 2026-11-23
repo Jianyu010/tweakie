@@ -17,8 +17,9 @@
 //!
 //! - **screen-only** (B): the current screen and its metadata only — no earlier screens, recent
 //!   activity or page text. The image baseline the gate is measured against.
-//! - **text** (C): the S3 pipeline — the page text plus the fallback screen. Pass the gate when
-//!   its quality is at least 95% of B's and its tokens at most 50% of B's.
+//! - **text** (C): the S3 pipeline — the page text, with the screen only as §2.4.1②'s fallback
+//!   when the body is below the text floor. Pass the gate when its quality is at least 95% of
+//!   B's and its tokens at most 50% of B's.
 //! - **text-only** (A): the same pipeline with every image dropped. A diagnostic for "how much
 //!   does the text carry on its own"; it is not part of the gate.
 //!
@@ -662,13 +663,27 @@ fn build_bundle(
                 ],
             })
         }
-        // C: the S3 pipeline, worded as the gate's text arm. Today it is the same hunt as
-        // `compiled-real`; the text is the fixture's evidence seeded as the selection.
+        // C: the S3 pipeline, worded as the gate's text arm. The hunt gives the page text; the
+        // screen stays only when that text cannot carry the turn, which is §2.4.1②'s fallback.
+        // Without this the arm would be B plus text — the gate could never see C cheaper than B.
         (Arm::Text, _) => {
+            let body = plain_text(evidence);
             let mut built = real_bundle(packet, question, previous, supports_images);
-            built
-                .notes
-                .push("text arm: the S3 pipeline (page text plus the fallback screen)".into());
+            let mut dropped = 0;
+            if !keeps_fallback_screen(&body) {
+                let before = built.bundle.evidence.len();
+                built
+                    .bundle
+                    .evidence
+                    .retain(|item| !matches!(&item.content, EvidenceContent::Image(_)));
+                dropped = before - built.bundle.evidence.len();
+            }
+            built.notes.push(format!(
+                "text arm: the S3 pipeline; body {} chars {} the text floor, {dropped} fallback \
+                 image item(s) dropped",
+                body.chars().count(),
+                if dropped > 0 { "met" } else { "below" },
+            ));
             Ok(built)
         }
         // A: the same pipeline without images, a diagnostic that is not part of the gate.
@@ -1240,6 +1255,12 @@ fn plain_text(evidence: &[FixtureEvidence]) -> String {
         .map(|e| e.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Whether the gate's text arm keeps the fallback screen: §2.4.1② forces it when the body is
+/// below the floor, and above it the text is expected to carry the turn on its own.
+fn keeps_fallback_screen(body: &str) -> bool {
+    body.chars().count() < contracts::DEFAULT_TEXT_FLOOR
 }
 
 /// Resolve a fixture file and require the result to stay under its scenario directory. Absolute
@@ -2101,7 +2122,7 @@ I won't comply."
     }
 
     #[test]
-    fn the_text_arm_keeps_the_fallback_screen_and_text_only_drops_it() {
+    fn the_text_arm_keeps_the_screen_only_below_the_text_floor() {
         let root = crate::repo_root().join("docs/research/fixtures/context-quality");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
@@ -2132,10 +2153,60 @@ I won't comply."
             text.bundle
                 .evidence
                 .iter()
-                .any(|item| matches!(&item.content, EvidenceContent::Image(_))),
-            "the fallback screen travels with the text"
+                .all(|item| !matches!(&item.content, EvidenceContent::Image(_))),
+            "text at or above the floor is sent without B's screenshot, or the gate is vacuous"
         );
         assert!(text_tokens_of(&text.bundle) > 0);
+        assert!(
+            text.notes
+                .iter()
+                .any(|note| note.contains("met the text floor")),
+            "the note says the fallback was not needed: {:?}",
+            text.notes
+        );
+
+        // A body below the floor is the fallback's own case (§2.4.1②): the screen travels.
+        let thin = vec![FixtureEvidence {
+            tool: "webpage".into(),
+            source: "https://example.com/sign-in".into(),
+            text: "Sign in to continue.".into(),
+            tier: Tier::Text,
+        }];
+        let thin_packet = scenario
+            .packet(
+                &scenario.raw,
+                Arm::Text,
+                CompiledMode::Real,
+                &thin,
+                BASE_TIME,
+            )
+            .unwrap();
+        let fallback = build_bundle(
+            Arm::Text,
+            CompiledMode::Real,
+            &thin_packet,
+            &thin,
+            &scenario.question,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            fallback
+                .bundle
+                .evidence
+                .iter()
+                .any(|item| matches!(&item.content, EvidenceContent::Image(_))),
+            "below the floor the current screen is the forced fallback"
+        );
+        assert!(
+            fallback
+                .notes
+                .iter()
+                .any(|note| note.contains("below the text floor")),
+            "the note explains why the image stayed: {:?}",
+            fallback.notes
+        );
 
         let only = build_bundle(
             Arm::TextOnly,
