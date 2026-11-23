@@ -27,9 +27,9 @@ pub const LOOK_BODY_CHARS: usize = 400;
 /// written to disk.
 pub const SCREENSHOT_TTL: Duration = Duration::from_secs(300);
 
-/// Assemble the payload. `clip` supplies the recorder's event ring; the text ring has no
-/// producer yet, so `spans` is empty until S5. `reader` and `image` are what the caller already
-/// gathered: the reader part from [`reader_part`], the image part from [`image_part`].
+/// Assemble the payload. `clip` supplies the recorder's event ring and text-span ring; `reader`
+/// and `image` are what the caller already gathered: the reader part from [`reader_part`], the
+/// image part from [`image_part`].
 pub fn assemble_payload(
     packet: &ContextPacket,
     clip: &AttentionClip,
@@ -52,7 +52,7 @@ pub fn assemble_payload(
         },
         recorder: RecorderPart {
             events: clip.events.clone(),
-            spans: Vec::new(),
+            spans: clip.spans.clone(),
             tail: tail.clone(),
         },
         reader,
@@ -210,7 +210,7 @@ mod tests {
     use contracts::{
         AttentionEvent, AttentionEventKind, AttentionTail, Budget, CaptureMethod, Confidence,
         EvidenceHandle, MediaLocation, MediaRef, Provenance, Redaction, RedactionStatus, TailKind,
-        Tier, Trust, TtlPolicy,
+        TargetKey, TextSpan, Tier, Trust, TtlPolicy,
     };
     use protocols::api::{Freshness as ProtocolFreshness, ReaderKind, ReaderLocator, ReaderReport};
 
@@ -273,6 +273,18 @@ mod tests {
                     window_title: Some("Example".into()),
                 },
             }],
+            spans: vec![TextSpan {
+                at: at(8),
+                target: TargetKey {
+                    app_id: Some("msedge".into()),
+                    host: Some("example.com".into()),
+                    document: None,
+                },
+                text: "the previous page".into(),
+                total_chars: 17,
+                anchor: BodyAnchor::Head,
+                hash: 3,
+            }],
             ..Default::default()
         };
         let payload = assemble_payload(&packet(), &clip, None, None);
@@ -293,9 +305,9 @@ mod tests {
         assert_eq!(payload.sensors.idle_ms, 1_500);
         assert_eq!(payload.sensors.capture_issues, ["accessibility off"]);
         assert_eq!(payload.recorder.events.len(), 1);
-        assert!(
-            payload.recorder.spans.is_empty(),
-            "the text ring lands in S5"
+        assert_eq!(
+            payload.recorder.spans, clip.spans,
+            "the clip's text-ring bodies reach the payload"
         );
         assert!(payload.recorder.tail.is_some());
         assert!(payload.tail.is_some(), "the previous turn's post tail");
