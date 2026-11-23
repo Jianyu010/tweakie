@@ -70,8 +70,9 @@ pub struct Digest {
     pub at: SystemTime,
     /// The interval's start: the previous look, or the schedule's start.
     pub since: SystemTime,
-    /// Every event in `(since, at]`, oldest first: an event at the previous look's instant was
-    /// already delivered with that digest.
+    /// Every event in `(since, at]`, oldest first, plus a switch exactly at `since`: the
+    /// previous digest ends there and could not start a segment for it, so it names this
+    /// interval's opening target. Other actions at that instant belong to the previous interval.
     pub events: Vec<AttentionEvent>,
     /// The body hash the interval ended with, when a body was read.
     pub body_hash: Option<u64>,
@@ -175,6 +176,21 @@ impl JudgeSchedule {
             .filter(|event| event.at > since && event.at <= now)
             .cloned()
             .collect();
+        // The digest carries a switch exactly at `since` in addition: the previous digest ends
+        // there and cannot render a zero-length segment, so this is where it names the opening
+        // target. The triggers above keep using `events`, so the boundary switch never counts as
+        // new activity; it has no click/scroll counts of its own to double count.
+        let digest_events: Vec<AttentionEvent> = signals
+            .events
+            .iter()
+            .filter(|event| {
+                event.at <= now
+                    && (event.at > since
+                        || (event.at == since
+                            && matches!(&event.kind, AttentionEventKind::FocusChanged { .. })))
+            })
+            .cloned()
+            .collect();
         // `None` is "no body to compare", not a hash value: a failed read must not look like a
         // change, and it keeps the last known hash as the baseline.
         let body_changed =
@@ -224,7 +240,7 @@ impl JudgeSchedule {
         Some(Digest {
             at: now,
             since,
-            events,
+            events: digest_events,
             body_hash: signals.body_hash,
             idle_return,
             reason,
@@ -726,7 +742,7 @@ mod tests {
             .due(
                 at(1_800),
                 LookSignals {
-                    events: &[boundary, later.clone(), future],
+                    events: &[boundary.clone(), later.clone(), future],
                     body_hash: Some(7),
                     ..Default::default()
                 },
@@ -734,8 +750,8 @@ mod tests {
             .expect("the next interval is due");
         assert_eq!(
             second.events,
-            vec![later],
-            "the boundary event belongs to the previous digest, the future one to the next"
+            vec![boundary, later],
+            "the boundary switch names this interval's opening; the future one is new"
         );
     }
 

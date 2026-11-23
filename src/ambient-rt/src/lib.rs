@@ -9,6 +9,7 @@ mod behavior_engine;
 mod budget;
 mod core;
 mod diff;
+mod digest;
 mod harness;
 mod hunt;
 mod judge_schedule;
