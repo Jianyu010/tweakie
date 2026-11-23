@@ -259,6 +259,14 @@ pub struct ReaderToolPort {
     context: ReaderContext,
     allow_high_cost: bool,
     chars: Option<usize>,
+    /// A read that already ran before the panel appeared (spec §3.0). The rung serves it as-is
+    /// instead of reading again: at submit the panel is frontmost, and a second read would be
+    /// refused by the foreground gate. `None` means the rung reads now (the ladder fallback).
+    preloaded: Option<Vec<Evidence>>,
+    /// The notes the pre-read collected (a failed identity read, a reader's failure). They are
+    /// reported with the rung's outcome whichever path it takes, so a walk of the ladder does
+    /// not turn a known failure into silence.
+    preloaded_issues: Vec<Issue>,
 }
 
 impl ReaderToolPort {
@@ -271,6 +279,8 @@ impl ReaderToolPort {
             context,
             allow_high_cost: false,
             chars: None,
+            preloaded: None,
+            preloaded_issues: Vec::new(),
         }
     }
 
@@ -279,6 +289,16 @@ impl ReaderToolPort {
     pub fn with_limits(mut self, allow_high_cost: bool, chars: Option<usize>) -> Self {
         self.allow_high_cost = allow_high_cost;
         self.chars = chars;
+        self
+    }
+
+    /// Serve a read that already ran instead of running the readers again (spec §3.0). `evidence`
+    /// is passed only when that read produced a body; an empty pre-read passes `None` so the rung
+    /// still walks the ladder and the URL/file readers can be tried. `issues` is reported either
+    /// way.
+    pub fn with_preloaded(mut self, evidence: Option<Vec<Evidence>>, issues: Vec<Issue>) -> Self {
+        self.preloaded = evidence;
+        self.preloaded_issues = issues;
         self
     }
 }
@@ -309,6 +329,25 @@ impl ToolRegistryPort for ReaderToolPort {
         if tool != READERS_TOOL {
             return Err(Issue::unsupported("probe.readers.invoke").into());
         }
+        // The ask's read already ran while the user was typing (spec §3.0): the rung reuses it
+        // instead of reading a second time, which the foreground gate would refuse once the
+        // panel is frontmost. It costs nothing new, so nothing is charged.
+        // The pre-read's notes are reported whichever path this invocation takes, downgraded like
+        // any optional reader note: a failed identity read must not fail the rung.
+        let cancelled = cancel.is_cancelled();
+        let mut notes: Vec<Issue> = self
+            .preloaded_issues
+            .iter()
+            .cloned()
+            .map(|issue| optional_note(issue, cancelled))
+            .collect();
+        if let Some(preloaded) = &self.preloaded {
+            return Ok(ToolOutcome {
+                evidence: preloaded.clone(),
+                issues: notes,
+                spent: Budget::default(),
+            });
+        }
         let captured = self.registry.capture(
             &self.context,
             budget,
@@ -336,13 +375,17 @@ impl ToolRegistryPort for ReaderToolPort {
         }
         // A reader that failed is one item's absence, not a failed step: its issue is reported as
         // a downgraded note, as it is when the readers run outside a hunt.
-        Ok(ToolOutcome {
-            evidence: captured.evidence,
-            issues: captured
+        // A pre-read that found nothing still has notes worth keeping; the ladder's own notes
+        // follow them.
+        notes.extend(
+            captured
                 .issues
                 .into_iter()
-                .map(|issue| optional_note(issue, capture_cancelled))
-                .collect(),
+                .map(|issue| optional_note(issue, capture_cancelled)),
+        );
+        Ok(ToolOutcome {
+            evidence: captured.evidence,
+            issues: notes,
             // What failed readers spent still counts against the hunt, as a failed step's own
             // spend does (`ToolFailure::spent`).
             spent: captured.spent,
@@ -694,6 +737,72 @@ mod tests {
             ReaderContext::default(),
         );
         assert!(empty.catalog().is_empty(), "no readers means no rung");
+    }
+
+    #[test]
+    fn a_preloaded_read_is_served_without_reading_again() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let first =
+            ReaderToolPort::new(Arc::new(registry(reader.clone())), ReaderContext::default());
+        let capture = first
+            .invoke(
+                READERS_TOOL,
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
+
+        let port =
+            ReaderToolPort::new(Arc::new(registry(reader.clone())), ReaderContext::default())
+                .with_preloaded(Some(capture.evidence.clone()), Vec::new());
+        let outcome = port
+            .invoke(
+                READERS_TOOL,
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            reader.calls.load(Ordering::SeqCst),
+            1,
+            "the ask's read runs once; submit reuses it instead of reading a second time"
+        );
+        assert_eq!(outcome.evidence, capture.evidence);
+        assert_eq!(outcome.spent, Budget::default());
+        assert!(outcome.issues.is_empty());
+    }
+
+    #[test]
+    fn a_preloaded_read_with_no_body_reports_its_notes_with_the_ladder() {
+        let reader = Arc::new(FakeReader::new("pdf_reader", Behavior::Ok));
+        let note = Issue::new(IssueKind::Failed, "the identity read failed");
+        let port =
+            ReaderToolPort::new(Arc::new(registry(reader.clone())), ReaderContext::default())
+                .with_preloaded(None, vec![note.clone()]);
+        let outcome = port
+            .invoke(
+                READERS_TOOL,
+                &serde_json::json!({}),
+                Budget::default(),
+                &Cancel::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            reader.calls.load(Ordering::SeqCst),
+            1,
+            "an empty pre-read leaves the ladder its chance"
+        );
+        assert!(
+            outcome
+                .issues
+                .iter()
+                .any(|issue| issue.message == note.message),
+            "the pre-read's note survives the ladder walk: {:?}",
+            outcome.issues
+        );
     }
 
     #[test]

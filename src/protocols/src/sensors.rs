@@ -127,6 +127,13 @@ pub fn capture_context_traced(
         }
     }
 
+    // The user's idle time is about the desktop, not the focused app's text: read it even when
+    // the app is excluded, so the payload always has the distance to the last input (#297 §2.1).
+    trace("idle_time");
+    packet.idle_ms = issues.take(driver.idle_time()).flatten().map_or(0, |idle| {
+        u64::try_from(idle.as_millis()).unwrap_or(u64::MAX)
+    });
+
     trace("cursor");
     let cursor = issues.take(driver.cursor());
     if let Some(c) = cursor
@@ -147,7 +154,12 @@ pub fn capture_context_traced(
             ..Default::default()
         };
         trace("screenshot");
-        packet.screenshot_jpeg = issues.take(driver.screenshot(&request)).map(|s| s.jpeg);
+        if let Some(screenshot) = issues.take(driver.screenshot(&request)) {
+            packet.screenshot_width = screenshot.width;
+            packet.screenshot_height = screenshot.height;
+            packet.screenshot_display = Some(screenshot.display.0);
+            packet.screenshot_jpeg = Some(screenshot.jpeg);
+        }
     }
 
     if driver.capture_policy_revision() != policy_revision {
@@ -411,7 +423,13 @@ mod tests {
         capture_context_traced(&driver, &mut |step| steps.push(step));
         assert_eq!(
             steps,
-            ["permissions", "focused_app", "cursor", "screenshot"]
+            [
+                "permissions",
+                "focused_app",
+                "idle_time",
+                "cursor",
+                "screenshot"
+            ]
         );
     }
 
@@ -646,6 +664,7 @@ mod tests {
                 "browser_url",
                 "selected_text",
                 "focused_app",
+                "idle_time",
                 "cursor",
                 "screenshot"
             ]
@@ -670,6 +689,7 @@ mod tests {
                 "focused_app",
                 "browser_url",
                 "focused_app",
+                "idle_time",
                 "cursor"
             ]
         );

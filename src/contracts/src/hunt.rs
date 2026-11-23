@@ -28,6 +28,13 @@ pub struct HuntRequest {
     /// §2.4.1②). Zero turns the floor off. The ask and the proactive look share the rule.
     #[serde(default = "text_floor_default")]
     pub text_floor: usize,
+    /// Keep the screen when a text tier answers first. A rung that finds a richer read normally
+    /// replaces the screenshot, but the ask path serves its pre-read as a text rung and still
+    /// sends the screen it was on, as it did before the pre-read existed. When true, the executor
+    /// gathers the screenshot rung after an early text answer, whatever body length it found;
+    /// a text-only target still gets no image.
+    #[serde(default)]
+    pub keep_screen: bool,
 }
 
 impl Default for HuntRequest {
@@ -38,6 +45,7 @@ impl Default for HuntRequest {
             target: TargetModel::default(),
             seed: Vec::new(),
             text_floor: DEFAULT_TEXT_FLOOR,
+            keep_screen: false,
         }
     }
 }
@@ -143,5 +151,6 @@ mod tests {
         });
         let explicit: HuntRequest = serde_json::from_value(value).unwrap();
         assert_eq!(explicit.text_floor, 0);
+        assert!(!explicit.keep_screen, "the screen is kept only when asked");
     }
 }

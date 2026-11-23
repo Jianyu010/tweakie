@@ -54,6 +54,7 @@ pub use registry::{
 pub use report::{
     ContentOrigin, Freshness, LocatorKind, MAX_INLINE_CONTENT_CHARS, PositionAlignment,
     READER_BLOCK_SCHEMA, ReaderField, ReaderKind, ReaderLocator, ReaderReport, STALE_NOTE,
+    anchor_label,
 };
 pub use video::{
     CAPTION_WINDOW_CHARS, CAPTION_WINDOW_CUES, CAPTION_WINDOW_SECONDS, FfmpegKeyframes,

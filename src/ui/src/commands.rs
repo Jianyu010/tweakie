@@ -116,6 +116,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
     *lock(&state.return_tail_cancel) = Some((run, tail_cancel.clone()));
     let hunt_cancel = Cancel::default();
     *lock(&state.hunt_cancel) = Some((run, hunt_cancel.clone()));
+    // The look's reader read (spec §3.0). Taking the slot stops its completion update from
+    // racing this ask's payload; the hunt joins it on its own worker instead of reading again,
+    // which the frontmost panel would refuse.
+    let reader_job = lock(&state.reader_job).take();
     let asked = question.trim().to_owned();
     let asked_for_error = asked.clone();
     let handle = app.clone();
@@ -139,7 +143,11 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // (#4, slice E).
         let cache = Arc::clone(&state.evidence_cache);
         let hunt = tauri::async_runtime::spawn_blocking(move || {
-            hunt(
+            // Join the read started before the panel appeared (spec §3.0); an empty pre-read
+            // leaves the ladder bound to the pre-UI context.
+            let rung = reader_job.and_then(crate::reader_job::reader_port);
+            let readers = rung.as_ref().map(crate::reader_job::ReaderRung::port);
+            let outcome = hunt(
                 HuntInput {
                     packet: &hunting,
                     clip,
@@ -152,10 +160,13 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     // The `proactive.text-floor` rule; the UI does not load the rule table yet,
                     // so the rule's default applies until S6-1 wires it.
                     text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                    readers,
                 },
                 cache,
                 hunt_cancel,
-            )
+            );
+            // The rung comes back so the payload takes only its notes, and only if it ran.
+            (outcome, rung)
         });
         // The grace and the tail block; keep them off the async workers.
         let tail = if recording {
@@ -215,17 +226,35 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         }
         // Build the fallback only for a run that still owns its slot: an abandoned run's bundle
         // is never sent, so it must not spend the cache's room or copy its images (#4).
-        let outcome = match hunted {
-            Ok(outcome) => outcome,
+        let (outcome, rung) = match hunted {
+            Ok(pair) => pair,
             // A panicked or cancelled hunt must not cost the ask its context: send the capture
             // unfiltered and say why (#4).
-            Err(e) => fallback(
-                &packet,
-                Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
-                state.evidence_cache.as_ref(),
-                cache_session,
+            Err(e) => (
+                fallback(
+                    &packet,
+                    Issue::new(IssueKind::Failed, format!("the hunt did not finish: {e}")),
+                    state.evidence_cache.as_ref(),
+                    cache_session,
+                ),
+                None,
             ),
         };
+        // The payload's reader part follows what the rung actually read: the pre-read served
+        // as-is, or the ladder fallback when it found nothing (spec §3.0). Only a rung that ran
+        // updates it, and only with its own notes: a follow-up ask has no look, so it keeps the
+        // reader part and must not take the hunt's unrelated diagnostics as capture problems (F8).
+        {
+            let mut session = lock(&state.session);
+            if session.run_id() == run
+                && let Some(payload) = session.payload_mut()
+                && let Some(issues) = rung
+                    .as_ref()
+                    .and_then(crate::reader_job::ReaderRung::reported)
+            {
+                crate::reader_job::apply_bundle(payload, &outcome.bundle.evidence, &issues);
+            }
+        }
         let notes: Vec<String> = outcome
             .issues
             .iter()

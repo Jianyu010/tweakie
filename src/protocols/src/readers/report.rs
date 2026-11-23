@@ -296,6 +296,10 @@ pub struct ReaderReport {
     content_total_chars: usize,
     content_included_chars: usize,
     content_truncated: bool,
+    /// The anchor the last `slice_body` actually used, recorded so the rendered block can carry
+    /// it to the payload assembler (spec §2.3). `None` when the report was never sliced: the
+    /// body then starts at the head by definition.
+    body_anchor: Option<BodyAnchor>,
     confidence: Confidence,
     issues: Vec<Issue>,
     redaction: RedactionStatus,
@@ -319,6 +323,7 @@ impl ReaderReport {
             content_total_chars: 0,
             content_included_chars: 0,
             content_truncated: false,
+            body_anchor: None,
             confidence: Confidence::High,
             issues: Vec::new(),
             redaction: RedactionStatus::None,
@@ -527,6 +532,7 @@ impl ReaderReport {
         self.content = text.clone();
         self.content_included_chars = text.chars().count();
         self.content_truncated |= start > 0 || end < len;
+        self.body_anchor = Some(used);
         (text, used)
     }
 
@@ -765,6 +771,11 @@ impl ReaderReport {
             self.content_included_chars
         );
         let _ = writeln!(out, "content.truncated: {}", self.content_truncated);
+        // The anchor the slice used, not the one it asked for: a payload assembler that only
+        // sees this block must be able to report where the body starts (spec §2.4).
+        if let Some(anchor) = self.body_anchor {
+            let _ = writeln!(out, "content.anchor: {}", anchor_label(anchor));
+        }
         for (index, issue) in self.resolved_issues().iter().enumerate() {
             let _ = writeln!(
                 out,
@@ -920,6 +931,19 @@ fn bound_content(text: &str, cap: usize) -> ContentWindow {
     }
 }
 
+/// The one-line encoding of a body anchor in the reader block. The payload assembler parses it
+/// back into the same enum; keep the two in step (`probe::payload::parse_anchor`).
+pub fn anchor_label(anchor: BodyAnchor) -> String {
+    match anchor {
+        BodyAnchor::Selection => "selection".into(),
+        BodyAnchor::Viewport { scroll_pct } => format!("viewport:{scroll_pct}"),
+        BodyAnchor::Page { page } => format!("page:{page}"),
+        BodyAnchor::Line { line } => format!("line:{line}"),
+        BodyAnchor::Timecode { anchor_s } => format!("timecode:{anchor_s}"),
+        BodyAnchor::Head => "head".into(),
+    }
+}
+
 fn write_fields(out: &mut String, prefix: &str, fields: &[ReaderField]) {
     if fields.is_empty() {
         let _ = writeln!(out, "{prefix}: unknown");
@@ -1013,6 +1037,23 @@ mod tests {
         let (_, rendered) = text.split_once("---\n").unwrap();
         assert_eq!(report.content(), rendered);
         assert_eq!(report.content(), "page three text");
+    }
+
+    #[test]
+    fn the_rendered_block_names_the_anchor_the_slice_used() {
+        let mut report = ReaderReport::new(
+            ReaderKind::WebPage,
+            ReaderLocator::url("https://example.com/"),
+        )
+        .position("viewport_scroll_pct", "0.4")
+        .content_window("first second third fourth", 16 * 1024);
+        let (_, used) = report.slice_body(BodyAnchor::Viewport { scroll_pct: 0.4 }, 100);
+        assert_eq!(used, BodyAnchor::Viewport { scroll_pct: 0.4 });
+        let text = report.render();
+        assert!(
+            text.contains("content.anchor: viewport:0.4"),
+            "the payload assembler reads the used anchor from the block: {text}"
+        );
     }
 
     #[test]

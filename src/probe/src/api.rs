@@ -19,6 +19,10 @@ pub use crate::connector::{
     MAX_VIDEO_DURATION_SECS, mint_observation_id,
 };
 pub use crate::context_extractor::{Extraction, extract as extract_context};
+pub use crate::payload::{
+    DIALOGUE_BODY_CHARS, LOOK_BODY_CHARS, SCREENSHOT_TTL, assemble_payload, dialogue_image_reason,
+    first_body, image_part, reader_part,
+};
 pub use crate::ports::{
     CapturePolicy, EvidenceCachePort, MediaPort, MediaPriority, MediaPutPolicy, MediaRead,
     ModelPort, Ports, RecorderPort, ToolFailure, ToolOutcome, ToolRegistryPort,
@@ -51,6 +55,7 @@ impl Hunter {
             target,
             seed,
             text_floor,
+            keep_screen,
             ..
         } = request;
         let catalog = self.ports.tools.catalog();
@@ -62,6 +67,7 @@ impl Hunter {
             budget,
             &cancel,
             text_floor,
+            keep_screen,
         );
         // The seed is not a rung: it is what the Runtime already had, ranked and fitted with the
         // hunted evidence under the same budget (#4, slice D). The hunted items come first: the

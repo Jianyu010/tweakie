@@ -19,6 +19,9 @@
 //!   is budgeted like any other; confidence is deliberately not consulted. A ladder with no
 //!   reader rung has only the UI tree as text, so that text is what the floor measures: a thin
 //!   tree gets the pixels too, while a text-rich tree needs no image.
+//! - **The ask keeps its screen**: with `keep_screen`, the screenshot rung is forced after an
+//!   early text answer whatever the body length: the ask's pre-read adds text beside the screen
+//!   rather than replacing it.
 //! - **Over budget**: stop, and every rung that was not tried gets an [`IssueKind::OverBudget`]
 //!   note, so "not done" is explainable. An image whose real price is above what is left is not
 //!   kept, and the walk goes on: the assembler cannot truncate an image.
@@ -93,7 +96,8 @@ enum Stop {
 ///
 /// `text_floor` is the hunt's `proactive.text-floor` (spec §2.4.1②): a reader body shorter than
 /// this forces the screenshot rung after an early answer, whatever confidence answered. Zero
-/// turns the floor off.
+/// turns the floor off. `keep_screen` forces that rung after an early text answer regardless of
+/// the body, for a caller whose request always carries the screen.
 pub(crate) fn run(
     plan: &HuntPlan,
     tools: &dyn ToolRegistryPort,
@@ -101,6 +105,7 @@ pub(crate) fn run(
     budget: Budget,
     cancel: &Cancel,
     text_floor: usize,
+    keep_screen: bool,
 ) -> Execution {
     let mut execution = Execution::default();
     // A duration too large to add is no practical deadline, never a panic on the ask path.
@@ -355,6 +360,7 @@ pub(crate) fn run(
             tools,
             target,
             text_floor,
+            keep_screen,
             index,
             &mut left_tokens,
             &mut left_cost,
@@ -461,7 +467,8 @@ pub(crate) fn run(
 }
 
 /// Force the screenshot rung when the early answer's reader body is below `text_floor` (spec
-/// §2.4.1②). Returns the index of the rung it ran, or `None` when the floor does not apply.
+/// §2.4.1②), or unconditionally when `keep_screen` says the request carries the screen. Returns
+/// the index of the rung it ran, or `None` when neither applies.
 ///
 /// Confidence is deliberately not consulted: a login wall can answer at the UI tree tier with a
 /// medium-confidence tree and an empty page body, and that is exactly the case this exists for.
@@ -475,6 +482,7 @@ fn force_screenshot(
     tools: &dyn ToolRegistryPort,
     target: TargetModel,
     text_floor: usize,
+    keep_screen: bool,
     answered_at: usize,
     left_tokens: &mut Option<u64>,
     left_cost: &mut Option<u64>,
@@ -483,12 +491,12 @@ fn force_screenshot(
     cancel: &Cancel,
     execution: &mut Execution,
 ) -> Option<usize> {
-    if text_floor == 0 || !target.supports_images || cancel.is_cancelled() {
+    if (text_floor == 0 && !keep_screen) || !target.supports_images || cancel.is_cancelled() {
         return None;
     }
     let reader = plan.steps.iter().any(|step| step.tier == Tier::Text);
     let body = best_body(&execution.evidence, reader);
-    if body >= text_floor {
+    if body >= text_floor && !keep_screen {
         return None;
     }
     let index = plan
@@ -522,10 +530,17 @@ fn force_screenshot(
         ));
         return None;
     }
-    execution.note(format!(
-        "the body is {body} chars, below the floor of {text_floor}; forcing the {} tier",
-        tier_label(Tier::Screenshot)
-    ));
+    if keep_screen {
+        execution.note(format!(
+            "the request keeps the screen; forcing the {} tier",
+            tier_label(Tier::Screenshot)
+        ));
+    } else {
+        execution.note(format!(
+            "the body is {body} chars, below the floor of {text_floor}; forcing the {} tier",
+            tier_label(Tier::Screenshot)
+        ));
+    }
     match tools.invoke(
         &step.tool,
         &step.args,
@@ -798,7 +813,15 @@ mod tests {
         cancel: &Cancel,
     ) -> Execution {
         // The floor has its own tests below; the ladder tests keep it off.
-        run(plan, registry, TargetModel::default(), budget, cancel, 0)
+        run(
+            plan,
+            registry,
+            TargetModel::default(),
+            budget,
+            cancel,
+            0,
+            false,
+        )
     }
 
     #[test]
@@ -878,6 +901,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             0,
+            false,
         );
         assert_eq!(execution.evidence.len(), 2, "every reader's item is kept");
         assert!(
@@ -912,6 +936,7 @@ mod tests {
             budget,
             &Cancel::default(),
             0,
+            false,
         );
         assert!(execution.evidence.is_empty());
         assert!(
@@ -957,6 +982,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             0,
+            false,
         );
         assert_eq!(execution.evidence.len(), 2);
         assert!(
@@ -986,6 +1012,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             0,
+            false,
         );
         assert_eq!(execution.evidence.len(), 2, "the low items are kept too");
         assert!(
@@ -1030,6 +1057,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             0,
+            false,
         );
         assert!(
             execution
@@ -1077,6 +1105,7 @@ mod tests {
             },
             &Cancel::default(),
             0,
+            false,
         );
         assert!(
             execution
@@ -1113,6 +1142,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             0,
+            false,
         );
         let notes = execution
             .trace
@@ -1141,6 +1171,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             0,
+            false,
         );
         assert!(
             execution
@@ -1180,6 +1211,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             0,
+            false,
         );
         assert!(
             execution.trace.iter().any(|event| event
@@ -1210,6 +1242,7 @@ mod tests {
             },
             &Cancel::default(),
             0,
+            false,
         );
         let messages: Vec<&str> = execution
             .trace
@@ -1996,6 +2029,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             200,
+            false,
         );
         assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
         assert!(has_image(&execution), "{:?}", execution.evidence);
@@ -2044,6 +2078,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             200,
+            false,
         );
         assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
         assert!(
@@ -2072,6 +2107,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             200,
+            false,
         );
         assert_eq!(registry.calls(), ["readers"]);
         assert!(!has_image(&execution));
@@ -2099,6 +2135,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             200,
+            false,
         );
         assert_eq!(registry.calls(), ["readers", "ui_tree", "screenshot"]);
         assert!(has_image(&execution), "{:?}", execution.evidence);
@@ -2129,6 +2166,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             200,
+            false,
         );
         assert_eq!(registry.calls(), ["ui_tree", "screenshot"]);
         assert!(has_image(&execution), "{:?}", execution.evidence);
@@ -2153,6 +2191,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             200,
+            false,
         );
         assert_eq!(registry.calls(), ["ui_tree"]);
         assert!(!has_image(&execution));
@@ -2178,6 +2217,7 @@ mod tests {
             Budget::default(),
             &Cancel::default(),
             200,
+            false,
         );
         assert_eq!(registry.calls(), ["readers", "screenshot"]);
         assert!(has_image(&execution));
@@ -2210,6 +2250,7 @@ mod tests {
             budget,
             &Cancel::default(),
             200,
+            false,
         );
         assert_eq!(registry.calls(), ["readers", "ui_tree"]);
         assert!(

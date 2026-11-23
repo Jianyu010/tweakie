@@ -44,6 +44,10 @@ pub struct HuntInput<'a> {
     /// look share it: a caller that has loaded the rule table passes its value, and until the UI
     /// does (S6-1) callers pass [`contracts::DEFAULT_TEXT_FLOOR`], the rule's own default.
     pub text_floor: usize,
+    /// The reader rung (spec §3.0): the ask's pre-read, served as-is, or the ladder fallback
+    /// bound to the context sampled before the UI appeared. `None` leaves the catalog with the
+    /// screen only.
+    pub readers: Option<Arc<dyn ToolRegistryPort>>,
 }
 
 /// Runs the lane's hunt and returns the assembled bundle plus its issues and trace. Every full
@@ -66,6 +70,7 @@ pub fn hunt(
         cache_session,
         previous,
         text_floor,
+        readers,
     } = input;
     let target = lane.target(supports_images);
     let mut budget = lane.budget();
@@ -77,8 +82,13 @@ pub fn hunt(
             .tokens
             .map(|tokens| tokens.saturating_sub(target.image_tokens));
     }
+    // The ask path serves its pre-read as a text rung and still sends the screen it was on: the
+    // pre-read adds text beside the screen rather than replacing it (S3-5a). A follow-up with no
+    // pre-read keeps the ladder's usual replacement rule.
+    let keep_screen = readers.is_some();
     let tools = Arc::new(PacketTools {
         screen: v0_screen(packet),
+        readers,
     });
     // The diff mints its item's handle after the hunt, so it needs its own reference to the
     // same cache the Hunter stores into.
@@ -98,6 +108,7 @@ pub fn hunt(
             target,
             seed: v0_seed(packet),
             text_floor,
+            keep_screen,
         },
         budget,
         cancel,
@@ -165,15 +176,17 @@ pub fn fallback(
     }
 }
 
-/// The read-only tools over the captured packet. Only the screen exists today; the catalog
-/// therefore offers just the screenshot rung.
+/// The read-only tools over the captured packet: the screen, and the reader rung when the ask
+/// brought one (the pre-read or its ladder fallback).
 struct PacketTools {
     screen: Option<Evidence>,
+    readers: Option<Arc<dyn ToolRegistryPort>>,
 }
 
 impl ToolRegistryPort for PacketTools {
     fn catalog(&self) -> Vec<ToolManifest> {
-        self.screen
+        let mut catalog: Vec<ToolManifest> = self
+            .screen
             .is_some()
             .then(|| ToolManifest {
                 name: "screenshot".into(),
@@ -185,20 +198,27 @@ impl ToolRegistryPort for PacketTools {
                 side_effect: SideEffect::ReadsUserState,
             })
             .into_iter()
-            .collect()
+            .collect();
+        if let Some(readers) = &self.readers {
+            catalog.extend(readers.catalog());
+        }
+        catalog
     }
 
     fn invoke(
         &self,
         tool: &str,
-        _: &serde_json::Value,
-        _: Budget,
-        _: &Cancel,
+        args: &serde_json::Value,
+        budget: Budget,
+        cancel: &Cancel,
     ) -> Result<ToolOutcome, ToolFailure> {
         match (&self.screen, tool) {
             // Already in memory: no OS call, nothing to spend, nothing to cancel.
             (Some(screen), "screenshot") => Ok(ToolOutcome::one(screen.clone())),
-            _ => Err(Issue::unsupported("runtime.tools.invoke").into()),
+            _ => match &self.readers {
+                Some(readers) => readers.invoke(tool, args, budget, cancel),
+                None => Err(Issue::unsupported("runtime.tools.invoke").into()),
+            },
         }
     }
 }
@@ -326,6 +346,7 @@ mod tests {
                 cache_session,
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                readers: None,
             },
             cache,
             Cancel::default(),
@@ -358,6 +379,139 @@ mod tests {
                 .iter()
                 .any(|event| event.source == "hunter.executor"),
             "the executors trail reaches the outcome"
+        );
+    }
+
+    /// A reader rung that serves one pre-read item and counts its calls.
+    struct ReaderTools {
+        item: Evidence,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ToolRegistryPort for ReaderTools {
+        fn catalog(&self) -> Vec<ToolManifest> {
+            vec![ToolManifest {
+                name: "readers".into(),
+                description: "the reader rung".into(),
+                input_schema: serde_json::json!({"type": "object", "properties": {}}),
+                tier: Tier::Text,
+                side_effect: SideEffect::ReadsUserState,
+            }]
+        }
+
+        fn invoke(
+            &self,
+            _: &str,
+            _: &serde_json::Value,
+            _: Budget,
+            _: &Cancel,
+        ) -> Result<ToolOutcome, ToolFailure> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolOutcome::one(self.item.clone()))
+        }
+    }
+
+    /// The pre-read's rung for a long body, with the ask's image target. A body above the text
+    /// floor must not cost the ask the screen it was on (F10).
+    fn hunt_with_body(packet: &ContextPacket, supports_images: bool) -> HuntOutcome {
+        let mut item = v0_seed(packet).into_iter().next().expect("a seed item");
+        item.content = EvidenceContent::Text("the page body says what the page said. ".repeat(40));
+        let cache = Arc::new(media_manager::api::EvidenceCache::new());
+        let cache_session = cache.session();
+        hunt(
+            HuntInput {
+                packet,
+                clip: Arc::new(AttentionClip::default()),
+                question: "What does this show?",
+                lane: Lane::Quick,
+                supports_images,
+                recording: false,
+                cache_session,
+                previous: None,
+                text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                readers: Some(Arc::new(ReaderTools {
+                    item,
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                })),
+            },
+            cache,
+            Cancel::default(),
+        )
+    }
+
+    #[test]
+    fn a_long_pre_read_keeps_the_asks_screen() {
+        let out = hunt_with_body(&packet(), true);
+        let images: Vec<_> = out
+            .bundle
+            .evidence
+            .iter()
+            .filter(|item| matches!(item.content, EvidenceContent::Image(_)))
+            .collect();
+        assert_eq!(images.len(), 1, "the screen is still gathered once");
+        assert_eq!(
+            images[0].provenance.source.as_deref(),
+            Some("Current screen"),
+            "the pre-read adds text beside the screen, it does not replace it"
+        );
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("the request keeps the screen")),
+            "{:?}",
+            out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_long_pre_read_adds_no_image_for_a_text_only_model() {
+        let out = hunt_with_body(&packet(), false);
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .all(|item| !matches!(item.content, EvidenceContent::Image(_))),
+            "keep_screen never overrides the target's image support"
+        );
+    }
+
+    #[test]
+    fn a_reader_rung_joins_the_catalog_and_is_asked_once() {
+        let packet = packet();
+        let item = v0_seed(&packet).into_iter().next().expect("a seed item");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache = Arc::new(media_manager::api::EvidenceCache::new());
+        let cache_session = cache.session();
+        let out = hunt(
+            HuntInput {
+                packet: &packet,
+                clip: Arc::new(AttentionClip::default()),
+                question: "What is this?",
+                lane: Lane::Quick,
+                supports_images: false,
+                recording: false,
+                cache_session,
+                previous: None,
+                text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                readers: Some(Arc::new(ReaderTools {
+                    item,
+                    calls: Arc::clone(&calls),
+                })),
+            },
+            cache,
+            Cancel::default(),
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the composite rung runs once, not once per reader"
+        );
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("readers")),
+            "the plan names the reader rung: {:?}",
+            out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
         );
     }
 
@@ -443,6 +597,7 @@ mod tests {
                 cache_session,
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                readers: None,
             },
             cache.clone(),
             Cancel::default(),
@@ -481,6 +636,7 @@ mod tests {
                 cache_session: stale,
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                readers: None,
             },
             cache.clone(),
             Cancel::default(),
@@ -510,6 +666,7 @@ mod tests {
                 cache_session,
                 previous: None,
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                readers: None,
             },
             cache.clone(),
             Cancel::default(),
@@ -562,6 +719,7 @@ mod tests {
                 cache_session,
                 previous: Some(baseline),
                 text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                readers: None,
             },
             cache,
             Cancel::default(),
@@ -685,6 +843,7 @@ mod tests {
     fn an_unknown_tool_is_an_unsupported_note() {
         let tools = PacketTools {
             screen: v0_screen(&packet()),
+            readers: None,
         };
         let failure = tools
             .invoke(
