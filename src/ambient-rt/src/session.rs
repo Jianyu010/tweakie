@@ -85,6 +85,9 @@ pub struct PanelState {
     /// Whether the configured provider can receive the captured screenshot. Display only: the
     /// page uses it to avoid claiming an attachment a text-only model never gets.
     pub vision: bool,
+    /// Whether the look's reader is still working, so the panel can say `reading…` instead of
+    /// an empty body. Display only; the app fills it, since the reader job is not the session's.
+    pub reading: bool,
     /// The most recent charged call and this hour's totals, when the ledger has any. Display
     /// only: the page shows what one real call cost.
     pub usage: Option<UsageSummary>,
@@ -482,8 +485,10 @@ impl Session {
             error: self.error.clone(),
             busy: self.busy,
             read_only: self.read_only,
-            // The session does not own provider configuration; `App::panel_snapshot` fills this.
+            // The session does not own provider configuration or the reader job;
+            // `App::panel_snapshot` fills both.
             vision: false,
+            reading: false,
             usage: {
                 let totals = self.ledger.hour_totals(SystemTime::now());
                 let last = self.ledger.recent().iter().rev().find(|record| {

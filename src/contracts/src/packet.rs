@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use common::{one_line, rfc3339_utc};
 use serde::{Deserialize, Serialize};
 
-use crate::payload::ContextPayload;
+use crate::payload::{ContextPayload, Freshness, ReaderPart, RecorderPart};
 use crate::{AttentionEvent, AttentionEventKind, AttentionTail};
 
 /// Everything Tweakie knows about "what the user is looking at" at the moment they asked.
@@ -91,6 +91,98 @@ pub struct ContextSummary {
     pub after_asking: bool,
     pub previous_tail: bool,
     pub issues: Vec<String>,
+    /// The reader's part of the payload, when a body was read. `None` before the pre-read
+    /// arrives, when no readers applied, or when the read found no body.
+    pub reader: Option<ReaderSummary>,
+    /// The recorder's part: the attention events and text-ring entries this look carries.
+    pub recorder: RecorderSummary,
+}
+
+/// The reader's part of the panel's status line, sanitized for display. Counts and the reader's
+/// own position keys only: the body text never enters the panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderSummary {
+    /// The reader's manifest name (`webpage_reader`, `pdf_reader`, `screen_text_reader`, …).
+    pub tool: String,
+    /// The locator's value: a path, a URL or a display name, reduced to one sanitized line.
+    pub locator: Option<String>,
+    /// The reader's position keys (`page`, `viewport_scroll_pct`, `line`, …).
+    pub position: Vec<(String, String)>,
+    /// Attention anchors; today only `selection`.
+    pub attention: Vec<(String, String)>,
+    pub freshness: Freshness,
+    /// Characters in the body the payload carries.
+    pub body_chars: usize,
+    /// Total characters in the source document.
+    pub total_chars: usize,
+    pub truncated: bool,
+}
+
+/// The recorder's part of the panel's status line: how much happened and what kind, plus the
+/// text ring's depth. Content stays out; these are counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecorderSummary {
+    pub events: usize,
+    pub focus: usize,
+    pub clicks: usize,
+    pub scrolls: usize,
+    /// Seconds from the first to the last event in the interval; zero for fewer than two.
+    pub seconds: u64,
+    /// Text-ring entries carried alongside the events.
+    pub spans: usize,
+}
+
+impl ReaderSummary {
+    /// The reader part as display data, or `None` when it has no tool name to show.
+    fn from_part(part: &ReaderPart) -> Option<Self> {
+        let tool = one_line_field(&part.tool)?;
+        Some(Self {
+            tool,
+            locator: one_line_field(&part.locator.1),
+            position: pairs(&part.position),
+            attention: pairs(&part.attention),
+            freshness: part.freshness,
+            body_chars: part.body.chars().count(),
+            total_chars: part.total_chars,
+            truncated: part.truncated,
+        })
+    }
+}
+
+impl RecorderSummary {
+    fn from_part(part: &RecorderPart) -> Self {
+        let mut summary = Self {
+            events: part.events.len(),
+            spans: part.spans.len(),
+            ..Self::default()
+        };
+        for event in &part.events {
+            match event.kind {
+                AttentionEventKind::FocusChanged { .. } => summary.focus += 1,
+                AttentionEventKind::Click { .. } => summary.clicks += 1,
+                AttentionEventKind::Scroll { .. } => summary.scrolls += 1,
+                _ => {}
+            }
+        }
+        if let (Some(first), Some(last)) = (part.events.first(), part.events.last()) {
+            summary.seconds = last
+                .at
+                .duration_since(first.at)
+                .unwrap_or_default()
+                .as_secs();
+        }
+        summary
+    }
+}
+
+/// Sanitized `(key, value)` pairs; a pair with an unprintable key or value is dropped.
+fn pairs(entries: &[(String, String)]) -> Vec<(String, String)> {
+    entries
+        .iter()
+        .filter_map(|(key, value)| Some((one_line_field(key)?, one_line_field(value)?)))
+        .collect()
 }
 
 impl ContextPacket {
@@ -131,6 +223,10 @@ impl ContextPacket {
                 .iter()
                 .filter_map(|issue| one_line_field(issue))
                 .collect(),
+            // The packet never carries a reader body or the attention ring; those are the
+            // payload's (spec §3.1).
+            reader: None,
+            recorder: RecorderSummary::default(),
         }
     }
 
@@ -182,6 +278,8 @@ impl ContextPacket {
                 .iter()
                 .filter_map(|issue| one_line_field(issue))
                 .collect(),
+            reader: payload.reader.as_ref().and_then(ReaderSummary::from_part),
+            recorder: RecorderSummary::from_part(&payload.recorder),
         }
     }
 
@@ -578,6 +676,87 @@ mod tests {
         let summary = ContextPacket::from_payload(&ContextPayload::default(), &packet);
         assert!(summary.screenshot);
         assert!(summary.previous_tail);
+        assert!(summary.reader.is_none());
+        assert_eq!(summary.recorder, RecorderSummary::default());
+    }
+
+    #[test]
+    fn the_payload_summary_counts_the_three_sources() {
+        let event = |at: u64, kind: AttentionEventKind| AttentionEvent {
+            at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(at),
+            kind,
+        };
+        let payload = ContextPayload {
+            reader: Some(ReaderPart {
+                tool: "webpage_reader".into(),
+                locator: ("url".into(), "https://example.com/watch\nforged".into()),
+                position: vec![("page".into(), "4".into()), ("bad\nkey".into(), "x".into())],
+                attention: vec![("selection".into(), "yes".into())],
+                freshness: Freshness::Live,
+                body: "héllo".into(),
+                total_chars: 3_200,
+                truncated: true,
+                anchor: crate::BodyAnchor::Head,
+            }),
+            recorder: RecorderPart {
+                events: vec![
+                    event(
+                        0,
+                        AttentionEventKind::FocusChanged {
+                            display: None,
+                            display_since: None,
+                            app: Some("Safari".into()),
+                            window_title: Some("Paper".into()),
+                        },
+                    ),
+                    event(
+                        60,
+                        AttentionEventKind::Click {
+                            display: 1,
+                            x: 0.0,
+                            y: 0.0,
+                            element: None,
+                        },
+                    ),
+                    event(118, AttentionEventKind::Scroll { display: 1 }),
+                ],
+                spans: vec![crate::TextSpan {
+                    at: SystemTime::UNIX_EPOCH,
+                    target: crate::TargetKey::default(),
+                    text: String::new(),
+                    total_chars: 0,
+                    anchor: crate::BodyAnchor::Head,
+                    hash: 0,
+                }],
+                tail: None,
+            },
+            ..ContextPayload::default()
+        };
+
+        let summary = ContextPacket::from_payload(&payload, &ContextPacket::default());
+        let reader = summary.reader.expect("the reader part is displayed");
+        assert_eq!(reader.tool, "webpage_reader");
+        assert_eq!(
+            reader.locator.as_deref(),
+            Some("https://example.com/watch forged"),
+            "a locator cannot forge a second row"
+        );
+        assert_eq!(
+            reader.position,
+            vec![("page".into(), "4".into()), ("bad key".into(), "x".into())],
+            "each key and value is reduced to one line"
+        );
+        assert_eq!(reader.attention, vec![("selection".into(), "yes".into())]);
+        assert_eq!(reader.freshness, Freshness::Live);
+        assert_eq!(reader.body_chars, 5);
+        assert_eq!(reader.total_chars, 3_200);
+        assert!(reader.truncated);
+        assert_eq!(summary.recorder.events, 3);
+        assert_eq!(summary.recorder.focus, 1);
+        assert_eq!(summary.recorder.clicks, 1);
+        assert_eq!(summary.recorder.scrolls, 1);
+        assert_eq!(summary.recorder.seconds, 118);
+        assert_eq!(summary.recorder.spans, 1);
     }
 
     #[test]

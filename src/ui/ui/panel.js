@@ -8,16 +8,22 @@ const { invoke } = TAURI.core;
 const { listen } = TAURI.event;
 
 /**
+ * @typedef {{ tool: string, locator: string | null, position: [string, string][],
+ *   attention: [string, string][], freshness: string, bodyChars: number,
+ *   totalChars: number, truncated: boolean }} ReaderSummary
+ * @typedef {{ events: number, focus: number, clicks: number, scrolls: number,
+ *   seconds: number, spans: number }} RecorderSummary
  * @typedef {{ app: string | null, title: string | null, document: string | null,
  *   host: string | null, selectedChars: number | null, screenshot: boolean,
  *   recentActivity: boolean, earlierScreens: number, afterAsking: boolean,
- *   previousTail: boolean, issues: string[] }} ContextSummary
+ *   previousTail: boolean, issues: string[], reader: ReaderSummary | null,
+ *   recorder: RecorderSummary }} ContextSummary
  * @typedef {{ question: string, answer: string }} Turn
  * @typedef {{ inputTokens: number | null, outputTokens: number | null, hourCalls: number,
  *   hourTokens: number }} Usage
  * @typedef {{ context: ContextSummary, notes: string[], turns: Turn[], pending: string | null,
  *   answer: string, status: string | null, error: string | null, busy: boolean,
- *   readOnly: boolean, vision: boolean, usage: Usage | null }} PanelState
+ *   readOnly: boolean, vision: boolean, reading: boolean, usage: Usage | null }} PanelState
  * @typedef {{ id: string, title: string, turns: number, updatedAt: number | null }} HistoryItem
  */
 
@@ -149,29 +155,43 @@ function updateOpening(/** @type {ContextSummary} */ c) {
   $("opening-hint").textContent = hint;
 }
 
+/** `3200` -> `3.2k`; counts stay short enough for the one line. */
+function compact(/** @type {number} */ n) {
+  if (n < 1_000) return String(n);
+  const k = (n / 1_000).toFixed(1);
+  return `${k.endsWith(".0") ? k.slice(0, -2) : k}k`;
+}
+
 /**
- * The status capsule names only facts the capture actually has. A missing screenshot is shown as
- * an empty dot, not disguised as a count; details carry the reasons.
+ * The status capsule names only facts the capture actually has, grouped by where they came
+ * from (spec §3.1): place, the reader's body, the recorder's events, and whether this turn has
+ * an image. A missing screenshot is shown as an empty dot, not disguised as a count; details
+ * carry the reasons and the three sources' own fields.
  */
 function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ notes) {
   const issues = c.issues ?? [];
+  const reader = c.reader ?? null;
+  const recorder = c.recorder ?? { events: 0 };
   const place = [c.app, c.document || c.host || c.title].filter(Boolean).join(" · ");
+  const reading = state?.reading === true;
+  const body = reading
+    ? "Body reading…"
+    : reader
+      ? `Body ${compact(reader.bodyChars)}/${compact(reader.totalChars)}`
+      : "Body 0";
+  const events = `Events ${Number(recorder.events ?? 0).toLocaleString()}`;
+  const image = c.screenshot && state?.vision === true ? "Image" : "No image";
   let tone = "ok";
-  let label = place || "Screen captured";
-  if (issues.length) {
-    tone = "warn";
-    label = c.screenshot ? "Limited context" : "Can't see your screen";
-  } else if (!c.screenshot) {
-    tone = "off";
-    label = place ? `${place} · no screenshot` : "No screenshot";
-  }
+  if (issues.length) tone = "warn";
+  else if (!c.screenshot) tone = "off";
   statusBtn.className = `status ${tone}`;
-  statusLabel.textContent = label;
-  let visual = "no screenshot";
-  if (c.screenshot) {
-    visual = state?.vision === true ? "screenshot attached" : "screenshot captured, not sent";
-  }
-  let full = [place, visual, ...issues].filter(Boolean).join(" · ");
+  statusLabel.textContent = [place, body, events, image].filter(Boolean).join(" · ");
+  let visual = c.screenshot
+    ? state?.vision === true
+      ? "image attached"
+      : "image captured, not sent"
+    : "no image";
+  let full = [place, visual, body, events, ...issues].filter(Boolean).join(" · ");
   if (state?.usage?.inputTokens != null && state.usage.outputTokens != null) {
     full += ` · last call ${state.usage.inputTokens.toLocaleString()} in / ${state.usage.outputTokens.toLocaleString()} out`;
   }
@@ -179,16 +199,23 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   statusBtn.setAttribute("aria-label", `Context: ${full || "nothing captured"}. Toggle details.`);
   statusBtn.setAttribute("aria-expanded", String(detailsOpen));
 
-  const key = JSON.stringify([c, notes, state?.vision === true, state?.usage]);
+  const key = JSON.stringify([c, notes, state?.vision === true, state?.reading === true, state?.usage]);
   if (key === detailsKey) return;
   detailsKey = key;
   buildDetails(c, notes);
 }
 
-/** @param {ContextSummary} c @param {string[]} notes */
+/**
+ * The expanded status, grouped by source (spec §3.1): Sensors, Reader, Recorder, then usage,
+ * issues and hunt notes. The reader's body is counts only; its text never reaches the panel.
+ * @param {ContextSummary} c @param {string[]} notes
+ */
 function buildDetails(c, notes) {
   /** @type {HTMLElement[]} */
   const rows = [];
+  const group = (/** @type {string} */ title) => {
+    rows.push(Object.assign(document.createElement("h2"), { textContent: title }));
+  };
   const add = (/** @type {string} */ key, /** @type {string} */ value) => {
     const row = document.createElement("div");
     row.className = "context-row";
@@ -198,6 +225,10 @@ function buildDetails(c, notes) {
     );
     rows.push(row);
   };
+  /** @param {[string, string][]} pairs */
+  const pairsText = (pairs) => pairs.map(([key, value]) => `${key}=${value}`).join(" · ");
+
+  group("Sensors");
   if (c.app) add("App", c.app);
   if (c.title) add("Window", c.title);
   if (c.document) add("Document", c.document);
@@ -214,8 +245,37 @@ function buildDetails(c, notes) {
   if (c.earlierScreens > 0) add("Earlier screens", String(c.earlierScreens));
   if (c.afterAsking) add("After asking", "Attached");
   if (c.previousTail) add("Previous tail", "Attached");
+
+  group("Reader");
+  const reader = c.reader ?? null;
+  if (reader) {
+    add("Tool", reader.tool);
+    if (reader.locator) add("Locator", reader.locator);
+    if (reader.position.length > 0) add("Position", pairsText(reader.position));
+    if (reader.attention.length > 0) add("Attention", pairsText(reader.attention));
+    add("Freshness", reader.freshness);
+    add(
+      "Body",
+      `${reader.bodyChars.toLocaleString()} / ${reader.totalChars.toLocaleString()} characters${reader.truncated ? " (truncated)" : ""}`,
+    );
+  } else {
+    add("Body", state?.reading === true ? "Reading…" : "Not read");
+  }
+
+  group("Recorder");
+  const recorder = c.recorder ?? { events: 0, focus: 0, clicks: 0, scrolls: 0, seconds: 0, spans: 0 };
+  const breakdown = [
+    recorder.focus > 0 ? `focus ${recorder.focus}` : "",
+    recorder.clicks > 0 ? `click ${recorder.clicks}` : "",
+    recorder.scrolls > 0 ? `scroll ${recorder.scrolls}` : "",
+  ].filter(Boolean);
+  add("Events", breakdown.length > 0 ? `${recorder.events} (${breakdown.join(" · ")})` : String(recorder.events));
+  add("Span", `${recorder.seconds} s`);
+  add("Text ring", `${recorder.spans.toLocaleString()} ${recorder.spans === 1 ? "entry" : "entries"}`);
+
   // Counts only, never content: this is what the last real model call cost.
   if (state?.usage) {
+    group("Usage");
     const usage = state.usage;
     if (usage.inputTokens != null && usage.outputTokens != null) {
       add("Last call", `${usage.inputTokens.toLocaleString()} in · ${usage.outputTokens.toLocaleString()} out`);
