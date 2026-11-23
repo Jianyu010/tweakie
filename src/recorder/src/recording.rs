@@ -59,6 +59,15 @@ pub struct RecorderConfig {
     /// Whether the text-span ring records bodies the Probe reads (spec §2.2). Off leaves only
     /// the event ring, so "what did the page before say?" is lost but nothing else changes.
     pub text_ring: bool,
+    /// How many of the newest spans a snapshot carries (`text-span-keep`, default 6): enough to
+    /// cover the pages read in one judging interval.
+    pub text_span_keep: usize,
+    /// Per-span body cap (`text-span-chars`, default 400): what the ring stores of each read.
+    pub text_span_chars: usize,
+    /// How long a page must stay still before the Probe reads it (`text-span-settle-secs`,
+    /// default 5). The recorder keeps the setting; the Probe's sampling loop reads it when it
+    /// lands (plan S6).
+    pub text_span_settle_secs: u64,
 }
 
 impl Default for RecorderConfig {
@@ -68,11 +77,15 @@ impl Default for RecorderConfig {
             frame_interval: Duration::from_millis(500),
             dense: Duration::from_secs(10),
             sparse: Duration::from_secs(180),
-            events: Duration::from_secs(600),
+            // Events outlive a judging interval with room to spare (900 s × 1.5, spec §5.1).
+            events: Duration::from_secs(1_800),
             max_dimension: 1280,
             other_frame_interval: Duration::from_secs(2),
             cursor_crop_size: Some((800, 600)),
             text_ring: true,
+            text_span_keep: 6,
+            text_span_chars: text_ring::MAX_SPAN_CHARS,
+            text_span_settle_secs: 5,
         }
     }
 }
@@ -133,7 +146,7 @@ impl Buffer {
         Self {
             frames: Frames::new(config.dense, config.sparse),
             events: EventTrack::new(config.events),
-            spans: TextRing::new(text_ring::MAX_SPAN_CHARS),
+            spans: TextRing::new(config.text_span_chars),
             policy_revision,
             paused: None,
             blind: false,
@@ -401,8 +414,8 @@ impl Recording {
         b.spans_cleared_at = SystemTime::now();
     }
 
-    /// The newest `keep` ring entries, oldest first. Tests read the ring through here; S5-2
-    /// replaces this with spans carried in the attention clip.
+    /// The newest `keep` ring entries, oldest first. Tests that care about the ring itself read it
+    /// through here; a snapshot carries the same bodies in its clip, under the pause hold.
     #[cfg(test)]
     pub(crate) fn spans(&self, keep: usize) -> Vec<TextSpan> {
         text_ring::recent(lock(&self.buffer).spans.spans(), keep)
@@ -608,6 +621,9 @@ impl Recording {
             submitted_at: None,
             frames: b.frames.since(cutoff),
             events: b.events.since(cutoff),
+            // The ring is already the last few bodies and is cleared by its own policies, so it
+            // needs no cutoff: the newest `text-span-keep` are what the clip carries.
+            spans: text_ring::recent(b.spans.spans(), self.config.text_span_keep),
             displays: b.attached.clone(),
             tail: None,
             issues,
@@ -1291,6 +1307,20 @@ fn driver_issue(what: &str, error: &DriverError) -> Issue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_settings_cover_a_judging_interval() {
+        let config = RecorderConfig::default();
+        assert!(
+            config.events >= Duration::from_secs(1_800),
+            "events must outlive a 900 s judging interval with room to spare: {:?}",
+            config.events
+        );
+        assert!(config.text_ring, "the text ring is on by default");
+        assert_eq!(config.text_span_keep, 6, "enough for one judging interval");
+        assert_eq!(config.text_span_chars, 400);
+        assert_eq!(config.text_span_settle_secs, 5);
+    }
 
     #[test]
     fn a_frame_from_before_a_pause_never_enters_the_buffer() {

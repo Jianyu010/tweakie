@@ -22,9 +22,8 @@ pub(crate) const MAX_SPANS: usize = 200;
 /// is a guard against a caller that forgot, not the slicing policy.
 pub(crate) const MAX_SPAN_CHARS: usize = 400;
 
-/// The newest spans, oldest first, at most `keep` of them. Tests read it through
-/// [`crate::recording::Recording::spans`] until S5-2 hands spans to the clip.
-#[cfg(test)]
+/// The newest spans, oldest first, at most `keep` of them: what an attention clip carries
+/// (`text-span-keep`, spec §2.2).
 pub(crate) fn recent(spans: &VecDeque<TextSpan>, keep: usize) -> Vec<TextSpan> {
     let skip = spans.len().saturating_sub(keep);
     spans.iter().skip(skip).cloned().collect()
@@ -72,7 +71,7 @@ impl TextRing {
         self.spans.clear();
     }
 
-    #[cfg(test)]
+    /// The entries, oldest first; a snapshot slices the newest through [`recent`].
     pub(crate) fn spans(&self) -> &VecDeque<TextSpan> {
         &self.spans
     }

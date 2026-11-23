@@ -474,7 +474,7 @@ mod tests {
         let r = Recorder::new(Arc::new(FakeDriver::default()));
         assert!(!r.is_recording());
         let clip = r.snapshot(window());
-        assert!(clip.frames.is_empty() && clip.events.is_empty());
+        assert!(clip.frames.is_empty() && clip.events.is_empty() && clip.spans.is_empty());
         assert_eq!(clip.issues[0].message, "recent activity is off");
     }
 
@@ -2073,6 +2073,46 @@ mod tests {
             r.recording.spans(10).is_empty(),
             "a conversation switch leaves no history"
         );
+        r.stop();
+    }
+
+    #[test]
+    fn a_snapshot_carries_the_newest_bodies_oldest_first() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                text_span_keep: 2,
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(r.record_span(span("first.example", "page one", 1)));
+        assert!(r.record_span(span("second.example", "page two", 2)));
+        assert!(r.record_span(span("third.example", "page three", 3)));
+
+        let texts: Vec<_> = r
+            .snapshot(window())
+            .spans
+            .iter()
+            .map(|span| span.text.clone())
+            .collect();
+        assert_eq!(
+            texts,
+            ["page two", "page three"],
+            "the clip carries the newest text-span-keep bodies, oldest first"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_clip_carries_no_body_until_one_is_read() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.snapshot(window()).spans.is_empty());
+        assert!(r.record_span(span("example.com", "first", 1)));
+        assert_eq!(r.snapshot(window()).spans.len(), 1);
         r.stop();
     }
 
