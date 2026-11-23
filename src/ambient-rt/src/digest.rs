@@ -700,7 +700,8 @@ mod tests {
             span(0, "at the interval start", 9),
             span(500, "the page the user left", 2),
         ];
-        let boundary_digest = digest(t(0), t(900), &[], t(0), &boundary, None);
+        // The local `digest` above shadows the function, so call it qualified here.
+        let boundary_digest = super::digest(t(0), t(900), &[], t(0), &boundary, None);
         let boundary_texts: Vec<&str> = boundary_digest
             .spans
             .iter()
