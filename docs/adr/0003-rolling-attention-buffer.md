@@ -15,9 +15,8 @@
 > its tails and its privacy rules stay in force, but the evidence changes: an event track plus an
 > in-memory text-span ring replace the dense and sparse frame tiers, a frame is carried only as
 > fallback, and the consent copy below also names document body text, not only pixels. The event
-> track also widens from the ~10 min below to at least 1800 s, so a proactive look covers its
-> whole interval (ADR-0010 Decision 1). Read the tier rules below together with ADR-0010; the
-> "~10 min" event extent is stale.
+> track extends to at least 1800 s, so a proactive look covers its whole interval (ADR-0010
+> Decision 1). Read the tier rules below together with ADR-0010.
 
 ## Context
 
