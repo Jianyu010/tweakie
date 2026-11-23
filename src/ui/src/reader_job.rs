@@ -491,13 +491,19 @@ mod tests {
             Vec::new(),
         );
         // Registered while the reader still runs: the worker fires it after storing, not before.
+        // `join` can return before the notice runs, so the channel is what waits for it.
         let seen = Arc::new(Mutex::new(None));
         let notice = Arc::clone(&job);
         let seen_in_notice = Arc::clone(&seen);
+        let (ran, ran_rx) = std::sync::mpsc::channel();
         job.on_finished(move || {
             *lock(&seen_in_notice) = Some(notice.is_finished());
+            let _ = ran.send(());
         });
         job.join().expect("the read finished inside its budget");
+        ran_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the notice runs once the read is stored");
         assert_eq!(
             *lock(&seen),
             Some(true),

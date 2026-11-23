@@ -670,10 +670,30 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
             );
             *lock(&state.reader_job) = Some(Arc::clone(&job));
             // A read that outlives the completion task's wait still has to end `reading…`, and
-            // only an emitted state does that; the worker runs this right after it stores.
-            let finished = Arc::clone(&job);
+            // only an emitted state does that. The worker runs this right after it stores, but
+            // the emit must come after the read reaches the payload: before that the panel
+            // would show `Body 0` for a read it already has. A reader part submit's ladder
+            // already wrote is kept; the notice fills an empty one only.
+            let finished = Arc::downgrade(&job);
             let finished_handle = app.clone();
-            finished.on_finished(move || commands::emit_panel(&finished_handle));
+            job.on_finished(move || {
+                let Some(current) = finished.upgrade() else { return };
+                let state = finished_handle.state::<App>();
+                let slot = lock(&state.reader_job);
+                if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
+                    return;
+                }
+                let mut session = lock(&state.session);
+                if let Some(payload) = session.payload_mut()
+                    && payload.reader.is_none()
+                    && let Some(read) = current.try_take()
+                {
+                    reader_job::apply_read(payload, &read);
+                }
+                drop(session);
+                drop(slot);
+                commands::emit_panel(&finished_handle);
+            });
             let handle = app.clone();
             let wait = Arc::clone(&job);
             let current = Arc::clone(&job);
