@@ -112,9 +112,9 @@ pub fn judge(
 }
 
 /// Enforce the part of the contract a JSON schema cannot: `maxLength` is advisory on every
-/// provider, and a spoken verdict with no line has nothing to show.
+/// provider, the bubble is one line, and a verdict may not contradict itself.
 fn normalize(mut verdict: Verdict) -> Verdict {
-    verdict.line = verdict.line.trim().chars().take(MAX_LINE_CHARS).collect();
+    verdict.line = one_line(&verdict.line);
     if verdict.speak && verdict.line.is_empty() {
         verdict.speak = false;
         if verdict.why.trim().is_empty() {
@@ -123,7 +123,31 @@ fn normalize(mut verdict: Verdict) -> Verdict {
             verdict.why.push_str("; the judge spoke without a line");
         }
     }
+    if !verdict.speak {
+        // A silent verdict has nothing to show; a model may still echo a stale line.
+        verdict.line.clear();
+    }
     verdict
+}
+
+/// Collapse the bubble's text to a single clean line and apply [`MAX_LINE_CHARS`]. Control and
+/// whitespace characters and invisible zero-width characters (U+200B, U+FEFF) become spaces,
+/// runs of spaces collapse, and the result is cut after the limit. The limit counts Unicode
+/// scalar values, which is what the schema's `maxLength` counts.
+fn one_line(line: &str) -> String {
+    let flat: String = line
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    let words: Vec<&str> = flat.split_whitespace().collect();
+    words.join(" ").chars().take(MAX_LINE_CHARS).collect()
 }
 
 #[cfg(test)]
@@ -196,6 +220,37 @@ mod tests {
         assert!(!verdict.speak);
         assert_eq!(verdict.line, "");
         assert!(verdict.why.contains("without a line"));
+    }
+
+    #[test]
+    fn a_line_is_collapsed_to_one_clean_line() {
+        let verdict = normalize(Verdict {
+            speak: true,
+            line: "Try\nthe\tother \u{200b} tab  ".into(),
+            why: String::new(),
+        });
+        assert_eq!(verdict.line, "Try the other tab");
+        assert!(verdict.speak);
+
+        let invisible = normalize(Verdict {
+            speak: true,
+            line: "\u{200b}".into(),
+            why: String::new(),
+        });
+        assert!(!invisible.speak, "an invisible line has nothing to show");
+        assert_eq!(invisible.line, "");
+    }
+
+    #[test]
+    fn a_silent_verdict_never_keeps_a_line() {
+        let verdict = normalize(Verdict {
+            speak: false,
+            line: "You were on the docs tab".into(),
+            why: "not worth it".into(),
+        });
+        assert!(!verdict.speak);
+        assert_eq!(verdict.line, "");
+        assert_eq!(verdict.why, "not worth it");
     }
 
     #[test]
