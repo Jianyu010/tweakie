@@ -235,6 +235,8 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                 cases.push(CaseResult {
                     id,
                     uc: None,
+                    source: Some(scenario.source.clone()),
+                    app: Some(scenario.app.clone()),
                     status: "eval".into(),
                     counted: true,
                     case_hash: case_hash.clone(),

@@ -271,6 +271,8 @@ fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {
         results.push(CaseResult {
             id: case.id(),
             uc: case.file.uc.clone(),
+            source: None,
+            app: None,
             status: case.file.status.clone(),
             counted: case.counted(),
             case_hash: case.hash.clone(),

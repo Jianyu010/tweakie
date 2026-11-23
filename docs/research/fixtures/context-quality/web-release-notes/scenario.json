@@ -27,7 +27,7 @@
     ]
   },
   "history": {
-    "recent_activity": "-6 s  scrolled through the release notes\n-2 s  stopped scrolling"
+    "recent_activity": "-6 s  scrolled back to the top of the release notes\n-2 s  stopped scrolling"
   },
   "hypothesis": "The first two releases fill the viewport; 2.4 is below the fold. A concise changelog is exactly the shape text extraction handles best."
 }

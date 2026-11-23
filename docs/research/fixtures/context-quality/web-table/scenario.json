@@ -27,7 +27,7 @@
     ]
   },
   "history": {
-    "recent_activity": "-7 s  switched from the dashboard\n-3 s  scrolled to the table"
+    "recent_activity": "-7 s  switched from the dashboard\n-3 s  scrolled back to the top"
   },
   "hypothesis": "The table is below the fold. The text extraction preserves the rows, so the answer is a single cell; the screenshot shows only the intro."
 }

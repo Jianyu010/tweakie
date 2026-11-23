@@ -32,7 +32,7 @@ renders from it. Every `scenario.json` names its `source` (`web`, `pdf`, `video`
 | `pdf-slide-notes` | pdf · pdf-reader | a planning deck; the freeze date is in the speaker notes |
 | `scanned-pdf` | pdf · pdf-reader | a scan without a text layer (D group) |
 | `video-place` | video · video-player | a travel video whose transcript names the place |
-| `video-smtc` | video · video-player | a silent video whose title names the place (D group) |
+| `video-smtc` | video · video-player | a silent video whose caption names the place (D group) |
 | `email-thread` | app · email-client | a mail thread with an invoice number in the middle message |
 | `chat-thread` | app · chat | a chat room with a pinned deploy window |
 | `spreadsheet-budget` | app · spreadsheet | a quarterly budget sheet |

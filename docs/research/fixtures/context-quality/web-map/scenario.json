@@ -27,7 +27,7 @@
     ]
   },
   "history": {
-    "recent_activity": "-8 s  opened the route from the map\n-3 s  scrolled to the directions"
+    "recent_activity": "-8 s  opened the route from the map\n-3 s  scrolled back to the top"
   },
   "hypothesis": "The map view tells the shape but not the time; the directions below the fold carry the number. This separates reading a map from reading a route sheet."
 }

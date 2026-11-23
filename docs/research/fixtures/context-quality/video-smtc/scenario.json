@@ -6,7 +6,7 @@
   "question": "Where was this video filmed?",
   "raw": {
     "app": "VLC media player",
-    "title": "Cape Kolp — a Baltic coast walk",
+    "title": "A walk by the sea — episode 3",
     "url": null,
     "document": null,
     "screenshot": "screen.jpg"
@@ -24,5 +24,5 @@
   "history": {
     "recent_activity": "-6 s  paused the video\n-3 s  moved the pointer to the title bar"
   },
-  "hypothesis": "D group (hard scenario 4): no subtitles, so the player reports titles and progress only. The text arm must keep the screen, whose overlay names the place."
+  "hypothesis": "D group (hard scenario 4): no subtitles, and the window title only says which episode it is. The player's caption names Cape Kolp, so the text arm must keep the screen."
 }

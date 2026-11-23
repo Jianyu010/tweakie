@@ -35,6 +35,13 @@ pub struct JudgeInfo {
 pub struct CaseResult {
     pub id: String,
     pub uc: Option<String>,
+    /// The eval scenario's source label (`web`, `pdf`, `desktop`, …), so `run.json` can be
+    /// grouped without mapping ids back to `scenario.json`. Only eval cases carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The eval scenario's application label; see `source`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub status: String,
     pub counted: bool,
     pub case_hash: String,
@@ -174,6 +181,8 @@ mod tests {
         CaseResult {
             id: "s/c".into(),
             uc: None,
+            source: None,
+            app: None,
             status: if counted { "active" } else { "probation" }.into(),
             counted,
             case_hash: String::new(),
@@ -181,6 +190,20 @@ mod tests {
             attempts: Vec::new(),
             medians: Metrics::default(),
         }
+    }
+
+    #[test]
+    fn eval_labels_reach_run_json_and_use_case_cases_stay_lean() {
+        let mut labelled = case("PASS", true);
+        labelled.source = Some("web".into());
+        labelled.app = Some("browser".into());
+        let json = serde_json::to_value(&labelled).expect("json");
+        assert_eq!(json["source"], "web");
+        assert_eq!(json["app"], "browser");
+
+        let plain = serde_json::to_value(case("PASS", true)).expect("json");
+        assert!(plain.get("source").is_none(), "{plain}");
+        assert!(plain.get("app").is_none(), "{plain}");
     }
 
     #[test]

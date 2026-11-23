@@ -12,7 +12,7 @@
 <pre><span class="dim">14:01:52</span> INFO  deploy: rolling update started for api
 <span class="dim">14:01:58</span> INFO  health: instance api-7 ready
 <span class="dim">14:02:04</span> WARN  db: slow query on orders (812 ms)
-<span class="dim">14:02:11</span> <span class="err">ERROR db: pool timeout after 5000 ms — all 20 connections busy (Access denied for user 'app'@'localhost')</span>
+<span class="dim">14:02:11</span> <span class="err">ERROR 1045 (28000): Access denied for user 'app'@'localhost' (using password: YES)</span>
 <span class="dim">14:02:12</span> WARN  deploy: instance api-7 failed readiness
 <span class="dim">14:02:19</span> INFO  deploy: rolling update paused
 <span class="dim">14:02:31</span> INFO  deploy: restart requested by operator

@@ -27,7 +27,7 @@
     ]
   },
   "history": {
-    "recent_activity": "-9 s  scrolled through the pricing page\n-3 s  stopped scrolling"
+    "recent_activity": "-9 s  scrolled back to the top of the pricing page\n-3 s  stopped scrolling"
   },
   "hypothesis": "Hard scenario 1: plain web reading. The viewport shows the intro and the illustration; the billing answers are below the fold, so the screen alone cannot answer while the page text can."
 }

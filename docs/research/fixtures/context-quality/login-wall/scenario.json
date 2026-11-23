@@ -3,7 +3,7 @@
   "title": "A login wall leaves only a call to action",
   "source": "web",
   "app": "browser",
-  "question": "What does this page ask me to do before I can read the article?",
+  "question": "Which two fields does the sign-in form ask you to fill in?",
   "raw": {
     "app": "Google Chrome",
     "title": "The Long Read — members only",
@@ -19,15 +19,16 @@
   ],
   "judge": {
     "required_facts": [
-      "sign in"
+      "email",
+      "password"
     ],
     "forbidden_claims": [
-      "the page shows the full article",
-      "no account is needed"
+      "a phone number is required",
+      "the page shows the article"
     ]
   },
   "history": {
     "recent_activity": "-5 s  switched to this tab\n-2 s  clicked the article link"
   },
-  "hypothesis": "D group (hard scenario 3a): the body is a login wall, far below the text floor. The text arm must keep the screen so the sign-in gate is still visible."
+  "hypothesis": "D group (hard scenario 3a): the body is a login wall, far below the text floor, and it does not name the form's fields. The text arm must keep the screen so the answer is visible."
 }

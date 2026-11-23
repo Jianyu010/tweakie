@@ -72,8 +72,9 @@ R is captured from the screen) and in a fixture-only run (where R reads the comm
 All fixtures are synthetic; see `SOURCES.md`. Each `scenario.json` holds the question, the raw
 context, the ideal evidence and the judge's facts. Since S4-2 (#325) there are 25 scenarios, and
 every one is labeled with its `source` (`web`, `pdf`, `video`, `app`) and `app`
-(`browser`, `pdf-reader`, `video-player`, `electron`, …); both labels are required, so a result
-can be grouped by where the content came from without parsing ids.
+(`browser`, `pdf-reader`, `video-player`, `electron`, …); both labels are required, and each eval
+case writes them to `run.json` as `source` and `app`, so a result can be grouped by where the
+content came from without parsing ids. Use-case cases leave both fields out.
 
 The five hard scenarios decide whether text can replace pixels:
 
@@ -82,7 +83,7 @@ The five hard scenarios decide whether text can replace pixels:
 | `web-reading` | ordinary reading | the answer is below a long page; the text carries it and the screenshot does not |
 | `scrolled-figure` | the referent (ADR-0003 ④) | the chart is on the screen the user just scrolled past; only an earlier frame has its values |
 | `login-wall`, `js-only`, `scanned-pdf` | D (no readable text) | the body is a sign-in gate, a canvas-rendered dashboard or a scan without a text layer |
-| `video-smtc` | D (no subtitles) | the player reports a title and progress only; the place is named on screen |
+| `video-smtc` | D (no subtitles) | the window title names the episode, not the place; only the player's caption names it |
 | `electron-canvas` | D (no accessibility text) | the board is drawn by the app; the accessibility tree has only the window title |
 
 The rest widen the set across sources and app classes, and give the tokens-per-answer comparison
@@ -108,10 +109,10 @@ more than one shape per source:
 | `chat-thread` | app · chat | What deploy window did the pinned message agree? | the pinned message is at the top of the room |
 | `spreadsheet-budget` | app · spreadsheet | What is the platform line's total for Q3? | one cell of a grid; both arms can answer |
 | `terminal-log` | app · terminal | Which error appeared just before the restart? | the line is visible; text keeps the timestamps more cheaply |
-| `login-wall` | web · browser | What does this page ask me to do before I can read the article? | D group: the body is a call to action |
+| `login-wall` | web · browser | Which two fields does the sign-in form ask you to fill in? | D group: the body names the gate but not the form's fields |
 | `js-only` | web · browser | What is this month's recurring revenue? | D group: the figure is drawn on a canvas |
 | `scanned-pdf` | pdf · pdf-reader | What does section 9.2 say is needed to terminate the agreement? | D group: no text layer |
-| `video-smtc` | video · video-player | Where was this video filmed? | D group: no subtitles |
+| `video-smtc` | video · video-player | Where was this video filmed? | D group: no subtitles; the place is only in the player's caption |
 | `electron-canvas` | app · electron | When is the launch review? | D group: the board is drawn, not in the accessibility tree |
 | `scrolled-figure` | web · browser | What did the chart I just scrolled past show? | the referent scenario: page text cannot recover the plotted values |
 

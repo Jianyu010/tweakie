@@ -27,7 +27,7 @@
     ]
   },
   "history": {
-    "recent_activity": "-5 s  opened the deck\n-2 s  scrolled to slide 3"
+    "recent_activity": "-5 s  opened the deck\n-2 s  scrolled back to the overview"
   },
   "hypothesis": "The slide shows a budget summary without the freeze date; the date lives in the speaker notes, which only text extraction returns."
 }
