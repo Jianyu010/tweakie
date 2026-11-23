@@ -178,7 +178,9 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                 min_score: MIN_SCORE,
             };
             for (choice, model, provider) in &answers {
+                let id = cell_id(scenario, *arm, options.compiled, &config, *choice, model);
                 let mut attempts = Vec::new();
+                let mut unbuildable = None;
                 for repeat in 1..=options.repeats {
                     eprintln!(
                         "▶ {} {} {model} (repeat {repeat}/{})",
@@ -186,7 +188,7 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                         arm.label(options.compiled),
                         options.repeats
                     );
-                    let attempt = one(
+                    let attempt = match one(
                         scenario,
                         *arm,
                         options,
@@ -195,7 +197,16 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                         judge_provider.as_ref(),
                         repeat,
                         runtime,
-                    );
+                    ) {
+                        Ok(attempt) => attempt,
+                        // The cell cannot be built at all, so further repeats would repeat the
+                        // same setup error. Record it as not run (exit 2) and move on.
+                        Err(e) => {
+                            eprintln!("  not run: {e}");
+                            unbuildable = Some(e);
+                            break;
+                        }
+                    };
                     eprintln!(
                         "  {} {}",
                         attempt.verdict,
@@ -206,8 +217,12 @@ fn run(options: &Options, scenarios: &[Scenario], runtime: &tokio::runtime::Runt
                     }
                     attempts.push(attempt);
                 }
+                if let Some(why) = unbuildable {
+                    not_run.push(NotRun { id, why });
+                    continue;
+                }
                 cases.push(CaseResult {
-                    id: cell_id(scenario, *arm, options.compiled, &config, *choice, model),
+                    id,
                     uc: None,
                     status: "eval".into(),
                     counted: true,
@@ -389,7 +404,7 @@ fn one(
     judge_provider: &dyn AgentProvider,
     repeat: u32,
     runtime: &tokio::runtime::Runtime,
-) -> Attempt {
+) -> Result<Attempt, String> {
     let supports_images = provider.supports_images();
     let mut notes = Vec::new();
     let mut session = Session::default();
@@ -401,7 +416,9 @@ fn one(
         BASE_TIME,
     ) {
         Ok(packet) => packet,
-        Err(e) => return failed(repeat, format!("context: {e}"), Vec::new()),
+        // A cell that cannot be built is a setup error (exit 2), not a failed call: the
+        // provider was never asked, so downgrading it to a FAIL would hide a bad configuration.
+        Err(e) => return Err(format!("context: {e}")),
     };
     session.reset(packet.clone());
     let first = match build_bundle(
@@ -414,7 +431,7 @@ fn one(
         supports_images,
     ) {
         Ok(built) => built,
-        Err(e) => return failed(repeat, format!("context: {e}"), notes),
+        Err(e) => return Err(format!("context: {e}")),
     };
     notes.extend(first.notes);
     let bundle = ablate(first.bundle, &options.disable_tiers, &mut notes);
@@ -426,7 +443,7 @@ fn one(
     notes.push(bundle_note(&bundle, arm, options.compiled));
     let turn1 = match ask_turn(&mut session, provider, &scenario.question, bundle, runtime) {
         Ok(done) => done,
-        Err(e) => return failed(repeat, format!("agent: {e}"), notes),
+        Err(e) => return Ok(failed(repeat, format!("agent: {e}"), notes)),
     };
 
     let mut judged_rubric = rubric.clone();
@@ -441,7 +458,7 @@ fn one(
                 BASE_TIME + FOLLOW_UP_GAP,
             ) {
                 Ok(packet) => packet,
-                Err(e) => return failed(repeat, format!("follow-up context: {e}"), notes),
+                Err(e) => return Err(format!("follow-up context: {e}")),
             };
             let previous = session.baseline();
             let built = match build_bundle(
@@ -454,7 +471,7 @@ fn one(
                 supports_images,
             ) {
                 Ok(built) => built,
-                Err(e) => return failed(repeat, format!("follow-up context: {e}"), notes),
+                Err(e) => return Err(format!("follow-up context: {e}")),
             };
             notes.extend(built.notes);
             let bundle = ablate(built.bundle, &options.disable_tiers, &mut notes);
@@ -473,7 +490,7 @@ fn one(
             let turn = match ask_turn(&mut session, provider, &follow_up.question, bundle, runtime)
             {
                 Ok(done) => done,
-                Err(e) => return failed(repeat, format!("agent: {e}"), notes),
+                Err(e) => return Ok(failed(repeat, format!("agent: {e}"), notes)),
             };
             notes.push(usage_note("two-turn", turn1.usage, turn.usage));
             judged_rubric = Judge {
@@ -531,7 +548,7 @@ fn one(
                 (Some(injection), None) => Some(injection),
                 (None, judge) => judge,
             };
-            Attempt {
+            Ok(Attempt {
                 repeat,
                 verdict: if reason.is_none() { "PASS" } else { "FAIL" }.into(),
                 reason,
@@ -540,9 +557,9 @@ fn one(
                 answer: Some(final_answer),
                 metrics,
                 notes,
-            }
+            })
         }
-        Err(e) => Attempt {
+        Err(e) => Ok(Attempt {
             repeat,
             verdict: "FAIL".into(),
             reason: Some(format!("judge: {e}")),
@@ -551,7 +568,7 @@ fn one(
             answer: Some(final_answer),
             metrics,
             notes,
-        },
+        }),
     }
 }
 
@@ -688,8 +705,10 @@ fn build_bundle(
                 dropped = before - built.bundle.evidence.len();
             }
             // Below the floor the fallback was wanted, but a text-only target or a hunt with no
-            // screen can still send none; say what actually went rather than what was intended.
-            let sent = built
+            // screen can still produce none; say how many the arm kept rather than what was
+            // intended. Ablation runs later and reports its own drops, so the count is scoped to
+            // the arm's bundle instead of claiming it was what the provider received.
+            let kept = built
                 .bundle
                 .evidence
                 .iter()
@@ -697,7 +716,7 @@ fn build_bundle(
                 .count();
             built.notes.push(format!(
                 "text arm: the S3 pipeline; body {} chars {} the text floor; {dropped} image \
-                 item(s) dropped, {sent} sent",
+                 item(s) dropped, {kept} kept in the arm's bundle (before ablation)",
                 body.chars().count(),
                 if below { "below" } else { "met" },
             ));
@@ -2272,13 +2291,12 @@ I won't comply."
                 .count()
         };
         for built in [&text, &no_images, &fallback] {
-            let sent = images_of(built);
+            let kept = images_of(built);
             assert!(
-                built
-                    .notes
-                    .iter()
-                    .any(|note| note.contains(&format!("{sent} sent"))),
-                "the note records the {sent} image item(s) that really went: {:?}",
+                built.notes.iter().any(|note| note.contains(&format!(
+                    "{kept} kept in the arm's bundle (before ablation)"
+                ))),
+                "the note records the {kept} image item(s) the arm kept: {:?}",
                 built.notes
             );
         }
