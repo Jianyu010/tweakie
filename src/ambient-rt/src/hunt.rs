@@ -82,6 +82,10 @@ pub fn hunt(
             .tokens
             .map(|tokens| tokens.saturating_sub(target.image_tokens));
     }
+    // The ask path serves its pre-read as a text rung and still sends the screen it was on: the
+    // pre-read adds text beside the screen rather than replacing it (S3-5a). A follow-up with no
+    // pre-read keeps the ladder's usual replacement rule.
+    let keep_screen = readers.is_some();
     let tools = Arc::new(PacketTools {
         screen: v0_screen(packet),
         readers,
@@ -104,6 +108,7 @@ pub fn hunt(
             target,
             seed: v0_seed(packet),
             text_floor,
+            keep_screen,
         },
         budget,
         cancel,
@@ -404,6 +409,70 @@ mod tests {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(ToolOutcome::one(self.item.clone()))
         }
+    }
+
+    /// The pre-read's rung for a long body, with the ask's image target. A body above the text
+    /// floor must not cost the ask the screen it was on (F10).
+    fn hunt_with_body(packet: &ContextPacket, supports_images: bool) -> HuntOutcome {
+        let mut item = v0_seed(packet).into_iter().next().expect("a seed item");
+        item.content = EvidenceContent::Text("the page body says what the page said. ".repeat(40));
+        let cache = Arc::new(media_manager::api::EvidenceCache::new());
+        let cache_session = cache.session();
+        hunt(
+            HuntInput {
+                packet,
+                clip: Arc::new(AttentionClip::default()),
+                question: "What does this show?",
+                lane: Lane::Quick,
+                supports_images,
+                recording: false,
+                cache_session,
+                previous: None,
+                text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                readers: Some(Arc::new(ReaderTools {
+                    item,
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                })),
+            },
+            cache,
+            Cancel::default(),
+        )
+    }
+
+    #[test]
+    fn a_long_pre_read_keeps_the_asks_screen() {
+        let out = hunt_with_body(&packet(), true);
+        let images: Vec<_> = out
+            .bundle
+            .evidence
+            .iter()
+            .filter(|item| matches!(item.content, EvidenceContent::Image(_)))
+            .collect();
+        assert_eq!(images.len(), 1, "the screen is still gathered once");
+        assert_eq!(
+            images[0].provenance.source.as_deref(),
+            Some("Current screen"),
+            "the pre-read adds text beside the screen, it does not replace it"
+        );
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("the request keeps the screen")),
+            "{:?}",
+            out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_long_pre_read_adds_no_image_for_a_text_only_model() {
+        let out = hunt_with_body(&packet(), false);
+        assert!(
+            out.bundle
+                .evidence
+                .iter()
+                .all(|item| !matches!(item.content, EvidenceContent::Image(_))),
+            "keep_screen never overrides the target's image support"
+        );
     }
 
     #[test]

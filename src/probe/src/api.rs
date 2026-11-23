@@ -55,6 +55,7 @@ impl Hunter {
             target,
             seed,
             text_floor,
+            keep_screen,
             ..
         } = request;
         let catalog = self.ports.tools.catalog();
@@ -66,6 +67,7 @@ impl Hunter {
             budget,
             &cancel,
             text_floor,
+            keep_screen,
         );
         // The seed is not a rung: it is what the Runtime already had, ranked and fitted with the
         // hunted evidence under the same budget (#4, slice D). The hunted items come first: the
