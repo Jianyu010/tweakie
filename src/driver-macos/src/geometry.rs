@@ -25,8 +25,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
     NSRunningApplication, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
-    NSWorkspaceDidUnhideApplicationNotification,
+    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
 };
 use objc2_foundation::{NSNotification, NSObjectProtocol};
 
@@ -108,19 +108,33 @@ pub fn watch(on_change: GeometryCallback) -> Result<WatchId> {
     })
 }
 
+/// The `NSRunningApplication` a value names, if it is one.
+fn app_pid(value: &AnyObject) -> Option<u32> {
+    value
+        .downcast_ref::<NSRunningApplication>()
+        .and_then(|app| u32::try_from(app.processIdentifier()).ok())
+}
+
 /// Whether the notification is about Tweakie itself. The app notifications (`didActivate`,
-/// `didHide`, `didUnhide`) carry the `NSRunningApplication` as their object; asking the
-/// notification, not `frontmostApplication`, matters because a queued notification can run after
-/// the frontmost app changed again. Space changes carry no app object and are never ours.
+/// `didHide`, `didUnhide`) carry the app either as the notification object or under
+/// `NSWorkspaceApplicationKey` in `userInfo`; both carriers are checked, so the filter holds
+/// whichever the framework fills in. Asking the notification, not `frontmostApplication`,
+/// matters because a queued notification can name an app that is no longer frontmost when the
+/// block runs. Space changes name no app and are never ours.
 fn own_app(notification: &NSNotification) -> bool {
+    let own = std::process::id();
+    if let Some(pid) = notification.object().and_then(|object| app_pid(&object)) {
+        return pid == own;
+    }
     notification
-        .object()
-        .and_then(|object| {
-            object
-                .downcast_ref::<NSRunningApplication>()
-                .map(NSRunningApplication::processIdentifier)
+        .userInfo()
+        .and_then(|info| {
+            // SAFETY: `NSWorkspaceApplicationKey` is an immutable framework constant.
+            let key = unsafe { NSWorkspaceApplicationKey };
+            info.objectForKey(AsRef::<AnyObject>::as_ref(key))
         })
-        .is_some_and(|pid| u32::try_from(pid).ok() == Some(std::process::id()))
+        .and_then(|app| app_pid(&app))
+        .is_some_and(|pid| pid == own)
 }
 
 pub fn unwatch(id: WatchId) -> Result<()> {

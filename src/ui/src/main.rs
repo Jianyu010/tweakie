@@ -1530,7 +1530,9 @@ fn unpark_allowed(last_ms: u64, now_ms: u64) -> bool {
 
 /// Whether this iteration re-reads the window geometry: when no view has been emitted yet, every
 /// fallback period even without an event, or after a change once the throttle allows. A change
-/// seen too soon after the last read stays marked, so a later iteration reads it.
+/// seen too soon after the last read stays marked, so a later iteration reads it. `wrapping_sub`
+/// matches [`unpark_allowed`]: a wall clock corrected backwards must not disable the read — and
+/// with it the fallback that exists to self-heal — until the clock catches up.
 fn geometry_due(
     last_poll_ms: u64,
     now_ms: u64,
@@ -1538,7 +1540,7 @@ fn geometry_due(
     gliding: bool,
     have_view: bool,
 ) -> bool {
-    if !have_view || now_ms.saturating_sub(last_poll_ms) >= GEOMETRY_FALLBACK_MS {
+    if !have_view || now_ms.wrapping_sub(last_poll_ms) >= GEOMETRY_FALLBACK_MS {
         return true;
     }
     let floor = if gliding {
@@ -1546,7 +1548,7 @@ fn geometry_due(
     } else {
         GEOMETRY_MIN_MS
     };
-    dirty && now_ms.saturating_sub(last_poll_ms) >= floor
+    dirty && now_ms.wrapping_sub(last_poll_ms) >= floor
 }
 
 /// Wakes the companion loop when the pointer moves. The far tier's long sleep decides where to
@@ -1779,7 +1781,8 @@ fn start_companion_loop(app: AppHandle) {
         // re-read on a move/resize/show/hide (Windows) or a Space/app switch (macOS), with the
         // 2 s fallback below bounding staleness when an event is lost. A click raises a window
         // without moving it, so the frontmost-app change wakes the same read through the focus
-        // watch (independent of the recorder's; watches do not disturb each other). A driver
+        // watch (independent of the recorder's; watches do not disturb each other); a change to
+        // Tweakie's own window is filtered out, as the geometry watch filters it. A driver
         // without either watch leaves the fallback as the only reader.
         let geometry_wake = Arc::new(GeometryWake::new());
         geometry_wake.attach();
@@ -1789,7 +1792,14 @@ fn start_companion_loop(app: AppHandle) {
         });
         let focus_watch = app.state::<App>().driver.watch_focus({
             let wake = geometry_wake.clone();
-            Arc::new(move |_| wake.wake())
+            Arc::new(move |pid| {
+                // A foreground change to Tweakie's own window moves nothing that
+                // `visible_windows` lists; the geometry watch already skips own-process
+                // events, and this keeps the focus-driven wake as restricted.
+                if pid != Some(std::process::id()) {
+                    wake.wake();
+                }
+            })
         });
         // Unregistered when the process ends.
         let _geometry_watches = (geometry_watch, focus_watch);
@@ -2825,6 +2835,10 @@ mod tests {
     fn a_lost_geometry_event_is_covered_by_the_fallback() {
         assert!(!geometry_due(10_000, 11_999, false, false, true));
         assert!(geometry_due(10_000, 12_000, false, false, true));
+        // A wall clock corrected backwards must not freeze the read until it catches up: both
+        // the fallback and the throttled branch read on the next iteration.
+        assert!(geometry_due(10_000, 5_000, false, false, true));
+        assert!(geometry_due(10_000, 9_950, true, false, true));
     }
 
     #[test]
