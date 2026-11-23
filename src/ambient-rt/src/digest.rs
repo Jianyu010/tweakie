@@ -106,8 +106,10 @@ pub fn digest(
     spans: &[TextSpan],
     body_hash: Option<u64>,
 ) -> IntervalDigest {
-    let covered_from = since.max(ring_since);
-    let gap = (ring_since > since).then(|| ring_since.duration_since(since).unwrap_or_default());
+    // A ring that starts after `at` covers nothing: the whole interval is the gap.
+    let covered_from = since.max(ring_since).min(at);
+    let gap =
+        (covered_from > since).then(|| covered_from.duration_since(since).unwrap_or_default());
     let in_interval: Vec<&AttentionEvent> = events
         .iter()
         .filter(|event| event.at > since && event.at <= at)
@@ -138,11 +140,12 @@ impl Digest {
 }
 
 impl IntervalDigest {
-    /// Whether the first episode starts no later than the interval did (§12's coverage check).
+    /// Whether the first episode starts no later than the previous look (§12's coverage check).
+    /// When the ring starts late this is false; the gap is then in [`Coverage`], not hidden.
     pub fn covers_since(&self) -> bool {
         self.episodes
             .first()
-            .is_none_or(|episode| episode.from <= self.coverage.from)
+            .is_none_or(|episode| episode.from <= self.coverage.since)
     }
 
     /// The prompt block: one paragraph per episode with absolute UTC times, then the excerpts
@@ -223,7 +226,7 @@ impl Episode {
             parts.push(plural(self.clicks, "click"));
         }
         if self.scrolls > 0 {
-            let runs = if self.scroll_runs < self.scrolls && self.scroll_runs > 0 {
+            let runs = if self.scroll_runs < self.scrolls && self.scroll_runs > 1 {
                 format!(" in {} runs", self.scroll_runs)
             } else {
                 String::new()
@@ -490,9 +493,23 @@ mod tests {
         assert_eq!(digest.coverage.gap, Some(Duration::from_secs(300)));
         assert_eq!(digest.coverage.from, t(300));
         assert_eq!(digest.episodes.first().unwrap().from, t(300));
-        assert!(digest.covers_since(), "it starts at the evidence it has");
+        assert!(
+            !digest.covers_since(),
+            "5 minutes of the interval are missing"
+        );
         let rendered = digest.render();
         assert!(rendered.contains("coverage gap: 5 min 0 s"), "{rendered}");
+    }
+
+    #[test]
+    fn a_ring_that_starts_after_the_interval_covers_nothing() {
+        // The recorder was cleared mid-interval and the ring's first entry is already past `at`:
+        // the gap is the whole interval, not a negative or empty stretch.
+        let digest = digest(t(0), t(100), &[], t(500), &[], None);
+        assert_eq!(digest.coverage.from, t(100));
+        assert_eq!(digest.coverage.gap, Some(Duration::from_secs(100)));
+        assert!(!digest.coverage.full());
+        assert!(!digest.covers_since());
     }
 
     #[test]
