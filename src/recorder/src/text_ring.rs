@@ -1,0 +1,218 @@
+//! The text-span ring (spec §2.2, #327): the last pages' bodies beside the event ring, in
+//! memory only. It answers "what did the page I just left say?" where the frame track answered
+//! "what did it look like".
+//!
+//! The body is stored in clear because the model needs it. Privacy comes from being memory-only
+//! plus the clearing policies (pause, allowlist, policy revision, conversation switch, process
+//! exit), never from hashing. `hash` only deduplicates an unchanged target (spec §2.2).
+//!
+//! The recorder is L2 and must not read text itself: the Probe reads and slices a body, then
+//! calls [`crate::api::Recorder::record_span`] (plan S5-1 layer rule).
+
+use std::collections::VecDeque;
+
+use contracts::TextSpan;
+
+/// A hard cap on the ring, so a page of churn cannot grow it without bound. The number of spans
+/// a consumer sends is a separate, smaller limit (`text-span-keep`, S5-2); this is the ring's own
+/// capacity, like `MAX_EVENTS` for the event track.
+pub(crate) const MAX_SPANS: usize = 200;
+
+/// Per-span body cap (spec §2.2 `text-span-chars`). The Probe slices before recording, so this
+/// is a guard against a caller that forgot, not the slicing policy.
+pub(crate) const MAX_SPAN_CHARS: usize = 400;
+
+/// The newest spans, oldest first, at most `keep` of them. Tests read it through
+/// [`crate::recording::Recording::spans`] until S5-2 hands spans to the clip.
+#[cfg(test)]
+pub(crate) fn recent(spans: &VecDeque<TextSpan>, keep: usize) -> Vec<TextSpan> {
+    let skip = spans.len().saturating_sub(keep);
+    spans.iter().skip(skip).cloned().collect()
+}
+
+pub(crate) struct TextRing {
+    /// Oldest first, as the event track keeps its events.
+    spans: VecDeque<TextSpan>,
+    max_chars: usize,
+}
+
+impl TextRing {
+    pub(crate) fn new(max_chars: usize) -> Self {
+        Self {
+            spans: VecDeque::new(),
+            max_chars,
+        }
+    }
+
+    /// Records one span. A span whose target and body hash match a span already in the ring
+    /// refreshes that entry instead of adding a duplicate: the page did not change, so it stays
+    /// one entry. The refreshed entry moves to the back, because the ring is read by position: a
+    /// page the user came back to is the newest one, even though it was first seen earlier.
+    /// Returns whether the ring now holds a new body.
+    pub(crate) fn record(&mut self, mut span: TextSpan) -> bool {
+        span.text = truncate_chars(span.text, self.max_chars);
+        if let Some(index) = self
+            .spans
+            .iter()
+            .position(|old| old.target == span.target && old.hash == span.hash)
+        {
+            let mut existing = self.spans.remove(index).expect("found by position");
+            existing.at = span.at;
+            self.spans.push_back(existing);
+            return false;
+        }
+        self.spans.push_back(span);
+        while self.spans.len() > MAX_SPANS {
+            self.spans.pop_front();
+        }
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.spans.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spans(&self) -> &VecDeque<TextSpan> {
+        &self.spans
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.spans.len()
+    }
+}
+
+/// Truncates to at most `max_chars` characters, keeping whole characters (no byte slicing).
+fn truncate_chars(mut text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let cut = text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    text.truncate(cut);
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use contracts::{BodyAnchor, TargetKey};
+
+    use super::*;
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn span(target: &str, body: &str, hash: u64) -> TextSpan {
+        TextSpan {
+            at: at(1),
+            target: TargetKey {
+                app_id: Some("edge.exe".into()),
+                host: Some(target.into()),
+                document: None,
+            },
+            text: body.into(),
+            total_chars: body.chars().count(),
+            anchor: BodyAnchor::Head,
+            hash,
+        }
+    }
+
+    #[test]
+    fn a_recorded_span_is_in_the_ring() {
+        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        assert!(ring.record(span("example.com", "first", 1)));
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.spans()[0].text, "first");
+    }
+
+    #[test]
+    fn the_same_target_and_body_refreshes_instead_of_duplicating() {
+        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        ring.record(span("example.com", "same", 7));
+        let mut again = span("example.com", "same", 7);
+        again.at = at(9);
+        assert!(!ring.record(again), "an unchanged page is not a new entry");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.spans()[0].at, at(9), "the revisit refreshes its time");
+    }
+
+    #[test]
+    fn a_page_the_user_came_back_to_becomes_the_newest_entry() {
+        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        ring.record(span("a.example", "page a", 1));
+        ring.record(span("b.example", "page b", 2));
+        // The body is unchanged, so this is one entry — but its position is now the newest.
+        assert!(!ring.record(span("a.example", "page a", 1)));
+        let texts: Vec<_> = ring.spans().iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["page b", "page a"]);
+        assert_eq!(
+            recent(ring.spans(), 1)[0].text,
+            "page a",
+            "the newest slice is the page just revisited"
+        );
+    }
+
+    #[test]
+    fn a_changed_body_on_the_same_target_is_a_new_entry() {
+        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        ring.record(span("example.com", "before", 1));
+        assert!(ring.record(span("example.com", "after", 2)));
+        assert_eq!(ring.len(), 2);
+    }
+
+    #[test]
+    fn the_ring_drops_the_oldest_span_at_its_capacity() {
+        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        for index in 0..=MAX_SPANS {
+            ring.record(span("example.com", &format!("page {index}"), index as u64));
+        }
+        assert_eq!(ring.len(), MAX_SPANS);
+        assert_eq!(ring.spans().front().unwrap().text, "page 1");
+        assert_eq!(
+            ring.spans().back().unwrap().text,
+            format!("page {MAX_SPANS}")
+        );
+    }
+
+    #[test]
+    fn a_body_longer_than_the_cap_is_truncated_without_splitting_a_character() {
+        let mut ring = TextRing::new(4);
+        let body = "汉".repeat(10);
+        ring.record(span("example.com", &body, 1));
+        assert_eq!(ring.spans()[0].text, "汉汉汉汉");
+        assert_eq!(
+            ring.spans()[0].total_chars,
+            10,
+            "the source length is not the slice length"
+        );
+    }
+
+    #[test]
+    fn recent_returns_the_newest_spans_oldest_first() {
+        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        for index in 0..5 {
+            ring.record(span("example.com", &format!("page {index}"), index as u64));
+        }
+        let newest = recent(ring.spans(), 2);
+        assert_eq!(
+            newest.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["page 3", "page 4"]
+        );
+        assert_eq!(recent(ring.spans(), 99).len(), 5);
+    }
+
+    #[test]
+    fn clear_empties_the_ring() {
+        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        ring.record(span("example.com", "first", 1));
+        ring.clear();
+        assert_eq!(ring.len(), 0);
+    }
+}
