@@ -414,11 +414,13 @@ impl Recording {
         let mut b = lock(&self.buffer);
         // Hold the buffer lock across publication and clearing. A snapshot therefore returns
         // either the old buffer before the change or the cleared buffer after it, never a mixture.
-        let before = self.driver.capture_policy_revision();
         self.driver.set_allowed_apps(apps);
         let revision = self.driver.capture_policy_revision();
-        let changed = revision != before;
-        if changed {
+        // Clear whenever the buffer is not on the driver's current revision, whether this save
+        // advanced it or a writer outside this Recorder did. The cached revision must never move
+        // without a clear: a no-op save after a foreign change would otherwise hide that change
+        // and keep bodies read under the old policy.
+        if b.policy_revision != revision {
             b.clear();
             b.active_since = now;
         }

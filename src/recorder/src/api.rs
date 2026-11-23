@@ -50,7 +50,8 @@ impl Recorder {
 
     /// Replaces the stable app ids whose pixels and text may reach model-bound context (#177,
     /// ADR-0003). Empty means no app is allowed; unidentified apps are always excluded. Any
-    /// change clears the buffer, since it may hold content captured under the old allowances.
+    /// change clears the buffer, since it may hold content captured under the old allowances;
+    /// so does a save with the same list when another writer changed the policy first.
     /// Recording continues around an excluded app: the driver leaves its pixels out, its focus
     /// event is generic, a tail has an unnamed `returned_to`, and its clicks and scrolls are
     /// dropped. The list is kept across [`Recorder::stop`] and [`Recorder::start`], and shared
@@ -2133,6 +2134,25 @@ mod tests {
         let spans = r.recording.spans(10);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].text, "after");
+        r.stop();
+    }
+
+    #[test]
+    fn a_noop_allowlist_save_does_not_hide_a_foreign_revision_change() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "before", 1)));
+
+        // Another writer changes the driver's policy; this Recorder has not seen it yet.
+        driver.set_allowed_apps(vec!["com.apple.mail".into()]);
+        // The app saves the same list again through this Recorder. That save publishes nothing
+        // new, but it must not quietly adopt the foreign revision without clearing.
+        r.set_allowed_apps(vec!["com.apple.mail".into()]);
+        assert!(
+            r.recording.spans(10).is_empty(),
+            "a save that changes nothing here still clears a revision it had not seen"
+        );
         r.stop();
     }
 
