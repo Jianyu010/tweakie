@@ -632,7 +632,10 @@ impl Recording {
         // copies. The revision only moves forward, so re-reading it after the copies tells whether
         // one landed in the window; such a clip is dropped rather than handed to the model.
         if self.driver.capture_policy_revision() != revision {
-            b.clear();
+            // Move the buffer onto the new revision in the same step. Clearing without updating
+            // the cached revision would make the next read clear a second time, discarding frames
+            // the loop legitimately captured under the new list in between (F5).
+            sync_policy(&mut b, &*self.driver, now);
             return AttentionClip {
                 hotkey_at: Some(now),
                 issues,
@@ -888,9 +891,10 @@ impl Recording {
             }
         };
         let events = b.events.since(from);
-        // As in a snapshot: a revision published mid-copy voids the tail, never partially.
+        // As in a snapshot: a revision published mid-copy voids the tail, never partially, and
+        // the buffer moves onto the new revision so nothing clears a second time (F5).
         if self.driver.capture_policy_revision() != revision {
-            b.clear();
+            sync_policy(&mut b, &*self.driver, now);
             return AttentionTail {
                 kind,
                 left_at,

@@ -127,6 +127,9 @@ mod tests {
         policy: TestPolicy,
         /// The pause check fails, as on a driver that cannot read it.
         pause_fails: std::sync::atomic::AtomicBool,
+        /// Publishes a foreign allowlist change on the Nth upcoming revision read (0 = off), so
+        /// a test can land one between two reads of a single operation.
+        revoke_in: std::sync::atomic::AtomicUsize,
         /// The focus check fails, as on a transient driver or permission error.
         focus_fails: std::sync::atomic::AtomicBool,
         /// The focused app has no name or id, as when a UWP app's hosted process cannot be
@@ -271,6 +274,16 @@ mod tests {
         }
         fn capture_policy(&self) -> CapturePolicy {
             self.policy.0.clone()
+        }
+        fn capture_policy_revision(&self) -> u64 {
+            let left = self.revoke_in.load(Ordering::Relaxed);
+            if left != 0 {
+                self.revoke_in.store(left - 1, Ordering::Relaxed);
+                if left == 1 {
+                    self.policy.0.set(vec!["com.apple.mail".into()]);
+                }
+            }
+            self.policy.0.revision()
         }
         fn permissions(&self) -> Vec<PermissionStatus> {
             vec![]
@@ -2192,6 +2205,38 @@ mod tests {
         assert!(
             clip.spans.is_empty(),
             "bodies from an app that may no longer be allowed must not reach the clip"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_revision_change_mid_snapshot_is_absorbed_once() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                // No further capture after the first, so only the snapshot reads the revision.
+                frame_interval: Duration::from_secs(60),
+                ..fast()
+            },
+        );
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        // The snapshot's first read (sync_policy) sees the old list; the second (the re-check
+        // after the copies) publishes the new one, so this clip is voided.
+        driver.revoke_in.store(2, Ordering::Relaxed);
+        let clip = r.snapshot(window());
+        assert!(
+            clip.frames.is_empty() && clip.spans.is_empty(),
+            "a copy made across a policy change is dropped"
+        );
+
+        // The voided clip moved the buffer onto the new revision in the same step. A stale cache
+        // would clear again on this read and refuse a body read after the change (F5).
+        assert!(
+            r.record_span(span("example.com", "after the change", 1)),
+            "a body read after the change is accepted at once"
         );
         r.stop();
     }
