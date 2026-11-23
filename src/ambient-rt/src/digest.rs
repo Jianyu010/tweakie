@@ -692,6 +692,25 @@ mod tests {
             rendered.contains("\"the page the user left\""),
             "{rendered}"
         );
+
+        // The lower bound is exclusive, and the cap above cannot show it: a span at exactly
+        // `since` belongs to the previous interval. With nothing newer competing, only the
+        // in-interval span may appear (F7).
+        let boundary = vec![
+            span(0, "at the interval start", 9),
+            span(500, "the page the user left", 2),
+        ];
+        let boundary_digest = digest(t(0), t(900), &[], t(0), &boundary, None);
+        let boundary_texts: Vec<&str> = boundary_digest
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(
+            boundary_texts,
+            vec!["the page the user left"],
+            "a body seen at `since` was delivered with the previous interval"
+        );
     }
 
     #[test]
