@@ -133,36 +133,46 @@ fn normalize(mut verdict: Verdict) -> Verdict {
 }
 
 /// Collapse the bubble's text to a single clean line and apply [`MAX_LINE_CHARS`]. A line with
-/// nothing visible in it becomes empty. Otherwise whitespace and zero-width spaces (U+200B, a
-/// word-break opportunity) become one space, other control and format (Cf) characters are
-/// dropped, and the result is cut after the limit. ZWNJ/ZWJ are kept inside visible text because
-/// they shape joiners, emoji sequences and scripts such as Persian; a line made only of them is
-/// still empty. The limit counts Unicode scalar
-/// values, which is what the schema's `maxLength` counts.
+/// nothing visible in it becomes empty. Otherwise whitespace becomes one space, control and
+/// format (Cf) characters are dropped, and the result is cut after the limit. ZWNJ/ZWJ are kept
+/// inside visible text because they shape joiners, emoji sequences and scripts such as Persian;
+/// a line made only of them is still empty. U+200B is a break opportunity: it becomes a space
+/// only between ASCII word characters, and is dropped elsewhere so CJK text gains no visible gap.
+/// The limit counts Unicode scalar values, which is what the schema's `maxLength` counts.
 fn one_line(line: &str) -> String {
-    let has_visible = line
-        .chars()
-        .any(|c| !c.is_whitespace() && !c.is_control() && !is_format(c));
+    let chars: Vec<char> = line.chars().collect();
+    let has_visible = chars
+        .iter()
+        .any(|c| !c.is_whitespace() && !c.is_control() && !is_format(*c));
     if !has_visible {
         return String::new();
     }
-    let flat: String = line
-        .chars()
-        .filter(|c| {
-            *c == '\u{200b}'
-                || c.is_whitespace()
-                || (!c.is_control() && (!is_format(*c) || matches!(c, '\u{200c}' | '\u{200d}')))
-        })
-        .map(|c| {
-            if c.is_whitespace() || c == '\u{200b}' {
-                ' '
-            } else {
-                c
+    let mut flat = String::with_capacity(line.len());
+    for (index, &c) in chars.iter().enumerate() {
+        if c == '\u{200b}' {
+            if is_ascii_word_neighbor(chars[..index].iter().rev())
+                && is_ascii_word_neighbor(chars[index + 1..].iter())
+            {
+                flat.push(' ');
             }
-        })
-        .collect();
+        } else if c.is_whitespace() {
+            flat.push(' ');
+        } else if c.is_control() || (is_format(c) && !matches!(c, '\u{200c}' | '\u{200d}')) {
+            continue;
+        } else {
+            flat.push(c);
+        }
+    }
     let words: Vec<&str> = flat.split_whitespace().collect();
     words.join(" ").chars().take(MAX_LINE_CHARS).collect()
+}
+
+/// Whether the nearest visible character in this direction is an ASCII word character, i.e. the
+/// side where a U+200B break should read as a space.
+fn is_ascii_word_neighbor<'a>(mut chars: impl Iterator<Item = &'a char>) -> bool {
+    chars
+        .find(|c| !c.is_whitespace() && !c.is_control() && !is_format(**c))
+        .is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 /// Unicode general category Cf: invisible format characters (zero-width space/joiners, soft
@@ -269,6 +279,16 @@ mod tests {
         assert_eq!(
             zero_width_space.line, "Try the",
             "a zero-width space is a word break, not a joiner"
+        );
+
+        let cjk_break = normalize(Verdict {
+            speak: true,
+            line: "你好\u{200b}世界".into(),
+            why: String::new(),
+        });
+        assert_eq!(
+            cjk_break.line, "你好世界",
+            "a break opportunity inside CJK adds no visible space"
         );
 
         for line in ["\u{200b}", "\u{200d}", "\u{00ad}", "\u{2060}", "\u{202e}"] {
