@@ -523,12 +523,36 @@ pub fn ask(app: AppHandle) {
     ask_with_prefill(app, None);
 }
 
-/// Opens the Ask panel with an optional pre-filled question/conclusion (e.g. expanded from a
-/// companion bubble), capturing the user's context and attention freeze *before* raising the UI.
+/// How an ask was opened.
+enum AskOpen {
+    /// The hotkey, the tray or the avatar. A prefill is the user's own question.
+    Fresh(Option<String>),
+    /// A proactive bubble's Expand: the remark is the assistant's opening turn, not a question
+    /// the user typed.
+    Bubble(String),
+}
+
+/// Opens the Ask panel with an optional pre-filled question, capturing the user's context and
+/// attention freeze *before* raising the UI.
 pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
+    open_ask(app, AskOpen::Fresh(prefill));
+}
+
+/// Opens the chatbox as a continuation of a proactive bubble: the remark becomes the assistant's
+/// opening turn, and the pre-UI capture is its ambient observation. The user's next question
+/// continues the same conversation instead of starting a fresh one.
+pub fn ask_from_bubble(app: AppHandle, remark: String) {
+    open_ask(app, AskOpen::Bubble(remark));
+}
+
+fn open_ask(app: AppHandle, open: AskOpen) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<App>();
-        if prefill.is_none()
+        let prefill = match &open {
+            AskOpen::Fresh(prefill) => prefill.clone(),
+            AskOpen::Bubble(_) => None,
+        };
+        if matches!(open, AskOpen::Fresh(None))
             && let Some(panel) = app.get_webview_window(PANEL)
             && panel.is_visible().unwrap_or(false)
         {
@@ -670,9 +694,19 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
             }
             payload
         };
+        // A bubble's continuation keeps the observation it was opened from as that turn's
+        // history-safe description (no screenshot bytes), never as a user question. The next
+        // question still sends the full capture with the conversation.
+        let observation = match &open {
+            AskOpen::Bubble(_) => context.describe_for_history(),
+            AskOpen::Fresh(_) => String::new(),
+        };
         // The clip goes with the session: the hunt's Attention step reads it on submit, after the
         // panel is up (#4).
         lock(&state.session).reset_with_payload(context, clip, payload);
+        if let AskOpen::Bubble(remark) = &open {
+            lock(&state.session).resume_from_bubble(remark, &observation);
+        }
         // The readers are started now, before the panel appears: at submit the panel is
         // frontmost and a second look would be refused (spec §3.0).
         if !state.readers.is_empty() {

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use ambient_rt::api::{AnalysisResult, Cancel, HuntInput, Lane, PanelState, fallback, hunt};
-use contracts::{ContextBundle, EvidenceContent, Issue, IssueKind, OutputGrade};
+use ambient_rt::api::{Cancel, HuntInput, Lane, PanelState, fallback, hunt};
+use contracts::{ContextBundle, EvidenceContent, Issue, IssueKind};
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
@@ -833,19 +833,22 @@ pub fn companion_avatar_click(app: AppHandle) {
     crate::ask_with_prefill(app, None);
 }
 
+/// A bubble's Expand opens a conversation only while the proactive path is on. Turning that
+/// switch off is the documented rollback for S8: the bubble is dismissed and nothing is captured
+/// or sent.
+fn bubble_may_open_conversation(rules: &rules::RuleSet) -> bool {
+    rules.proactive.enabled
+}
+
 #[tauri::command]
 pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: BubbleAction) {
     let now = crate::now_ms();
-    let (expanded_text, scene) = {
-        let mut companion = lock(&state.companion);
-        let expanded = companion.handle_bubble_action(now, action);
-        (expanded, companion.active_scene())
-    };
+    let expanded_text = lock(&state.companion).handle_bubble_action(now, action);
     crate::sync_companion_overlays(&app);
-    if let Some(text) = expanded_text {
-        let mut result = AnalysisResult::of(&scene, OutputGrade::RaisedChatbox);
-        result.text = Some(text);
-        crate::submit_companion_analysis(&app, result, Some(OutputGrade::RaisedChatbox));
+    if let Some(text) = expanded_text
+        && bubble_may_open_conversation(&lock(&state.rules))
+    {
+        crate::ask_from_bubble(app, text);
     }
 }
 
@@ -996,6 +999,17 @@ mod tests {
             id: id.into(),
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn the_proactive_switch_is_the_bubble_conversation_rollback() {
+        let mut rules = rules::RuleSet::default();
+        assert!(
+            !bubble_may_open_conversation(&rules),
+            "off by default, so no bubble raises a conversation"
+        );
+        rules.proactive.enabled = true;
+        assert!(bubble_may_open_conversation(&rules));
     }
 
     #[test]
