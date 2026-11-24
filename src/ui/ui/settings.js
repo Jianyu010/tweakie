@@ -22,7 +22,7 @@ const { listen } = TAURI.event;
  *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
- *   proactiveConsent: string, usageRules: UsageRules }} SettingsState
+ *   proactiveConsent: string, usageRules: UsageRules, rulesChangedOnDisk: boolean }} SettingsState
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
  *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
@@ -47,6 +47,13 @@ const { listen } = TAURI.event;
  *   latencyMs: number }} UsageCall
  * @typedef {{ today: UsageSides, week: UsageSides, recent: UsageCall[], hourCalls: number,
  *   hourTokens: number, persisted: boolean, persistSetting: boolean, issues: string[] }} UsageView
+ * @typedef {{ clearedHours: number, clearedCalls: number, issues: string[] }} UsageClearView
+ * @typedef {{ key: string, rulesKey: string, label: string, value: number, default: number,
+ *   min: number, max: number, unit: string, applies: string }} AdvancedField
+ * @typedef {{ id: string, when: string, response: string, enabled: boolean }} ActivationRow
+ * @typedef {{ budgets: AdvancedField[], debounce: AdvancedField[], persona: AdvancedField[],
+ *   activation: ActivationRow[], deniedApps: string[], visualApps: string[],
+ *   rulesPath: string, rulesChangedOnDisk: boolean }} AdvancedState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -112,6 +119,7 @@ function showPage(page, focusTitle = false) {
   }
   // Counts move while the window stays open, so the page reads them whenever it is shown.
   if (page === "usage") loadUsage();
+  if (page === "advanced") loadAdvanced();
 }
 
 for (const nav of document.querySelectorAll(".nav-item")) {
@@ -247,7 +255,8 @@ async function refresh() {
   $("api").hidden = !isApiAgent(s.agent);
   keySaved = s.apiKeySaved;
   if (isApiAgent(s.agent)) {
-    fillModelFields(s);
+    // Same rule as the other forms: an edit waits for its own Save (F8).
+    if (!modelDirty) fillModelFields(s);
     renderSecretStatus(s);
   }
 
@@ -269,7 +278,24 @@ async function refresh() {
   const rulesNote = $("rules-note");
   rulesNote.hidden = !s.rulesNote;
   rulesNote.textContent = s.rulesNote ?? "";
+  // The same refusal must be visible on Advanced, whose values are then the defaults (F5).
+  const advRulesNote = $("adv-rules-note");
+  advRulesNote.hidden = !s.rulesNote;
+  advRulesNote.textContent = s.rulesNote ?? "";
+  rulesRejected = !!s.rulesNote;
+  // A hand edit to rules.toml is only applied by Reload, so the page says it is waiting.
+  const mtimeNote = $("rules-mtime");
+  mtimeNote.hidden = !s.rulesChangedOnDisk;
+  mtimeNote.textContent = s.rulesChangedOnDisk
+    ? "rules.toml changed on disk. Reload to apply the hand edit; saves are refused until you do."
+    : "";
+  flagPage("advanced", s.rulesChangedOnDisk || !!s.rulesNote);
   if (currentPage === "usage") loadUsage();
+  if (currentPage === "advanced") {
+    setAdvancedChanged(s.rulesChangedOnDisk);
+    // Redraw from the file unless the page holds edits its own Save has not accepted yet.
+    if (!advancedDirty) loadAdvanced();
+  }
 }
 
 /* ---- Access --------------------------------------------------------------- */
@@ -290,7 +316,7 @@ function renderAccessPill(s) {
     pill.className = "pill warn";
     pill.textContent = `${granted} of ${total} granted`;
   }
-  flagPage("access", missing > 0);
+  flagPage("access", missing > 0 || s.rulesChangedOnDisk || !!s.rulesNote);
 }
 
 /** @param {SettingsState} s */
@@ -496,6 +522,11 @@ let proactiveDirty = false;
 let activityDirty = false;
 /** The Usage form has an edit that its Save has not accepted yet (F13). */
 let usageDirty = false;
+/**
+ * The Model form holds edits not saved yet. A background refresh (window focus, a rules or
+ * recording event) then leaves the endpoint, model id and image switch alone (F8).
+ */
+let modelDirty = false;
 
 /** @param {string} consent */
 function applyConsent(consent) {
@@ -629,6 +660,12 @@ function fieldsForViolation(key) {
   if (table === "proactive") return PROACTIVE_FIELD_IDS[name] ?? [];
   if (table === "usage") {
     const id = USAGE_FIELD_IDS[name];
+    return id ? [id] : [];
+  }
+  // Advanced rows are rendered from Rust's own field list, so the key→input mapping is built
+  // while they render instead of being copied here.
+  if (table === "budgets" || table === "debounce" || table === "persona") {
+    const id = ADVANCED_RULE_IDS.get(key);
     return id ? [id] : [];
   }
   return [];
@@ -887,6 +924,251 @@ async function loadUsage() {
   }
 }
 
+/* ---- Advanced ------------------------------------------------------------- */
+
+/**
+ * The Advanced page edits the numeric rule tables that have no home on the other pages. Rows,
+ * values, defaults and ranges all come from `advanced_state`, so the page cannot drift from the
+ * tables that enforce them; this file only lays them out and remembers which row changed.
+ */
+let advancedDirty = false;
+/** rules.toml exists but was rejected: the defaults are in effect, so the page must say so. */
+let rulesRejected = false;
+/** @type {AdvancedState | null} */
+let advancedView = null;
+/** rules key (`budgets.oneshot-model-max-tokens`) → the input that shows it. */
+/** @type {Map<string, string>} */
+const ADVANCED_RULE_IDS = new Map();
+
+/** @param {string} word */
+function titleCase(word) {
+  return word.replace(/-/g, " ").replace(/^./, (c) => c.toUpperCase());
+}
+
+/**
+ * One numeric row. The dot and Reset appear only while the value differs from Rust's default,
+ * so a settled page stays quiet.
+ * @param {AdvancedField} field
+ */
+function advancedRow(field) {
+  const row = document.createElement("div");
+  row.className = "row";
+  const text = document.createElement("span");
+  text.className = "row-text";
+  const title = document.createElement("span");
+  title.className = "row-title";
+  title.textContent = field.label;
+  const dot = Object.assign(document.createElement("span"), { className: "row-dot" });
+  dot.hidden = true;
+  title.append(dot);
+  text.append(
+    title,
+    Object.assign(document.createElement("span"), {
+      className: "row-desc",
+      textContent: `Default ${field.default} ${field.unit} · range ${field.min}–${field.max} · takes effect: ${field.applies}`,
+    }),
+  );
+  const control = document.createElement("span");
+  control.className = "adv-input";
+  const input = document.createElement("input");
+  input.type = "number";
+  input.id = `adv-${field.key}`;
+  input.min = String(field.min);
+  input.max = String(field.max);
+  input.value = String(field.value);
+  input.setAttribute("aria-label", field.label);
+  ADVANCED_RULE_IDS.set(field.rulesKey, input.id);
+  const unit = Object.assign(document.createElement("span"), { className: "hint", textContent: field.unit });
+  const reset = Object.assign(document.createElement("button"), {
+    className: "btn ghost row-reset",
+    textContent: "Reset",
+    type: "button",
+  });
+  reset.hidden = true;
+  const sync = () => {
+    const changed = Number(input.value) !== field.default;
+    dot.hidden = !changed;
+    reset.hidden = !changed;
+  };
+  input.addEventListener("input", () => {
+    advancedDirty = true;
+    sync();
+  });
+  reset.onclick = () => {
+    input.value = String(field.default);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+  };
+  sync();
+  control.append(input, unit, reset);
+  row.append(text, control);
+  return row;
+}
+
+/** @param {string} id @param {AdvancedField[]} fields */
+function renderAdvancedFields(id, fields) {
+  $(id).replaceChildren(...fields.map(advancedRow));
+}
+
+/**
+ * Triggers are data: the file decides which rows exist and what they respond with. Only the
+ * enable switch is editable here, so an unknown mapping cannot be invented from the page.
+ * @param {ActivationRow[]} rows
+ */
+function renderActivation(rows) {
+  const list = $("adv-activation");
+  if (rows.length === 0) {
+    list.replaceChildren(Object.assign(document.createElement("div"), {
+      className: "row status",
+      textContent: "No activation rows in the file.",
+    }));
+    return;
+  }
+  list.replaceChildren(...rows.map((row) => {
+    const label = document.createElement("label");
+    label.className = "row";
+    const text = document.createElement("span");
+    text.className = "row-text";
+    text.append(
+      Object.assign(document.createElement("span"), {
+        className: "row-title",
+        textContent: titleCase(row.when),
+      }),
+      Object.assign(document.createElement("span"), {
+        className: "row-desc",
+        textContent: `${titleCase(row.response)} · ${row.id}`,
+      }),
+    );
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.className = "switch";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", `Enable ${titleCase(row.when)}`);
+    toggle.checked = row.enabled;
+    toggle.dataset.activationId = row.id;
+    toggle.addEventListener("change", () => {
+      advancedDirty = true;
+    });
+    label.append(text, toggle);
+    return label;
+  }));
+}
+
+/** @param {boolean} changed */
+function setAdvancedChanged(changed) {
+  $("adv-changed").hidden = !changed;
+  // A rejected file keeps the rail flag too: the values shown are defaults, not the file's.
+  flagPage("advanced", changed || rulesRejected);
+}
+
+/** @param {AdvancedState} state */
+function renderAdvanced(state) {
+  advancedView = state;
+  ADVANCED_RULE_IDS.clear();
+  renderAdvancedFields("adv-budgets", state.budgets);
+  renderAdvancedFields("adv-debounce", state.debounce);
+  renderAdvancedFields("adv-persona", state.persona);
+  renderActivation(state.activation);
+  /** @type {HTMLTextAreaElement} */ ($("adv-denied-apps")).value = state.deniedApps.join("\n");
+  /** @type {HTMLTextAreaElement} */ ($("adv-visual-apps")).value = state.visualApps.join("\n");
+  const path = $("adv-path");
+  path.textContent = state.rulesPath;
+  path.title = state.rulesPath;
+  setAdvancedChanged(state.rulesChangedOnDisk);
+}
+
+/**
+ * Reads the tables into the page. Unsaved edits win over a plain load (F3): a navigation to the
+ * page, or a response that arrives after typing began, must not wipe the draft. A Reload passes
+ * `force` because the command has just adopted the file, so the form must adopt it too (F1).
+ * @param {boolean} [force]
+ */
+async function loadAdvanced(force = false) {
+  if (advancedDirty && !force) return;
+  try {
+    /** @type {AdvancedState} */
+    const state = await invoke("advanced_state");
+    // Edits started while the read was in flight: keep them.
+    if (advancedDirty && !force) return;
+    advancedDirty = false;
+    renderAdvanced(state);
+  } catch (e) {
+    showStatus("adv-rules-status", `Could not read advanced settings: ${e}`, "error");
+  }
+}
+
+/** @param {string} raw */
+function wholeNumber(raw) {
+  // The inputs accept `1.5` and `-1`; the command's u64 cannot. Range validation then names the
+  // field instead of a deserialization error (F4).
+  const value = Math.trunc(Number(raw));
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** The Advanced inputs that the command would refuse, checked before invoking it (F4). */
+function advancedProblems() {
+  /** @type {RuleViolation[]} */
+  const problems = [];
+  const fields = [
+    ...(advancedView?.budgets ?? []),
+    ...(advancedView?.debounce ?? []),
+    ...(advancedView?.persona ?? []),
+  ];
+  for (const field of fields) {
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
+    const value = Number(input?.value);
+    if (!Number.isInteger(value) || value < field.min || value > field.max) {
+      problems.push({
+        key: field.rulesKey,
+        message: `must be a whole number in ${field.min}..=${field.max} (got ${input?.value || "nothing"})`,
+      });
+    }
+  }
+  return problems;
+}
+
+function advancedInputFromForm() {
+  const values = (/** @type {AdvancedField[]} */ fields) => {
+    /** @type {Record<string, number>} */
+    const out = {};
+    for (const field of fields) {
+      const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
+      out[field.key] = input ? wholeNumber(input.value) : field.value;
+    }
+    return out;
+  };
+  /** @type {string[]} */
+  const activation = [];
+  for (const toggle of document.querySelectorAll("#adv-activation input[data-activation-id]")) {
+    const input = /** @type {HTMLInputElement} */ (toggle);
+    if (input.checked) activation.push(/** @type {string} */ (input.dataset.activationId));
+  }
+  /** @param {string} id */
+  const lines = (id) => /** @type {HTMLTextAreaElement} */ ($(id)).value.split(/\r?\n/);
+  const persona = advancedView ? advancedView.persona[0] : undefined;
+  const personaInput = persona
+    ? /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${persona.key}`))
+    : null;
+  return {
+    budgets: values(advancedView?.budgets ?? []),
+    debounce: values(advancedView?.debounce ?? []),
+    personaComments: personaInput ? wholeNumber(personaInput.value) : 0,
+    activation,
+    deniedApps: lines("adv-denied-apps"),
+    visualApps: lines("adv-visual-apps"),
+  };
+}
+
+/** @param {AdvancedField[]} fields */
+function resetAdvancedGroup(fields) {
+  for (const field of fields) {
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
+    if (!input) continue;
+    input.value = String(field.default);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+}
+
 async function checkClaudeCode() {
   $("cc-status").textContent = "Checking…";
   $("cc-status").textContent = await invoke("claude_code_status");
@@ -902,6 +1184,8 @@ agentSelect.onchange = async () => {
     showStatus("model-status", String(e), "error");
     return;
   }
+  // A new agent redraws its own endpoint hints, so the Model form follows the saved values.
+  modelDirty = false;
   await refresh();
   showStatus("model-status", "", "muted");
   showStatus("connection-status", "", "muted");
@@ -958,6 +1242,8 @@ $("model-save").onclick = async () => {
       model: modelInput.value.trim(),
       supportsImages: supportsImages.checked,
     });
+    // The save accepted these values; the refresh below may replace the form again.
+    modelDirty = false;
     await refresh();
     showStatus("model-status", "Model settings saved.", "ok");
   } catch (e) {
@@ -1014,6 +1300,15 @@ for (const input of [baseUrl, modelInput]) {
       e.preventDefault();
       $("model-save").click();
     }
+  });
+}
+
+for (const input of [baseUrl, modelInput, supportsImages]) {
+  input.addEventListener("input", () => {
+    modelDirty = true;
+  });
+  input.addEventListener("change", () => {
+    modelDirty = true;
   });
 }
 
@@ -1153,17 +1448,41 @@ $("usage-rules-save").onclick = async () => {
 };
 
 $("usage-refresh").onclick = () => loadUsage();
-$("usage-clear").onclick = async () => {
-  if (!confirm("Delete all usage records? The hourly budget starts from zero.")) return;
+
+// The clear confirmation is a native dialog so focus stays inside it and Esc cancels. Its text
+// names what is and is not reset before the button does anything.
+const usageDialog = /** @type {HTMLDialogElement} */ ($("usage-clear-dialog"));
+$("usage-clear").onclick = () => usageDialog.showModal();
+$("usage-clear-cancel").onclick = () => usageDialog.close();
+usageDialog.addEventListener("click", (e) => {
+  // A click on the backdrop lands on the dialog element itself, but so does a click on the
+  // dialog's own padding; only the backdrop is outside its box (F11).
+  const box = usageDialog.getBoundingClientRect();
+  const outside =
+    e.clientX < box.left ||
+    e.clientX > box.right ||
+    e.clientY < box.top ||
+    e.clientY > box.bottom;
+  if (e.target === usageDialog && outside) usageDialog.close();
+});
+$("usage-clear-confirm").onclick = async () => {
+  usageDialog.close();
   const status = $("usage-status");
   try {
-    /** @type {string[]} */
-    const issues = await invoke("clear_usage");
+    /** @type {UsageClearView} */
+    const result = await invoke("clear_usage");
     await loadUsage();
-    status.className = issues.length ? "status warn" : "status ok";
-    status.textContent = issues.length
-      ? `Cleared, but the store reported: ${issues.join(" ")}`
-      : "Usage records cleared.";
+    const hours =
+      result.clearedHours === 0
+        ? "No hourly totals were stored"
+        : `Cleared ${result.clearedHours} hourly ${result.clearedHours === 1 ? "bucket" : "buckets"}`;
+    const calls =
+      result.clearedCalls === 0
+        ? ""
+        : ` and ${result.clearedCalls} recent ${result.clearedCalls === 1 ? "call" : "calls"}`;
+    const issues = result.issues.length ? ` The store reported: ${result.issues.join(" ")}` : "";
+    status.className = result.issues.length ? "status warn" : "status ok";
+    status.textContent = `${hours}${calls}. This hour's budget starts from 0 again.${issues}`;
   } catch (e) {
     status.className = "status error";
     status.textContent = String(e);
@@ -1173,6 +1492,8 @@ $("rules-reload").onclick = async () => {
   showStatus("rules-reload-status", "Reloading…", "muted");
   try {
     await invoke("reload_rules");
+    // Adopt the file here too: a draft on Advanced must not overwrite what was just reloaded.
+    await loadAdvanced(true);
     await refresh();
     const rejected = !$("rules-note").hidden;
     showStatus(
@@ -1187,8 +1508,96 @@ $("rules-reload").onclick = async () => {
   }
 };
 
+$("adv-reload").onclick = async () => {
+  showStatus("adv-rules-status", "Reloading…", "muted");
+  try {
+    await invoke("reload_rules");
+    // The app now holds the file's values; the form must adopt them even if it held a draft,
+    // or its next Save would overwrite what was just loaded (F1).
+    await loadAdvanced(true);
+    await refresh();
+    const rejected = !$("rules-note").hidden;
+    showStatus(
+      "adv-rules-status",
+      rejected
+        ? "Reloaded, but the file was rejected; the defaults are in effect."
+        : "Rule file reloaded.",
+      rejected ? "warn" : "ok",
+    );
+  } catch (e) {
+    showStatus("adv-rules-status", errorText(e), "error");
+  }
+};
+
+$("adv-open").onclick = async () => {
+  try {
+    await invoke("open_rules_file");
+    showStatus("adv-rules-status", "Opened rules.toml in the default editor.", "muted");
+  } catch (e) {
+    showStatus("adv-rules-status", `Could not open rules.toml: ${e}`, "error");
+  }
+};
+
+$("advanced-save").onclick = async () => {
+  // The page has not read the tables yet: there is nothing coherent to save.
+  if (!advancedView) return;
+  clearViolations();
+  const problems = advancedProblems();
+  if (problems.length > 0) {
+    renderViolations(problems);
+    showStatus("advanced-status", "Fix the highlighted fields.", "error");
+    return;
+  }
+  showStatus("advanced-status", "Saving…", "muted");
+  try {
+    /** @type {AdvancedState} */
+    const state = await invoke("save_advanced", { input: advancedInputFromForm() });
+    advancedDirty = false;
+    renderAdvanced(state);
+    showStatus("advanced-status", "Advanced settings saved and in effect.", "ok");
+  } catch (e) {
+    renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
+    showStatus("advanced-status", errorText(e), "error");
+  }
+};
+
+/** @param {string} id @param {() => void} run */
+function onGroupReset(id, run) {
+  $(id).onclick = (e) => {
+    // The button sits inside a <summary>; without this the click would also fold the group.
+    e.preventDefault();
+    e.stopPropagation();
+    advancedDirty = true;
+    run();
+  };
+}
+onGroupReset("adv-budgets-reset", () => {
+  if (advancedView) resetAdvancedGroup(advancedView.budgets);
+});
+onGroupReset("adv-debounce-reset", () => {
+  if (advancedView) resetAdvancedGroup(advancedView.debounce);
+});
+onGroupReset("adv-persona-reset", () => {
+  if (advancedView) resetAdvancedGroup(advancedView.persona);
+});
+onGroupReset("adv-privacy-reset", () => {
+  // Both lists default to empty; clearing widens capture, so it waits for Save like any edit.
+  for (const id of ["adv-denied-apps", "adv-visual-apps"]) {
+    /** @type {HTMLTextAreaElement} */ ($(id)).value = "";
+  }
+});
+
+for (const id of ["adv-denied-apps", "adv-visual-apps"]) {
+  $(id).addEventListener("input", () => {
+    advancedDirty = true;
+  });
+}
+
 // The tray toggles recording too; keep the switch in step with it.
 listen("recording-changed", () => refresh());
+// Coming back to the window re-reads the state, which compares rules.toml's mtime: a hand edit
+// made while the window was behind another one shows its Reload hint on arrival.
+window.addEventListener("focus", () => refresh());
 // A rules save or a hand-edit reload changes what every reader sees; redraw from the state.
 listen("rules-changed", () => refresh());
 

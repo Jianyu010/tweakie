@@ -122,6 +122,31 @@
     .field > label { font-size: 13px; }
     .field-input { display: flex; align-items: center; gap: 8px; }
     .field-input > input { flex: 1; }
+    .field-note { font-size: 12px; line-height: 1.4; color: var(--muted); }
+
+    /* The Advanced rail item sits at the bottom, away from the everyday pages. */
+    .rail-spacer { flex: 1 1 auto; }
+    /* A changed row: one dot beside its title and a Reset that returns it to the default. */
+    .row-dot { display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent); vertical-align: 1px; }
+    .adv-input { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; flex: none; }
+    .adv-input input { width: 104px; text-align: right; }
+    .adv-input .field-error { flex-basis: 100%; text-align: right; }
+    .row-reset { font-size: 12px; }
+    /* Advanced groups fold away one at a time; the summary keeps the card head's look. */
+    details.adv-group > summary { cursor: default; }
+    details.adv-group > summary::before { content: "▸"; flex: none; width: 10px; font-size: 11px; color: var(--muted); }
+    details.adv-group[open] > summary::before { content: "▾"; }
+    details.adv-group > div { border-top: 1px solid var(--row-line); }
+    textarea { font: inherit; min-height: 68px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--card-line); background: var(--field-bg); color: var(--fg); resize: vertical; }
+    textarea:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--nav-active); }
+
+    /* The usage clear confirmation. A native dialog keeps focus inside and closes on Esc. */
+    dialog { max-width: 420px; padding: 18px 20px; border: 1px solid var(--card-line); border-radius: 12px; background: var(--card-bg); color: var(--fg); box-shadow: 0 12px 40px rgba(0, 0, 0, 0.22); }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.32); }
+    dialog h2 { margin: 0 0 10px; font-size: 15px; }
+    dialog p { margin: 0 0 8px; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+    dialog p:last-of-type { margin-bottom: 0; }
+    .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 
     select, input[type=password], input[type=text], input[type=url], input[type=search], input[type=number] {
       font: inherit;
@@ -262,6 +287,14 @@
         <span class="nav-label">Shortcut</span>
         <span class="nav-flag" data-flag="shortcut" hidden aria-hidden="true"></span>
       </button>
+
+      <div class="rail-spacer" aria-hidden="true"></div>
+
+      <button class="nav-item" type="button" data-page="advanced" aria-label="Advanced" title="Advanced">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 4.2h11.2M2.4 8h11.2M2.4 11.8h11.2"/><circle cx="5.4" cy="4.2" r="1.5"/><circle cx="10.6" cy="8" r="1.5"/><circle cx="6.8" cy="11.8" r="1.5"/></svg>
+        <span class="nav-label">Advanced</span>
+        <span class="nav-flag" data-flag="advanced" hidden aria-hidden="true"></span>
+      </button>
     </nav>
 
     <main class="content">
@@ -353,12 +386,13 @@
           <div class="row">
             <span class="row-text">
               <span class="row-title">Rule file</span>
-              <span class="row-desc">rules.toml holds the numbers on these pages. A hand edit applies after Reload; saving from the pages rewrites the file.</span>
+              <span class="row-desc">rules.toml holds the numbers on these pages. A hand edit applies after Reload; while the file is newer, saves are refused rather than overwriting it.</span>
             </span>
             <span class="spacer"></span>
             <button id="rules-reload" class="btn ghost" type="button">Reload</button>
           </div>
           <div id="rules-reload-status" class="status" aria-live="polite"></div>
+          <div id="rules-mtime" class="status warn" role="status" hidden></div>
         </section>
 
         <section class="card">
@@ -474,6 +508,11 @@
             were sent, the outcome and the latency. Never text, titles, URLs or screenshots.
             Hourly totals stay on this computer for the retention window set below; the
             per-call list lasts until Tweakie restarts.
+          </div>
+          <div class="card-note">
+            Prompt caching: providers do not report cached input tokens to Tweakie yet, so every
+            input token is counted in full. A cached call looks more expensive here than on the
+            provider's bill; cached tokens are not free, they are just cheaper.
           </div>
           <div class="row">
             <span class="row-text">
@@ -697,8 +736,124 @@
           <div id="hotkey-note" class="row status warn" hidden></div>
         </section>
       </section>
+
+      <section class="page" id="page-advanced" hidden>
+        <header class="page-head">
+          <div>
+            <h1 tabindex="-1">Advanced</h1>
+            <p class="sub">The numbers behind the other pages, and the full rule file.</p>
+          </div>
+        </header>
+
+        <div id="adv-changed" class="callout warn" hidden>
+          rules.toml changed on disk since these pages loaded. Reload to read the new values —
+          saves are refused until you do, so the hand edit is not overwritten.
+        </div>
+
+        <div id="adv-rules-note" class="callout warn" hidden></div>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Rule file</h2>
+            <span class="spacer"></span>
+            <button id="adv-open" class="btn ghost" type="button">Open file</button>
+            <button id="adv-reload" class="btn ghost" type="button">Reload</button>
+          </div>
+          <div class="card-note">
+            Every value on these pages lives in this file. A hand edit applies after Reload;
+            while the file is newer than the loaded copy, saves are refused instead of
+            overwriting the edit and its comments.
+          </div>
+          <div id="adv-path" class="status"></div>
+          <div id="adv-rules-status" class="status" aria-live="polite"></div>
+        </section>
+
+        <section class="card">
+          <details class="adv-group" open>
+            <summary class="card-head">
+              <h2>Cost caps</h2>
+              <span class="spacer"></span>
+              <button id="adv-budgets-reset" class="btn ghost" type="button">Reset group</button>
+            </summary>
+            <div id="adv-budgets"></div>
+          </details>
+        </section>
+
+        <section class="card">
+          <details class="adv-group" open>
+            <summary class="card-head">
+              <h2>Response rhythm</h2>
+              <span class="spacer"></span>
+              <button id="adv-debounce-reset" class="btn ghost" type="button">Reset group</button>
+            </summary>
+            <div id="adv-debounce"></div>
+          </details>
+        </section>
+
+        <section class="card">
+          <details class="adv-group" open>
+            <summary class="card-head"><h2>Triggers</h2></summary>
+            <div class="card-note">
+              Which events earn a look. The trigger and its response are fixed; a hand edit can add
+              rows, which then appear here for switching.
+            </div>
+            <div id="adv-activation"></div>
+          </details>
+        </section>
+
+        <section class="card">
+          <details class="adv-group" open>
+            <summary class="card-head">
+              <h2>Persona</h2>
+              <span class="spacer"></span>
+              <button id="adv-persona-reset" class="btn ghost" type="button">Reset group</button>
+            </summary>
+            <div id="adv-persona"></div>
+          </details>
+        </section>
+
+        <section class="card">
+          <details class="adv-group" open>
+            <summary class="card-head">
+              <h2>Privacy lists</h2>
+              <span class="spacer"></span>
+              <button id="adv-privacy-reset" class="btn ghost" type="button">Reset group</button>
+            </summary>
+            <div class="field">
+              <label for="adv-denied-apps">Never captured (one app per line)</label>
+              <textarea id="adv-denied-apps" spellcheck="false" rows="4"></textarea>
+              <div class="field-note">Matching apps are never captured, whatever their allowlist switch says.</div>
+            </div>
+            <div class="field">
+              <label for="adv-visual-apps">Counted as visual (one app per line)</label>
+              <textarea id="adv-visual-apps" spellcheck="false" rows="4"></textarea>
+              <div class="field-note">Apps whose gate result feeds the Visual class used by proactive looks. Only apps whose text cannot carry the answer belong here.</div>
+            </div>
+          </details>
+        </section>
+
+        <section class="card">
+          <div class="row">
+            <span class="row-text">
+              <span id="advanced-status" class="status" aria-live="polite"></span>
+            </span>
+            <button id="advanced-save" class="btn primary" type="button">Save</button>
+          </div>
+        </section>
+      </section>
     </main>
   </div>
+
+  <dialog id="usage-clear-dialog" aria-labelledby="usage-clear-title">
+    <h2 id="usage-clear-title">Clear usage records?</h2>
+    <p>Resets this hour's budget bucket to zero, so the hourly budget can be spent again from now.</p>
+    <p>Does not clear history, screenshots or the app allowlist — none of those live in the usage records.</p>
+    <p>Does not reset today's proactive bubble cap; that keeps its own count.</p>
+    <div class="dialog-actions">
+      <button id="usage-clear-cancel" class="btn" type="button">Cancel</button>
+      <button id="usage-clear-confirm" class="btn primary" type="button">Clear records</button>
+    </div>
+  </dialog>
   <script src="settings.js"></script>
 </body>
 </html>

@@ -112,6 +112,9 @@ pub struct App {
     /// Serializes the rule read-edit-write cycles. Every save writes the same temp path and
     /// renames it, so two overlapping saves could install a partial file (F5).
     pub rules_save: Mutex<()>,
+    /// The `rules.toml` modification time this app last loaded or wrote. Settings compares it
+    /// with the file on disk to offer Reload after a hand edit (S6-6 slice 3).
+    pub rules_mtime: Mutex<Option<SystemTime>>,
     /// The proactive switch's authority (`BubbleGate`): consent, the off switch and today's
     /// counts. Settings edits the numbers; only an answered prompt or the switch turns it on.
     pub gate: Mutex<ambient_rt::api::BubbleGate>,
@@ -211,6 +214,27 @@ pub fn now_ms() -> u64 {
 /// Locks a mutex, ignoring poisoning: state stays usable after a panicked command.
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The driver's key form (trimmed, case-folded; Windows path separators folded to `\`), so a
+/// "never captured" entry matches the allowlist entry it mirrors the way the driver matches them.
+fn capture_key(value: &str) -> String {
+    let value = value.trim().to_lowercase();
+    if cfg!(target_os = "windows") {
+        value.replace('/', "\\")
+    } else {
+        value
+    }
+}
+
+/// The ids a capture may show: the Settings allowlist minus the rule table's "never captured"
+/// list. The deny list wins over an allow switch, as the Advanced page promises.
+fn capture_allowlist(allowed: Vec<String>, denied: &[String]) -> Vec<String> {
+    let denied: Vec<String> = denied.iter().map(|id| capture_key(id)).collect();
+    allowed
+        .into_iter()
+        .filter(|id| !denied.contains(&capture_key(id)))
+        .collect()
 }
 
 impl App {
@@ -447,11 +471,15 @@ impl App {
 
     /// [`Self::apply_allowed_apps`] with `policy_change` already held by the caller.
     pub fn apply_allowed_apps_locked(&self) {
-        let keys: Vec<String> = lock(&self.settings)
+        let allowed: Vec<String> = lock(&self.settings)
             .allowed_apps
             .iter()
             .map(|app| app.id.clone())
             .collect();
+        // The rule table's "never captured" list wins over an allow switch, which is what the
+        // Advanced page promises; the driver and Recorder see only the remaining ids.
+        let denied = lock(&self.rules).privacy.denied_apps.clone();
+        let keys = capture_allowlist(allowed, &denied);
         let before = self.driver.capture_policy_revision();
         self.recorder.set_allowed_apps(keys);
         if self.driver.capture_policy_revision() != before {
@@ -459,6 +487,22 @@ impl App {
             self.evidence_cache.clear();
             lock(&self.session).clear_for_policy_change();
         }
+    }
+
+    /// Whether `id` may be captured: on the Settings allowlist and not on the rule table's
+    /// "never captured" list. The cat's attention feed asks the same question as the Recorder.
+    pub fn capture_allows(&self, id: &str) -> bool {
+        let key = capture_key(id);
+        let allowed = lock(&self.settings)
+            .allowed_apps
+            .iter()
+            .any(|app| capture_key(&app.id) == key);
+        allowed
+            && !lock(&self.rules)
+                .privacy
+                .denied_apps
+                .iter()
+                .any(|denied| capture_key(denied) == key)
     }
 
     /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
@@ -563,6 +607,16 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
         // normal path copies no frame.
         let recorder = Arc::clone(&state.recorder);
         let driver = state.driver.clone();
+        // What the readers may see, sampled beside the capture and before the panel appears
+        // (spec §3.0). The driver's allowlist already leaves out the denied apps; the request's
+        // own deny list also fails the read closed if the policy changes between the two reads.
+        let privacy = {
+            let rules = lock(&state.rules).clone();
+            PrivacyPolicy {
+                denied_apps: rules.privacy.denied_apps.clone(),
+                ..PrivacyPolicy::default()
+            }
+        };
         let (context, clip, reader_context, reader_context_issues) =
             match tauri::async_runtime::spawn_blocking(move || {
                 let (context, clip) = probe::api::capture_scene(&*driver, || {
@@ -570,17 +624,14 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                         .is_recording()
                         .then(|| recorder.snapshot(ATTENTION_WINDOW))
                 });
-                // What the readers may see, sampled beside the capture and before the panel
-                // appears (spec §3.0). The driver's allowlist has already gated the capture, so
-                // the default policy describes this look; the budget bounds the driver calls.
-                let policy = PrivacyPolicy::default();
+                // The budget bounds the driver calls the readers make.
                 let budget = contracts::Budget {
                     time: Some(READER_CONTEXT_BUDGET),
                     ..contracts::Budget::default()
                 };
                 let (reader_context, reader_context_issues) = protocols::api::read_reader_context(
                     &*driver,
-                    &policy,
+                    &privacy,
                     budget,
                     &Cancel::default(),
                 );
@@ -644,15 +695,15 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
         let clip = clip.unwrap_or_default();
         let payload = {
             let media = ambient_rt::api::media_port(Arc::clone(&state.media));
-            let denied: Vec<String> = Vec::new();
+            // The loaded rule table supplies the text floor, the app class and the "never
+            // captured" list: a denied frontmost app's screenshot is refused before the store.
+            let rules = lock(&state.rules).clone();
+            let denied = rules.privacy.denied_apps.clone();
             let capture = probe::api::CapturePolicy {
                 paused: false,
                 denied_apps: &denied,
                 frontmost_app: context.app_id.as_deref(),
             };
-            // The reason settles once the reader's body is known (§3.0); the loaded rule table
-            // supplies the text floor and the app class.
-            let rules = lock(&state.rules).clone();
             let (image, image_issues) = probe::api::image_part(
                 &context,
                 &*media,
@@ -1916,16 +1967,12 @@ fn start_companion_loop(app: AppHandle) {
                 return;
             };
             let state = input_handle.state::<App>();
-            // Respect the user's allowlist before recording click/scroll heat into the working set.
+            // Respect the user's allowlist and the "never captured" list before recording
+            // click/scroll heat into the working set.
             let allowed = app_ref
                 .as_ref()
                 .and_then(|a| a.id.as_deref())
-                .is_some_and(|id| {
-                    lock(&state.settings)
-                        .allowed_apps
-                        .iter()
-                        .any(|entry| entry.id == id)
-                });
+                .is_some_and(|id| state.capture_allows(id));
             if !allowed {
                 return;
             }
@@ -2863,6 +2910,9 @@ fn main() {
             commands::ask_proactive_consent_again,
             commands::reload_rules,
             commands::save_usage_rules,
+            commands::advanced_state,
+            commands::save_advanced,
+            commands::open_rules_file,
             commands::set_remember_text,
             commands::set_text_span_settle,
         ])
@@ -2876,6 +2926,10 @@ fn main() {
             let settings_path = Settings::path(config_dir.clone());
             let rules_path = config_dir.join("rules.toml");
             let (rules, rules_note) = crate::settings::load_rules(&config_dir);
+            // What Settings compares against to notice a hand edit between launches.
+            let rules_mtime = std::fs::metadata(&rules_path)
+                .and_then(|meta| meta.modified())
+                .ok();
             // A saved `enabled = true` is the user's earlier yes to the first-run prompt: the
             // prompt is asked once per launch only when the file does not already say yes.
             let mut gate = ambient_rt::api::BubbleGate::new(rules.proactive.clone());
@@ -2925,6 +2979,7 @@ fn main() {
                 rules_note: Mutex::new(rules_note),
                 rules_path,
                 rules_save: Mutex::new(()),
+                rules_mtime: Mutex::new(rules_mtime),
                 gate: Mutex::new(gate),
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
@@ -3040,6 +3095,33 @@ mod tests {
             phys_rect: phys,
             scale,
         }
+    }
+
+    #[test]
+    fn the_never_captured_list_wins_over_the_allowlist() {
+        let allowed = vec![
+            "com.apple.mail".to_string(),
+            "write.exe".to_string(),
+            "notes".to_string(),
+        ];
+        let denied = ["  Write.Exe ".to_string()];
+        assert_eq!(
+            capture_allowlist(allowed, &denied),
+            vec!["com.apple.mail", "notes"]
+        );
+    }
+
+    #[test]
+    fn an_empty_never_captured_list_keeps_the_whole_allowlist() {
+        let allowed = vec!["com.apple.mail".to_string(), "notes".to_string()];
+        assert_eq!(capture_allowlist(allowed.clone(), &[]), allowed);
+    }
+
+    #[test]
+    fn a_deny_entry_that_is_not_allowed_changes_nothing() {
+        let allowed = vec!["com.apple.mail".to_string()];
+        let denied = ["bank".to_string()];
+        assert_eq!(capture_allowlist(allowed, &denied), vec!["com.apple.mail"]);
     }
 
     #[test]

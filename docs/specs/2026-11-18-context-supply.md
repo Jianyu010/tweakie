@@ -399,6 +399,8 @@ N=900、body=400、片段 2×250、history=6 → 每次 ≈1.66k（预算按 1.7
 
 `text-span-keep` / `text-span-chars` / `text-span-settle-secs` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，不另留一份默认值；保存或 Reload 时把新值直接推给运行中的 Recorder（关小正文上限会立刻截断已存正文；判读间隔变长时事件窗口按 `max(30 分钟, 1.5 × look-every-secs)` 跟着变长）。活动页另有 `remember_text`（`settings.json`，默认开）决定正文环是否记录；关闭时立即清空。`text-span-settle-secs` 在活动页与主动页各有一个入口，两处写同一个键；活动页的事件保留时长只读，由 Rust 返回派生值。
 
+没有专属页面的表（`[budgets]`、`[debounce]`、`[persona]`、`[activation]` 的开关、`[privacy] denied-apps`、`[apps] visual`）集中在设置 → Advanced（S6-6 第 3 片 / #367）：分组折叠，每行显示默认值与范围（改过的行 Reset），每个数值组可整组恢复默认；行、默认值和范围由 Rust 的 `advanced_state` 生成，页面不复制。车道预算、allowlist、`capture_pause`、降温等不变量不出现。`denied-apps` 不是只落盘的清单：驱动与 Recorder 的实际允许集合是 allowlist 减去它（匹配忽略大小写与空白，Windows 路径分隔符归一），所以命中项无论 allowlist 开关如何都不进画面、焦点事件、点击/滚轮热度、reader 上下文或截图存储；保存或 Reload 后立即重算。设置页打开（以及切到 Advanced）时比对 `rules.toml` 的 mtime：与上次加载或保存不同即在 Access 与 Advanced 提示 Reload；在 Reload 之前，所有会写该文件的保存（主动/用量/Advanced/主动开关）都直接拒绝并说明原因，不再静默覆盖手改。
+
 ### 2.7 三条机制硬限制（2026-11-19 复核，会推翻本章的乐观假设）
 
 这三条不是"待实现"，是**现有代码的结构决定了做不到**。S1/S2 开工前必须先解决，否则"读正文替代截图"会落空。
@@ -813,8 +815,8 @@ price-per-m-output = 15.0
 
 两条约束：
 
-1. **不存内容**：没有正文、标题、URL、截图；`body_chars` 只是长度。所以不必进 allowlist 擦除路径，但**必须提供"清除"按钮，并在界面写明它留了什么**。
-2. **预算以落盘的小时桶为准**：磁盘不可读时降级为内存桶，并在界面标注"本次重启后预算重新计算"。
+1. **不存内容**：没有正文、标题、URL、截图；`body_chars` 只是长度。所以不必进 allowlist 擦除路径，但**必须提供"清除"按钮，并在界面写明它留了什么**。清除先弹确认框，写清三件事：重置本小时的预算桶、不清历史/截图/allowlist、不重置今天的气泡上限；清除会真的清空内存与落盘的小时桶，并报告"清除了几个小时桶、几条明细，本小时预算从 0 重新计"，而不是只让数字消失（#367）。
+2. **预算以落盘的小时桶为准**：磁盘不可读时降级为内存桶，并在界面标注"本次重启后预算重新计算"。`cached_tokens` 仍恒为 0，界面写明"等 provider 上报"：输入 token 全额计费，缓存价差在账单上体现，这里不伪造成 0 成本。
 
 落地：**这不是"改动既定归属"，而是新增一个归属**——而且它已经发生了（#299）：`docs/protocols/data-ownership.md` 的 `ambient-rt` 行（`:21`）现在写着 "Usage aggregation"，`media-manager` 行（`:17`）写着 `UsageStore`。
 
