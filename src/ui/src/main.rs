@@ -11,6 +11,7 @@ mod companion;
 mod reader_job;
 mod settings;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
 };
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
+use probe::api::SensePort;
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
     NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader,
@@ -235,6 +237,19 @@ fn capture_allowlist(allowed: Vec<String>, denied: &[String]) -> Vec<String> {
         .into_iter()
         .filter(|id| !denied.contains(&capture_key(id)))
         .collect()
+}
+
+/// The resident Probe the ask takes its look from, when the launcher configured one: its
+/// loopback address plus the per-launch bearer it was started with (delivered out of band, never
+/// argv). Opt-in by construction: without both, the look stays in this process as it always did.
+fn probe_sensing_endpoint() -> Option<(SocketAddr, String)> {
+    let address: SocketAddr = std::env::var("TWEAKIE_PROBE_SENSE_ADDR")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let token = std::env::var("TWEAKIE_PROBE_MEDIA_TOKEN").ok()?;
+    (!token.is_empty()).then_some((address, token))
 }
 
 impl App {
@@ -641,29 +656,82 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 ..PrivacyPolicy::default()
             }
         };
-        let (context, clip, reader_context, reader_context_issues) =
+        // The policy the resident Probe must apply before it reads anything: the same effective
+        // allowlist Settings computed, under the revision the driver has now. A refused freeze
+        // (paused, stale revision) is returned, not bypassed locally; a Probe that is missing or
+        // hangs degrades to the local sensors inside the port.
+        //
+        // The Probe's daemon runs its own Recorder, so using it while Recent Activity is off
+        // would put events this user disabled back into the look; the local sensors snapshot
+        // nothing then, so they honor the setting (#339 review F9).
+        let probe = if state.recording_wanted() {
+            probe_sensing_endpoint()
+        } else {
+            None
+        }
+        .map(|(address, token)| {
+            let allowed: Vec<String> = lock(&state.settings)
+                .allowed_apps
+                .iter()
+                .map(|app| app.id.clone())
+                .collect();
+            let denied = lock(&state.rules).privacy.denied_apps.clone();
+            (
+                address,
+                token,
+                contracts::CapturePolicySnapshot {
+                    allow: capture_allowlist(allowed, &denied),
+                    revision: policy_revision,
+                    respect_pause: true,
+                },
+            )
+        });
+        let (context, clip, reader_context, reader_context_issues, refused) =
             match tauri::async_runtime::spawn_blocking(move || {
-                let (context, clip) = probe::api::capture_scene(&*driver, || {
+                let mut snapshot = || {
                     recorder
                         .is_recording()
                         .then(|| recorder.snapshot(ATTENTION_WINDOW))
-                });
-                // The budget bounds the driver calls the readers make.
-                let budget = contracts::Budget {
-                    time: Some(READER_CONTEXT_BUDGET),
-                    ..contracts::Budget::default()
                 };
-                let (reader_context, reader_context_issues) = protocols::api::read_reader_context(
-                    &*driver,
-                    &privacy,
-                    budget,
-                    &Cancel::default(),
-                );
-                (context, clip, reader_context, reader_context_issues)
+                let scene = match probe {
+                    Some((address, token, policy)) => {
+                        probe::api::ProbeSense::new(address, token, policy, &*driver)
+                            .capture_scene(&mut snapshot, &mut |_| {})
+                    }
+                    None => probe::api::LocalSense::new(&*driver)
+                        .capture_scene(&mut snapshot, &mut |_| {}),
+                };
+                // A refused look stops every sensor, the body reads included: reading the
+                // focused app now would be the sensing the pause exists to stop (#297 §6).
+                // The packet carries the refusal note for the panel.
+                let refused = scene.refused;
+                let (context, clip) = scene.into_parts();
+                let (reader_context, reader_context_issues) = if refused {
+                    (protocols::api::ReaderContext::default(), Vec::new())
+                } else {
+                    // The budget bounds the driver calls the readers make.
+                    let budget = contracts::Budget {
+                        time: Some(READER_CONTEXT_BUDGET),
+                        ..contracts::Budget::default()
+                    };
+                    protocols::api::read_reader_context(
+                        &*driver,
+                        &privacy,
+                        budget,
+                        &Cancel::default(),
+                    )
+                };
+                (
+                    context,
+                    clip,
+                    reader_context,
+                    reader_context_issues,
+                    refused,
+                )
             })
             .await
             {
-                Ok(triple) => triple,
+                Ok(five) => five,
                 Err(error) => {
                     eprintln!("tweakie: capture panicked: {error}");
                     // Re-take the snapshot off the async thread, and let a second panic land in
@@ -687,6 +755,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                                 clip,
                                 protocols::api::ReaderContext::default(),
                                 Vec::new(),
+                                false,
                             )
                         }
                         Err(error) => {
@@ -696,6 +765,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                                 None,
                                 protocols::api::ReaderContext::default(),
                                 Vec::new(),
+                                false,
                             )
                         }
                     }
@@ -768,7 +838,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         }
         // The readers are started now, before the panel appears: at submit the panel is
         // frontmost and a second look would be refused (spec §3.0).
-        if !state.readers.is_empty() {
+        if !refused && !state.readers.is_empty() {
             let job = ReaderJob::start(
                 Arc::clone(&state.readers),
                 reader_context,

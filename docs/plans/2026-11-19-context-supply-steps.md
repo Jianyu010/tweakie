@@ -458,6 +458,8 @@ spec §12 写着"区间摘要覆盖率 13%"。为什么低：现有 `probe/src/a
 
 **S7 可以先不做**：spec §2.7① 的"reader 只能读前台应用"说明拆进程解决不了那个限制——它解决的是崩溃隔离和 freeze 延迟。没有崩溃数据之前，拆进程是纯成本。钩子合并也归它：两个安装点分属两个进程（`recording.rs:284` 与 `ui/src/main.rs:1420`），合并必然跨进程，只能随感官归属整合一起做（spec §6.1）。
 
+**S7 实施记录（#339）**：`probe` 新增 `SensePort`，同进程实现仍是 `LocalSense`（行为不变），`ProbeSense` 以一次带 bearer 的 `Freeze`（300 ms 死线）拿回元数据、再以 `FetchMedia` 取回兜底图；传输错误、超时、`Unsupported`/`Failed`、取图失败都降级回 `LocalSense`，而暂停与过期 revision 这类**策略拒绝原样上报、绝不本地绕过**。daemon 只在配置了 launch token 时提供服务并先验 token；应用调用方的有效 allowlist 到 Recorder 与 driver，旧 revision 拒绝，`respect_pause` 生效、暂停状态不可读时 fail closed 且按拒绝上报（客户端不会本地绕过）；拒绝时 UI 连正文/选区读取也一并跳过——暂停停掉的是全部感知，不只是像素。载荷仍只含元数据，图像字节是 `MediaRef` 后的临时项，取图与 freeze 一样受一条绝对死线约束。ui 以 `TWEAKIE_PROBE_SENSE_ADDR` + `TWEAKIE_PROBE_MEDIA_TOKEN` 选择性启用，且仅在 Recent Activity 开启时走 Probe（daemon 的 Recorder 始终在跑，否则会把用户关掉的事件带回载荷），默认仍是本地感官。Windows 侧两个 `WH_MOUSE_LL` 安装点合并为一个进程级钩子（点击/滚轮到 Recorder，合并后的移动到指针邻近），最后一个 watch 注销即卸载。实测（release，n=24）：p50 88.5 ms、p95 129.1 ms、max 134.4 ms；该次宿主拒绝截屏（`E_ACCESSDENIED`），因此 0 次带图，截图成本**未**计入这些数字，`freeze_p95_evidence` 可在交互桌面重测。
+
 **S8 实施记录（#340）**：气泡的 Expand 不再把气泡文本预填成用户问题。它把气泡文本作为 **assistant 开场轮**写进 `Session` 与历史（`question` 为空），用户的下一条消息接着同一段会话；展开时在任何 Tweakie UI 出现之前拍的那份快照只作该轮的 ambient 补充上下文（`context_description`，仅描述、不含截图字节），第一条问题仍随请求发送完整抓取。回退开关是 `[proactive] enabled`：关掉后任何气泡都不能升起对话。`Conversation::title()` 跳过这种没有用户问题的开场轮，历史列表仍以第一条真实问题命名。
 
 ---

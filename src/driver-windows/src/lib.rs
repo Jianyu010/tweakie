@@ -242,21 +242,23 @@ impl OsDriver for WindowsDriver {
         credential::delete(account)
     }
 
-    // WH_MOUSE_LL on its own message-loop thread; raw points go to a worker that names the
-    // element under a click through UI Automation. Keys are never seen. Injected events are
-    // forwarded: they may be the user's on-screen keyboard, automation or remote desktop; when
-    // `perform` lands (#17) it must suppress Tweakie's own synthetic events.
+    // The process's one WH_MOUSE_LL (shared with the motion watch below) on its own
+    // message-loop thread; raw points go to a worker that names the element under a click
+    // through UI Automation. Keys are never seen. Injected events are forwarded: they may be the
+    // user's on-screen keyboard, automation or remote desktop; when `perform` lands (#17) it must
+    // suppress Tweakie's own synthetic events.
     fn watch_input(&self, on_event: InputEventCallback) -> Result<WatchId> {
         self.input.watch(on_event, self.hit_test.clone())
     }
 
-    // Posts WM_QUIT to that thread, which unhooks and exits.
+    // Drops this watch from the shared hook; the hook is unhooked and its thread stopped once no
+    // watch of either kind remains.
     fn unwatch_input(&self, id: WatchId) -> Result<()> {
         self.input.unwatch(id)
     }
 
-    // A second WH_MOUSE_LL thread that ignores everything but moves and coalesces them to one
-    // call per 50 ms; the click hook's queue and worker are never in its path.
+    // Registers on the same hook: only moves reach this listener, coalesced to one call per
+    // 50 ms; the click/scroll queue and worker are never in its path.
     fn watch_motion(&self, on_move: MotionCallback) -> Result<WatchId> {
         self.input.watch_motion(on_move)
     }

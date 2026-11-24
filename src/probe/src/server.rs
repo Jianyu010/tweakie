@@ -14,9 +14,10 @@ use std::time::{Duration, SystemTime};
 
 use common::Cancel;
 use contracts::{
-    Capabilities, FetchMediaRequest, GetCapabilitiesRequest, Issue, IssueKind, LeaseId, MediaChunk,
-    MediaId, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PrivacyPolicy,
-    ProbeMessage, ProbeSessionId, ProbeTrigger, SubscribeRequest,
+    Capabilities, ContextPayload, FetchMediaRequest, FreezeRequest, FreezeResponse,
+    GetCapabilitiesRequest, Issue, IssueKind, LeaseId, MediaChunk, MediaId, ObservationEvent,
+    ObservationId, ObserveRequest, ObserveResponse, PrivacyPolicy, ProbeMessage, ProbeSessionId,
+    ProbeTrigger, SubscribeRequest,
 };
 use rules::DebounceRules;
 
@@ -76,6 +77,19 @@ fn expired_chunk(request: &FetchMediaRequest, issues: Vec<Issue>) -> ProbeMessag
     chunk_with_issues(request, issues)
 }
 
+/// The answer a Probe that cannot sense gives: the look was not taken, and nothing was read.
+fn unsupported_freeze(request: &FreezeRequest) -> FreezeResponse {
+    FreezeResponse {
+        request_id: request.request_id.clone(),
+        payload: ContextPayload::default(),
+        screen: None,
+        issues: vec![Issue::new(
+            IssueKind::Unsupported,
+            "this Probe cannot freeze the senses",
+        )],
+    }
+}
+
 /// Compare the per-launch token without an early exit on the first differing byte.
 fn tokens_match(expected: &str, presented: &str) -> bool {
     let expected = expected.as_bytes();
@@ -119,6 +133,20 @@ pub trait ProbeService: Send + Sync + 'static {
         cancel: &Cancel,
         high_cost: HighCost,
     ) -> ObserveResponse;
+
+    /// Takes one frozen look (spec §6) after the daemon authenticated the request. The service
+    /// applies `request.policy` before reading any pixel or body text and refuses a stale
+    /// revision. The default cannot sense and reports `Unsupported`.
+    fn freeze(&self, request: &FreezeRequest, _now: SystemTime) -> FreezeResponse {
+        unsupported_freeze(request)
+    }
+
+    /// Whether this service serves `Freeze`. The daemon advertises the capability only when this
+    /// is true and a launch token is configured, so a client never sends a freeze this process
+    /// would answer with `Unsupported`.
+    fn supports_freeze(&self) -> bool {
+        false
+    }
 
     /// Reads up to `max_bytes` of an ephemeral item at `offset`. The default service cannot read
     /// back what it stored and reports `Unsupported`.
@@ -391,8 +419,9 @@ impl<S: ProbeService> ProbeDaemon<S> {
         }
     }
 
-    /// Enables the `Freeze` guard with a per-launch bearer. Freeze is not served yet, but an
-    /// unauthenticated request must never be accepted; without a token here it is always refused.
+    /// Enables the `Freeze` guard with a per-launch bearer. An unauthenticated request must never
+    /// be accepted; without a token here every freeze is refused. The capability is advertised
+    /// only when the service also senses.
     pub fn with_freeze(mut self, token: impl Into<String>) -> Self {
         let token = token.into();
         if !token.is_empty() {
@@ -481,10 +510,12 @@ impl<S: ProbeService> ProbeDaemon<S> {
                             capabilities.max_media_chunk_bytes = 0;
                         }
                     }
-                    // Same rule for Freeze: only a daemon that minted a freeze token accepts the
-                    // message, and only then advertises it. A client that does not see the flag
-                    // never sends a frame this Probe's parser would reject.
-                    capabilities.freeze = self.freeze_token.is_some();
+                    // Same rule for Freeze: only a daemon that minted a freeze token and a
+                    // service that can sense accepts the message, and only then advertises it. A
+                    // client that does not see the flag never sends a frame this Probe would
+                    // answer with `Unsupported`.
+                    capabilities.freeze =
+                        self.freeze_token.is_some() && self.service.supports_freeze();
                     write_frame(&writer, &ProbeMessage::Capabilities(capabilities))?;
                 }
                 ProbeMessage::FetchMedia(request) => {
@@ -515,34 +546,36 @@ impl<S: ProbeService> ProbeDaemon<S> {
                     connector.heartbeat(&beat);
                     connector.sweep_leases(beat.sent_at);
                 }
-                // Freeze is not served yet. The guard runs anyway: no token (or a token this
-                // launch did not mint) is refused, and an authenticated caller gets an explicit
-                // `Unsupported` instead of a captured look.
+                // Freeze is authenticated here; an authorized look runs off the connection
+                // thread like an Observe, so a slow or panicking sensor costs this response and
+                // never the accept loop. No token (or one this launch did not mint) is refused
+                // before the service sees anything.
                 ProbeMessage::Freeze(request) => {
                     let authorized = self
                         .freeze_token
                         .as_deref()
                         .is_some_and(|expected| tokens_match(expected, &request.token));
-                    let issue = if authorized {
-                        Issue::new(
-                            IssueKind::Unsupported,
-                            "freeze is not served by this Probe yet",
-                        )
+                    if authorized {
+                        let daemon = self.clone();
+                        let writer = writer.clone();
+                        std::thread::spawn(move || daemon.handle_freeze(request, writer));
                     } else {
-                        Issue::new(
-                            IssueKind::PermissionDenied,
-                            "freeze requires the daemon's bearer token",
-                        )
-                    };
-                    write_frame(
-                        &writer,
-                        &ProbeMessage::Frozen(Box::new(contracts::FreezeResponse {
-                            request_id: request.request_id,
-                            payload: contracts::ContextPayload::default(),
-                            screen: None,
-                            issues: vec![issue],
-                        })),
-                    )?;
+                        write_frame(
+                            &writer,
+                            &ProbeMessage::Frozen(Box::new(FreezeResponse {
+                                request_id: request.request_id,
+                                payload: ContextPayload::default(),
+                                screen: None,
+                                // An authentication failure is operational, not a policy
+                                // decision: the client must fall back to its local sensors
+                                // rather than show an empty look.
+                                issues: vec![Issue::new(
+                                    IssueKind::Failed,
+                                    "freeze requires the daemon's bearer token",
+                                )],
+                            })),
+                        )?;
+                    }
                 }
                 // Responses and observations are never requests; a peer sending them is ignored.
                 ProbeMessage::Capabilities(_)
@@ -735,6 +768,30 @@ impl<S: ProbeService> ProbeDaemon<S> {
             Decision::Expired(issue) => empty_response(&request, issue.clone(), issue),
         };
         let _ = write_frame(&writer, &ProbeMessage::ObserveResponse(response));
+    }
+
+    /// Run one authenticated freeze off the connection thread and answer with its metadata. A
+    /// sensor that panics becomes a `Failed` note: the connection and the daemon keep serving.
+    fn handle_freeze(self: &Arc<Self>, request: FreezeRequest, writer: Arc<Mutex<TcpStream>>) {
+        let request_id = request.request_id.clone();
+        let frozen = catch_unwind(AssertUnwindSafe(|| {
+            self.service.freeze(&request, SystemTime::now())
+        }));
+        let mut response = match frozen {
+            Ok(response) => response,
+            Err(_) => FreezeResponse {
+                request_id: request_id.clone(),
+                payload: ContextPayload::default(),
+                screen: None,
+                issues: vec![Issue::new(
+                    IssueKind::Failed,
+                    "freeze panicked; the daemon is unaffected",
+                )],
+            },
+        };
+        // The response is correlated by the request id, never by whatever a service put there.
+        response.request_id = request_id;
+        let _ = write_frame(&writer, &ProbeMessage::Frozen(Box::new(response)));
     }
 
     /// Replay what the cursor missed, then stream matching observations until the peer leaves.
@@ -953,6 +1010,7 @@ mod tests {
     /// in-memory media map and lease set for the fetch tests.
     struct FakeService {
         capture: Box<CaptureFn>,
+        freeze: Option<Box<FreezeFn>>,
         media: Mutex<HashMap<MediaId, Vec<u8>>>,
         leases: Mutex<HashMap<String, MediaId>>,
         next_lease: AtomicU64,
@@ -960,6 +1018,7 @@ mod tests {
 
     type CaptureFn =
         dyn Fn(&ObserveRequest, &ObservationId, &Cancel, HighCost) -> ObserveResponse + Send + Sync;
+    type FreezeFn = dyn Fn(&FreezeRequest, SystemTime) -> FreezeResponse + Send + Sync;
 
     impl FakeService {
         fn new(
@@ -970,10 +1029,20 @@ mod tests {
         ) -> Self {
             Self {
                 capture: Box::new(capture),
+                freeze: None,
                 media: Mutex::new(HashMap::new()),
                 leases: Mutex::new(HashMap::new()),
                 next_lease: AtomicU64::new(0),
             }
+        }
+
+        /// Serves `Freeze` with `freeze`, as a sensing service would.
+        fn with_freeze(
+            mut self,
+            freeze: impl Fn(&FreezeRequest, SystemTime) -> FreezeResponse + Send + Sync + 'static,
+        ) -> Self {
+            self.freeze = Some(Box::new(freeze));
+            self
         }
 
         fn store_media(&self, id: &str, bytes: &[u8]) {
@@ -1039,6 +1108,17 @@ mod tests {
             high_cost: HighCost,
         ) -> ObserveResponse {
             (self.capture)(request, observation_id, cancel, high_cost)
+        }
+
+        fn freeze(&self, request: &FreezeRequest, now: SystemTime) -> FreezeResponse {
+            match &self.freeze {
+                Some(freeze) => freeze(request, now),
+                None => unsupported_freeze(request),
+            }
+        }
+
+        fn supports_freeze(&self) -> bool {
+            self.freeze.is_some()
         }
 
         fn read_media(
@@ -1167,7 +1247,32 @@ mod tests {
         addr
     }
 
+    /// A daemon whose service senses: a freeze is answered with a marker screen and no issues.
     fn start_freeze(token: &str) -> SocketAddr {
+        let service = Arc::new(
+            FakeService::new(|_, _, _, _| panic!("a freeze must not run a capture")).with_freeze(
+                |request, _| FreezeResponse {
+                    request_id: request.request_id.clone(),
+                    payload: ContextPayload::default(),
+                    screen: Some(contracts::ScreenMeta {
+                        display: 2,
+                        width: 800,
+                        height: 600,
+                    }),
+                    issues: vec![],
+                },
+            ),
+        );
+        let daemon =
+            Arc::new(ProbeDaemon::new(service, DebounceRules::default()).with_freeze(token));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || daemon.run(listener));
+        addr
+    }
+
+    /// A daemon with a launch token but a service that cannot sense.
+    fn start_freeze_unsensing(token: &str) -> SocketAddr {
         let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
         let daemon =
             Arc::new(ProbeDaemon::new(service, DebounceRules::default()).with_freeze(token));
@@ -1193,7 +1298,9 @@ mod tests {
     #[test]
     fn a_freeze_without_the_launch_token_is_refused() {
         let response = freeze(start_freeze("secret"), "");
-        assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+        // Failed, not PermissionDenied: a client that cannot authenticate must degrade to its
+        // local sensors instead of treating the answer as a policy refusal.
+        assert_eq!(response.issues[0].kind, IssueKind::Failed);
         assert_eq!(
             response.issues[0].message,
             "freeze requires the daemon's bearer token"
@@ -1204,15 +1311,60 @@ mod tests {
 
     #[test]
     fn a_freeze_with_the_wrong_token_is_refused() {
-        let response = freeze(start_freeze("secret"), "not-the-token");
-        assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+        let response = freeze(start_freeze_unsensing("secret"), "not-the-token");
+        assert_eq!(response.issues[0].kind, IssueKind::Failed);
     }
 
     #[test]
-    fn an_authorized_freeze_is_not_served_yet_and_says_so() {
+    fn an_authorized_freeze_is_answered_by_the_service() {
         let response = freeze(start_freeze("secret"), "secret");
+        assert!(response.issues.is_empty(), "{:?}", response.issues);
+        assert_eq!(
+            response.request_id, "f",
+            "the daemon correlates the response"
+        );
+        assert_eq!(
+            response.screen,
+            Some(contracts::ScreenMeta {
+                display: 2,
+                width: 800,
+                height: 600,
+            })
+        );
+    }
+
+    #[test]
+    fn an_authorized_freeze_a_service_cannot_take_says_unsupported() {
+        let response = freeze(start_freeze_unsensing("secret"), "secret");
         assert_eq!(response.issues[0].kind, IssueKind::Unsupported);
+        assert_eq!(
+            response.issues[0].message,
+            "this Probe cannot freeze the senses"
+        );
         assert!(response.payload.reader.is_none());
+    }
+
+    #[test]
+    fn a_freeze_that_panics_answers_failed_and_the_daemon_keeps_serving() {
+        let service = Arc::new(
+            FakeService::new(|_, _, _, _| panic!("a freeze must not run a capture"))
+                .with_freeze(|_, _| panic!("sensor crash")),
+        );
+        let daemon =
+            Arc::new(ProbeDaemon::new(service, DebounceRules::default()).with_freeze("secret"));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || daemon.run(listener));
+
+        let first = freeze(addr, "secret");
+        assert_eq!(first.issues[0].kind, IssueKind::Failed);
+        assert_eq!(first.request_id, "f");
+        let second = freeze(addr, "secret");
+        assert_eq!(
+            second.issues[0].kind,
+            IssueKind::Failed,
+            "the daemon answered another freeze after the panic"
+        );
     }
 
     #[test]
@@ -1222,16 +1374,23 @@ mod tests {
         match client.recv() {
             ProbeMessage::Frozen(response) => {
                 assert_eq!(response.request_id, "f");
-                assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+                assert_eq!(response.issues[0].kind, IssueKind::Failed);
             }
             other => panic!("expected Frozen, got {other:?}"),
         }
     }
 
     #[test]
-    fn freeze_is_advertised_only_by_a_daemon_with_a_launch_token() {
+    fn freeze_is_advertised_only_when_the_token_and_a_sensing_service_are_present() {
         let (service, _) = FakeService::counting(ProbeTrigger::Explicit);
-        assert!(!capabilities(start(service).0).freeze);
+        assert!(
+            !capabilities(start(service).0).freeze,
+            "no token, no freeze"
+        );
+        assert!(
+            !capabilities(start_freeze_unsensing("secret")).freeze,
+            "a token alone must not advertise a look this service cannot take"
+        );
         assert!(capabilities(start_freeze("secret")).freeze);
     }
 
