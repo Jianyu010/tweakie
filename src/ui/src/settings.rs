@@ -104,7 +104,20 @@ pub fn save_rules(path: &Path, rules: &rules::RuleSet) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }
-    std::fs::write(path, text).map_err(|error| error.to_string())
+    // Write beside the file and swap it in: a crash mid-write must not leave a truncated
+    // rules.toml, because the fallback is the built-in defaults, which may be wider than the
+    // values the user saved.
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".tmp");
+    let beside = PathBuf::from(beside);
+    if let Err(error) = std::fs::write(&beside, text) {
+        let _ = std::fs::remove_file(&beside);
+        return Err(error.to_string());
+    }
+    std::fs::rename(&beside, path).map_err(|error| {
+        let _ = std::fs::remove_file(&beside);
+        error.to_string()
+    })
 }
 
 /// Keep the list and its entries small: the Recorder checks them on every focus poll.
@@ -404,6 +417,10 @@ mod tests {
         set.proactive.body_chars = 500;
         set.proactive.enabled = true;
         save_rules(&dir.join("rules.toml"), &set).unwrap();
+        assert!(
+            !dir.join("rules.toml.tmp").exists(),
+            "the swap must not leave a temp file"
+        );
         let (loaded, note) = load_rules(&dir);
         assert!(note.is_none(), "a written file must load back cleanly");
         assert_eq!(loaded.proactive.body_chars, 500);
