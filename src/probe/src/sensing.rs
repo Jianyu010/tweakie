@@ -7,10 +7,20 @@
 //! The port adds no OS call of its own: driver reads stay in `protocols` and the recorder stays
 //! a caller-supplied snapshot.
 
-use contracts::{AttentionClip, ContextPacket};
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use contracts::{
+    AttentionClip, CapturePolicySnapshot, ContextPacket, ContextPayload, FetchMediaRequest,
+    FreezeRequest, FreezeResponse, ImagePart, Issue, IssueKind, ProbeMessage,
+};
 use driver::OsDriver;
 
 use crate::attention_packet::attach_attention;
+use crate::server::{MAX_MEDIA_CHUNK_BYTES, read_frame, write_frame};
 
 /// One look's sensors, behind one seam (#297 §6). Whichever side of a process boundary answers,
 /// the order is the same: snapshot, capture, attach.
@@ -74,18 +84,329 @@ pub fn capture_scene_traced(
     LocalSense::new(driver).capture_scene(&mut || snapshot.take().and_then(|taken| taken()), trace)
 }
 
+/// The hard limit on one freeze's round trip: well above the 150 ms p95 target, so a healthy
+/// Probe never trips it, and a hung or crashed one degrades in bounded time.
+pub const FREEZE_DEADLINE: Duration = Duration::from_millis(300);
+
+/// How long the image bytes behind a successful look may take. Kept apart from the freeze: the
+/// spec measures the freeze alone, and loopback bytes arrive in milliseconds.
+const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The resident-Probe implementation of [`SensePort`]: one authenticated `Freeze` with the
+/// caller's policy, then the look rebuilt from the metadata it answers with (its image bytes come
+/// over `FetchMedia`). A transport failure, timeout, refusal to sense or crash falls back to
+/// [`LocalSense`]; a refusal the policy asked for (paused, stale revision) is returned, not
+/// bypassed.
+pub struct ProbeSense<'a> {
+    address: SocketAddr,
+    token: String,
+    policy: CapturePolicySnapshot,
+    deadline: Duration,
+    next_request: AtomicU64,
+    fallback: LocalSense<'a>,
+}
+
+impl<'a> ProbeSense<'a> {
+    pub fn new(
+        address: SocketAddr,
+        token: impl Into<String>,
+        policy: CapturePolicySnapshot,
+        driver: &'a dyn OsDriver,
+    ) -> Self {
+        Self {
+            address,
+            token: token.into(),
+            policy,
+            deadline: FREEZE_DEADLINE,
+            next_request: AtomicU64::new(0),
+            fallback: LocalSense::new(driver),
+        }
+    }
+
+    /// The round-trip limit for tests and callers that need a different bound.
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    fn freeze(&self, request_id: &str) -> io::Result<FreezeResponse> {
+        let framed = self.connect(self.deadline)?;
+        write_frame(
+            &framed,
+            &ProbeMessage::Freeze(FreezeRequest {
+                request_id: request_id.into(),
+                token: self.token.clone(),
+                policy: self.policy.clone(),
+            }),
+        )?;
+        loop {
+            match read_frame(&mut *locked(&framed))? {
+                Some(ProbeMessage::Frozen(response)) if response.request_id == request_id => {
+                    return Ok(*response);
+                }
+                Some(ProbeMessage::Frozen(_)) => continue,
+                Some(other) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("the Probe answered a freeze with {other:?}"),
+                    ));
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the Probe closed the link before the look",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The bytes behind one `ImagePart`, reassembled from `MediaChunk` frames.
+    fn fetch(&self, image: &ImagePart) -> io::Result<Vec<u8>> {
+        let framed = self.connect(self.deadline.max(IMAGE_FETCH_TIMEOUT))?;
+        let expected = image.media.size_bytes;
+        let mut bytes: Vec<u8> = Vec::with_capacity(expected as usize);
+        loop {
+            write_frame(
+                &framed,
+                &ProbeMessage::FetchMedia(FetchMediaRequest {
+                    request_id: "look-image".into(),
+                    media_id: image.media.id.clone(),
+                    offset: bytes.len() as u64,
+                    max_bytes: MAX_MEDIA_CHUNK_BYTES,
+                    token: self.token.clone(),
+                }),
+            )?;
+            match read_frame(&mut *locked(&framed))? {
+                Some(ProbeMessage::MediaChunk(chunk)) if chunk.media_id == image.media.id => {
+                    if let Some(issue) = chunk.issues.first() {
+                        return Err(io::Error::other(issue.message.clone()));
+                    }
+                    bytes.extend_from_slice(&chunk.bytes);
+                    if chunk.eof {
+                        break;
+                    }
+                    if expected > 0 && bytes.len() as u64 > expected {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "the Probe sent more image bytes than it announced",
+                        ));
+                    }
+                }
+                Some(other) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("the Probe answered a fetch with {other:?}"),
+                    ));
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the Probe closed the link before the image",
+                    ));
+                }
+            }
+        }
+        if expected > 0 && bytes.len() as u64 != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the Probe sent {} of {expected} image bytes", bytes.len()),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn connect(&self, timeout: Duration) -> io::Result<Arc<Mutex<TcpStream>>> {
+        let stream = TcpStream::connect_timeout(&self.address, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let _ = stream.set_nodelay(true);
+        Ok(Arc::new(Mutex::new(stream)))
+    }
+
+    fn request_id(&self) -> String {
+        format!(
+            "freeze-{}",
+            self.next_request.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+}
+
+fn locked(stream: &Arc<Mutex<TcpStream>>) -> std::sync::MutexGuard<'_, TcpStream> {
+    stream.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// What one `Frozen` answer means for the caller.
+enum Look {
+    /// A real look: the payload, with or without an image.
+    Frozen(Box<ContextPayload>),
+    /// The Probe's policy said no (paused, or a stale revision). The look is empty and the
+    /// caller must not take a local one, which would bypass that decision.
+    Refused(Issue),
+    /// The Probe could not sense this time (unsupported, crashed, timed out): take it locally.
+    Unavailable,
+}
+
+fn classify(response: FreezeResponse) -> Look {
+    if looks_empty(&response.payload) {
+        if let Some(issue) = response
+            .issues
+            .iter()
+            .find(|issue| matches!(issue.kind, IssueKind::PermissionDenied | IssueKind::Expired))
+        {
+            return Look::Refused(issue.clone());
+        }
+        if response
+            .issues
+            .iter()
+            .any(|issue| matches!(issue.kind, IssueKind::Unsupported | IssueKind::Failed))
+        {
+            return Look::Unavailable;
+        }
+    }
+    Look::Frozen(Box::new(response.payload))
+}
+
+/// Whether a payload carries no look at all, which is how a refusal or a crashed service answers.
+/// A genuine look in an unidentified app still names the problem in `capture_issues`, and one in
+/// an allowed app carries its identity, so neither counts as empty.
+fn looks_empty(payload: &ContextPayload) -> bool {
+    let sensors = &payload.sensors;
+    sensors.app_name.is_none()
+        && sensors.app_id.is_none()
+        && sensors.window_title.is_none()
+        && sensors.document_path.is_none()
+        && sensors.url.is_none()
+        && sensors.selected_text.is_none()
+        && sensors.capture_issues.is_empty()
+        && payload.recorder.events.is_empty()
+        && payload.recorder.spans.is_empty()
+        && payload.recorder.tail.is_none()
+        && payload.reader.is_none()
+        && payload.image.is_none()
+        && payload.tail.is_none()
+}
+
+impl SensePort for ProbeSense<'_> {
+    fn capture_scene(
+        &self,
+        snapshot: &mut dyn FnMut() -> Option<AttentionClip>,
+        trace: &mut dyn FnMut(&'static str),
+    ) -> (ContextPacket, Option<AttentionClip>) {
+        trace("probe_freeze");
+        let response = match self.freeze(&self.request_id()) {
+            Ok(response) => response,
+            Err(_) => {
+                trace("degrade_local");
+                return self.fallback.capture_scene(snapshot, trace);
+            }
+        };
+        let payload = match classify(response) {
+            Look::Frozen(payload) => *payload,
+            Look::Refused(issue) => {
+                let mut packet = ContextPacket::default();
+                if !packet.capture_issues.contains(&issue.message) {
+                    packet.capture_issues.push(issue.message);
+                }
+                return (packet, None);
+            }
+            Look::Unavailable => {
+                trace("degrade_local");
+                return self.fallback.capture_scene(snapshot, trace);
+            }
+        };
+        let screenshot = match payload.image.as_ref() {
+            Some(image) => {
+                trace("probe_fetch_image");
+                match self.fetch(image) {
+                    Ok(bytes) => Some(bytes),
+                    // The local path always gives the ask its screen. Without the bytes the
+                    // look would be silently poorer, so take the local one instead.
+                    Err(_) => {
+                        trace("degrade_local");
+                        return self.fallback.capture_scene(snapshot, trace);
+                    }
+                }
+            }
+            None => None,
+        };
+        let (mut packet, clip) = look_from_payload(&payload, screenshot);
+        attach_attention(&mut packet, &clip);
+        (packet, Some(clip))
+    }
+}
+
+/// Rebuild the in-process shapes from what the Probe answered: focus and notes into the packet,
+/// the event and text rings into a clip. Frames are absent by design — the payload is
+/// metadata-only (spec §6), and by the time senses live in the Probe the frame track is gone.
+fn look_from_payload(
+    payload: &ContextPayload,
+    screenshot: Option<Vec<u8>>,
+) -> (ContextPacket, AttentionClip) {
+    let sensors = &payload.sensors;
+    let mut packet = ContextPacket {
+        captured_at: sensors.captured_at,
+        app_name: sensors.app_name.clone(),
+        app_id: sensors.app_id.clone(),
+        window_title: sensors.window_title.clone(),
+        document_path: sensors.document_path.clone(),
+        url: sensors.url.clone(),
+        selected_text: sensors.selected_text.clone(),
+        cursor_in_screenshot: sensors.cursor,
+        screenshot_jpeg: screenshot,
+        screenshot_width: 0,
+        screenshot_height: 0,
+        screenshot_display: None,
+        idle_ms: sensors.idle_ms,
+        recent_activity: None,
+        earlier_frames: Vec::new(),
+        return_tail: None,
+        post_tail: payload.recorder.tail.clone(),
+        capture_issues: sensors.capture_issues.clone(),
+    };
+    if let Some(image) = &payload.image {
+        packet.screenshot_width = image.width;
+        packet.screenshot_height = image.height;
+        packet.screenshot_display = Some(image.display);
+        // The image part is the authority on its own cursor; the sensors copy is the fallback.
+        packet.cursor_in_screenshot = image.cursor.or(packet.cursor_in_screenshot);
+    }
+    let clip = AttentionClip {
+        hotkey_at: None,
+        submitted_at: None,
+        frames: Vec::new(),
+        events: payload.recorder.events.clone(),
+        spans: payload.recorder.spans.clone(),
+        displays: Vec::new(),
+        tail: None,
+        issues: Vec::new(),
+    };
+    (packet, clip)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
-    use contracts::{AttentionEvent, AttentionEventKind};
+    use common::Cancel;
+    use contracts::{
+        AttentionEvent, AttentionEventKind, Capabilities, GetCapabilitiesRequest, ImageConsent,
+        ImageReason, ImageRegion, LeaseId, MediaId, MediaKind, MediaLocation, MediaRef,
+        ObservationId, ObserveRequest, ObserveResponse,
+    };
     use driver::{
         CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
         InputAction, Permission, PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest,
         UiNode, UiTreeRequest,
     };
+    use rules::DebounceRules;
+
+    use crate::connector::HighCost;
+    use crate::ports::MediaRead;
+    use crate::server::{ProbeDaemon, ProbeService};
 
     use super::*;
 
@@ -294,5 +615,458 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(runs.load(Ordering::SeqCst), 1, "one copy per look");
+    }
+
+    /// A daemon service that answers `Freeze` with a test closure (or with the trait default,
+    /// which cannot sense) and serves the image bytes of media `shot` when one is configured.
+    struct SensingService {
+        freeze: Option<Box<FreezeFn>>,
+        image: Option<Vec<u8>>,
+    }
+
+    type FreezeFn = dyn Fn(&FreezeRequest, SystemTime) -> FreezeResponse + Send + Sync;
+
+    impl SensingService {
+        fn new(
+            freeze: impl Fn(&FreezeRequest, SystemTime) -> FreezeResponse + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                freeze: Some(Box::new(freeze)),
+                image: None,
+            }
+        }
+
+        fn unsensing() -> Self {
+            Self {
+                freeze: None,
+                image: None,
+            }
+        }
+
+        fn with_image(mut self, bytes: &[u8]) -> Self {
+            self.image = Some(bytes.to_vec());
+            self
+        }
+    }
+
+    impl ProbeService for SensingService {
+        fn capabilities(&self, request: &GetCapabilitiesRequest) -> Capabilities {
+            Capabilities {
+                request_id: request.request_id.clone(),
+                protocol_version: contracts::PROTOCOL_VERSION,
+                captures: vec![],
+                max_video_duration_secs: 0,
+                max_screenshot_age_mins: 0,
+                media_fetch: self.image.is_some(),
+                max_media_chunk_bytes: MAX_MEDIA_CHUNK_BYTES,
+                freeze: self.freeze.is_some(),
+                issues: vec![],
+            }
+        }
+
+        fn capture(
+            &self,
+            _: &ObserveRequest,
+            _: &ObservationId,
+            _: &Cancel,
+            _: HighCost,
+        ) -> ObserveResponse {
+            panic!("a freeze must not run a capture")
+        }
+
+        fn freeze(&self, request: &FreezeRequest, now: SystemTime) -> FreezeResponse {
+            match &self.freeze {
+                Some(freeze) => freeze(request, now),
+                None => FreezeResponse {
+                    request_id: request.request_id.clone(),
+                    payload: ContextPayload::default(),
+                    screen: None,
+                    issues: vec![Issue::new(
+                        IssueKind::Unsupported,
+                        "this Probe cannot freeze the senses",
+                    )],
+                },
+            }
+        }
+
+        fn supports_freeze(&self) -> bool {
+            self.freeze.is_some()
+        }
+
+        fn read_media(
+            &self,
+            id: &MediaId,
+            offset: u64,
+            max_bytes: usize,
+            _now: SystemTime,
+        ) -> (Option<MediaRead>, Vec<Issue>) {
+            let Some(bytes) = self.image.as_ref().filter(|_| id == "shot") else {
+                return (
+                    None,
+                    vec![Issue::new(IssueKind::Expired, format!("no media {id}"))],
+                );
+            };
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(bytes.len());
+            let end = start.saturating_add(max_bytes).min(bytes.len());
+            (
+                Some(MediaRead {
+                    bytes: bytes[start..end].to_vec(),
+                    total_len: bytes.len() as u64,
+                }),
+                vec![],
+            )
+        }
+
+        fn lease_media(
+            &self,
+            id: &MediaId,
+            _now: SystemTime,
+            _ttl: Duration,
+        ) -> (Option<LeaseId>, Vec<Issue>) {
+            if self.image.is_some() && id == "shot" {
+                (Some(LeaseId("lease-1".into())), vec![])
+            } else {
+                (
+                    None,
+                    vec![Issue::new(IssueKind::Expired, format!("no media {id}"))],
+                )
+            }
+        }
+
+        fn release_media(&self, _: &LeaseId) -> Vec<Issue> {
+            vec![]
+        }
+    }
+
+    fn start_sensing(service: SensingService) -> SocketAddr {
+        let daemon = Arc::new(
+            ProbeDaemon::new(service, DebounceRules::default())
+                .with_freeze("secret")
+                .with_media_fetch("secret", MAX_MEDIA_CHUNK_BYTES),
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || daemon.run(listener));
+        addr
+    }
+
+    /// A free port nothing listens on, for the transport-failure case.
+    fn closed_port() -> SocketAddr {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    fn frozen(request: &FreezeRequest, payload: ContextPayload) -> FreezeResponse {
+        FreezeResponse {
+            request_id: request.request_id.clone(),
+            payload,
+            screen: None,
+            issues: vec![],
+        }
+    }
+
+    /// A payload with a named app and a selected text, optionally with the `shot` image.
+    fn payload(with_image: bool) -> ContextPayload {
+        let mut payload = ContextPayload::default();
+        payload.sensors.captured_at = at(50);
+        payload.sensors.app_name = Some("Editor".into());
+        payload.sensors.app_id = Some("com.example.editor".into());
+        payload.sensors.window_title = Some("main.rs".into());
+        payload.sensors.selected_text = Some("fn main() {}".into());
+        payload.recorder.events = clip().events;
+        if with_image {
+            payload.image = Some(ImagePart {
+                media: MediaRef {
+                    id: "shot".into(),
+                    kind: MediaKind::Screenshot,
+                    location: MediaLocation::Memory,
+                    ttl: None,
+                    size_bytes: 3,
+                    created_at: at(50),
+                    issues: vec![],
+                },
+                width: 800,
+                height: 600,
+                display: 2,
+                region: ImageRegion::FullDisplay,
+                cursor: Some((0.5, 0.25)),
+                reason: ImageReason::TextTooShort,
+                consent: ImageConsent::Fallback,
+            });
+        }
+        payload
+    }
+
+    #[test]
+    fn a_probe_look_is_rebuilt_from_the_frozen_payload() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeDriver::new(order.clone());
+        let policy = CapturePolicySnapshot {
+            allow: vec!["com.example.editor".into()],
+            revision: 7,
+            respect_pause: true,
+        };
+        let expected = policy.clone();
+        let addr = start_sensing(
+            SensingService::new(move |request, _| {
+                assert_eq!(request.token, "secret");
+                assert_eq!(request.policy, expected, "the caller's policy travels");
+                frozen(request, payload(true))
+            })
+            .with_image(b"jpe"),
+        );
+        let sense = ProbeSense::new(addr, "secret", policy, &driver);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let mut steps = Vec::new();
+        let (packet, frozen_clip) = sense.capture_scene(
+            &mut || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Some(clip())
+            },
+            &mut |step| steps.push(step),
+        );
+
+        assert_eq!(packet.app_name.as_deref(), Some("Editor"));
+        assert_eq!(packet.app_id.as_deref(), Some("com.example.editor"));
+        assert_eq!(packet.window_title.as_deref(), Some("main.rs"));
+        assert_eq!(packet.selected_text.as_deref(), Some("fn main() {}"));
+        assert_eq!(packet.captured_at, at(50));
+        assert_eq!(packet.screenshot_jpeg.as_deref(), Some(&b"jpe"[..]));
+        assert_eq!(packet.screenshot_width, 800);
+        assert_eq!(packet.screenshot_height, 600);
+        assert_eq!(packet.screenshot_display, Some(2));
+        assert_eq!(packet.cursor_in_screenshot, Some((0.5, 0.25)));
+        assert!(
+            packet.recent_activity.is_some(),
+            "the recorder part reaches the attention facts"
+        );
+        let frozen_clip = frozen_clip.expect("a frozen look is still a look");
+        assert_eq!(frozen_clip.events.len(), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "no local snapshot");
+        assert!(
+            order.lock().unwrap().is_empty(),
+            "no local capture: {order:?}"
+        );
+        assert!(!steps.contains(&"degrade_local"), "{steps:?}");
+        assert_eq!(
+            steps,
+            ["probe_freeze", "probe_fetch_image"],
+            "the look took the Probe path all the way"
+        );
+    }
+
+    #[test]
+    fn a_probe_that_is_not_there_degrades_to_the_local_sensors() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeDriver::new(order.clone());
+        let sense = ProbeSense::new(
+            closed_port(),
+            "secret",
+            CapturePolicySnapshot::default(),
+            &driver,
+        );
+        let taken = order.clone();
+        let mut steps = Vec::new();
+        let (packet, looked) = sense.capture_scene(
+            &mut || {
+                taken.lock().unwrap().push("snapshot");
+                Some(clip())
+            },
+            &mut |s| steps.push(s),
+        );
+
+        assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(
+            packet.recent_activity.is_some(),
+            "the local look is returned"
+        );
+        assert!(looked.is_some());
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            ["snapshot", "capture"],
+            "the local sensors took the look"
+        );
+    }
+
+    #[test]
+    fn a_hung_probe_degrades_within_the_deadline() {
+        let driver = FakeDriver::new(Arc::new(Mutex::new(Vec::new())));
+        let addr = start_sensing(SensingService::new(|request, _| {
+            std::thread::sleep(Duration::from_millis(500));
+            frozen(request, payload(false))
+        }));
+        let sense = ProbeSense::new(addr, "secret", CapturePolicySnapshot::default(), &driver)
+            .with_deadline(Duration::from_millis(60));
+        let started = Instant::now();
+        let mut steps = Vec::new();
+        let (packet, _) = sense.capture_scene(&mut || Some(clip()), &mut |s| steps.push(s));
+
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "a hung freeze is bounded by the deadline, not the service: {:?}",
+            started.elapsed()
+        );
+        assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(packet.recent_activity.is_some());
+    }
+
+    #[test]
+    fn a_probe_that_cannot_sense_degrades() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeDriver::new(order.clone());
+        let sense = ProbeSense::new(
+            start_sensing(SensingService::unsensing()),
+            "secret",
+            CapturePolicySnapshot::default(),
+            &driver,
+        );
+        let taken = order.clone();
+        let mut steps = Vec::new();
+        let (packet, looked) = sense.capture_scene(
+            &mut || {
+                taken.lock().unwrap().push("snapshot");
+                Some(clip())
+            },
+            &mut |s| steps.push(s),
+        );
+
+        assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(looked.is_some());
+        assert_eq!(order.lock().unwrap().as_slice(), ["snapshot", "capture"]);
+        assert!(packet.recent_activity.is_some());
+    }
+
+    #[test]
+    fn a_panicking_probe_degrades_and_keeps_serving() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeDriver::new(order.clone());
+        let sense = ProbeSense::new(
+            start_sensing(SensingService::new(|_, _| panic!("the sensors blew up"))),
+            "secret",
+            CapturePolicySnapshot::default(),
+            &driver,
+        );
+        let taken = order.clone();
+        let mut steps = Vec::new();
+        let (packet, looked) = sense.capture_scene(
+            &mut || {
+                taken.lock().unwrap().push("snapshot");
+                Some(clip())
+            },
+            &mut |s| steps.push(s),
+        );
+
+        assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(looked.is_some());
+        assert_eq!(order.lock().unwrap().as_slice(), ["snapshot", "capture"]);
+        assert!(packet.recent_activity.is_some());
+    }
+
+    #[test]
+    fn a_paused_refusal_is_not_bypassed_locally() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeDriver::new(order.clone());
+        let sense = ProbeSense::new(
+            start_sensing(SensingService::new(|request, _| FreezeResponse {
+                request_id: request.request_id.clone(),
+                payload: ContextPayload::default(),
+                screen: None,
+                issues: vec![Issue::new(
+                    IssueKind::PermissionDenied,
+                    "capture is paused while Secure Input is active",
+                )],
+            })),
+            "secret",
+            CapturePolicySnapshot::default(),
+            &driver,
+        );
+        let (packet, looked) = sense.capture_scene(
+            &mut || panic!("a refusal must not take a local look"),
+            &mut |_| {},
+        );
+
+        assert!(looked.is_none());
+        assert!(packet.app_name.is_none());
+        assert!(packet.screenshot_jpeg.is_none());
+        assert_eq!(
+            packet.capture_issues,
+            ["capture is paused while Secure Input is active"]
+        );
+        assert_eq!(
+            driver.focus_reads.load(Ordering::SeqCst),
+            0,
+            "the local driver was never read"
+        );
+    }
+
+    #[test]
+    fn a_stale_revision_refusal_is_not_bypassed_locally() {
+        let driver = FakeDriver::new(Arc::new(Mutex::new(Vec::new())));
+        let sense = ProbeSense::new(
+            start_sensing(SensingService::new(|request, _| FreezeResponse {
+                request_id: request.request_id.clone(),
+                payload: ContextPayload::default(),
+                screen: None,
+                issues: vec![Issue::new(
+                    IssueKind::Expired,
+                    "the capture policy revision is stale",
+                )],
+            })),
+            "secret",
+            CapturePolicySnapshot {
+                allow: vec![],
+                revision: 3,
+                respect_pause: true,
+            },
+            &driver,
+        );
+        let (packet, looked) = sense.capture_scene(&mut || Some(clip()), &mut |_| {});
+
+        assert!(looked.is_none());
+        assert_eq!(
+            packet.capture_issues,
+            ["the capture policy revision is stale"]
+        );
+        assert_eq!(driver.focus_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_lost_image_degrades_to_the_local_look() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeDriver::new(order.clone());
+        // The freeze names an image the service cannot serve: the bytes expired in between.
+        let sense = ProbeSense::new(
+            start_sensing(SensingService::new(|request, _| {
+                frozen(request, payload(true))
+            })),
+            "secret",
+            CapturePolicySnapshot::default(),
+            &driver,
+        );
+        let taken = order.clone();
+        let mut steps = Vec::new();
+        let (packet, looked) = sense.capture_scene(
+            &mut || {
+                taken.lock().unwrap().push("snapshot");
+                Some(clip())
+            },
+            &mut |s| steps.push(s),
+        );
+
+        assert!(steps.contains(&"probe_fetch_image"), "{steps:?}");
+        assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(looked.is_some());
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            ["snapshot", "capture"],
+            "the local sensors took the look instead"
+        );
+        assert_eq!(packet.app_name, None, "the probe look was not used");
+        assert!(packet.recent_activity.is_some());
     }
 }
