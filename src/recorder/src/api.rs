@@ -86,8 +86,8 @@ impl Recorder {
     /// no dense or sparse track and no tail frames. A switch empties the frames already buffered,
     /// so the next snapshot carries only what the new policy captures, while focus, clicks,
     /// scrolls and the text-span ring keep working. The switch is reversible: `Legacy` starts its
-    /// dense track again from that moment. Default is `Legacy` until S5-4 flips it; setting
-    /// `Legacy` is the one-line rollback.
+    /// dense track again from that moment. The default is `Text` since S5-4; setting `Legacy` is
+    /// the one-line rollback.
     pub fn set_frame_policy(&self, policy: FramePolicy) {
         self.recording.set_frame_policy(policy);
     }
@@ -499,6 +499,15 @@ mod tests {
         }
     }
 
+    /// The ADR-0003 dense/sparse track, which the default no longer runs (plan S5-4): a test
+    /// about that track opts in here.
+    fn legacy() -> RecorderConfig {
+        RecorderConfig {
+            frame_policy: FramePolicy::Legacy,
+            ..fast()
+        }
+    }
+
     /// Polls `check` until it holds or two seconds pass.
     fn eventually(mut check: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
@@ -874,7 +883,7 @@ mod tests {
     fn a_tail_into_an_excluded_app_keeps_safe_frames_without_naming_it() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.set_allowed_apps(vec!["com.apple.mail".into()]);
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
@@ -1015,7 +1024,7 @@ mod tests {
             driver.clone(),
             RecorderConfig {
                 frame_interval: Duration::from_secs(30),
-                ..fast()
+                ..legacy()
             },
         );
         r.start();
@@ -1076,7 +1085,7 @@ mod tests {
             RecorderConfig {
                 tick: Duration::from_secs(10),
                 frame_interval: Duration::from_secs(10),
-                ..Default::default()
+                ..legacy()
             },
         );
         r.start();
@@ -1102,7 +1111,7 @@ mod tests {
         driver.switch_to("Mail", "com.apple.mail");
         // The loop sleeps for ten seconds after its first frame, so it never sees the visit to
         // the excluded app at all: only the app the driver names on the event can tell.
-        let mut config = fast();
+        let mut config = legacy();
         config.tick = Duration::from_secs(10);
         config.frame_interval = Duration::from_secs(10);
         let r = Recorder::with_config(driver.clone(), config);
@@ -1169,7 +1178,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let config = RecorderConfig {
             tick: Duration::from_secs(60),
-            ..fast()
+            ..legacy()
         };
         let r = Recorder::with_config(driver.clone(), config);
         r.start();
@@ -1241,7 +1250,7 @@ mod tests {
         *driver.app.lock().unwrap() = "Preview".into();
         let config = RecorderConfig {
             dense: Duration::from_millis(30),
-            ..fast()
+            ..legacy()
         };
         let r = Recorder::with_config(driver.clone(), config);
         r.start();
@@ -1331,7 +1340,7 @@ mod tests {
             driver.clone(),
             RecorderConfig {
                 frame_interval: Duration::from_millis(500),
-                ..fast()
+                ..legacy()
             },
         );
         r.start();
@@ -1411,7 +1420,7 @@ mod tests {
         driver.switch_to("Preview", "com.apple.Preview");
         driver.set_displays(&[1, 2]);
         driver.cursor_display.store(2, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| {
             let clip = r.snapshot(window());
@@ -1448,7 +1457,7 @@ mod tests {
             frame_interval: Duration::from_millis(20),
             // Longer than the tail: without the tail capture, display 2 is not sampled in time.
             other_frame_interval: Duration::from_secs(10),
-            ..Default::default()
+            ..legacy()
         };
         let r = Recorder::with_config(driver.clone(), config);
         r.start();
@@ -1495,7 +1504,7 @@ mod tests {
             tick: Duration::from_millis(5),
             frame_interval: Duration::from_millis(20),
             other_frame_interval: Duration::from_secs(10),
-            ..Default::default()
+            ..legacy()
         };
         let r = Recorder::with_config(driver.clone(), config);
         r.start();
@@ -1584,7 +1593,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Preview", "com.apple.Preview");
         driver.window_display_unknown.store(true, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
@@ -1608,7 +1617,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Preview", "com.apple.Preview");
         driver.window_display_unknown.store(true, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
@@ -1674,7 +1683,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.set_displays(&[1, 2]);
         driver.cursor_display.store(2, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| {
             let clip = r.snapshot(window());
@@ -1713,7 +1722,7 @@ mod tests {
     #[test]
     fn a_moved_cursor_updates_the_crop_of_an_unchanged_screen() {
         let driver = Arc::new(FakeDriver::default());
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| {
             r.snapshot(window())
@@ -1970,7 +1979,7 @@ mod tests {
     fn a_tail_keeps_only_what_happened_after_focus_left() {
         let driver = Arc::new(FakeDriver::default());
         *driver.app.lock().unwrap() = "Preview".into();
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
 
@@ -2010,7 +2019,7 @@ mod tests {
     fn a_tail_frame_carries_the_cursor_crop() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Preview", "com.apple.Preview");
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 

@@ -39,19 +39,19 @@ use std::time::{Duration, SystemTime};
 
 use contracts::{Frame, FrameTier};
 
-/// Which frame track the Recorder runs (spec §5.1, plan S5-3). `Legacy` is ADR-0003's dense and
-/// sparse tiers. `Text` keeps no dense or sparse track: it samples slowly and keeps only up to
-/// four stable keyframes (spec §9 keyframe branch), enough for "the chart I just scrolled past"
-/// while the text ring carries the rest. Events and bodies are unaffected either way, so
-/// switching does not change what the Recorder remembers besides pixels. S5-4 flips the default
-/// only after the S4 gate and the keyframe branch are green; leaving it at `Legacy` is the
-/// one-line rollback.
+/// Which frame track the Recorder runs (spec §5.1, plan S5-3/S5-4). `Text` keeps no dense or
+/// sparse track: it samples slowly and keeps only up to four stable keyframes (spec §9 keyframe
+/// branch), enough for "the chart I just scrolled past" while the text ring carries the rest.
+/// `Legacy` is ADR-0003's dense and sparse tiers. Events and bodies are unaffected either way, so
+/// switching does not change what the Recorder remembers besides pixels. The default is `Text`
+/// since the S4 gate and the keyframe branch went green (plan S5-4); setting it back to `Legacy`
+/// is the one-line rollback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FramePolicy {
     /// Dense changed frames and sparse event-tied frames, as ADR-0003 describes.
-    #[default]
     Legacy,
     /// No dense/sparse track; up to four stable keyframes.
+    #[default]
     Text,
 }
 

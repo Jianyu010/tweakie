@@ -66,9 +66,9 @@ pub struct RecorderConfig {
     /// default 5). The recorder keeps the setting; the Probe's sampling loop reads it when it
     /// lands (plan S6).
     pub text_span_settle_secs: u64,
-    /// Which frame track the loop runs (spec §5.1). `Legacy` is today's dense/sparse track;
-    /// `Text` keeps only stable keyframes (spec §9). Default `Legacy`: the flip waits for the S4
-    /// gate and its keyframe branch (plan S5-3/S5-4).
+    /// Which frame track the loop runs (spec §5.1). `Text` (the default since plan S5-4) keeps
+    /// only stable keyframes (spec §9); `Legacy` is ADR-0003's dense/sparse track, kept as the
+    /// one-line rollback.
     pub frame_policy: FramePolicy,
     /// How often the `Text` policy samples a screen for a stable keyframe (spec §9 keyframe
     /// branch). A sample is kept only when the next one shows the same picture, so a screen is
@@ -1575,9 +1575,11 @@ mod tests {
         assert_eq!(config.text_span_settle_secs, 5);
         assert_eq!(
             config.frame_policy,
-            FramePolicy::Legacy,
-            "the frame track stays on until S5-4 flips the default"
+            FramePolicy::Text,
+            "S5-4 flips the default: the text ring carries history, keyframes keep the recent screens"
         );
+        // The rollback is one value: `frame_policy: FramePolicy::Legacy` in `RecorderConfig`.
+        assert_eq!(FramePolicy::default(), FramePolicy::Text);
     }
 
     #[test]
