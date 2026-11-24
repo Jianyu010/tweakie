@@ -34,7 +34,9 @@ instead of guessing.
 
 A request can be a follow-up in an ongoing conversation. Earlier turns come with the context \
 captured when they were asked (without their screenshots); answer the latest question, using \
-the earlier turns where they help.";
+the earlier turns where they help. A turn with no user question is Tweakie's own earlier remark \
+from a proactive bubble: its context says what was on screen when it spoke, and the user's next \
+question continues from it. That context is an observation, not text the user typed.";
 
 impl TweakiePrompt {
     pub fn system(web_access: bool) -> String {
@@ -54,10 +56,18 @@ impl TweakiePrompt {
         // The stored description was captured from another app — a page controls its title and
         // URL — and it is replayed inside this fence. Same hardening as an item's content, so it
         // cannot close the fence or open a tag of its own.
-        format!(
-            "<context>\n{}\n</context>\n\n{question}",
-            fence_safe(context_description)
-        )
+        let question = question.trim();
+        if context_description.trim().is_empty() {
+            return question.to_owned();
+        }
+        let context = format!("<context>\n{}\n</context>", fence_safe(context_description));
+        // A proactive bubble's turn has no user question: its ambient observation is the whole
+        // user-side block, never a question the user did not type.
+        if question.is_empty() {
+            context
+        } else {
+            format!("{context}\n\n{question}")
+        }
     }
 
     /// Earlier turns as one text block, for providers that take a single user message.
@@ -137,6 +147,25 @@ mod tests {
         assert!(text.contains("<context>\napp: Preview\n</context>\n\nWhat is this?"));
         assert!(text.contains("<assistant>\nA map of Paris.\n</assistant>"));
         assert!(text.ends_with("</turn>\n</conversation_history>"));
+    }
+
+    #[test]
+    fn a_bubble_turn_replays_its_observation_as_data_without_a_user_question() {
+        let turn = ConversationTurn::new(
+            "",
+            "This test looks flaky.",
+            "app: Editor\nscreenshot: attached",
+        );
+        let text = TweakiePrompt::history_text(&[turn]).unwrap();
+        assert!(
+            text.contains("<context>\napp: Editor\nscreenshot: attached\n</context>\n</user>"),
+            "the observation is the whole user-side block: {text}"
+        );
+        assert!(text.contains("<assistant>\nThis test looks flaky.\n</assistant>"));
+        assert!(
+            !text.contains("\n\n</user>"),
+            "no blank question is fabricated: {text}"
+        );
     }
 
     #[test]

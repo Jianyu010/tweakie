@@ -4,12 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AnalysisResult, Cancel, Consent, HuntInput, Lane, PanelState, UsageTotals, fallback,
-    hour_start, hunt,
+    Cancel, Consent, HuntInput, Lane, PanelState, UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
-    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, OutputGrade, UsageMode,
-    UsageOutcome, UsageTrigger,
+    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, UsageMode, UsageOutcome,
+    UsageTrigger,
 };
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 
 use crate::companion::{
-    AvatarView, BubbleAction, BubbleView, CompanionAnalysisInput, HighlightView,
+    AvatarView, BubbleAction, BubbleOrigin, BubbleView, CompanionAnalysisInput, HighlightView,
 };
 use crate::settings::{
     AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, looks_like_path,
@@ -429,7 +428,14 @@ pub fn history(state: State<'_, App>) -> Vec<HistoryItem> {
         .map(|c| HistoryItem {
             id: c.id.to_string(),
             title: c.title().to_owned(),
-            turns: c.turns.len(),
+            // A bubble-opened conversation starts with an assistant turn that has no question;
+            // counting it would say "2 turns" for one exchange (F4), like the title already
+            // skips it.
+            turns: c
+                .turns
+                .iter()
+                .filter(|t| !t.question.trim().is_empty())
+                .count(),
             updated_at: c
                 .updated_at()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -2003,19 +2009,34 @@ pub fn companion_avatar_click(app: AppHandle) {
     crate::ask_with_prefill(app, None);
 }
 
+/// A bubble's Expand opens a conversation only while the proactive path is on. The gate is the
+/// switch authority (`App.rules` can hold a file value that `set_rules` deliberately keeps off);
+/// turning the switch off is the documented rollback for S8: the bubble is dismissed and nothing
+/// is captured or sent.
+fn bubble_may_open_conversation(gate: &ambient_rt::api::BubbleGate) -> bool {
+    gate.consent() == Consent::Granted && gate.rules().enabled
+}
+
 #[tauri::command]
 pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: BubbleAction) {
     let now = crate::now_ms();
-    let (expanded_text, scene) = {
-        let mut companion = lock(&state.companion);
-        let expanded = companion.handle_bubble_action(now, action);
-        (expanded, companion.active_scene())
-    };
+    let expanded = lock(&state.companion).handle_bubble_action(now, action);
     crate::sync_companion_overlays(&app);
-    if let Some(text) = expanded_text {
-        let mut result = AnalysisResult::of(&scene, OutputGrade::RaisedChatbox);
-        result.text = Some(text);
-        crate::submit_companion_analysis(&app, result, Some(OutputGrade::RaisedChatbox));
+    let Some((text, origin)) = expanded else {
+        return;
+    };
+    match origin {
+        // The proactive path's remark becomes a new conversation's opening turn, and the switch
+        // is its rollback.
+        BubbleOrigin::Proactive => {
+            if bubble_may_open_conversation(&lock(&state.gate)) {
+                crate::ask_from_bubble(app, text);
+            }
+        }
+        // An answer bubble summarizes a conversation the panel already holds; Expand reopens it
+        // rather than seeding a new conversation with the answer text (F3). The proactive switch
+        // has nothing to do with this bubble.
+        BubbleOrigin::Answer => crate::show_panel_with_prefill(&app, None),
     }
 }
 
@@ -2027,7 +2048,7 @@ pub fn companion_submit_analysis(
 ) {
     let default_scene = lock(&state.companion).active_scene();
     let (result, escalation) = input.into_analysis(&default_scene);
-    crate::submit_companion_analysis(&app, result, escalation);
+    crate::submit_companion_analysis(&app, result, escalation, BubbleOrigin::Proactive);
 }
 
 /// One row of the Settings app picker (#164).
@@ -2166,6 +2187,23 @@ mod tests {
             id: id.into(),
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn the_proactive_switch_is_the_bubble_conversation_rollback() {
+        let rules = rules::RuleSet::default();
+        let mut gate = ambient_rt::api::BubbleGate::new(rules.proactive.clone());
+        assert!(
+            !bubble_may_open_conversation(&gate),
+            "the prompt is unanswered, so no bubble raises a conversation"
+        );
+        gate.grant_consent();
+        assert!(bubble_may_open_conversation(&gate));
+        gate.set_enabled(false);
+        assert!(
+            !bubble_may_open_conversation(&gate),
+            "turning the switch off is the S8 rollback"
+        );
     }
 
     #[test]

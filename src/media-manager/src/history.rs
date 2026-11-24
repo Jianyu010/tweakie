@@ -53,9 +53,14 @@ impl Default for Conversation {
 
 impl Conversation {
     pub fn title(&self) -> &str {
+        // A conversation opened by a proactive bubble starts with an assistant turn that has no
+        // user question; the first real question is its title. With none yet, keep the fallback
+        // rather than showing an empty row.
         self.turns
-            .first()
-            .map_or("New conversation", |t| t.question.as_str())
+            .iter()
+            .map(|t| t.question.trim())
+            .find(|question| !question.is_empty())
+            .unwrap_or("New conversation")
     }
 
     pub fn updated_at(&self) -> Option<SystemTime> {
@@ -471,6 +476,21 @@ mod tests {
     use crate::testutil::unique_temp_dir;
 
     const T0: SystemTime = SystemTime::UNIX_EPOCH;
+
+    #[test]
+    fn a_bubble_opening_turn_is_not_the_conversation_title() {
+        let mut conversation = Conversation::default();
+        conversation.turns.push(ConversationTurn::new(
+            "",
+            "The build looks flaky.",
+            "app: Editor",
+        ));
+        assert_eq!(conversation.title(), "New conversation");
+        conversation
+            .turns
+            .push(ConversationTurn::new("Why?", "A race.", "app: Editor"));
+        assert_eq!(conversation.title(), "Why?");
+    }
 
     fn turn(question: &str, answer: &str, asked_at: SystemTime) -> ConversationTurn {
         ConversationTurn {

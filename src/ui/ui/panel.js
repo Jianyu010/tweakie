@@ -105,8 +105,14 @@ function render(next) {
 function turnEl(question, answer) {
   const el = document.createElement("div");
   el.className = "turn";
-  const q = Object.assign(document.createElement("div"), { className: "q", textContent: question });
-  el.append(q);
+  // A conversation opened from a proactive bubble starts with the cat's remark: an assistant
+  // turn with no user question. Render it as the cat speaking, never as an empty user line.
+  if (question.trim()) {
+    const q = Object.assign(document.createElement("div"), { className: "q", textContent: question });
+    el.append(q);
+  } else {
+    el.classList.add("assistant");
+  }
   if (answer) {
     const a = document.createElement("div");
     a.className = "a";

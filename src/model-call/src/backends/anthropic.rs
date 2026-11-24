@@ -555,6 +555,25 @@ mod tests {
     }
 
     #[test]
+    fn a_bubble_turn_sends_its_observation_without_a_user_question() {
+        let provider = AnthropicProvider::new("k");
+        let turn = ConversationTurn::new("", "This test looks flaky.", "app: Preview");
+        let request = provider.make_request(&AskRequest {
+            question: "Why?".into(),
+            bundle: packet(),
+            history: vec![turn],
+        });
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(
+            messages[0]["content"],
+            "<context>\napp: Preview\n</context>"
+        );
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"], "This test looks flaky.");
+    }
+
+    #[test]
     fn only_the_official_endpoint_is_called_claude() {
         let official = AnthropicProvider::new("k");
         assert_eq!(official.display_name(), "Claude (claude-opus-5-5)");

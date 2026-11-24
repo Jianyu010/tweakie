@@ -391,6 +391,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bubble_turn_sends_its_observation_without_a_user_question() {
+        let turn = ConversationTurn::new("", "This test looks flaky.", "app: Preview");
+        let request = provider().make_request(&AskRequest {
+            question: "Why?".into(),
+            bundle: packet(),
+            history: vec![turn],
+        });
+        let messages = request.body["messages"].as_array().unwrap();
+        let history: Vec<_> = messages.iter().skip(1).collect();
+        assert_eq!(history[0]["role"], "user");
+        assert_eq!(history[0]["content"], "<context>\napp: Preview\n</context>");
+        assert_eq!(history[1]["role"], "assistant");
+        assert_eq!(history[1]["content"], "This test looks flaky.");
+    }
+
+    #[test]
     fn sends_earlier_turns_in_order() {
         let turn = ConversationTurn::new("What is this?", "A map of Paris.", "app: Preview");
         let request = provider().make_request(&AskRequest {

@@ -256,6 +256,32 @@ impl Session {
         self.clear_pending();
     }
 
+    /// Continues a proactive bubble as a conversation (spec §4.5): the bubble's remark is the
+    /// assistant's opening turn, and `observation` is that turn's history-safe description of what
+    /// was on screen when the cat spoke. No user question is invented — the turn's `question`
+    /// stays empty — and the user's next question is sent after it. Only the description is kept;
+    /// screenshots never reach history, and the first question still sends the full capture.
+    pub fn resume_from_bubble(&mut self, remark: &str, observation: &str) {
+        let remark = remark.trim();
+        if remark.is_empty() {
+            self.new_conversation();
+            return;
+        }
+        // The observation is the whole user-side block of the opening turn. A bubble can outlive
+        // the capture that produced it; an empty description would replay as an empty user
+        // message, which providers reject — say the description is missing instead.
+        let observation = observation.trim();
+        let observation = if observation.is_empty() {
+            "The cat spoke on its own; no screen description was available."
+        } else {
+            observation
+        };
+        self.resume(Conversation {
+            turns: vec![ConversationTurn::new("", remark, observation)],
+            ..Conversation::default()
+        });
+    }
+
     /// Shows a past conversation without making its turns available to a provider (#177 F8).
     pub fn resume_read_only(&mut self, conversation: Conversation) {
         self.resume(conversation);
@@ -734,6 +760,69 @@ mod tests {
         s.resume(past);
         let run = s.begin("second").unwrap();
         assert_eq!(s.request(run, bundle(&s)).unwrap().history.len(), 1);
+    }
+
+    #[test]
+    fn a_bubble_opens_an_assistant_turn_and_the_next_question_continues_it() {
+        let mut s = session();
+        let observation = "captured_at: 2026-11-24T00:00:00Z\napp: Editor\nscreenshot: attached";
+        s.resume_from_bubble("  This test looks flaky. ", observation);
+
+        let shown = s.snapshot(Vec::new());
+        assert_eq!(shown.turns.len(), 1);
+        assert_eq!(shown.turns[0].question, "");
+        assert_eq!(shown.turns[0].answer, "This test looks flaky.");
+        assert!(!shown.read_only, "a bubble conversation accepts questions");
+        assert!(
+            s.baseline().is_none(),
+            "the first question still sends its full captured text"
+        );
+
+        let run = s.begin("Why?").expect("the continuation is a live turn");
+        let request = s.request(run, bundle(&s)).unwrap();
+        assert_eq!(
+            request.question, "Why?",
+            "the user's question stays their own"
+        );
+        assert_eq!(request.history.len(), 1);
+        assert_eq!(request.history[0].question, "");
+        assert_eq!(request.history[0].answer, "This test looks flaky.");
+        assert_eq!(
+            request.history[0].context_description, observation,
+            "the ambient observation travels with the bubble's turn, not as user text"
+        );
+
+        s.apply(run, AgentOutput::Text("A race in the test.".into()));
+        let saved = s.finish(run).unwrap();
+        assert_eq!(saved.turns.len(), 2);
+        assert_eq!(saved.turns[1].question, "Why?");
+    }
+
+    #[test]
+    fn a_bubble_without_an_observation_still_has_user_text() {
+        let mut s = session();
+        s.resume_from_bubble("Heads up.", "   ");
+        let run = s.begin("Why?").expect("the continuation is a live turn");
+        let request = s.request(run, bundle(&s)).unwrap();
+        assert_eq!(request.history.len(), 1);
+        assert!(
+            !request.history[0].context_description.trim().is_empty(),
+            "an empty description would replay as an empty user message"
+        );
+    }
+
+    #[test]
+    fn an_empty_bubble_remark_opens_a_plain_conversation() {
+        let mut s = session();
+        let run = s.begin("old").unwrap();
+        s.apply(run, AgentOutput::Text("answer".into()));
+        s.finish(run).unwrap();
+
+        s.resume_from_bubble("   ", "app: Editor");
+        assert!(
+            s.snapshot(Vec::new()).turns.is_empty(),
+            "an empty remark must not leave an empty assistant turn"
+        );
     }
 
     #[test]
