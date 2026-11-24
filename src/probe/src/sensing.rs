@@ -1096,6 +1096,7 @@ mod tests {
         let driver = FakeDriver::new(Arc::new(Mutex::new(Vec::new())));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
+        let (dribbling, observed) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let Ok((stream, _)) = listener.accept() else {
                 return;
@@ -1109,6 +1110,13 @@ mod tests {
             if write_frame(&writer, &ProbeMessage::Frozen(Box::new(response))).is_err() {
                 return;
             }
+            // The fetch opens a new connection, like the client: close the freeze link and take
+            // the fetch's own connection before dribbling on it (F13).
+            drop(writer);
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = stream.try_clone().unwrap();
             match read_frame(&mut reader) {
                 Ok(Some(ProbeMessage::FetchMedia(_))) => {}
                 _ => return,
@@ -1117,10 +1125,10 @@ mod tests {
             // 200-byte body, then one body byte every 20 ms.
             let mut head = [0u8; 4];
             head.copy_from_slice(&200u32.to_be_bytes());
-            let mut stream = writer.lock().unwrap();
             if stream.write_all(&head).is_err() {
                 return;
             }
+            let _ = dribbling.send(());
             for _ in 0..200 {
                 if stream.write_all(b"\0").is_err() {
                     return;
@@ -1136,6 +1144,10 @@ mod tests {
             .capture_scene(&mut || Some(clip()), &mut |s| steps.push(s))
             .into_parts();
 
+        assert!(
+            observed.recv_timeout(Duration::from_millis(200)).is_ok(),
+            "the fetch opened its own connection and the server dribbled on it"
+        );
         assert!(
             started.elapsed() < Duration::from_millis(600),
             "a dribbling image is cut at the fetch deadline: {:?}",
