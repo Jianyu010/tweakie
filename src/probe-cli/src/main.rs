@@ -21,20 +21,23 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use common::Cancel;
 use contracts::{
-    AttentionEvent, AttentionEventKind, Capabilities, CaptureKind, EvidenceContent, EvidenceHandle,
-    Frame, FrameTier, GetCapabilitiesRequest, Issue, IssueKind, LeaseId, MediaId, ObservationEvent,
-    ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
+    AttentionEvent, AttentionEventKind, Capabilities, CaptureKind, CapturePolicySnapshot,
+    ContextPayload, EvidenceContent, EvidenceHandle, Frame, FrameTier, FreezeRequest,
+    FreezeResponse, GetCapabilitiesRequest, ImageConsent, ImageReason, Issue, IssueKind, LeaseId,
+    MediaId, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
+    ScreenMeta,
 };
-use driver::{OsDriver, UiNode, UiTreeRequest};
+use driver::{OsDriver, PauseReason, UiNode, UiTreeRequest};
 use media_manager::api::MediaManager;
 use probe::api::{
     HighCost, MAX_MEDIA_CHUNK_BYTES, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort,
-    MediaRead, ProbeDaemon, ProbeService, capture_readers_from, extract_context,
+    MediaRead, ProbeDaemon, ProbeService, SCREENSHOT_TTL, assemble_payload, capture_readers_from,
+    extract_context, image_part,
 };
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
@@ -355,6 +358,7 @@ fn daemon(args: Vec<String>) -> ExitCode {
         media: ambient_rt::api::media_port(Arc::new(std::sync::Mutex::new(manager))),
         driver,
         readers,
+        freeze_revision: Mutex::new(0),
     };
     let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)) {
         Ok(listener) => listener,
@@ -391,6 +395,46 @@ struct DaemonService {
     /// take a second screenshot.
     driver: Arc<dyn OsDriver>,
     readers: ReaderRegistry,
+    /// The newest freeze policy revision applied. A freeze built on an older policy is stale and
+    /// is refused before it reads anything (spec §6). The lock also keeps two freezes from
+    /// interleaving their policy with each other's capture.
+    freeze_revision: Mutex<u64>,
+}
+
+/// Why a freeze may not read, decided before any sensor is touched (spec §6): a policy revision
+/// older than the one already applied is stale, a pause the request asked to honour holds the
+/// look, and an unknown pause state fails closed exactly as the Recorder's own check does.
+fn freeze_refusal(
+    policy: &CapturePolicySnapshot,
+    applied: u64,
+    pause: driver::Result<Option<PauseReason>>,
+) -> Option<Issue> {
+    if policy.revision < applied {
+        return Some(Issue::new(
+            IssueKind::Expired,
+            format!(
+                "freeze refused: policy revision {} is older than the applied revision {applied}",
+                policy.revision
+            ),
+        ));
+    }
+    if !policy.respect_pause {
+        return None;
+    }
+    match pause {
+        Ok(None) => None,
+        Ok(Some(reason)) => Some(Issue::new(
+            IssueKind::PermissionDenied,
+            format!("capture is paused for privacy ({reason:?}); the freeze was not taken"),
+        )),
+        Err(error) => Some(Issue::new(
+            match error {
+                driver::DriverError::Unsupported { .. } => IssueKind::Unsupported,
+                _ => IssueKind::Failed,
+            },
+            format!("the freeze fails closed: the capture pause state is unavailable ({error})"),
+        )),
+    }
 }
 
 impl ProbeService for DaemonService {
@@ -410,6 +454,71 @@ impl ProbeService for DaemonService {
             max_media_chunk_bytes: 0,
             freeze: false,
             issues: vec![],
+        }
+    }
+
+    fn supports_freeze(&self) -> bool {
+        true
+    }
+
+    fn freeze(&self, request: &FreezeRequest, _now: SystemTime) -> FreezeResponse {
+        let empty = |issue: Issue| FreezeResponse {
+            request_id: request.request_id.clone(),
+            payload: ContextPayload::default(),
+            screen: None,
+            issues: vec![issue],
+        };
+        // One freeze at a time: the policy must not change between applying it and the capture
+        // that has to honour it.
+        let mut applied = self
+            .freeze_revision
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(issue) = freeze_refusal(&request.policy, *applied, self.driver.capture_pause())
+        {
+            return empty(issue);
+        }
+        // The caller sends its effective allowlist (Settings allow minus never-captured), so
+        // this is the whole policy the look must obey. The Recorder clears what it held under a
+        // revision it had not seen, so pixels and text from the old policy cannot enter the clip.
+        self.recorder.set_allowed_apps(request.policy.allow.clone());
+        *applied = request.policy.revision;
+        // Body text is not read here (spec §3.0): the caller reads it beside this freeze. The
+        // image is stored as today's ask stores it; the caller re-decides its reason and consent
+        // once the body and its rule table are known.
+        let (packet, clip) = probe::api::capture_scene(self.driver.as_ref(), || {
+            Some(self.recorder.snapshot(Duration::from_secs(600)))
+        });
+        let capture = probe::api::CapturePolicy {
+            paused: false,
+            denied_apps: &[],
+            frontmost_app: packet.app_id.as_deref(),
+        };
+        let (image, image_issues) = image_part(
+            &packet,
+            self.media.as_ref(),
+            &capture,
+            ImageReason::TextTooShort,
+            ImageConsent::Fallback,
+            SCREENSHOT_TTL,
+        );
+        let clip = clip.unwrap_or_default();
+        let mut payload = assemble_payload(&packet, &clip, None, image);
+        for issue in &image_issues {
+            if !payload.sensors.capture_issues.contains(&issue.message) {
+                payload.sensors.capture_issues.push(issue.message.clone());
+            }
+        }
+        let screen = payload.image.as_ref().map(|image| ScreenMeta {
+            display: image.display,
+            width: image.width,
+            height: image.height,
+        });
+        FreezeResponse {
+            request_id: request.request_id.clone(),
+            payload,
+            screen,
+            issues: image_issues,
         }
     }
 
@@ -800,6 +909,55 @@ mod tests {
             PathBuf::from("/home/me/.local/share/tweakie/probe"),
             "an empty XDG_DATA_HOME is ignored"
         );
+    }
+
+    fn snapshot(revision: u64, respect_pause: bool) -> CapturePolicySnapshot {
+        CapturePolicySnapshot {
+            allow: vec!["com.example.allowed".into()],
+            revision,
+            respect_pause,
+        }
+    }
+
+    #[test]
+    fn a_stale_freeze_policy_is_refused_before_it_reads_anything() {
+        let issue = freeze_refusal(&snapshot(3, true), 4, Ok(None)).unwrap();
+        assert_eq!(issue.kind, IssueKind::Expired);
+        assert!(issue.message.contains("revision 3"), "{}", issue.message);
+        assert!(issue.message.contains("applied revision 4"));
+        assert!(
+            freeze_refusal(&snapshot(4, true), 4, Ok(None)).is_none(),
+            "the revision already applied may look again"
+        );
+        assert!(
+            freeze_refusal(&snapshot(5, true), 4, Ok(None)).is_none(),
+            "a newer policy is admitted"
+        );
+    }
+
+    #[test]
+    fn a_pause_holds_the_freeze_and_an_unknown_state_fails_closed() {
+        let paused =
+            freeze_refusal(&snapshot(1, true), 0, Ok(Some(PauseReason::SecureInput))).unwrap();
+        assert_eq!(paused.kind, IssueKind::PermissionDenied);
+        assert!(paused.message.contains("SecureInput"), "{}", paused.message);
+
+        assert!(
+            freeze_refusal(&snapshot(1, false), 0, Ok(Some(PauseReason::ScreenLocked))).is_none(),
+            "a caller that does not ask to honour pause still looks"
+        );
+
+        let unknown = freeze_refusal(
+            &snapshot(1, true),
+            0,
+            Err(driver::DriverError::unsupported(
+                "capture_pause",
+                driver::Platform::Windows,
+            )),
+        )
+        .unwrap();
+        assert_eq!(unknown.kind, IssueKind::Unsupported);
+        assert!(unknown.message.contains("fails closed"));
     }
 
     #[test]
