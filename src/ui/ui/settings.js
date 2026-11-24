@@ -20,7 +20,7 @@ const { listen } = TAURI.event;
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
  *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
- *   platform: string }} SettingsState
+ *   platform: string, rulesNote: string | null }} SettingsState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -213,6 +213,11 @@ async function refresh() {
 
   renderPermissions(s);
   renderAccessPill(s);
+  // A rules file that exists but was ignored leaves the defaults (and no Visual list) in
+  // effect; say so rather than letting the fallback be silent.
+  const rulesNote = $("rules-note");
+  rulesNote.hidden = !s.rulesNote;
+  rulesNote.textContent = s.rulesNote ?? "";
 }
 
 /* ---- Access --------------------------------------------------------------- */

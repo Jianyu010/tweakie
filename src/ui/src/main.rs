@@ -101,6 +101,12 @@ pub struct App {
     pub driver: Arc<dyn OsDriver>,
     settings_path: PathBuf,
     pub settings: Mutex<Settings>,
+    /// The rule tables (`rules.toml`, else the documented defaults). Held behind a mutex so the
+    /// settings page can reload them once it writes the file (S6-6).
+    pub rules: Mutex<rules::RuleSet>,
+    /// Why Settings is using the defaults although a rules file exists, so a typo cannot
+    /// silently drop the Visual list or widen a budget.
+    pub rules_note: Mutex<Option<String>>,
     pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
     /// The OS proxy `provider` was built with.
     proxy: Mutex<ProxySettings>,
@@ -636,13 +642,20 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 denied_apps: &denied,
                 frontmost_app: context.app_id.as_deref(),
             };
-            // The reason settles once the reader's body is known (§3.0); the consent is the
-            // `image_consent` rule's default until the UI loads the rule table (S6-1).
+            // The reason settles once the reader's body is known (§3.0); the loaded rule table
+            // supplies the text floor and the app class.
+            let rules = lock(&state.rules).clone();
             let (image, image_issues) = probe::api::image_part(
                 &context,
                 &*media,
                 &capture,
-                contracts::ImageReason::TextTooShort,
+                probe::api::dialogue_image_reason(
+                    None,
+                    rules.proactive.text_floor,
+                    rules
+                        .apps
+                        .is_visual(context.app_id.as_deref(), context.app_name.as_deref()),
+                ),
                 contracts::ImageConsent::Fallback,
                 probe::api::SCREENSHOT_TTL,
             );
@@ -685,12 +698,13 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
                     return;
                 }
+                let rules = lock(&state.rules).clone();
                 let mut session = lock(&state.session);
                 if let Some(payload) = session.payload_mut()
                     && payload.reader.is_none()
                     && let Some(read) = current.try_take()
                 {
-                    reader_job::apply_read(payload, &read);
+                    reader_job::apply_read(payload, &read, &rules);
                 }
                 drop(session);
                 drop(slot);
@@ -721,13 +735,14 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                 if !slot.as_ref().is_some_and(|job| Arc::ptr_eq(job, &current)) {
                     return;
                 }
+                let rules = lock(&state.rules).clone();
                 let mut session = lock(&state.session);
                 // A reader part the ladder wrote is the one the hunt used for this ask; a
                 // grace-caught pre-read must not replace it behind the model's back.
                 if let Some(payload) = session.payload_mut()
                     && payload.reader.is_none()
                 {
-                    reader_job::apply_read(payload, &read);
+                    reader_job::apply_read(payload, &read, &rules);
                 }
                 drop(session);
                 drop(slot);
@@ -2837,7 +2852,9 @@ fn main() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let paths = app.path();
-            let settings_path = Settings::path(paths.app_config_dir()?);
+            let config_dir = paths.app_config_dir()?;
+            let settings_path = Settings::path(config_dir.clone());
+            let (rules, rules_note) = crate::settings::load_rules(&config_dir);
             let data_dir = paths.data_dir()?;
             let history_path = ConversationStore::default_path(&data_dir);
             // Hourly usage buckets live in their own domain so a restart cannot bypass an
@@ -2855,6 +2872,8 @@ fn main() {
                 driver,
                 settings_path,
                 settings: Mutex::new(settings),
+                rules: Mutex::new(rules),
+                rules_note: Mutex::new(rules_note),
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),

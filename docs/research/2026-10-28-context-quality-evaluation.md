@@ -2,9 +2,10 @@
 
 - Status: design, fixtures, a first one-repeat baseline (2026-10-28, issue #15), the compiler's
   three evaluation modes (#4, slice G), a paced three-repeat baseline (§9, 2026-11-02), the
-  S3 gate arms `screen-only`/`text`/`text-only` (#324), and the 25-scenario gate set with
-  fixture history and source/app labels (#325). The relay limits requests, so the baseline ran
-  one cell at a time.
+  S3 gate arms `screen-only`/`text`/`text-only` (#324), the 25-scenario gate set with
+  fixture history and source/app labels (#325), and the `Visual` list mechanism (#326; the list
+  itself awaits a scored gate run). The relay limits requests, so the baseline ran one cell at a
+  time.
 - Related: #4 (compiler v1), #12 (provenance and trust tags), #14 (YouTube and PDF adapters),
   #109 (script-aware token estimates), #152 (provider token usage), #81 (the use-case reservoir).
 - Fixtures: [`fixtures/context-quality/`](fixtures/context-quality/SOURCES.md).
@@ -61,6 +62,30 @@ The gate itself is the S3 quality criterion:
   passes without an image proves the fallback is broken, not that the text sufficed.
 - An individual app that fails the gate is added to `AppClass::Visual` and always gets an image;
   the result is a maintained list, not a global threshold.
+
+### The `Visual` list (S4-3, #326)
+
+`rules::AppRules` carries the list as data (`[apps] visual = [...]`), and `AppClass::Visual`
+marks an app whose text read the gate measured as insufficient. Matching is case-insensitive
+against the app id (macOS bundle id, Windows AppUserModelID or executable path) and the display
+name; an executable path also matches on its last component, so `code.exe` covers a full path.
+A `Visual` app keeps the screen on every turn, whatever the body length, and the payload records
+`ImageReason::VisualApp`; a `Text` app keeps the §2.4.1② floor rule. The built-in list is empty:
+it names only apps a scored gate run has put there, so no app gets an image it did not earn.
+
+The gate run on 2026-11-23 could not be scored — every answer cell failed authentication at the
+relay, and `run.json` holds no judged cell — so the list stayed empty. To populate it, run the
+gate over the 25 scenarios and add the `app` label of each failing scenario (mapped to the app's
+real id or executable) to `[apps] visual`:
+
+```bash
+cargo run -p usecase -- eval \
+    --tree docs/research/fixtures/context-quality \
+    --agent anthropic-api --model MODEL \
+    --judge anthropic-api --judge-model JUDGE \
+    --repeats 1 --arms screen-only,raw,text,text-only \
+    --out target/evals/<date>-gate
+```
 
 The scenario files also separate the arms from the runner: the raw arm's fields and screenshot
 and the compiled arm's evidence are data, so the same fixtures work in a live Windows run (where
