@@ -1557,7 +1557,7 @@ mod tests {
             tick: Duration::from_millis(5),
             frame_interval: Duration::from_millis(20),
             other_frame_interval: Duration::from_secs(10),
-            ..Default::default()
+            ..legacy()
         };
         let r = Recorder::with_config(driver.clone(), config);
         r.start();
