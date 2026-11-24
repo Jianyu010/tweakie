@@ -191,6 +191,12 @@ fn judge_and_check(
             previous: None,
             text_floor: contracts::DEFAULT_TEXT_FLOOR,
             readers: None,
+            // No pre-read starts this run, so the ladder's replacement rule stands.
+            keep_screen: false,
+            // The `apps` rule's built-in list; a run against a configured table passes its
+            // class instead (S4-3).
+            visual_app: rules::AppRules::default()
+                .is_visual(packet.app_id.as_deref(), packet.app_name.as_deref()),
         },
         cache,
         Cancel::default(),

@@ -156,11 +156,19 @@ pub fn image_part(
     (Some(image), issues)
 }
 
-/// Why a dialogue turn carries its image. Until the S4 gate decides what is sent, the ask path
-/// attaches the screenshot to every turn; a body below the floor is the strongest reason, and a
-/// sufficient body leaves the image recorded as part of the user's dialogue turn rather than
-/// pretending a reader failed.
-pub fn dialogue_image_reason(body_chars: Option<usize>, text_floor: usize) -> ImageReason {
+/// Why a dialogue turn carries its image. The ask path attaches the screenshot to every turn; a
+/// `Visual` app (spec §9) is the strongest reason, since its text read is the one the gate found
+/// insufficient, and a body below the floor is the fallback case. A sufficient body for a `Text`
+/// app leaves the image recorded as part of the user's dialogue turn rather than pretending a
+/// reader failed.
+pub fn dialogue_image_reason(
+    body_chars: Option<usize>,
+    text_floor: usize,
+    visual_app: bool,
+) -> ImageReason {
+    if visual_app {
+        return ImageReason::VisualApp;
+    }
     match body_chars {
         Some(chars) if chars > 0 && chars >= text_floor => ImageReason::UserAsked,
         _ => ImageReason::TextTooShort,
@@ -416,17 +424,28 @@ mod tests {
     }
 
     #[test]
-    fn the_dialogue_reason_follows_the_body() {
-        assert_eq!(dialogue_image_reason(None, 40), ImageReason::TextTooShort);
+    fn the_dialogue_reason_follows_the_body_and_the_app_class() {
         assert_eq!(
-            dialogue_image_reason(Some(0), 40),
+            dialogue_image_reason(None, 40, false),
             ImageReason::TextTooShort
         );
         assert_eq!(
-            dialogue_image_reason(Some(39), 40),
+            dialogue_image_reason(Some(0), 40, false),
             ImageReason::TextTooShort
         );
-        assert_eq!(dialogue_image_reason(Some(40), 40), ImageReason::UserAsked);
+        assert_eq!(
+            dialogue_image_reason(Some(39), 40, false),
+            ImageReason::TextTooShort
+        );
+        assert_eq!(
+            dialogue_image_reason(Some(40), 40, false),
+            ImageReason::UserAsked
+        );
+        assert_eq!(
+            dialogue_image_reason(Some(400), 40, true),
+            ImageReason::VisualApp,
+            "a measured `Visual` app keeps the image reason whatever the body"
+        );
     }
 
     #[test]
