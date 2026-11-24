@@ -277,13 +277,18 @@ async function refresh() {
   const rulesNote = $("rules-note");
   rulesNote.hidden = !s.rulesNote;
   rulesNote.textContent = s.rulesNote ?? "";
+  // The same refusal must be visible on Advanced, whose values are then the defaults (F5).
+  const advRulesNote = $("adv-rules-note");
+  advRulesNote.hidden = !s.rulesNote;
+  advRulesNote.textContent = s.rulesNote ?? "";
+  rulesRejected = !!s.rulesNote;
   // A hand edit to rules.toml is only applied by Reload, so the page says it is waiting.
   const mtimeNote = $("rules-mtime");
   mtimeNote.hidden = !s.rulesChangedOnDisk;
   mtimeNote.textContent = s.rulesChangedOnDisk
     ? "rules.toml changed on disk. Reload to apply the hand edit; saving from a page would overwrite it."
     : "";
-  flagPage("advanced", s.rulesChangedOnDisk);
+  flagPage("advanced", s.rulesChangedOnDisk || !!s.rulesNote);
   if (currentPage === "usage") loadUsage();
   if (currentPage === "advanced") {
     setAdvancedChanged(s.rulesChangedOnDisk);
@@ -310,7 +315,7 @@ function renderAccessPill(s) {
     pill.className = "pill warn";
     pill.textContent = `${granted} of ${total} granted`;
   }
-  flagPage("access", missing > 0 || s.rulesChangedOnDisk);
+  flagPage("access", missing > 0 || s.rulesChangedOnDisk || !!s.rulesNote);
 }
 
 /** @param {SettingsState} s */
@@ -921,6 +926,8 @@ async function loadUsage() {
  * tables that enforce them; this file only lays them out and remembers which row changed.
  */
 let advancedDirty = false;
+/** rules.toml exists but was rejected: the defaults are in effect, so the page must say so. */
+let rulesRejected = false;
 /** @type {AdvancedState | null} */
 let advancedView = null;
 /** rules key (`budgets.oneshot-model-max-tokens`) → the input that shows it. */
@@ -1044,7 +1051,8 @@ function renderActivation(rows) {
 /** @param {boolean} changed */
 function setAdvancedChanged(changed) {
   $("adv-changed").hidden = !changed;
-  flagPage("advanced", changed);
+  // A rejected file keeps the rail flag too: the values shown are defaults, not the file's.
+  flagPage("advanced", changed || rulesRejected);
 }
 
 /** @param {AdvancedState} state */
@@ -1063,15 +1071,54 @@ function renderAdvanced(state) {
   setAdvancedChanged(state.rulesChangedOnDisk);
 }
 
-async function loadAdvanced() {
+/**
+ * Reads the tables into the page. Unsaved edits win over a plain load (F3): a navigation to the
+ * page, or a response that arrives after typing began, must not wipe the draft. A Reload passes
+ * `force` because the command has just adopted the file, so the form must adopt it too (F1).
+ * @param {boolean} [force]
+ */
+async function loadAdvanced(force = false) {
+  if (advancedDirty && !force) return;
   try {
     /** @type {AdvancedState} */
     const state = await invoke("advanced_state");
+    // Edits started while the read was in flight: keep them.
+    if (advancedDirty && !force) return;
     advancedDirty = false;
     renderAdvanced(state);
   } catch (e) {
     showStatus("adv-rules-status", `Could not read advanced settings: ${e}`, "error");
   }
+}
+
+/** @param {string} raw */
+function wholeNumber(raw) {
+  // The inputs accept `1.5` and `-1`; the command's u64 cannot. Range validation then names the
+  // field instead of a deserialization error (F4).
+  const value = Math.trunc(Number(raw));
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** The Advanced inputs that the command would refuse, checked before invoking it (F4). */
+function advancedProblems() {
+  /** @type {RuleViolation[]} */
+  const problems = [];
+  const fields = [
+    ...(advancedView?.budgets ?? []),
+    ...(advancedView?.debounce ?? []),
+    ...(advancedView?.persona ?? []),
+  ];
+  for (const field of fields) {
+    const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
+    const value = Number(input?.value);
+    if (!Number.isInteger(value) || value < field.min || value > field.max) {
+      problems.push({
+        key: field.rulesKey,
+        message: `must be a whole number in ${field.min}..=${field.max} (got ${input?.value || "nothing"})`,
+      });
+    }
+  }
+  return problems;
 }
 
 function advancedInputFromForm() {
@@ -1080,7 +1127,7 @@ function advancedInputFromForm() {
     const out = {};
     for (const field of fields) {
       const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
-      out[field.key] = input ? Number(input.value) || 0 : field.value;
+      out[field.key] = input ? wholeNumber(input.value) : field.value;
     }
     return out;
   };
@@ -1099,7 +1146,7 @@ function advancedInputFromForm() {
   return {
     budgets: values(advancedView?.budgets ?? []),
     debounce: values(advancedView?.debounce ?? []),
-    personaComments: personaInput ? Number(personaInput.value) || 0 : 0,
+    personaComments: personaInput ? wholeNumber(personaInput.value) : 0,
     activation,
     deniedApps: lines("adv-denied-apps"),
     visualApps: lines("adv-visual-apps"),
@@ -1419,6 +1466,8 @@ $("rules-reload").onclick = async () => {
   showStatus("rules-reload-status", "Reloading…", "muted");
   try {
     await invoke("reload_rules");
+    // Adopt the file here too: a draft on Advanced must not overwrite what was just reloaded.
+    await loadAdvanced(true);
     await refresh();
     const rejected = !$("rules-note").hidden;
     showStatus(
@@ -1437,6 +1486,9 @@ $("adv-reload").onclick = async () => {
   showStatus("adv-rules-status", "Reloading…", "muted");
   try {
     await invoke("reload_rules");
+    // The app now holds the file's values; the form must adopt them even if it held a draft,
+    // or its next Save would overwrite what was just loaded (F1).
+    await loadAdvanced(true);
     await refresh();
     const rejected = !$("rules-note").hidden;
     showStatus(
@@ -1464,6 +1516,12 @@ $("advanced-save").onclick = async () => {
   // The page has not read the tables yet: there is nothing coherent to save.
   if (!advancedView) return;
   clearViolations();
+  const problems = advancedProblems();
+  if (problems.length > 0) {
+    renderViolations(problems);
+    showStatus("advanced-status", "Fix the highlighted fields.", "error");
+    return;
+  }
   showStatus("advanced-status", "Saving…", "muted");
   try {
     /** @type {AdvancedState} */

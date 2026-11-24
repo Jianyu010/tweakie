@@ -1735,9 +1735,15 @@ pub fn save_advanced(
 #[tauri::command]
 pub fn open_rules_file(state: State<'_, App>) -> Result<(), String> {
     if !state.rules_path.exists() {
-        let rule_set = lock(&state.rules).clone();
-        crate::settings::save_rules(&state.rules_path, &rule_set)?;
-        mark_rules_mtime(&state);
+        // Same lock as every other writer: the save writes one shared temp path and renames it,
+        // so overlapping writes could install a mixed file (F5 on `rules_save`).
+        let _save = lock(&state.rules_save);
+        // Re-check under the lock: another writer may have created the file in the meantime.
+        if !state.rules_path.exists() {
+            let rule_set = lock(&state.rules).clone();
+            crate::settings::save_rules(&state.rules_path, &rule_set)?;
+            mark_rules_mtime(&state);
+        }
     }
     open_path(&state.rules_path)
 }
