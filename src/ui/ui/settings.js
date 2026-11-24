@@ -1511,6 +1511,9 @@ for (const id of ["adv-denied-apps", "adv-visual-apps"]) {
 
 // The tray toggles recording too; keep the switch in step with it.
 listen("recording-changed", () => refresh());
+// Coming back to the window re-reads the state, which compares rules.toml's mtime: a hand edit
+// made while the window was behind another one shows its Reload hint on arrival.
+window.addEventListener("focus", () => refresh());
 // A rules save or a hand-edit reload changes what every reader sees; redraw from the state.
 listen("rules-changed", () => refresh());
 
