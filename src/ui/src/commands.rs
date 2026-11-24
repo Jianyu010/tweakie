@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AnalysisResult, Cancel, HuntInput, Lane, PanelState, UsageTotals, fallback, hour_start, hunt,
+    AnalysisResult, Cancel, Consent, HuntInput, Lane, PanelState, UsageTotals, fallback,
+    hour_start, hunt,
 };
 use contracts::{
     ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, OutputGrade, UsageMode,
@@ -601,6 +602,8 @@ pub struct SettingsState {
     permissions: Vec<PermissionRow>,
     platform: &'static str,
     proactive: ProactiveView,
+    /// `unasked`, `granted` or `declined`: the first-run prompt's answer, as the gate holds it.
+    proactive_consent: &'static str,
     usage_rules: UsageRuleView,
     /// Set when `rules.toml` exists but was ignored, so the Visual list and tighter values are
     /// not in effect; Settings shows this instead of letting the fallback stay silent.
@@ -617,6 +620,12 @@ const PERMISSIONS: [(&str, Permission); 3] = [
 pub fn settings_state(state: State<'_, App>) -> SettingsState {
     let settings = lock(&state.settings).clone();
     let rule_set = lock(&state.rules).clone();
+    // Read the gate once: two `lock` temporaries in one struct literal would both live to the
+    // end of the statement and deadlock on the second.
+    let (proactive_consent, proactive_enabled) = {
+        let gate = lock(&state.gate);
+        (consent_name(gate.consent()), gate.rules().enabled)
+    };
     let agent = settings.agent.unwrap_or_else(AgentChoice::detect);
     let stored = match agent.secret_account() {
         Some(account) => state.stored_secret(account),
@@ -675,7 +684,12 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             .collect(),
         platform: state.driver.platform().name(),
         rules_note: lock(&state.rules_note).clone(),
-        proactive: ProactiveView::of(&rule_set.proactive),
+        proactive_consent,
+        proactive: {
+            let mut view = ProactiveView::of(&rule_set.proactive);
+            view.enabled = proactive_enabled;
+            view
+        },
         usage_rules: UsageRuleView::of(&rule_set.usage),
     }
 }
@@ -821,6 +835,9 @@ pub struct ProactiveView {
     max_tokens_per_hour: usize,
     text_floor: usize,
     image_consent: ImageConsent,
+    dwell_first_mins: u64,
+    dwell_second_mins: u64,
+    idle_return_mins: u64,
     tokens_per_call: usize,
     looks_per_hour: usize,
     estimated_tokens_per_hour: usize,
@@ -846,6 +863,9 @@ impl ProactiveView {
             max_tokens_per_hour: rules.max_tokens_per_hour,
             text_floor: rules.text_floor,
             image_consent: rules.image_consent,
+            dwell_first_mins: rules.dwell_first_mins,
+            dwell_second_mins: rules.dwell_second_mins,
+            idle_return_mins: rules.idle_return_mins,
             tokens_per_call: rules.estimated_tokens_per_call(),
             looks_per_hour: rules.looks_per_hour(),
             estimated_tokens_per_hour: rules.estimated_tokens_per_hour(),
@@ -873,6 +893,9 @@ pub struct ProactiveInput {
     max_tokens_per_hour: usize,
     text_floor: usize,
     image_consent: ImageConsent,
+    dwell_first_mins: u64,
+    dwell_second_mins: u64,
+    idle_return_mins: u64,
 }
 
 impl ProactiveInput {
@@ -894,6 +917,9 @@ impl ProactiveInput {
             max_tokens_per_hour: self.max_tokens_per_hour,
             text_floor: self.text_floor,
             image_consent: self.image_consent,
+            dwell_first_mins: self.dwell_first_mins,
+            dwell_second_mins: self.dwell_second_mins,
+            idle_return_mins: self.idle_return_mins,
         }
     }
 }
@@ -946,51 +972,243 @@ impl UsageInput {
     }
 }
 
-/// Applies an edit to the rule tables, validates the whole set, writes `rules.toml`, and swaps
-/// the in-memory set so the change takes effect at once. Any validation error aborts the save:
-/// a `validate` failure must never reach the file or the running app.
-fn checked_rules(
-    state: &App,
-    edit: impl FnOnce(&mut rules::RuleSet),
-) -> Result<rules::RuleSet, String> {
-    let mut set = lock(&state.rules).clone();
-    edit(&mut set);
-    let errors = set.validate();
-    if !errors.is_empty() {
-        return Err(errors
+/// A rule save that was refused. `violations` names each field so the page can highlight it;
+/// `summary` is the one-line text for the page's error area (an I/O failure has no field).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSaveError {
+    summary: String,
+    violations: Vec<rules::RuleViolation>,
+}
+
+impl RuleSaveError {
+    fn violations(violations: Vec<rules::RuleViolation>) -> Self {
+        let summary = violations
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
-            .join("\n"));
+            .join("; ");
+        Self {
+            summary,
+            violations,
+        }
     }
-    crate::settings::save_rules(&state.rules_path, &set)?;
+
+    fn plain(summary: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            violations: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for RuleSaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+/// Applies an edit to the rule tables, validates the whole set, writes `rules.toml`, and swaps
+/// the in-memory set so the change takes effect at once. Any violation aborts the save: a
+/// rejected value must never reach the file or the running app.
+fn checked_rules(
+    app: &AppHandle,
+    state: &App,
+    edit: impl FnOnce(&mut rules::RuleSet),
+) -> Result<rules::RuleSet, RuleSaveError> {
+    let mut set = lock(&state.rules).clone();
+    edit(&mut set);
+    let violations = set.violations();
+    if !violations.is_empty() {
+        return Err(RuleSaveError::violations(violations));
+    }
+    crate::settings::save_rules(&state.rules_path, &set).map_err(RuleSaveError::plain)?;
     *lock(&state.rules) = set.clone();
     *lock(&state.rules_note) = None;
+    lock(&state.gate).set_rules(set.proactive.clone());
+    let _ = app.emit("rules-changed", ());
     Ok(set)
+}
+
+/// The §4.2 products for the page's cost line, computed by Rust so the formula has one home.
+/// `violations` are the field errors a save of the same input would be refused with.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulePreview {
+    tokens_per_call: usize,
+    looks_per_hour: usize,
+    estimated_tokens_per_hour: usize,
+    capped_tokens_per_hour: usize,
+    violations: Vec<rules::RuleViolation>,
+}
+
+#[tauri::command]
+pub fn preview_rules(state: State<'_, App>, input: ProactiveInput) -> RulePreview {
+    let mut set = lock(&state.rules).clone();
+    let mut proactive = input.into_rules();
+    proactive.enabled = lock(&state.gate).rules().enabled;
+    set.proactive = proactive;
+    RulePreview {
+        tokens_per_call: set.proactive.estimated_tokens_per_call(),
+        looks_per_hour: set.proactive.looks_per_hour(),
+        estimated_tokens_per_hour: set.proactive.estimated_tokens_per_hour(),
+        capped_tokens_per_hour: set.proactive.capped_tokens_per_hour(),
+        violations: set.violations(),
+    }
+}
+
+/// The proactive page's state: the switch follows the gate, not the file alone.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProactiveState {
+    view: ProactiveView,
+    /// `unasked`, `granted` or `declined`; the page picks its first-run prompt from this.
+    consent: &'static str,
+}
+
+fn consent_name(consent: Consent) -> &'static str {
+    match consent {
+        Consent::Unasked => "unasked",
+        Consent::Granted => "granted",
+        Consent::Declined => "declined",
+    }
+}
+
+fn proactive_state(state: &App) -> ProactiveState {
+    let (consent, enabled) = {
+        let gate = lock(&state.gate);
+        (consent_name(gate.consent()), gate.rules().enabled)
+    };
+    let mut view = ProactiveView::of(&lock(&state.rules).proactive);
+    view.enabled = enabled;
+    ProactiveState { view, consent }
+}
+
+/// Writes the switch itself: the gate already decided; the file follows so a restart keeps it.
+fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), RuleSaveError> {
+    let mut set = lock(&state.rules).clone();
+    set.proactive.enabled = enabled;
+    let violations = set.violations();
+    if !violations.is_empty() {
+        return Err(RuleSaveError::violations(violations));
+    }
+    crate::settings::save_rules(&state.rules_path, &set).map_err(RuleSaveError::plain)?;
+    *lock(&state.rules) = set;
+    *lock(&state.rules_note) = None;
+    let _ = app.emit("rules-changed", ());
+    Ok(())
 }
 
 #[tauri::command]
 pub fn save_proactive_rules(
+    app: AppHandle,
     state: State<'_, App>,
     input: ProactiveInput,
-) -> Result<ProactiveView, String> {
-    let set = checked_rules(&state, |set| set.proactive = input.into_rules())?;
-    Ok(ProactiveView::of(&set.proactive))
+) -> Result<ProactiveState, RuleSaveError> {
+    let enabled = lock(&state.gate).rules().enabled;
+    checked_rules(&app, &state, |set| {
+        let mut proactive = input.into_rules();
+        // The switch is the gate's; a form save edits numbers and can never answer the prompt.
+        proactive.enabled = enabled;
+        set.proactive = proactive;
+    })?;
+    Ok(proactive_state(&state))
 }
 
-/// The proactive switch on its own; the rest of the table keeps its current values.
+/// The proactive switch. Enabling before the first-run prompt is answered is refused: the
+/// page shows the prompt first and calls `grant_proactive_consent` with the user's answer.
 #[tauri::command]
 pub fn set_proactive_enabled(
+    app: AppHandle,
     state: State<'_, App>,
     enabled: bool,
-) -> Result<ProactiveView, String> {
-    let set = checked_rules(&state, |set| set.proactive.enabled = enabled)?;
-    Ok(ProactiveView::of(&set.proactive))
+) -> Result<ProactiveState, RuleSaveError> {
+    {
+        let mut gate = lock(&state.gate);
+        match gate.consent() {
+            Consent::Granted => gate.set_enabled(enabled),
+            _ if !enabled => gate.set_enabled(false),
+            Consent::Unasked => {
+                return Err(RuleSaveError::plain(
+                    "The first-run prompt has not been answered yet.",
+                ));
+            }
+            Consent::Declined => {
+                return Err(RuleSaveError::plain(
+                    "Proactive mode was declined; use “Ask me again” first.",
+                ));
+            }
+        }
+    }
+    persist_switch(&app, &state, enabled)?;
+    Ok(proactive_state(&state))
 }
 
 #[tauri::command]
-pub fn save_usage_rules(state: State<'_, App>, input: UsageInput) -> Result<UsageRuleView, String> {
-    let set = checked_rules(&state, |set| set.usage = input.into_rules())?;
+pub fn grant_proactive_consent(
+    app: AppHandle,
+    state: State<'_, App>,
+) -> Result<ProactiveState, RuleSaveError> {
+    lock(&state.gate).grant_consent();
+    persist_switch(&app, &state, true)?;
+    Ok(proactive_state(&state))
+}
+
+#[tauri::command]
+pub fn decline_proactive_consent(
+    app: AppHandle,
+    state: State<'_, App>,
+) -> Result<ProactiveState, RuleSaveError> {
+    lock(&state.gate).decline_consent();
+    persist_switch(&app, &state, false)?;
+    Ok(proactive_state(&state))
+}
+
+#[tauri::command]
+pub fn ask_proactive_consent_again(
+    app: AppHandle,
+    state: State<'_, App>,
+) -> Result<ProactiveState, RuleSaveError> {
+    lock(&state.gate).ask_again();
+    persist_switch(&app, &state, false)?;
+    Ok(proactive_state(&state))
+}
+
+/// Re-reads `rules.toml` after a hand edit: a hand edit is a preference too, but it goes
+/// through the same validation and the same gate as a save from Settings.
+#[tauri::command]
+pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
+    let (loaded, note) = match state.rules_path.parent() {
+        Some(dir) => crate::settings::load_rules(dir),
+        None => (
+            rules::RuleSet::default(),
+            Some("rules.toml has no folder to load from.".to_string()),
+        ),
+    };
+    *lock(&state.rules) = loaded.clone();
+    *lock(&state.rules_note) = note;
+    {
+        let mut gate = lock(&state.gate);
+        gate.set_rules(loaded.proactive.clone());
+        // A reload follows the file: an `enabled = false` there turns the switch off; `true`
+        // only turns it on when the prompt was already answered yes.
+        if !loaded.proactive.enabled {
+            gate.set_enabled(false);
+        } else if gate.consent() == Consent::Granted {
+            gate.set_enabled(true);
+        }
+    }
+    let _ = app.emit("rules-changed", ());
+    settings_state(state)
+}
+
+#[tauri::command]
+pub fn save_usage_rules(
+    app: AppHandle,
+    state: State<'_, App>,
+    input: UsageInput,
+) -> Result<UsageRuleView, RuleSaveError> {
+    let set = checked_rules(&app, &state, |set| set.usage = input.into_rules())?;
     {
         let mut session = lock(&state.session);
         session.ledger_mut().set_detail_keep(set.usage.detail_keep);
@@ -1390,6 +1608,7 @@ mod tests {
             permissions: Vec::new(),
             platform: "Windows",
             rules_note: None,
+            proactive_consent: "unasked",
             proactive: ProactiveView::of(&rules::ProactiveRules::default()),
             usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
         };
@@ -1401,6 +1620,9 @@ mod tests {
         assert_eq!(json["keyFromEnv"], false);
         assert_eq!(json["proactive"]["enabled"], false);
         assert!(json["proactive"]["estimatedTokensPerHour"].is_number());
+        assert_eq!(json["proactive"]["dwellFirstMins"], 20);
+        assert_eq!(json["proactive"]["idleReturnMins"], 20);
+        assert_eq!(json["proactiveConsent"], "unasked");
         assert_eq!(json["usageRules"]["retainDays"], 30);
         assert_eq!(
             json["allowedApps"],

@@ -162,6 +162,9 @@
     .status.ok { color: var(--ok); }
     .status.warn { color: var(--warn); }
     .status.error { color: var(--danger); }
+    /* A refused save names its fields: the input, not just the summary at the bottom. */
+    .invalid { border-color: var(--danger) !important; }
+    .field-error { font-size: 12px; line-height: 1.4; color: var(--danger); overflow-wrap: anywhere; }
 
     /* Page-level verdict, so "am I set up?" is answered before the fields. */
     .callout { display: flex; gap: 8px; padding: 9px 12px; border: 1px solid; border-radius: 9px; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
@@ -347,6 +350,18 @@
         <div id="rules-note" class="callout warn" hidden></div>
 
         <section class="card">
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title">Rule file</span>
+              <span class="row-desc">rules.toml holds the numbers on these pages. A hand edit applies after Reload; saving from the pages rewrites the file.</span>
+            </span>
+            <span class="spacer"></span>
+            <button id="rules-reload" class="btn ghost" type="button">Reload</button>
+          </div>
+          <div id="rules-reload-status" class="status" aria-live="polite"></div>
+        </section>
+
+        <section class="card">
           <div class="card-head">
             <h2>System permissions</h2>
             <span class="spacer"></span>
@@ -513,6 +528,36 @@
           </div>
         </section>
 
+        <section class="card" id="p-consent" hidden>
+          <div class="card-head"><h2>Before the first look</h2></div>
+          <div class="card-note">
+            With proactive looks on, Tweakie sends short glimpses of the text on your screen to the
+            model provider you configured. Tweakie's own windows are never captured. You can turn
+            it off at any time, and saying no now does not change anything else.
+          </div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title">Allow proactive looks</span>
+              <span class="row-desc">This is the first-run question; it is asked once.</span>
+            </span>
+            <span class="spacer"></span>
+            <button id="p-consent-no" class="btn ghost" type="button">Not now</button>
+            <button id="p-consent-yes" class="btn primary" type="button">Allow and turn on</button>
+          </div>
+        </section>
+
+        <section class="card" id="p-declined" hidden>
+          <div class="card-note">You said no to proactive looks. Nothing is sent, and the switch stays off.</div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title">Ask me again</span>
+              <span class="row-desc">Re-open the first-run question; nothing is sent until you answer.</span>
+            </span>
+            <span class="spacer"></span>
+            <button id="p-ask-again" class="btn ghost" type="button">Ask me again</button>
+          </div>
+        </section>
+
         <section class="card">
           <div class="card-head"><h2>Rhythm and size</h2></div>
           <div class="field">
@@ -543,6 +588,22 @@
             </select>
           </div>
           <div class="card-note" id="proactive-cost"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Early looks</h2></div>
+          <div class="field">
+            <label for="p-dwell-first">A first early look after staying on one window for (minutes, 5–120)</label>
+            <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5"></div>
+          </div>
+          <div class="field">
+            <label for="p-dwell-second">A second early look after (minutes, 5–120; must exceed the first)</label>
+            <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5"></div>
+          </div>
+          <div class="field">
+            <label for="p-idle-return">Look when you come back after (quiet minutes, 5–120)</label>
+            <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5"></div>
+          </div>
         </section>
 
         <section class="card">

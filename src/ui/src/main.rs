@@ -109,6 +109,9 @@ pub struct App {
     pub rules_note: Mutex<Option<String>>,
     /// Where the settings page writes the rule tables.
     pub rules_path: PathBuf,
+    /// The proactive switch's authority (`BubbleGate`): consent, the off switch and today's
+    /// counts. Settings edits the numbers; only an answered prompt or the switch turns it on.
+    pub gate: Mutex<ambient_rt::api::BubbleGate>,
     pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
     /// The OS proxy `provider` was built with.
     proxy: Mutex<ProxySettings>,
@@ -2849,8 +2852,13 @@ fn main() {
             commands::request_permission,
             commands::usage_state,
             commands::clear_usage,
+            commands::preview_rules,
             commands::save_proactive_rules,
             commands::set_proactive_enabled,
+            commands::grant_proactive_consent,
+            commands::decline_proactive_consent,
+            commands::ask_proactive_consent_again,
+            commands::reload_rules,
             commands::save_usage_rules,
         ])
         .setup(move |app| {
@@ -2863,6 +2871,12 @@ fn main() {
             let settings_path = Settings::path(config_dir.clone());
             let rules_path = config_dir.join("rules.toml");
             let (rules, rules_note) = crate::settings::load_rules(&config_dir);
+            // A saved `enabled = true` is the user's earlier yes to the first-run prompt: the
+            // prompt is asked once per launch only when the file does not already say yes.
+            let mut gate = ambient_rt::api::BubbleGate::new(rules.proactive.clone());
+            if rules.proactive.enabled {
+                gate.grant_consent();
+            }
             let data_dir = paths.data_dir()?;
             let history_path = ConversationStore::default_path(&data_dir);
             // Hourly usage buckets live in their own domain so a restart cannot bypass an
@@ -2890,6 +2904,7 @@ fn main() {
                 rules: Mutex::new(rules),
                 rules_note: Mutex::new(rules_note),
                 rules_path,
+                gate: Mutex::new(gate),
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),

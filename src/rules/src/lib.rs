@@ -11,5 +11,6 @@ mod tables;
 
 pub use tables::{
     ActivationResponse, ActivationRule, ActivationRules, AppClass, AppRules, BudgetRules,
-    DebounceRules, PersonaRules, PrivacyRules, ProactiveRules, RuleError, RuleSet, UsageRules,
+    DebounceRules, PersonaRules, PrivacyRules, ProactiveRules, RuleError, RuleSet, RuleViolation,
+    UsageRules,
 };

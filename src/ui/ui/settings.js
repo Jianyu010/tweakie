@@ -21,14 +21,21 @@ const { listen } = TAURI.event;
  *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
- *   usageRules: UsageRules }} SettingsState
+ *   proactiveConsent: string, usageRules: UsageRules }} SettingsState
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
  *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
  *   historyLooks: number, maxCallsPerHour: number, maxBubblesPerDay: number,
  *   dedupTopicMins: number, maxTokensPerHour: number, textFloor: number,
- *   imageConsent: string, tokensPerCall: number, looksPerHour: number,
+ *   imageConsent: string, dwellFirstMins: number, dwellSecondMins: number,
+ *   idleReturnMins: number, tokensPerCall: number, looksPerHour: number,
  *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
+ * @typedef {{ view: ProactiveSettings, consent: string }} ProactiveState
+ * @typedef {{ key: string, message: string }} RuleViolation
+ * @typedef {{ summary: string, violations: RuleViolation[] }} RuleSaveError
+ * @typedef {{ tokensPerCall: number, looksPerHour: number,
+ *   estimatedTokensPerHour: number, cappedTokensPerHour: number,
+ *   violations: RuleViolation[] }} RulePreview
  * @typedef {{ persist: boolean, retainDays: number, detailKeep: number, showCost: boolean,
  *   pricePerMInput: number | null, pricePerMOutput: number | null }} UsageRules
  * @typedef {{ calls: number, inputTokens: number, outputTokens: number, cachedTokens: number,
@@ -211,6 +218,7 @@ async function refresh() {
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
   fillProactive(s.proactive);
+  applyConsent(s.proactiveConsent);
   fillUsageRules(s.usageRules);
   if (!savingAllowedApps) {
     allowedApps = s.allowedApps;
@@ -443,6 +451,9 @@ const PROACTIVE_FIELDS = [
   ["p-body-chars", "bodyChars"],
   ["p-dialogue-body", "dialogueBodyChars"],
   ["p-text-floor", "textFloor"],
+  ["p-dwell-first", "dwellFirstMins"],
+  ["p-dwell-second", "dwellSecondMins"],
+  ["p-idle-return", "idleReturnMins"],
   ["p-span-chars", "textSpanChars"],
   ["p-span-keep", "textSpanKeep"],
   ["p-span-settle", "textSpanSettleSecs"],
@@ -460,6 +471,26 @@ function fieldNumber(id) {
   return Number(/** @type {HTMLInputElement} */ ($(id)).value) || 0;
 }
 
+/** The gate's answer to the first-run question: `unasked`, `granted` or `declined`. */
+/** @type {string} */
+let proactiveConsent = "unasked";
+/** The user tried the switch while the question was unanswered: show it now. */
+let consentPromptWanted = false;
+
+/** @param {string} consent */
+function applyConsent(consent) {
+  proactiveConsent = consent;
+  $("p-declined").hidden = consent !== "declined";
+  $("p-consent").hidden = !(consentPromptWanted && consent === "unasked");
+}
+
+/** @param {ProactiveState} state */
+function applyProactiveState(state) {
+  fillProactive(state.view);
+  if (state.consent !== "unasked") consentPromptWanted = false;
+  applyConsent(state.consent);
+}
+
 /** @param {ProactiveSettings} p */
 function fillProactive(p) {
   /** @type {HTMLInputElement} */ ($("p-enabled")).checked = p.enabled;
@@ -471,37 +502,20 @@ function fillProactive(p) {
 }
 
 /**
- * The §4.2 estimate, shown while the fields change so the user is not tuning blind. With a
- * server view it uses the server's numbers; on input it mirrors the same formula.
- * @param {ProactiveSettings | null} view
+ * The §4.2 estimate, shown beside the fields. The numbers always come from Rust
+ * (`preview_rules`): the formula has one home, so the page cannot drift from what validation
+ * enforces. `violations` are the errors a save of the same input would be refused with.
+ * @param {RulePreview} preview
  */
-function renderProactiveCost(view) {
-  let perCall;
-  let looks;
-  let capped;
-  if (view) {
-    perCall = view.tokensPerCall;
-    looks = view.looksPerHour;
-    capped = view.cappedTokensPerHour;
-  } else {
-    perCall =
-      150 +
-      40 +
-      250 +
-      fieldNumber("p-body-chars") +
-      fieldNumber("p-digest-spans") * fieldNumber("p-digest-chars") +
-      60 +
-      33 * fieldNumber("p-history") +
-      60;
-    const every = fieldNumber("p-look-every");
-    looks = every > 0 ? Math.ceil(3600 / every) : 0;
-    capped = fieldNumber("p-calls") * perCall;
-  }
+function renderProactiveCost(preview) {
   const bubbles = fieldNumber("p-bubbles");
+  const looks = preview.looksPerHour;
   $("proactive-cost").textContent =
-    `≈ ${formatTokens(looks * perCall)} tokens/hour (${looks} look${looks === 1 ? "" : "s"} × ${formatTokens(perCall)})` +
-    ` · capped at ${formatTokens(capped)}/hour` +
+    `≈ ${formatTokens(preview.estimatedTokensPerHour)} tokens/hour ` +
+    `(${looks} look${looks === 1 ? "" : "s"} × ${formatTokens(preview.tokensPerCall)})` +
+    ` · capped at ${formatTokens(preview.cappedTokensPerHour)}/hour` +
     ` · up to ${bubbles} bubble${bubbles === 1 ? "" : "s"}/day`;
+  renderViolations(preview.violations);
 }
 
 function proactiveInputFromForm() {
@@ -512,6 +526,83 @@ function proactiveInputFromForm() {
   };
   for (const [id, key] of PROACTIVE_FIELDS) input[key] = fieldNumber(id);
   return input;
+}
+
+/** Proactive fields, with one preview in flight at a time and a 150 ms debounce. */
+let previewTimer = /** @type {ReturnType<typeof setTimeout> | null} */ (null);
+let previewSeq = 0;
+function schedulePreview() {
+  if (previewTimer != null) clearTimeout(previewTimer);
+  previewTimer = setTimeout(runPreview, 150);
+}
+async function runPreview() {
+  const seq = ++previewSeq;
+  const input = proactiveInputFromForm();
+  try {
+    /** @type {RulePreview} */
+    const preview = await invoke("preview_rules", { input });
+    if (seq !== previewSeq) return;
+    renderProactiveCost(preview);
+  } catch {
+    // A preview is advisory: the typed value stays visible and Save reports the real error.
+  }
+}
+
+/* ---- Rule errors --------------------------------------------------------- */
+
+/**
+ * The dotted rule key a violation names → the input that shows it. `proactive.body-chars`
+ * and `p-body-chars` share the last segment; the camelCase field names the page uses are the
+ * kebab-case keys without hyphens.
+ * @param {string} key
+ * @returns {string}
+ */
+function fieldForViolation(key) {
+  const [table, name] = key.split(".");
+  if (table === "proactive") return `p-${name}`;
+  if (table === "usage") return USAGE_FIELD_IDS[name] ?? "";
+  return "";
+}
+
+/** @type {Record<string, string>} */
+const USAGE_FIELD_IDS = {
+  persist: "u-persist",
+  "retain-days": "u-retain",
+  "detail-keep": "u-detail",
+  "show-cost": "u-show-cost",
+  "price-per-m-input": "u-price-in",
+  "price-per-m-output": "u-price-out",
+};
+
+/** @param {RuleViolation[]} violations */
+function renderViolations(violations) {
+  clearViolations();
+  for (const v of violations) {
+    const input = document.getElementById(fieldForViolation(v.key));
+    if (!input) continue;
+    input.classList.add("invalid");
+    input.setAttribute("aria-invalid", "true");
+    const hint = document.createElement("div");
+    hint.className = "field-error";
+    hint.textContent = v.message;
+    (input.closest(".field") ?? input.parentElement)?.append(hint);
+  }
+}
+
+function clearViolations() {
+  for (const input of document.querySelectorAll(".invalid")) {
+    input.classList.remove("invalid");
+    input.removeAttribute("aria-invalid");
+  }
+  for (const hint of document.querySelectorAll(".field-error")) hint.remove();
+}
+
+/** The one-line text for a refused save (the fields carry the details). @param {unknown} e */
+function errorText(e) {
+  if (e && typeof e === "object" && "summary" in e && typeof e.summary === "string") {
+    return e.summary;
+  }
+  return String(e);
 }
 
 /* ---- Usage ---------------------------------------------------------------- */
@@ -815,42 +906,90 @@ $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
 
 $("proactive-save").onclick = async () => {
-  const status = $("proactive-status");
-  status.className = "status";
-  status.textContent = "Saving…";
+  $("proactive-status").className = "status";
+  $("proactive-status").textContent = "Saving…";
+  clearViolations();
   try {
-    /** @type {ProactiveSettings} */
-    const view = await invoke("save_proactive_rules", { input: proactiveInputFromForm() });
-    fillProactive(view);
-    status.className = "status ok";
-    status.textContent = "Proactive settings saved and in effect.";
+    /** @type {ProactiveState} */
+    const state = await invoke("save_proactive_rules", { input: proactiveInputFromForm() });
+    applyProactiveState(state);
+    showStatus("proactive-status", "Proactive settings saved and in effect.", "ok");
   } catch (e) {
-    status.className = "status error";
-    status.textContent = String(e);
+    renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
+    showStatus("proactive-status", errorText(e), "error");
   }
 };
 
 $("p-enabled").onchange = async () => {
-  const status = $("proactive-status");
+  const toggle = /** @type {HTMLInputElement} */ ($("p-enabled"));
+  // Turning it on is the one action the prompt gates; turning it off never needs a question.
+  if (toggle.checked && proactiveConsent !== "granted") {
+    toggle.checked = false;
+    consentPromptWanted = true;
+    applyConsent(proactiveConsent);
+    showStatus(
+      "proactive-status",
+      proactiveConsent === "declined"
+        ? "You said no to proactive looks. Use “Ask me again” to reopen the question."
+        : "Answer the question above to turn proactive looks on.",
+      "warn",
+    );
+    return;
+  }
   try {
-    await invoke("set_proactive_enabled", {
-      enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
-    });
-    status.className = "status ok";
-    status.textContent = /** @type {HTMLInputElement} */ ($("p-enabled")).checked
-      ? "Proactive looks are on."
-      : "Proactive looks are off.";
+    /** @type {ProactiveState} */
+    const state = await invoke("set_proactive_enabled", { enabled: toggle.checked });
+    applyProactiveState(state);
+    showStatus(
+      "proactive-status",
+      toggle.checked ? "Proactive looks are on." : "Proactive looks are off.",
+      "ok",
+    );
   } catch (e) {
-    const toggle = /** @type {HTMLInputElement} */ ($("p-enabled"));
     toggle.checked = !toggle.checked;
-    status.className = "status error";
-    status.textContent = String(e);
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
+
+$("p-consent-yes").onclick = async () => {
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("grant_proactive_consent");
+    applyProactiveState(state);
+    showStatus("proactive-status", "Proactive looks are on.", "ok");
+  } catch (e) {
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
+
+$("p-consent-no").onclick = async () => {
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("decline_proactive_consent");
+    applyProactiveState(state);
+    showStatus("proactive-status", "Proactive looks stay off. Nothing is sent.", "muted");
+  } catch (e) {
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
+
+$("p-ask-again").onclick = async () => {
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("ask_proactive_consent_again");
+    applyProactiveState(state);
+    consentPromptWanted = true;
+    applyConsent(state.consent);
+    showStatus("proactive-status", "Answer the question above to turn proactive looks on.", "muted");
+  } catch (e) {
+    showStatus("proactive-status", errorText(e), "error");
   }
 };
 
 for (const [id] of PROACTIVE_FIELDS) {
-  $(id).addEventListener("input", () => renderProactiveCost(null));
+  $(id).addEventListener("input", schedulePreview);
 }
+$("p-image-consent").addEventListener("change", schedulePreview);
 
 $("usage-rules-save").onclick = async () => {
   const status = $("usage-rules-status");
@@ -865,8 +1004,9 @@ $("usage-rules-save").onclick = async () => {
     status.textContent =
       "Usage settings saved. Keeping totals on disk takes effect from the next launch.";
   } catch (e) {
+    renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
     status.className = "status error";
-    status.textContent = String(e);
+    status.textContent = errorText(e);
   }
 };
 
@@ -887,8 +1027,28 @@ $("usage-clear").onclick = async () => {
     status.textContent = String(e);
   }
 };
+$("rules-reload").onclick = async () => {
+  showStatus("rules-reload-status", "Reloading…", "muted");
+  try {
+    await invoke("reload_rules");
+    await refresh();
+    const rejected = !$("rules-note").hidden;
+    showStatus(
+      "rules-reload-status",
+      rejected
+        ? "Reloaded, but the file was rejected; the defaults are in effect."
+        : "Rule file reloaded.",
+      rejected ? "warn" : "ok",
+    );
+  } catch (e) {
+    showStatus("rules-reload-status", errorText(e), "error");
+  }
+};
+
 // The tray toggles recording too; keep the switch in step with it.
 listen("recording-changed", () => refresh());
+// A rules save or a hand-edit reload changes what every reader sees; redraw from the state.
+listen("rules-changed", () => refresh());
 
 // A window opened for one flow (the macOS recording notice) arrives as settings.html#activity;
 // an unknown id falls back to Model inside showPage.
