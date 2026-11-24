@@ -143,6 +143,15 @@ impl BubbleGate {
         self.rules.enabled = enabled && self.consent == Consent::Granted;
     }
 
+    /// Swap the rule values after a Settings save. The consent answer, the switch and today's
+    /// counters stay: they describe this session, not the numbers in the table. The switch is
+    /// changed only through [`Self::set_enabled`] or an answer, so a form save cannot turn a
+    /// declined user on or resurrect a switch the user turned off.
+    pub fn set_rules(&mut self, mut rules: ProactiveRules) {
+        rules.enabled = self.rules.enabled;
+        self.rules = rules;
+    }
+
     /// The current cooling factor (1, 2, 4 or 8).
     pub fn cooling(&self) -> u8 {
         self.cooling
@@ -322,6 +331,38 @@ mod tests {
         assert_eq!(declined.allow(at(0), "docs"), GateDecision::Off);
         declined.grant_consent();
         assert_eq!(declined.allow(at(0), "docs"), GateDecision::Allow);
+    }
+
+    #[test]
+    fn a_rule_save_keeps_the_consent_and_the_day_counts() {
+        let mut gate = granted(enabled());
+        gate.show(at(0), "docs");
+        let mut rules = enabled();
+        rules.body_chars = 500;
+        gate.set_rules(rules);
+        assert_eq!(gate.consent(), Consent::Granted);
+        assert_eq!(gate.rules().body_chars, 500);
+        assert_eq!(
+            gate.allow(at(60), "other"),
+            GateDecision::Allow,
+            "the save did not reset the day or the consent"
+        );
+
+        let mut declined = BubbleGate::new(ProactiveRules::default());
+        declined.decline_consent();
+        declined.set_rules(enabled());
+        assert!(
+            !declined.rules().enabled,
+            "a table edit cannot switch a declined ask on"
+        );
+        assert_eq!(declined.allow(at(0), "docs"), GateDecision::Off);
+
+        let mut off = granted(enabled());
+        off.set_enabled(false);
+        let mut rules = enabled();
+        rules.body_chars = 600;
+        off.set_rules(rules);
+        assert!(!off.rules().enabled, "the switch stays off across a save");
     }
 
     #[test]

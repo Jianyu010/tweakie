@@ -107,6 +107,14 @@ pub struct App {
     /// Why Settings is using the defaults although a rules file exists, so a typo cannot
     /// silently drop the Visual list or widen a budget.
     pub rules_note: Mutex<Option<String>>,
+    /// Where the settings page writes the rule tables.
+    pub rules_path: PathBuf,
+    /// Serializes the rule read-edit-write cycles. Every save writes the same temp path and
+    /// renames it, so two overlapping saves could install a partial file (F5).
+    pub rules_save: Mutex<()>,
+    /// The proactive switch's authority (`BubbleGate`): consent, the off switch and today's
+    /// counts. Settings edits the numbers; only an answered prompt or the switch turns it on.
+    pub gate: Mutex<ambient_rt::api::BubbleGate>,
     pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
     /// The OS proxy `provider` was built with.
     proxy: Mutex<ProxySettings>,
@@ -656,7 +664,7 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                         .apps
                         .is_visual(context.app_id.as_deref(), context.app_name.as_deref()),
                 ),
-                contracts::ImageConsent::Fallback,
+                rules.proactive.image_consent,
                 probe::api::SCREENSHOT_TTL,
             );
             let mut payload = probe::api::assemble_payload(&context, &clip, None, image);
@@ -2845,6 +2853,18 @@ fn main() {
             commands::set_allowed_apps,
             commands::running_apps,
             commands::request_permission,
+            commands::usage_state,
+            commands::clear_usage,
+            commands::preview_rules,
+            commands::save_proactive_rules,
+            commands::set_proactive_enabled,
+            commands::grant_proactive_consent,
+            commands::decline_proactive_consent,
+            commands::ask_proactive_consent_again,
+            commands::reload_rules,
+            commands::save_usage_rules,
+            commands::set_remember_text,
+            commands::set_text_span_settle,
         ])
         .setup(move |app| {
             // A tray app: no Dock icon or app switcher entry on macOS.
@@ -2854,18 +2874,47 @@ fn main() {
             let paths = app.path();
             let config_dir = paths.app_config_dir()?;
             let settings_path = Settings::path(config_dir.clone());
+            let rules_path = config_dir.join("rules.toml");
             let (rules, rules_note) = crate::settings::load_rules(&config_dir);
+            // A saved `enabled = true` is the user's earlier yes to the first-run prompt: the
+            // prompt is asked once per launch only when the file does not already say yes.
+            let mut gate = ambient_rt::api::BubbleGate::new(rules.proactive.clone());
+            if rules.proactive.enabled {
+                gate.grant_consent();
+            }
             let data_dir = paths.data_dir()?;
             let history_path = ConversationStore::default_path(&data_dir);
             // Hourly usage buckets live in their own domain so a restart cannot bypass an
-            // hourly budget (ADR-0009). Only counts are written; details stay in memory.
-            let (ledger, ledger_issues) = Ledger::open(UsageStore::default_path(&data_dir));
+            // hourly budget (ADR-0009). Only counts are written; details stay in memory. The
+            // `[usage] persist` switch off keeps this run in memory only.
+            let (mut ledger, ledger_issues) = if rules.usage.persist {
+                // Apply the configured retention before the opening prune: a window above the
+                // default must not lose buckets to it (F2).
+                Ledger::open_with_retention(
+                    UsageStore::default_path(&data_dir),
+                    rules.usage.retain_days,
+                )
+            } else {
+                (Ledger::memory(), Vec::new())
+            };
+            ledger.set_detail_keep(rules.usage.detail_keep);
+            ledger.set_retain_days(rules.usage.retain_days);
             for issue in &ledger_issues {
                 eprintln!("tweakie: usage ledger: {}", issue.message);
             }
             let media_base = data_dir.join("Tweakie");
             let settings = Settings::load(&settings_path);
             let first_launch = settings.agent.is_none();
+            // The text ring and the event window are the `[proactive]` table's numbers, not a
+            // second copy in the Recorder: apply the loaded file at startup (spec §2.6, §5.1).
+            recorder.set_text_ring(
+                rules.proactive.text_span_keep,
+                rules.proactive.text_span_chars,
+            );
+            recorder.set_event_window(Duration::from_secs(rules.proactive.event_window_secs()));
+            // Page-text memory is the Activity page's privacy switch (`settings.json`, default
+            // on); screens and events record independently of it.
+            recorder.set_text_ring_enabled(settings.remember_text);
             let companion = CompanionCoordinator::new();
             let displayed_avatar = companion.avatar_rect();
             app.manage(App {
@@ -2874,6 +2923,9 @@ fn main() {
                 settings: Mutex::new(settings),
                 rules: Mutex::new(rules),
                 rules_note: Mutex::new(rules_note),
+                rules_path,
+                rules_save: Mutex::new(()),
+                gate: Mutex::new(gate),
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),

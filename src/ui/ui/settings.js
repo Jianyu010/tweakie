@@ -18,9 +18,35 @@ const { listen } = TAURI.event;
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
- *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
+ *   hotkeyNote: string | null, recordActivity: boolean, rememberText: boolean,
+ *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
- *   platform: string, rulesNote: string | null }} SettingsState
+ *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
+ *   proactiveConsent: string, usageRules: UsageRules }} SettingsState
+ * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
+ *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
+ *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
+ *   historyLooks: number, maxCallsPerHour: number, maxBubblesPerDay: number,
+ *   dedupTopicMins: number, maxTokensPerHour: number, textFloor: number,
+ *   imageConsent: string, dwellFirstMins: number, dwellSecondMins: number,
+ *   idleReturnMins: number, tokensPerCall: number, looksPerHour: number,
+ *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
+ * @typedef {{ view: ProactiveSettings, consent: string }} ProactiveState
+ * @typedef {{ key: string, message: string }} RuleViolation
+ * @typedef {{ summary: string, violations: RuleViolation[] }} RuleSaveError
+ * @typedef {{ tokensPerCall: number, looksPerHour: number,
+ *   estimatedTokensPerHour: number, cappedTokensPerHour: number,
+ *   violations: RuleViolation[] }} RulePreview
+ * @typedef {{ persist: boolean, retainDays: number, detailKeep: number, showCost: boolean,
+ *   pricePerMInput: number | null, pricePerMOutput: number | null }} UsageRules
+ * @typedef {{ calls: number, inputTokens: number, outputTokens: number, cachedTokens: number,
+ *   images: number, spoke: number, silent: number, errors: number, overBudget: number }} UsageTotals
+ * @typedef {{ dialogue: UsageTotals, proactive: UsageTotals }} UsageSides
+ * @typedef {{ at: number, mode: string, trigger: string, outcome: string,
+ *   inputTokens: number, outputTokens: number, images: number, bodyChars: number,
+ *   latencyMs: number }} UsageCall
+ * @typedef {{ today: UsageSides, week: UsageSides, recent: UsageCall[], hourCalls: number,
+ *   hourTokens: number, persisted: boolean, persistSetting: boolean, issues: string[] }} UsageView
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -29,6 +55,8 @@ const $nav = (page) => /** @type {HTMLElement} */ (document.querySelector(`.nav-
 const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
 const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
+const rememberText = /** @type {HTMLInputElement} */ ($("remember-text"));
+const activitySettle = /** @type {HTMLInputElement} */ ($("a-span-settle"));
 const appFilter = /** @type {HTMLInputElement} */ ($("app-filter"));
 /** @type {AllowedApp[]} */
 let allowedApps = [];
@@ -46,6 +74,16 @@ const apiKey = /** @type {HTMLInputElement} */ ($("api-key"));
 const testButton = /** @type {HTMLButtonElement} */ ($("connection-test"));
 /** @type {boolean} */
 let keySaved = false;
+/** The usage rules the money line reads. Refreshed with every settings state. */
+/** @type {UsageRules} */
+let usageRules = {
+  persist: true,
+  retainDays: 30,
+  detailKeep: 200,
+  showCost: true,
+  pricePerMInput: null,
+  pricePerMOutput: null,
+};
 
 /* ---- Pages ---------------------------------------------------------------- */
 
@@ -72,6 +110,8 @@ function showPage(page, focusTitle = false) {
     );
     title?.focus();
   }
+  // Counts move while the window stays open, so the page reads them whenever it is shown.
+  if (page === "usage") loadUsage();
 }
 
 for (const nav of document.querySelectorAll(".nav-item")) {
@@ -180,6 +220,17 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
+  rememberText.checked = s.rememberText;
+  if (proactiveDirty) {
+    // A refresh fired by another control must not overwrite un-saved Proactive values (F6).
+    /** @type {HTMLInputElement} */ ($("p-enabled")).checked = s.proactive.enabled;
+  } else {
+    fillProactive(s.proactive);
+  }
+  renderActivityMemory(s);
+  applyConsent(s.proactiveConsent);
+  // Same rule for the Usage form: an edit waits for its own Save (F13).
+  if (!usageDirty) fillUsageRules(s.usageRules);
   if (!savingAllowedApps) {
     allowedApps = s.allowedApps;
     staleApps = s.staleApps;
@@ -218,6 +269,7 @@ async function refresh() {
   const rulesNote = $("rules-note");
   rulesNote.hidden = !s.rulesNote;
   rulesNote.textContent = s.rulesNote ?? "";
+  if (currentPage === "usage") loadUsage();
 }
 
 /* ---- Access --------------------------------------------------------------- */
@@ -402,6 +454,439 @@ async function saveAppAccess(app, allow) {
   }
 }
 
+/* ---- Proactive ------------------------------------------------------------ */
+
+/** DOM id ↔ field name of `ProactiveSettings`, in the order the page shows them. */
+const PROACTIVE_FIELDS = [
+  ["p-look-every", "lookEverySecs"],
+  ["p-body-chars", "bodyChars"],
+  ["p-dialogue-body", "dialogueBodyChars"],
+  ["p-text-floor", "textFloor"],
+  ["p-dwell-first", "dwellFirstMins"],
+  ["p-dwell-second", "dwellSecondMins"],
+  ["p-idle-return", "idleReturnMins"],
+  ["p-span-chars", "textSpanChars"],
+  ["p-span-keep", "textSpanKeep"],
+  ["p-span-settle", "textSpanSettleSecs"],
+  ["p-digest-chars", "digestSpanChars"],
+  ["p-digest-spans", "digestSpansPerCall"],
+  ["p-history", "historyLooks"],
+  ["p-calls", "maxCallsPerHour"],
+  ["p-bubbles", "maxBubblesPerDay"],
+  ["p-dedup", "dedupTopicMins"],
+  ["p-max-tokens", "maxTokensPerHour"],
+];
+
+/** @param {string} id */
+function fieldNumber(id) {
+  return Number(/** @type {HTMLInputElement} */ ($(id)).value) || 0;
+}
+
+/** The gate's answer to the first-run question: `unasked`, `granted` or `declined`. */
+/** @type {string} */
+let proactiveConsent = "unasked";
+/** The user tried the switch while the question was unanswered: show it now. */
+let consentPromptWanted = false;
+/**
+ * The Proactive fields hold edits not saved yet. A rules-changed refresh then leaves them alone:
+ * toggling the switch or saving another page must not revert typed values (F6).
+ */
+let proactiveDirty = false;
+/** The Activity settle field has an edit that its save has not accepted yet (F13). */
+let activityDirty = false;
+/** The Usage form has an edit that its Save has not accepted yet (F13). */
+let usageDirty = false;
+
+/** @param {string} consent */
+function applyConsent(consent) {
+  proactiveConsent = consent;
+  $("p-declined").hidden = consent !== "declined";
+  $("p-consent").hidden = !(consentPromptWanted && consent === "unasked");
+}
+
+/**
+ * Applies the switch and the consent answer only. The numeric fields keep whatever the user has
+ * typed until a save succeeds (F6); `fillProactive` is for load and for a saved view.
+ * @param {ProactiveState} state
+ */
+function applyProactiveState(state) {
+  /** @type {HTMLInputElement} */ ($("p-enabled")).checked = state.view.enabled;
+  if (state.consent !== "unasked") consentPromptWanted = false;
+  applyConsent(state.consent);
+}
+
+/** @param {ProactiveSettings} p */
+function fillProactive(p) {
+  /** @type {HTMLInputElement} */ ($("p-enabled")).checked = p.enabled;
+  for (const [id, key] of PROACTIVE_FIELDS) {
+    /** @type {any} */ (/** @type {HTMLInputElement} */ ($(id))).value = String(p[key]);
+  }
+  /** @type {HTMLSelectElement} */ ($("p-image-consent")).value = p.imageConsent;
+  renderProactiveCost(p);
+}
+
+/**
+ * The Activity page's second entry for the settle value and its read-only retention line. Both
+ * numbers come from Rust: the settle value is the `[proactive]` one the Proactive page edits, and
+ * the retention window is derived from `look-every-secs`, so the page copies no formula.
+ * @param {SettingsState} s
+ */
+function renderActivityMemory(s) {
+  // A refresh from another control must not overwrite a value typed here but not yet saved.
+  if (!activityDirty) activitySettle.value = String(s.proactive.textSpanSettleSecs);
+  const minutes = Math.round(s.eventRetentionSecs / 60);
+  $("activity-retention").textContent =
+    `Screens, window switches and clicks are kept for about ${minutes} minutes — 30, ` +
+    `or one and a half look intervals when you look less often. Page text stays until it is ` +
+    `replaced by newer pages or the memory clears.`;
+}
+
+/**
+ * The §4.2 estimate, shown beside the fields. The numbers always come from Rust
+ * (`preview_rules`): the formula has one home, so the page cannot drift from what validation
+ * enforces. `violations` are the errors a save of the same input would be refused with; a plain
+ * view from Rust has none, so the list is passed separately and defaults to empty (F1).
+ * @param {RulePreview | ProactiveSettings} preview
+ * @param {RuleViolation[]} [violations]
+ */
+function renderProactiveCost(preview, violations = []) {
+  const bubbles = fieldNumber("p-bubbles");
+  const looks = preview.looksPerHour;
+  $("proactive-cost").textContent =
+    `≈ ${formatTokens(preview.estimatedTokensPerHour)} tokens/hour ` +
+    `(${looks} look${looks === 1 ? "" : "s"} × ${formatTokens(preview.tokensPerCall)})` +
+    ` · capped at ${formatTokens(preview.cappedTokensPerHour)}/hour` +
+    ` · up to ${bubbles} bubble${bubbles === 1 ? "" : "s"}/day`;
+  renderViolations(violations);
+}
+
+function proactiveInputFromForm() {
+  /** @type {any} */
+  const input = {
+    enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
+    imageConsent: /** @type {HTMLSelectElement} */ ($("p-image-consent")).value,
+  };
+  for (const [id, key] of PROACTIVE_FIELDS) input[key] = fieldNumber(id);
+  return input;
+}
+
+/** Proactive fields, with one preview in flight at a time and a 150 ms debounce. */
+let previewTimer = /** @type {ReturnType<typeof setTimeout> | null} */ (null);
+let previewSeq = 0;
+function schedulePreview() {
+  if (previewTimer != null) clearTimeout(previewTimer);
+  previewTimer = setTimeout(runPreview, 150);
+}
+async function runPreview() {
+  const seq = ++previewSeq;
+  const input = proactiveInputFromForm();
+  try {
+    /** @type {RulePreview} */
+    const preview = await invoke("preview_rules", { input });
+    if (seq !== previewSeq) return;
+    renderProactiveCost(preview, preview.violations);
+  } catch {
+    // A preview is advisory: the typed value stays visible and Save reports the real error.
+  }
+}
+
+/* ---- Rule errors --------------------------------------------------------- */
+
+/**
+ * Rule keys of the `[proactive]` table → the inputs that show them. The page's ids abbreviate
+ * (`p-span-keep` for `text-span-keep`), so the mapping is explicit rather than derived from the
+ * key. `text-span-settle-secs` has two entries — the Proactive page and the Activity page — and a
+ * refusal highlights both.
+ * @type {Record<string, string[]>}
+ */
+const PROACTIVE_FIELD_IDS = {
+  "look-every-secs": ["p-look-every"],
+  "body-chars": ["p-body-chars"],
+  "dialogue-body-chars": ["p-dialogue-body"],
+  "text-floor": ["p-text-floor"],
+  "dwell-first-mins": ["p-dwell-first"],
+  "dwell-second-mins": ["p-dwell-second"],
+  "idle-return-mins": ["p-idle-return"],
+  "text-span-chars": ["p-span-chars"],
+  "text-span-keep": ["p-span-keep"],
+  "text-span-settle-secs": ["p-span-settle", "a-span-settle"],
+  "digest-span-chars": ["p-digest-chars"],
+  "digest-spans-per-call": ["p-digest-spans"],
+  "history-looks": ["p-history"],
+  "max-calls-per-hour": ["p-calls"],
+  "max-bubbles-per-day": ["p-bubbles"],
+  "dedup-topic-mins": ["p-dedup"],
+  "max-tokens-per-hour": ["p-max-tokens"],
+};
+
+/**
+ * The dotted rule key a violation names → the inputs that show it.
+ * @param {string} key
+ * @returns {string[]}
+ */
+function fieldsForViolation(key) {
+  const [table, name] = key.split(".");
+  if (table === "proactive") return PROACTIVE_FIELD_IDS[name] ?? [];
+  if (table === "usage") {
+    const id = USAGE_FIELD_IDS[name];
+    return id ? [id] : [];
+  }
+  return [];
+}
+
+/** @type {Record<string, string>} */
+const USAGE_FIELD_IDS = {
+  persist: "u-persist",
+  "retain-days": "u-retain",
+  "detail-keep": "u-detail",
+  "show-cost": "u-show-cost",
+  "price-per-m-input": "u-price-in",
+  "price-per-m-output": "u-price-out",
+};
+
+/** @param {RuleViolation[]} violations */
+function renderViolations(violations) {
+  clearViolations();
+  for (const v of violations) {
+    for (const id of fieldsForViolation(v.key)) {
+      const input = document.getElementById(id);
+      if (!input) continue;
+      input.classList.add("invalid");
+      input.setAttribute("aria-invalid", "true");
+      const hint = document.createElement("div");
+      hint.className = "field-error";
+      hint.textContent = v.message;
+      (input.closest(".field") ?? input.parentElement)?.append(hint);
+    }
+  }
+}
+
+function clearViolations() {
+  for (const input of document.querySelectorAll(".invalid")) {
+    input.classList.remove("invalid");
+    input.removeAttribute("aria-invalid");
+  }
+  for (const hint of document.querySelectorAll(".field-error")) hint.remove();
+}
+
+/** The one-line text for a refused save (the fields carry the details). @param {unknown} e */
+function errorText(e) {
+  if (e && typeof e === "object" && "summary" in e && typeof e.summary === "string") {
+    return e.summary;
+  }
+  return String(e);
+}
+
+/* ---- Usage ---------------------------------------------------------------- */
+
+const USAGE_TRIGGERS = {
+  hotkey: "ask",
+  dwell: "dwell",
+  baseline: "scheduled",
+  "switch-burst": "switch burst",
+  "content-changed": "content changed",
+  "idle-return": "back from idle",
+};
+const USAGE_OUTCOMES = {
+  spoke: "spoke",
+  silent: "silent",
+  error: "error",
+  "over-budget": "over budget",
+};
+
+/** @param {number} n */
+function formatTokens(n) {
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+/** Local midnight, as unix seconds; only the page knows the time zone. */
+function startOfToday() {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return Math.floor(d.getTime() / 1000);
+}
+
+/** Local midnight on Monday of this week, as unix seconds. */
+function startOfWeek() {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return Math.floor(d.getTime() / 1000);
+}
+
+/**
+ * One mode's line for a period. Counts only, so it can say how much but never what.
+ * @param {UsageTotals} t @param {"dialogue" | "proactive"} kind
+ */
+function usageSide(t, kind) {
+  // An over-budget attempt counts as no call but must still be visible: it is the gate saying
+  // why nothing was spent (F8).
+  if (t.calls === 0 && t.overBudget === 0) return "No calls.";
+  const parts = [];
+  if (t.calls > 0) {
+    parts.push(`${t.calls} ${t.calls === 1 ? "call" : "calls"}`);
+    parts.push(`${formatTokens(t.inputTokens + t.outputTokens)} tokens`);
+  }
+  if (kind === "proactive") {
+    parts.push(t.spoke === 1 ? "1 bubble" : `${t.spoke} bubbles`);
+  }
+  if (t.silent) parts.push(`${t.silent} silent`);
+  if (t.images) parts.push(t.images === 1 ? "1 image" : `${t.images} images`);
+  if (t.errors) parts.push(`${t.errors} failed`);
+  if (t.overBudget) parts.push(`${t.overBudget} over budget`);
+  const cost = usageCost(t);
+  if (cost != null) parts.push(`≈ $${cost.toFixed(2)}`);
+  return parts.join(" · ");
+}
+
+/** @param {UsageTotals} t */
+function usageCost(t) {
+  if (!usageRules.showCost) return null;
+  const input = usageRules.pricePerMInput;
+  const output = usageRules.pricePerMOutput;
+  if (input == null && output == null) return null;
+  const cost = (t.inputTokens / 1e6) * (input ?? 0) + (t.outputTokens / 1e6) * (output ?? 0);
+  return cost > 0 ? cost : null;
+}
+
+/** @param {UsageRules} u */
+function fillUsageRules(u) {
+  usageRules = u;
+  /** @type {HTMLInputElement} */ ($("u-persist")).checked = u.persist;
+  /** @type {HTMLInputElement} */ ($("u-show-cost")).checked = u.showCost;
+  /** @type {HTMLInputElement} */ ($("u-price-in")).value =
+    u.pricePerMInput == null ? "" : String(u.pricePerMInput);
+  /** @type {HTMLInputElement} */ ($("u-price-out")).value =
+    u.pricePerMOutput == null ? "" : String(u.pricePerMOutput);
+  /** @type {HTMLInputElement} */ ($("u-retain")).value = String(u.retainDays);
+  /** @type {HTMLInputElement} */ ($("u-detail")).value = String(u.detailKeep);
+}
+
+function usageRuleInputFromForm() {
+  /** @param {string} id */
+  const price = (id) => {
+    const raw = /** @type {HTMLInputElement} */ ($(id)).value.trim();
+    if (raw === "") return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  };
+  return {
+    persist: /** @type {HTMLInputElement} */ ($("u-persist")).checked,
+    showCost: /** @type {HTMLInputElement} */ ($("u-show-cost")).checked,
+    pricePerMInput: price("u-price-in"),
+    pricePerMOutput: price("u-price-out"),
+    retainDays: fieldNumber("u-retain"),
+    detailKeep: fieldNumber("u-detail"),
+  };
+}
+
+/** @param {string} title @param {string} text */
+function usageRow(title, text) {
+  const row = document.createElement("div");
+  row.className = "row";
+  const body = document.createElement("span");
+  body.className = "row-text";
+  body.append(
+    Object.assign(document.createElement("span"), { className: "row-title", textContent: title }),
+    Object.assign(document.createElement("span"), { className: "row-desc", textContent: text }),
+  );
+  row.append(body);
+  return row;
+}
+
+/** @param {string} id @param {UsageSides} sides */
+function renderUsageList(id, sides) {
+  $(id).replaceChildren(
+    usageRow("Ask", usageSide(sides.dialogue, "dialogue")),
+    usageRow("Proactive", usageSide(sides.proactive, "proactive")),
+  );
+}
+
+/** @param {UsageCall} call */
+function usageRecentRow(call) {
+  const when = new Date(call.at * 1000).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const title = [
+    when,
+    call.mode === "proactive" ? "Proactive" : "Ask",
+    USAGE_TRIGGERS[call.trigger] ?? call.trigger,
+    `→ ${USAGE_OUTCOMES[call.outcome] ?? call.outcome}`,
+  ].join(" · ");
+  const detail = [`${formatTokens(call.inputTokens)} in / ${formatTokens(call.outputTokens)} out`];
+  if (call.images) detail.push(call.images === 1 ? "1 image" : `${call.images} images`);
+  detail.push(`${(call.latencyMs / 1000).toFixed(1)} s`);
+  return usageRow(title, detail.join(" · "));
+}
+
+/** @param {UsageView} view */
+function renderUsage(view) {
+  renderUsageList("usage-today", view.today);
+  renderUsageList("usage-week", view.week);
+  const hour = $("usage-hour");
+  hour.className = "pill";
+  hour.textContent =
+    view.hourCalls === 0 ? "This hour: no calls" : `This hour: ${formatTokens(view.hourTokens)} tokens`;
+
+  const recent = $("usage-recent");
+  if (view.recent.length === 0) {
+    recent.replaceChildren(Object.assign(document.createElement("div"), {
+      className: "row status",
+      textContent: "No calls this run.",
+    }));
+  } else {
+    recent.replaceChildren(...view.recent.slice(0, 50).map(usageRecentRow));
+  }
+
+  const storage = $("usage-storage");
+  const notes = [];
+  // `persisted` describes the ledger this run opened; the saved setting only takes effect at
+  // the next launch. Say which one is running instead of comparing them as if they were the
+  // same thing (F10).
+  const warn = view.issues.length > 0;
+  if (view.persisted === view.persistSetting) {
+    if (!view.persisted) {
+      // Off is the user's choice, not a broken store (F7).
+      notes.push(
+        "Persistence is off for hourly totals, so the hourly budget restarts with Tweakie.",
+      );
+    }
+  } else if (view.persisted) {
+    notes.push(
+      "This run still saves hourly totals; the saved setting stops saving them from the next launch.",
+    );
+  } else {
+    notes.push(
+      warn
+        ? "Hourly totals could not be saved, so the hourly budget restarts with Tweakie."
+        : "This run keeps hourly totals in memory; the saved setting starts saving them from the next launch.",
+    );
+  }
+  notes.push(...view.issues);
+  storage.className = warn ? "status warn" : "status";
+  storage.textContent = notes.join(" ");
+}
+
+async function loadUsage() {
+  const status = $("usage-status");
+  try {
+    /** @type {UsageView} */
+    const view = await invoke("usage_state", {
+      todayStart: startOfToday(),
+      weekStart: startOfWeek(),
+    });
+    renderUsage(view);
+    status.className = "status";
+    status.textContent = "";
+  } catch (e) {
+    status.className = "status warn";
+    status.textContent = `Could not read usage: ${e}`;
+  }
+}
+
 async function checkClaudeCode() {
   $("cc-status").textContent = "Checking…";
   $("cc-status").textContent = await invoke("claude_code_status");
@@ -427,6 +912,36 @@ agentSelect.onchange = async () => {
 recordActivity.onchange = async () => {
   await invoke("set_record_activity", { enabled: recordActivity.checked }).catch(alert);
   refresh();
+};
+
+rememberText.onchange = async () => {
+  await invoke("set_remember_text", { enabled: rememberText.checked }).catch(alert);
+  refresh();
+};
+
+// The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
+// refused input shows the same field-level error, on both entries.
+activitySettle.addEventListener("input", () => {
+  activityDirty = true;
+});
+activitySettle.onchange = async () => {
+  const note = $("activity-settle-note");
+  note.className = "status";
+  note.textContent = "";
+  clearViolations();
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("set_text_span_settle", { seconds: fieldNumber("a-span-settle") });
+    activityDirty = false;
+    activitySettle.value = String(state.view.textSpanSettleSecs);
+    applyProactiveState(state);
+  } catch (e) {
+    note.className = "status warn";
+    note.textContent = errorText(e);
+    if (e && typeof e === "object" && "violations" in e) {
+      renderViolations(/** @type {RuleSaveError} */ (e).violations);
+    }
+  }
 };
 
 $("app-refresh").onclick = () => loadRunningApps();
@@ -513,8 +1028,169 @@ appFilter.addEventListener("keydown", (e) => {
 
 $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
+
+$("proactive-save").onclick = async () => {
+  $("proactive-status").className = "status";
+  $("proactive-status").textContent = "Saving…";
+  clearViolations();
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("save_proactive_rules", { input: proactiveInputFromForm() });
+    proactiveDirty = false;
+    fillProactive(state.view);
+    applyProactiveState(state);
+    showStatus("proactive-status", "Proactive settings saved and in effect.", "ok");
+  } catch (e) {
+    renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
+
+$("p-enabled").onchange = async () => {
+  const toggle = /** @type {HTMLInputElement} */ ($("p-enabled"));
+  // Turning it on is the one action the prompt gates; turning it off never needs a question.
+  if (toggle.checked && proactiveConsent !== "granted") {
+    toggle.checked = false;
+    consentPromptWanted = true;
+    applyConsent(proactiveConsent);
+    showStatus(
+      "proactive-status",
+      proactiveConsent === "declined"
+        ? "You said no to proactive looks. Use “Ask me again” to reopen the question."
+        : "Answer the question above to turn proactive looks on.",
+      "warn",
+    );
+    return;
+  }
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("set_proactive_enabled", { enabled: toggle.checked });
+    applyProactiveState(state);
+    showStatus(
+      "proactive-status",
+      toggle.checked ? "Proactive looks are on." : "Proactive looks are off.",
+      "ok",
+    );
+  } catch (e) {
+    toggle.checked = !toggle.checked;
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
+
+$("p-consent-yes").onclick = async () => {
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("grant_proactive_consent");
+    applyProactiveState(state);
+    showStatus("proactive-status", "Proactive looks are on.", "ok");
+  } catch (e) {
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
+
+$("p-consent-no").onclick = async () => {
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("decline_proactive_consent");
+    applyProactiveState(state);
+    showStatus("proactive-status", "Proactive looks stay off. Nothing is sent.", "muted");
+  } catch (e) {
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
+
+$("p-ask-again").onclick = async () => {
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("ask_proactive_consent_again");
+    applyProactiveState(state);
+    consentPromptWanted = true;
+    applyConsent(state.consent);
+    showStatus("proactive-status", "Answer the question above to turn proactive looks on.", "muted");
+  } catch (e) {
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
+
+for (const [id] of PROACTIVE_FIELDS) {
+  $(id).addEventListener("input", () => {
+    proactiveDirty = true;
+    schedulePreview();
+  });
+}
+$("p-image-consent").addEventListener("change", () => {
+  proactiveDirty = true;
+  schedulePreview();
+});
+
+for (const id of ["u-persist", "u-show-cost", "u-price-in", "u-price-out", "u-retain", "u-detail"]) {
+  $(id).addEventListener("input", () => {
+    usageDirty = true;
+  });
+  $(id).addEventListener("change", () => {
+    usageDirty = true;
+  });
+}
+
+$("usage-rules-save").onclick = async () => {
+  const status = $("usage-rules-status");
+  status.className = "status";
+  status.textContent = "Saving…";
+  try {
+    /** @type {UsageRules} */
+    const saved = await invoke("save_usage_rules", { input: usageRuleInputFromForm() });
+    usageDirty = false;
+    fillUsageRules(saved);
+    await loadUsage();
+    status.className = "status ok";
+    status.textContent =
+      "Usage settings saved. Keeping totals on disk takes effect from the next launch.";
+  } catch (e) {
+    renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
+    status.className = "status error";
+    status.textContent = errorText(e);
+  }
+};
+
+$("usage-refresh").onclick = () => loadUsage();
+$("usage-clear").onclick = async () => {
+  if (!confirm("Delete all usage records? The hourly budget starts from zero.")) return;
+  const status = $("usage-status");
+  try {
+    /** @type {string[]} */
+    const issues = await invoke("clear_usage");
+    await loadUsage();
+    status.className = issues.length ? "status warn" : "status ok";
+    status.textContent = issues.length
+      ? `Cleared, but the store reported: ${issues.join(" ")}`
+      : "Usage records cleared.";
+  } catch (e) {
+    status.className = "status error";
+    status.textContent = String(e);
+  }
+};
+$("rules-reload").onclick = async () => {
+  showStatus("rules-reload-status", "Reloading…", "muted");
+  try {
+    await invoke("reload_rules");
+    await refresh();
+    const rejected = !$("rules-note").hidden;
+    showStatus(
+      "rules-reload-status",
+      rejected
+        ? "Reloaded, but the file was rejected; the defaults are in effect."
+        : "Rule file reloaded.",
+      rejected ? "warn" : "ok",
+    );
+  } catch (e) {
+    showStatus("rules-reload-status", errorText(e), "error");
+  }
+};
+
 // The tray toggles recording too; keep the switch in step with it.
 listen("recording-changed", () => refresh());
+// A rules save or a hand-edit reload changes what every reader sees; redraw from the state.
+listen("rules-changed", () => refresh());
 
 // A window opened for one flow (the macOS recording notice) arrives as settings.html#activity;
 // an unknown id falls back to Model inside showPage.

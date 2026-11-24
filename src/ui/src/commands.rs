@@ -1,14 +1,20 @@
 //! Commands the panel and Settings pages call.
 
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ambient_rt::api::{AnalysisResult, Cancel, HuntInput, Lane, PanelState, fallback, hunt};
-use contracts::{ContextBundle, EvidenceContent, Issue, IssueKind, OutputGrade};
+use ambient_rt::api::{
+    AnalysisResult, Cancel, Consent, HuntInput, Lane, PanelState, UsageTotals, fallback,
+    hour_start, hunt,
+};
+use contracts::{
+    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, OutputGrade, UsageMode,
+    UsageOutcome, UsageTrigger,
+};
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 
 use crate::companion::{
@@ -587,6 +593,11 @@ pub struct SettingsState {
     hotkeys: Vec<Choice>,
     hotkey_note: Option<String>,
     record_activity: bool,
+    /// Whether page text joins the recent-activity memory (`settings.json`, default on).
+    remember_text: bool,
+    /// The Activity page's read-only line: how long screens and events are kept, derived in Rust
+    /// from `look-every-secs` so the page does not copy the formula.
+    event_retention_secs: u64,
     /// False where the driver cannot pause recording; Settings then hides the switch.
     record_supported: bool,
     /// Apps allowed into model-bound capture, matched only by stable id. Empty denies every app.
@@ -595,6 +606,10 @@ pub struct SettingsState {
     stale_apps: Vec<String>,
     permissions: Vec<PermissionRow>,
     platform: &'static str,
+    proactive: ProactiveView,
+    /// `unasked`, `granted` or `declined`: the first-run prompt's answer, as the gate holds it.
+    proactive_consent: &'static str,
+    usage_rules: UsageRuleView,
     /// Set when `rules.toml` exists but was ignored, so the Visual list and tighter values are
     /// not in effect; Settings shows this instead of letting the fallback stay silent.
     rules_note: Option<String>,
@@ -609,6 +624,14 @@ const PERMISSIONS: [(&str, Permission); 3] = [
 #[tauri::command]
 pub fn settings_state(state: State<'_, App>) -> SettingsState {
     let settings = lock(&state.settings).clone();
+    let rule_set = lock(&state.rules).clone();
+    // Read the gate once: two `lock` temporaries in one struct literal would both live to the
+    // end of the statement and deadlock on the second.
+    let (proactive_consent, proactive_enabled) = {
+        let gate = lock(&state.gate);
+        (consent_name(gate.consent()), gate.rules().enabled)
+    };
+    let event_retention_secs = rule_set.proactive.event_window_secs();
     let agent = settings.agent.unwrap_or_else(AgentChoice::detect);
     let stored = match agent.secret_account() {
         Some(account) => state.stored_secret(account),
@@ -647,6 +670,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             .collect(),
         hotkey_note: lock(&state.hotkey_note).clone(),
         record_activity: settings.record_activity && state.can_record(),
+        remember_text: settings.remember_text,
+        event_retention_secs,
         record_supported: state.can_record(),
         stale_apps: stale_apps(&settings.allowed_apps),
         allowed_apps: settings.allowed_apps,
@@ -667,7 +692,588 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             .collect(),
         platform: state.driver.platform().name(),
         rules_note: lock(&state.rules_note).clone(),
+        proactive_consent,
+        proactive: {
+            let mut view = ProactiveView::of(&rule_set.proactive);
+            view.enabled = proactive_enabled;
+            view
+        },
+        usage_rules: UsageRuleView::of(&rule_set.usage),
     }
+}
+
+// ---- usage ---------------------------------------------------------------------------------
+
+/// One mode's counts for a period. The Settings usage page shows dialogue and proactive
+/// separately because they answer different questions (what did I spend asking vs. what is the
+/// cat spending on its own).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSides {
+    dialogue: UsageTotals,
+    proactive: UsageTotals,
+}
+
+/// One call for the recent list. Counts and timing only; never content (spec §7.1).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCallView {
+    /// Unix seconds; the page renders it in the local time zone.
+    at: u64,
+    mode: UsageMode,
+    trigger: UsageTrigger,
+    outcome: UsageOutcome,
+    input_tokens: u64,
+    output_tokens: u64,
+    images: u64,
+    body_chars: u64,
+    latency_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageView {
+    today: UsageSides,
+    week: UsageSides,
+    recent: Vec<UsageCallView>,
+    /// Calls and tokens in the current UTC hour, all modes.
+    hour_calls: u64,
+    hour_tokens: u64,
+    /// True when the hourly buckets are on disk, so the hourly budget survives a restart.
+    persisted: bool,
+    /// The `[usage] persist` setting. Off is a choice, not a failure: the page says the budget
+    /// restarts with Tweakie without calling storage broken (F7).
+    persist_setting: bool,
+    /// Storage notes: why the counts may have restarted, or why a write failed.
+    issues: Vec<String>,
+}
+
+/// The Settings usage page's data. `today_start` and `week_start` are unix seconds supplied by
+/// the page, because only it knows the local time zone; the ledger stores UTC hour starts.
+#[tauri::command]
+pub fn usage_state(state: State<'_, App>, today_start: u64, week_start: u64) -> UsageView {
+    let now = SystemTime::now();
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    // A missing or future boundary falls back to a trailing window instead of the whole history.
+    let today_start = if today_start == 0 || today_start > now_secs {
+        now_secs.saturating_sub(86_400)
+    } else {
+        today_start
+    };
+    let week_start = if week_start == 0 || week_start > now_secs {
+        now_secs.saturating_sub(7 * 86_400)
+    } else {
+        week_start
+    };
+    let to = hour_start(now).saturating_add(3_600);
+    let from = |start: u64| hour_start(UNIX_EPOCH + Duration::from_secs(start));
+    // Read the rule table before the session lock: the page needs to tell a chosen memory-only
+    // ledger apart from a storage failure.
+    let persist_setting = lock(&state.rules).usage.persist;
+    let session = lock(&state.session);
+    let ledger = session.ledger();
+    let hour = ledger.hour_totals(now);
+    let sides = |start: u64| UsageSides {
+        dialogue: ledger.totals(from(start), to, UsageMode::Dialogue),
+        proactive: ledger.totals(from(start), to, UsageMode::Proactive),
+    };
+    UsageView {
+        today: sides(today_start),
+        week: sides(week_start),
+        recent: ledger
+            .recent()
+            .iter()
+            .rev()
+            .map(|record| UsageCallView {
+                at: record
+                    .at
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0),
+                mode: record.mode,
+                trigger: record.trigger,
+                outcome: record.outcome,
+                input_tokens: record.input_tokens,
+                output_tokens: record.output_tokens,
+                images: record.images,
+                body_chars: record.body_chars,
+                latency_ms: record.latency_ms,
+            })
+            .collect(),
+        hour_calls: hour.calls,
+        hour_tokens: hour.tokens,
+        persisted: ledger.path().is_some(),
+        persist_setting,
+        issues: ledger
+            .issues()
+            .iter()
+            .map(|issue| issue.message.clone())
+            .collect(),
+    }
+}
+
+/// Empties the hourly buckets in memory and on disk, and the in-memory detail ring. Returns what
+/// the store reported so a failed clear is visible instead of looking successful.
+#[tauri::command]
+pub fn clear_usage(state: State<'_, App>) -> Vec<String> {
+    lock(&state.session)
+        .ledger_mut()
+        .clear()
+        .into_iter()
+        .map(|issue| issue.message)
+        .collect()
+}
+
+// ---- rule tables ---------------------------------------------------------------------------
+
+/// The `[proactive]` table for Settings, with the §4.2 estimates the page shows beside the
+/// fields. Identical to `rules::ProactiveRules` in meaning, camelCase for the page.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProactiveView {
+    enabled: bool,
+    look_every_secs: u64,
+    body_chars: usize,
+    dialogue_body_chars: usize,
+    text_span_chars: usize,
+    text_span_keep: usize,
+    text_span_settle_secs: u64,
+    digest_span_chars: usize,
+    digest_spans_per_call: usize,
+    history_looks: usize,
+    max_calls_per_hour: usize,
+    max_bubbles_per_day: usize,
+    dedup_topic_mins: u64,
+    max_tokens_per_hour: usize,
+    text_floor: usize,
+    image_consent: ImageConsent,
+    dwell_first_mins: u64,
+    dwell_second_mins: u64,
+    idle_return_mins: u64,
+    tokens_per_call: usize,
+    looks_per_hour: usize,
+    estimated_tokens_per_hour: usize,
+    capped_tokens_per_hour: usize,
+}
+
+impl ProactiveView {
+    fn of(rules: &rules::ProactiveRules) -> Self {
+        Self {
+            enabled: rules.enabled,
+            look_every_secs: rules.look_every_secs,
+            body_chars: rules.body_chars,
+            dialogue_body_chars: rules.dialogue_body_chars,
+            text_span_chars: rules.text_span_chars,
+            text_span_keep: rules.text_span_keep,
+            text_span_settle_secs: rules.text_span_settle_secs,
+            digest_span_chars: rules.digest_span_chars,
+            digest_spans_per_call: rules.digest_spans_per_call,
+            history_looks: rules.history_looks,
+            max_calls_per_hour: rules.max_calls_per_hour,
+            max_bubbles_per_day: rules.max_bubbles_per_day,
+            dedup_topic_mins: rules.dedup_topic_mins,
+            max_tokens_per_hour: rules.max_tokens_per_hour,
+            text_floor: rules.text_floor,
+            image_consent: rules.image_consent,
+            dwell_first_mins: rules.dwell_first_mins,
+            dwell_second_mins: rules.dwell_second_mins,
+            idle_return_mins: rules.idle_return_mins,
+            tokens_per_call: rules.estimated_tokens_per_call(),
+            looks_per_hour: rules.looks_per_hour(),
+            estimated_tokens_per_hour: rules.estimated_tokens_per_hour(),
+            capped_tokens_per_hour: rules.capped_tokens_per_hour(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProactiveInput {
+    enabled: bool,
+    look_every_secs: u64,
+    body_chars: usize,
+    dialogue_body_chars: usize,
+    text_span_chars: usize,
+    text_span_keep: usize,
+    text_span_settle_secs: u64,
+    digest_span_chars: usize,
+    digest_spans_per_call: usize,
+    history_looks: usize,
+    max_calls_per_hour: usize,
+    max_bubbles_per_day: usize,
+    dedup_topic_mins: u64,
+    max_tokens_per_hour: usize,
+    text_floor: usize,
+    image_consent: ImageConsent,
+    dwell_first_mins: u64,
+    dwell_second_mins: u64,
+    idle_return_mins: u64,
+}
+
+impl ProactiveInput {
+    fn into_rules(self) -> rules::ProactiveRules {
+        rules::ProactiveRules {
+            enabled: self.enabled,
+            look_every_secs: self.look_every_secs,
+            body_chars: self.body_chars,
+            dialogue_body_chars: self.dialogue_body_chars,
+            text_span_chars: self.text_span_chars,
+            text_span_keep: self.text_span_keep,
+            text_span_settle_secs: self.text_span_settle_secs,
+            digest_span_chars: self.digest_span_chars,
+            digest_spans_per_call: self.digest_spans_per_call,
+            history_looks: self.history_looks,
+            max_calls_per_hour: self.max_calls_per_hour,
+            max_bubbles_per_day: self.max_bubbles_per_day,
+            dedup_topic_mins: self.dedup_topic_mins,
+            max_tokens_per_hour: self.max_tokens_per_hour,
+            text_floor: self.text_floor,
+            image_consent: self.image_consent,
+            dwell_first_mins: self.dwell_first_mins,
+            dwell_second_mins: self.dwell_second_mins,
+            idle_return_mins: self.idle_return_mins,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRuleView {
+    persist: bool,
+    retain_days: u64,
+    detail_keep: usize,
+    show_cost: bool,
+    price_per_m_input: Option<f64>,
+    price_per_m_output: Option<f64>,
+}
+
+impl UsageRuleView {
+    fn of(rules: &rules::UsageRules) -> Self {
+        Self {
+            persist: rules.persist,
+            retain_days: rules.retain_days,
+            detail_keep: rules.detail_keep,
+            show_cost: rules.show_cost,
+            price_per_m_input: rules.price_per_m_input,
+            price_per_m_output: rules.price_per_m_output,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsageInput {
+    persist: bool,
+    retain_days: u64,
+    detail_keep: usize,
+    show_cost: bool,
+    price_per_m_input: Option<f64>,
+    price_per_m_output: Option<f64>,
+}
+
+impl UsageInput {
+    fn into_rules(self) -> rules::UsageRules {
+        rules::UsageRules {
+            persist: self.persist,
+            retain_days: self.retain_days,
+            detail_keep: self.detail_keep,
+            show_cost: self.show_cost,
+            price_per_m_input: self.price_per_m_input,
+            price_per_m_output: self.price_per_m_output,
+        }
+    }
+}
+
+/// A rule save that was refused. `violations` names each field so the page can highlight it;
+/// `summary` is the one-line text for the page's error area (an I/O failure has no field).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSaveError {
+    summary: String,
+    violations: Vec<rules::RuleViolation>,
+}
+
+impl RuleSaveError {
+    fn violations(violations: Vec<rules::RuleViolation>) -> Self {
+        let summary = violations
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        Self {
+            summary,
+            violations,
+        }
+    }
+
+    fn plain(summary: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            violations: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for RuleSaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+/// Hands the `[proactive]` numbers the Recorder itself holds to the live recorder: the text-ring
+/// caps and the event window derived from `look-every-secs` (spec §2.6, §5.1). The Recorder keeps
+/// no second copy of these defaults (revised #338), so every save and reload must reapply them.
+fn apply_recorder_rules(state: &App, proactive: &rules::ProactiveRules) {
+    state
+        .recorder
+        .set_text_ring(proactive.text_span_keep, proactive.text_span_chars);
+    state
+        .recorder
+        .set_event_window(Duration::from_secs(proactive.event_window_secs()));
+}
+
+/// Applies an edit to the rule tables, validates the whole set, writes `rules.toml`, and swaps
+/// the in-memory set so the change takes effect at once. Any violation aborts the save: a
+/// rejected value must never reach the file or the running app.
+fn checked_rules(
+    app: &AppHandle,
+    state: &App,
+    edit: impl FnOnce(&mut rules::RuleSet),
+) -> Result<rules::RuleSet, RuleSaveError> {
+    // One read-edit-write at a time: every save writes the same temp path (F5).
+    let _save = lock(&state.rules_save);
+    let mut set = lock(&state.rules).clone();
+    edit(&mut set);
+    // The gate is the switch authority: never persist a stale `enabled` carried through an edit
+    // or left by an earlier reload (F3).
+    set.proactive.enabled = lock(&state.gate).rules().enabled;
+    let violations = set.violations();
+    if !violations.is_empty() {
+        return Err(RuleSaveError::violations(violations));
+    }
+    crate::settings::save_rules(&state.rules_path, &set).map_err(RuleSaveError::plain)?;
+    *lock(&state.rules) = set.clone();
+    *lock(&state.rules_note) = None;
+    lock(&state.gate).set_rules(set.proactive.clone());
+    apply_recorder_rules(state, &set.proactive);
+    let _ = app.emit("rules-changed", ());
+    Ok(set)
+}
+
+/// The §4.2 products for the page's cost line, computed by Rust so the formula has one home.
+/// `violations` are the field errors a save of the same input would be refused with.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulePreview {
+    tokens_per_call: usize,
+    looks_per_hour: usize,
+    estimated_tokens_per_hour: usize,
+    capped_tokens_per_hour: usize,
+    violations: Vec<rules::RuleViolation>,
+}
+
+#[tauri::command]
+pub fn preview_rules(state: State<'_, App>, input: ProactiveInput) -> RulePreview {
+    let mut set = lock(&state.rules).clone();
+    let mut proactive = input.into_rules();
+    proactive.enabled = lock(&state.gate).rules().enabled;
+    set.proactive = proactive;
+    RulePreview {
+        tokens_per_call: set.proactive.estimated_tokens_per_call(),
+        looks_per_hour: set.proactive.looks_per_hour(),
+        estimated_tokens_per_hour: set.proactive.estimated_tokens_per_hour(),
+        capped_tokens_per_hour: set.proactive.capped_tokens_per_hour(),
+        violations: set.violations(),
+    }
+}
+
+/// The proactive page's state: the switch follows the gate, not the file alone.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProactiveState {
+    view: ProactiveView,
+    /// `unasked`, `granted` or `declined`; the page picks its first-run prompt from this.
+    consent: &'static str,
+}
+
+fn consent_name(consent: Consent) -> &'static str {
+    match consent {
+        Consent::Unasked => "unasked",
+        Consent::Granted => "granted",
+        Consent::Declined => "declined",
+    }
+}
+
+fn proactive_state(state: &App) -> ProactiveState {
+    let (consent, enabled) = {
+        let gate = lock(&state.gate);
+        (consent_name(gate.consent()), gate.rules().enabled)
+    };
+    let mut view = ProactiveView::of(&lock(&state.rules).proactive);
+    view.enabled = enabled;
+    ProactiveState { view, consent }
+}
+
+/// Writes the switch itself so a restart keeps it. The caller holds `rules_save` (shared with
+/// `checked_rules`, which writes the same temp path — F5), so the write and the gate change that
+/// follows it cannot be split by another save (F9, F17).
+fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), RuleSaveError> {
+    let mut set = lock(&state.rules).clone();
+    set.proactive.enabled = enabled;
+    let violations = set.violations();
+    if !violations.is_empty() {
+        return Err(RuleSaveError::violations(violations));
+    }
+    crate::settings::save_rules(&state.rules_path, &set).map_err(RuleSaveError::plain)?;
+    *lock(&state.rules) = set;
+    *lock(&state.rules_note) = None;
+    let _ = app.emit("rules-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_proactive_rules(
+    app: AppHandle,
+    state: State<'_, App>,
+    input: ProactiveInput,
+) -> Result<ProactiveState, RuleSaveError> {
+    checked_rules(&app, &state, |set| {
+        set.proactive = input.into_rules();
+    })?;
+    Ok(proactive_state(&state))
+}
+
+/// The proactive switch. Enabling before the first-run prompt is answered is refused: the
+/// page shows the prompt first and calls `grant_proactive_consent` with the user's answer.
+#[tauri::command]
+pub fn set_proactive_enabled(
+    app: AppHandle,
+    state: State<'_, App>,
+    enabled: bool,
+) -> Result<ProactiveState, RuleSaveError> {
+    // The file is written first and the gate changes only after it succeeds: a failed write
+    // must not leave the running gate switched while the page reports the toggle failed (F9).
+    let _save = lock(&state.rules_save);
+    match lock(&state.gate).consent() {
+        Consent::Granted => {}
+        _ if !enabled => {}
+        Consent::Unasked => {
+            return Err(RuleSaveError::plain(
+                "The first-run prompt has not been answered yet.",
+            ));
+        }
+        Consent::Declined => {
+            return Err(RuleSaveError::plain(
+                "Proactive mode was declined; use “Ask me again” first.",
+            ));
+        }
+    }
+    persist_switch(&app, &state, enabled)?;
+    lock(&state.gate).set_enabled(enabled);
+    drop(_save);
+    Ok(proactive_state(&state))
+}
+
+#[tauri::command]
+pub fn grant_proactive_consent(
+    app: AppHandle,
+    state: State<'_, App>,
+) -> Result<ProactiveState, RuleSaveError> {
+    // Persist before answering: if the file cannot be written the gate keeps its previous
+    // state and the command reports the failure instead of the two disagreeing (F9).
+    let _save = lock(&state.rules_save);
+    persist_switch(&app, &state, true)?;
+    lock(&state.gate).grant_consent();
+    drop(_save);
+    Ok(proactive_state(&state))
+}
+
+#[tauri::command]
+pub fn decline_proactive_consent(
+    app: AppHandle,
+    state: State<'_, App>,
+) -> Result<ProactiveState, RuleSaveError> {
+    let _save = lock(&state.rules_save);
+    persist_switch(&app, &state, false)?;
+    lock(&state.gate).decline_consent();
+    drop(_save);
+    Ok(proactive_state(&state))
+}
+
+#[tauri::command]
+pub fn ask_proactive_consent_again(
+    app: AppHandle,
+    state: State<'_, App>,
+) -> Result<ProactiveState, RuleSaveError> {
+    let _save = lock(&state.rules_save);
+    persist_switch(&app, &state, false)?;
+    lock(&state.gate).ask_again();
+    drop(_save);
+    Ok(proactive_state(&state))
+}
+
+/// Re-reads `rules.toml` after a hand edit: a hand edit is a preference too, but it goes
+/// through the same validation and the same gate as a save from Settings.
+#[tauri::command]
+pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
+    // A reload is another read-edit-write: a save landing between its read and swap would be
+    // overwritten in memory while the file holds the newer set (F5).
+    let _save = lock(&state.rules_save);
+    let (loaded, note) = match state.rules_path.parent() {
+        Some(dir) => crate::settings::load_rules(dir),
+        None => (
+            rules::RuleSet::default(),
+            Some("rules.toml has no folder to load from.".to_string()),
+        ),
+    };
+    *lock(&state.rules) = loaded.clone();
+    *lock(&state.rules_note) = note;
+    {
+        let mut gate = lock(&state.gate);
+        gate.set_rules(loaded.proactive.clone());
+        // A reload follows the file: an `enabled = false` there turns the switch off; `true`
+        // only turns it on when the prompt was already answered yes.
+        if !loaded.proactive.enabled {
+            gate.set_enabled(false);
+        } else if gate.consent() == Consent::Granted {
+            gate.set_enabled(true);
+        }
+    }
+    apply_recorder_rules(&state, &loaded.proactive);
+    // A reloaded retention/detail window applies to the running ledger too, like a save does;
+    // otherwise the page shows the new numbers while the old windows keep pruning (F15).
+    // `persist` still applies at the next launch by design.
+    {
+        let mut session = lock(&state.session);
+        session
+            .ledger_mut()
+            .set_detail_keep(loaded.usage.detail_keep);
+        session
+            .ledger_mut()
+            .set_retain_days(loaded.usage.retain_days);
+    }
+    let _ = app.emit("rules-changed", ());
+    // Release the save lock before `settings_state` consumes the `State` wrapper.
+    drop(_save);
+    settings_state(state)
+}
+
+#[tauri::command]
+pub fn save_usage_rules(
+    app: AppHandle,
+    state: State<'_, App>,
+    input: UsageInput,
+) -> Result<UsageRuleView, RuleSaveError> {
+    let set = checked_rules(&app, &state, |set| set.usage = input.into_rules())?;
+    {
+        let mut session = lock(&state.session);
+        session.ledger_mut().set_detail_keep(set.usage.detail_keep);
+        session.ledger_mut().set_retain_days(set.usage.retain_days);
+    }
+    Ok(UsageRuleView::of(&set.usage))
 }
 
 #[tauri::command]
@@ -811,6 +1417,38 @@ pub fn set_record_activity(
     enabled: bool,
 ) -> Result<(), String> {
     state.set_recording(&app, enabled)
+}
+
+/// The Activity page's page-text switch. It lives in `settings.json`, not `rules.toml`: it is a
+/// privacy choice about what the memory holds, not a tuning value. Off applies at once and
+/// empties the ring (`remember_text`, default on).
+#[tauri::command]
+pub fn set_remember_text(state: State<'_, App>, enabled: bool) -> Result<(), String> {
+    // Save first, then apply: a failed write must not leave the switch showing the new value
+    // while the running recorder still holds the old one (F14).
+    let previous = lock(&state.settings).remember_text;
+    lock(&state.settings).remember_text = enabled;
+    if let Err(error) = state.save_settings() {
+        lock(&state.settings).remember_text = previous;
+        return Err(error);
+    }
+    state.recorder.set_text_ring_enabled(enabled);
+    Ok(())
+}
+
+/// The Activity page's second entry for `text-span-settle-secs`. It edits the same `[proactive]`
+/// value the Proactive page does, through the same validation, atomic write and gate swap; the
+/// field has one home, so the two entries cannot drift (§2.6, revised #338).
+#[tauri::command]
+pub fn set_text_span_settle(
+    app: AppHandle,
+    state: State<'_, App>,
+    seconds: u64,
+) -> Result<ProactiveState, RuleSaveError> {
+    checked_rules(&app, &state, |set| {
+        set.proactive.text_span_settle_secs = seconds;
+    })?;
+    Ok(proactive_state(&state))
 }
 
 #[tauri::command]
@@ -1055,12 +1693,17 @@ mod tests {
             hotkeys: Vec::new(),
             hotkey_note: None,
             record_activity: false,
+            remember_text: true,
+            event_retention_secs: 1_800,
             record_supported: false,
             allowed_apps: vec![named("com.apple.mail", "Mail")],
             stale_apps: Vec::new(),
             permissions: Vec::new(),
             platform: "Windows",
             rules_note: None,
+            proactive_consent: "unasked",
+            proactive: ProactiveView::of(&rules::ProactiveRules::default()),
+            usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
         };
         let json = serde_json::to_value(state).unwrap();
         assert_eq!(json["baseUrl"], "https://api.example.com/v1");
@@ -1068,6 +1711,17 @@ mod tests {
         assert_eq!(json["supportsImages"], false);
         assert_eq!(json["apiKeySaved"], true);
         assert_eq!(json["keyFromEnv"], false);
+        assert_eq!(json["proactive"]["enabled"], false);
+        assert!(json["proactive"]["estimatedTokensPerHour"].is_number());
+        assert_eq!(json["proactive"]["dwellFirstMins"], 20);
+        assert_eq!(json["proactive"]["idleReturnMins"], 20);
+        assert_eq!(json["proactiveConsent"], "unasked");
+        assert_eq!(json["rememberText"], true);
+        assert_eq!(
+            json["eventRetentionSecs"], 1_800,
+            "the Activity page shows the derived window, not its own formula"
+        );
+        assert_eq!(json["usageRules"]["retainDays"], 30);
         assert_eq!(
             json["allowedApps"],
             serde_json::json!([{ "id": "com.apple.mail", "label": "Mail" }])

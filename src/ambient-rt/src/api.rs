@@ -22,7 +22,7 @@ pub use crate::hunt::{HuntInput, expand, fallback, hunt};
 pub use crate::judge_schedule::{Digest, JudgeSchedule, LookReason, LookSignals, MIN_LOOK_GAP};
 pub use crate::lanes::Lane;
 pub use crate::ledger::{
-    DEFAULT_DETAIL_KEEP, DEFAULT_RETAIN_HOURS, HourTotals, Ledger, hour_start,
+    DEFAULT_DETAIL_KEEP, DEFAULT_RETAIN_HOURS, HourTotals, Ledger, UsageTotals, hour_start,
 };
 pub use crate::media_port::media_port;
 pub use crate::model_router::{

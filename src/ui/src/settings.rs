@@ -7,7 +7,7 @@ use driver::{HotKey, Key, Modifiers};
 use model_call::api::{AgentChoice, ModelConfig};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     /// `None` until the user picks an agent (first launch opens Settings).
@@ -17,6 +17,10 @@ pub struct Settings {
     pub hotkey: HotKeyPreset,
     /// Keep the in-memory buffer of recent activity (ADR-0003). Off until the user turns it on.
     pub record_activity: bool,
+    /// Keep the text of pages that stayed still beside the screens (spec §2.2). On by default:
+    /// the ring is memory only and follows every clearing policy, so text adds no new exposure.
+    /// Off leaves screens and events only, and applies at once.
+    pub remember_text: bool,
     /// Set once recent activity has been turned on (or its note shown at launch). Until then the
     /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
     /// the switch.
@@ -24,6 +28,22 @@ pub struct Settings {
     /// Apps whose pixels and text may leave the device. Empty denies every app (#177).
     #[serde(default, deserialize_with = "allowed_apps_from_json")]
     pub allowed_apps: Vec<AllowedApp>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            agent: None,
+            model: ModelConfig::default(),
+            hotkey: HotKeyPreset::default(),
+            record_activity: false,
+            // Remembering page text is on unless the file says otherwise: a settings file from
+            // before this switch existed must keep the behaviour it had.
+            remember_text: true,
+            record_notice_shown: false,
+            allowed_apps: Vec::new(),
+        }
+    }
 }
 
 /// One app the user explicitly allows. The stable id is the only matching key; the label is
@@ -77,7 +97,7 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
                 (
                     rules::RuleSet::default(),
                     Some(format!(
-                        "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie."
+                        "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie, or save from these pages to replace it."
                     )),
                 )
             }
@@ -95,6 +115,29 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
             )
         }
     }
+}
+
+/// Writes the rule tables to `rules.toml`. The caller validates the set first, so an invalid
+/// combination never reaches the file.
+pub fn save_rules(path: &Path, rules: &rules::RuleSet) -> Result<(), String> {
+    let text = rules.to_toml().map_err(|error| error.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    // Write beside the file and swap it in: a crash mid-write must not leave a truncated
+    // rules.toml, because the fallback is the built-in defaults, which may be wider than the
+    // values the user saved.
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".tmp");
+    let beside = PathBuf::from(beside);
+    if let Err(error) = std::fs::write(&beside, text) {
+        let _ = std::fs::remove_file(&beside);
+        return Err(error.to_string());
+    }
+    std::fs::rename(&beside, path).map_err(|error| {
+        let _ = std::fs::remove_file(&beside);
+        error.to_string()
+    })
 }
 
 /// Keep the list and its entries small: the Recorder checks them on every focus poll.
@@ -257,6 +300,7 @@ mod tests {
             },
             hotkey: HotKeyPreset::OptBacktick,
             record_activity: true,
+            remember_text: false,
             record_notice_shown: true,
             allowed_apps: vec![
                 named("com.bank.app", "Bank"),
@@ -269,6 +313,7 @@ mod tests {
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
+        assert!(raw.contains(r#""rememberText": false"#), "{raw}");
         assert!(!raw.contains("companionEnabled"), "{raw}");
         assert!(raw.contains(r#""allowedApps""#), "{raw}");
         assert!(!raw.contains("deniedApps"), "{raw}");
@@ -281,6 +326,10 @@ mod tests {
         assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
         assert_eq!(settings.model, ModelConfig::default());
         assert!(!settings.record_activity);
+        assert!(
+            settings.remember_text,
+            "a file from before this switch keeps remembering text"
+        );
         assert!(!settings.record_notice_shown);
         assert!(settings.allowed_apps.is_empty());
     }
@@ -384,6 +433,26 @@ mod tests {
             "a broken file must say so instead of silently dropping the Visual list"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_rules_load_back_and_apply_at_once() {
+        let dir = std::env::temp_dir().join(format!("tweakie-rules-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut set = rules::RuleSet::default();
+        set.proactive.body_chars = 500;
+        set.proactive.enabled = true;
+        save_rules(&dir.join("rules.toml"), &set).unwrap();
+        assert!(
+            !dir.join("rules.toml.tmp").exists(),
+            "the swap must not leave a temp file"
+        );
+        let (loaded, note) = load_rules(&dir);
+        assert!(note.is_none(), "a written file must load back cleanly");
+        assert_eq!(loaded.proactive.body_chars, 500);
+        assert!(loaded.proactive.enabled);
+        assert_eq!(loaded.usage, rules::UsageRules::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
