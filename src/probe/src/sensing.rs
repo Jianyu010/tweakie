@@ -7,11 +7,11 @@
 //! The port adds no OS call of its own: driver reads stay in `protocols` and the recorder stays
 //! a caller-supplied snapshot.
 
-use std::io;
+use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use contracts::{
     AttentionClip, CapturePolicySnapshot, ContextPacket, ContextPayload, FetchMediaRequest,
@@ -130,7 +130,11 @@ impl<'a> ProbeSense<'a> {
     }
 
     fn freeze(&self, request_id: &str) -> io::Result<FreezeResponse> {
-        let framed = self.connect(self.deadline)?;
+        // One absolute deadline covers the connect, the request and every read of the answer:
+        // a Probe that accepts late or dribbles its bytes must not stretch the round trip.
+        let deadline = Instant::now() + self.deadline;
+        let framed = self.connect_at(deadline)?;
+        locked(&framed).set_write_timeout(Some(remaining(deadline)?))?;
         write_frame(
             &framed,
             &ProbeMessage::Freeze(FreezeRequest {
@@ -139,8 +143,13 @@ impl<'a> ProbeSense<'a> {
                 policy: self.policy.clone(),
             }),
         )?;
+        let mut stream = locked(&framed);
+        let mut reader = DeadlineReader {
+            stream: &mut stream,
+            deadline,
+        };
         loop {
-            match read_frame(&mut *locked(&framed))? {
+            match read_frame(&mut reader)? {
                 Some(ProbeMessage::Frozen(response)) if response.request_id == request_id => {
                     return Ok(*response);
                 }
@@ -217,9 +226,14 @@ impl<'a> ProbeSense<'a> {
     }
 
     fn connect(&self, timeout: Duration) -> io::Result<Arc<Mutex<TcpStream>>> {
-        let stream = TcpStream::connect_timeout(&self.address, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+        self.connect_at(Instant::now() + timeout)
+    }
+
+    fn connect_at(&self, deadline: Instant) -> io::Result<Arc<Mutex<TcpStream>>> {
+        let left = remaining(deadline)?;
+        let stream = TcpStream::connect_timeout(&self.address, left)?;
+        stream.set_read_timeout(Some(left))?;
+        stream.set_write_timeout(Some(left))?;
         let _ = stream.set_nodelay(true);
         Ok(Arc::new(Mutex::new(stream)))
     }
@@ -234,6 +248,28 @@ impl<'a> ProbeSense<'a> {
 
 fn locked(stream: &Arc<Mutex<TcpStream>>) -> std::sync::MutexGuard<'_, TcpStream> {
     stream.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// What is left of one freeze's deadline, as an error once nothing is.
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the freeze deadline passed"))
+}
+
+/// Reads one answer under an absolute deadline: before every read the socket timeout drops to
+/// what remains, so the connect, the header and the body cannot each spend the whole deadline.
+struct DeadlineReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.stream.read(buf)
+    }
 }
 
 /// What one `Frozen` answer means for the caller.
@@ -909,6 +945,40 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_millis(400),
             "a hung freeze is bounded by the deadline, not the service: {:?}",
+            started.elapsed()
+        );
+        assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(packet.recent_activity.is_some());
+    }
+
+    #[test]
+    fn a_dribbling_probe_does_not_stretch_the_deadline() {
+        use std::io::Write;
+        let driver = FakeDriver::new(Arc::new(Mutex::new(Vec::new())));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // A frame header announcing 200 bytes, then one byte every 20 ms: each read alone
+            // fits a fresh 80 ms timeout, but the whole frame takes about four seconds.
+            for _ in 0..204 {
+                if stream.write_all(b"\0").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let sense = ProbeSense::new(addr, "secret", CapturePolicySnapshot::default(), &driver)
+            .with_deadline(Duration::from_millis(80));
+        let started = Instant::now();
+        let mut steps = Vec::new();
+        let (packet, _) = sense.capture_scene(&mut || Some(clip()), &mut |s| steps.push(s));
+
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "a dribbling answer is cut at the absolute deadline: {:?}",
             started.elapsed()
         );
         assert!(steps.contains(&"degrade_local"), "{steps:?}");
