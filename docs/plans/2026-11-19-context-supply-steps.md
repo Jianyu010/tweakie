@@ -392,7 +392,9 @@ v2 稿从"S5-3 加闸（默认 Legacy）"直接跳到"S5-5 删码"，中间**没
 - **S5-5** 对照测量，**前提是 S5-4 已翻转**：①CPU/内存（Windows 单显示器 + 裁切口径 14 400 次编码/h → 0；macOS 7 200/h——前提别省，见 spec §7）；②"刚才那页"回答质量（S4-2 场景 2 复测）；③正文环自身成本（每次稳定切换一次 UIA 读，预期 10–40 s CPU/天）；
 - **S5-6** 删帧轨（`earlier_frames` + `AttentionTail.frames`）在 S5-5 数据**连续两个版本达标**之后、下一版发；破坏性变更（升 `PROTOCOL_VERSION`），单独写变更记录。**这条是流程纪律，不是技术判断。**
 
-**S5-3 实施记录（#329，2026-11-24）**：`FramePolicy` 落在 `recorder/src/frames.rs`，`RecorderConfig.frame_policy` 默认 `Legacy`；循环每 tick 读一次策略，`Text` 时完全不调用 `driver.screenshot`（主屏、其他屏与 tail 的取帧都在同一闸门后），事件轨、点击/滚动 watch 与正文环不受影响。`Recorder::set_frame_policy` 可运行时切换：切到 `Text` 同一步清空已缓存的帧，`may_buffer` 也拒绝切换前已在途的捕获；切回 `Legacy` 从当刻重新采帧，不恢复被 `Text` 丢掉的旧帧——开关可逆，默认翻转仍留到 S5-4（且等 #371）。
+**S5-3 实施记录（#329，2026-11-24）**：`FramePolicy` 落在 `recorder/src/frames.rs`，`RecorderConfig.frame_policy` 默认 `Legacy`；循环每 tick 读一次策略，`Text` 时完全不调用 `driver.screenshot`（主屏、其他屏与 tail 的取帧都在同一闸门后），事件轨、点击/滚动 watch 与正文环不受影响。`Recorder::set_frame_policy` 可运行时切换：切到 `Text` 同一步清空已缓存的帧，`may_buffer` 也拒绝切换前已在途的捕获；切回 `Legacy` 从当刻重新采帧，不恢复被 `Text` 丢掉的旧帧——开关可逆，默认翻转仍留到 S5-4（且等 #371）。（#371 随后给 `Text` 加了慢速稳定关键帧采样，见下一条记录。）
+
+**关键帧实施记录（#371，2026-11-24）**：S4-3 的场景 2"指代刚滚过的图"不过关（raw 1.0、B/C 0.0），按 §9 条件分支落中间态。`Text` 策略按 `keyframe_interval`（默认 1 s，与滚动沉降窗口同长）采样每块屏：只有与上一次采样逐字节相同的画面才成为关键帧，环形保留最新 4 张、`KEYFRAME_BUDGET`（1 MiB）再截断，`FrameTier::Keyframe` 为新增变体（协议不变），关键帧不带光标裁切。`Legacy` 的密集/稀疏轨不受影响；`Text` 下 tail 仍不带帧，也不为 tail 把任何屏提到主屏频率。快照按窗口带出关键帧，probe 把未被访问选中的关键帧补进 `earlier_frames`（标签 "the screen N s ago"），与访问选中的帧按 `(display, at)` 去重——滚动前后的两张稳定屏因此能同时出现在上下文里。默认翻转仍留到 S5-4。
 
 ---
 
