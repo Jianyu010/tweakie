@@ -309,15 +309,48 @@ fn daemon(args: Vec<String>) -> ExitCode {
     };
 
     let driver = current_driver();
+    let service = daemon_service(driver, config.allowed);
+    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("probe: could not bind 127.0.0.1:{}: {error}", config.port);
+            return ExitCode::FAILURE;
+        }
+    };
+    let bound = listener
+        .local_addr()
+        .expect("a bound listener has an address");
+    println!("probe daemon listening on {bound}");
+    eprintln!("probe: serving the Probe protocol until SIGTERM");
+    let mut daemon = ProbeDaemon::new(service, DebounceRules::default());
+    // The launcher (the companion process) generates the token and passes it out of band; absent
+    // or empty means fetch and freeze stay off and are never advertised. The value is never
+    // logged. One launch bearer guards both post-capture paths.
+    if let Some(token) = media_fetch_token(|key| std::env::var(key).ok()) {
+        daemon = daemon.with_freeze(token.clone());
+        daemon = daemon.with_media_fetch(token, MAX_MEDIA_CHUNK_BYTES);
+    }
+    Arc::new(daemon).run(listener);
+}
+
+/// `TWEAKIE_PROBE_MEDIA_TOKEN` enables media fetch; an empty value is treated as absent.
+fn media_fetch_token(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    env("TWEAKIE_PROBE_MEDIA_TOKEN").filter(|token| !token.is_empty())
+}
+
+/// The daemon's service around one driver: the Recorder and default-deny policy start first,
+/// then the media store and readers. Kept separate from the listen loop so a live test can call
+/// [`DaemonService::freeze`] and time it.
+fn daemon_service(driver: Arc<dyn OsDriver>, allowed: Vec<String>) -> DaemonService {
     // Default-deny, exactly as the packet path does (#164, #177): the allowlist is applied to
     // the shared driver policy and the Recorder before anything starts capturing.
-    driver.set_allowed_apps(config.allowed.clone());
+    driver.set_allowed_apps(allowed.clone());
     eprintln!(
         "probe: starting the Recorder for the daemon ({} allowed app(s))",
-        config.allowed.len()
+        allowed.len()
     );
     let recorder = Recorder::new(driver.clone());
-    recorder.set_allowed_apps(config.allowed.clone());
+    recorder.set_allowed_apps(allowed);
     recorder.start();
     let manager = MediaManager::new(media_base()).with_ephemeral_budget(MEDIA_CAP_BYTES);
     // The WPS adapter serves both consumers: the document reader's position seam for an
@@ -353,39 +386,13 @@ fn daemon(args: Vec<String>) -> ExitCode {
         ))),
         Arc::new(AccessibleTextReader::new(driver.clone())),
     ]);
-    let service = DaemonService {
+    DaemonService {
         recorder,
         media: ambient_rt::api::media_port(Arc::new(std::sync::Mutex::new(manager))),
         driver,
         readers,
         freeze_revision: Mutex::new(0),
-    };
-    let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)) {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("probe: could not bind 127.0.0.1:{}: {error}", config.port);
-            return ExitCode::FAILURE;
-        }
-    };
-    let bound = listener
-        .local_addr()
-        .expect("a bound listener has an address");
-    println!("probe daemon listening on {bound}");
-    eprintln!("probe: serving the Probe protocol until SIGTERM");
-    let mut daemon = ProbeDaemon::new(service, DebounceRules::default());
-    // The launcher (the companion process) generates the token and passes it out of band; absent
-    // or empty means fetch and freeze stay off and are never advertised. The value is never
-    // logged. One launch bearer guards both post-capture paths.
-    if let Some(token) = media_fetch_token(|key| std::env::var(key).ok()) {
-        daemon = daemon.with_freeze(token.clone());
-        daemon = daemon.with_media_fetch(token, MAX_MEDIA_CHUNK_BYTES);
     }
-    Arc::new(daemon).run(listener);
-}
-
-/// `TWEAKIE_PROBE_MEDIA_TOKEN` enables media fetch; an empty value is treated as absent.
-fn media_fetch_token(env: impl Fn(&str) -> Option<String>) -> Option<String> {
-    env("TWEAKIE_PROBE_MEDIA_TOKEN").filter(|token| !token.is_empty())
 }
 
 /// The daemon's capture implementation: a Recorder snapshot packaged by the Probe's context
@@ -960,6 +967,102 @@ mod tests {
         .unwrap();
         assert_eq!(unknown.kind, IssueKind::Unsupported);
         assert!(unknown.message.contains("fails closed"));
+    }
+
+    /// One real freeze through the daemon; returns how long the round trip took, whether the
+    /// frozen payload carried an image, and how many notes it reported.
+    fn freeze_once(
+        addr: std::net::SocketAddr,
+        token: &str,
+        policy: &CapturePolicySnapshot,
+        n: u64,
+    ) -> (Duration, bool, usize) {
+        use contracts::ProbeMessage;
+        use probe::api::{read_frame, write_frame};
+        use std::net::TcpStream;
+
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = stream.try_clone().unwrap();
+        let writer = Arc::new(Mutex::new(stream));
+        let started = Instant::now();
+        write_frame(
+            &writer,
+            &ProbeMessage::Freeze(FreezeRequest {
+                request_id: format!("evidence-{n}"),
+                token: token.into(),
+                policy: policy.clone(),
+            }),
+        )
+        .unwrap();
+        let response = match read_frame(&mut reader).unwrap().unwrap() {
+            ProbeMessage::Frozen(response) => *response,
+            other => panic!("expected Frozen, got {other:?}"),
+        };
+        (
+            started.elapsed(),
+            response.payload.image.is_some(),
+            response.issues.len(),
+        )
+    }
+
+    /// Live evidence for spec §7's freeze budget: real `Freeze` round trips through the daemon,
+    /// including the fallback screenshot and excluding any body read (§3.0). Prints percentiles
+    /// and counts only — never what was on screen. Run with
+    /// `cargo test -p probe-cli -- --ignored --nocapture freeze_p95_evidence`.
+    #[test]
+    #[ignore = "live: captures the real screen; needs an interactive desktop"]
+    fn freeze_p95_evidence() {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let driver = current_driver();
+        let allow: Vec<String> = match driver.running_apps() {
+            Ok(apps) => apps.into_iter().map(|app| app.id).collect(),
+            Err(error) => {
+                println!("freeze evidence: no app list on this platform ({error})");
+                return;
+            }
+        };
+        let service = daemon_service(driver.clone(), allow.clone());
+        let token = "freeze-evidence";
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let daemon =
+            Arc::new(ProbeDaemon::new(service, DebounceRules::default()).with_freeze(token));
+        std::thread::spawn(move || daemon.run(listener));
+
+        let policy = CapturePolicySnapshot {
+            allow,
+            revision: driver.capture_policy_revision(),
+            respect_pause: true,
+        };
+        let mut samples = Vec::new();
+        let mut images = 0;
+        let mut issues = 0;
+        for n in 0..24 {
+            let (elapsed, has_image, note_count) = freeze_once(addr, token, &policy, n);
+            samples.push(elapsed);
+            images += usize::from(has_image);
+            issues += note_count;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        samples.sort();
+        let pick = |q: f64| {
+            let index = ((q * samples.len() as f64).ceil() as usize)
+                .saturating_sub(1)
+                .min(samples.len() - 1);
+            samples[index]
+        };
+        println!(
+            "freeze evidence: n={} p50={:.1} ms p95={:.1} ms max={:.1} ms; {images}/{} with an image, {issues} note(s)",
+            samples.len(),
+            pick(0.50).as_secs_f64() * 1_000.0,
+            pick(0.95).as_secs_f64() * 1_000.0,
+            samples.last().unwrap().as_secs_f64() * 1_000.0,
+            samples.len(),
+        );
     }
 
     #[test]
