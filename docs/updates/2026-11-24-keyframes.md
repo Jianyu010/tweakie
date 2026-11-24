@@ -8,8 +8,9 @@
   user reads, while a screen left behind keeps the moment they left it; keyframes unseen for
   30 minutes are dropped. A change that is only a flicker (a taskbar clock tick, a blinking caret;
   at most one cell in fifty of a 64×64 luma grid moved by more than six levels) updates the
-  display's newest keyframe in place instead of taking a slot, so near-copies cannot crowd out the
-  screens the user left. The grid is fine enough that a scrolled text or code page still reads as
+  matching keyframe of that display in place instead of taking a slot — every held screen is
+  compared, newest first, so scrolling back to an earlier view after a clock tick refreshes it
+  rather than storing it twice — and near-copies cannot crowd out the screens the user left. The grid is fine enough that a scrolled text or code page still reads as
   a different view; the JPEG decode it needs runs only when a change has already settled, and
   outside the recorder's buffer lock, with each keyframe's grid cached so a later comparison
   decodes none of the stored pictures. At most four are kept,

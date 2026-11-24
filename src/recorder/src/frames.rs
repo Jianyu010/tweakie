@@ -195,8 +195,7 @@ impl Frames {
         // The same picture again: the screen has been still for one interval, so it is the key
         // frame already held, confirmed on screen at this later moment. Refresh when it was last
         // seen (and keep the ring oldest first), so a screen the user keeps reading never ages
-        // out of a clip; a screen that changes and later returns is a new stable screen and is
-        // kept again.
+        // out of a clip; a screen that changed and returned is matched by similarity below.
         if let Some(index) = self
             .keyframes
             .iter()
@@ -209,17 +208,16 @@ impl Frames {
             return false;
         }
         let grid = grid.or_else(|| screen_grid(&frame.jpeg));
-        // The changed screen settled for one interval. Compare it with the display's newest
-        // keyframe: a view that only flickered (a taskbar clock, a blinking caret, a slow
-        // animation) is the same screen, so it updates that keyframe in place rather than taking
-        // a slot — otherwise four near-copies would crowd out the screens the user left. A
-        // genuinely different view (a scroll, a page change) takes its own slot, so the earlier
-        // screen survives (S4-2 scenario 2).
-        let flicker = self
-            .keyframes
-            .iter()
-            .rposition(|kept| kept.frame.display == display)
-            .filter(|&index| same_view(self.keyframes[index].grid.as_deref(), grid.as_deref()));
+        // The changed screen settled for one interval. Compare it with every keyframe the display
+        // holds, newest first: a view that only flickered (a taskbar clock, a blinking caret, a
+        // slow animation) is the screen it matches, so it updates that keyframe in place rather
+        // than taking a slot. The comparison must cover every held screen, not just the newest:
+        // the user can scroll back to a view they left, its clock since ticked, and it would
+        // otherwise be stored twice. A genuinely different view (a scroll to a new page) takes
+        // its own slot, so the earlier screen survives (S4-2 scenario 2).
+        let flicker = self.keyframes.iter().rposition(|kept| {
+            kept.frame.display == display && same_view(kept.grid.as_deref(), grid.as_deref())
+        });
         if let Some(index) = flicker {
             if let Some(mut kept) = self.keyframes.remove(index) {
                 self.keyframe_bytes = self
@@ -744,6 +742,49 @@ mod tests {
         assert_eq!(kept.len(), 2, "the page before the scroll survives");
         assert_eq!(kept[0].jpeg, page);
         assert_eq!(kept[1].jpeg, scrolled);
+    }
+
+    #[test]
+    fn returning_to_an_earlier_view_refreshes_its_keyframe_instead_of_duplicating_it() {
+        let mut f = frames();
+        let chart_picture = |ticked: bool| {
+            let mut chart = picture(320, 200, 200);
+            for y in 60..120 {
+                for x in 40..280 {
+                    chart.put_pixel(x, y, image::Luma([20]));
+                }
+            }
+            if ticked {
+                for (x, y) in (0..8).map(|i| (i, i)) {
+                    chart.put_pixel(x, y, image::Luma([0]));
+                }
+            }
+            chart
+        };
+        let chart = jpeg(&chart_picture(false));
+        assert!(!f.sample_keyframe(keyframe(t(0), 1, chart.clone()), None));
+        assert!(f.sample_keyframe(keyframe(t(1), 1, chart.clone()), None));
+
+        // The user scrolls to another page, which takes its own slot.
+        let page = jpeg(&picture(320, 200, 60));
+        assert!(!f.sample_keyframe(keyframe(t(2), 1, page.clone()), None));
+        assert!(f.sample_keyframe(keyframe(t(3), 1, page.clone()), None));
+        assert_eq!(f.since(SystemTime::UNIX_EPOCH).len(), 2);
+
+        // They scroll back to the chart; the taskbar clock ticked meanwhile, so the bytes differ
+        // from the chart's held keyframe. The view is still the chart, so it refreshes that
+        // slot; comparing only with the newest keyframe (the page) would store the chart twice.
+        let back = jpeg(&chart_picture(true));
+        assert!(!f.sample_keyframe(keyframe(t(4), 1, back.clone()), None));
+        assert!(
+            !f.sample_keyframe(keyframe(t(5), 1, back.clone()), None),
+            "a view the ring already holds does not take a second slot"
+        );
+        let kept = f.since(SystemTime::UNIX_EPOCH);
+        assert_eq!(kept.len(), 2, "no duplicate of the chart");
+        assert_eq!(kept[0].jpeg, page, "the intermediate page survives");
+        assert_eq!(kept[1].jpeg, back, "the chart's keyframe shows the tick");
+        assert_eq!(kept[1].at, t(5), "and it is the screen the user is on");
     }
 
     #[test]
