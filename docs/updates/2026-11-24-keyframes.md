@@ -7,10 +7,13 @@
   that confirmed it on screen, so a still screen stays current (and in a clip) however long the
   user reads, while a screen left behind keeps the moment they left it; keyframes unseen for
   30 minutes are dropped. A change that is only a flicker (a taskbar clock tick, a blinking caret;
-  at most a tenth of a coarse 32×32 luma grid moved) updates the display's newest keyframe in
-  place instead of taking a slot, so near-copies cannot crowd out the screens the user left; the
-  JPEG decode this needs runs only when a change has already settled. At most four are kept,
-  oldest dropped first, within a 1 MiB budget, and
+  at most one cell in fifty of a 64×64 luma grid moved by more than six levels) updates the
+  display's newest keyframe in place instead of taking a slot, so near-copies cannot crowd out the
+  screens the user left. The grid is fine enough that a scrolled text or code page still reads as
+  a different view; the JPEG decode it needs runs only when a change has already settled, and
+  outside the recorder's buffer lock, with each keyframe's grid cached so a later comparison
+  decodes none of the stored pictures. At most four are kept,
+  oldest dropped first, within a 1 MiB budget — re-checked after an in-place update too — and
   they carry no cursor crop. `FrameTier::Keyframe` is a new variant (additive: no protocol
   version change). The `Legacy` dense/sparse tracks and the event
   and text-ring behavior are unchanged; under `Text` a tail still carries no frames and no display

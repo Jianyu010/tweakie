@@ -19,7 +19,7 @@ use driver::{
 };
 
 use crate::events::EventTrack;
-use crate::frames::{FramePolicy, Frames};
+use crate::frames::{FramePolicy, Frames, screen_grid};
 use crate::pause;
 use crate::text_ring::{self, TextRing};
 
@@ -346,8 +346,15 @@ fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> 
 /// Stores a captured frame under the live policy: the dense track for `Legacy`, the stable
 /// keyframe ring for `Text`. `policy` is the one the frame was shaped by (`tier`, and whether a
 /// cursor crop was requested); a switch since then makes it the wrong kind for the live track,
-/// so it is dropped rather than mixed in. The caller has already checked [`may_buffer`].
-fn buffer_frame(b: &mut Buffer, frame: Frame, display: u64, policy: FramePolicy) {
+/// so it is dropped rather than mixed in. `grid` is the frame's coarse luma grid when the caller
+/// already decoded it (off the buffer lock). The caller has already checked [`may_buffer`].
+fn buffer_frame(
+    b: &mut Buffer,
+    frame: Frame,
+    display: u64,
+    policy: FramePolicy,
+    grid: Option<Vec<u8>>,
+) {
     if b.frame_policy != policy {
         return;
     }
@@ -365,7 +372,7 @@ fn buffer_frame(b: &mut Buffer, frame: Frame, display: u64, policy: FramePolicy)
             ..frame
         };
         // Only a screen that stayed still since the previous sample is kept.
-        b.frames.sample_keyframe(frame);
+        b.frames.sample_keyframe(frame, grid);
     }
     b.note("frames", None);
 }
@@ -1292,6 +1299,19 @@ fn run(
                         jpeg: shot.jpeg,
                         cursor_crop,
                     };
+                    // A settled screen change is the one comparison that reads pixels. Decode its
+                    // grid before taking the buffer lock, so a snapshot or tail never waits on a
+                    // JPEG decode.
+                    let grid = if frame_policy.records_frames() {
+                        None
+                    } else if lock(buffer)
+                        .frames
+                        .sample_settles(shot_display, &frame.jpeg)
+                    {
+                        screen_grid(&frame.jpeg)
+                    } else {
+                        None
+                    };
                     let mut b = lock(buffer);
                     // A frame taken while Tweakie is in front is its own panel (or what the panel
                     // covers). Never buffer it: a tail could otherwise ship it as the window the
@@ -1299,7 +1319,7 @@ fn run(
                     // the focus read cannot rule out, is dropped the same way when that changed
                     // during the capture.
                     if may_buffer(&b, capture_started, policy_revision) {
-                        buffer_frame(&mut b, frame, shot_display, frame_policy);
+                        buffer_frame(&mut b, frame, shot_display, frame_policy, grid);
                     }
                 }
                 Err(e) => {
@@ -1394,9 +1414,20 @@ fn run(
                                 // Other displays never carry a crop (ADR-0003).
                                 cursor_crop: None,
                             };
+                            // The same off-lock decode as the main display above.
+                            let grid = if frame_policy.records_frames() {
+                                None
+                            } else if lock(buffer)
+                                .frames
+                                .sample_settles(shot_display, &frame.jpeg)
+                            {
+                                screen_grid(&frame.jpeg)
+                            } else {
+                                None
+                            };
                             let mut b = lock(buffer);
                             if may_buffer(&b, capture_started, policy_revision) {
-                                buffer_frame(&mut b, frame, shot_display, frame_policy);
+                                buffer_frame(&mut b, frame, shot_display, frame_policy, grid);
                             }
                         }
                         Err(e) => {
@@ -1603,7 +1634,7 @@ mod tests {
         // The policy switched between shaping this frame and taking the lock: it carries the
         // old policy's tier and crop, so it is dropped rather than mixed into the new track.
         b.frame_policy = FramePolicy::Text;
-        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Legacy);
+        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Legacy, None);
         assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
 
         b.frame_policy = FramePolicy::Legacy;
@@ -1611,13 +1642,13 @@ mod tests {
             tier: FrameTier::Keyframe,
             ..dense.clone()
         };
-        buffer_frame(&mut b, keyframe, 1, FramePolicy::Text);
+        buffer_frame(&mut b, keyframe, 1, FramePolicy::Text, None);
         assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
 
         // Under the matching policy the frame lands, and a keyframe keeps no cursor crop.
         b.frame_policy = FramePolicy::Text;
-        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Text);
-        buffer_frame(&mut b, dense, 1, FramePolicy::Text);
+        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Text, None);
+        buffer_frame(&mut b, dense, 1, FramePolicy::Text, None);
         let shown = b.frames.since(SystemTime::UNIX_EPOCH);
         assert_eq!(shown.len(), 1, "two identical samples make one keyframe");
         assert_eq!(shown[0].tier, FrameTier::Keyframe);
