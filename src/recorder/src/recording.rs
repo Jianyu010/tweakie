@@ -1240,7 +1240,15 @@ fn run(
                         b.note("frames", None);
                     }
                 }
-                Err(e) => lock(buffer).note("frames", Some(driver_issue("frames", &e))),
+                Err(e) => {
+                    // A failure of a capture that began before a policy switch says nothing
+                    // about the new one (`may_buffer` would not have kept its frame either):
+                    // never let it re-add the issue the switch just dropped.
+                    let mut b = lock(buffer);
+                    if b.frame_policy.records_frames() {
+                        b.note("frames", Some(driver_issue("frames", &e)));
+                    }
+                }
             }
 
             // The policy can switch while this tick runs: the interval and crop above belong to
@@ -1261,6 +1269,11 @@ fn run(
                 && !hold_off
             {
                 for display in &displays {
+                    // The policy can flip while this loop runs: stop before the next capture
+                    // rather than take a screen the new policy no longer wants.
+                    if !lock(buffer).frame_policy.records_frames() {
+                        break;
+                    }
                     let tailed = tail_displays.iter().any(|(_, id, _)| *id == display.0);
                     if display.0 == main
                         || (!tailed
@@ -1316,7 +1329,12 @@ fn run(
                             }
                         }
                         Err(e) => {
-                            lock(buffer).note("frames", Some(driver_issue("frames", &e)));
+                            // As above: a capture the new policy no longer wants must not
+                            // re-add the issue the switch dropped.
+                            let mut b = lock(buffer);
+                            if b.frame_policy.records_frames() {
+                                b.note("frames", Some(driver_issue("frames", &e)));
+                            }
                         }
                     }
                 }
