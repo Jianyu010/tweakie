@@ -323,7 +323,7 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 
 ### 2.6 这些数字归用户：设置面
 
-正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 16 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。
+正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 16 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），这是本表唯一一次扩表，共 19 键。
 
 **可调（软请求）**：
 
@@ -345,8 +345,11 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 | token 桶 `max-tokens-per-hour` | 20000 | — | 滚动小时硬上限（典型流量见 §4.2：6 次 ×1.7k ≈ 10k） |
 | 发图阈值 `text-floor` | 200 | 0–600 | 正文低于此值带兜底图（§2.4.1②） |
 | 对话发图 `image-consent` | fallback | never / fallback / always | 费用与隐私 |
+| 停留提前一 `dwell-first-mins` | 20 | 5–120 | `Dwell` 第一档（S6-6 入表） |
+| 停留提前二 `dwell-second-mins` | 60 | 5–120，且 > 第一档 | `Dwell` 第二档（S6-6 入表） |
+| 离开回来 `idle-return-mins` | 20 | 5–120 | `IdleReturn` 的静默阈值（S6-6 入表） |
 
-`Dwell` / `SwitchBurst` / `IdleReturn` 的提前触发阈值（§4.1）在 S6-1 落地时定名入表；§11 已裁：`Dwell` 用 **20 / 60 分钟**两档。
+`Dwell` / `SwitchBurst` / `IdleReturn` 的提前触发阈值（§4.1）：`Dwell` 的 **20 / 60 分钟**两档与 `IdleReturn` 的 20 分钟静默已由 S6-6 定名入表；`SwitchBurst` 的 **8 次 / 5 分钟 / 2 目标**是检测器常数，不是设置。
 
 **不可调（不变量）**：
 
@@ -392,7 +395,9 @@ N=900、body=400、片段 2×250、history=6 → 每次 ≈1.66k（预算按 1.7
 ≈ 7k token/小时（4 次 × 1.7k）· 气泡 2–5 条/天
 ```
 
-放 `rules` 的 `[proactive]` 表：`validate()` 今天就有（`tables.rs:47`），但**热加载没有**——生产链路一律 `RuleSet::default()`，`from_toml` / `from_json`（`tables.rs:29,35`）只在测试里被调用（`tables.rs:371` 等、`ambient-rt/src/model_router.rs:515`，均在 `#[cfg(test)]` 内）。所以"用户改完设置立刻生效"这条要顺带补加载路径，否则设置窗口把值写进文件也不会被读。
+放 `rules` 的 `[proactive]` 表。**加载路径已补（S6-6 / #338）**：启动时读应用配置目录的 `rules.toml`（解析或校验失败时回退到默认值，并在设置里明确标注缺了哪张表，而不是静默放宽），设置页保存时先 `validate()` 再写回文件（临时文件 + rename）并立刻替换内存表的同一份数据，所以"改完设置立刻生效"成立；手改文件后由设置页的 Reload 走同一条校验与替换路径。文件里的其他表（`[apps]`、`[privacy]` 等）走同一条加载与保存路径。界面的数字（每次/每小时/占比）由 Rust 的 `preview_rules` 返回，错误按字段 key 高亮，不在 JS 里复制 §4.2 公式。总开关的权威是 `BubbleGate`：首次开启先问一次，拒绝后开关不能绕过；保存数值不会回答或绕过这个问句。
+
+`text-span-keep` / `text-span-chars` / `text-span-settle-secs` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，不另留一份默认值；保存或 Reload 时把新值直接推给运行中的 Recorder（关小正文上限会立刻截断已存正文；判读间隔变长时事件窗口按 `max(30 分钟, 1.5 × look-every-secs)` 跟着变长）。活动页另有 `remember_text`（`settings.json`，默认开）决定正文环是否记录；关闭时立即清空。`text-span-settle-secs` 在活动页与主动页各有一个入口，两处写同一个键；活动页的事件保留时长只读，由 Rust 返回派生值。
 
 ### 2.7 三条机制硬限制（2026-11-19 复核，会推翻本章的乐观假设）
 
@@ -781,7 +786,7 @@ loop {
 
 **只落小时桶**是有意的：30 天 = 720 行、几十 KB；磁盘上没有明细，也就没有可搜索的内容，隐私面最小。
 
-**设置**（`[usage]` 表，与 §2.6 并列，**6 键**）。字段类型已落地（`contracts/src/usage.rs:60` 的 `UsageRecord`、`src/media-manager/src/usage.rs:16` 的 `UsageStore`、`ambient-rt/src/ledger.rs:34` 的 `Ledger`，#299），与代码的差别只剩两点：`cached_tokens` 仍恒为 0（ADR-0009 自述"等 provider 上报"），以及这批键**不读 `rules` 表**——默认值在代码常量里，`[usage]` 表本身仍是**提议**。
+**设置**（`[usage]` 表，与 §2.6 并列，**6 键**）。字段类型已落地（`contracts/src/usage.rs:60` 的 `UsageRecord`、`src/media-manager/src/usage.rs:16` 的 `UsageStore`、`ambient-rt/src/ledger.rs:34` 的 `Ledger`，#299），与代码的差别只剩 `cached_tokens` 仍恒为 0（ADR-0009 自述"等 provider 上报"）。这批键已接到 `Ledger`（S6-6 / #338）：`retain-days` 与 `detail-keep` 保存后立即生效，`persist` 在启动时决定是否落盘（关闭后本次运行只在内存），`show-cost` 与两个价格只影响设置页把 token 换算成金额的显示。
 
 ```toml
 [usage]

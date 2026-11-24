@@ -49,18 +49,15 @@ impl RuleSet {
         toml::to_string(self).map_err(|e| RuleError::Parse(format!("toml: {e}")))
     }
 
-    /// Every violation found in the tables; an empty vec means the set is usable.
-    pub fn validate(&self) -> Vec<RuleError> {
-        let mut errors = Vec::new();
+    /// Every violation found in the tables, with the field each one names; an empty vec means
+    /// the set is usable. The Settings pages highlight the field by this key (§2.6).
+    pub fn violations(&self) -> Vec<RuleViolation> {
+        let mut v = Violations::default();
         if self.debounce.selection_stable_ms == 0 {
-            errors.push(RuleError::Invalid(
-                "debounce.selection-stable-ms must be > 0".into(),
-            ));
+            v.push("debounce.selection-stable-ms", "must be > 0");
         }
         if self.debounce.strong_trigger_cooldown_ms == 0 {
-            errors.push(RuleError::Invalid(
-                "debounce.strong-trigger-cooldown-ms must be > 0".into(),
-            ));
+            v.push("debounce.strong-trigger-cooldown-ms", "must be > 0");
         }
         for (name, value) in [
             (
@@ -81,27 +78,21 @@ impl RuleSet {
             ),
         ] {
             if value == 0 {
-                errors.push(RuleError::Invalid(format!("{name} must be > 0")));
+                v.push(name, "must be > 0");
             }
         }
         if self.budgets.oneshot_model_max_tokens == 0 {
-            errors.push(RuleError::Invalid(
-                "budgets.oneshot-model-max-tokens must be > 0".into(),
-            ));
+            v.push("budgets.oneshot-model-max-tokens", "must be > 0");
         }
         if self.budgets.session_token_budget == 0 {
-            errors.push(RuleError::Invalid(
-                "budgets.session-token-budget must be > 0".into(),
-            ));
+            v.push("budgets.session-token-budget", "must be > 0");
         }
-        errors.extend(validate_proactive(&self.proactive));
-        errors.extend(validate_apps(&self.apps));
-        errors.extend(validate_usage(&self.usage));
+        validate_proactive(&self.proactive, &mut v);
+        validate_apps(&self.apps, &mut v);
+        validate_usage(&self.usage, &mut v);
         for app in &self.privacy.denied_apps {
             if app.trim().is_empty() {
-                errors.push(RuleError::Invalid(
-                    "privacy.denied-apps must not contain empty entries".into(),
-                ));
+                v.push("privacy.denied-apps", "must not contain empty entries");
             }
         }
         if self
@@ -110,66 +101,100 @@ impl RuleSet {
             .iter()
             .any(|rule| rule.id.trim().is_empty())
         {
-            errors.push(RuleError::Invalid(
-                "activation.rules entries need a non-empty id".into(),
-            ));
+            v.push("activation.rules", "entries need a non-empty id");
         }
-        errors
+        v.0
+    }
+
+    /// Every violation found in the tables; an empty vec means the set is usable. Kept for the
+    /// file-loading path, which reports one error; new callers use [`Self::violations`].
+    pub fn validate(&self) -> Vec<RuleError> {
+        self.violations()
+            .into_iter()
+            .map(|violation| RuleError::Invalid(violation.to_string()))
+            .collect()
     }
 
     fn checked(self) -> Result<Self, RuleError> {
-        let errors = self.validate();
-        match errors.first() {
-            Some(first) if errors.len() == 1 => Err(first.clone()),
-            Some(_) => Err(RuleError::Invalid(
-                errors
+        let violations = self.violations();
+        match violations.len() {
+            0 => Ok(self),
+            1 => Err(RuleError::Invalid(violations[0].to_string())),
+            _ => Err(RuleError::Invalid(
+                violations
                     .iter()
-                    .map(|e| e.to_string())
+                    .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join("; "),
             )),
-            None => Ok(self),
         }
+    }
+}
+
+/// One rejected value: which field, and why. `key` is the dotted path of the field, so the
+/// Settings pages can highlight it instead of stacking every error at the top of the page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleViolation {
+    /// Dotted key path, e.g. `proactive.body-chars`; empty when no single field is at fault.
+    pub key: String,
+    pub message: String,
+}
+
+impl fmt::Display for RuleViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.key.is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{}: {}", self.key, self.message)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Violations(Vec<RuleViolation>);
+
+impl Violations {
+    fn push(&mut self, key: &str, message: impl Into<String>) {
+        self.0.push(RuleViolation {
+            key: key.into(),
+            message: message.into(),
+        });
     }
 }
 
 /// The `[apps]` list: a maintained set of measured failures, so a blank or duplicated entry is a
 /// data bug rather than a permissive default.
-fn validate_apps(apps: &AppRules) -> Vec<RuleError> {
-    let mut errors = Vec::new();
+fn validate_apps(apps: &AppRules, v: &mut Violations) {
     if apps.visual.len() > 256 {
-        errors.push(RuleError::Invalid(
-            "apps.visual must hold at most 256 entries".into(),
-        ));
+        v.push("apps.visual", "must hold at most 256 entries");
     }
     let mut seen = std::collections::HashSet::new();
     for entry in &apps.visual {
         let entry = entry.trim();
         if entry.is_empty() {
-            errors.push(RuleError::Invalid(
-                "apps.visual must not contain empty entries".into(),
-            ));
+            v.push("apps.visual", "must not contain empty entries");
         } else if entry.chars().count() > 128 {
-            errors.push(RuleError::Invalid(format!(
-                "apps.visual entry `{}…` is longer than 128 characters",
-                entry.chars().take(24).collect::<String>()
-            )));
+            v.push(
+                "apps.visual",
+                format!(
+                    "entry `{}…` is longer than 128 characters",
+                    entry.chars().take(24).collect::<String>()
+                ),
+            );
         } else if entry.chars().any(char::is_control) {
-            errors.push(RuleError::Invalid(format!(
-                "apps.visual entry `{entry}` contains a control character"
-            )));
+            v.push(
+                "apps.visual",
+                format!("entry `{entry}` contains a control character"),
+            );
         } else if !seen.insert(entry.to_lowercase()) {
-            errors.push(RuleError::Invalid(format!(
-                "apps.visual lists `{entry}` twice"
-            )));
+            v.push("apps.visual", format!("lists `{entry}` twice"));
         }
     }
-    errors
 }
 
 /// The `[proactive]` ranges and both §4.2 products: the interval's own rate and the cap.
-fn validate_proactive(p: &ProactiveRules) -> Vec<RuleError> {
-    let mut errors = Vec::new();
+fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
     for (name, value, min, max) in [
         ("proactive.look-every-secs", p.look_every_secs, 60, 3600),
         ("proactive.body-chars", p.body_chars as u64, 200, 2000),
@@ -219,25 +244,37 @@ fn validate_proactive(p: &ProactiveRules) -> Vec<RuleError> {
         ),
         ("proactive.dedup-topic-mins", p.dedup_topic_mins, 0, 60),
         ("proactive.text-floor", p.text_floor as u64, 0, 600),
+        ("proactive.dwell-first-mins", p.dwell_first_mins, 5, 120),
+        ("proactive.dwell-second-mins", p.dwell_second_mins, 5, 120),
+        ("proactive.idle-return-mins", p.idle_return_mins, 5, 120),
     ] {
         if !(min..=max).contains(&value) {
-            errors.push(RuleError::Invalid(format!(
-                "{name} must be in {min}..={max} (got {value})"
-            )));
+            v.push(name, format!("must be in {min}..={max} (got {value})"));
         }
+    }
+    // The second tier is "still here after a while longer"; the pair only makes sense ordered.
+    if p.dwell_second_mins <= p.dwell_first_mins {
+        v.push(
+            "proactive.dwell-second-mins",
+            format!(
+                "must be greater than dwell-first-mins ({})",
+                p.dwell_first_mins
+            ),
+        );
     }
 
     let per_call = p.estimated_tokens_per_call();
     if per_call == 0 {
-        return errors;
+        return;
     }
     // The settings view estimates from the interval (`looks_per_hour`); the cap is a second,
     // independent product. Either one can exceed the budget, so both are checked.
     if p.estimated_tokens_per_hour() > p.max_tokens_per_hour {
         if p.max_tokens_per_hour == 0 {
-            errors.push(RuleError::Invalid(
-                "proactive: looks exceed max-tokens-per-hour 0; set a budget above 0".into(),
-            ));
+            v.push(
+                "proactive.max-tokens-per-hour",
+                "looks exceed max-tokens-per-hour 0; set a budget above 0",
+            );
         } else {
             let fits = p.max_tokens_per_hour / per_call;
             let hint = if fits == 0 {
@@ -248,30 +285,34 @@ fn validate_proactive(p: &ProactiveRules) -> Vec<RuleError> {
                     3600u64.div_ceil(fits as u64)
                 )
             };
-            errors.push(RuleError::Invalid(format!(
-                "proactive: {} looks/h × ≈{per_call} tokens = ≈{}/h exceeds max-tokens-per-hour \
-                 {}; {hint}",
-                p.looks_per_hour(),
-                p.estimated_tokens_per_hour(),
-                p.max_tokens_per_hour
-            )));
+            v.push(
+                "proactive.max-tokens-per-hour",
+                format!(
+                    "{} looks/h × ≈{per_call} tokens = ≈{}/h exceeds max-tokens-per-hour \
+                     {}; {hint}",
+                    p.looks_per_hour(),
+                    p.estimated_tokens_per_hour(),
+                    p.max_tokens_per_hour
+                ),
+            );
         }
     }
     if p.capped_tokens_per_hour() > p.max_tokens_per_hour {
         let fit = p.max_tokens_per_hour / per_call;
-        errors.push(RuleError::Invalid(format!(
-            "proactive: max-calls-per-hour {} × ≈{per_call} tokens/look = ≈{}/h exceeds \
-             max-tokens-per-hour {}; lower max-calls-per-hour to ≤{fit}",
-            p.max_calls_per_hour,
-            p.capped_tokens_per_hour(),
-            p.max_tokens_per_hour
-        )));
+        v.push(
+            "proactive.max-calls-per-hour",
+            format!(
+                "max-calls-per-hour {} × ≈{per_call} tokens/look = ≈{}/h exceeds \
+                 max-tokens-per-hour {}; lower max-calls-per-hour to ≤{fit}",
+                p.max_calls_per_hour,
+                p.capped_tokens_per_hour(),
+                p.max_tokens_per_hour
+            ),
+        );
     }
-    errors
 }
 
-fn validate_usage(u: &UsageRules) -> Vec<RuleError> {
-    let mut errors = Vec::new();
+fn validate_usage(u: &UsageRules, v: &mut Violations) {
     for (name, price) in [
         ("usage.price-per-m-input", u.price_per_m_input),
         ("usage.price-per-m-output", u.price_per_m_output),
@@ -279,12 +320,26 @@ fn validate_usage(u: &UsageRules) -> Vec<RuleError> {
         if let Some(price) = price
             && (!price.is_finite() || price < 0.0)
         {
-            errors.push(RuleError::Invalid(format!(
-                "{name} must be a finite non-negative number (got {price})"
-            )));
+            v.push(
+                name,
+                format!("must be a finite non-negative number (got {price})"),
+            );
         }
     }
-    errors
+    // The page offers 0..=3650 days and 0..=2000 records; a hand-edited file gets the same
+    // bounds instead of applying whatever number it carries (F11).
+    if u.retain_days > 3_650 {
+        v.push(
+            "usage.retain-days",
+            format!("must be in 0..=3650 (got {})", u.retain_days),
+        );
+    }
+    if u.detail_keep > 2_000 {
+        v.push(
+            "usage.detail-keep",
+            format!("must be in 0..=2000 (got {})", u.detail_keep),
+        );
+    }
 }
 
 /// Why a rule file was rejected.
@@ -472,6 +527,12 @@ pub struct ProactiveRules {
     pub text_floor: usize,
     /// Whether an image may be sent, and when. Default fallback.
     pub image_consent: ImageConsent,
+    /// First dwell tier: a focus held this long brings a look forward. Default 20 min (5–120).
+    pub dwell_first_mins: u64,
+    /// Second dwell tier; must exceed the first. Default 60 min (5–120).
+    pub dwell_second_mins: u64,
+    /// Quiet time after which coming back brings a look. Default 20 min (5–120).
+    pub idle_return_mins: u64,
 }
 
 impl Default for ProactiveRules {
@@ -493,6 +554,9 @@ impl Default for ProactiveRules {
             max_tokens_per_hour: 20_000,
             text_floor: DEFAULT_TEXT_FLOOR,
             image_consent: ImageConsent::Fallback,
+            dwell_first_mins: 20,
+            dwell_second_mins: 60,
+            idle_return_mins: 20,
         }
     }
 }
@@ -532,6 +596,25 @@ impl ProactiveRules {
     pub fn capped_tokens_per_hour(&self) -> usize {
         self.max_calls_per_hour
             .saturating_mul(self.estimated_tokens_per_call())
+    }
+
+    /// The dwell tiers in seconds, as the judge schedule applies them.
+    pub fn dwell_tiers_secs(&self) -> [u64; 2] {
+        [
+            self.dwell_first_mins.saturating_mul(60),
+            self.dwell_second_mins.saturating_mul(60),
+        ]
+    }
+
+    /// Quiet seconds after which a return counts as an idle return.
+    pub fn idle_return_secs(&self) -> u64 {
+        self.idle_return_mins.saturating_mul(60)
+    }
+
+    /// The event ring's retention, derived rather than set (§5.1): at least 30 minutes, else
+    /// 1.5 × the interval, so one look can always read the whole stretch behind it.
+    pub fn event_window_secs(&self) -> u64 {
+        1_800.max(self.look_every_secs.saturating_mul(3).div_ceil(2))
     }
 }
 
@@ -719,6 +802,16 @@ mod tests {
         assert_eq!(p.max_tokens_per_hour, 20_000);
         assert_eq!(p.text_floor, 200);
         assert_eq!(p.image_consent, ImageConsent::Fallback);
+        assert_eq!(p.dwell_first_mins, 20);
+        assert_eq!(p.dwell_second_mins, 60);
+        assert_eq!(p.idle_return_mins, 20);
+        assert_eq!(p.dwell_tiers_secs(), [1_200, 3_600]);
+        assert_eq!(p.event_window_secs(), 1_800, "30 min is the floor");
+        let long = ProactiveRules {
+            look_every_secs: 3_600,
+            ..ProactiveRules::default()
+        };
+        assert_eq!(long.event_window_secs(), 5_400, "1.5 × the interval");
         // §4.2: fixed 150+40+250+60+60 + body 400 + spans 500 + history 198.
         assert_eq!(p.estimated_tokens_per_call(), 1_658);
         assert_eq!(p.looks_per_hour(), 4);
@@ -769,6 +862,57 @@ mod tests {
                 "{key}={value} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn violations_name_the_field_that_is_wrong() {
+        let mut set = RuleSet::default();
+        set.proactive.body_chars = 199;
+        set.usage.price_per_m_input = Some(-1.0);
+        let violations = set.violations();
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert_eq!(violations[0].key, "proactive.body-chars");
+        assert!(violations[0].message.contains("200..=2000"));
+        assert_eq!(violations[1].key, "usage.price-per-m-input");
+        assert_eq!(
+            set.validate()[0].to_string(),
+            "invalid rules: proactive.body-chars: must be in 200..=2000 (got 199)"
+        );
+        assert!(RuleSet::default().violations().is_empty());
+    }
+
+    #[test]
+    fn the_usage_windows_have_bounds_too() {
+        let mut set = RuleSet::default();
+        set.usage.retain_days = 3_651;
+        set.usage.detail_keep = 2_001;
+        let violations = set.violations();
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert_eq!(violations[0].key, "usage.retain-days");
+        assert_eq!(violations[1].key, "usage.detail-keep");
+        assert!(RuleSet::default().violations().is_empty());
+    }
+
+    #[test]
+    fn the_dwell_tiers_must_be_ordered_and_in_range() {
+        let err =
+            RuleSet::from_toml("[proactive]\ndwell-first-mins = 60\ndwell-second-mins = 20\n")
+                .unwrap_err();
+        assert!(
+            matches!(err, RuleError::Invalid(ref e) if e.contains("dwell-second-mins")),
+            "{err}"
+        );
+        let err = RuleSet::from_toml("[proactive]\nidle-return-mins = 4\n").unwrap_err();
+        assert!(
+            matches!(err, RuleError::Invalid(ref e) if e.contains("idle-return-mins: must be in 5..=120")),
+            "{err}"
+        );
+        let set = RuleSet::from_toml(
+            "[proactive]\ndwell-first-mins = 10\ndwell-second-mins = 90\nidle-return-mins = 30\n",
+        )
+        .unwrap();
+        assert_eq!(set.proactive.dwell_tiers_secs(), [600, 5_400]);
+        assert_eq!(set.proactive.idle_return_secs(), 1_800);
     }
 
     #[test]

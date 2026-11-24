@@ -18,10 +18,6 @@ use contracts::TextSpan;
 /// capacity, like `MAX_EVENTS` for the event track.
 pub(crate) const MAX_SPANS: usize = 200;
 
-/// Per-span body cap (spec §2.2 `text-span-chars`). The Probe slices before recording, so this
-/// is a guard against a caller that forgot, not the slicing policy.
-pub(crate) const MAX_SPAN_CHARS: usize = 400;
-
 /// The newest spans, oldest first, at most `keep` of them: what an attention clip carries
 /// (`text-span-keep`, spec §2.2).
 pub(crate) fn recent(spans: &VecDeque<TextSpan>, keep: usize) -> Vec<TextSpan> {
@@ -40,6 +36,16 @@ impl TextRing {
         Self {
             spans: VecDeque::new(),
             max_chars,
+        }
+    }
+
+    /// Re-caps stored bodies (`text-span-chars` changed in Settings). Shrinking truncates the
+    /// bodies already held, so the next snapshot honours the new promise.
+    pub(crate) fn set_max_chars(&mut self, max_chars: usize) {
+        self.max_chars = max_chars;
+        let max = self.max_chars;
+        for span in &mut self.spans {
+            span.text = truncate_chars(std::mem::take(&mut span.text), max);
         }
     }
 
@@ -125,7 +131,7 @@ mod tests {
 
     #[test]
     fn a_recorded_span_is_in_the_ring() {
-        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        let mut ring = TextRing::new(400);
         assert!(ring.record(span("example.com", "first", 1)));
         assert_eq!(ring.len(), 1);
         assert_eq!(ring.spans()[0].text, "first");
@@ -133,7 +139,7 @@ mod tests {
 
     #[test]
     fn the_same_target_and_body_refreshes_instead_of_duplicating() {
-        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        let mut ring = TextRing::new(400);
         ring.record(span("example.com", "same", 7));
         let mut again = span("example.com", "same", 7);
         again.at = at(9);
@@ -144,7 +150,7 @@ mod tests {
 
     #[test]
     fn a_page_the_user_came_back_to_becomes_the_newest_entry() {
-        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        let mut ring = TextRing::new(400);
         ring.record(span("a.example", "page a", 1));
         ring.record(span("b.example", "page b", 2));
         // The body is unchanged, so this is one entry — but its position is now the newest.
@@ -160,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_changed_body_on_the_same_target_is_a_new_entry() {
-        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        let mut ring = TextRing::new(400);
         ring.record(span("example.com", "before", 1));
         assert!(ring.record(span("example.com", "after", 2)));
         assert_eq!(ring.len(), 2);
@@ -168,7 +174,7 @@ mod tests {
 
     #[test]
     fn the_ring_drops_the_oldest_span_at_its_capacity() {
-        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        let mut ring = TextRing::new(400);
         for index in 0..=MAX_SPANS {
             ring.record(span("example.com", &format!("page {index}"), index as u64));
         }
@@ -195,7 +201,7 @@ mod tests {
 
     #[test]
     fn recent_returns_the_newest_spans_oldest_first() {
-        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        let mut ring = TextRing::new(400);
         for index in 0..5 {
             ring.record(span("example.com", &format!("page {index}"), index as u64));
         }
@@ -209,7 +215,7 @@ mod tests {
 
     #[test]
     fn clear_empties_the_ring() {
-        let mut ring = TextRing::new(MAX_SPAN_CHARS);
+        let mut ring = TextRing::new(400);
         ring.record(span("example.com", "first", 1));
         ring.clear();
         assert_eq!(ring.len(), 0);

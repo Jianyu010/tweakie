@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use contracts::{Issue, UsageBucket, UsageMode, UsageOutcome, UsageRecord};
 use media_manager::api::UsageStore;
+use serde::Serialize;
 
 /// How many per-call records stay in memory. The design's proposed `detail-keep` default.
 pub const DEFAULT_DETAIL_KEEP: usize = 200;
@@ -40,6 +41,40 @@ pub struct HourTotals {
     pub tokens: u64,
 }
 
+/// One period's counts for one mode, summed from the hourly buckets. The Settings usage view
+/// reads it; only counts, never content (spec §7.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub images: u64,
+    pub spoke: u64,
+    pub silent: u64,
+    pub errors: u64,
+    pub over_budget: u64,
+}
+
+impl UsageTotals {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    fn add_bucket(&mut self, bucket: &UsageBucket) {
+        self.calls = self.calls.saturating_add(bucket.calls);
+        self.input_tokens = self.input_tokens.saturating_add(bucket.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(bucket.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(bucket.cached_tokens);
+        self.images = self.images.saturating_add(bucket.images);
+        self.spoke = self.spoke.saturating_add(bucket.spoke);
+        self.silent = self.silent.saturating_add(bucket.silent);
+        self.errors = self.errors.saturating_add(bucket.errors);
+        self.over_budget = self.over_budget.saturating_add(bucket.over_budget);
+    }
+}
+
 /// Usage accounting for model calls. Construct it with [`Ledger::open`] for a persisted
 /// ledger or [`Ledger::memory`] for tests and runs that must not touch disk.
 #[derive(Debug)]
@@ -50,6 +85,9 @@ pub struct Ledger {
     recent: VecDeque<UsageRecord>,
     detail_keep: usize,
     retain_hours: u64,
+    /// `[usage] retain-days = 0`: keep only the current UTC day's hours rather than a sliding
+    /// hour window.
+    today_only: bool,
     /// The hour last pruned, so the once-per-hour check is not repeated on every call with a
     /// DELETE that would remove nothing.
     last_prune_hour: Option<u64>,
@@ -61,6 +99,22 @@ impl Ledger {
     /// reading reported. A store this run cannot read leaves an empty memory ledger and an
     /// `Issue`, never a hard failure.
     pub fn open(path: impl Into<PathBuf>) -> (Self, Vec<Issue>) {
+        Self::open_pruned(path, DEFAULT_RETAIN_HOURS, false)
+    }
+
+    /// Opens the ledger with the configured `[usage] retain-days` applied *before* the first
+    /// prune. A window longer than the default must not lose buckets the setting promises to
+    /// keep: opening with the default and setting the longer window afterwards would already
+    /// have deleted them (F2).
+    pub fn open_with_retention(path: impl Into<PathBuf>, retain_days: u64) -> (Self, Vec<Issue>) {
+        Self::open_pruned(path, retain_days.saturating_mul(24), retain_days == 0)
+    }
+
+    fn open_pruned(
+        path: impl Into<PathBuf>,
+        retain_hours: u64,
+        today_only: bool,
+    ) -> (Self, Vec<Issue>) {
         let (store, mut issues) = UsageStore::open_with_issues(path);
         let (buckets, load_issues) = store.load();
         issues.extend(load_issues);
@@ -71,7 +125,8 @@ impl Ledger {
                 .collect(),
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
-            retain_hours: DEFAULT_RETAIN_HOURS,
+            retain_hours,
+            today_only,
             last_prune_hour: None,
             issues: Vec::new(),
             store: Some(store),
@@ -93,6 +148,7 @@ impl Ledger {
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
             retain_hours: DEFAULT_RETAIN_HOURS,
+            today_only: false,
             last_prune_hour: None,
             issues: Vec::new(),
         }
@@ -163,6 +219,20 @@ impl Ledger {
                 hour,
                 mode,
                 ..UsageBucket::default()
+            })
+    }
+
+    /// Sums one mode's buckets whose hour starts in `[from_hour, to_hour)`. The caller picks
+    /// the boundaries (today, this week); the ledger only stores UTC hour starts.
+    pub fn totals(&self, from_hour: u64, to_hour: u64, mode: UsageMode) -> UsageTotals {
+        self.buckets
+            .iter()
+            .filter(|((hour, bucket_mode), _)| {
+                *bucket_mode == mode && (*hour >= from_hour) && (*hour < to_hour)
+            })
+            .fold(UsageTotals::default(), |mut totals, (_, bucket)| {
+                totals.add_bucket(bucket);
+                totals
             })
     }
 
@@ -256,20 +326,35 @@ impl Ledger {
             return Vec::new();
         }
         self.last_prune_hour = Some(hour);
-        // `hour` is in seconds, so the retention window must be converted from hours too.
-        let cutoff = hour.saturating_sub(self.retain_hours.saturating_mul(SECONDS_PER_HOUR));
+        // `hour` is in seconds, so the retention window must be converted from hours too. A
+        // retention of 0 days means "today", i.e. from the start of the current UTC day.
+        let cutoff = if self.today_only {
+            hour.saturating_sub(hour % (24 * SECONDS_PER_HOUR))
+        } else {
+            hour.saturating_sub(self.retain_hours.saturating_mul(SECONDS_PER_HOUR))
+        };
         if cutoff == 0 {
             return Vec::new();
         }
         self.prune_before(cutoff)
     }
 
-    #[cfg(test)]
-    fn set_detail_keep(&mut self, keep: usize) {
+    /// The `[usage] detail-keep` setting: how many per-call records stay in memory. Shrinking
+    /// it takes effect at once, oldest records first.
+    pub fn set_detail_keep(&mut self, keep: usize) {
         self.detail_keep = keep;
         while self.recent.len() > self.detail_keep {
             self.recent.pop_front();
         }
+    }
+
+    /// The `[usage] retain-days` setting: how long hourly buckets are kept. A shorter window
+    /// prunes at once; 0 keeps only the current UTC day's hours.
+    pub fn set_retain_days(&mut self, days: u64) {
+        self.retain_hours = days.saturating_mul(24);
+        self.today_only = days == 0;
+        self.last_prune_hour = None;
+        let _ = self.prune_to(SystemTime::now());
     }
 }
 
@@ -618,6 +703,86 @@ mod tests {
             "an hour older than the window is pruned"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn opening_with_a_longer_retention_keeps_older_buckets() {
+        let hour = current_hour();
+        let forty_days = 40 * 24 * SECONDS_PER_HOUR;
+        let path = unique_temp_dir("ledger-retention-open").join("usage.sqlite3");
+        {
+            let mut store = UsageStore::open(&path);
+            store.add(&UsageBucket {
+                hour: hour - forty_days,
+                mode: UsageMode::Dialogue,
+                calls: 1,
+                ..UsageBucket::default()
+            });
+        }
+
+        // The configured retention applies before the opening prune: a 60-day window keeps an
+        // hour that the 30-day default would have deleted for good (F2).
+        let (ledger, issues) = Ledger::open_with_retention(&path, 60);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            ledger.bucket(hour - forty_days, UsageMode::Dialogue).calls,
+            1,
+            "an hour inside the configured window survives a restart"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn totals_sum_one_mode_within_the_given_hours() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(hour + 1, UsageMode::Dialogue, 100, 10));
+        ledger.charge(record(hour + 3_601, UsageMode::Dialogue, 20, 2));
+        ledger.charge(record(hour + 3_602, UsageMode::Proactive, 50, 5));
+        ledger.charge(UsageRecord {
+            at: at(hour + 3_603),
+            mode: UsageMode::Proactive,
+            outcome: UsageOutcome::Silent,
+            ..UsageRecord::default()
+        });
+
+        let day = ledger.totals(hour, hour + 24 * SECONDS_PER_HOUR, UsageMode::Dialogue);
+        assert_eq!(day.calls, 2);
+        assert_eq!(day.total_tokens(), 132);
+        assert_eq!(day.spoke, 2);
+
+        let proactive = ledger.totals(hour, hour + 24 * SECONDS_PER_HOUR, UsageMode::Proactive);
+        assert_eq!(proactive.calls, 2);
+        assert_eq!(proactive.spoke, 1);
+        assert_eq!(proactive.silent, 1);
+
+        // The range is half-open, so a window starting at the second hour drops the first one.
+        let later = ledger.totals(hour + 3_600, hour + 7_200, UsageMode::Dialogue);
+        assert_eq!(later.calls, 1);
+        assert_eq!(later.input_tokens, 20);
+    }
+
+    #[test]
+    fn zero_retain_days_keeps_only_todays_hours() {
+        let now = SystemTime::now();
+        let hour = hour_start(now);
+        let day_start = hour - hour % (24 * SECONDS_PER_HOUR);
+        let yesterday = day_start - SECONDS_PER_HOUR;
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(yesterday + 1, UsageMode::Dialogue, 1, 1));
+        ledger.charge(record(day_start + 1, UsageMode::Dialogue, 2, 2));
+
+        ledger.set_retain_days(0);
+        assert_eq!(
+            ledger.bucket(yesterday, UsageMode::Dialogue).calls,
+            0,
+            "an hour from the previous UTC day is gone"
+        );
+        assert_eq!(
+            ledger.bucket(day_start, UsageMode::Dialogue).calls,
+            1,
+            "today's hours stay"
+        );
     }
 
     #[test]

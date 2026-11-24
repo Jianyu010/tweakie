@@ -24,9 +24,6 @@ use rules::ProactiveRules;
 /// real ceiling is `max-calls-per-hour`, checked over a rolling hour below.
 pub const MIN_LOOK_GAP: Duration = Duration::from_secs(600);
 
-/// A look that has been at the same window for this long is worth one early look (§4.1).
-const DWELL_TIER_SECS: [u64; 2] = [20 * 60, 60 * 60];
-
 /// A burst is this many focus switches (§4.1).
 const SWITCH_BURST_SWITCHES: usize = 8;
 /// ...within this window...
@@ -43,8 +40,10 @@ pub struct LookSignals<'a> {
     pub body_hash: Option<u64>,
     /// When the current target took focus, for the dwell trigger.
     pub focus_since: Option<SystemTime>,
-    /// The user was away for at least 20 minutes and came back to the same place (§4.1).
-    pub idle_return: bool,
+    /// When the caller last saw any activity — the newest event, or the ask. `None` when
+    /// nothing happened this session. The schedule compares it with `idle-return-mins`, so the
+    /// threshold lives in the rules rather than in every caller (§2.6).
+    pub last_activity_at: Option<SystemTime>,
 }
 
 /// Why a look is due.
@@ -90,6 +89,10 @@ pub struct JudgeSchedule {
     look_every: Duration,
     min_gap: Duration,
     max_calls_per_hour: usize,
+    /// The `[proactive]` dwell tiers in seconds, ascending.
+    dwell_tiers: [u64; 2],
+    /// `idle-return-mins`: quiet time after which coming back brings a look.
+    idle_return: Duration,
     /// The interval's start. `None` until the first check; the first check only starts the clock.
     since: Option<SystemTime>,
     last_look: Option<SystemTime>,
@@ -100,6 +103,9 @@ pub struct JudgeSchedule {
     /// A return seen while a cost gate was closed. It stays latched so the next look that may
     /// run reports it; unlike events there is no ring to carry it.
     pending_idle: bool,
+    /// The newest activity time seen so far, so a return is an edge (activity after a quiet
+    /// stretch), not a level that would spend a look every gap while the user stays away.
+    last_activity: Option<SystemTime>,
     /// Sends inside the trailing hour, for the `max-calls-per-hour` gate.
     calls: VecDeque<SystemTime>,
 }
@@ -122,11 +128,14 @@ impl JudgeSchedule {
             look_every: Duration::from_secs(rules.look_every_secs),
             min_gap,
             max_calls_per_hour: max_calls,
+            dwell_tiers: rules.dwell_tiers_secs(),
+            idle_return: Duration::from_secs(rules.idle_return_secs()),
             since: None,
             last_look: None,
             last_body_hash: None,
             last_dwell: None,
             pending_idle: false,
+            last_activity: None,
             calls: VecDeque::new(),
         }
     }
@@ -143,7 +152,8 @@ impl JudgeSchedule {
             self.last_body_hash = signals.body_hash;
             self.last_dwell = signals
                 .focus_since
-                .map(|focus| (focus, dwell_tier(now, focus)));
+                .map(|focus| (focus, self.dwell_tier(now, focus)));
+            self.last_activity = signals.last_activity_at;
             return None;
         };
         self.prune_calls(now);
@@ -157,7 +167,19 @@ impl JudgeSchedule {
         // A return inside a cost gap must survive it; the next look reports the interval that
         // contains it. Events wait in the ring, the body hash in the baseline; this fact has
         // nowhere else to live.
-        self.pending_idle |= signals.idle_return;
+        // A return is an edge: activity resumed after at least `idle-return-mins` of quiet. A
+        // level ("have been quiet this long") would spend a look at every gap while the user
+        // stays away; `last_activity` only moves when the caller saw something new.
+        let returned = match (self.last_activity, signals.last_activity_at) {
+            (Some(seen), Some(current)) if current > seen => {
+                current.duration_since(seen).unwrap_or_default() >= self.idle_return
+            }
+            _ => false,
+        };
+        if signals.last_activity_at > self.last_activity {
+            self.last_activity = signals.last_activity_at;
+        }
+        self.pending_idle |= returned;
 
         // The cost gates: spacing and the rolling-hour cap. Neither is a judgment.
         if self
@@ -196,7 +218,7 @@ impl JudgeSchedule {
         let body_changed =
             matches!((self.last_body_hash, signals.body_hash), (Some(a), Some(b)) if a != b);
         let interval_due = now.duration_since(since).unwrap_or_default() >= self.look_every;
-        let dwell = signals.focus_since.map(|focus| dwell_tier(now, focus));
+        let dwell = signals.focus_since.map(|focus| self.dwell_tier(now, focus));
         let dwell_crossed = match (signals.focus_since, dwell) {
             (Some(focus), Some(tier)) if tier > 0 => match self.last_dwell {
                 Some((seen_focus, seen)) => seen_focus != focus || tier > seen,
@@ -258,13 +280,18 @@ impl JudgeSchedule {
     }
 }
 
-/// The dwell tier a focus has reached: 0, 20 or 60 minutes.
-fn dwell_tier(now: SystemTime, focus_since: SystemTime) -> u64 {
-    let secs = now
-        .duration_since(focus_since)
-        .unwrap_or_default()
-        .as_secs();
-    DWELL_TIER_SECS.iter().filter(|tier| secs >= **tier).count() as u64
+impl JudgeSchedule {
+    /// How many configured dwell tiers a focus has reached (0, 1 or 2).
+    fn dwell_tier(&self, now: SystemTime, focus_since: SystemTime) -> u64 {
+        let secs = now
+            .duration_since(focus_since)
+            .unwrap_or_default()
+            .as_secs();
+        self.dwell_tiers
+            .iter()
+            .filter(|tier| secs >= **tier)
+            .count() as u64
+    }
 }
 
 /// ≥8 focus switches in five minutes between at most two targets (§4.1). The same shape as
@@ -353,7 +380,7 @@ mod tests {
                     events: &pending,
                     body_hash: Some(7),
                     focus_since: Some(at(minute * 60)),
-                    idle_return: false,
+                    last_activity_at: None,
                 },
             ) {
                 assert!(
@@ -711,6 +738,65 @@ mod tests {
     }
 
     #[test]
+    fn the_dwell_tiers_come_from_the_rules() {
+        let mut rules = rules(3_600, 6);
+        rules.dwell_first_mins = 5;
+        rules.dwell_second_mins = 10;
+        let mut schedule = JudgeSchedule::new(&rules);
+        let scroll = |at_secs: u64| {
+            let mut event = focus_at(at_secs, "Safari", "Paper");
+            event.kind = AttentionEventKind::Scroll { display: 1 };
+            event
+        };
+        schedule.due(
+            at(0),
+            LookSignals {
+                body_hash: Some(7),
+                focus_since: Some(at(0)),
+                ..Default::default()
+            },
+        );
+        let first = schedule
+            .due(
+                at(300),
+                LookSignals {
+                    events: std::slice::from_ref(&scroll(290)),
+                    body_hash: Some(7),
+                    focus_since: Some(at(0)),
+                    ..Default::default()
+                },
+            )
+            .expect("the configured five-minute tier");
+        assert_eq!(first.reason, LookReason::Dwell);
+        assert!(
+            schedule
+                .due(
+                    at(660),
+                    LookSignals {
+                        events: std::slice::from_ref(&scroll(650)),
+                        body_hash: Some(7),
+                        focus_since: Some(at(0)),
+                        ..Default::default()
+                    }
+                )
+                .is_none(),
+            "the second tier waits for the spacing gate"
+        );
+        let second = schedule
+            .due(
+                at(910),
+                LookSignals {
+                    events: std::slice::from_ref(&scroll(900)),
+                    body_hash: Some(7),
+                    focus_since: Some(at(0)),
+                    ..Default::default()
+                },
+            )
+            .expect("the configured ten-minute tier");
+        assert_eq!(second.reason, LookReason::Dwell);
+    }
+
+    #[test]
     fn a_digest_covers_events_after_the_previous_look_and_up_to_now() {
         let mut schedule = JudgeSchedule::new(&rules(900, 6));
         assert!(
@@ -864,6 +950,7 @@ mod tests {
                     at(0),
                     LookSignals {
                         body_hash: Some(7),
+                        last_activity_at: Some(at(0)),
                         ..Default::default()
                     }
                 )
@@ -871,14 +958,70 @@ mod tests {
         );
         let digest = schedule
             .due(
-                at(60),
+                at(1_260),
                 LookSignals {
                     body_hash: Some(7),
-                    idle_return: true,
+                    // Nothing for the default `idle-return-mins` (20), then the user is back.
+                    last_activity_at: Some(at(1_260)),
                     ..Default::default()
                 },
             )
             .expect("coming back is the moment to speak");
+        assert_eq!(digest.reason, LookReason::IdleReturn);
+    }
+
+    #[test]
+    fn staying_away_is_not_a_return_at_every_check() {
+        let mut schedule = JudgeSchedule::new(&rules(3_600, 6));
+        schedule.due(
+            at(0),
+            LookSignals {
+                body_hash: Some(7),
+                last_activity_at: Some(at(0)),
+                ..Default::default()
+            },
+        );
+        // The same activity time across checks means the user has not come back.
+        for now in [1_260u64, 2_000, 2_600] {
+            assert!(
+                schedule
+                    .due(
+                        at(now),
+                        LookSignals {
+                            body_hash: Some(7),
+                            last_activity_at: Some(at(0)),
+                            ..Default::default()
+                        }
+                    )
+                    .is_none(),
+                "idle at {now} is not a return"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shorter_idle_threshold_brings_the_return_sooner() {
+        let mut rules = rules(3_600, 6);
+        rules.idle_return_mins = 10;
+        let mut schedule = JudgeSchedule::new(&rules);
+        schedule.due(
+            at(0),
+            LookSignals {
+                body_hash: Some(7),
+                last_activity_at: Some(at(0)),
+                ..Default::default()
+            },
+        );
+        let digest = schedule
+            .due(
+                at(660),
+                LookSignals {
+                    body_hash: Some(7),
+                    last_activity_at: Some(at(630)),
+                    ..Default::default()
+                },
+            )
+            .expect("ten quiet minutes are enough");
         assert_eq!(digest.reason, LookReason::IdleReturn);
     }
 
@@ -922,13 +1065,16 @@ mod tests {
 
     #[test]
     fn an_idle_return_inside_a_cost_gap_is_carried_by_the_next_look() {
-        let mut schedule = JudgeSchedule::new(&rules(3_600, 6));
+        let mut rules = rules(3_600, 6);
+        rules.idle_return_mins = 5;
+        let mut schedule = JudgeSchedule::new(&rules);
         assert!(
             schedule
                 .due(
                     at(0),
                     LookSignals {
                         body_hash: Some(7),
+                        last_activity_at: Some(at(0)),
                         ..Default::default()
                     }
                 )
@@ -940,6 +1086,7 @@ mod tests {
                     at(60),
                     LookSignals {
                         body_hash: Some(8),
+                        last_activity_at: Some(at(0)),
                         ..Default::default()
                     }
                 )
@@ -952,7 +1099,8 @@ mod tests {
                     at(300),
                     LookSignals {
                         body_hash: Some(8),
-                        idle_return: true,
+                        // Five quiet minutes, then the user is back at 300 ...
+                        last_activity_at: Some(at(300)),
                         ..Default::default()
                     }
                 )

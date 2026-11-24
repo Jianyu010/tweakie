@@ -403,7 +403,7 @@ v2 稿从"S5-3 加闸（默认 Legacy）"直接跳到"S5-5 删码"，中间**没
 | S6-3 | prompt + `Verdict` schema + 一次调用封装 | 新 `src/inference/src/judge.rs` | 3 |
 | S6-4 | 滚动预算裁决（≤6 次/h、20k 桶，超则沉默） | 复用已落地的 `ambient-rt/src/ledger.rs`（#299） | 2 |
 | S6-5 | 输出 / 门 / 降温（忽略率 >50% 降温 ×2 上限 8×、同话题 10 min、默认关） | `ambient-rt/src/session.rs`、`lanes.rs` | 3 |
-| S6-6 | 设置界面：用量 + 主动开关 + **热加载** | `ui/ui/settings.html/js`、`ui/src/settings.rs`、rules 加载路径 | 4 |
+| S6-6 | 设置界面：全量可调键 + **热加载** + 清除确认（第 1+2 片 #338 / PR #366，第 3 片 #367） | `ui/ui/settings.html/js`、`ui/src/settings.rs`、rules 加载路径 | 6 |
 
 ### S6-1 签名就是 D3 裁决
 
@@ -443,7 +443,9 @@ spec §12 写着"区间摘要覆盖率 13%"。为什么低：现有 `probe/src/a
 
 ### S6-6 设置面
 
-§2.6 的 16 键 + §7.1 的 6 键在 S1-3 已经落地，本步只做界面 + 清除按钮。**清除按钮要真的清 `UsageBucket`**，不是只清 UI 缓存——否则"我清过了"是假的。**热加载也要在这一步补**：生产链路今天一律 `RuleSet::default()`，`from_toml` 只在测试里被调（`tables.rs:371`、`model_router.rs:515`，均在 `#[cfg(test)]`）——不补加载路径，设置窗口把值写进文件也不会被读（spec §2.6）。
+§2.6 的 19 键（16 + 2026-11-24 修订新增的 3 个提前触发键）与 §7.1 的 6 键在 S1-3 已经落地，本步只做界面 + 清除按钮。**清除按钮要真的清 `UsageBucket`**，不是只清 UI 缓存——否则"我清过了"是假的。**热加载也要在这一步补**：生产链路今天一律 `RuleSet::default()`，`from_toml` 只在测试里被调（`tables.rs:371`、`model_router.rs:515`，均在 `#[cfg(test)]`）——不补加载路径，设置窗口把值写进文件也不会被读（spec §2.6）。
+
+2026-11-24 修订后拆三片（避免一个巨 diff）：第 1+2 片 = Rust 底座 + Proactive/Activity/Usage 页（#338，PR #366）；第 3 片 = 清除确认、Advanced 页、行级默认与 Reset、打开设置时的 mtime 检查、a11y（#367）。`text-span-*` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，保存/Reload 时直接推给运行中的 Recorder。`remember_text` 在 `settings.json`（默认开），活动页另有 `text-span-settle-secs` 的第二入口与只读事件保留。`judge_schedule` 的宿主循环随 #339 接入，本步只把开关交给 `BubbleGate` 并落盘。
 
 ---
 
@@ -584,7 +586,7 @@ S0–S6 共 **29 步 → 30 个 PR**（S3-5 拆成装配与 UI 两个）；加�
 | S6-3 | `feat(inference): a judged one-shot call that returns a Verdict` | S6-2、S1-1 | 3 |
 | S6-4 | `feat(ambient): cap the judge's hourly spend in the ledger` | S6-3 | 2 |
 | S6-5 | `feat(ambient): silence rules for the proactive bubble` | S6-3 | 3 |
-| S6-6 | `feat(ui): show where the tokens went, and let the user clear it` | S1-3 | 4 |
+| S6-6 | `feat(ui): settings for every tunable — rule hot reload, consent, Proactive/Activity/Usage pages`（第 3 片另见 #367） | S1-3 | 6 |
 | S7 | `feat(ambient): run the senses behind a ProbeSense port` | S1-2、S6-5 | 9 |
 | S8 | `feat(ui): turn the bubble into a conversation` | S6-5 | 5 |
 
