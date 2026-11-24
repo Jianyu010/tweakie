@@ -459,10 +459,16 @@ impl Recording {
     /// moment; it does not bring back what the `Text` policy dropped.
     pub(crate) fn set_frame_policy(&self, policy: FramePolicy) {
         let mut b = lock(&self.buffer);
-        b.frame_policy = policy;
-        if !policy.records_frames() {
-            b.frames.clear();
+        if b.frame_policy == policy {
+            return;
         }
+        b.frame_policy = policy;
+        // Nothing captured under the old policy applies to the new one: start the track empty.
+        b.frames.clear();
+        // A `frames` issue describes captures of the old track, and none of the new policy's
+        // captures run under `Text` to clear it: drop it here, and any failure the new policy
+        // hits sets it again.
+        b.note("frames", None);
     }
 
     /// The frame policy in force, for callers that report or test the switch.
@@ -1235,6 +1241,14 @@ fn run(
                     }
                 }
                 Err(e) => lock(buffer).note("frames", Some(driver_issue("frames", &e))),
+            }
+
+            // The policy can switch while this tick runs: the interval and crop above belong to
+            // the old one, and `may_buffer` would only drop the frames after the driver had
+            // already taken them. Take no display this tick; the next one starts under the new
+            // policy.
+            if !lock(buffer).frame_policy.records_frames() {
+                hold_off = true;
             }
 
             // Other displays get a frame at most once every `other_frame_interval` (ADR-0003:

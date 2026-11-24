@@ -181,6 +181,8 @@ mod tests {
         flip_focus_during_capture: std::sync::atomic::AtomicBool,
         /// The next capture happens while this pause begins.
         pause_during_capture: Mutex<Option<PauseReason>>,
+        /// Every capture fails, as when the screen permission is off.
+        screenshot_fails: std::sync::atomic::AtomicBool,
         captures: std::sync::atomic::AtomicUsize,
         /// Tweakie itself is frontmost.
         own_front: std::sync::atomic::AtomicBool,
@@ -380,6 +382,12 @@ mod tests {
                 !request.include_cursor,
                 "the cursor is in the event track, not frames"
             );
+            if self.screenshot_fails.load(Ordering::Relaxed) {
+                return Err(DriverError::Os {
+                    operation: "screenshot",
+                    message: "no screen permission".into(),
+                });
+            }
             if let Some(apps) = self.allow_during_capture.lock().unwrap().take() {
                 self.policy.0.set(apps);
             }
@@ -2267,6 +2275,32 @@ mod tests {
             "no screen is captured while the policy is Text"
         );
         assert!(r.snapshot(window()).frames.is_empty());
+        r.stop();
+    }
+
+    #[test]
+    fn switching_to_text_clears_a_frames_issue_it_can_never_clear_itself() {
+        let driver = Arc::new(FakeDriver::default());
+        driver.screenshot_fails.store(true, Ordering::Relaxed);
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(
+            eventually(|| r
+                .snapshot(window())
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Failed && issue.message.contains("frames"))),
+            "a failing capture is reported"
+        );
+
+        r.set_frame_policy(FramePolicy::Text);
+        assert!(
+            !r.snapshot(window())
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("frames")),
+            "Text takes no screens, so an old frame failure cannot still apply"
+        );
         r.stop();
     }
 
