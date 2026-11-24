@@ -566,8 +566,11 @@ impl<S: ProbeService> ProbeDaemon<S> {
                                 request_id: request.request_id,
                                 payload: ContextPayload::default(),
                                 screen: None,
+                                // An authentication failure is operational, not a policy
+                                // decision: the client must fall back to its local sensors
+                                // rather than show an empty look.
                                 issues: vec![Issue::new(
-                                    IssueKind::PermissionDenied,
+                                    IssueKind::Failed,
                                     "freeze requires the daemon's bearer token",
                                 )],
                             })),
@@ -1295,7 +1298,9 @@ mod tests {
     #[test]
     fn a_freeze_without_the_launch_token_is_refused() {
         let response = freeze(start_freeze("secret"), "");
-        assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+        // Failed, not PermissionDenied: a client that cannot authenticate must degrade to its
+        // local sensors instead of treating the answer as a policy refusal.
+        assert_eq!(response.issues[0].kind, IssueKind::Failed);
         assert_eq!(
             response.issues[0].message,
             "freeze requires the daemon's bearer token"
@@ -1307,7 +1312,7 @@ mod tests {
     #[test]
     fn a_freeze_with_the_wrong_token_is_refused() {
         let response = freeze(start_freeze_unsensing("secret"), "not-the-token");
-        assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+        assert_eq!(response.issues[0].kind, IssueKind::Failed);
     }
 
     #[test]
@@ -1369,7 +1374,7 @@ mod tests {
         match client.recv() {
             ProbeMessage::Frozen(response) => {
                 assert_eq!(response.request_id, "f");
-                assert_eq!(response.issues[0].kind, IssueKind::PermissionDenied);
+                assert_eq!(response.issues[0].kind, IssueKind::Failed);
             }
             other => panic!("expected Frozen, got {other:?}"),
         }

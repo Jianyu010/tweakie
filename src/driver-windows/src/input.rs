@@ -380,6 +380,9 @@ impl Manager {
             return Ok(());
         }
         self.shared.alive.store(true, Ordering::Release);
+        // Never let a start timeout post WM_QUIT to the previous run's (possibly reused) thread
+        // id: until the new hook thread stores its own, there is no id to stop.
+        self.shared.thread_id.store(0, Ordering::Release);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (released_tx, released_rx) = mpsc::channel();
         let shared = self.shared.clone();
@@ -570,6 +573,7 @@ fn run_hook(
     // The start timed out before this thread reached here (and could not post WM_QUIT yet).
     if !shared.alive.load(Ordering::Acquire) {
         HOOK.with(|slot| *slot.borrow_mut() = None);
+        shared.thread_id.store(0, Ordering::Release);
         let _ = released.send(());
         return;
     }
@@ -603,6 +607,8 @@ fn run_hook(
     }
 
     HOOK.with(|slot| *slot.borrow_mut() = None);
+    // The thread id is only meaningful while this thread runs; a later start must not inherit it.
+    shared.thread_id.store(0, Ordering::Release);
     let _ = released.send(());
 }
 

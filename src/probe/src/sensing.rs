@@ -92,6 +92,14 @@ pub const FREEZE_DEADLINE: Duration = Duration::from_millis(300);
 /// spec measures the freeze alone, and loopback bytes arrive in milliseconds.
 const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The largest image the client reassembles from a Probe. A loopback screenshot is far below it;
+/// anything larger is a broken or hostile peer, not a look.
+const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Chunks one image may take: [`MAX_IMAGE_BYTES`] in maximum-size chunks, plus spare room. The
+/// cap bounds a peer that answers without progress or without end.
+const MAX_IMAGE_CHUNKS: usize = 32;
+
 /// The resident-Probe implementation of [`SensePort`]: one authenticated `Freeze` with the
 /// caller's policy, then the look rebuilt from the metadata it answers with (its image bytes come
 /// over `FetchMedia`). A transport failure, timeout, refusal to sense or crash falls back to
@@ -174,8 +182,24 @@ impl<'a> ProbeSense<'a> {
     fn fetch(&self, image: &ImagePart) -> io::Result<Vec<u8>> {
         let framed = self.connect(self.deadline.max(IMAGE_FETCH_TIMEOUT))?;
         let expected = image.media.size_bytes;
-        let mut bytes: Vec<u8> = Vec::with_capacity(expected as usize);
+        if expected > MAX_IMAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the Probe announced a {expected}-byte image, past the client cap"),
+            ));
+        }
+        // Capacity stays small on purpose: the announced size is peer-controlled, so the buffer
+        // grows with bytes actually received instead of an allocation the peer picked.
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut chunks = 0;
         loop {
+            chunks += 1;
+            if chunks > MAX_IMAGE_CHUNKS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the image took more than {MAX_IMAGE_CHUNKS} chunks"),
+                ));
+            }
             write_frame(
                 &framed,
                 &ProbeMessage::FetchMedia(FetchMediaRequest {
@@ -191,6 +215,12 @@ impl<'a> ProbeSense<'a> {
                     if let Some(issue) = chunk.issues.first() {
                         return Err(io::Error::other(issue.message.clone()));
                     }
+                    if chunk.bytes.is_empty() && !chunk.eof {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "the Probe sent an empty chunk without finishing",
+                        ));
+                    }
                     bytes.extend_from_slice(&chunk.bytes);
                     if chunk.eof {
                         break;
@@ -199,6 +229,12 @@ impl<'a> ProbeSense<'a> {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "the Probe sent more image bytes than it announced",
+                        ));
+                    }
+                    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "the Probe sent more image bytes than the client accepts",
                         ));
                     }
                 }
@@ -267,7 +303,8 @@ struct DeadlineReader<'a> {
 
 impl Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.stream
+            .set_read_timeout(Some(remaining(self.deadline)?))?;
         self.stream.read(buf)
     }
 }
@@ -1035,6 +1072,44 @@ mod tests {
         assert!(looked.is_some());
         assert_eq!(order.lock().unwrap().as_slice(), ["snapshot", "capture"]);
         assert!(packet.recent_activity.is_some());
+    }
+
+    #[test]
+    fn an_impossibly_large_image_degrades_without_buffering_it() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let driver = FakeDriver::new(order.clone());
+        let sense = ProbeSense::new(
+            start_sensing(
+                SensingService::new(|request, _| {
+                    let mut response = frozen(request, payload(true));
+                    let image = response.payload.image.as_mut().expect("the fixture image");
+                    image.media.size_bytes = u64::MAX;
+                    response
+                })
+                .with_image(&[0xFF, 0xD8, 0xFF]),
+            ),
+            "secret",
+            CapturePolicySnapshot::default(),
+            &driver,
+        );
+        let taken = order.clone();
+        let mut steps = Vec::new();
+        let (packet, looked) = sense.capture_scene(
+            &mut || {
+                taken.lock().unwrap().push("snapshot");
+                Some(clip())
+            },
+            &mut |s| steps.push(s),
+        );
+
+        assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(looked.is_some());
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            ["snapshot", "capture"],
+            "the local sensors took the look instead"
+        );
+        assert_eq!(packet.app_name, None, "the probe look was not used");
     }
 
     #[test]
