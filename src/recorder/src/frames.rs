@@ -19,6 +19,12 @@
 //! that has not settled yet has no moment (its frame is still its display's newest, so nothing
 //! is lost). Selection and URL changes tie nothing.
 //!
+//! - **Keyframes** (`Text` policy): up to four stable screens, sampled once per
+//!   `keyframe_interval`. A sample is kept when its display showed the same picture at the
+//!   previous sample. A screen that changed only slightly (a taskbar clock, a blinking caret)
+//!   updates the display's newest keyframe in place; a genuinely different screen takes a slot
+//!   of its own, so the chart the user scrolled past survives the scroll.
+//!
 //! **Cap and budget**: the sparse tier holds at most ~60 frames, and all frames of both tiers
 //! fit ~15 MB (the dense tier first). Past either, the sparse tier is thinned: other displays'
 //! frames first, oldest first ("the main display" is the one under the cursor; when that is
@@ -34,17 +40,18 @@ use std::time::{Duration, SystemTime};
 use contracts::{Frame, FrameTier};
 
 /// Which frame track the Recorder runs (spec §5.1, plan S5-3). `Legacy` is ADR-0003's dense and
-/// sparse tiers. `Text` records no frames at all: the text ring carries history, the pixels stay
-/// out of the buffer, and the next snapshot carries no earlier screens. Events and bodies are
-/// unaffected either way, so switching does not change what the Recorder remembers besides
-/// pixels. S5-4 flips the default only after the S4 gate and the keyframe scenario say it is safe;
-/// leaving it at `Legacy` is the one-line rollback.
+/// sparse tiers. `Text` keeps no dense or sparse track: it samples slowly and keeps only up to
+/// four stable keyframes (spec §9 keyframe branch), enough for "the chart I just scrolled past"
+/// while the text ring carries the rest. Events and bodies are unaffected either way, so
+/// switching does not change what the Recorder remembers besides pixels. S5-4 flips the default
+/// only after the S4 gate and the keyframe branch are green; leaving it at `Legacy` is the
+/// one-line rollback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FramePolicy {
     /// Dense changed frames and sparse event-tied frames, as ADR-0003 describes.
     #[default]
     Legacy,
-    /// No frame track: text and events only.
+    /// No dense/sparse track; up to four stable keyframes.
     Text,
 }
 
@@ -65,12 +72,32 @@ const SPARSE_CAP: usize = 60;
 /// The bytes all frames of both tiers may take.
 const BUDGET: usize = 15 * 1024 * 1024;
 
+/// The most stable keyframes the `Text` policy keeps (spec §9 keyframe branch): enough to cover
+/// the screens of the last few windows or scroll positions without a dense track.
+const KEYFRAME_CAP: usize = 4;
+
+/// The bytes the keyframes may take, about one MiB across four downscaled screens.
+const KEYFRAME_BUDGET: usize = 1024 * 1024;
+
+/// The longest a keyframe stays after it was last on screen. The widest snapshot window (the
+/// event track's ~30 min) cannot reach further back, so an older keyframe would only hold a slot
+/// a newer stable screen could use.
+const KEYFRAME_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
 /// Both tiers. Each display's newest frame is always dense.
 #[derive(Debug)]
 pub(crate) struct Frames {
     dense: DenseRing,
     sparse: SparseRing,
     budget: usize,
+    /// The `Text` policy's stable screens, oldest first by when each was last on screen, at most
+    /// [`KEYFRAME_CAP`]. A still screen's moment moves forward with each confirmed sample; a
+    /// screen the user left keeps the moment they left it.
+    keyframes: VecDeque<Keyframe>,
+    keyframe_bytes: usize,
+    /// Per display, the digest of its last keyframe sample. Two identical samples in a row mean
+    /// the screen has been still for one keyframe interval, so it is worth keeping.
+    keyframe_samples: HashMap<u64, u64>,
 }
 
 impl Frames {
@@ -79,6 +106,9 @@ impl Frames {
             dense: DenseRing::new(dense),
             sparse: SparseRing::new(sparse, SPARSE_CAP),
             budget: BUDGET,
+            keyframes: VecDeque::new(),
+            keyframe_bytes: 0,
+            keyframe_samples: HashMap::new(),
         }
     }
 
@@ -95,6 +125,13 @@ impl Frames {
     /// the byte budget. The display under the cursor is kept first; when it is unknown, the
     /// display of the newest frame is used.
     pub(crate) fn prune(&mut self, now: SystemTime, moments: &[SystemTime], main: Option<u64>) {
+        // A keyframe's `at` is when it was last on screen: one that left longer ago than any
+        // clip can reach is dead weight. Drop it so its slot can hold a current screen.
+        let oldest = now
+            .checked_sub(KEYFRAME_MAX_AGE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        self.keyframes.retain(|kept| kept.frame.at >= oldest);
+        self.keyframe_bytes = self.keyframes.iter().map(keyframe_size).sum();
         for (until, mut frame) in self.dense.prune(now, moments) {
             frame.tier = FrameTier::Sparse;
             self.sparse.frames.push(Shown { until, frame });
@@ -119,14 +156,113 @@ impl Frames {
             .filter(|s| s.until >= cutoff)
             .map(|s| s.frame.clone())
             .chain(self.dense.since(cutoff))
+            .chain(
+                self.keyframes
+                    .iter()
+                    .filter(|kept| kept.frame.at >= cutoff)
+                    .map(|kept| kept.frame.clone()),
+            )
             .collect();
         out.sort_by_key(|f| f.at);
         out
     }
 
+    /// Whether offering this capture would compare against a held keyframe, the one moment
+    /// similarity is needed. Read-only and cheap; the caller decodes the new picture's grid
+    /// outside the buffer lock and passes it to [`Frames::sample_keyframe`].
+    pub(crate) fn sample_settles(&self, display: u64, jpeg: &[u8]) -> bool {
+        let hash = digest(jpeg);
+        self.keyframe_samples.get(&display) == Some(&hash)
+            && !self
+                .keyframes
+                .iter()
+                .any(|kept| kept.frame.display == display && digest(&kept.frame.jpeg) == hash)
+    }
+
+    /// Offers one frame sampled under the `Text` policy. It becomes a keyframe only when its
+    /// display showed the same picture at the previous sample, so a screen that is scrolling or
+    /// otherwise changing never displaces the last stable screen. A stable change that only
+    /// flickered updates the display's newest keyframe in place; one that is a different view
+    /// takes its own slot. `grid` is the frame's coarse luma grid when the caller already
+    /// decoded it (see [`screen_grid`]); without it the frame is decoded here. Returns whether a
+    /// new slot was taken.
+    pub(crate) fn sample_keyframe(&mut self, frame: Frame, grid: Option<Vec<u8>>) -> bool {
+        let hash = digest(&frame.jpeg);
+        let display = frame.display;
+        if self.keyframe_samples.insert(display, hash) != Some(hash) {
+            return false;
+        }
+        // The same picture again: the screen has been still for one interval, so it is the key
+        // frame already held, confirmed on screen at this later moment. Refresh when it was last
+        // seen (and keep the ring oldest first), so a screen the user keeps reading never ages
+        // out of a clip; a screen that changed and returned is matched by similarity below.
+        if let Some(index) = self
+            .keyframes
+            .iter()
+            .position(|kept| kept.frame.display == display && digest(&kept.frame.jpeg) == hash)
+        {
+            if let Some(mut kept) = self.keyframes.remove(index) {
+                kept.frame.at = frame.at;
+                self.keyframes.push_back(kept);
+            }
+            return false;
+        }
+        let grid = grid.or_else(|| screen_grid(&frame.jpeg));
+        // The changed screen settled for one interval. Compare it with every keyframe the display
+        // holds, newest first: a view that only flickered (a taskbar clock, a blinking caret, a
+        // slow animation) is the screen it matches, so it updates that keyframe in place rather
+        // than taking a slot. The comparison must cover every held screen, not just the newest:
+        // the user can scroll back to a view they left, its clock since ticked, and it would
+        // otherwise be stored twice. A genuinely different view (a scroll to a new page) takes
+        // its own slot, so the earlier screen survives (S4-2 scenario 2).
+        let flicker = self.keyframes.iter().rposition(|kept| {
+            kept.frame.display == display && same_view(kept.grid.as_deref(), grid.as_deref())
+        });
+        if let Some(index) = flicker {
+            if let Some(mut kept) = self.keyframes.remove(index) {
+                self.keyframe_bytes = self
+                    .keyframe_bytes
+                    .saturating_sub(keyframe_size(&kept))
+                    .saturating_add(size(&frame));
+                kept.frame = frame;
+                kept.grid = grid;
+                self.keyframes.push_back(kept);
+            }
+            self.enforce_keyframe_budget();
+            return false;
+        }
+        self.keyframe_bytes += size(&frame);
+        self.keyframes.push_back(Keyframe { frame, grid });
+        self.enforce_keyframe_budget();
+        true
+    }
+
+    /// Keeps the ring within its slot cap and byte budget, evicting the oldest first. The
+    /// newest keyframe always stays: a single screen over budget is still the screen on view.
+    fn enforce_keyframe_budget(&mut self) {
+        while self.keyframes.len() > KEYFRAME_CAP {
+            self.drop_oldest_keyframe();
+        }
+        // The cap bounds memory; the byte budget bounds quality: a high-resolution screen that
+        // costs more than its share thins the older ones.
+        while self.keyframe_bytes > KEYFRAME_BUDGET && self.keyframes.len() > 1 {
+            self.drop_oldest_keyframe();
+        }
+    }
+
+    fn drop_oldest_keyframe(&mut self) {
+        if let Some(gone) = self.keyframes.pop_front() {
+            self.keyframe_bytes = self.keyframe_bytes.saturating_sub(keyframe_size(&gone));
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.dense.clear();
         self.sparse.frames.clear();
+        self.keyframes.clear();
+        self.keyframe_bytes = 0;
+        // The picture before a clear must not count as a stable sample after it.
+        self.keyframe_samples.clear();
     }
 
     /// Drops every frame of a display that is no longer attached. Its last frame would otherwise
@@ -136,6 +272,11 @@ impl Frames {
         self.sparse
             .frames
             .retain(|shown| displays.contains(&shown.frame.display));
+        self.keyframes
+            .retain(|kept| displays.contains(&kept.frame.display));
+        self.keyframe_bytes = self.keyframes.iter().map(keyframe_size).sum();
+        self.keyframe_samples
+            .retain(|display, _| displays.contains(display));
     }
 }
 
@@ -323,6 +464,57 @@ impl SparseRing {
     }
 }
 
+/// The side of the luma grid two captures are compared on: fine enough that a scrolled text or
+/// code page moves many cells (its light field averages away at 32×32), coarse enough that a
+/// clock digit or a caret moves only a few.
+const SCREEN_GRID: u32 = 64;
+
+/// The luminance difference of one grid cell (0..=255 scale) worth counting as changed. Low, so a
+/// low-contrast page shift still registers.
+const CELL_CHANGE: i16 = 6;
+
+/// The share of grid cells two captures may disagree on and still be one view: one in fifty.
+const SAME_SCREEN_SHARE: usize = 50;
+
+/// A luma grid of a capture; `None` when the bytes are not a readable picture.
+pub(crate) fn screen_grid(jpeg: &[u8]) -> Option<Vec<u8>> {
+    let picture = image::load_from_memory(jpeg).ok()?;
+    let small = image::imageops::resize(
+        &picture.to_luma8(),
+        SCREEN_GRID,
+        SCREEN_GRID,
+        image::imageops::FilterType::Triangle,
+    );
+    Some(small.into_raw())
+}
+
+/// Whether two grids show the same view, up to the small changes every screen has (a taskbar
+/// clock, a blinking caret, a slow animation). A grid that could not be decoded is no evidence of
+/// the same view: the capture gets its own slot rather than folding into the old one.
+fn same_view(kept: Option<&[u8]>, fresh: Option<&[u8]>) -> bool {
+    let (Some(kept), Some(fresh)) = (kept, fresh) else {
+        return false;
+    };
+    let changed = kept
+        .iter()
+        .zip(fresh)
+        .filter(|(kept, fresh)| (i16::from(**kept) - i16::from(**fresh)).abs() > CELL_CHANGE)
+        .count();
+    changed * SAME_SCREEN_SHARE <= kept.len()
+}
+
+/// A kept stable screen, with the grid its similarity was judged on, cached so a later settled
+/// change is compared without decoding the stored picture again.
+#[derive(Debug)]
+struct Keyframe {
+    frame: Frame,
+    grid: Option<Vec<u8>>,
+}
+
+fn keyframe_size(kept: &Keyframe) -> usize {
+    size(&kept.frame)
+}
+
 fn size(frame: &Frame) -> usize {
     frame.jpeg.len() + frame.cursor_crop.as_ref().map_or(0, |c| c.jpeg.len())
 }
@@ -372,6 +564,294 @@ mod tests {
         assert!(ring.push(frame(t(0), 2, 1)), "same picture, other display");
         assert!(ring.push(frame(t(0), 1, 2)));
         assert_eq!(ring.frames.len(), 3);
+    }
+
+    #[test]
+    fn a_keyframe_of_a_screen_still_open_moves_forward_with_time() {
+        let mut f = frames();
+        assert!(
+            !f.sample_keyframe(frame(t(0), 1, 1), None),
+            "one sample is not a stable screen yet"
+        );
+        assert!(
+            f.sample_keyframe(frame(t(1), 1, 1), None),
+            "the second identical sample keeps it"
+        );
+        assert!(
+            !f.sample_keyframe(frame(t(2), 1, 1), None),
+            "the same screen is kept once"
+        );
+        let shown = f.since(t(1));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0].at,
+            t(2),
+            "a keyframe's moment is when it was last on screen"
+        );
+
+        // Still the screen an hour later: refreshed, so a clip still carries it.
+        assert!(!f.sample_keyframe(frame(t(3_600), 1, 1), None));
+        assert_eq!(
+            f.since(t(3_000)).len(),
+            1,
+            "a screen the user keeps reading does not age out of the clip"
+        );
+    }
+
+    #[test]
+    fn a_keyframe_the_user_left_ages_out_after_the_widest_window() {
+        let mut f = frames();
+        f.sample_keyframe(frame(t(0), 1, 1), None);
+        assert!(f.sample_keyframe(frame(t(1), 1, 1), None));
+
+        // Two hours later, on another screen: the chart from before any clip can reach goes,
+        // so its slot can hold a current stable screen.
+        f.prune(t(7_200), &[], Some(2));
+        assert!(f.since(SystemTime::UNIX_EPOCH).is_empty());
+    }
+
+    fn picture(width: u32, height: u32, fill: u8) -> image::GrayImage {
+        image::GrayImage::from_pixel(width, height, image::Luma([fill]))
+    }
+
+    fn jpeg(picture: &image::GrayImage) -> Vec<u8> {
+        jpeg_at(picture, 80)
+    }
+
+    fn jpeg_at(picture: &image::GrayImage, quality: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+            .encode_image(picture)
+            .expect("a test picture encodes");
+        bytes
+    }
+
+    /// A deterministic field of noise: a picture that costs its JPEG encoder real bytes, so the
+    /// keyframe budget can be exercised.
+    fn noisy(width: u32, height: u32, seed: u32) -> image::GrayImage {
+        let mut state = seed | 1;
+        let mut picture = picture(width, height, 0);
+        for pixel in picture.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *pixel = (state >> 24) as u8;
+        }
+        picture
+    }
+
+    /// A light page of dark text lines, drawn with its first line `shift` pixels below the top.
+    fn text_page(shift: i32) -> image::GrayImage {
+        let mut page = picture(1280, 720, 235);
+        for line in 0..40 {
+            let y = 20 + line * 16 - shift;
+            if y < 0 {
+                continue;
+            }
+            for x in 100..1100 {
+                page.put_pixel(x, y as u32, image::Luma([40]));
+            }
+        }
+        page
+    }
+
+    fn keyframe(at: SystemTime, display: u64, jpeg: Vec<u8>) -> Frame {
+        Frame {
+            at,
+            display,
+            tier: FrameTier::Keyframe,
+            jpeg,
+            cursor_crop: None,
+        }
+    }
+
+    #[test]
+    fn a_flickering_screen_updates_its_keyframe_instead_of_crowding_the_ring() {
+        let mut f = frames();
+        let mut page = picture(320, 200, 200);
+        let before = jpeg(&page);
+        assert!(!f.sample_keyframe(keyframe(t(0), 1, before.clone()), screen_grid(&before)));
+        assert!(f.sample_keyframe(keyframe(t(1), 1, before), None));
+
+        // A taskbar clock ticks: the same view, one small corner changed. Two identical samples
+        // make it stable, but it is the same screen, so it must not take a second slot.
+        for (x, y) in (0..8).map(|i| (i, i)) {
+            page.put_pixel(x, y, image::Luma([0]));
+        }
+        let ticked = jpeg(&page);
+        assert!(!f.sample_keyframe(keyframe(t(2), 1, ticked.clone()), screen_grid(&ticked)));
+        assert!(
+            !f.sample_keyframe(keyframe(t(3), 1, ticked.clone()), None),
+            "the same view is not a new keyframe"
+        );
+        let kept = f.since(SystemTime::UNIX_EPOCH);
+        assert_eq!(kept.len(), 1, "the clock tick did not take a second slot");
+        assert_eq!(kept[0].jpeg, ticked, "the keyframe shows the current view");
+        assert_eq!(kept[0].at, t(3), "its moment is when it was last on screen");
+    }
+
+    #[test]
+    fn a_scrolled_page_takes_its_own_keyframe_and_the_earlier_screen_stays() {
+        let mut f = frames();
+        let mut chart = picture(320, 200, 200);
+        for y in 60..120 {
+            for x in 40..280 {
+                chart.put_pixel(x, y, image::Luma([20]));
+            }
+        }
+        let chart = jpeg(&chart);
+        assert!(!f.sample_keyframe(keyframe(t(0), 1, chart.clone()), screen_grid(&chart)));
+        assert!(f.sample_keyframe(keyframe(t(1), 1, chart.clone()), None));
+
+        // The user scrolls: the dark band moves to the top and the page below changes.
+        let mut scrolled = picture(320, 200, 200);
+        for y in 0..40 {
+            for x in 0..320 {
+                scrolled.put_pixel(x, y, image::Luma([60]));
+            }
+        }
+        let scrolled = jpeg(&scrolled);
+        assert!(!f.sample_keyframe(keyframe(t(2), 1, scrolled.clone()), screen_grid(&scrolled)));
+        assert!(f.sample_keyframe(keyframe(t(3), 1, scrolled.clone()), None));
+
+        let kept = f.since(SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            kept.len(),
+            2,
+            "a different view takes its own slot beside the chart"
+        );
+        assert_eq!(kept[0].jpeg, chart, "the pre-scroll chart survives");
+        assert_eq!(kept[1].jpeg, scrolled, "the new view is the newest");
+    }
+
+    #[test]
+    fn a_scrolled_text_page_takes_its_own_keyframe_despite_its_light_field() {
+        let mut f = frames();
+        let page = jpeg(&text_page(0));
+        assert!(!f.sample_keyframe(keyframe(t(0), 1, page.clone()), None));
+        assert!(f.sample_keyframe(keyframe(t(1), 1, page.clone()), None));
+
+        // The user scrolls a few lines of the same low-contrast page: the layout is unchanged,
+        // but the text moved, so this is a different view and both screens must reach the
+        // model. A coarse grid averages the light field into one color and would fold it.
+        let scrolled = jpeg(&text_page(40));
+        assert!(!f.sample_keyframe(keyframe(t(2), 1, scrolled.clone()), None));
+        assert!(
+            f.sample_keyframe(keyframe(t(3), 1, scrolled.clone()), None),
+            "a scroll takes a slot even on a page whose cells are mostly light"
+        );
+        let kept = f.since(SystemTime::UNIX_EPOCH);
+        assert_eq!(kept.len(), 2, "the page before the scroll survives");
+        assert_eq!(kept[0].jpeg, page);
+        assert_eq!(kept[1].jpeg, scrolled);
+    }
+
+    #[test]
+    fn returning_to_an_earlier_view_refreshes_its_keyframe_instead_of_duplicating_it() {
+        let mut f = frames();
+        let chart_picture = |ticked: bool| {
+            let mut chart = picture(320, 200, 200);
+            for y in 60..120 {
+                for x in 40..280 {
+                    chart.put_pixel(x, y, image::Luma([20]));
+                }
+            }
+            if ticked {
+                for (x, y) in (0..8).map(|i| (i, i)) {
+                    chart.put_pixel(x, y, image::Luma([0]));
+                }
+            }
+            chart
+        };
+        let chart = jpeg(&chart_picture(false));
+        assert!(!f.sample_keyframe(keyframe(t(0), 1, chart.clone()), None));
+        assert!(f.sample_keyframe(keyframe(t(1), 1, chart.clone()), None));
+
+        // The user scrolls to another page, which takes its own slot.
+        let page = jpeg(&picture(320, 200, 60));
+        assert!(!f.sample_keyframe(keyframe(t(2), 1, page.clone()), None));
+        assert!(f.sample_keyframe(keyframe(t(3), 1, page.clone()), None));
+        assert_eq!(f.since(SystemTime::UNIX_EPOCH).len(), 2);
+
+        // They scroll back to the chart; the taskbar clock ticked meanwhile, so the bytes differ
+        // from the chart's held keyframe. The view is still the chart, so it refreshes that
+        // slot; comparing only with the newest keyframe (the page) would store the chart twice.
+        let back = jpeg(&chart_picture(true));
+        assert!(!f.sample_keyframe(keyframe(t(4), 1, back.clone()), None));
+        assert!(
+            !f.sample_keyframe(keyframe(t(5), 1, back.clone()), None),
+            "a view the ring already holds does not take a second slot"
+        );
+        let kept = f.since(SystemTime::UNIX_EPOCH);
+        assert_eq!(kept.len(), 2, "no duplicate of the chart");
+        assert_eq!(kept[0].jpeg, page, "the intermediate page survives");
+        assert_eq!(kept[1].jpeg, back, "the chart's keyframe shows the tick");
+        assert_eq!(kept[1].at, t(5), "and it is the screen the user is on");
+    }
+
+    #[test]
+    fn an_in_place_update_still_honours_the_keyframe_budget() {
+        let mut f = frames();
+        // A plain screen from an earlier window, and a noisy one that settles after it.
+        let plain = jpeg(&picture(320, 200, 200));
+        f.sample_keyframe(keyframe(t(0), 1, plain.clone()), None);
+        assert!(f.sample_keyframe(keyframe(t(1), 1, plain), None));
+        let noisy_view = noisy(256, 256, 7);
+        let settled = jpeg(&noisy_view);
+        assert!(!f.sample_keyframe(keyframe(t(0), 2, settled.clone()), None));
+        assert!(f.sample_keyframe(keyframe(t(1), 2, settled.clone()), None));
+        assert_eq!(f.keyframes.len(), 2);
+        // Four real captures can fill the budget exactly; that is the state this exercises.
+        f.keyframe_bytes = KEYFRAME_BUDGET;
+
+        // The same noisy view re-encoded at a higher quality: still one view, but a larger
+        // picture. Updating the slot in place must re-run the eviction, not leave the ring over
+        // its budget until some later push.
+        let bigger = jpeg_at(&noisy_view, 100);
+        assert!(
+            bigger.len() > settled.len(),
+            "the higher-quality encode is the larger picture"
+        );
+        assert!(!f.sample_keyframe(keyframe(t(2), 2, bigger.clone()), None));
+        assert!(!f.sample_keyframe(keyframe(t(3), 2, bigger.clone()), None));
+
+        assert_eq!(
+            f.keyframes.back().map(|kept| kept.frame.jpeg.clone()),
+            Some(bigger),
+            "the current view is the one that stays"
+        );
+        assert!(
+            f.keyframe_bytes <= KEYFRAME_BUDGET || f.keyframes.len() == 1,
+            "an in-place update is evicted down to the budget, or to the one screen on view"
+        );
+    }
+
+    #[test]
+    fn only_a_settled_change_that_is_not_already_held_is_worth_comparing() {
+        let mut f = frames();
+        let chart = jpeg(&picture(320, 200, 200));
+        assert!(
+            !f.sample_settles(1, &chart),
+            "the first sample has nothing to compare against"
+        );
+        f.sample_keyframe(keyframe(t(0), 1, chart.clone()), None);
+        assert!(
+            f.sample_settles(1, &chart),
+            "the second identical sample is the moment to compare"
+        );
+        f.sample_keyframe(keyframe(t(1), 1, chart.clone()), None);
+        assert!(
+            !f.sample_settles(1, &chart),
+            "the held picture itself needs no comparison"
+        );
+        let other = jpeg(&picture(320, 200, 60));
+        assert!(
+            !f.sample_settles(1, &other),
+            "a new picture is not a settled change yet"
+        );
+        f.sample_keyframe(keyframe(t(2), 1, other.clone()), None);
+        assert!(
+            f.sample_settles(1, &other),
+            "a settled change is compared with the display's newest keyframe"
+        );
     }
 
     #[test]

@@ -82,11 +82,12 @@ impl Recorder {
     }
 
     /// Applies the frame policy without a restart (spec §5.1, plan S5-3): `Legacy` keeps ADR-0003's
-    /// dense and sparse frame tracks; `Text` records no frames. Switching to `Text` also empties
-    /// the frames already buffered, so the next snapshot carries no earlier screens, while focus,
-    /// clicks, scrolls and the text-span ring keep working. The switch is reversible: `Legacy`
-    /// starts capturing frames again from that moment. Default is `Legacy` until S5-4 flips it;
-    /// setting `Legacy` is the one-line rollback.
+    /// dense and sparse frame tracks; `Text` keeps only the stable keyframes (spec §9 branch) —
+    /// no dense or sparse track and no tail frames. A switch empties the frames already buffered,
+    /// so the next snapshot carries only what the new policy captures, while focus, clicks,
+    /// scrolls and the text-span ring keep working. The switch is reversible: `Legacy` starts its
+    /// dense track again from that moment. Default is `Legacy` until S5-4 flips it; setting
+    /// `Legacy` is the one-line rollback.
     pub fn set_frame_policy(&self, policy: FramePolicy) {
         self.recording.set_frame_policy(policy);
     }
@@ -179,6 +180,8 @@ mod tests {
         /// Every capture happens while the user switches to another app, so all frames are
         /// held off as focus moves.
         flip_focus_during_capture: std::sync::atomic::AtomicBool,
+        /// Every capture shows a different picture, so no screen is ever stable.
+        flip_picture_during_capture: std::sync::atomic::AtomicBool,
         /// The next capture happens while this pause begins.
         pause_during_capture: Mutex<Option<PauseReason>>,
         /// Every capture fails, as when the screen permission is off.
@@ -402,6 +405,9 @@ mod tests {
                     "Preview".into()
                 };
             }
+            if self.flip_picture_during_capture.load(Ordering::Relaxed) {
+                self.picture.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(reason) = self.pause_during_capture.lock().unwrap().take() {
                 *self.paused.lock().unwrap() = Some(reason);
             }
@@ -488,6 +494,7 @@ mod tests {
             tick: Duration::from_millis(5),
             frame_interval: Duration::from_millis(5),
             other_frame_interval: Duration::from_millis(10),
+            keyframe_interval: Duration::from_millis(5),
             ..Default::default()
         }
     }
@@ -2205,9 +2212,8 @@ mod tests {
         r.stop();
     }
 
-    #[test]
-    fn the_text_frame_policy_records_no_frames_but_keeps_events_and_bodies() {
-        let driver = Arc::new(FakeDriver::default());
+    /// A recorder under the `Text` policy, already allowed and recording.
+    fn text_policy_recorder(driver: &Arc<FakeDriver>) -> Recorder {
         let r = Recorder::with_config(
             driver.clone(),
             RecorderConfig {
@@ -2217,69 +2223,136 @@ mod tests {
         );
         r.set_allowed_apps(vec!["com.apple.preview".into()]);
         r.start();
+        r
+    }
+
+    #[test]
+    fn the_text_policy_keeps_a_stable_screen_as_a_keyframe_and_still_records_events_and_bodies() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = text_policy_recorder(&driver);
         driver.click();
         assert!(eventually(|| !r.snapshot(window()).events.is_empty()));
-        assert_eq!(
-            driver.captures.load(Ordering::Relaxed),
-            0,
-            "the Text policy must not ask the driver for a screen"
+        assert!(
+            eventually(|| !r.snapshot(window()).frames.is_empty()),
+            "a screen that stops changing becomes a keyframe"
         );
-        assert!(r.snapshot(window()).frames.is_empty());
+        let clip = r.snapshot(window());
+        assert!(
+            clip.frames.iter().all(|f| f.tier == FrameTier::Keyframe),
+            "{:?}",
+            clip.frames.iter().map(|f| f.tier).collect::<Vec<_>>()
+        );
+        assert!(
+            clip.frames.iter().all(|f| f.cursor_crop.is_none()),
+            "a keyframe is compared on the screen alone and carries no crop"
+        );
         assert!(
             r.record_span(span("example.com", "body", 1)),
             "the text ring is unaffected by the frame policy"
         );
-        let clip = r.snapshot(window());
-        assert_eq!(clip.spans.len(), 1);
-        assert!(clip.frames.is_empty());
+        assert_eq!(r.snapshot(window()).spans.len(), 1);
         r.stop();
     }
 
     #[test]
-    fn the_frame_policy_switch_is_reversible_and_text_drops_the_frames_it_held() {
+    fn a_screen_that_changes_on_every_sample_is_never_a_keyframe() {
         let driver = Arc::new(FakeDriver::default());
-        let r = Recorder::with_config(
-            driver.clone(),
-            RecorderConfig {
-                frame_policy: FramePolicy::Text,
-                ..fast()
-            },
+        driver
+            .flip_picture_during_capture
+            .store(true, Ordering::Relaxed);
+        let r = text_policy_recorder(&driver);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            r.snapshot(window()).frames.is_empty(),
+            "a scrolling or animating screen must not evict the last stable one"
         );
-        r.set_allowed_apps(vec!["com.apple.preview".into()]);
-        r.start();
-        assert_eq!(r.frame_policy(), FramePolicy::Text);
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(driver.captures.load(Ordering::Relaxed), 0);
-
-        r.set_frame_policy(FramePolicy::Legacy);
-        assert_eq!(r.frame_policy(), FramePolicy::Legacy);
+        driver
+            .flip_picture_during_capture
+            .store(false, Ordering::Relaxed);
         assert!(
             eventually(|| !r.snapshot(window()).frames.is_empty()),
+            "once it stops changing it is kept"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn the_keyframe_ring_keeps_only_the_newest_four_stable_screens() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = text_policy_recorder(&driver);
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+        for picture in 1..=6u8 {
+            driver.picture.store(picture, Ordering::Relaxed);
+            assert!(
+                eventually(|| {
+                    r.snapshot(window())
+                        .frames
+                        .iter()
+                        .any(|f| f.jpeg[2] == picture)
+                }),
+                "picture {picture} becomes a stable keyframe before the next change"
+            );
+        }
+        let clip = r.snapshot(window());
+        let shown: Vec<u8> = clip.frames.iter().map(|frame| frame.jpeg[2]).collect();
+        assert_eq!(
+            shown,
+            vec![3, 4, 5, 6],
+            "four newest stable screens stay, oldest first: {shown:?}"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn the_frame_policy_switch_is_reversible_and_drops_the_other_tracks_frames() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = text_policy_recorder(&driver);
+        assert_eq!(r.frame_policy(), FramePolicy::Text);
+        assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
+
+        let switched = SystemTime::now();
+        r.set_frame_policy(FramePolicy::Legacy);
+        assert_eq!(r.frame_policy(), FramePolicy::Legacy);
+        // The loop runs concurrently: a capture that starts after the switch may already be in
+        // the snapshot. What must hold is that nothing from before the switch survived.
+        assert!(
+            r.snapshot(window()).frames.iter().all(|f| f.at >= switched),
+            "the switch starts the dense track from no earlier frames"
+        );
+        assert!(
+            eventually(|| {
+                r.snapshot(window())
+                    .frames
+                    .iter()
+                    .any(|f| f.tier == FrameTier::Dense)
+            }),
             "Legacy starts capturing frames again"
         );
 
+        let switched_back = SystemTime::now();
         r.set_frame_policy(FramePolicy::Text);
         assert_eq!(r.frame_policy(), FramePolicy::Text);
         assert!(
-            r.snapshot(window()).frames.is_empty(),
-            "switching to Text empties the frames it already held"
+            r.snapshot(window())
+                .frames
+                .iter()
+                .all(|f| f.at >= switched_back),
+            "switching back to Text drops the dense frames it held"
         );
-        // Let a capture that was already in flight before the switch finish; it must not refill
-        // the ring (may_buffer sees the new policy).
-        std::thread::sleep(Duration::from_millis(30));
-        let captures = driver.captures.load(Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(
-            driver.captures.load(Ordering::Relaxed),
-            captures,
-            "no screen is captured while the policy is Text"
+        assert!(
+            eventually(|| {
+                r.snapshot(window())
+                    .frames
+                    .iter()
+                    .any(|f| f.tier == FrameTier::Keyframe)
+            }),
+            "Text samples stable keyframes again"
         );
-        assert!(r.snapshot(window()).frames.is_empty());
         r.stop();
     }
 
     #[test]
-    fn switching_to_text_clears_a_frames_issue_it_can_never_clear_itself() {
+    fn switching_to_text_clears_a_frames_issue_from_the_old_track() {
         let driver = Arc::new(FakeDriver::default());
         driver.screenshot_fails.store(true, Ordering::Relaxed);
         let r = Recorder::with_config(driver.clone(), fast());
@@ -2293,13 +2366,16 @@ mod tests {
             "a failing capture is reported"
         );
 
+        // The switch drops the note at once, before the new track's own captures can speak.
+        driver.screenshot_fails.store(false, Ordering::Relaxed);
         r.set_frame_policy(FramePolicy::Text);
         assert!(
-            !r.snapshot(window())
+            eventually(|| !r
+                .snapshot(window())
                 .issues
                 .iter()
-                .any(|issue| issue.message.contains("frames")),
-            "Text takes no screens, so an old frame failure cannot still apply"
+                .any(|issue| issue.message.contains("frames"))),
+            "a frame failure of the old track does not carry over to the new one"
         );
         r.stop();
     }
