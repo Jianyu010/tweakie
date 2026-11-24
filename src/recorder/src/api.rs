@@ -2310,11 +2310,14 @@ mod tests {
         assert_eq!(r.frame_policy(), FramePolicy::Text);
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
+        let switched = SystemTime::now();
         r.set_frame_policy(FramePolicy::Legacy);
         assert_eq!(r.frame_policy(), FramePolicy::Legacy);
+        // The loop runs concurrently: a capture that starts after the switch may already be in
+        // the snapshot. What must hold is that nothing from before the switch survived.
         assert!(
-            r.snapshot(window()).frames.is_empty(),
-            "the switch starts the dense track from no frames"
+            r.snapshot(window()).frames.iter().all(|f| f.at >= switched),
+            "the switch starts the dense track from no earlier frames"
         );
         assert!(
             eventually(|| {
@@ -2326,11 +2329,15 @@ mod tests {
             "Legacy starts capturing frames again"
         );
 
+        let switched_back = SystemTime::now();
         r.set_frame_policy(FramePolicy::Text);
         assert_eq!(r.frame_policy(), FramePolicy::Text);
         assert!(
-            r.snapshot(window()).frames.is_empty(),
-            "switching back to Text empties the dense frames it held"
+            r.snapshot(window())
+                .frames
+                .iter()
+                .all(|f| f.at >= switched_back),
+            "switching back to Text drops the dense frames it held"
         );
         assert!(
             eventually(|| {

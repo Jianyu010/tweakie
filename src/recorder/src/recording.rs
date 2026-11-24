@@ -1347,13 +1347,9 @@ fn run(
             // materialized on any display. A display a running tail waits for is captured at
             // the main rate instead: the tail is shorter than the other-display cadence.
             let tail_displays = lock(buffer).tail_displays.clone();
-            // A keyframe sample covers every display on the same slow cadence; only `Legacy`
-            // keeps the other-display rate lower than the main one.
-            let other_interval = if frame_policy.records_frames() {
-                config.other_frame_interval
-            } else {
-                config.keyframe_interval
-            };
+            // Other displays keep ADR-0003's lower cadence under both policies: sampling them
+            // for keyframes must not raise their screenshot and encode load above `Legacy`'s.
+            let other_interval = config.other_frame_interval;
             if let Some(main) = main_display
                 && !hold_off
             {

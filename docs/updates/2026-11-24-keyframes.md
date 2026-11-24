@@ -1,9 +1,12 @@
 - 2026-11-24 — **Four stable keyframes under the Text frame policy (#371)**: the S4 gate failed
   scenario 2 ("the chart I just scrolled past"), so the plan's keyframe intermediate state lands
-  before S5-4. Under `FramePolicy::Text` the recorder now samples each display every
-  `keyframe_interval` (default 1 s) and keeps a screen only when the previous sample of that
-  display was byte-identical, so only screens that came to rest become keyframes; that also means
-  a scrolling screen never evicts the last stable one. A keyframe's moment is the last sample
+  before S5-4. Under `FramePolicy::Text` the recorder now samples the cursor display every
+  `keyframe_interval` (default 1 s) and other displays at the existing 2 s cadence (keyframes
+  must not raise a secondary display's capture load), and keeps a screen only when the previous
+  sample of that display was byte-identical, so only screens that came to rest become keyframes;
+  that also means a scrolling screen never evicts the last stable one. The cursor display still
+  captures once a second to recognise a stable screen, so what disappears is the cursor crop and
+  the dense/sparse retention, not the capture itself. A keyframe's moment is the last sample
   that confirmed it on screen, so a still screen stays current (and in a clip) however long the
   user reads, while a screen left behind keeps the moment they left it; keyframes unseen for
   30 minutes are dropped. A change that is only a flicker (a taskbar clock tick, a blinking caret;
