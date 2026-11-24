@@ -34,17 +34,18 @@ use std::time::{Duration, SystemTime};
 use contracts::{Frame, FrameTier};
 
 /// Which frame track the Recorder runs (spec §5.1, plan S5-3). `Legacy` is ADR-0003's dense and
-/// sparse tiers. `Text` records no frames at all: the text ring carries history, the pixels stay
-/// out of the buffer, and the next snapshot carries no earlier screens. Events and bodies are
-/// unaffected either way, so switching does not change what the Recorder remembers besides
-/// pixels. S5-4 flips the default only after the S4 gate and the keyframe scenario say it is safe;
-/// leaving it at `Legacy` is the one-line rollback.
+/// sparse tiers. `Text` keeps no dense or sparse track: it samples slowly and keeps only up to
+/// four stable keyframes (spec §9 keyframe branch), enough for "the chart I just scrolled past"
+/// while the text ring carries the rest. Events and bodies are unaffected either way, so
+/// switching does not change what the Recorder remembers besides pixels. S5-4 flips the default
+/// only after the S4 gate and the keyframe branch are green; leaving it at `Legacy` is the
+/// one-line rollback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FramePolicy {
     /// Dense changed frames and sparse event-tied frames, as ADR-0003 describes.
     #[default]
     Legacy,
-    /// No frame track: text and events only.
+    /// No dense/sparse track; up to four stable keyframes.
     Text,
 }
 
@@ -65,12 +66,25 @@ const SPARSE_CAP: usize = 60;
 /// The bytes all frames of both tiers may take.
 const BUDGET: usize = 15 * 1024 * 1024;
 
+/// The most stable keyframes the `Text` policy keeps (spec §9 keyframe branch): enough to cover
+/// the screens of the last few windows or scroll positions without a dense track.
+const KEYFRAME_CAP: usize = 4;
+
+/// The bytes the keyframes may take, about one MiB across four downscaled screens.
+const KEYFRAME_BUDGET: usize = 1024 * 1024;
+
 /// Both tiers. Each display's newest frame is always dense.
 #[derive(Debug)]
 pub(crate) struct Frames {
     dense: DenseRing,
     sparse: SparseRing,
     budget: usize,
+    /// The `Text` policy's stable screens, oldest first, at most [`KEYFRAME_CAP`].
+    keyframes: VecDeque<Frame>,
+    keyframe_bytes: usize,
+    /// Per display, the digest of its last keyframe sample. Two identical samples in a row mean
+    /// the screen has been still for one keyframe interval, so it is worth keeping.
+    keyframe_samples: HashMap<u64, u64>,
 }
 
 impl Frames {
@@ -79,6 +93,9 @@ impl Frames {
             dense: DenseRing::new(dense),
             sparse: SparseRing::new(sparse, SPARSE_CAP),
             budget: BUDGET,
+            keyframes: VecDeque::new(),
+            keyframe_bytes: 0,
+            keyframe_samples: HashMap::new(),
         }
     }
 
@@ -119,14 +136,58 @@ impl Frames {
             .filter(|s| s.until >= cutoff)
             .map(|s| s.frame.clone())
             .chain(self.dense.since(cutoff))
+            .chain(self.keyframes.iter().filter(|f| f.at >= cutoff).cloned())
             .collect();
         out.sort_by_key(|f| f.at);
         out
     }
 
+    /// Offers one frame sampled under the `Text` policy. It becomes a keyframe only when its
+    /// display showed the same picture at the previous sample, so a screen that is scrolling or
+    /// otherwise changing never displaces the last stable screen. Returns whether one was kept.
+    pub(crate) fn sample_keyframe(&mut self, frame: Frame) -> bool {
+        let hash = digest(&frame.jpeg);
+        let display = frame.display;
+        if self.keyframe_samples.insert(display, hash) != Some(hash) {
+            return false;
+        }
+        // The same picture again: the screen has been still for one interval. Keep it once; a
+        // screen that changes and later returns is a new stable screen and is kept again.
+        if self
+            .keyframes
+            .iter()
+            .rev()
+            .find(|f| f.display == display)
+            .is_some_and(|f| digest(&f.jpeg) == hash)
+        {
+            return false;
+        }
+        self.keyframe_bytes += size(&frame);
+        self.keyframes.push_back(frame);
+        while self.keyframes.len() > KEYFRAME_CAP {
+            self.drop_oldest_keyframe();
+        }
+        // The cap bounds memory; the byte budget bounds quality: a high-resolution screen that
+        // costs more than its share thins the older ones. The newest frame always stays.
+        while self.keyframe_bytes > KEYFRAME_BUDGET && self.keyframes.len() > 1 {
+            self.drop_oldest_keyframe();
+        }
+        true
+    }
+
+    fn drop_oldest_keyframe(&mut self) {
+        if let Some(gone) = self.keyframes.pop_front() {
+            self.keyframe_bytes = self.keyframe_bytes.saturating_sub(size(&gone));
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.dense.clear();
         self.sparse.frames.clear();
+        self.keyframes.clear();
+        self.keyframe_bytes = 0;
+        // The picture before a clear must not count as a stable sample after it.
+        self.keyframe_samples.clear();
     }
 
     /// Drops every frame of a display that is no longer attached. Its last frame would otherwise
@@ -136,6 +197,11 @@ impl Frames {
         self.sparse
             .frames
             .retain(|shown| displays.contains(&shown.frame.display));
+        self.keyframes
+            .retain(|frame| displays.contains(&frame.display));
+        self.keyframe_bytes = self.keyframes.iter().map(size).sum();
+        self.keyframe_samples
+            .retain(|display, _| displays.contains(display));
     }
 }
 

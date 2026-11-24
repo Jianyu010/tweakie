@@ -93,6 +93,10 @@ pub enum FrameTier {
     Sparse,
     /// Recorded in a tail.
     Tail,
+    /// A stable screen kept under the `Text` frame policy (spec §9 keyframe branch): at most
+    /// four, each unchanged since the previous keyframe sample. It covers "the chart I just
+    /// scrolled past" while the dense and sparse tracks are off, and a tail never carries one.
+    Keyframe,
 }
 
 /// A full-resolution crop around the cursor, so small text stays legible.

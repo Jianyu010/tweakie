@@ -11,7 +11,9 @@ use std::time::{Duration, SystemTime};
 
 use crate::attention::{Visit, visits};
 use common::one_line;
-use contracts::{AttentionClip, AttentionEvent, AttentionEventKind, ContextPacket, EarlierFrame};
+use contracts::{
+    AttentionClip, AttentionEvent, AttentionEventKind, ContextPacket, EarlierFrame, FrameTier,
+};
 
 /// How far back the timeline reaches.
 const TIMELINE: Duration = Duration::from_secs(120);
@@ -206,7 +208,7 @@ fn ago(now: SystemTime, at: SystemTime) -> String {
 /// The screens of the window visits the hunter's attention picked, oldest first, each labelled
 /// with its window, how long it was on screen and where focus went next.
 fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) -> Vec<EarlierFrame> {
-    visits(clip)
+    let mut out: Vec<EarlierFrame> = visits(clip)
         .iter()
         .map(|visit| EarlierFrame {
             // The screen's own time, not the ask's: a visit can end seconds before the hotkey.
@@ -215,7 +217,31 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
             label: visit_label(now, visit, displays),
             jpeg: visit.frame.jpeg.clone(),
         })
-        .collect()
+        .collect();
+    // A stable keyframe is not tied to a window visit: the chart the user scrolled past within
+    // the page they are still on belongs to no completed visit, and visits alone keeps only the
+    // newest screen of that visit. The Text frame policy keeps these keyframes for that ask
+    // (spec §9), so attach the ones no visit already carries. Under Text every clip frame is a
+    // keyframe, so the union is still at most the four keyframes; Legacy has none.
+    let mut seen: Vec<(u64, SystemTime)> = out.iter().map(|f| (f.display, f.at)).collect();
+    for frame in clip
+        .frames
+        .iter()
+        .filter(|frame| frame.tier == FrameTier::Keyframe)
+    {
+        if seen.contains(&(frame.display, frame.at)) {
+            continue;
+        }
+        seen.push((frame.display, frame.at));
+        out.push(EarlierFrame {
+            at: frame.at,
+            display: frame.display,
+            label: format!("the screen {} ago", ago(now, frame.at)),
+            jpeg: frame.jpeg.clone(),
+        });
+    }
+    out.sort_by_key(|f| f.at);
+    out
 }
 
 /// The label of one picked visit. Only the pre-track visit — the window the track never knew —
@@ -330,6 +356,48 @@ mod tests {
         assert_eq!(
             packet.earlier_frames[0].label,
             "Safari — \"Paper\", on screen 8 s, before switching to Xcode 2.0 s ago"
+        );
+    }
+
+    #[test]
+    fn a_stable_keyframe_within_the_current_visit_is_attached_beside_its_newest_screen() {
+        // The user scrolled down the results page: the chart was the stable screen before the
+        // scroll, the newest keyframe is the post-scroll view. Visits keep only the newest screen
+        // of the visit, so without the keyframes the chart would be lost (S4-2 scenario 2).
+        let mut chart = frame(2, 1);
+        chart.tier = FrameTier::Keyframe;
+        let mut after_scroll = frame(9, 2);
+        after_scroll.tier = FrameTier::Keyframe;
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![
+                focus(0, "Chrome", "Results"),
+                focus(10, "Chrome", "Results"),
+            ],
+            frames: vec![chart, after_scroll],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+
+        let shown: Vec<u8> = packet
+            .earlier_frames
+            .iter()
+            .map(|frame| frame.jpeg[0])
+            .collect();
+        assert_eq!(
+            shown,
+            [1, 2],
+            "the pre-scroll chart and the visit's newest screen, oldest first"
+        );
+        let labels: Vec<&str> = packet
+            .earlier_frames
+            .iter()
+            .map(|frame| frame.label.as_str())
+            .collect();
+        assert!(
+            labels.contains(&"the screen 8.0 s ago"),
+            "a keyframe says how old it is: {labels:?}"
         );
     }
 

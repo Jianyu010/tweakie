@@ -66,9 +66,14 @@ pub struct RecorderConfig {
     /// default 5). The recorder keeps the setting; the Probe's sampling loop reads it when it
     /// lands (plan S6).
     pub text_span_settle_secs: u64,
-    /// Which frame track the loop runs (spec §5.1). Default `Legacy`: turning pixels off waits
-    /// for the S4 gate and its keyframe branch (plan S5-3/S5-4).
+    /// Which frame track the loop runs (spec §5.1). `Legacy` is today's dense/sparse track;
+    /// `Text` keeps only stable keyframes (spec §9). Default `Legacy`: the flip waits for the S4
+    /// gate and its keyframe branch (plan S5-3/S5-4).
     pub frame_policy: FramePolicy,
+    /// How often the `Text` policy samples a screen for a stable keyframe (spec §9 keyframe
+    /// branch). A sample is kept only when the next one shows the same picture, so a screen is
+    /// a keyframe after it has been still for one interval. Unused under `Legacy`.
+    pub keyframe_interval: Duration,
 }
 
 impl Default for RecorderConfig {
@@ -92,6 +97,9 @@ impl Default for RecorderConfig {
             text_span_chars: proactive.text_span_chars,
             text_span_settle_secs: proactive.text_span_settle_secs,
             frame_policy: FramePolicy::default(),
+            // One second is the scroll-settle window (frames.rs ties a run of scrolls 1 s after
+            // its last event): a screen that stops changing becomes a keyframe right after.
+            keyframe_interval: Duration::from_secs(1),
         }
     }
 }
@@ -146,6 +154,9 @@ struct Buffer {
     /// The live frame policy (spec §5.1). The loop reads it each tick; switching to `Text` also
     /// empties the frame track, so the next clip carries no earlier screens.
     frame_policy: FramePolicy,
+    /// When the frame policy last changed: a capture that began earlier is not buffered under
+    /// the new policy, whichever way the switch went.
+    frame_policy_set_at: SystemTime,
     /// The latest note per kind of failure (frames, focus, input), replaced as it changes.
     notes: Vec<(&'static str, Issue)>,
 }
@@ -169,6 +180,7 @@ impl Buffer {
             spans_cleared_at: SystemTime::UNIX_EPOCH,
             recording: false,
             frame_policy: config.frame_policy,
+            frame_policy_set_at: SystemTime::UNIX_EPOCH,
             notes: Vec::new(),
         }
     }
@@ -320,13 +332,30 @@ impl Drop for TailCapture {
 /// capture, clear the buffer and set `paused`, and this frame must not refill it. An excluded
 /// app does not hold a frame back: the driver already left its pixels out.
 fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> bool {
-    b.frame_policy.records_frames()
-        && !b.own_front
+    !b.own_front
         && !b.focus_unknown
         && b.paused.is_none()
         && !b.blind
         && capture_started >= b.active_since
+        // A capture that began before the frame policy last changed must not refill the track
+        // the switch just emptied, under either policy.
+        && capture_started >= b.frame_policy_set_at
         && policy_revision == b.policy.revision()
+}
+
+/// Stores a captured frame under the live policy: the dense track for `Legacy`, the stable
+/// keyframe ring for `Text`. The caller has already checked [`may_buffer`].
+fn buffer_frame(b: &mut Buffer, frame: Frame, display: u64) {
+    if b.frame_policy.records_frames() {
+        if !b.frames.push(frame) {
+            // The display's screen did not change: a tail may safely use its newest stored frame.
+            note_unchanged_screen(b, display);
+        }
+    } else {
+        // Only a screen that stayed still since the previous sample is kept.
+        b.frames.sample_keyframe(frame);
+    }
+    b.note("frames", None);
 }
 
 /// Clears the buffer when another in-process writer published a capture-policy revision this
@@ -453,21 +482,23 @@ impl Recording {
         }
     }
 
-    /// Applies the frame policy without a restart (spec §5.1, plan S5-3). Switching to `Text`
-    /// stops captures and empties the frame track in the same step, so the next snapshot carries
-    /// no earlier screens. Switching back to `Legacy` starts recording frames again from that
-    /// moment; it does not bring back what the `Text` policy dropped.
+    /// Applies the frame policy without a restart (spec §5.1, plan S5-3). A switch empties the
+    /// frame track in the same step, so the next snapshot carries only what the new policy
+    /// captures: `Legacy` starts its dense track from that moment, `Text` starts sampling stable
+    /// keyframes. Neither brings back what the other dropped.
     pub(crate) fn set_frame_policy(&self, policy: FramePolicy) {
         let mut b = lock(&self.buffer);
         if b.frame_policy == policy {
             return;
         }
         b.frame_policy = policy;
-        // Nothing captured under the old policy applies to the new one: start the track empty.
+        b.frame_policy_set_at = SystemTime::now();
+        // The tracks are not comparable across policies (dense frames versus keyframes), and a
+        // switch is the moment the caller asked for the other one: start empty either way.
         b.frames.clear();
-        // A `frames` issue describes captures of the old track, and none of the new policy's
-        // captures run under `Text` to clear it: drop it here, and any failure the new policy
-        // hits sets it again.
+        // A `frames` issue describes captures of the old track, and the new policy's own
+        // captures may never run (a `frames` note needs a capture to clear it): drop it here,
+        // and any failure the new policy hits sets it again.
         b.note("frames", None);
     }
 
@@ -798,26 +829,32 @@ impl Recording {
         // The loop captures this display at the main rate while the tail runs, even when the
         // pointer stayed on another display: a short tail would otherwise miss its only screen.
         // The guard removes only this tail's entry when it ends, so overlapping tails keep theirs.
-        let tail_capture = returned
-            .as_ref()
-            .and_then(|app| app.display)
-            .map(|display| display.0)
-            .or_else(|| {
-                // The window's display is unknown: with one attached display there is only one
-                // screen it can be, and the tail may still use it if its capture confirms it.
-                let b = lock(&self.buffer);
-                (b.attached.len() == 1).then(|| b.attached[0])
-            })
-            .map(|display| {
-                let token = self.next_tail.fetch_add(1, Ordering::Relaxed);
-                lock(&self.buffer)
-                    .tail_displays
-                    .push((token, display, false));
-                TailCapture {
-                    buffer: self.buffer.clone(),
-                    token,
-                }
-            });
+        // A `Text` tail carries no frames, so no display is held at the main rate for it.
+        let tail_capture = if lock(&self.buffer).frame_policy.records_frames() {
+            returned
+                .as_ref()
+                .and_then(|app| app.display)
+                .map(|display| display.0)
+                .or_else(|| {
+                    // The window's display is unknown: with one attached display there is only
+                    // one screen it can be, and the tail may still use it if its capture
+                    // confirms it.
+                    let b = lock(&self.buffer);
+                    (b.attached.len() == 1).then(|| b.attached[0])
+                })
+                .map(|display| {
+                    let token = self.next_tail.fetch_add(1, Ordering::Relaxed);
+                    lock(&self.buffer)
+                        .tail_displays
+                        .push((token, display, false));
+                    TailCapture {
+                        buffer: self.buffer.clone(),
+                        token,
+                    }
+                })
+        } else {
+            None
+        };
 
         // The Recorder loop keeps capturing; this only waits for the tail to be long enough.
         let started = Instant::now();
@@ -892,71 +929,76 @@ impl Recording {
         // The tail is one window. Keep only frames of the returned window's display captured
         // after `left_at`; a pre-switch frame may show another window on a display that simply
         // was not re-sampled during a short tail. If the display is unknown, attach no screen
-        // rather than another monitor's image under this label.
-        let frames: Vec<Frame> = match returned.as_ref().and_then(|app| app.display) {
-            Some(display) => {
-                let all: Vec<Frame> = b
-                    .frames
-                    .since(from)
-                    .into_iter()
-                    .filter(|frame| frame.display == display.0)
-                    .collect();
-                let after: Vec<Frame> = all
-                    .iter()
-                    .filter(|frame| frame.at >= left_at)
-                    .cloned()
-                    .collect();
-                if after.is_empty() {
-                    // An unchanged screen after `left_at` is not stored again (the capture is
-                    // byte-identical), so the display's newest frame is what is on screen now --
-                    // but only when this tail actually captured it and saw it unchanged. If
-                    // every capture was held off (focus kept moving), the stored frame may be
-                    // stale and must not be attached under this label.
-                    if tail_saw_unchanged(&b, tail_capture.as_ref(), display.0) {
-                        all.into_iter().last().into_iter().collect()
+        // rather than another monitor's image under this label. The `Text` policy keeps no
+        // frame track, so its tails are events and text only.
+        let frames: Vec<Frame> = if !b.frame_policy.records_frames() {
+            Vec::new()
+        } else {
+            match returned.as_ref().and_then(|app| app.display) {
+                Some(display) => {
+                    let all: Vec<Frame> = b
+                        .frames
+                        .since(from)
+                        .into_iter()
+                        .filter(|frame| frame.display == display.0)
+                        .collect();
+                    let after: Vec<Frame> = all
+                        .iter()
+                        .filter(|frame| frame.at >= left_at)
+                        .cloned()
+                        .collect();
+                    if after.is_empty() {
+                        // An unchanged screen after `left_at` is not stored again (the capture is
+                        // byte-identical), so the display's newest frame is what is on screen now --
+                        // but only when this tail actually captured it and saw it unchanged. If
+                        // every capture was held off (focus kept moving), the stored frame may be
+                        // stale and must not be attached under this label.
+                        if tail_saw_unchanged(&b, tail_capture.as_ref(), display.0) {
+                            all.into_iter().last().into_iter().collect()
+                        } else {
+                            Vec::new()
+                        }
                     } else {
-                        Vec::new()
+                        after
                     }
-                } else {
-                    after
                 }
-            }
-            None => {
-                // With one attached display there is no other monitor to confuse. With more
-                // than one, the returned display is unknown: attach nothing.
-                let all: Vec<Frame> = b
-                    .frames
-                    .since(from)
-                    .into_iter()
-                    .filter(|frame| frame.at >= left_at)
-                    .collect();
-                let mut ids: Vec<u64> = all.iter().map(|frame| frame.display).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                let single = if b.attached.len() == 1 {
-                    Some(b.attached[0])
-                } else if b.attached.is_empty() && ids.len() == 1 {
-                    Some(ids[0])
-                } else {
-                    None
-                };
-                match single {
-                    // An unchanged screen is not stored again. As on the known-display path,
-                    // use the only display's newest frame when this tail's capture confirmed
-                    // the screen did not change.
-                    Some(display)
-                        if all.is_empty()
-                            && tail_saw_unchanged(&b, tail_capture.as_ref(), display) =>
-                    {
-                        b.frames
-                            .since(from)
-                            .into_iter()
-                            .rfind(|frame| frame.display == display)
-                            .into_iter()
-                            .collect()
+                None => {
+                    // With one attached display there is no other monitor to confuse. With more
+                    // than one, the returned display is unknown: attach nothing.
+                    let all: Vec<Frame> = b
+                        .frames
+                        .since(from)
+                        .into_iter()
+                        .filter(|frame| frame.at >= left_at)
+                        .collect();
+                    let mut ids: Vec<u64> = all.iter().map(|frame| frame.display).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let single = if b.attached.len() == 1 {
+                        Some(b.attached[0])
+                    } else if b.attached.is_empty() && ids.len() == 1 {
+                        Some(ids[0])
+                    } else {
+                        None
+                    };
+                    match single {
+                        // An unchanged screen is not stored again. As on the known-display path,
+                        // use the only display's newest frame when this tail's capture confirmed
+                        // the screen did not change.
+                        Some(display)
+                            if all.is_empty()
+                                && tail_saw_unchanged(&b, tail_capture.as_ref(), display) =>
+                        {
+                            b.frames
+                                .since(from)
+                                .into_iter()
+                                .rfind(|frame| frame.display == display)
+                                .into_iter()
+                                .collect()
+                        }
+                        Some(_) if ids.len() == 1 => all,
+                        _ => Vec::new(),
                     }
-                    Some(_) if ids.len() == 1 => all,
-                    _ => Vec::new(),
                 }
             }
         };
@@ -1157,16 +1199,25 @@ fn run(
             }
         }
 
-        // The `Text` policy records no frames, so the driver is not asked for a screen at all:
-        // the event watch and the text ring keep running, and focus/pause polling is unchanged.
-        // A capture already in flight when the policy switches is stopped by `may_buffer`.
-        if lock(buffer).frame_policy.records_frames()
-            && last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval)
-        {
+        // `Legacy` captures at the frame interval; `Text` samples slowly for a stable keyframe
+        // (spec §9 keyframe branch). The event watch and the text ring keep running either way,
+        // and a capture already in flight when the policy switches is stopped by `may_buffer`.
+        let frame_policy = lock(buffer).frame_policy;
+        let frame_interval = if frame_policy.records_frames() {
+            config.frame_interval
+        } else {
+            config.keyframe_interval
+        };
+        if last_frame.is_none_or(|t| t.elapsed() >= frame_interval) {
             last_frame = Some(Instant::now());
             // The crop is around the cursor, so its center is read now; if that fails the frame
-            // is still taken, without a crop.
-            let cursor = config.cursor_crop_size.and_then(|_| driver.cursor().ok());
+            // is still taken, without a crop. A keyframe is compared on the screen alone, so it
+            // carries no crop.
+            let cursor = if frame_policy.records_frames() {
+                config.cursor_crop_size.and_then(|_| driver.cursor().ok())
+            } else {
+                None
+            };
             let cursor_crop =
                 config
                     .cursor_crop_size
@@ -1221,7 +1272,11 @@ fn run(
                         // Stamped once the capture is done: it shows the screen up to then.
                         at: SystemTime::now(),
                         display: shot_display,
-                        tier: FrameTier::Dense,
+                        tier: if frame_policy.records_frames() {
+                            FrameTier::Dense
+                        } else {
+                            FrameTier::Keyframe
+                        },
                         jpeg: shot.jpeg,
                         cursor_crop,
                     };
@@ -1232,12 +1287,7 @@ fn run(
                     // the focus read cannot rule out, is dropped the same way when that changed
                     // during the capture.
                     if may_buffer(&b, capture_started, policy_revision) {
-                        if !b.frames.push(frame) {
-                            // The display's screen did not change: a tail may safely use its
-                            // newest stored frame.
-                            note_unchanged_screen(&mut b, shot_display);
-                        }
-                        b.note("frames", None);
+                        buffer_frame(&mut b, frame, shot_display);
                     }
                 }
                 Err(e) => {
@@ -1251,11 +1301,11 @@ fn run(
                 }
             }
 
-            // The policy can switch while this tick runs: the interval and crop above belong to
-            // the old one, and `may_buffer` would only drop the frames after the driver had
-            // already taken them. Take no display this tick; the next one starts under the new
-            // policy.
-            if !lock(buffer).frame_policy.records_frames() {
+            // The policy can switch while this tick runs: the interval, crop and tier above
+            // belong to the old one, and `may_buffer` would only drop the frames after the
+            // driver had already taken them. Take no display this tick; the next one starts
+            // under the new policy.
+            if lock(buffer).frame_policy != frame_policy {
                 hold_off = true;
             }
 
@@ -1265,6 +1315,13 @@ fn run(
             // materialized on any display. A display a running tail waits for is captured at
             // the main rate instead: the tail is shorter than the other-display cadence.
             let tail_displays = lock(buffer).tail_displays.clone();
+            // A keyframe sample covers every display on the same slow cadence; only `Legacy`
+            // keeps the other-display rate lower than the main one.
+            let other_interval = if frame_policy.records_frames() {
+                config.other_frame_interval
+            } else {
+                config.keyframe_interval
+            };
             if let Some(main) = main_display
                 && !hold_off
             {
@@ -1279,7 +1336,7 @@ fn run(
                         || (!tailed
                             && next_other
                                 .get(&display.0)
-                                .is_some_and(|last| last.elapsed() < config.other_frame_interval))
+                                .is_some_and(|last| last.elapsed() < other_interval))
                     {
                         continue;
                     }
@@ -1315,17 +1372,18 @@ fn run(
                             let frame = Frame {
                                 at: SystemTime::now(),
                                 display: shot_display,
-                                tier: FrameTier::Dense,
+                                tier: if frame_policy.records_frames() {
+                                    FrameTier::Dense
+                                } else {
+                                    FrameTier::Keyframe
+                                },
                                 jpeg: shot.jpeg,
                                 // Other displays never carry a crop (ADR-0003).
                                 cursor_crop: None,
                             };
                             let mut b = lock(buffer);
                             if may_buffer(&b, capture_started, policy_revision) {
-                                if !b.frames.push(frame) {
-                                    note_unchanged_screen(&mut b, shot_display);
-                                }
-                                b.note("frames", None);
+                                buffer_frame(&mut b, frame, shot_display);
                             }
                         }
                         Err(e) => {
