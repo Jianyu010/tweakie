@@ -358,7 +358,7 @@ D 守的是"S3-4 的强制兜底真的把图带回来了"。最容易跳过这�
 | S5-1 | `TextSpan` 环 + `record_span()` / `clear()` | `recorder/src/text_ring.rs`（新） | `text_ring = false` | 4 |
 | S5-2 | `RecorderConfig` 新字段（含 events 600→1800 s）+ `AttentionClip{spans}` | `recorder/src/recording.rs` + `contracts/src/attention.rs:11` | 同上 | 4 |
 | S5-3 | `frame_policy = Legacy` 灰度闸（默认仍 Legacy） | `recorder/src/frames.rs` | 改回 Legacy | 3 |
-| S5-4 | **翻转默认 `frame_policy = Text`** + 发版说明 | `recorder/src/recording.rs` | 改回 Legacy | 1 |
+| S5-4 | **翻转默认 `frame_policy = Text`** + 发版说明（前置：#371 关键帧） | `recorder/src/recording.rs` | 改回 Legacy | 1 |
 | S5-5 | 对照测量：CPU / 内存 / "刚才那页"质量（**以翻转为前提**） | spec §12 指标 | — | 2 |
 | S5-6 | 删帧轨 + `AttentionTail.frames`（**下一版**，破坏性 `!`） | `contracts` + `recorder` | 版本回退 | 5 |
 
@@ -390,9 +390,11 @@ probe (L3) 读正文 → 切成 text-span-chars 的窗口 → recorder::record_s
 v2 稿从"S5-3 加闸（默认 Legacy）"直接跳到"S5-5 删码"，中间**没有人把默认翻到 Text**，M2 却宣称"帧轨关掉"——评审指出后拆成四步：
 
 - **S5-3** 只装闸，默认 `Legacy`，帧照跑（前置：**S4-3 已过**）；
-- **S5-4** 把默认翻到 `Text`，发版说明写清"正文环接管历史，帧轨可一键回退"；
+- **S5-4** 把默认翻到 `Text`，发版说明写清"正文环接管历史，帧轨可一键回退"（前置：**关键帧中间态 #371 已落**——S4-3 触发了 §8 的条件分支）；
 - **S5-5** 对照测量，**前提是 S5-4 已翻转**：①CPU/内存（Windows 单显示器 + 裁切口径 14 400 次编码/h → 0；macOS 7 200/h——前提别省，见 spec §7）；②"刚才那页"回答质量（S4-2 场景 2 复测）；③正文环自身成本（每次稳定切换一次 UIA 读，预期 10–40 s CPU/天）；
 - **S5-6** 删帧轨（`earlier_frames` + `AttentionTail.frames`）在 S5-5 数据**连续两个版本达标**之后、下一版发；破坏性变更（升 `PROTOCOL_VERSION`），单独写变更记录。**这条是流程纪律，不是技术判断。**
+
+**S5-3 实施记录（#329，2026-11-24）**：`FramePolicy` 落在 `recorder/src/frames.rs`，`RecorderConfig.frame_policy` 默认 `Legacy`；循环每 tick 读一次策略，`Text` 时完全不调用 `driver.screenshot`（主屏、其他屏与 tail 的取帧都在同一闸门后），事件轨、点击/滚动 watch 与正文环不受影响。`Recorder::set_frame_policy` 可运行时切换：切到 `Text` 同一步清空已缓存的帧，`may_buffer` 也拒绝切换前已在途的捕获；切回 `Legacy` 从当刻重新采帧，不恢复被 `Text` 丢掉的旧帧——开关可逆，默认翻转仍留到 S5-4（且等 #371）。
 
 ---
 
@@ -582,7 +584,7 @@ S0–S6 共 **29 步 → 30 个 PR**（S3-5 拆成装配与 UI 两个）；加�
 | S5-1 | `feat(recorder): a text-span ring beside the event ring` | S1-1 | 4 |
 | S5-2 | `feat(recorder): carry spans in the attention clip and widen the event window` | S5-1 | 4 |
 | S5-3 | `feat(recorder): gate the frame track behind frame_policy` | **S4-3**、S5-2 | 3 |
-| S5-4 | `feat(recorder): flip the frame policy default to Text` | S5-3 | 1 |
+| S5-4 | `feat(recorder): flip the frame policy default to Text` | S5-3、#371（关键帧） | 1 |
 | S5-5 | `test(recorder): measure the frame track's cost after the default flip` | S5-4 | 2 |
 | S5-6 | `feat(contracts)!: drop earlier_frames and the frame tail` | S5-5（+两个版本） | 5 |
 | S6-1 | `feat(ambient): a timer-driven judge schedule that always carries a digest` | S5-2 | 4 |
