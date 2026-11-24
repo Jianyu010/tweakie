@@ -85,6 +85,9 @@ pub struct Ledger {
     recent: VecDeque<UsageRecord>,
     detail_keep: usize,
     retain_hours: u64,
+    /// `[usage] retain-days = 0`: keep only the current UTC day's hours rather than a sliding
+    /// hour window.
+    today_only: bool,
     /// The hour last pruned, so the once-per-hour check is not repeated on every call with a
     /// DELETE that would remove nothing.
     last_prune_hour: Option<u64>,
@@ -107,6 +110,7 @@ impl Ledger {
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
             retain_hours: DEFAULT_RETAIN_HOURS,
+            today_only: false,
             last_prune_hour: None,
             issues: Vec::new(),
             store: Some(store),
@@ -128,6 +132,7 @@ impl Ledger {
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
             retain_hours: DEFAULT_RETAIN_HOURS,
+            today_only: false,
             last_prune_hour: None,
             issues: Vec::new(),
         }
@@ -305,8 +310,13 @@ impl Ledger {
             return Vec::new();
         }
         self.last_prune_hour = Some(hour);
-        // `hour` is in seconds, so the retention window must be converted from hours too.
-        let cutoff = hour.saturating_sub(self.retain_hours.saturating_mul(SECONDS_PER_HOUR));
+        // `hour` is in seconds, so the retention window must be converted from hours too. A
+        // retention of 0 days means "today", i.e. from the start of the current UTC day.
+        let cutoff = if self.today_only {
+            hour.saturating_sub(hour % (24 * SECONDS_PER_HOUR))
+        } else {
+            hour.saturating_sub(self.retain_hours.saturating_mul(SECONDS_PER_HOUR))
+        };
         if cutoff == 0 {
             return Vec::new();
         }
@@ -323,9 +333,10 @@ impl Ledger {
     }
 
     /// The `[usage] retain-days` setting: how long hourly buckets are kept. A shorter window
-    /// prunes at once; 0 keeps only the current day.
+    /// prunes at once; 0 keeps only the current UTC day's hours.
     pub fn set_retain_days(&mut self, days: u64) {
         self.retain_hours = days.saturating_mul(24);
+        self.today_only = days == 0;
         self.last_prune_hour = None;
         let _ = self.prune_to(SystemTime::now());
     }
@@ -706,6 +717,29 @@ mod tests {
         let later = ledger.totals(hour + 3_600, hour + 7_200, UsageMode::Dialogue);
         assert_eq!(later.calls, 1);
         assert_eq!(later.input_tokens, 20);
+    }
+
+    #[test]
+    fn zero_retain_days_keeps_only_todays_hours() {
+        let now = SystemTime::now();
+        let hour = hour_start(now);
+        let day_start = hour - hour % (24 * SECONDS_PER_HOUR);
+        let yesterday = day_start - SECONDS_PER_HOUR;
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(yesterday + 1, UsageMode::Dialogue, 1, 1));
+        ledger.charge(record(day_start + 1, UsageMode::Dialogue, 2, 2));
+
+        ledger.set_retain_days(0);
+        assert_eq!(
+            ledger.bucket(yesterday, UsageMode::Dialogue).calls,
+            0,
+            "an hour from the previous UTC day is gone"
+        );
+        assert_eq!(
+            ledger.bucket(day_start, UsageMode::Dialogue).calls,
+            1,
+            "today's hours stay"
+        );
     }
 
     #[test]
