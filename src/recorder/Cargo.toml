@@ -11,6 +11,9 @@ common.workspace = true
 contracts.workspace = true
 driver.workspace = true
 rules.workspace = true
+# Comparing two captures of the same view (a clock tick, a caret) to one keyframe slot: only
+# the JPEG decoder is needed, and only on a screen change that became stable.
+image = { version = "0.25.9", default-features = false, features = ["jpeg"] }
 
 [lints]
 workspace = true
