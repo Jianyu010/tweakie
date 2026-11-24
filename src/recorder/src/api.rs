@@ -7,6 +7,7 @@ use common::Cancel;
 use contracts::{AttentionClip, AttentionTail, TailKind, TextSpan};
 use driver::{FocusEvents, OsDriver};
 
+pub use crate::frames::FramePolicy;
 pub use crate::recording::RecorderConfig;
 use crate::recording::Recording;
 
@@ -78,6 +79,21 @@ impl Recorder {
     /// also empties the ring at once: the next clip carries screens and events only.
     pub fn set_text_ring_enabled(&self, enabled: bool) {
         self.recording.set_text_ring_enabled(enabled);
+    }
+
+    /// Applies the frame policy without a restart (spec §5.1, plan S5-3): `Legacy` keeps ADR-0003's
+    /// dense and sparse frame tracks; `Text` records no frames. Switching to `Text` also empties
+    /// the frames already buffered, so the next snapshot carries no earlier screens, while focus,
+    /// clicks, scrolls and the text-span ring keep working. The switch is reversible: `Legacy`
+    /// starts capturing frames again from that moment. Default is `Legacy` until S5-4 flips it;
+    /// setting `Legacy` is the one-line rollback.
+    pub fn set_frame_policy(&self, policy: FramePolicy) {
+        self.recording.set_frame_policy(policy);
+    }
+
+    /// The frame policy in force.
+    pub fn frame_policy(&self) -> FramePolicy {
+        self.recording.frame_policy()
     }
 
     /// Applies the event-retention window derived from `look-every-secs`
@@ -2178,6 +2194,79 @@ mod tests {
         r.set_text_ring_enabled(true);
         assert!(r.record_span(span("example.com", "after", 3)));
         assert_eq!(r.recording.spans(10)[0].text, "after");
+        r.stop();
+    }
+
+    #[test]
+    fn the_text_frame_policy_records_no_frames_but_keeps_events_and_bodies() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                frame_policy: FramePolicy::Text,
+                ..fast()
+            },
+        );
+        r.set_allowed_apps(vec!["com.apple.preview".into()]);
+        r.start();
+        driver.click();
+        assert!(eventually(|| !r.snapshot(window()).events.is_empty()));
+        assert_eq!(
+            driver.captures.load(Ordering::Relaxed),
+            0,
+            "the Text policy must not ask the driver for a screen"
+        );
+        assert!(r.snapshot(window()).frames.is_empty());
+        assert!(
+            r.record_span(span("example.com", "body", 1)),
+            "the text ring is unaffected by the frame policy"
+        );
+        let clip = r.snapshot(window());
+        assert_eq!(clip.spans.len(), 1);
+        assert!(clip.frames.is_empty());
+        r.stop();
+    }
+
+    #[test]
+    fn the_frame_policy_switch_is_reversible_and_text_drops_the_frames_it_held() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                frame_policy: FramePolicy::Text,
+                ..fast()
+            },
+        );
+        r.set_allowed_apps(vec!["com.apple.preview".into()]);
+        r.start();
+        assert_eq!(r.frame_policy(), FramePolicy::Text);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(driver.captures.load(Ordering::Relaxed), 0);
+
+        r.set_frame_policy(FramePolicy::Legacy);
+        assert_eq!(r.frame_policy(), FramePolicy::Legacy);
+        assert!(
+            eventually(|| !r.snapshot(window()).frames.is_empty()),
+            "Legacy starts capturing frames again"
+        );
+
+        r.set_frame_policy(FramePolicy::Text);
+        assert_eq!(r.frame_policy(), FramePolicy::Text);
+        assert!(
+            r.snapshot(window()).frames.is_empty(),
+            "switching to Text empties the frames it already held"
+        );
+        // Let a capture that was already in flight before the switch finish; it must not refill
+        // the ring (may_buffer sees the new policy).
+        std::thread::sleep(Duration::from_millis(30));
+        let captures = driver.captures.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            driver.captures.load(Ordering::Relaxed),
+            captures,
+            "no screen is captured while the policy is Text"
+        );
+        assert!(r.snapshot(window()).frames.is_empty());
         r.stop();
     }
 

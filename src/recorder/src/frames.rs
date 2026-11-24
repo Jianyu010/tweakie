@@ -33,6 +33,28 @@ use std::time::{Duration, SystemTime};
 
 use contracts::{Frame, FrameTier};
 
+/// Which frame track the Recorder runs (spec §5.1, plan S5-3). `Legacy` is ADR-0003's dense and
+/// sparse tiers. `Text` records no frames at all: the text ring carries history, the pixels stay
+/// out of the buffer, and the next snapshot carries no earlier screens. Events and bodies are
+/// unaffected either way, so switching does not change what the Recorder remembers besides
+/// pixels. S5-4 flips the default only after the S4 gate and the keyframe scenario say it is safe;
+/// leaving it at `Legacy` is the one-line rollback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FramePolicy {
+    /// Dense changed frames and sparse event-tied frames, as ADR-0003 describes.
+    #[default]
+    Legacy,
+    /// No frame track: text and events only.
+    Text,
+}
+
+impl FramePolicy {
+    /// Whether this policy records frames.
+    pub(crate) fn records_frames(self) -> bool {
+        matches!(self, FramePolicy::Legacy)
+    }
+}
+
 /// A hard cap on top of the time window (10 s at 2 fps is 20 frames), so a wall clock that steps
 /// back, which stops pruning until it catches up, cannot grow the ring without bound.
 const MAX_FRAMES: usize = 64;

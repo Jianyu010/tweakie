@@ -19,7 +19,7 @@ use driver::{
 };
 
 use crate::events::EventTrack;
-use crate::frames::Frames;
+use crate::frames::{FramePolicy, Frames};
 use crate::pause;
 use crate::text_ring::{self, TextRing};
 
@@ -66,6 +66,9 @@ pub struct RecorderConfig {
     /// default 5). The recorder keeps the setting; the Probe's sampling loop reads it when it
     /// lands (plan S6).
     pub text_span_settle_secs: u64,
+    /// Which frame track the loop runs (spec §5.1). Default `Legacy`: turning pixels off waits
+    /// for the S4 gate and its keyframe branch (plan S5-3/S5-4).
+    pub frame_policy: FramePolicy,
 }
 
 impl Default for RecorderConfig {
@@ -88,6 +91,7 @@ impl Default for RecorderConfig {
             text_span_keep: proactive.text_span_keep,
             text_span_chars: proactive.text_span_chars,
             text_span_settle_secs: proactive.text_span_settle_secs,
+            frame_policy: FramePolicy::default(),
         }
     }
 }
@@ -139,6 +143,9 @@ struct Buffer {
     /// Between `start` and `stop`. A callback the driver was already running when recording
     /// stopped checks it, so it cannot refill the buffer `stop` just cleared.
     recording: bool,
+    /// The live frame policy (spec §5.1). The loop reads it each tick; switching to `Text` also
+    /// empties the frame track, so the next clip carries no earlier screens.
+    frame_policy: FramePolicy,
     /// The latest note per kind of failure (frames, focus, input), replaced as it changes.
     notes: Vec<(&'static str, Issue)>,
 }
@@ -161,6 +168,7 @@ impl Buffer {
             cleared_at: SystemTime::UNIX_EPOCH,
             spans_cleared_at: SystemTime::UNIX_EPOCH,
             recording: false,
+            frame_policy: config.frame_policy,
             notes: Vec::new(),
         }
     }
@@ -312,7 +320,8 @@ impl Drop for TailCapture {
 /// capture, clear the buffer and set `paused`, and this frame must not refill it. An excluded
 /// app does not hold a frame back: the driver already left its pixels out.
 fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> bool {
-    !b.own_front
+    b.frame_policy.records_frames()
+        && !b.own_front
         && !b.focus_unknown
         && b.paused.is_none()
         && !b.blind
@@ -442,6 +451,23 @@ impl Recording {
             b.spans.clear();
             b.spans_cleared_at = SystemTime::now();
         }
+    }
+
+    /// Applies the frame policy without a restart (spec §5.1, plan S5-3). Switching to `Text`
+    /// stops captures and empties the frame track in the same step, so the next snapshot carries
+    /// no earlier screens. Switching back to `Legacy` starts recording frames again from that
+    /// moment; it does not bring back what the `Text` policy dropped.
+    pub(crate) fn set_frame_policy(&self, policy: FramePolicy) {
+        let mut b = lock(&self.buffer);
+        b.frame_policy = policy;
+        if !policy.records_frames() {
+            b.frames.clear();
+        }
+    }
+
+    /// The frame policy in force, for callers that report or test the switch.
+    pub(crate) fn frame_policy(&self) -> FramePolicy {
+        lock(&self.buffer).frame_policy
     }
 
     /// Applies the derived event-retention window (`max(30 min, 1.5 × look-every-secs)`): a
@@ -1125,7 +1151,12 @@ fn run(
             }
         }
 
-        if last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval) {
+        // The `Text` policy records no frames, so the driver is not asked for a screen at all:
+        // the event watch and the text ring keep running, and focus/pause polling is unchanged.
+        // A capture already in flight when the policy switches is stopped by `may_buffer`.
+        if lock(buffer).frame_policy.records_frames()
+            && last_frame.is_none_or(|t| t.elapsed() >= config.frame_interval)
+        {
             last_frame = Some(Instant::now());
             // The crop is around the cursor, so its center is read now; if that fails the frame
             // is still taken, without a crop.
@@ -1412,6 +1443,11 @@ mod tests {
         assert_eq!(config.text_span_keep, 6, "enough for one judging interval");
         assert_eq!(config.text_span_chars, 400);
         assert_eq!(config.text_span_settle_secs, 5);
+        assert_eq!(
+            config.frame_policy,
+            FramePolicy::Legacy,
+            "the frame track stays on until S5-4 flips the default"
+        );
     }
 
     #[test]
