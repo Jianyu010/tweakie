@@ -837,15 +837,27 @@ function renderUsage(view) {
 
   const storage = $("usage-storage");
   const notes = [];
-  let warn = view.issues.length > 0;
-  if (!view.persistSetting) {
-    // Off is the user's choice, not a broken store (F7).
+  // `persisted` describes the ledger this run opened; the saved setting only takes effect at
+  // the next launch. Say which one is running instead of comparing them as if they were the
+  // same thing (F10).
+  const warn = view.issues.length > 0;
+  if (view.persisted === view.persistSetting) {
+    if (!view.persisted) {
+      // Off is the user's choice, not a broken store (F7).
+      notes.push(
+        "Persistence is off for hourly totals, so the hourly budget restarts with Tweakie.",
+      );
+    }
+  } else if (view.persisted) {
     notes.push(
-      "Persistence is off for hourly totals, so the hourly budget restarts with Tweakie.",
+      "This run still saves hourly totals; the saved setting stops saving them from the next launch.",
     );
-  } else if (!view.persisted) {
-    warn = true;
-    notes.push("Hourly totals could not be saved, so the hourly budget restarts with Tweakie.");
+  } else {
+    notes.push(
+      warn
+        ? "Hourly totals could not be saved, so the hourly budget restarts with Tweakie."
+        : "This run keeps hourly totals in memory; the saved setting starts saving them from the next launch.",
+    );
   }
   notes.push(...view.issues);
   storage.className = warn ? "status warn" : "status";
