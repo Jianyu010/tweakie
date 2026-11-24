@@ -6,6 +6,7 @@
 pub mod api;
 
 mod behavior_engine;
+mod bubble_gate;
 mod budget;
 mod core;
 mod diff;

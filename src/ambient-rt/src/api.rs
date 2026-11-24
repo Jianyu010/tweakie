@@ -2,6 +2,10 @@
 //! `events()`, `confirm(ticket)` and `cancel()` (#50) replace it as the runtime grows.
 
 pub use crate::behavior_engine::{BehaviorEngine, GeometrySnapshot, GeometrySource, WindowFrame};
+pub use crate::bubble_gate::{
+    BubbleGate, BubbleOutcome, Consent, GateDecision, IGNORE_WINDOW, MAX_COOLING,
+    MIN_IGNORE_SAMPLES, topic_key,
+};
 pub use crate::core::{Core, CoreDecision, CoreOutcome};
 pub use crate::diff::DiffBaseline;
 pub use crate::digest::{
