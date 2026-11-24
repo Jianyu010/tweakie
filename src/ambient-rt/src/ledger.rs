@@ -299,6 +299,14 @@ impl Ledger {
 
     /// Removes every bucket and detail record, in memory and on disk.
     pub fn clear(&mut self) -> Vec<Issue> {
+        self.clear_counted().2
+    }
+
+    /// [`Self::clear`] plus how much it removed, so the page can say what was cleared instead of
+    /// only watching the numbers disappear: hourly buckets, then per-call records.
+    pub fn clear_counted(&mut self) -> (usize, usize, Vec<Issue>) {
+        let buckets = self.buckets.len();
+        let calls = self.recent.len();
         self.buckets.clear();
         self.recent.clear();
         let mut issues = Vec::new();
@@ -306,7 +314,7 @@ impl Ledger {
             issues.extend(store.clear());
         }
         self.issues.extend(issues.iter().cloned());
-        issues
+        (buckets, calls, issues)
     }
 
     /// Runs a passive WAL checkpoint for a caller's periodic tick.
@@ -651,6 +659,29 @@ mod tests {
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(reopened.hour_tokens(at(hour + 1)), 0);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn clear_counted_reports_what_it_removed() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(hour + 1, UsageMode::Dialogue, 10, 1));
+        ledger.charge(record(hour + 1, UsageMode::Proactive, 20, 2));
+        ledger.charge(record(hour + 2, UsageMode::Dialogue, 30, 3));
+
+        let (buckets, calls, issues) = ledger.clear_counted();
+        // One hour, two modes: the two dialogue calls share a bucket, proactive has its own.
+        assert_eq!((buckets, calls), (2, 3));
+        assert!(issues.is_empty());
+        assert!(ledger.recent().is_empty());
+        assert_eq!(ledger.hour_tokens(at(hour + 1)), 0);
+
+        let (buckets, calls, _) = ledger.clear_counted();
+        assert_eq!(
+            (buckets, calls),
+            (0, 0),
+            "a second clear finds nothing left"
+        );
     }
 
     #[test]

@@ -112,6 +112,9 @@ pub struct App {
     /// Serializes the rule read-edit-write cycles. Every save writes the same temp path and
     /// renames it, so two overlapping saves could install a partial file (F5).
     pub rules_save: Mutex<()>,
+    /// The `rules.toml` modification time this app last loaded or wrote. Settings compares it
+    /// with the file on disk to offer Reload after a hand edit (S6-6 slice 3).
+    pub rules_mtime: Mutex<Option<SystemTime>>,
     /// The proactive switch's authority (`BubbleGate`): consent, the off switch and today's
     /// counts. Settings edits the numbers; only an answered prompt or the switch turns it on.
     pub gate: Mutex<ambient_rt::api::BubbleGate>,
@@ -2863,6 +2866,9 @@ fn main() {
             commands::ask_proactive_consent_again,
             commands::reload_rules,
             commands::save_usage_rules,
+            commands::advanced_state,
+            commands::save_advanced,
+            commands::open_rules_file,
             commands::set_remember_text,
             commands::set_text_span_settle,
         ])
@@ -2876,6 +2882,10 @@ fn main() {
             let settings_path = Settings::path(config_dir.clone());
             let rules_path = config_dir.join("rules.toml");
             let (rules, rules_note) = crate::settings::load_rules(&config_dir);
+            // What Settings compares against to notice a hand edit between launches.
+            let rules_mtime = std::fs::metadata(&rules_path)
+                .and_then(|meta| meta.modified())
+                .ok();
             // A saved `enabled = true` is the user's earlier yes to the first-run prompt: the
             // prompt is asked once per launch only when the file does not already say yes.
             let mut gate = ambient_rt::api::BubbleGate::new(rules.proactive.clone());
@@ -2925,6 +2935,7 @@ fn main() {
                 rules_note: Mutex::new(rules_note),
                 rules_path,
                 rules_save: Mutex::new(()),
+                rules_mtime: Mutex::new(rules_mtime),
                 gate: Mutex::new(gate),
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
