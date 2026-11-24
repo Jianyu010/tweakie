@@ -65,18 +65,34 @@ where
 }
 
 /// The rules data file (`rules.toml` in the app config directory), or the documented defaults.
-/// A file that fails to parse is reported and ignored: a typo must not silently widen a budget
-/// or drop the privacy gates.
-pub fn load_rules(config_dir: &Path) -> rules::RuleSet {
+/// A file that fails to parse is reported and ignored — a typo must not widen a budget at run
+/// time — but the fallback must not be silent: the second value is a note for Settings so the
+/// user sees that their Visual list and tighter values are not in effect.
+pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
     match std::fs::read_to_string(config_dir.join("rules.toml")) {
-        Ok(text) => rules::RuleSet::from_toml(&text).unwrap_or_else(|error| {
-            eprintln!("tweakie: rules.toml: {error}; using the default rules");
-            rules::RuleSet::default()
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => rules::RuleSet::default(),
+        Ok(text) => match rules::RuleSet::from_toml(&text) {
+            Ok(rules) => (rules, None),
+            Err(error) => {
+                eprintln!("tweakie: rules.toml: {error}; using the default rules");
+                (
+                    rules::RuleSet::default(),
+                    Some(format!(
+                        "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie."
+                    )),
+                )
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (rules::RuleSet::default(), None)
+        }
         Err(error) => {
             eprintln!("tweakie: could not read rules.toml: {error}; using the default rules");
-            rules::RuleSet::default()
+            (
+                rules::RuleSet::default(),
+                Some(format!(
+                    "rules.toml could not be read ({error}), so the built-in defaults are in effect."
+                )),
+            )
         }
     }
 }
@@ -357,10 +373,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tweakie-rules-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("rules.toml"), "[apps]\nvisual = [\"slack.exe\"]\n").unwrap();
-        let loaded = load_rules(&dir);
+        let (loaded, note) = load_rules(&dir);
         assert!(loaded.apps.is_visual(Some("slack.exe"), None));
+        assert!(note.is_none(), "a readable file needs no note");
         std::fs::write(dir.join("rules.toml"), "[apps]\nvisual = [\"\"]\n").unwrap();
-        assert_eq!(load_rules(&dir), rules::RuleSet::default());
+        let (broken, note) = load_rules(&dir);
+        assert_eq!(broken, rules::RuleSet::default());
+        assert!(
+            note.is_some_and(|note| note.contains("built-in defaults")),
+            "a broken file must say so instead of silently dropping the Visual list"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

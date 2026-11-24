@@ -104,6 +104,9 @@ pub struct App {
     /// The rule tables (`rules.toml`, else the documented defaults). Held behind a mutex so the
     /// settings page can reload them once it writes the file (S6-6).
     pub rules: Mutex<rules::RuleSet>,
+    /// Why Settings is using the defaults although a rules file exists, so a typo cannot
+    /// silently drop the Visual list or widen a budget.
+    pub rules_note: Mutex<Option<String>>,
     pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
     /// The OS proxy `provider` was built with.
     proxy: Mutex<ProxySettings>,
@@ -2851,7 +2854,7 @@ fn main() {
             let paths = app.path();
             let config_dir = paths.app_config_dir()?;
             let settings_path = Settings::path(config_dir.clone());
-            let rules = crate::settings::load_rules(&config_dir);
+            let (rules, rules_note) = crate::settings::load_rules(&config_dir);
             let data_dir = paths.data_dir()?;
             let history_path = ConversationStore::default_path(&data_dir);
             // Hourly usage buckets live in their own domain so a restart cannot bypass an
@@ -2870,6 +2873,7 @@ fn main() {
                 settings_path,
                 settings: Mutex::new(settings),
                 rules: Mutex::new(rules),
+                rules_note: Mutex::new(rules_note),
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),

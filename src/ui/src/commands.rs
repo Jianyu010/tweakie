@@ -595,6 +595,9 @@ pub struct SettingsState {
     stale_apps: Vec<String>,
     permissions: Vec<PermissionRow>,
     platform: &'static str,
+    /// Set when `rules.toml` exists but was ignored, so the Visual list and tighter values are
+    /// not in effect; Settings shows this instead of letting the fallback stay silent.
+    rules_note: Option<String>,
 }
 
 const PERMISSIONS: [(&str, Permission); 3] = [
@@ -663,6 +666,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             })
             .collect(),
         platform: state.driver.platform().name(),
+        rules_note: lock(&state.rules_note).clone(),
     }
 }
 
@@ -1056,6 +1060,7 @@ mod tests {
             stale_apps: Vec::new(),
             permissions: Vec::new(),
             platform: "Windows",
+            rules_note: None,
         };
         let json = serde_json::to_value(state).unwrap();
         assert_eq!(json["baseUrl"], "https://api.example.com/v1");
