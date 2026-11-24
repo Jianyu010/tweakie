@@ -18,7 +18,8 @@ const { listen } = TAURI.event;
  * @typedef {{ agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
- *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
+ *   hotkeyNote: string | null, recordActivity: boolean, rememberText: boolean,
+ *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
  *   proactiveConsent: string, usageRules: UsageRules }} SettingsState
@@ -54,6 +55,8 @@ const $nav = (page) => /** @type {HTMLElement} */ (document.querySelector(`.nav-
 const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
 const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
+const rememberText = /** @type {HTMLInputElement} */ ($("remember-text"));
+const activitySettle = /** @type {HTMLInputElement} */ ($("a-span-settle"));
 const appFilter = /** @type {HTMLInputElement} */ ($("app-filter"));
 /** @type {AllowedApp[]} */
 let allowedApps = [];
@@ -217,7 +220,9 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
+  rememberText.checked = s.rememberText;
   fillProactive(s.proactive);
+  renderActivityMemory(s);
   applyConsent(s.proactiveConsent);
   fillUsageRules(s.usageRules);
   if (!savingAllowedApps) {
@@ -502,6 +507,21 @@ function fillProactive(p) {
 }
 
 /**
+ * The Activity page's second entry for the settle value and its read-only retention line. Both
+ * numbers come from Rust: the settle value is the `[proactive]` one the Proactive page edits, and
+ * the retention window is derived from `look-every-secs`, so the page copies no formula.
+ * @param {SettingsState} s
+ */
+function renderActivityMemory(s) {
+  activitySettle.value = String(s.proactive.textSpanSettleSecs);
+  const minutes = Math.round(s.eventRetentionSecs / 60);
+  $("activity-retention").textContent =
+    `Screens, window switches and clicks are kept for about ${minutes} minutes — 30, ` +
+    `or one and a half look intervals when you look less often. Page text stays until it is ` +
+    `replaced by newer pages or the memory clears.`;
+}
+
+/**
  * The §4.2 estimate, shown beside the fields. The numbers always come from Rust
  * (`preview_rules`): the formula has one home, so the page cannot drift from what validation
  * enforces. `violations` are the errors a save of the same input would be refused with.
@@ -551,17 +571,45 @@ async function runPreview() {
 /* ---- Rule errors --------------------------------------------------------- */
 
 /**
- * The dotted rule key a violation names → the input that shows it. `proactive.body-chars`
- * and `p-body-chars` share the last segment; the camelCase field names the page uses are the
- * kebab-case keys without hyphens.
- * @param {string} key
- * @returns {string}
+ * Rule keys of the `[proactive]` table → the inputs that show them. The page's ids abbreviate
+ * (`p-span-keep` for `text-span-keep`), so the mapping is explicit rather than derived from the
+ * key. `text-span-settle-secs` has two entries — the Proactive page and the Activity page — and a
+ * refusal highlights both.
+ * @type {Record<string, string[]>}
  */
-function fieldForViolation(key) {
+const PROACTIVE_FIELD_IDS = {
+  "look-every-secs": ["p-look-every"],
+  "body-chars": ["p-body-chars"],
+  "dialogue-body-chars": ["p-dialogue-body"],
+  "text-floor": ["p-text-floor"],
+  "dwell-first-mins": ["p-dwell-first"],
+  "dwell-second-mins": ["p-dwell-second"],
+  "idle-return-mins": ["p-idle-return"],
+  "text-span-chars": ["p-span-chars"],
+  "text-span-keep": ["p-span-keep"],
+  "text-span-settle-secs": ["p-span-settle", "a-span-settle"],
+  "digest-span-chars": ["p-digest-chars"],
+  "digest-spans-per-call": ["p-digest-spans"],
+  "history-looks": ["p-history"],
+  "max-calls-per-hour": ["p-calls"],
+  "max-bubbles-per-day": ["p-bubbles"],
+  "dedup-topic-mins": ["p-dedup"],
+  "max-tokens-per-hour": ["p-max-tokens"],
+};
+
+/**
+ * The dotted rule key a violation names → the inputs that show it.
+ * @param {string} key
+ * @returns {string[]}
+ */
+function fieldsForViolation(key) {
   const [table, name] = key.split(".");
-  if (table === "proactive") return `p-${name}`;
-  if (table === "usage") return USAGE_FIELD_IDS[name] ?? "";
-  return "";
+  if (table === "proactive") return PROACTIVE_FIELD_IDS[name] ?? [];
+  if (table === "usage") {
+    const id = USAGE_FIELD_IDS[name];
+    return id ? [id] : [];
+  }
+  return [];
 }
 
 /** @type {Record<string, string>} */
@@ -578,14 +626,16 @@ const USAGE_FIELD_IDS = {
 function renderViolations(violations) {
   clearViolations();
   for (const v of violations) {
-    const input = document.getElementById(fieldForViolation(v.key));
-    if (!input) continue;
-    input.classList.add("invalid");
-    input.setAttribute("aria-invalid", "true");
-    const hint = document.createElement("div");
-    hint.className = "field-error";
-    hint.textContent = v.message;
-    (input.closest(".field") ?? input.parentElement)?.append(hint);
+    for (const id of fieldsForViolation(v.key)) {
+      const input = document.getElementById(id);
+      if (!input) continue;
+      input.classList.add("invalid");
+      input.setAttribute("aria-invalid", "true");
+      const hint = document.createElement("div");
+      hint.className = "field-error";
+      hint.textContent = v.message;
+      (input.closest(".field") ?? input.parentElement)?.append(hint);
+    }
   }
 }
 
@@ -818,6 +868,31 @@ agentSelect.onchange = async () => {
 recordActivity.onchange = async () => {
   await invoke("set_record_activity", { enabled: recordActivity.checked }).catch(alert);
   refresh();
+};
+
+rememberText.onchange = async () => {
+  await invoke("set_remember_text", { enabled: rememberText.checked }).catch(alert);
+  refresh();
+};
+
+// The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
+// refused input shows the same field-level error, on both entries.
+activitySettle.onchange = async () => {
+  const note = $("activity-settle-note");
+  note.className = "status";
+  note.textContent = "";
+  clearViolations();
+  try {
+    /** @type {ProactiveState} */
+    const state = await invoke("set_text_span_settle", { seconds: fieldNumber("a-span-settle") });
+    applyProactiveState(state);
+  } catch (e) {
+    note.className = "status warn";
+    note.textContent = errorText(e);
+    if (e && typeof e === "object" && "violations" in e) {
+      renderViolations(/** @type {RuleSaveError} */ (e).violations);
+    }
+  }
 };
 
 $("app-refresh").onclick = () => loadRunningApps();

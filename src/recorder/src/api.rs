@@ -67,6 +67,27 @@ impl Recorder {
         self.recording.record_span(span)
     }
 
+    /// Applies `text-span-keep` / `text-span-chars` from the live rule table, without a restart:
+    /// a shorter cap truncates the bodies already held, and the next clip carries the new count
+    /// (spec §2.6). The app calls this at startup and after every rules save or reload.
+    pub fn set_text_ring(&self, keep: usize, chars: usize) {
+        self.recording.set_text_ring(keep, chars);
+    }
+
+    /// Turns page-text memory on or off without a restart (`remember_text`, default on). Off
+    /// also empties the ring at once: the next clip carries screens and events only.
+    pub fn set_text_ring_enabled(&self, enabled: bool) {
+        self.recording.set_text_ring_enabled(enabled);
+    }
+
+    /// Applies the event-retention window derived from `look-every-secs`
+    /// (`max(30 min, 1.5 × look-every-secs)`, spec §5.1): a longer judging interval grows the
+    /// ring, a shorter one drops what it excludes. The app calls this at startup and after every
+    /// rules save or reload.
+    pub fn set_event_window(&self, window: Duration) {
+        self.recording.set_event_window(window);
+    }
+
     /// Clears the text ring. The app calls this when the conversation switches: bodies do not
     /// carry across sessions (spec §2.2, D6).
     pub fn clear_spans(&self) {
@@ -2114,6 +2135,62 @@ mod tests {
             texts,
             ["page two", "page three"],
             "the clip carries the newest text-span-keep bodies, oldest first"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn a_rule_save_reapplies_the_text_caps_without_a_restart() {
+        let r = Recorder::with_config(Arc::new(FakeDriver::default()), fast());
+        r.start();
+        for index in 0..3 {
+            assert!(r.record_span(span("example.com", &format!("page {index}"), index as u64)));
+        }
+        r.set_text_ring(2, 4);
+        let clip = r.snapshot(window());
+        assert_eq!(
+            clip.spans.len(),
+            2,
+            "the next clip carries the new text-span-keep"
+        );
+        assert!(
+            clip.spans.iter().all(|span| span.text.chars().count() <= 4),
+            "a shorter cap truncates the bodies already held: {:?}",
+            clip.spans
+                .iter()
+                .map(|span| span.text.clone())
+                .collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn the_text_memory_switch_also_empties_what_it_held() {
+        let r = Recorder::with_config(Arc::new(FakeDriver::default()), fast());
+        r.start();
+        assert!(r.record_span(span("example.com", "before", 1)));
+        r.set_text_ring_enabled(false);
+        assert!(
+            r.recording.spans(10).is_empty(),
+            "a switch that says no must not hand back what it already holds"
+        );
+        assert!(!r.record_span(span("example.com", "while off", 2)));
+        r.set_text_ring_enabled(true);
+        assert!(r.record_span(span("example.com", "after", 3)));
+        assert_eq!(r.recording.spans(10)[0].text, "after");
+        r.stop();
+    }
+
+    #[test]
+    fn a_shorter_event_window_drops_older_events_at_once() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        r.start();
+        assert!(eventually(|| !r.snapshot(window()).events.is_empty()));
+        r.set_event_window(Duration::ZERO);
+        assert!(
+            r.snapshot(window()).events.is_empty(),
+            "events older than the new window must not outlive its promise"
         );
         r.stop();
     }

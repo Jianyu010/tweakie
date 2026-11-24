@@ -39,6 +39,14 @@ impl EventTrack {
         }
     }
 
+    /// Re-arms the retention window and drops what the new window excludes. The settings page
+    /// derives it from the judging interval (spec §5.1), so a longer interval must grow the ring
+    /// without a restart; a shorter one must not keep stale events past its promise.
+    pub(crate) fn set_keep(&mut self, keep: Duration, now: SystemTime) {
+        self.keep = keep;
+        self.prune(now);
+    }
+
     pub(crate) fn push(&mut self, at: SystemTime, kind: AttentionEventKind) {
         self.events.push_back(AttentionEvent { at, kind });
         while self.events.len() > MAX_EVENTS {

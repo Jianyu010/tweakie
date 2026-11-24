@@ -3191,6 +3191,7 @@ dependencies = [
  "common",
  "contracts",
  "driver",
+ "rules",
 ]
 
 [[package]]

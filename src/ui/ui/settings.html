@@ -419,6 +419,24 @@
             <p>Screen Recording is needed for the screens and Accessibility for clicks and window switches. Recording pauses while the screen is locked and, on macOS, while a password field is active. Activity stays on this computer and is never part of the settings file.</p>
           </details>
         </section>
+
+        <section class="card" id="remember-text-card">
+          <div class="card-head"><h2>Page text</h2></div>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Remember page text</span>
+              <span class="row-desc">Keeps the text of pages that stayed still, beside the screens, so a look can quote a page that has since changed. Off leaves screens, window switches and clicks only; the text held until now is cleared at once.</span>
+            </span>
+            <input id="remember-text" class="switch" type="checkbox">
+          </label>
+          <div class="field">
+            <label for="a-span-settle">Read a page after it stays still for (seconds, 2–30)</label>
+            <div class="field-input"><input id="a-span-settle" type="number" min="2" max="30"></div>
+          </div>
+          <div class="card-note">The same value as Proactive → “What it sends”; either entry sets it.</div>
+          <div id="activity-settle-note" class="status" role="status"></div>
+          <div class="card-note" id="activity-retention"></div>
+        </section>
       </section>
 
       <section class="page" id="page-usage" hidden>

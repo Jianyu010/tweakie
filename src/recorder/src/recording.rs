@@ -3,9 +3,7 @@
 //! in-memory buffer; nothing is written anywhere.
 
 use std::collections::HashMap;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -72,20 +70,24 @@ pub struct RecorderConfig {
 
 impl Default for RecorderConfig {
     fn default() -> Self {
+        // The text-ring numbers and the event window belong to the `[proactive]` table (§2.6);
+        // the app overrides them from the loaded `rules.toml` at startup. Taking the defaults
+        // from the same table keeps one source instead of two copies that can drift.
+        let proactive = rules::ProactiveRules::default();
         Self {
             tick: Duration::from_millis(250),
             frame_interval: Duration::from_millis(500),
             dense: Duration::from_secs(10),
             sparse: Duration::from_secs(180),
-            // Events outlive a judging interval with room to spare (900 s × 1.5, spec §5.1).
-            events: Duration::from_secs(1_800),
+            // Events outlive a judging interval with room to spare (spec §5.1).
+            events: Duration::from_secs(proactive.event_window_secs()),
             max_dimension: 1280,
             other_frame_interval: Duration::from_secs(2),
             cursor_crop_size: Some((800, 600)),
             text_ring: true,
-            text_span_keep: 6,
-            text_span_chars: text_ring::MAX_SPAN_CHARS,
-            text_span_settle_secs: 5,
+            text_span_keep: proactive.text_span_keep,
+            text_span_chars: proactive.text_span_chars,
+            text_span_settle_secs: proactive.text_span_settle_secs,
         }
     }
 }
@@ -195,6 +197,12 @@ pub(crate) struct Recording {
     driver: Arc<dyn OsDriver>,
     config: RecorderConfig,
     buffer: Arc<Mutex<Buffer>>,
+    /// `text-span-keep` as Settings has it now; the constructor's copy can be stale once the
+    /// loaded `rules.toml` differs from the built-in defaults.
+    text_span_keep: AtomicUsize,
+    /// Whether page text is remembered at all (`remember_text` in `settings.json`, default on).
+    /// The Activity page flips this without a restart; off clears the ring at once.
+    text_ring: AtomicBool,
     state: Mutex<Option<Running>>,
     /// Hands each tail a token, so overlapping tails clear only their own capture entry.
     next_tail: AtomicU64,
@@ -357,6 +365,8 @@ impl Recording {
                 driver.capture_policy_revision(),
             ))),
             driver,
+            text_span_keep: AtomicUsize::new(config.text_span_keep),
+            text_ring: AtomicBool::new(config.text_ring),
             config,
             state: Mutex::new(None),
             next_tail: AtomicU64::new(0),
@@ -388,7 +398,7 @@ impl Recording {
     /// from the old conversation or from behind a password field must not come back.
     /// Returns whether a new body entered; an unchanged target refreshes its entry instead.
     pub(crate) fn record_span(&self, span: TextSpan) -> bool {
-        if !self.config.text_ring {
+        if !self.text_ring.load(Ordering::Relaxed) {
             return false;
         }
         // The loop may be up to one tick behind a pause (a password field, the lock screen), and
@@ -412,6 +422,34 @@ impl Recording {
             return false;
         }
         b.spans.record(span)
+    }
+
+    /// Applies `text-span-keep` / `text-span-chars` from the live rule table: a shorter cap
+    /// truncates the bodies already held, and the next snapshot carries the new count. The ring
+    /// is memory only, so this needs no restart (spec §2.6).
+    pub(crate) fn set_text_ring(&self, keep: usize, chars: usize) {
+        self.text_span_keep.store(keep, Ordering::Relaxed);
+        let mut b = lock(&self.buffer);
+        b.spans.set_max_chars(chars);
+    }
+
+    /// Turns page-text memory on or off at once (`remember_text`). Turning it off also empties
+    /// the ring: a switch that says no must not hand back what it already holds, even once.
+    pub(crate) fn set_text_ring_enabled(&self, enabled: bool) {
+        self.text_ring.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            let mut b = lock(&self.buffer);
+            b.spans.clear();
+            b.spans_cleared_at = SystemTime::now();
+        }
+    }
+
+    /// Applies the derived event-retention window (`max(30 min, 1.5 × look-every-secs)`): a
+    /// longer judging interval must grow the ring, a shorter one must drop what it excludes.
+    pub(crate) fn set_event_window(&self, window: Duration) {
+        let now = SystemTime::now();
+        let mut b = lock(&self.buffer);
+        b.events.set_keep(window, now);
     }
 
     /// Clears the text ring. The app calls this when the conversation switches: the ring answers
@@ -626,7 +664,7 @@ impl Recording {
         let events = b.events.since(cutoff);
         // The ring is already the last few bodies and is cleared by its own policies, so it
         // needs no cutoff: the newest `text-span-keep` are what the clip carries.
-        let spans = text_ring::recent(b.spans.spans(), self.config.text_span_keep);
+        let spans = text_ring::recent(b.spans.spans(), self.text_span_keep.load(Ordering::Relaxed));
         let displays = b.attached.clone();
         // A writer outside this Recorder can publish a revision between the check above and these
         // copies. The revision only moves forward, so re-reading it after the copies tells whether
@@ -1358,6 +1396,19 @@ mod tests {
             config.events
         );
         assert!(config.text_ring, "the text ring is on by default");
+        // The text-ring numbers and the event window are the `[proactive]` table's, not a second
+        // copy: whatever that table defaults to is what the recorder starts with (revised #338).
+        let proactive = rules::ProactiveRules::default();
+        assert_eq!(config.text_span_keep, proactive.text_span_keep);
+        assert_eq!(config.text_span_chars, proactive.text_span_chars);
+        assert_eq!(
+            config.text_span_settle_secs,
+            proactive.text_span_settle_secs
+        );
+        assert_eq!(
+            config.events,
+            Duration::from_secs(proactive.event_window_secs())
+        );
         assert_eq!(config.text_span_keep, 6, "enough for one judging interval");
         assert_eq!(config.text_span_chars, 400);
         assert_eq!(config.text_span_settle_secs, 5);

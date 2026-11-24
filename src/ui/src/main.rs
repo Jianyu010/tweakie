@@ -2860,6 +2860,8 @@ fn main() {
             commands::ask_proactive_consent_again,
             commands::reload_rules,
             commands::save_usage_rules,
+            commands::set_remember_text,
+            commands::set_text_span_settle,
         ])
         .setup(move |app| {
             // A tray app: no Dock icon or app switcher entry on macOS.
@@ -2895,6 +2897,16 @@ fn main() {
             let media_base = data_dir.join("Tweakie");
             let settings = Settings::load(&settings_path);
             let first_launch = settings.agent.is_none();
+            // The text ring and the event window are the `[proactive]` table's numbers, not a
+            // second copy in the Recorder: apply the loaded file at startup (spec §2.6, §5.1).
+            recorder.set_text_ring(
+                rules.proactive.text_span_keep,
+                rules.proactive.text_span_chars,
+            );
+            recorder.set_event_window(Duration::from_secs(rules.proactive.event_window_secs()));
+            // Page-text memory is the Activity page's privacy switch (`settings.json`, default
+            // on); screens and events record independently of it.
+            recorder.set_text_ring_enabled(settings.remember_text);
             let companion = CompanionCoordinator::new();
             let displayed_avatar = companion.avatar_rect();
             app.manage(App {

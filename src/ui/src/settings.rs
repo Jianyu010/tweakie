@@ -7,7 +7,7 @@ use driver::{HotKey, Key, Modifiers};
 use model_call::api::{AgentChoice, ModelConfig};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     /// `None` until the user picks an agent (first launch opens Settings).
@@ -17,6 +17,10 @@ pub struct Settings {
     pub hotkey: HotKeyPreset,
     /// Keep the in-memory buffer of recent activity (ADR-0003). Off until the user turns it on.
     pub record_activity: bool,
+    /// Keep the text of pages that stayed still beside the screens (spec §2.2). On by default:
+    /// the ring is memory only and follows every clearing policy, so text adds no new exposure.
+    /// Off leaves screens and events only, and applies at once.
+    pub remember_text: bool,
     /// Set once recent activity has been turned on (or its note shown at launch). Until then the
     /// tray's switch opens Settings, where the note on the macOS screen-access prompt sits above
     /// the switch.
@@ -24,6 +28,22 @@ pub struct Settings {
     /// Apps whose pixels and text may leave the device. Empty denies every app (#177).
     #[serde(default, deserialize_with = "allowed_apps_from_json")]
     pub allowed_apps: Vec<AllowedApp>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            agent: None,
+            model: ModelConfig::default(),
+            hotkey: HotKeyPreset::default(),
+            record_activity: false,
+            // Remembering page text is on unless the file says otherwise: a settings file from
+            // before this switch existed must keep the behaviour it had.
+            remember_text: true,
+            record_notice_shown: false,
+            allowed_apps: Vec::new(),
+        }
+    }
 }
 
 /// One app the user explicitly allows. The stable id is the only matching key; the label is
@@ -280,6 +300,7 @@ mod tests {
             },
             hotkey: HotKeyPreset::OptBacktick,
             record_activity: true,
+            remember_text: false,
             record_notice_shown: true,
             allowed_apps: vec![
                 named("com.bank.app", "Bank"),
@@ -292,6 +313,7 @@ mod tests {
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
+        assert!(raw.contains(r#""rememberText": false"#), "{raw}");
         assert!(!raw.contains("companionEnabled"), "{raw}");
         assert!(raw.contains(r#""allowedApps""#), "{raw}");
         assert!(!raw.contains("deniedApps"), "{raw}");
@@ -304,6 +326,10 @@ mod tests {
         assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
         assert_eq!(settings.model, ModelConfig::default());
         assert!(!settings.record_activity);
+        assert!(
+            settings.remember_text,
+            "a file from before this switch keeps remembering text"
+        );
         assert!(!settings.record_notice_shown);
         assert!(settings.allowed_apps.is_empty());
     }

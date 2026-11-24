@@ -593,6 +593,11 @@ pub struct SettingsState {
     hotkeys: Vec<Choice>,
     hotkey_note: Option<String>,
     record_activity: bool,
+    /// Whether page text joins the recent-activity memory (`settings.json`, default on).
+    remember_text: bool,
+    /// The Activity page's read-only line: how long screens and events are kept, derived in Rust
+    /// from `look-every-secs` so the page does not copy the formula.
+    event_retention_secs: u64,
     /// False where the driver cannot pause recording; Settings then hides the switch.
     record_supported: bool,
     /// Apps allowed into model-bound capture, matched only by stable id. Empty denies every app.
@@ -626,6 +631,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         let gate = lock(&state.gate);
         (consent_name(gate.consent()), gate.rules().enabled)
     };
+    let event_retention_secs = rule_set.proactive.event_window_secs();
     let agent = settings.agent.unwrap_or_else(AgentChoice::detect);
     let stored = match agent.secret_account() {
         Some(account) => state.stored_secret(account),
@@ -664,6 +670,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             .collect(),
         hotkey_note: lock(&state.hotkey_note).clone(),
         record_activity: settings.record_activity && state.can_record(),
+        remember_text: settings.remember_text,
+        event_retention_secs,
         record_supported: state.can_record(),
         stale_apps: stale_apps(&settings.allowed_apps),
         allowed_apps: settings.allowed_apps,
@@ -1008,6 +1016,18 @@ impl std::fmt::Display for RuleSaveError {
     }
 }
 
+/// Hands the `[proactive]` numbers the Recorder itself holds to the live recorder: the text-ring
+/// caps and the event window derived from `look-every-secs` (spec §2.6, §5.1). The Recorder keeps
+/// no second copy of these defaults (revised #338), so every save and reload must reapply them.
+fn apply_recorder_rules(state: &App, proactive: &rules::ProactiveRules) {
+    state
+        .recorder
+        .set_text_ring(proactive.text_span_keep, proactive.text_span_chars);
+    state
+        .recorder
+        .set_event_window(Duration::from_secs(proactive.event_window_secs()));
+}
+
 /// Applies an edit to the rule tables, validates the whole set, writes `rules.toml`, and swaps
 /// the in-memory set so the change takes effect at once. Any violation aborts the save: a
 /// rejected value must never reach the file or the running app.
@@ -1026,6 +1046,7 @@ fn checked_rules(
     *lock(&state.rules) = set.clone();
     *lock(&state.rules_note) = None;
     lock(&state.gate).set_rules(set.proactive.clone());
+    apply_recorder_rules(state, &set.proactive);
     let _ = app.emit("rules-changed", ());
     Ok(set)
 }
@@ -1198,6 +1219,7 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
             gate.set_enabled(true);
         }
     }
+    apply_recorder_rules(&state, &loaded.proactive);
     let _ = app.emit("rules-changed", ());
     settings_state(state)
 }
@@ -1358,6 +1380,35 @@ pub fn set_record_activity(
     enabled: bool,
 ) -> Result<(), String> {
     state.set_recording(&app, enabled)
+}
+
+/// The Activity page's page-text switch. It lives in `settings.json`, not `rules.toml`: it is a
+/// privacy choice about what the memory holds, not a tuning value. Off applies at once and
+/// empties the ring (`remember_text`, default on).
+#[tauri::command]
+pub fn set_remember_text(state: State<'_, App>, enabled: bool) -> Result<(), String> {
+    lock(&state.settings).remember_text = enabled;
+    state.save_settings()?;
+    state.recorder.set_text_ring_enabled(enabled);
+    Ok(())
+}
+
+/// The Activity page's second entry for `text-span-settle-secs`. It edits the same `[proactive]`
+/// value the Proactive page does, through the same validation, atomic write and gate swap; the
+/// field has one home, so the two entries cannot drift (§2.6, revised #338).
+#[tauri::command]
+pub fn set_text_span_settle(
+    app: AppHandle,
+    state: State<'_, App>,
+    seconds: u64,
+) -> Result<ProactiveState, RuleSaveError> {
+    checked_rules(&app, &state, |set| {
+        set.proactive.text_span_settle_secs = seconds;
+        // The gate is the switch authority; a value save follows it rather than the file's
+        // possibly stale `enabled` (same rule as `save_proactive_rules`).
+        set.proactive.enabled = lock(&state.gate).rules().enabled;
+    })?;
+    Ok(proactive_state(&state))
 }
 
 #[tauri::command]
@@ -1602,6 +1653,8 @@ mod tests {
             hotkeys: Vec::new(),
             hotkey_note: None,
             record_activity: false,
+            remember_text: true,
+            event_retention_secs: 1_800,
             record_supported: false,
             allowed_apps: vec![named("com.apple.mail", "Mail")],
             stale_apps: Vec::new(),
@@ -1623,6 +1676,11 @@ mod tests {
         assert_eq!(json["proactive"]["dwellFirstMins"], 20);
         assert_eq!(json["proactive"]["idleReturnMins"], 20);
         assert_eq!(json["proactiveConsent"], "unasked");
+        assert_eq!(json["rememberText"], true);
+        assert_eq!(
+            json["eventRetentionSecs"], 1_800,
+            "the Activity page shows the derived window, not its own formula"
+        );
         assert_eq!(json["usageRules"]["retainDays"], 30);
         assert_eq!(
             json["allowedApps"],

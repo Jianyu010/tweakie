@@ -596,6 +596,12 @@ impl ProactiveRules {
     pub fn idle_return_secs(&self) -> u64 {
         self.idle_return_mins.saturating_mul(60)
     }
+
+    /// The event ring's retention, derived rather than set (§5.1): at least 30 minutes, else
+    /// 1.5 × the interval, so one look can always read the whole stretch behind it.
+    pub fn event_window_secs(&self) -> u64 {
+        1_800.max(self.look_every_secs.saturating_mul(3).div_ceil(2))
+    }
 }
 
 /// The Persona voice's limits: it may not chatter, and cuteness never costs an LLM call.
@@ -786,6 +792,12 @@ mod tests {
         assert_eq!(p.dwell_second_mins, 60);
         assert_eq!(p.idle_return_mins, 20);
         assert_eq!(p.dwell_tiers_secs(), [1_200, 3_600]);
+        assert_eq!(p.event_window_secs(), 1_800, "30 min is the floor");
+        let long = ProactiveRules {
+            look_every_secs: 3_600,
+            ..ProactiveRules::default()
+        };
+        assert_eq!(long.event_window_secs(), 5_400, "1.5 × the interval");
         // §4.2: fixed 150+40+250+60+60 + body 400 + spans 500 + history 198.
         assert_eq!(p.estimated_tokens_per_call(), 1_658);
         assert_eq!(p.looks_per_hour(), 4);
