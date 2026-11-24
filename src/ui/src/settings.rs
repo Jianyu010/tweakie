@@ -97,6 +97,16 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
     }
 }
 
+/// Writes the rule tables to `rules.toml`. The caller validates the set first, so an invalid
+/// combination never reaches the file.
+pub fn save_rules(path: &Path, rules: &rules::RuleSet) -> Result<(), String> {
+    let text = rules.to_toml().map_err(|error| error.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(path, text).map_err(|error| error.to_string())
+}
+
 /// Keep the list and its entries small: the Recorder checks them on every focus poll.
 pub(crate) const MAX_ALLOWED_APPS: usize = 100;
 pub(crate) const MAX_ALLOWED_APP_CHARS: usize = 1024;
@@ -384,6 +394,22 @@ mod tests {
             "a broken file must say so instead of silently dropping the Visual list"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_rules_load_back_and_apply_at_once() {
+        let dir = std::env::temp_dir().join(format!("tweakie-rules-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut set = rules::RuleSet::default();
+        set.proactive.body_chars = 500;
+        set.proactive.enabled = true;
+        save_rules(&dir.join("rules.toml"), &set).unwrap();
+        let (loaded, note) = load_rules(&dir);
+        assert!(note.is_none(), "a written file must load back cleanly");
+        assert_eq!(loaded.proactive.body_chars, 500);
+        assert!(loaded.proactive.enabled);
+        assert_eq!(loaded.usage, rules::UsageRules::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

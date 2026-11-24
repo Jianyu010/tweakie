@@ -107,6 +107,8 @@ pub struct App {
     /// Why Settings is using the defaults although a rules file exists, so a typo cannot
     /// silently drop the Visual list or widen a budget.
     pub rules_note: Mutex<Option<String>>,
+    /// Where the settings page writes the rule tables.
+    pub rules_path: PathBuf,
     pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
     /// The OS proxy `provider` was built with.
     proxy: Mutex<ProxySettings>,
@@ -2847,6 +2849,9 @@ fn main() {
             commands::request_permission,
             commands::usage_state,
             commands::clear_usage,
+            commands::save_proactive_rules,
+            commands::set_proactive_enabled,
+            commands::save_usage_rules,
         ])
         .setup(move |app| {
             // A tray app: no Dock icon or app switcher entry on macOS.
@@ -2856,12 +2861,20 @@ fn main() {
             let paths = app.path();
             let config_dir = paths.app_config_dir()?;
             let settings_path = Settings::path(config_dir.clone());
+            let rules_path = config_dir.join("rules.toml");
             let (rules, rules_note) = crate::settings::load_rules(&config_dir);
             let data_dir = paths.data_dir()?;
             let history_path = ConversationStore::default_path(&data_dir);
             // Hourly usage buckets live in their own domain so a restart cannot bypass an
-            // hourly budget (ADR-0009). Only counts are written; details stay in memory.
-            let (ledger, ledger_issues) = Ledger::open(UsageStore::default_path(&data_dir));
+            // hourly budget (ADR-0009). Only counts are written; details stay in memory. The
+            // `[usage] persist` switch off keeps this run in memory only.
+            let (mut ledger, ledger_issues) = if rules.usage.persist {
+                Ledger::open(UsageStore::default_path(&data_dir))
+            } else {
+                (Ledger::memory(), Vec::new())
+            };
+            ledger.set_detail_keep(rules.usage.detail_keep);
+            ledger.set_retain_days(rules.usage.retain_days);
             for issue in &ledger_issues {
                 eprintln!("tweakie: usage ledger: {}", issue.message);
             }
@@ -2876,6 +2889,7 @@ fn main() {
                 settings: Mutex::new(settings),
                 rules: Mutex::new(rules),
                 rules_note: Mutex::new(rules_note),
+                rules_path,
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),

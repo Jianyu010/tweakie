@@ -123,7 +123,7 @@
     .field-input { display: flex; align-items: center; gap: 8px; }
     .field-input > input { flex: 1; }
 
-    select, input[type=password], input[type=text], input[type=url], input[type=search] {
+    select, input[type=password], input[type=text], input[type=url], input[type=search], input[type=number] {
       font: inherit;
       min-width: 0;
       height: 28px;
@@ -247,6 +247,11 @@
       <button class="nav-item" type="button" data-page="usage" aria-label="Usage" title="Usage">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 13.4h10.8"/><path d="M4.6 11V8.2M8 11V4.6M11.4 11V6.4"/></svg>
         <span class="nav-label">Usage</span>
+      </button>
+
+      <button class="nav-item" type="button" data-page="proactive" aria-label="Proactive" title="Proactive">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8v2.1M8 12.1v2.1M1.8 8h2.1M12.1 8h2.1M3.6 3.6l1.5 1.5M10.9 10.9l1.5 1.5M12.4 3.6l-1.5 1.5M5.1 10.9l-1.5 1.5"/><circle cx="8" cy="8" r="2.3"/></svg>
+        <span class="nav-label">Proactive</span>
       </button>
 
       <button class="nav-item" type="button" data-page="shortcut" aria-label="Shortcut" title="Shortcut">
@@ -445,6 +450,152 @@
             <button id="usage-clear" class="btn" type="button">Clear…</button>
           </div>
           <div id="usage-status" class="status" aria-live="polite"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>What is kept</h2>
+            <span class="spacer"></span>
+            <button id="usage-rules-save" class="btn" type="button">Save</button>
+          </div>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Keep hourly totals on disk</span>
+              <span class="row-desc">Lets the hourly budget survive a restart. Applies from the next launch.</span>
+            </span>
+            <input id="u-persist" class="switch" type="checkbox">
+          </label>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Show estimated cost</span>
+              <span class="row-desc">Needs a price below; tokens are shown either way.</span>
+            </span>
+            <input id="u-show-cost" class="switch" type="checkbox">
+          </label>
+          <div class="field">
+            <label for="u-price-in">Price per million input tokens</label>
+            <div class="field-input"><input id="u-price-in" type="number" min="0" step="0.01" placeholder="e.g. 3"></div>
+          </div>
+          <div class="field">
+            <label for="u-price-out">Price per million output tokens</label>
+            <div class="field-input"><input id="u-price-out" type="number" min="0" step="0.01" placeholder="e.g. 15"></div>
+          </div>
+          <div class="field">
+            <label for="u-retain">Keep hourly totals for (days, 0 = today only)</label>
+            <div class="field-input"><input id="u-retain" type="number" min="0" max="3650"></div>
+          </div>
+          <div class="field">
+            <label for="u-detail">Recent calls kept in memory</label>
+            <div class="field-input"><input id="u-detail" type="number" min="0" max="2000" step="10"></div>
+          </div>
+          <div id="usage-rules-status" class="status" aria-live="polite"></div>
+        </section>
+      </section>
+
+      <section class="page" id="page-proactive" hidden>
+        <header class="page-head">
+          <div>
+            <h1 tabindex="-1">Proactive</h1>
+            <p class="sub">Let the cat look on its own and speak when something is worth saying.</p>
+          </div>
+        </header>
+
+        <section class="card">
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title">Proactive looks</span>
+              <span class="row-desc">Off by default. When it is on, Tweakie sends short glimpses of screen text to your model provider from time to time. It asks once before the first look.</span>
+            </span>
+            <input id="p-enabled" class="switch" type="checkbox">
+          </label>
+          <div class="card-note">
+            Ignoring bubbles widens the quiet window (up to 8×); that gate is not a setting.
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Rhythm and size</h2></div>
+          <div class="field">
+            <label for="p-look-every">Look every (seconds, 60–3600)</label>
+            <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60"></div>
+          </div>
+          <div class="field">
+            <label for="p-body-chars">Screen text per look (200–2000 characters)</label>
+            <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50"></div>
+          </div>
+          <div class="field">
+            <label for="p-dialogue-body">Screen text per question (400–4000 characters)</label>
+            <div class="field-input"><input id="p-dialogue-body" type="number" min="400" max="4000" step="100"></div>
+          </div>
+          <div class="field">
+            <label for="p-text-floor">Send an image below this many characters (0–600)</label>
+            <div class="field-input"><input id="p-text-floor" type="number" min="0" max="600" step="50"></div>
+          </div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title">Images</span>
+              <span class="row-desc">Whether a screenshot may go with a look: never, only when the text is thin, or always.</span>
+            </span>
+            <select id="p-image-consent" aria-label="Image policy">
+              <option value="never">Never</option>
+              <option value="fallback">When the text is thin</option>
+              <option value="always">Always</option>
+            </select>
+          </div>
+          <div class="card-note" id="proactive-cost"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>What it sends</h2></div>
+          <div class="field">
+            <label for="p-span-chars">Characters per text-ring span (200–800)</label>
+            <div class="field-input"><input id="p-span-chars" type="number" min="200" max="800" step="50"></div>
+          </div>
+          <div class="field">
+            <label for="p-span-keep">Spans kept (3–12)</label>
+            <div class="field-input"><input id="p-span-keep" type="number" min="3" max="12"></div>
+          </div>
+          <div class="field">
+            <label for="p-span-settle">A window must settle this long before it is read (2–30 s)</label>
+            <div class="field-input"><input id="p-span-settle" type="number" min="2" max="30"></div>
+          </div>
+          <div class="field">
+            <label for="p-digest-chars">Characters per digest span (100–500)</label>
+            <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50"></div>
+          </div>
+          <div class="field">
+            <label for="p-digest-spans">Digest spans per look (0–4)</label>
+            <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4"></div>
+          </div>
+          <div class="field">
+            <label for="p-history">Past looks kept (0–12)</label>
+            <div class="field-input"><input id="p-history" type="number" min="0" max="12"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Limits</h2>
+            <span class="spacer"></span>
+            <button id="proactive-save" class="btn primary" type="button">Save</button>
+          </div>
+          <div class="field">
+            <label for="p-calls">Looks per hour, including early triggers (0–10)</label>
+            <div class="field-input"><input id="p-calls" type="number" min="0" max="10"></div>
+          </div>
+          <div class="field">
+            <label for="p-bubbles">Bubbles per day (0–20)</label>
+            <div class="field-input"><input id="p-bubbles" type="number" min="0" max="20"></div>
+          </div>
+          <div class="field">
+            <label for="p-dedup">The same topic stays quiet (minutes, 0–60)</label>
+            <div class="field-input"><input id="p-dedup" type="number" min="0" max="60" step="5"></div>
+          </div>
+          <div class="field">
+            <label for="p-max-tokens">Hourly token ceiling</label>
+            <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000"></div>
+          </div>
+          <div id="proactive-status" class="status" aria-live="polite"></div>
         </section>
       </section>
 

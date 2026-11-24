@@ -20,7 +20,17 @@ const { listen } = TAURI.event;
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
  *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
- *   platform: string, rulesNote: string | null }} SettingsState
+ *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
+ *   usageRules: UsageRules }} SettingsState
+ * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
+ *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
+ *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
+ *   historyLooks: number, maxCallsPerHour: number, maxBubblesPerDay: number,
+ *   dedupTopicMins: number, maxTokensPerHour: number, textFloor: number,
+ *   imageConsent: string, tokensPerCall: number, looksPerHour: number,
+ *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
+ * @typedef {{ persist: boolean, retainDays: number, detailKeep: number, showCost: boolean,
+ *   pricePerMInput: number | null, pricePerMOutput: number | null }} UsageRules
  * @typedef {{ calls: number, inputTokens: number, outputTokens: number, cachedTokens: number,
  *   images: number, spoke: number, silent: number, errors: number, overBudget: number }} UsageTotals
  * @typedef {{ dialogue: UsageTotals, proactive: UsageTotals }} UsageSides
@@ -54,6 +64,16 @@ const apiKey = /** @type {HTMLInputElement} */ ($("api-key"));
 const testButton = /** @type {HTMLButtonElement} */ ($("connection-test"));
 /** @type {boolean} */
 let keySaved = false;
+/** The usage rules the money line reads. Refreshed with every settings state. */
+/** @type {UsageRules} */
+let usageRules = {
+  persist: true,
+  retainDays: 30,
+  detailKeep: 200,
+  showCost: true,
+  pricePerMInput: null,
+  pricePerMOutput: null,
+};
 
 /* ---- Pages ---------------------------------------------------------------- */
 
@@ -190,6 +210,8 @@ async function refresh() {
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
+  fillProactive(s.proactive);
+  fillUsageRules(s.usageRules);
   if (!savingAllowedApps) {
     allowedApps = s.allowedApps;
     staleApps = s.staleApps;
@@ -413,6 +435,85 @@ async function saveAppAccess(app, allow) {
   }
 }
 
+/* ---- Proactive ------------------------------------------------------------ */
+
+/** DOM id ↔ field name of `ProactiveSettings`, in the order the page shows them. */
+const PROACTIVE_FIELDS = [
+  ["p-look-every", "lookEverySecs"],
+  ["p-body-chars", "bodyChars"],
+  ["p-dialogue-body", "dialogueBodyChars"],
+  ["p-text-floor", "textFloor"],
+  ["p-span-chars", "textSpanChars"],
+  ["p-span-keep", "textSpanKeep"],
+  ["p-span-settle", "textSpanSettleSecs"],
+  ["p-digest-chars", "digestSpanChars"],
+  ["p-digest-spans", "digestSpansPerCall"],
+  ["p-history", "historyLooks"],
+  ["p-calls", "maxCallsPerHour"],
+  ["p-bubbles", "maxBubblesPerDay"],
+  ["p-dedup", "dedupTopicMins"],
+  ["p-max-tokens", "maxTokensPerHour"],
+];
+
+/** @param {string} id */
+function fieldNumber(id) {
+  return Number(/** @type {HTMLInputElement} */ ($(id)).value) || 0;
+}
+
+/** @param {ProactiveSettings} p */
+function fillProactive(p) {
+  /** @type {HTMLInputElement} */ ($("p-enabled")).checked = p.enabled;
+  for (const [id, key] of PROACTIVE_FIELDS) {
+    /** @type {any} */ (/** @type {HTMLInputElement} */ ($(id))).value = String(p[key]);
+  }
+  /** @type {HTMLSelectElement} */ ($("p-image-consent")).value = p.imageConsent;
+  renderProactiveCost(p);
+}
+
+/**
+ * The §4.2 estimate, shown while the fields change so the user is not tuning blind. With a
+ * server view it uses the server's numbers; on input it mirrors the same formula.
+ * @param {ProactiveSettings | null} view
+ */
+function renderProactiveCost(view) {
+  let perCall;
+  let looks;
+  let capped;
+  if (view) {
+    perCall = view.tokensPerCall;
+    looks = view.looksPerHour;
+    capped = view.cappedTokensPerHour;
+  } else {
+    perCall =
+      150 +
+      40 +
+      250 +
+      fieldNumber("p-body-chars") +
+      fieldNumber("p-digest-spans") * fieldNumber("p-digest-chars") +
+      60 +
+      33 * fieldNumber("p-history") +
+      60;
+    const every = fieldNumber("p-look-every");
+    looks = every > 0 ? Math.ceil(3600 / every) : 0;
+    capped = fieldNumber("p-calls") * perCall;
+  }
+  const bubbles = fieldNumber("p-bubbles");
+  $("proactive-cost").textContent =
+    `≈ ${formatTokens(looks * perCall)} tokens/hour (${looks} look${looks === 1 ? "" : "s"} × ${formatTokens(perCall)})` +
+    ` · capped at ${formatTokens(capped)}/hour` +
+    ` · up to ${bubbles} bubble${bubbles === 1 ? "" : "s"}/day`;
+}
+
+function proactiveInputFromForm() {
+  /** @type {any} */
+  const input = {
+    enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
+    imageConsent: /** @type {HTMLSelectElement} */ ($("p-image-consent")).value,
+  };
+  for (const [id, key] of PROACTIVE_FIELDS) input[key] = fieldNumber(id);
+  return input;
+}
+
 /* ---- Usage ---------------------------------------------------------------- */
 
 const USAGE_TRIGGERS = {
@@ -469,7 +570,50 @@ function usageSide(t, kind) {
   if (t.images) parts.push(t.images === 1 ? "1 image" : `${t.images} images`);
   if (t.errors) parts.push(`${t.errors} failed`);
   if (t.overBudget) parts.push(`${t.overBudget} over budget`);
+  const cost = usageCost(t);
+  if (cost != null) parts.push(`≈ $${cost.toFixed(2)}`);
   return parts.join(" · ");
+}
+
+/** @param {UsageTotals} t */
+function usageCost(t) {
+  if (!usageRules.showCost) return null;
+  const input = usageRules.pricePerMInput;
+  const output = usageRules.pricePerMOutput;
+  if (input == null && output == null) return null;
+  const cost = (t.inputTokens / 1e6) * (input ?? 0) + (t.outputTokens / 1e6) * (output ?? 0);
+  return cost > 0 ? cost : null;
+}
+
+/** @param {UsageRules} u */
+function fillUsageRules(u) {
+  usageRules = u;
+  /** @type {HTMLInputElement} */ ($("u-persist")).checked = u.persist;
+  /** @type {HTMLInputElement} */ ($("u-show-cost")).checked = u.showCost;
+  /** @type {HTMLInputElement} */ ($("u-price-in")).value =
+    u.pricePerMInput == null ? "" : String(u.pricePerMInput);
+  /** @type {HTMLInputElement} */ ($("u-price-out")).value =
+    u.pricePerMOutput == null ? "" : String(u.pricePerMOutput);
+  /** @type {HTMLInputElement} */ ($("u-retain")).value = String(u.retainDays);
+  /** @type {HTMLInputElement} */ ($("u-detail")).value = String(u.detailKeep);
+}
+
+function usageRuleInputFromForm() {
+  /** @param {string} id */
+  const price = (id) => {
+    const raw = /** @type {HTMLInputElement} */ ($(id)).value.trim();
+    if (raw === "") return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  };
+  return {
+    persist: /** @type {HTMLInputElement} */ ($("u-persist")).checked,
+    showCost: /** @type {HTMLInputElement} */ ($("u-show-cost")).checked,
+    pricePerMInput: price("u-price-in"),
+    pricePerMOutput: price("u-price-out"),
+    retainDays: fieldNumber("u-retain"),
+    detailKeep: fieldNumber("u-detail"),
+  };
 }
 
 /** @param {string} title @param {string} text */
@@ -669,6 +813,62 @@ appFilter.addEventListener("keydown", (e) => {
 
 $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
+
+$("proactive-save").onclick = async () => {
+  const status = $("proactive-status");
+  status.className = "status";
+  status.textContent = "Saving…";
+  try {
+    /** @type {ProactiveSettings} */
+    const view = await invoke("save_proactive_rules", { input: proactiveInputFromForm() });
+    fillProactive(view);
+    status.className = "status ok";
+    status.textContent = "Proactive settings saved and in effect.";
+  } catch (e) {
+    status.className = "status error";
+    status.textContent = String(e);
+  }
+};
+
+$("p-enabled").onchange = async () => {
+  const status = $("proactive-status");
+  try {
+    await invoke("set_proactive_enabled", {
+      enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
+    });
+    status.className = "status ok";
+    status.textContent = /** @type {HTMLInputElement} */ ($("p-enabled")).checked
+      ? "Proactive looks are on."
+      : "Proactive looks are off.";
+  } catch (e) {
+    const toggle = /** @type {HTMLInputElement} */ ($("p-enabled"));
+    toggle.checked = !toggle.checked;
+    status.className = "status error";
+    status.textContent = String(e);
+  }
+};
+
+for (const [id] of PROACTIVE_FIELDS) {
+  $(id).addEventListener("input", () => renderProactiveCost(null));
+}
+
+$("usage-rules-save").onclick = async () => {
+  const status = $("usage-rules-status");
+  status.className = "status";
+  status.textContent = "Saving…";
+  try {
+    /** @type {UsageRules} */
+    const saved = await invoke("save_usage_rules", { input: usageRuleInputFromForm() });
+    fillUsageRules(saved);
+    await loadUsage();
+    status.className = "status ok";
+    status.textContent =
+      "Usage settings saved. Keeping totals on disk takes effect from the next launch.";
+  } catch (e) {
+    status.className = "status error";
+    status.textContent = String(e);
+  }
+};
 
 $("usage-refresh").onclick = () => loadUsage();
 $("usage-clear").onclick = async () => {

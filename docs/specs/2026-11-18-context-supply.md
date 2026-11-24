@@ -392,7 +392,7 @@ N=900、body=400、片段 2×250、history=6 → 每次 ≈1.66k（预算按 1.7
 ≈ 7k token/小时（4 次 × 1.7k）· 气泡 2–5 条/天
 ```
 
-放 `rules` 的 `[proactive]` 表：`validate()` 今天就有（`tables.rs:47`），但**热加载没有**——生产链路一律 `RuleSet::default()`，`from_toml` / `from_json`（`tables.rs:29,35`）只在测试里被调用（`tables.rs:371` 等、`ambient-rt/src/model_router.rs:515`，均在 `#[cfg(test)]` 内）。所以"用户改完设置立刻生效"这条要顺带补加载路径，否则设置窗口把值写进文件也不会被读。
+放 `rules` 的 `[proactive]` 表。**加载路径已补（S6-6 / #338）**：启动时读应用配置目录的 `rules.toml`（解析或校验失败时回退到默认值，并在设置里明确标注缺了哪张表，而不是静默放宽），设置页保存时先 `validate()` 再写回文件并立刻替换内存表的同一份数据，所以"改完设置立刻生效"成立。文件里的其他表（`[apps]`、`[privacy]` 等）走同一条加载与保存路径。
 
 ### 2.7 三条机制硬限制（2026-11-19 复核，会推翻本章的乐观假设）
 
@@ -781,7 +781,7 @@ loop {
 
 **只落小时桶**是有意的：30 天 = 720 行、几十 KB；磁盘上没有明细，也就没有可搜索的内容，隐私面最小。
 
-**设置**（`[usage]` 表，与 §2.6 并列，**6 键**）。字段类型已落地（`contracts/src/usage.rs:60` 的 `UsageRecord`、`src/media-manager/src/usage.rs:16` 的 `UsageStore`、`ambient-rt/src/ledger.rs:34` 的 `Ledger`，#299），与代码的差别只剩两点：`cached_tokens` 仍恒为 0（ADR-0009 自述"等 provider 上报"），以及这批键**不读 `rules` 表**——默认值在代码常量里，`[usage]` 表本身仍是**提议**。
+**设置**（`[usage]` 表，与 §2.6 并列，**6 键**）。字段类型已落地（`contracts/src/usage.rs:60` 的 `UsageRecord`、`src/media-manager/src/usage.rs:16` 的 `UsageStore`、`ambient-rt/src/ledger.rs:34` 的 `Ledger`，#299），与代码的差别只剩 `cached_tokens` 仍恒为 0（ADR-0009 自述"等 provider 上报"）。这批键已接到 `Ledger`（S6-6 / #338）：`retain-days` 与 `detail-keep` 保存后立即生效，`persist` 在启动时决定是否落盘（关闭后本次运行只在内存），`show-cost` 与两个价格只影响设置页把 token 换算成金额的显示。
 
 ```toml
 [usage]

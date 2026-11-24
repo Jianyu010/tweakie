@@ -313,12 +313,21 @@ impl Ledger {
         self.prune_before(cutoff)
     }
 
-    #[cfg(test)]
-    fn set_detail_keep(&mut self, keep: usize) {
+    /// The `[usage] detail-keep` setting: how many per-call records stay in memory. Shrinking
+    /// it takes effect at once, oldest records first.
+    pub fn set_detail_keep(&mut self, keep: usize) {
         self.detail_keep = keep;
         while self.recent.len() > self.detail_keep {
             self.recent.pop_front();
         }
+    }
+
+    /// The `[usage] retain-days` setting: how long hourly buckets are kept. A shorter window
+    /// prunes at once; 0 keeps only the current day.
+    pub fn set_retain_days(&mut self, days: u64) {
+        self.retain_hours = days.saturating_mul(24);
+        self.last_prune_hour = None;
+        let _ = self.prune_to(SystemTime::now());
     }
 }
 

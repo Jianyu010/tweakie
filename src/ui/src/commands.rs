@@ -7,13 +7,13 @@ use ambient_rt::api::{
     AnalysisResult, Cancel, HuntInput, Lane, PanelState, UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
-    ContextBundle, EvidenceContent, Issue, IssueKind, OutputGrade, UsageMode, UsageOutcome,
-    UsageTrigger,
+    ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, OutputGrade, UsageMode,
+    UsageOutcome, UsageTrigger,
 };
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 
 use crate::companion::{
@@ -600,6 +600,8 @@ pub struct SettingsState {
     stale_apps: Vec<String>,
     permissions: Vec<PermissionRow>,
     platform: &'static str,
+    proactive: ProactiveView,
+    usage_rules: UsageRuleView,
     /// Set when `rules.toml` exists but was ignored, so the Visual list and tighter values are
     /// not in effect; Settings shows this instead of letting the fallback stay silent.
     rules_note: Option<String>,
@@ -614,6 +616,7 @@ const PERMISSIONS: [(&str, Permission); 3] = [
 #[tauri::command]
 pub fn settings_state(state: State<'_, App>) -> SettingsState {
     let settings = lock(&state.settings).clone();
+    let rule_set = lock(&state.rules).clone();
     let agent = settings.agent.unwrap_or_else(AgentChoice::detect);
     let stored = match agent.secret_account() {
         Some(account) => state.stored_secret(account),
@@ -672,6 +675,8 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             .collect(),
         platform: state.driver.platform().name(),
         rules_note: lock(&state.rules_note).clone(),
+        proactive: ProactiveView::of(&rule_set.proactive),
+        usage_rules: UsageRuleView::of(&rule_set.usage),
     }
 }
 
@@ -791,6 +796,207 @@ pub fn clear_usage(state: State<'_, App>) -> Vec<String> {
         .into_iter()
         .map(|issue| issue.message)
         .collect()
+}
+
+// ---- rule tables ---------------------------------------------------------------------------
+
+/// The `[proactive]` table for Settings, with the §4.2 estimates the page shows beside the
+/// fields. Identical to `rules::ProactiveRules` in meaning, camelCase for the page.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProactiveView {
+    enabled: bool,
+    look_every_secs: u64,
+    body_chars: usize,
+    dialogue_body_chars: usize,
+    text_span_chars: usize,
+    text_span_keep: usize,
+    text_span_settle_secs: u64,
+    digest_span_chars: usize,
+    digest_spans_per_call: usize,
+    history_looks: usize,
+    max_calls_per_hour: usize,
+    max_bubbles_per_day: usize,
+    dedup_topic_mins: u64,
+    max_tokens_per_hour: usize,
+    text_floor: usize,
+    image_consent: ImageConsent,
+    tokens_per_call: usize,
+    looks_per_hour: usize,
+    estimated_tokens_per_hour: usize,
+    capped_tokens_per_hour: usize,
+}
+
+impl ProactiveView {
+    fn of(rules: &rules::ProactiveRules) -> Self {
+        Self {
+            enabled: rules.enabled,
+            look_every_secs: rules.look_every_secs,
+            body_chars: rules.body_chars,
+            dialogue_body_chars: rules.dialogue_body_chars,
+            text_span_chars: rules.text_span_chars,
+            text_span_keep: rules.text_span_keep,
+            text_span_settle_secs: rules.text_span_settle_secs,
+            digest_span_chars: rules.digest_span_chars,
+            digest_spans_per_call: rules.digest_spans_per_call,
+            history_looks: rules.history_looks,
+            max_calls_per_hour: rules.max_calls_per_hour,
+            max_bubbles_per_day: rules.max_bubbles_per_day,
+            dedup_topic_mins: rules.dedup_topic_mins,
+            max_tokens_per_hour: rules.max_tokens_per_hour,
+            text_floor: rules.text_floor,
+            image_consent: rules.image_consent,
+            tokens_per_call: rules.estimated_tokens_per_call(),
+            looks_per_hour: rules.looks_per_hour(),
+            estimated_tokens_per_hour: rules.estimated_tokens_per_hour(),
+            capped_tokens_per_hour: rules.capped_tokens_per_hour(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProactiveInput {
+    enabled: bool,
+    look_every_secs: u64,
+    body_chars: usize,
+    dialogue_body_chars: usize,
+    text_span_chars: usize,
+    text_span_keep: usize,
+    text_span_settle_secs: u64,
+    digest_span_chars: usize,
+    digest_spans_per_call: usize,
+    history_looks: usize,
+    max_calls_per_hour: usize,
+    max_bubbles_per_day: usize,
+    dedup_topic_mins: u64,
+    max_tokens_per_hour: usize,
+    text_floor: usize,
+    image_consent: ImageConsent,
+}
+
+impl ProactiveInput {
+    fn into_rules(self) -> rules::ProactiveRules {
+        rules::ProactiveRules {
+            enabled: self.enabled,
+            look_every_secs: self.look_every_secs,
+            body_chars: self.body_chars,
+            dialogue_body_chars: self.dialogue_body_chars,
+            text_span_chars: self.text_span_chars,
+            text_span_keep: self.text_span_keep,
+            text_span_settle_secs: self.text_span_settle_secs,
+            digest_span_chars: self.digest_span_chars,
+            digest_spans_per_call: self.digest_spans_per_call,
+            history_looks: self.history_looks,
+            max_calls_per_hour: self.max_calls_per_hour,
+            max_bubbles_per_day: self.max_bubbles_per_day,
+            dedup_topic_mins: self.dedup_topic_mins,
+            max_tokens_per_hour: self.max_tokens_per_hour,
+            text_floor: self.text_floor,
+            image_consent: self.image_consent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRuleView {
+    persist: bool,
+    retain_days: u64,
+    detail_keep: usize,
+    show_cost: bool,
+    price_per_m_input: Option<f64>,
+    price_per_m_output: Option<f64>,
+}
+
+impl UsageRuleView {
+    fn of(rules: &rules::UsageRules) -> Self {
+        Self {
+            persist: rules.persist,
+            retain_days: rules.retain_days,
+            detail_keep: rules.detail_keep,
+            show_cost: rules.show_cost,
+            price_per_m_input: rules.price_per_m_input,
+            price_per_m_output: rules.price_per_m_output,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsageInput {
+    persist: bool,
+    retain_days: u64,
+    detail_keep: usize,
+    show_cost: bool,
+    price_per_m_input: Option<f64>,
+    price_per_m_output: Option<f64>,
+}
+
+impl UsageInput {
+    fn into_rules(self) -> rules::UsageRules {
+        rules::UsageRules {
+            persist: self.persist,
+            retain_days: self.retain_days,
+            detail_keep: self.detail_keep,
+            show_cost: self.show_cost,
+            price_per_m_input: self.price_per_m_input,
+            price_per_m_output: self.price_per_m_output,
+        }
+    }
+}
+
+/// Applies an edit to the rule tables, validates the whole set, writes `rules.toml`, and swaps
+/// the in-memory set so the change takes effect at once. Any validation error aborts the save:
+/// a `validate` failure must never reach the file or the running app.
+fn checked_rules(
+    state: &App,
+    edit: impl FnOnce(&mut rules::RuleSet),
+) -> Result<rules::RuleSet, String> {
+    let mut set = lock(&state.rules).clone();
+    edit(&mut set);
+    let errors = set.validate();
+    if !errors.is_empty() {
+        return Err(errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
+    crate::settings::save_rules(&state.rules_path, &set)?;
+    *lock(&state.rules) = set.clone();
+    *lock(&state.rules_note) = None;
+    Ok(set)
+}
+
+#[tauri::command]
+pub fn save_proactive_rules(
+    state: State<'_, App>,
+    input: ProactiveInput,
+) -> Result<ProactiveView, String> {
+    let set = checked_rules(&state, |set| set.proactive = input.into_rules())?;
+    Ok(ProactiveView::of(&set.proactive))
+}
+
+/// The proactive switch on its own; the rest of the table keeps its current values.
+#[tauri::command]
+pub fn set_proactive_enabled(
+    state: State<'_, App>,
+    enabled: bool,
+) -> Result<ProactiveView, String> {
+    let set = checked_rules(&state, |set| set.proactive.enabled = enabled)?;
+    Ok(ProactiveView::of(&set.proactive))
+}
+
+#[tauri::command]
+pub fn save_usage_rules(state: State<'_, App>, input: UsageInput) -> Result<UsageRuleView, String> {
+    let set = checked_rules(&state, |set| set.usage = input.into_rules())?;
+    {
+        let mut session = lock(&state.session);
+        session.ledger_mut().set_detail_keep(set.usage.detail_keep);
+        session.ledger_mut().set_retain_days(set.usage.retain_days);
+    }
+    Ok(UsageRuleView::of(&set.usage))
 }
 
 #[tauri::command]
@@ -1184,6 +1390,8 @@ mod tests {
             permissions: Vec::new(),
             platform: "Windows",
             rules_note: None,
+            proactive: ProactiveView::of(&rules::ProactiveRules::default()),
+            usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
         };
         let json = serde_json::to_value(state).unwrap();
         assert_eq!(json["baseUrl"], "https://api.example.com/v1");
@@ -1191,6 +1399,9 @@ mod tests {
         assert_eq!(json["supportsImages"], false);
         assert_eq!(json["apiKeySaved"], true);
         assert_eq!(json["keyFromEnv"], false);
+        assert_eq!(json["proactive"]["enabled"], false);
+        assert!(json["proactive"]["estimatedTokensPerHour"].is_number());
+        assert_eq!(json["usageRules"]["retainDays"], 30);
         assert_eq!(
             json["allowedApps"],
             serde_json::json!([{ "id": "com.apple.mail", "label": "Mail" }])
