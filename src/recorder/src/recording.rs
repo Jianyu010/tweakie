@@ -344,14 +344,26 @@ fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> 
 }
 
 /// Stores a captured frame under the live policy: the dense track for `Legacy`, the stable
-/// keyframe ring for `Text`. The caller has already checked [`may_buffer`].
-fn buffer_frame(b: &mut Buffer, frame: Frame, display: u64) {
+/// keyframe ring for `Text`. `policy` is the one the frame was shaped by (`tier`, and whether a
+/// cursor crop was requested); a switch since then makes it the wrong kind for the live track,
+/// so it is dropped rather than mixed in. The caller has already checked [`may_buffer`].
+fn buffer_frame(b: &mut Buffer, frame: Frame, display: u64, policy: FramePolicy) {
+    if b.frame_policy != policy {
+        return;
+    }
     if b.frame_policy.records_frames() {
         if !b.frames.push(frame) {
             // The display's screen did not change: a tail may safely use its newest stored frame.
             note_unchanged_screen(b, display);
         }
     } else {
+        // A keyframe is compared on the screen alone (spec §9 keyframe branch): no crop, and the
+        // tier says which track holds it.
+        let frame = Frame {
+            tier: FrameTier::Keyframe,
+            cursor_crop: None,
+            ..frame
+        };
         // Only a screen that stayed still since the previous sample is kept.
         b.frames.sample_keyframe(frame);
     }
@@ -1287,7 +1299,7 @@ fn run(
                     // the focus read cannot rule out, is dropped the same way when that changed
                     // during the capture.
                     if may_buffer(&b, capture_started, policy_revision) {
-                        buffer_frame(&mut b, frame, shot_display);
+                        buffer_frame(&mut b, frame, shot_display, frame_policy);
                     }
                 }
                 Err(e) => {
@@ -1384,7 +1396,7 @@ fn run(
                             };
                             let mut b = lock(buffer);
                             if may_buffer(&b, capture_started, policy_revision) {
-                                buffer_frame(&mut b, frame, shot_display);
+                                buffer_frame(&mut b, frame, shot_display, frame_policy);
                             }
                         }
                         Err(e) => {
@@ -1568,6 +1580,50 @@ mod tests {
         assert!(
             !may_buffer(&b, started, revision),
             "an unknown pause state holds off"
+        );
+    }
+
+    #[test]
+    fn a_frame_shaped_for_the_other_policy_never_enters_the_track() {
+        let mut b = Buffer::new(
+            &RecorderConfig::default(),
+            CapturePolicy::default(),
+            CapturePolicy::default().revision(),
+        );
+        let dense = Frame {
+            at: SystemTime::now(),
+            display: 1,
+            tier: FrameTier::Dense,
+            jpeg: vec![0xFF, 0xD8, 1],
+            cursor_crop: Some(CursorCrop {
+                jpeg: vec![0xFF, 0xD8, 9],
+                region: (0.0, 0.0, 0.25, 0.25),
+            }),
+        };
+        // The policy switched between shaping this frame and taking the lock: it carries the
+        // old policy's tier and crop, so it is dropped rather than mixed into the new track.
+        b.frame_policy = FramePolicy::Text;
+        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Legacy);
+        assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
+
+        b.frame_policy = FramePolicy::Legacy;
+        let keyframe = Frame {
+            tier: FrameTier::Keyframe,
+            ..dense.clone()
+        };
+        buffer_frame(&mut b, keyframe, 1, FramePolicy::Text);
+        assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
+
+        // Under the matching policy the frame lands, and a keyframe keeps no cursor crop.
+        b.frame_policy = FramePolicy::Text;
+        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Text);
+        buffer_frame(&mut b, dense, 1, FramePolicy::Text);
+        let shown = b.frames.since(SystemTime::UNIX_EPOCH);
+        assert_eq!(shown.len(), 1, "two identical samples make one keyframe");
+        assert_eq!(shown[0].tier, FrameTier::Keyframe);
+        assert!(
+            shown[0].cursor_crop.is_none(),
+            "a keyframe is compared on the screen alone"
         );
     }
 

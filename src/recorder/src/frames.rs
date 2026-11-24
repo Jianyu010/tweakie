@@ -73,13 +73,20 @@ const KEYFRAME_CAP: usize = 4;
 /// The bytes the keyframes may take, about one MiB across four downscaled screens.
 const KEYFRAME_BUDGET: usize = 1024 * 1024;
 
+/// The longest a keyframe stays after it was last on screen. The widest snapshot window (the
+/// event track's ~30 min) cannot reach further back, so an older keyframe would only hold a slot
+/// a newer stable screen could use.
+const KEYFRAME_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
 /// Both tiers. Each display's newest frame is always dense.
 #[derive(Debug)]
 pub(crate) struct Frames {
     dense: DenseRing,
     sparse: SparseRing,
     budget: usize,
-    /// The `Text` policy's stable screens, oldest first, at most [`KEYFRAME_CAP`].
+    /// The `Text` policy's stable screens, oldest first by when each was last on screen, at most
+    /// [`KEYFRAME_CAP`]. A still screen's moment moves forward with each confirmed sample; a
+    /// screen the user left keeps the moment they left it.
     keyframes: VecDeque<Frame>,
     keyframe_bytes: usize,
     /// Per display, the digest of its last keyframe sample. Two identical samples in a row mean
@@ -112,6 +119,13 @@ impl Frames {
     /// the byte budget. The display under the cursor is kept first; when it is unknown, the
     /// display of the newest frame is used.
     pub(crate) fn prune(&mut self, now: SystemTime, moments: &[SystemTime], main: Option<u64>) {
+        // A keyframe's `at` is when it was last on screen: one that left longer ago than any
+        // clip can reach is dead weight. Drop it so its slot can hold a current screen.
+        let oldest = now
+            .checked_sub(KEYFRAME_MAX_AGE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        self.keyframes.retain(|frame| frame.at >= oldest);
+        self.keyframe_bytes = self.keyframes.iter().map(size).sum();
         for (until, mut frame) in self.dense.prune(now, moments) {
             frame.tier = FrameTier::Sparse;
             self.sparse.frames.push(Shown { until, frame });
@@ -151,15 +165,20 @@ impl Frames {
         if self.keyframe_samples.insert(display, hash) != Some(hash) {
             return false;
         }
-        // The same picture again: the screen has been still for one interval. Keep it once; a
-        // screen that changes and later returns is a new stable screen and is kept again.
-        if self
+        // The same picture again: the screen has been still for one interval, so it is the key
+        // frame already held, confirmed on screen at this later moment. Refresh when it was last
+        // seen (and keep the ring oldest first), so a screen the user keeps reading never ages
+        // out of a clip; a screen that changes and later returns is a new stable screen and is
+        // kept again.
+        if let Some(index) = self
             .keyframes
             .iter()
-            .rev()
-            .find(|f| f.display == display)
-            .is_some_and(|f| digest(&f.jpeg) == hash)
+            .position(|f| f.display == display && digest(&f.jpeg) == hash)
         {
+            if let Some(mut kept) = self.keyframes.remove(index) {
+                kept.at = frame.at;
+                self.keyframes.push_back(kept);
+            }
             return false;
         }
         self.keyframe_bytes += size(&frame);
@@ -438,6 +457,50 @@ mod tests {
         assert!(ring.push(frame(t(0), 2, 1)), "same picture, other display");
         assert!(ring.push(frame(t(0), 1, 2)));
         assert_eq!(ring.frames.len(), 3);
+    }
+
+    #[test]
+    fn a_keyframe_of_a_screen_still_open_moves_forward_with_time() {
+        let mut f = frames();
+        assert!(
+            !f.sample_keyframe(frame(t(0), 1, 1)),
+            "one sample is not a stable screen yet"
+        );
+        assert!(
+            f.sample_keyframe(frame(t(1), 1, 1)),
+            "the second identical sample keeps it"
+        );
+        assert!(
+            !f.sample_keyframe(frame(t(2), 1, 1)),
+            "the same screen is kept once"
+        );
+        let shown = f.since(t(1));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0].at,
+            t(2),
+            "a keyframe's moment is when it was last on screen"
+        );
+
+        // Still the screen an hour later: refreshed, so a clip still carries it.
+        assert!(!f.sample_keyframe(frame(t(3_600), 1, 1)));
+        assert_eq!(
+            f.since(t(3_000)).len(),
+            1,
+            "a screen the user keeps reading does not age out of the clip"
+        );
+    }
+
+    #[test]
+    fn a_keyframe_the_user_left_ages_out_after_the_widest_window() {
+        let mut f = frames();
+        f.sample_keyframe(frame(t(0), 1, 1));
+        assert!(f.sample_keyframe(frame(t(1), 1, 1)));
+
+        // Two hours later, on another screen: the chart from before any clip can reach goes,
+        // so its slot can hold a current stable screen.
+        f.prune(t(7_200), &[], Some(2));
+        assert!(f.since(SystemTime::UNIX_EPOCH).is_empty());
     }
 
     #[test]

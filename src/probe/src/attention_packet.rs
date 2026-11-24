@@ -236,7 +236,14 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
         out.push(EarlierFrame {
             at: frame.at,
             display: frame.display,
-            label: format!("the screen {} ago", ago(now, frame.at)),
+            // A keyframe's moment is when it was last on screen, so "N ago" says how long ago
+            // the user left it (near zero for the screen still open). Name its display too, as
+            // a visit's label does, so two monitors' keyframes are not confused.
+            label: format!(
+                "the screen {} ago{}",
+                ago(now, frame.at),
+                displays.suffix(Some(frame.display))
+            ),
             jpeg: frame.jpeg.clone(),
         });
     }
@@ -398,6 +405,28 @@ mod tests {
         assert!(
             labels.contains(&"the screen 8.0 s ago"),
             "a keyframe says how old it is: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn a_keyframe_says_which_display_it_came_from() {
+        let mut chart = frame_on(2, 2, 1);
+        chart.tier = FrameTier::Keyframe;
+        let clip = AttentionClip {
+            hotkey_at: Some(t(10)),
+            events: vec![focus(0, "Chrome", "Results")],
+            frames: vec![chart],
+            displays: vec![1, 2],
+            ..Default::default()
+        };
+        let mut packet = ContextPacket::default();
+        attach_attention(&mut packet, &clip);
+
+        assert_eq!(packet.earlier_frames.len(), 1);
+        assert!(
+            packet.earlier_frames[0].label.contains("(display 2)"),
+            "a second monitor's keyframe names its display: {}",
+            packet.earlier_frames[0].label
         );
     }
 
