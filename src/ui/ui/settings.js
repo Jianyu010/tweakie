@@ -1455,8 +1455,15 @@ const usageDialog = /** @type {HTMLDialogElement} */ ($("usage-clear-dialog"));
 $("usage-clear").onclick = () => usageDialog.showModal();
 $("usage-clear-cancel").onclick = () => usageDialog.close();
 usageDialog.addEventListener("click", (e) => {
-  // A click on the backdrop lands on the dialog element itself.
-  if (e.target === usageDialog) usageDialog.close();
+  // A click on the backdrop lands on the dialog element itself, but so does a click on the
+  // dialog's own padding; only the backdrop is outside its box (F11).
+  const box = usageDialog.getBoundingClientRect();
+  const outside =
+    e.clientX < box.left ||
+    e.clientX > box.right ||
+    e.clientY < box.top ||
+    e.clientY > box.bottom;
+  if (e.target === usageDialog && outside) usageDialog.close();
 });
 $("usage-clear-confirm").onclick = async () => {
   usageDialog.close();

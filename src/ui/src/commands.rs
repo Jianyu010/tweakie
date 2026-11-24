@@ -1770,23 +1770,37 @@ pub fn open_rules_file(state: State<'_, App>) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn open_path(path: &std::path::Path) -> Result<(), String> {
-    // `status` reaps the short-lived launcher instead of dropping it as a zombie (F9).
-    std::process::Command::new("cmd")
+    // `status` reaps the short-lived launcher instead of dropping it as a zombie (F9), and the
+    // exit code is checked: a `start` that could not open the file must not report success (F10).
+    let status = std::process::Command::new("cmd")
         .args(["/C", "start", ""])
         .arg(path)
         .status()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "The system could not open the rule file ({status})."
+        ))
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn open_path(path: &std::path::Path) -> Result<(), String> {
-    // `status` reaps the short-lived launcher instead of leaving a zombie (F9).
-    std::process::Command::new("open")
+    // `status` reaps the short-lived launcher instead of leaving a zombie (F9), and its exit
+    // code is the only signal that `open` could not hand the file to an editor (F10).
+    let status = std::process::Command::new("open")
         .arg(path)
         .status()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "The system could not open the rule file ({status})."
+        ))
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
