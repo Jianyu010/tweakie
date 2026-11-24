@@ -244,6 +244,11 @@
         <span class="nav-label">Activity</span>
       </button>
 
+      <button class="nav-item" type="button" data-page="usage" aria-label="Usage" title="Usage">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 13.4h10.8"/><path d="M4.6 11V8.2M8 11V4.6M11.4 11V6.4"/></svg>
+        <span class="nav-label">Usage</span>
+      </button>
+
       <button class="nav-item" type="button" data-page="shortcut" aria-label="Shortcut" title="Shortcut">
         <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="4.2" width="12.4" height="7.6" rx="1.6"/><path d="M4.6 6.8h.01M7 6.8h.01M9.4 6.8h.01M11.8 6.8h.01M5.4 9.4h5.2"/></svg>
         <span class="nav-label">Shortcut</span>
@@ -391,6 +396,53 @@
             <summary>What it needs</summary>
             <p>Screen Recording is needed for the screens and Accessibility for clicks and window switches. Recording pauses while the screen is locked and, on macOS, while a password field is active. Activity stays on this computer and is never part of the settings file.</p>
           </details>
+        </section>
+      </section>
+
+      <section class="page" id="page-usage" hidden>
+        <header class="page-head">
+          <div>
+            <h1 tabindex="-1">Usage</h1>
+            <p class="sub">Where the tokens went. Counts only — never what was on screen.</p>
+          </div>
+        </header>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Today</h2>
+            <span class="spacer"></span>
+            <span id="usage-hour" class="pill"></span>
+          </div>
+          <div id="usage-today" class="list"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>This week</h2></div>
+          <div id="usage-week" class="list"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Recent calls</h2>
+            <span class="spacer"></span>
+            <button id="usage-refresh" class="btn ghost" type="button">Refresh</button>
+          </div>
+          <div id="usage-recent" class="list"></div>
+          <div id="usage-storage" class="status" aria-live="polite"></div>
+          <div class="card-note">
+            Kept: the time, mode, trigger, model, token counts, image count, how many characters
+            were sent, the outcome and the latency. Never text, titles, URLs or screenshots.
+            Hourly totals stay on this computer for 30 days; the per-call list lasts until
+            Tweakie restarts.
+          </div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title">Clear usage records</span>
+              <span class="row-desc">Deletes the hourly totals on disk and the per-call list, so the hourly budget starts from zero.</span>
+            </span>
+            <button id="usage-clear" class="btn" type="button">Clear…</button>
+          </div>
+          <div id="usage-status" class="status" aria-live="polite"></div>
         </section>
       </section>
 

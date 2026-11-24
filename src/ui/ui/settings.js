@@ -21,6 +21,14 @@ const { listen } = TAURI.event;
  *   hotkeyNote: string | null, recordActivity: boolean, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string }} SettingsState
+ * @typedef {{ calls: number, inputTokens: number, outputTokens: number, cachedTokens: number,
+ *   images: number, spoke: number, silent: number, errors: number, overBudget: number }} UsageTotals
+ * @typedef {{ dialogue: UsageTotals, proactive: UsageTotals }} UsageSides
+ * @typedef {{ at: number, mode: string, trigger: string, outcome: string,
+ *   inputTokens: number, outputTokens: number, images: number, bodyChars: number,
+ *   latencyMs: number }} UsageCall
+ * @typedef {{ today: UsageSides, week: UsageSides, recent: UsageCall[], hourCalls: number,
+ *   hourTokens: number, persisted: boolean, issues: string[] }} UsageView
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -72,6 +80,8 @@ function showPage(page, focusTitle = false) {
     );
     title?.focus();
   }
+  // Counts move while the window stays open, so the page reads them whenever it is shown.
+  if (page === "usage") loadUsage();
 }
 
 for (const nav of document.querySelectorAll(".nav-item")) {
@@ -213,6 +223,7 @@ async function refresh() {
 
   renderPermissions(s);
   renderAccessPill(s);
+  if (currentPage === "usage") loadUsage();
 }
 
 /* ---- Access --------------------------------------------------------------- */
@@ -397,6 +408,151 @@ async function saveAppAccess(app, allow) {
   }
 }
 
+/* ---- Usage ---------------------------------------------------------------- */
+
+const USAGE_TRIGGERS = {
+  hotkey: "ask",
+  dwell: "dwell",
+  baseline: "scheduled",
+  "switch-burst": "switch burst",
+  "content-changed": "content changed",
+  "idle-return": "back from idle",
+};
+const USAGE_OUTCOMES = {
+  spoke: "spoke",
+  silent: "silent",
+  error: "error",
+  "over-budget": "over budget",
+};
+
+/** @param {number} n */
+function formatTokens(n) {
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+/** Local midnight, as unix seconds; only the page knows the time zone. */
+function startOfToday() {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return Math.floor(d.getTime() / 1000);
+}
+
+/** Local midnight on Monday of this week, as unix seconds. */
+function startOfWeek() {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return Math.floor(d.getTime() / 1000);
+}
+
+/**
+ * One mode's line for a period. Counts only, so it can say how much but never what.
+ * @param {UsageTotals} t @param {"dialogue" | "proactive"} kind
+ */
+function usageSide(t, kind) {
+  if (t.calls === 0) return "No calls.";
+  const parts = [
+    `${t.calls} ${t.calls === 1 ? "call" : "calls"}`,
+    `${formatTokens(t.inputTokens + t.outputTokens)} tokens`,
+  ];
+  if (kind === "proactive") {
+    parts.push(t.spoke === 1 ? "1 bubble" : `${t.spoke} bubbles`);
+  }
+  if (t.silent) parts.push(`${t.silent} silent`);
+  if (t.images) parts.push(t.images === 1 ? "1 image" : `${t.images} images`);
+  if (t.errors) parts.push(`${t.errors} failed`);
+  if (t.overBudget) parts.push(`${t.overBudget} over budget`);
+  return parts.join(" · ");
+}
+
+/** @param {string} title @param {string} text */
+function usageRow(title, text) {
+  const row = document.createElement("div");
+  row.className = "row";
+  const body = document.createElement("span");
+  body.className = "row-text";
+  body.append(
+    Object.assign(document.createElement("span"), { className: "row-title", textContent: title }),
+    Object.assign(document.createElement("span"), { className: "row-desc", textContent: text }),
+  );
+  row.append(body);
+  return row;
+}
+
+/** @param {string} id @param {UsageSides} sides */
+function renderUsageList(id, sides) {
+  $(id).replaceChildren(
+    usageRow("Ask", usageSide(sides.dialogue, "dialogue")),
+    usageRow("Proactive", usageSide(sides.proactive, "proactive")),
+  );
+}
+
+/** @param {UsageCall} call */
+function usageRecentRow(call) {
+  const when = new Date(call.at * 1000).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const title = [
+    when,
+    call.mode === "proactive" ? "Proactive" : "Ask",
+    USAGE_TRIGGERS[call.trigger] ?? call.trigger,
+    `→ ${USAGE_OUTCOMES[call.outcome] ?? call.outcome}`,
+  ].join(" · ");
+  const detail = [`${formatTokens(call.inputTokens)} in / ${formatTokens(call.outputTokens)} out`];
+  if (call.images) detail.push(call.images === 1 ? "1 image" : `${call.images} images`);
+  detail.push(`${(call.latencyMs / 1000).toFixed(1)} s`);
+  return usageRow(title, detail.join(" · "));
+}
+
+/** @param {UsageView} view */
+function renderUsage(view) {
+  renderUsageList("usage-today", view.today);
+  renderUsageList("usage-week", view.week);
+  const hour = $("usage-hour");
+  hour.className = "pill";
+  hour.textContent =
+    view.hourCalls === 0 ? "This hour: no calls" : `This hour: ${formatTokens(view.hourTokens)} tokens`;
+
+  const recent = $("usage-recent");
+  if (view.recent.length === 0) {
+    recent.replaceChildren(Object.assign(document.createElement("div"), {
+      className: "row status",
+      textContent: "No calls this run.",
+    }));
+  } else {
+    recent.replaceChildren(...view.recent.slice(0, 50).map(usageRecentRow));
+  }
+
+  const storage = $("usage-storage");
+  const notes = [];
+  if (!view.persisted) {
+    notes.push("Hourly totals could not be saved, so the hourly budget restarts with Tweakie.");
+  }
+  notes.push(...view.issues);
+  storage.className = notes.length ? "status warn" : "status";
+  storage.textContent = notes.join(" ");
+}
+
+async function loadUsage() {
+  const status = $("usage-status");
+  try {
+    /** @type {UsageView} */
+    const view = await invoke("usage_state", {
+      todayStart: startOfToday(),
+      weekStart: startOfWeek(),
+    });
+    renderUsage(view);
+    status.className = "status";
+    status.textContent = "";
+  } catch (e) {
+    status.className = "status warn";
+    status.textContent = `Could not read usage: ${e}`;
+  }
+}
+
 async function checkClaudeCode() {
   $("cc-status").textContent = "Checking…";
   $("cc-status").textContent = await invoke("claude_code_status");
@@ -508,6 +664,24 @@ appFilter.addEventListener("keydown", (e) => {
 
 $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
+
+$("usage-refresh").onclick = () => loadUsage();
+$("usage-clear").onclick = async () => {
+  if (!confirm("Delete all usage records? The hourly budget starts from zero.")) return;
+  const status = $("usage-status");
+  try {
+    /** @type {string[]} */
+    const issues = await invoke("clear_usage");
+    await loadUsage();
+    status.className = issues.length ? "status warn" : "status ok";
+    status.textContent = issues.length
+      ? `Cleared, but the store reported: ${issues.join(" ")}`
+      : "Usage records cleared.";
+  } catch (e) {
+    status.className = "status error";
+    status.textContent = String(e);
+  }
+};
 // The tray toggles recording too; keep the switch in step with it.
 listen("recording-changed", () => refresh());
 

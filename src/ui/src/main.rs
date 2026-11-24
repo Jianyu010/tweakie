@@ -2830,6 +2830,8 @@ fn main() {
             commands::set_allowed_apps,
             commands::running_apps,
             commands::request_permission,
+            commands::usage_state,
+            commands::clear_usage,
         ])
         .setup(move |app| {
             // A tray app: no Dock icon or app switcher entry on macOS.

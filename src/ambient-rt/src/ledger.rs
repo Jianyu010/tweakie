@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use contracts::{Issue, UsageBucket, UsageMode, UsageOutcome, UsageRecord};
 use media_manager::api::UsageStore;
+use serde::Serialize;
 
 /// How many per-call records stay in memory. The design's proposed `detail-keep` default.
 pub const DEFAULT_DETAIL_KEEP: usize = 200;
@@ -38,6 +39,40 @@ const SECONDS_PER_HOUR: u64 = 3_600;
 pub struct HourTotals {
     pub calls: u64,
     pub tokens: u64,
+}
+
+/// One period's counts for one mode, summed from the hourly buckets. The Settings usage view
+/// reads it; only counts, never content (spec §7.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub images: u64,
+    pub spoke: u64,
+    pub silent: u64,
+    pub errors: u64,
+    pub over_budget: u64,
+}
+
+impl UsageTotals {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    fn add_bucket(&mut self, bucket: &UsageBucket) {
+        self.calls = self.calls.saturating_add(bucket.calls);
+        self.input_tokens = self.input_tokens.saturating_add(bucket.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(bucket.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(bucket.cached_tokens);
+        self.images = self.images.saturating_add(bucket.images);
+        self.spoke = self.spoke.saturating_add(bucket.spoke);
+        self.silent = self.silent.saturating_add(bucket.silent);
+        self.errors = self.errors.saturating_add(bucket.errors);
+        self.over_budget = self.over_budget.saturating_add(bucket.over_budget);
+    }
 }
 
 /// Usage accounting for model calls. Construct it with [`Ledger::open`] for a persisted
@@ -163,6 +198,20 @@ impl Ledger {
                 hour,
                 mode,
                 ..UsageBucket::default()
+            })
+    }
+
+    /// Sums one mode's buckets whose hour starts in `[from_hour, to_hour)`. The caller picks
+    /// the boundaries (today, this week); the ledger only stores UTC hour starts.
+    pub fn totals(&self, from_hour: u64, to_hour: u64, mode: UsageMode) -> UsageTotals {
+        self.buckets
+            .iter()
+            .filter(|((hour, bucket_mode), _)| {
+                *bucket_mode == mode && (*hour >= from_hour) && (*hour < to_hour)
+            })
+            .fold(UsageTotals::default(), |mut totals, (_, bucket)| {
+                totals.add_bucket(bucket);
+                totals
             })
     }
 
@@ -618,6 +667,36 @@ mod tests {
             "an hour older than the window is pruned"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn totals_sum_one_mode_within_the_given_hours() {
+        let hour = current_hour();
+        let mut ledger = Ledger::memory();
+        ledger.charge(record(hour + 1, UsageMode::Dialogue, 100, 10));
+        ledger.charge(record(hour + 3_601, UsageMode::Dialogue, 20, 2));
+        ledger.charge(record(hour + 3_602, UsageMode::Proactive, 50, 5));
+        ledger.charge(UsageRecord {
+            at: at(hour + 3_603),
+            mode: UsageMode::Proactive,
+            outcome: UsageOutcome::Silent,
+            ..UsageRecord::default()
+        });
+
+        let day = ledger.totals(hour, hour + 24 * SECONDS_PER_HOUR, UsageMode::Dialogue);
+        assert_eq!(day.calls, 2);
+        assert_eq!(day.total_tokens(), 132);
+        assert_eq!(day.spoke, 2);
+
+        let proactive = ledger.totals(hour, hour + 24 * SECONDS_PER_HOUR, UsageMode::Proactive);
+        assert_eq!(proactive.calls, 2);
+        assert_eq!(proactive.spoke, 1);
+        assert_eq!(proactive.silent, 1);
+
+        // The range is half-open, so a window starting at the second hour drops the first one.
+        let later = ledger.totals(hour + 3_600, hour + 7_200, UsageMode::Dialogue);
+        assert_eq!(later.calls, 1);
+        assert_eq!(later.input_tokens, 20);
     }
 
     #[test]

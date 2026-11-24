@@ -1,10 +1,15 @@
 //! Commands the panel and Settings pages call.
 
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ambient_rt::api::{AnalysisResult, Cancel, HuntInput, Lane, PanelState, fallback, hunt};
-use contracts::{ContextBundle, EvidenceContent, Issue, IssueKind, OutputGrade};
+use ambient_rt::api::{
+    AnalysisResult, Cancel, HuntInput, Lane, PanelState, UsageTotals, fallback, hour_start, hunt,
+};
+use contracts::{
+    ContextBundle, EvidenceContent, Issue, IssueKind, OutputGrade, UsageMode, UsageOutcome,
+    UsageTrigger,
+};
 use driver::{Permission, PermissionState};
 use media_manager::api::EvidenceCachePort;
 use model_call::api::{AgentChoice, AgentError, ClaudeCodeProvider, ModelConfig};
@@ -648,6 +653,124 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             .collect(),
         platform: state.driver.platform().name(),
     }
+}
+
+// ---- usage ---------------------------------------------------------------------------------
+
+/// One mode's counts for a period. The Settings usage page shows dialogue and proactive
+/// separately because they answer different questions (what did I spend asking vs. what is the
+/// cat spending on its own).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSides {
+    dialogue: UsageTotals,
+    proactive: UsageTotals,
+}
+
+/// One call for the recent list. Counts and timing only; never content (spec §7.1).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCallView {
+    /// Unix seconds; the page renders it in the local time zone.
+    at: u64,
+    mode: UsageMode,
+    trigger: UsageTrigger,
+    outcome: UsageOutcome,
+    input_tokens: u64,
+    output_tokens: u64,
+    images: u64,
+    body_chars: u64,
+    latency_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageView {
+    today: UsageSides,
+    week: UsageSides,
+    recent: Vec<UsageCallView>,
+    /// Calls and tokens in the current UTC hour, all modes.
+    hour_calls: u64,
+    hour_tokens: u64,
+    /// True when the hourly buckets are on disk, so the hourly budget survives a restart.
+    persisted: bool,
+    /// Storage notes: why the counts may have restarted, or why a write failed.
+    issues: Vec<String>,
+}
+
+/// The Settings usage page's data. `today_start` and `week_start` are unix seconds supplied by
+/// the page, because only it knows the local time zone; the ledger stores UTC hour starts.
+#[tauri::command]
+pub fn usage_state(state: State<'_, App>, today_start: u64, week_start: u64) -> UsageView {
+    let now = SystemTime::now();
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    // A missing or future boundary falls back to a trailing window instead of the whole history.
+    let today_start = if today_start == 0 || today_start > now_secs {
+        now_secs.saturating_sub(86_400)
+    } else {
+        today_start
+    };
+    let week_start = if week_start == 0 || week_start > now_secs {
+        now_secs.saturating_sub(7 * 86_400)
+    } else {
+        week_start
+    };
+    let to = hour_start(now).saturating_add(3_600);
+    let from = |start: u64| hour_start(UNIX_EPOCH + Duration::from_secs(start));
+    let session = lock(&state.session);
+    let ledger = session.ledger();
+    let hour = ledger.hour_totals(now);
+    let sides = |start: u64| UsageSides {
+        dialogue: ledger.totals(from(start), to, UsageMode::Dialogue),
+        proactive: ledger.totals(from(start), to, UsageMode::Proactive),
+    };
+    UsageView {
+        today: sides(today_start),
+        week: sides(week_start),
+        recent: ledger
+            .recent()
+            .iter()
+            .rev()
+            .map(|record| UsageCallView {
+                at: record
+                    .at
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0),
+                mode: record.mode,
+                trigger: record.trigger,
+                outcome: record.outcome,
+                input_tokens: record.input_tokens,
+                output_tokens: record.output_tokens,
+                images: record.images,
+                body_chars: record.body_chars,
+                latency_ms: record.latency_ms,
+            })
+            .collect(),
+        hour_calls: hour.calls,
+        hour_tokens: hour.tokens,
+        persisted: ledger.path().is_some(),
+        issues: ledger
+            .issues()
+            .iter()
+            .map(|issue| issue.message.clone())
+            .collect(),
+    }
+}
+
+/// Empties the hourly buckets in memory and on disk, and the in-memory detail ring. Returns what
+/// the store reported so a failed clear is visible instead of looking successful.
+#[tauri::command]
+pub fn clear_usage(state: State<'_, App>) -> Vec<String> {
+    lock(&state.session)
+        .ledger_mut()
+        .clear()
+        .into_iter()
+        .map(|issue| issue.message)
+        .collect()
 }
 
 #[tauri::command]
