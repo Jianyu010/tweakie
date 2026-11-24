@@ -1295,7 +1295,7 @@ fn run(
                     // about the new one (`may_buffer` would not have kept its frame either):
                     // never let it re-add the issue the switch just dropped.
                     let mut b = lock(buffer);
-                    if b.frame_policy.records_frames() {
+                    if capture_started >= b.frame_policy_set_at {
                         b.note("frames", Some(driver_issue("frames", &e)));
                     }
                 }
@@ -1327,8 +1327,9 @@ fn run(
             {
                 for display in &displays {
                     // The policy can flip while this loop runs: stop before the next capture
-                    // rather than take a screen the new policy no longer wants.
-                    if !lock(buffer).frame_policy.records_frames() {
+                    // rather than take a screen on the old cadence and tier. The next tick
+                    // plans under the new policy (and still samples displays under `Text`).
+                    if lock(buffer).frame_policy != frame_policy {
                         break;
                     }
                     let tailed = tail_displays.iter().any(|(_, id, _)| *id == display.0);
@@ -1390,7 +1391,7 @@ fn run(
                             // As above: a capture the new policy no longer wants must not
                             // re-add the issue the switch dropped.
                             let mut b = lock(buffer);
-                            if b.frame_policy.records_frames() {
+                            if capture_started >= b.frame_policy_set_at {
                                 b.note("frames", Some(driver_issue("frames", &e)));
                             }
                         }
