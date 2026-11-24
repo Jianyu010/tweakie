@@ -73,10 +73,20 @@ A `Visual` app keeps the screen on every turn, whatever the body length, and the
 `ImageReason::VisualApp`; a `Text` app keeps the §2.4.1② floor rule. The built-in list is empty:
 it names only apps a scored gate run has put there, so no app gets an image it did not earn.
 
-The gate run on 2026-11-23 could not be scored — every answer cell failed authentication at the
-relay, and `run.json` holds no judged cell — so the list stayed empty. To populate it, run the
-gate over the 25 scenarios and add the `app` label of each failing scenario (mapped to the app's
-real id or executable) to `[apps] visual`:
+The first gate run (2026-11-23) could not be scored: every answer cell failed authentication at
+the relay, and `run.json` held no judged cell. The scored run (2026-11-24, 25 scenarios × 4 arms,
+one repeat) passed the quality criterion in every measured scenario: C was at or above B in all
+24 scored comparisons and strictly above it in 11, the aggregate bundle-token ratio was C/B = 0.29
+(every non-D scenario ≤ 0.50), and all five D scenarios kept the fallback image with quality equal
+to B. One screen-only judge reply was not JSON; its visible intent ("I can't tell from this
+screen") is a zero and the text arm scored 1.0 there, so it does not change the outcome. No app's
+failure was caused by its text read alone — `scrolled-figure` and `scrolled-code` fail under both
+B and C because only a frame from before the scroll carries the answer, and every other C score
+matches or beats B — so the built-in list stayed empty. It is repopulated only by a future run
+whose C cell falls below the gate while B passes.
+
+To repopulate it, run the gate over the 25 scenarios and add the `app` label of each failing
+scenario (mapped to the app's real id or executable) to `[apps] visual`:
 
 ```bash
 cargo run -p usecase -- eval \

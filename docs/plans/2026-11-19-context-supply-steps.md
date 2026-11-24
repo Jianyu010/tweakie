@@ -345,6 +345,8 @@ D 守的是"S3-4 的强制兜底真的把图带回来了"。最容易跳过这�
 
 **关键帧分支（D1 的前置，v3 落进流程）**：场景 2"指代刚滚过的图"**若不过关** → 在 S5-4 之前插一步 `feat(recorder): keep up to four stable keyframes`（≤4 张稳定关键帧，≈0.5–1 MB，覆盖动机④），先落中间态再谈删帧；**过关**才继续 S5-3 之后的翻转与删除。这是 spec §9/§10 的条件分支，不许静默跳过。
 
+**S4-3 实施记录（#326，2026-11-24）**：25 场景 × 4 臂（B⁺=raw、B=screen-only、C=text、A=text-only）共 100 个单元完成评分（`agent`/`judge` 走 OpenAI 兼容协议，judge 为 GLM-5.3，同场景 1 次重复）。闸门用臂自身报告的 bundle token 估计（该协议下 provider 的 `input_tokens` 受缓存未命中污染，不作判据）：C 的质量在全部 24 个可比场景 ≥95% B（`web-news-correction` 的 screen-only 判定返回非 JSON，其可见回答"看不出"按 0 计，C=1.0），C 在 11 个场景严格高于 B；聚合 bundle token C/B=0.29，非 D 场景逐一 ≤0.50；D 组 5 个场景全部保留兜底图且质量等于 B。**`AppClass::Visual` 名单保持为空**：没有任何 app 是"正文自身不够"——`scrolled-figure`/`scrolled-code` 在 B 与 C 同时为 0（更早一帧才是答案），其余 C 均 ≥B，不是 per-app 规则能修的。**关键帧分支已触发**：Raw（带 `earlier_frames`）在两个 scrolled 场景得 1.0，B/C 为 0.0；已开 #371，插在 S5-4 之前（本记录随 #326 的文档 PR 合入）。
+
 - **issue**：`feat(rules): maintain the AppClass::Visual list from the gate results`（v2 稿写 `docs(eval)`——要动 `rules` 的名单，类型错了）
 
 ---
