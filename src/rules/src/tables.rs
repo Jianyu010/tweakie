@@ -625,12 +625,22 @@ impl AppRules {
         let Some(app) = app.map(str::trim).filter(|app| !app.is_empty()) else {
             return false;
         };
-        let last = app.rsplit(['/', '\\']).next().unwrap_or(app);
+        // The configured entry and the captured value may each be a bare id or a full executable
+        // path, so the last path components are compared as well: `slack.exe` and
+        // `C:\Program Files\Slack\slack.exe` name the same app from either side.
+        let last = last_component(app);
         self.visual.iter().any(|entry| {
             let entry = entry.trim();
-            !entry.is_empty() && (eq_ignore_case(app, entry) || eq_ignore_case(last, entry))
+            !entry.is_empty()
+                && (eq_ignore_case(app, entry)
+                    || eq_ignore_case(last, entry)
+                    || eq_ignore_case(last, last_component(entry)))
         })
     }
+}
+
+fn last_component(value: &str) -> &str {
+    value.rsplit(['/', '\\']).next().unwrap_or(value)
 }
 
 fn eq_ignore_case(a: &str, b: &str) -> bool {
@@ -872,6 +882,19 @@ mod tests {
             apps.classify(Some("C:\\Apps\\COD.EXE"), Some("Code")),
             AppClass::Text,
             "the match is not a substring"
+        );
+        let paths = AppRules {
+            visual: vec![r"C:\Program Files\Slack\slack.exe".into()],
+        };
+        assert_eq!(
+            paths.classify(Some("slack.exe"), None),
+            AppClass::Visual,
+            "a full-path entry matches a bare id by its last component"
+        );
+        assert_eq!(
+            paths.classify(Some("com.tinyspeck.slackpc"), None),
+            AppClass::Text,
+            "a bundle id is not an executable path"
         );
         assert_eq!(apps.classify(Some("  "), None), AppClass::Text);
         assert_eq!(

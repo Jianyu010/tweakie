@@ -210,28 +210,32 @@ impl ReaderJob {
 }
 
 /// Writes a finished read into the payload: the reader part, the image's reason once the body is
-/// known, and the read's notes. Kept here so the ask's completion and submit agree.
-pub fn apply_read(payload: &mut ContextPayload, read: &ReaderRead) {
-    apply_bundle(payload, &read.evidence, &read.issues);
+/// known, and the read's notes. Kept here so the ask's completion and submit agree. `rules` is the
+/// loaded table: its floor and `[apps]` class decide the settled image reason.
+pub fn apply_read(payload: &mut ContextPayload, read: &ReaderRead, rules: &rules::RuleSet) {
+    apply_bundle(payload, &read.evidence, &read.issues, rules);
 }
 
 /// [`apply_read`] for the hunt's outcome: whatever the reader rung read, pre-read or ladder,
 /// arrives as bundle evidence and issues.
-pub fn apply_bundle(payload: &mut ContextPayload, evidence: &[Evidence], issues: &[Issue]) {
+pub fn apply_bundle(
+    payload: &mut ContextPayload,
+    evidence: &[Evidence],
+    issues: &[Issue],
+    rules: &rules::RuleSet,
+) {
     payload.reader = probe::api::first_body(evidence);
     let chars = payload
         .reader
         .as_ref()
         .map(|part| part.body.chars().count());
-    // The `apps` rule's built-in list classes the captured app; a `Visual` app keeps the image
-    // reason regardless of what the reader returned (spec §9).
-    let visual = rules::AppRules::default().is_visual(
+    // A `Visual` app keeps the image reason regardless of what the reader returned (spec §9).
+    let visual = rules.apps.is_visual(
         payload.sensors.app_id.as_deref(),
         payload.sensors.app_name.as_deref(),
     );
     if let Some(image) = &mut payload.image {
-        image.reason =
-            probe::api::dialogue_image_reason(chars, contracts::DEFAULT_TEXT_FLOOR, visual);
+        image.reason = probe::api::dialogue_image_reason(chars, rules.proactive.text_floor, visual);
     }
     for issue in issues {
         if !payload.sensors.capture_issues.contains(&issue.message) {
@@ -444,7 +448,7 @@ mod tests {
         assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
 
         let mut payload = image_payload();
-        apply_read(&mut payload, &read);
+        apply_read(&mut payload, &read, &rules::RuleSet::default());
         let part = payload.reader.expect("the body reaches the payload");
         assert_eq!(part.body, LONG_BODY);
         assert_eq!(
@@ -547,7 +551,7 @@ mod tests {
     #[test]
     fn a_short_body_leaves_the_screenshot_as_the_fallback_reason() {
         let mut payload = image_payload();
-        apply_bundle(&mut payload, &[], &[]);
+        apply_bundle(&mut payload, &[], &[], &rules::RuleSet::default());
         assert!(payload.reader.is_none());
         assert_eq!(
             payload.image.expect("image kept").reason,

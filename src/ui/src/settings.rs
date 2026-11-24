@@ -64,6 +64,23 @@ where
         .collect())
 }
 
+/// The rules data file (`rules.toml` in the app config directory), or the documented defaults.
+/// A file that fails to parse is reported and ignored: a typo must not silently widen a budget
+/// or drop the privacy gates.
+pub fn load_rules(config_dir: &Path) -> rules::RuleSet {
+    match std::fs::read_to_string(config_dir.join("rules.toml")) {
+        Ok(text) => rules::RuleSet::from_toml(&text).unwrap_or_else(|error| {
+            eprintln!("tweakie: rules.toml: {error}; using the default rules");
+            rules::RuleSet::default()
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => rules::RuleSet::default(),
+        Err(error) => {
+            eprintln!("tweakie: could not read rules.toml: {error}; using the default rules");
+            rules::RuleSet::default()
+        }
+    }
+}
+
 /// Keep the list and its entries small: the Recorder checks them on every focus poll.
 pub(crate) const MAX_ALLOWED_APPS: usize = 100;
 pub(crate) const MAX_ALLOWED_APP_CHARS: usize = 1024;
@@ -333,6 +350,18 @@ mod tests {
             clean_allowed_apps(settings.allowed_apps),
             [named("com.bank.app", "com.bank.app")]
         );
+    }
+
+    #[test]
+    fn a_rules_file_loads_and_a_broken_one_falls_back_to_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("tweakie-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rules.toml"), "[apps]\nvisual = [\"slack.exe\"]\n").unwrap();
+        let loaded = load_rules(&dir);
+        assert!(loaded.apps.is_visual(Some("slack.exe"), None));
+        std::fs::write(dir.join("rules.toml"), "[apps]\nvisual = [\"\"]\n").unwrap();
+        assert_eq!(load_rules(&dir), rules::RuleSet::default());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

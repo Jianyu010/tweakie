@@ -142,11 +142,22 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // The ask's full items go here, so its handles can be expanded later in this session
         // (#4, slice E).
         let cache = Arc::clone(&state.evidence_cache);
+        // The loaded rules decide the floor and the app class for this ask.
+        let rules = lock(&state.rules).clone();
+        let text_floor = rules.proactive.text_floor;
+        let visual_app = rules
+            .apps
+            .is_visual(packet.app_id.as_deref(), packet.app_name.as_deref());
+        // The payload's reader part re-applies the same class when the read settles.
+        let payload_rules = rules;
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             // Join the read started before the panel appeared (spec §3.0); an empty pre-read
             // leaves the ladder bound to the pre-UI context.
             let rung = reader_job.and_then(crate::reader_job::reader_port);
             let readers = rung.as_ref().map(crate::reader_job::ReaderRung::port);
+            // The opening ask serves a pre-read and keeps the screen; a follow-up has no
+            // pre-read and takes the ladder's usual replacement rule.
+            let keep_screen = readers.is_some();
             let outcome = hunt(
                 HuntInput {
                     packet: &hunting,
@@ -157,14 +168,10 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     recording,
                     cache_session,
                     previous,
-                    // The `proactive.text-floor` rule; the UI does not load the rule table yet,
-                    // so the rule's default applies until S6-1 wires it.
-                    text_floor: contracts::DEFAULT_TEXT_FLOOR,
+                    text_floor,
                     readers,
-                    // The ask's answer is read beside the screen the user was on.
-                    keep_screen: true,
-                    visual_app: rules::AppRules::default()
-                        .is_visual(hunting.app_id.as_deref(), hunting.app_name.as_deref()),
+                    keep_screen,
+                    visual_app,
                 },
                 cache,
                 hunt_cancel,
@@ -256,7 +263,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     .as_ref()
                     .and_then(crate::reader_job::ReaderRung::reported)
             {
-                crate::reader_job::apply_bundle(payload, &outcome.bundle.evidence, &issues);
+                crate::reader_job::apply_bundle(
+                    payload,
+                    &outcome.bundle.evidence,
+                    &issues,
+                    &payload_rules,
+                );
             }
         }
         let notes: Vec<String> = outcome

@@ -777,7 +777,8 @@ fn real_bundle(
             previous,
             text_floor: contracts::DEFAULT_TEXT_FLOOR,
             readers: None,
-            keep_screen: true,
+            // The eval has no pre-read; the ladder's replacement rule stands.
+            keep_screen: false,
             // The `apps` rule's built-in list. Eval scenarios carry the fixture's app label, not
             // a live bundle id, so only a label the list names would class as `Visual`.
             visual_app: rules::AppRules::default()
