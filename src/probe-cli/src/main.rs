@@ -436,11 +436,11 @@ fn freeze_refusal(
             IssueKind::PermissionDenied,
             format!("capture is paused for privacy ({reason:?}); the freeze was not taken"),
         )),
+        // An unreadable pause state is the same kind of refusal as a pause: the client must
+        // not fall back to a local look, which would capture exactly what this check could not
+        // clear (F8).
         Err(error) => Some(Issue::new(
-            match error {
-                driver::DriverError::Unsupported { .. } => IssueKind::Unsupported,
-                _ => IssueKind::Failed,
-            },
+            IssueKind::PermissionDenied,
             format!("the freeze fails closed: the capture pause state is unavailable ({error})"),
         )),
     }
@@ -965,7 +965,11 @@ mod tests {
             )),
         )
         .unwrap();
-        assert_eq!(unknown.kind, IssueKind::Unsupported);
+        assert_eq!(
+            unknown.kind,
+            IssueKind::PermissionDenied,
+            "the client refuses it like a pause, not as a failed sensor"
+        );
         assert!(unknown.message.contains("fails closed"));
     }
 

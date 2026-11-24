@@ -22,18 +22,39 @@ use driver::OsDriver;
 use crate::attention_packet::attach_attention;
 use crate::server::{MAX_MEDIA_CHUNK_BYTES, read_frame, write_frame};
 
+/// What one look gave: the packet, the clip, and whether a policy refused it.
+///
+/// A refusal is not an empty look. The sensors' policy said no (paused, a stale revision, an
+/// unreadable pause state), so the caller must not take a local look and must not read the
+/// focused app's body either: those reads are exactly the sensing the refusal stopped (#297
+/// §6). The note in `packet.capture_issues` says why.
+#[derive(Debug, Default)]
+pub struct Scene {
+    pub packet: ContextPacket,
+    pub clip: Option<AttentionClip>,
+    pub refused: bool,
+}
+
+impl Scene {
+    /// Split into the packet and clip, for callers that only ever see a local look.
+    pub fn into_parts(self) -> (ContextPacket, Option<AttentionClip>) {
+        (self.packet, self.clip)
+    }
+}
+
 /// One look's sensors, behind one seam (#297 §6). Whichever side of a process boundary answers,
 /// the order is the same: snapshot, capture, attach.
 pub trait SensePort {
     /// Snapshot, capture and attach in the order the ask depends on. `snapshot` must run
     /// first — the recent-activity buffer is a copy of memory taken before the driver reads, so
     /// a capture that takes time cannot push an event out of the clip — and it runs once.
-    /// `trace` is called before each step.
+    /// `trace` is called before each step. A look a policy refused comes back with
+    /// [`Scene::refused`] set and no clip; everything else is a look.
     fn capture_scene(
         &self,
         snapshot: &mut dyn FnMut() -> Option<AttentionClip>,
         trace: &mut dyn FnMut(&'static str),
-    ) -> (ContextPacket, Option<AttentionClip>);
+    ) -> Scene;
 }
 
 /// The in-process sensors: today's implementation, behind [`SensePort`].
@@ -52,7 +73,7 @@ impl SensePort for LocalSense<'_> {
         &self,
         snapshot: &mut dyn FnMut() -> Option<AttentionClip>,
         trace: &mut dyn FnMut(&'static str),
-    ) -> (ContextPacket, Option<AttentionClip>) {
+    ) -> Scene {
         trace("snapshot");
         let clip = snapshot();
         let mut packet = protocols::api::capture_context_traced(self.driver, trace);
@@ -60,7 +81,11 @@ impl SensePort for LocalSense<'_> {
             trace("attach_attention");
             attach_attention(&mut packet, clip);
         }
-        (packet, clip)
+        Scene {
+            packet,
+            clip,
+            refused: false,
+        }
     }
 }
 
@@ -81,7 +106,9 @@ pub fn capture_scene_traced(
     trace: &mut dyn FnMut(&'static str),
 ) -> (ContextPacket, Option<AttentionClip>) {
     let mut snapshot = Some(snapshot);
-    LocalSense::new(driver).capture_scene(&mut || snapshot.take().and_then(|taken| taken()), trace)
+    LocalSense::new(driver)
+        .capture_scene(&mut || snapshot.take().and_then(|taken| taken()), trace)
+        .into_parts()
 }
 
 /// The hard limit on one freeze's round trip: well above the 150 ms p95 target, so a healthy
@@ -110,6 +137,7 @@ pub struct ProbeSense<'a> {
     token: String,
     policy: CapturePolicySnapshot,
     deadline: Duration,
+    image_timeout: Duration,
     next_request: AtomicU64,
     fallback: LocalSense<'a>,
 }
@@ -126,6 +154,7 @@ impl<'a> ProbeSense<'a> {
             token: token.into(),
             policy,
             deadline: FREEZE_DEADLINE,
+            image_timeout: IMAGE_FETCH_TIMEOUT,
             next_request: AtomicU64::new(0),
             fallback: LocalSense::new(driver),
         }
@@ -134,6 +163,13 @@ impl<'a> ProbeSense<'a> {
     /// The round-trip limit for tests and callers that need a different bound.
     pub fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
+        self
+    }
+
+    /// The image round-trip limit, for tests that cannot wait the real one.
+    #[cfg(test)]
+    fn with_image_timeout(mut self, timeout: Duration) -> Self {
+        self.image_timeout = timeout;
         self
     }
 
@@ -180,7 +216,10 @@ impl<'a> ProbeSense<'a> {
 
     /// The bytes behind one `ImagePart`, reassembled from `MediaChunk` frames.
     fn fetch(&self, image: &ImagePart) -> io::Result<Vec<u8>> {
-        let framed = self.connect(self.deadline.max(IMAGE_FETCH_TIMEOUT))?;
+        // One absolute deadline covers the connect and every chunk: a Probe that dribbles its
+        // chunks must not stretch the fetch to one timeout per read (F11).
+        let deadline = Instant::now() + self.image_timeout;
+        let framed = self.connect_at(deadline)?;
         let expected = image.media.size_bytes;
         if expected > MAX_IMAGE_BYTES {
             return Err(io::Error::new(
@@ -200,6 +239,7 @@ impl<'a> ProbeSense<'a> {
                     format!("the image took more than {MAX_IMAGE_CHUNKS} chunks"),
                 ));
             }
+            locked(&framed).set_write_timeout(Some(remaining(deadline)?))?;
             write_frame(
                 &framed,
                 &ProbeMessage::FetchMedia(FetchMediaRequest {
@@ -210,7 +250,12 @@ impl<'a> ProbeSense<'a> {
                     token: self.token.clone(),
                 }),
             )?;
-            match read_frame(&mut *locked(&framed))? {
+            let mut stream = locked(&framed);
+            let mut reader = DeadlineReader {
+                stream: &mut stream,
+                deadline,
+            };
+            match read_frame(&mut reader)? {
                 Some(ProbeMessage::MediaChunk(chunk)) if chunk.media_id == image.media.id => {
                     if let Some(issue) = chunk.issues.first() {
                         return Err(io::Error::other(issue.message.clone()));
@@ -261,10 +306,6 @@ impl<'a> ProbeSense<'a> {
         Ok(bytes)
     }
 
-    fn connect(&self, timeout: Duration) -> io::Result<Arc<Mutex<TcpStream>>> {
-        self.connect_at(Instant::now() + timeout)
-    }
-
     fn connect_at(&self, deadline: Instant) -> io::Result<Arc<Mutex<TcpStream>>> {
         let left = remaining(deadline)?;
         let stream = TcpStream::connect_timeout(&self.address, left)?;
@@ -313,8 +354,9 @@ impl Read for DeadlineReader<'_> {
 enum Look {
     /// A real look: the payload, with or without an image.
     Frozen(Box<ContextPayload>),
-    /// The Probe's policy said no (paused, or a stale revision). The look is empty and the
-    /// caller must not take a local one, which would bypass that decision.
+    /// The Probe's policy said no (paused, a stale revision, or an unreadable pause state).
+    /// The look is empty and the caller must not take a local one, which would bypass that
+    /// decision.
     Refused(Issue),
     /// The Probe could not sense this time (unsupported, crashed, timed out): take it locally.
     Unavailable,
@@ -365,7 +407,7 @@ impl SensePort for ProbeSense<'_> {
         &self,
         snapshot: &mut dyn FnMut() -> Option<AttentionClip>,
         trace: &mut dyn FnMut(&'static str),
-    ) -> (ContextPacket, Option<AttentionClip>) {
+    ) -> Scene {
         trace("probe_freeze");
         let response = match self.freeze(&self.request_id()) {
             Ok(response) => response,
@@ -381,7 +423,11 @@ impl SensePort for ProbeSense<'_> {
                 if !packet.capture_issues.contains(&issue.message) {
                     packet.capture_issues.push(issue.message);
                 }
-                return (packet, None);
+                return Scene {
+                    packet,
+                    clip: None,
+                    refused: true,
+                };
             }
             Look::Unavailable => {
                 trace("degrade_local");
@@ -405,7 +451,11 @@ impl SensePort for ProbeSense<'_> {
         };
         let (mut packet, clip) = look_from_payload(&payload, screenshot);
         attach_attention(&mut packet, &clip);
-        (packet, Some(clip))
+        Scene {
+            packet,
+            clip: Some(clip),
+            refused: false,
+        }
     }
 }
 
@@ -653,13 +703,15 @@ mod tests {
         let driver = FakeDriver::new(order.clone());
         let taken = order.clone();
         let mut steps = Vec::new();
-        let (packet, clip) = LocalSense::new(&driver).capture_scene(
-            &mut || {
-                taken.lock().unwrap().push("snapshot");
-                Some(clip())
-            },
-            &mut |step| steps.push(step),
-        );
+        let (packet, clip) = LocalSense::new(&driver)
+            .capture_scene(
+                &mut || {
+                    taken.lock().unwrap().push("snapshot");
+                    Some(clip())
+                },
+                &mut |step| steps.push(step),
+            )
+            .into_parts();
         assert_eq!(
             order.lock().unwrap().as_slice(),
             ["snapshot", "capture"],
@@ -680,13 +732,15 @@ mod tests {
         let driver = FakeDriver::new(order);
         let runs = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&runs);
-        LocalSense::new(&driver).capture_scene(
-            &mut || {
-                counted.fetch_add(1, Ordering::SeqCst);
-                Some(clip())
-            },
-            &mut |_| {},
-        );
+        LocalSense::new(&driver)
+            .capture_scene(
+                &mut || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Some(clip())
+                },
+                &mut |_| {},
+            )
+            .into_parts();
         assert_eq!(runs.load(Ordering::SeqCst), 1, "one copy per look");
     }
 
@@ -896,13 +950,15 @@ mod tests {
         let runs = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&runs);
         let mut steps = Vec::new();
-        let (packet, frozen_clip) = sense.capture_scene(
-            &mut || {
-                counted.fetch_add(1, Ordering::SeqCst);
-                Some(clip())
-            },
-            &mut |step| steps.push(step),
-        );
+        let (packet, frozen_clip) = sense
+            .capture_scene(
+                &mut || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Some(clip())
+                },
+                &mut |step| steps.push(step),
+            )
+            .into_parts();
 
         assert_eq!(packet.app_name.as_deref(), Some("Editor"));
         assert_eq!(packet.app_id.as_deref(), Some("com.example.editor"));
@@ -945,13 +1001,15 @@ mod tests {
         );
         let taken = order.clone();
         let mut steps = Vec::new();
-        let (packet, looked) = sense.capture_scene(
-            &mut || {
-                taken.lock().unwrap().push("snapshot");
-                Some(clip())
-            },
-            &mut |s| steps.push(s),
-        );
+        let (packet, looked) = sense
+            .capture_scene(
+                &mut || {
+                    taken.lock().unwrap().push("snapshot");
+                    Some(clip())
+                },
+                &mut |s| steps.push(s),
+            )
+            .into_parts();
 
         assert!(steps.contains(&"degrade_local"), "{steps:?}");
         assert!(
@@ -977,7 +1035,9 @@ mod tests {
             .with_deadline(Duration::from_millis(60));
         let started = Instant::now();
         let mut steps = Vec::new();
-        let (packet, _) = sense.capture_scene(&mut || Some(clip()), &mut |s| steps.push(s));
+        let (packet, _) = sense
+            .capture_scene(&mut || Some(clip()), &mut |s| steps.push(s))
+            .into_parts();
 
         assert!(
             started.elapsed() < Duration::from_millis(400),
@@ -998,9 +1058,15 @@ mod tests {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
-            // A frame header announcing 200 bytes, then one byte every 20 ms: each read alone
-            // fits a fresh 80 ms timeout, but the whole frame takes about four seconds.
-            for _ in 0..204 {
+            // A real 4-byte header announcing a 200-byte body, then the body one byte every
+            // 20 ms: each read alone fits a fresh 80 ms timeout, but the frame takes four
+            // seconds, and the body would never be dribbled under a zero-length header (F12).
+            let mut head = [0u8; 4];
+            head.copy_from_slice(&200u32.to_be_bytes());
+            if stream.write_all(&head).is_err() {
+                return;
+            }
+            for _ in 0..200 {
                 if stream.write_all(b"\0").is_err() {
                     return;
                 }
@@ -1011,7 +1077,9 @@ mod tests {
             .with_deadline(Duration::from_millis(80));
         let started = Instant::now();
         let mut steps = Vec::new();
-        let (packet, _) = sense.capture_scene(&mut || Some(clip()), &mut |s| steps.push(s));
+        let (packet, _) = sense
+            .capture_scene(&mut || Some(clip()), &mut |s| steps.push(s))
+            .into_parts();
 
         assert!(
             started.elapsed() < Duration::from_millis(600),
@@ -1019,6 +1087,63 @@ mod tests {
             started.elapsed()
         );
         assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(packet.recent_activity.is_some());
+    }
+
+    #[test]
+    fn a_dribbling_image_fetch_is_cut_at_its_deadline() {
+        use std::io::Write;
+        let driver = FakeDriver::new(Arc::new(Mutex::new(Vec::new())));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = stream.try_clone().unwrap();
+            let writer = Arc::new(Mutex::new(stream));
+            let Ok(Some(ProbeMessage::Freeze(request))) = read_frame(&mut reader) else {
+                return;
+            };
+            let response = frozen(&request, payload(true));
+            if write_frame(&writer, &ProbeMessage::Frozen(Box::new(response))).is_err() {
+                return;
+            }
+            match read_frame(&mut reader) {
+                Ok(Some(ProbeMessage::FetchMedia(_))) => {}
+                _ => return,
+            }
+            // Same dribble as the freeze test, now on the image: a valid header announcing a
+            // 200-byte body, then one body byte every 20 ms.
+            let mut head = [0u8; 4];
+            head.copy_from_slice(&200u32.to_be_bytes());
+            let mut stream = writer.lock().unwrap();
+            if stream.write_all(&head).is_err() {
+                return;
+            }
+            for _ in 0..200 {
+                if stream.write_all(b"\0").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let sense = ProbeSense::new(addr, "secret", CapturePolicySnapshot::default(), &driver)
+            .with_image_timeout(Duration::from_millis(80));
+        let started = Instant::now();
+        let mut steps = Vec::new();
+        let (packet, looked) = sense
+            .capture_scene(&mut || Some(clip()), &mut |s| steps.push(s))
+            .into_parts();
+
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "a dribbling image is cut at the fetch deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(steps.contains(&"probe_fetch_image"), "{steps:?}");
+        assert!(steps.contains(&"degrade_local"), "{steps:?}");
+        assert!(looked.is_some());
         assert!(packet.recent_activity.is_some());
     }
 
@@ -1034,13 +1159,15 @@ mod tests {
         );
         let taken = order.clone();
         let mut steps = Vec::new();
-        let (packet, looked) = sense.capture_scene(
-            &mut || {
-                taken.lock().unwrap().push("snapshot");
-                Some(clip())
-            },
-            &mut |s| steps.push(s),
-        );
+        let (packet, looked) = sense
+            .capture_scene(
+                &mut || {
+                    taken.lock().unwrap().push("snapshot");
+                    Some(clip())
+                },
+                &mut |s| steps.push(s),
+            )
+            .into_parts();
 
         assert!(steps.contains(&"degrade_local"), "{steps:?}");
         assert!(looked.is_some());
@@ -1060,13 +1187,15 @@ mod tests {
         );
         let taken = order.clone();
         let mut steps = Vec::new();
-        let (packet, looked) = sense.capture_scene(
-            &mut || {
-                taken.lock().unwrap().push("snapshot");
-                Some(clip())
-            },
-            &mut |s| steps.push(s),
-        );
+        let (packet, looked) = sense
+            .capture_scene(
+                &mut || {
+                    taken.lock().unwrap().push("snapshot");
+                    Some(clip())
+                },
+                &mut |s| steps.push(s),
+            )
+            .into_parts();
 
         assert!(steps.contains(&"degrade_local"), "{steps:?}");
         assert!(looked.is_some());
@@ -1094,13 +1223,15 @@ mod tests {
         );
         let taken = order.clone();
         let mut steps = Vec::new();
-        let (packet, looked) = sense.capture_scene(
-            &mut || {
-                taken.lock().unwrap().push("snapshot");
-                Some(clip())
-            },
-            &mut |s| steps.push(s),
-        );
+        let (packet, looked) = sense
+            .capture_scene(
+                &mut || {
+                    taken.lock().unwrap().push("snapshot");
+                    Some(clip())
+                },
+                &mut |s| steps.push(s),
+            )
+            .into_parts();
 
         assert!(steps.contains(&"degrade_local"), "{steps:?}");
         assert!(looked.is_some());
@@ -1130,10 +1261,15 @@ mod tests {
             CapturePolicySnapshot::default(),
             &driver,
         );
-        let (packet, looked) = sense.capture_scene(
+        let scene = sense.capture_scene(
             &mut || panic!("a refusal must not take a local look"),
             &mut |_| {},
         );
+        assert!(
+            scene.refused,
+            "a refusal is reported as one, so the caller skips its body reads too"
+        );
+        let (packet, looked) = scene.into_parts();
 
         assert!(looked.is_none());
         assert!(packet.app_name.is_none());
@@ -1170,7 +1306,12 @@ mod tests {
             },
             &driver,
         );
-        let (packet, looked) = sense.capture_scene(&mut || Some(clip()), &mut |_| {});
+        let scene = sense.capture_scene(&mut || Some(clip()), &mut |_| {});
+        assert!(
+            scene.refused,
+            "a stale policy is a refusal, not an empty look"
+        );
+        let (packet, looked) = scene.into_parts();
 
         assert!(looked.is_none());
         assert_eq!(
@@ -1195,13 +1336,15 @@ mod tests {
         );
         let taken = order.clone();
         let mut steps = Vec::new();
-        let (packet, looked) = sense.capture_scene(
-            &mut || {
-                taken.lock().unwrap().push("snapshot");
-                Some(clip())
-            },
-            &mut |s| steps.push(s),
-        );
+        let (packet, looked) = sense
+            .capture_scene(
+                &mut || {
+                    taken.lock().unwrap().push("snapshot");
+                    Some(clip())
+                },
+                &mut |s| steps.push(s),
+            )
+            .into_parts();
 
         assert!(steps.contains(&"probe_fetch_image"), "{steps:?}");
         assert!(steps.contains(&"degrade_local"), "{steps:?}");

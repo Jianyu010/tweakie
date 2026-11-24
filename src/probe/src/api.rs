@@ -31,7 +31,7 @@ pub use crate::readers::{
     READERS_TOOL, ReaderExtraction, ReaderToolPort, capture_readers, capture_readers_from,
 };
 pub use crate::sensing::{
-    FREEZE_DEADLINE, LocalSense, ProbeSense, SensePort, capture_scene, capture_scene_traced,
+    FREEZE_DEADLINE, LocalSense, ProbeSense, Scene, SensePort, capture_scene, capture_scene_traced,
 };
 pub use crate::server::{
     MAX_MEDIA_CHUNK_BYTES, ProbeDaemon, ProbeService, read_frame, write_frame,
