@@ -255,7 +255,8 @@ async function refresh() {
   $("api").hidden = !isApiAgent(s.agent);
   keySaved = s.apiKeySaved;
   if (isApiAgent(s.agent)) {
-    fillModelFields(s);
+    // Same rule as the other forms: an edit waits for its own Save (F8).
+    if (!modelDirty) fillModelFields(s);
     renderSecretStatus(s);
   }
 
@@ -286,7 +287,7 @@ async function refresh() {
   const mtimeNote = $("rules-mtime");
   mtimeNote.hidden = !s.rulesChangedOnDisk;
   mtimeNote.textContent = s.rulesChangedOnDisk
-    ? "rules.toml changed on disk. Reload to apply the hand edit; saving from a page would overwrite it."
+    ? "rules.toml changed on disk. Reload to apply the hand edit; saves are refused until you do."
     : "";
   flagPage("advanced", s.rulesChangedOnDisk || !!s.rulesNote);
   if (currentPage === "usage") loadUsage();
@@ -521,6 +522,11 @@ let proactiveDirty = false;
 let activityDirty = false;
 /** The Usage form has an edit that its Save has not accepted yet (F13). */
 let usageDirty = false;
+/**
+ * The Model form holds edits not saved yet. A background refresh (window focus, a rules or
+ * recording event) then leaves the endpoint, model id and image switch alone (F8).
+ */
+let modelDirty = false;
 
 /** @param {string} consent */
 function applyConsent(consent) {
@@ -1178,6 +1184,8 @@ agentSelect.onchange = async () => {
     showStatus("model-status", String(e), "error");
     return;
   }
+  // A new agent redraws its own endpoint hints, so the Model form follows the saved values.
+  modelDirty = false;
   await refresh();
   showStatus("model-status", "", "muted");
   showStatus("connection-status", "", "muted");
@@ -1234,6 +1242,8 @@ $("model-save").onclick = async () => {
       model: modelInput.value.trim(),
       supportsImages: supportsImages.checked,
     });
+    // The save accepted these values; the refresh below may replace the form again.
+    modelDirty = false;
     await refresh();
     showStatus("model-status", "Model settings saved.", "ok");
   } catch (e) {
@@ -1290,6 +1300,15 @@ for (const input of [baseUrl, modelInput]) {
       e.preventDefault();
       $("model-save").click();
     }
+  });
+}
+
+for (const input of [baseUrl, modelInput, supportsImages]) {
+  input.addEventListener("input", () => {
+    modelDirty = true;
+  });
+  input.addEventListener("change", () => {
+    modelDirty = true;
   });
 }
 

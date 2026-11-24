@@ -399,7 +399,7 @@ N=900、body=400、片段 2×250、history=6 → 每次 ≈1.66k（预算按 1.7
 
 `text-span-keep` / `text-span-chars` / `text-span-settle-secs` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，不另留一份默认值；保存或 Reload 时把新值直接推给运行中的 Recorder（关小正文上限会立刻截断已存正文；判读间隔变长时事件窗口按 `max(30 分钟, 1.5 × look-every-secs)` 跟着变长）。活动页另有 `remember_text`（`settings.json`，默认开）决定正文环是否记录；关闭时立即清空。`text-span-settle-secs` 在活动页与主动页各有一个入口，两处写同一个键；活动页的事件保留时长只读，由 Rust 返回派生值。
 
-没有专属页面的表（`[budgets]`、`[debounce]`、`[persona]`、`[activation]` 的开关、`[privacy] denied-apps`、`[apps] visual`）集中在设置 → Advanced（S6-6 第 3 片 / #367）：分组折叠，每行显示默认值与范围（改过的行带 Reset），每个数值组可整组恢复默认；行、默认值和范围由 Rust 的 `advanced_state` 生成，页面不复制。车道预算、allowlist、`capture_pause`、降温等不变量不出现。设置页打开（以及切到 Advanced）时比对 `rules.toml` 的 mtime：与上次加载或保存不同即在 Access 与 Advanced 提示 Reload，避免用旧表保存时静默覆盖手改。
+没有专属页面的表（`[budgets]`、`[debounce]`、`[persona]`、`[activation]` 的开关、`[privacy] denied-apps`、`[apps] visual`）集中在设置 → Advanced（S6-6 第 3 片 / #367）：分组折叠，每行显示默认值与范围（改过的行 Reset），每个数值组可整组恢复默认；行、默认值和范围由 Rust 的 `advanced_state` 生成，页面不复制。车道预算、allowlist、`capture_pause`、降温等不变量不出现。`denied-apps` 不是只落盘的清单：驱动与 Recorder 的实际允许集合是 allowlist 减去它（匹配忽略大小写与空白，Windows 路径分隔符归一），所以命中项无论 allowlist 开关如何都不进画面、焦点事件、点击/滚轮热度、reader 上下文或截图存储；保存或 Reload 后立即重算。设置页打开（以及切到 Advanced）时比对 `rules.toml` 的 mtime：与上次加载或保存不同即在 Access 与 Advanced 提示 Reload；在 Reload 之前，所有会写该文件的保存（主动/用量/Advanced/主动开关）都直接拒绝并说明原因，不再静默覆盖手改。
 
 ### 2.7 三条机制硬限制（2026-11-19 复核，会推翻本章的乐观假设）
 

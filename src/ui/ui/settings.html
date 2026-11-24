@@ -386,7 +386,7 @@
           <div class="row">
             <span class="row-text">
               <span class="row-title">Rule file</span>
-              <span class="row-desc">rules.toml holds the numbers on these pages. A hand edit applies after Reload; saving from the pages rewrites the file.</span>
+              <span class="row-desc">rules.toml holds the numbers on these pages. A hand edit applies after Reload; while the file is newer, saves are refused rather than overwriting it.</span>
             </span>
             <span class="spacer"></span>
             <button id="rules-reload" class="btn ghost" type="button">Reload</button>
@@ -747,7 +747,7 @@
 
         <div id="adv-changed" class="callout warn" hidden>
           rules.toml changed on disk since these pages loaded. Reload to read the new values —
-          saving from this page would overwrite the hand edit.
+          saves are refused until you do, so the hand edit is not overwritten.
         </div>
 
         <div id="adv-rules-note" class="callout warn" hidden></div>
@@ -761,7 +761,8 @@
           </div>
           <div class="card-note">
             Every value on these pages lives in this file. A hand edit applies after Reload;
-            saving from this page rewrites the file and loses hand edits and comments.
+            while the file is newer than the loaded copy, saves are refused instead of
+            overwriting the edit and its comments.
           </div>
           <div id="adv-path" class="status"></div>
           <div id="adv-rules-status" class="status" aria-live="polite"></div>

@@ -1059,6 +1059,10 @@ fn mark_rules_mtime(state: &App) {
     *lock(&state.rules_mtime) = mtime;
 }
 
+/// Why a save is refused after a hand edit: the page hides nothing and the Reload entry is one
+/// click away on Advanced.
+const RELOAD_FIRST: &str = "rules.toml changed on disk. Reload it on the Advanced page before saving, so the save does not overwrite the hand edit.";
+
 /// Whether `rules.toml` changed on disk since this app loaded or wrote it.
 fn rules_changed_on_disk(state: &App) -> bool {
     let current = std::fs::metadata(&state.rules_path)
@@ -1077,6 +1081,12 @@ fn checked_rules(
 ) -> Result<rules::RuleSet, RuleSaveError> {
     // One read-edit-write at a time: every save writes the same temp path (F5).
     let _save = lock(&state.rules_save);
+    // A hand edit since this app loaded or wrote the file is a preference too; saving the
+    // in-memory table over it would lose the edit and its comments without asking (F7). The
+    // check is under `rules_save`, so no save can slip between it and the write.
+    if rules_changed_on_disk(state) {
+        return Err(RuleSaveError::plain(RELOAD_FIRST));
+    }
     let mut set = lock(&state.rules).clone();
     edit(&mut set);
     // The gate is the switch authority: never persist a stale `enabled` carried through an edit
@@ -1092,6 +1102,9 @@ fn checked_rules(
     *lock(&state.rules_note) = None;
     lock(&state.gate).set_rules(set.proactive.clone());
     apply_recorder_rules(state, &set.proactive);
+    // The "never captured" list lives in this file too: an edit that changes it must reach the
+    // driver and Recorder at once, like the allowlist's own save does.
+    state.apply_allowed_apps();
     let _ = app.emit("rules-changed", ());
     Ok(set)
 }
@@ -1154,6 +1167,11 @@ fn proactive_state(state: &App) -> ProactiveState {
 /// `checked_rules`, which writes the same temp path — F5), so the write and the gate change that
 /// follows it cannot be split by another save (F9, F17).
 fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), RuleSaveError> {
+    // Same refusal as any other save: the caller holds `rules_save`, so this check and the
+    // write cannot be split by a concurrent save (F7).
+    if rules_changed_on_disk(state) {
+        return Err(RuleSaveError::plain(RELOAD_FIRST));
+    }
     let mut set = lock(&state.rules).clone();
     set.proactive.enabled = enabled;
     let violations = set.violations();
@@ -1279,6 +1297,8 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
         }
     }
     apply_recorder_rules(&state, &loaded.proactive);
+    // The reloaded "never captured" list applies at once, like a save from Advanced does.
+    state.apply_allowed_apps();
     // A reloaded retention/detail window applies to the running ledger too, like a save does;
     // otherwise the page shows the new numbers while the old windows keep pruning (F15).
     // `persist` still applies at the next launch by design.
@@ -1750,19 +1770,21 @@ pub fn open_rules_file(state: State<'_, App>) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn open_path(path: &std::path::Path) -> Result<(), String> {
+    // `status` reaps the short-lived launcher instead of dropping it as a zombie (F9).
     std::process::Command::new("cmd")
         .args(["/C", "start", ""])
         .arg(path)
-        .spawn()
+        .status()
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
 
 #[cfg(target_os = "macos")]
 fn open_path(path: &std::path::Path) -> Result<(), String> {
+    // `status` reaps the short-lived launcher instead of leaving a zombie (F9).
     std::process::Command::new("open")
         .arg(path)
-        .spawn()
+        .status()
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
