@@ -11,6 +11,7 @@ mod companion;
 mod reader_job;
 mod settings;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
 };
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
+use probe::api::SensePort;
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
     NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader,
@@ -235,6 +237,19 @@ fn capture_allowlist(allowed: Vec<String>, denied: &[String]) -> Vec<String> {
         .into_iter()
         .filter(|id| !denied.contains(&capture_key(id)))
         .collect()
+}
+
+/// The resident Probe the ask takes its look from, when the launcher configured one: its
+/// loopback address plus the per-launch bearer it was started with (delivered out of band, never
+/// argv). Opt-in by construction: without both, the look stays in this process as it always did.
+fn probe_sensing_endpoint() -> Option<(SocketAddr, String)> {
+    let address: SocketAddr = std::env::var("TWEAKIE_PROBE_SENSE_ADDR")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let token = std::env::var("TWEAKIE_PROBE_MEDIA_TOKEN").ok()?;
+    (!token.is_empty()).then_some((address, token))
 }
 
 impl App {
@@ -641,13 +656,42 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 ..PrivacyPolicy::default()
             }
         };
+        // The policy the resident Probe must apply before it reads anything: the same effective
+        // allowlist Settings computed, under the revision the driver has now. A refused freeze
+        // (paused, stale revision) is returned, not bypassed locally; a Probe that is missing or
+        // hangs degrades to the local sensors inside the port.
+        let probe = probe_sensing_endpoint().map(|(address, token)| {
+            let allowed: Vec<String> = lock(&state.settings)
+                .allowed_apps
+                .iter()
+                .map(|app| app.id.clone())
+                .collect();
+            let denied = lock(&state.rules).privacy.denied_apps.clone();
+            (
+                address,
+                token,
+                contracts::CapturePolicySnapshot {
+                    allow: capture_allowlist(allowed, &denied),
+                    revision: policy_revision,
+                    respect_pause: true,
+                },
+            )
+        });
         let (context, clip, reader_context, reader_context_issues) =
             match tauri::async_runtime::spawn_blocking(move || {
-                let (context, clip) = probe::api::capture_scene(&*driver, || {
+                let mut snapshot = || {
                     recorder
                         .is_recording()
                         .then(|| recorder.snapshot(ATTENTION_WINDOW))
-                });
+                };
+                let (context, clip) = match probe {
+                    Some((address, token, policy)) => {
+                        probe::api::ProbeSense::new(address, token, policy, &*driver)
+                            .capture_scene(&mut snapshot, &mut |_| {})
+                    }
+                    None => probe::api::LocalSense::new(&*driver)
+                        .capture_scene(&mut snapshot, &mut |_| {}),
+                };
                 // The budget bounds the driver calls the readers make.
                 let budget = contracts::Budget {
                     time: Some(READER_CONTEXT_BUDGET),

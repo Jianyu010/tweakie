@@ -374,8 +374,10 @@ fn daemon(args: Vec<String>) -> ExitCode {
     eprintln!("probe: serving the Probe protocol until SIGTERM");
     let mut daemon = ProbeDaemon::new(service, DebounceRules::default());
     // The launcher (the companion process) generates the token and passes it out of band; absent
-    // or empty means fetch stays off and is never advertised. The value is never logged.
+    // or empty means fetch and freeze stay off and are never advertised. The value is never
+    // logged. One launch bearer guards both post-capture paths.
     if let Some(token) = media_fetch_token(|key| std::env::var(key).ok()) {
+        daemon = daemon.with_freeze(token.clone());
         daemon = daemon.with_media_fetch(token, MAX_MEDIA_CHUNK_BYTES);
     }
     Arc::new(daemon).run(listener);

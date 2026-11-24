@@ -419,8 +419,9 @@ impl<S: ProbeService> ProbeDaemon<S> {
         }
     }
 
-    /// Enables the `Freeze` guard with a per-launch bearer. Freeze is not served yet, but an
-    /// unauthenticated request must never be accepted; without a token here it is always refused.
+    /// Enables the `Freeze` guard with a per-launch bearer. An unauthenticated request must never
+    /// be accepted; without a token here every freeze is refused. The capability is advertised
+    /// only when the service also senses.
     pub fn with_freeze(mut self, token: impl Into<String>) -> Self {
         let token = token.into();
         if !token.is_empty() {
