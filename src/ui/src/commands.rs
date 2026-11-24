@@ -1117,16 +1117,10 @@ fn proactive_state(state: &App) -> ProactiveState {
     ProactiveState { view, consent }
 }
 
-/// Writes the switch itself: the gate already decided; the file follows so a restart keeps it.
+/// Writes the switch itself so a restart keeps it. The caller holds `rules_save` (shared with
+/// `checked_rules`, which writes the same temp path — F5), so the write and the gate change that
+/// follows it cannot be split by another save (F9, F17).
 fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), RuleSaveError> {
-    // Shares the save lock with `checked_rules`: both write the same temp path (F5).
-    let _save = lock(&state.rules_save);
-    persist_switch_locked(app, state, enabled)
-}
-
-/// [`persist_switch`] for a caller that already holds `rules_save`, so the write and the gate
-/// change that follows it cannot be split by another save (F9).
-fn persist_switch_locked(app: &AppHandle, state: &App, enabled: bool) -> Result<(), RuleSaveError> {
     let mut set = lock(&state.rules).clone();
     set.proactive.enabled = enabled;
     let violations = set.violations();
@@ -1177,7 +1171,7 @@ pub fn set_proactive_enabled(
             ));
         }
     }
-    persist_switch_locked(&app, &state, enabled)?;
+    persist_switch(&app, &state, enabled)?;
     lock(&state.gate).set_enabled(enabled);
     drop(_save);
     Ok(proactive_state(&state))
@@ -1190,8 +1184,10 @@ pub fn grant_proactive_consent(
 ) -> Result<ProactiveState, RuleSaveError> {
     // Persist before answering: if the file cannot be written the gate keeps its previous
     // state and the command reports the failure instead of the two disagreeing (F9).
+    let _save = lock(&state.rules_save);
     persist_switch(&app, &state, true)?;
     lock(&state.gate).grant_consent();
+    drop(_save);
     Ok(proactive_state(&state))
 }
 
@@ -1200,8 +1196,10 @@ pub fn decline_proactive_consent(
     app: AppHandle,
     state: State<'_, App>,
 ) -> Result<ProactiveState, RuleSaveError> {
+    let _save = lock(&state.rules_save);
     persist_switch(&app, &state, false)?;
     lock(&state.gate).decline_consent();
+    drop(_save);
     Ok(proactive_state(&state))
 }
 
@@ -1210,8 +1208,10 @@ pub fn ask_proactive_consent_again(
     app: AppHandle,
     state: State<'_, App>,
 ) -> Result<ProactiveState, RuleSaveError> {
+    let _save = lock(&state.rules_save);
     persist_switch(&app, &state, false)?;
     lock(&state.gate).ask_again();
+    drop(_save);
     Ok(proactive_state(&state))
 }
 
