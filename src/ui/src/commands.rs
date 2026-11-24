@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 
 use crate::companion::{
-    AvatarView, BubbleAction, BubbleView, CompanionAnalysisInput, HighlightView,
+    AvatarView, BubbleAction, BubbleOrigin, BubbleView, CompanionAnalysisInput, HighlightView,
 };
 use crate::settings::{
     AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, looks_like_path,
@@ -428,7 +428,14 @@ pub fn history(state: State<'_, App>) -> Vec<HistoryItem> {
         .map(|c| HistoryItem {
             id: c.id.to_string(),
             title: c.title().to_owned(),
-            turns: c.turns.len(),
+            // A bubble-opened conversation starts with an assistant turn that has no question;
+            // counting it would say "2 turns" for one exchange (F4), like the title already
+            // skips it.
+            turns: c
+                .turns
+                .iter()
+                .filter(|t| !t.question.trim().is_empty())
+                .count(),
             updated_at: c
                 .updated_at()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -1481,12 +1488,23 @@ fn bubble_may_open_conversation(gate: &ambient_rt::api::BubbleGate) -> bool {
 #[tauri::command]
 pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: BubbleAction) {
     let now = crate::now_ms();
-    let expanded_text = lock(&state.companion).handle_bubble_action(now, action);
+    let expanded = lock(&state.companion).handle_bubble_action(now, action);
     crate::sync_companion_overlays(&app);
-    if let Some(text) = expanded_text
-        && bubble_may_open_conversation(&lock(&state.gate))
-    {
-        crate::ask_from_bubble(app, text);
+    let Some((text, origin)) = expanded else {
+        return;
+    };
+    match origin {
+        // The proactive path's remark becomes a new conversation's opening turn, and the switch
+        // is its rollback.
+        BubbleOrigin::Proactive => {
+            if bubble_may_open_conversation(&lock(&state.gate)) {
+                crate::ask_from_bubble(app, text);
+            }
+        }
+        // An answer bubble summarizes a conversation the panel already holds; Expand reopens it
+        // rather than seeding a new conversation with the answer text (F3). The proactive switch
+        // has nothing to do with this bubble.
+        BubbleOrigin::Answer => crate::show_panel_with_prefill(&app, None),
     }
 }
 
@@ -1498,7 +1516,7 @@ pub fn companion_submit_analysis(
 ) {
     let default_scene = lock(&state.companion).active_scene();
     let (result, escalation) = input.into_analysis(&default_scene);
-    crate::submit_companion_analysis(&app, result, escalation);
+    crate::submit_companion_analysis(&app, result, escalation, BubbleOrigin::Proactive);
 }
 
 /// One row of the Settings app picker (#164).

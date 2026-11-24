@@ -70,6 +70,18 @@ pub enum BubbleAction {
     Expand,
 }
 
+/// What put the text in the bubble. Expand treats the two differently: a proactive remark may
+/// open a new conversation with the remark as its opening turn, while a finished answer already
+/// belongs to the open conversation and must not be replayed as a fresh remark (F3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BubbleOrigin {
+    /// The proactive path's own remark.
+    #[default]
+    Proactive,
+    /// The summary of an answer the user just received.
+    Answer,
+}
+
 /// Optional read-only highlight payload submitted to [`CompanionCoordinator::submit_analysis`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -366,6 +378,7 @@ struct ActiveBubble {
     persona: Option<String>,
     ttl_ms: u64,
     expires_at_ms: u64,
+    origin: BubbleOrigin,
 }
 
 #[derive(Debug, Clone)]
@@ -522,6 +535,9 @@ pub struct CompanionCoordinator {
     chatbox_side: Option<ChatboxSide>,
     /// Animation that reflects the conversation (e.g. `typing` while the answer is pending).
     chat_activity: Option<String>,
+    /// What the next displayed bubble says. Each submission sets it before the arbiter applies
+    /// its commands, so Expand can tell a proactive remark from an answer summary (F3).
+    pending_bubble_origin: BubbleOrigin,
     /// A cross-display teleport in progress. While it runs, locomotion is frozen and the pose is
     /// owned by the departure/arrival animation.
     teleport: Option<ActiveTeleport>,
@@ -558,6 +574,7 @@ impl CompanionCoordinator {
             chatbox_input_until_ms: None,
             chatbox_side: None,
             chat_activity: None,
+            pending_bubble_origin: BubbleOrigin::Proactive,
             teleport: None,
         }
     }
@@ -1165,8 +1182,20 @@ impl CompanionCoordinator {
     pub fn submit_analysis(
         &mut self,
         now_ms: u64,
+        result: AnalysisResult,
+        escalation: Option<OutputGrade>,
+    ) -> CompanionStep {
+        self.submit_analysis_as(now_ms, result, escalation, BubbleOrigin::Proactive)
+    }
+
+    /// [`Self::submit_analysis`] with the bubble's origin recorded, so Expand knows whether the
+    /// text may seed a new conversation or belongs to the one already open (F3).
+    pub fn submit_analysis_as(
+        &mut self,
+        now_ms: u64,
         mut result: AnalysisResult,
         escalation: Option<OutputGrade>,
+        origin: BubbleOrigin,
     ) -> CompanionStep {
         if self.is_snoozed(now_ms) && escalation.is_none() && result.grade == OutputGrade::Bubble {
             result.grade = OutputGrade::Animation;
@@ -1178,6 +1207,7 @@ impl CompanionCoordinator {
         let submitted_scene = result.scene.clone();
         let submitted_hl = result.highlight.as_ref().map(|h| h.target);
         let prev_avatar = self.engine.avatar();
+        self.pending_bubble_origin = origin;
         let out = self.arbiter.submit(now_ms, result, escalation);
         if out
             .commands
@@ -1195,9 +1225,13 @@ impl CompanionCoordinator {
     }
 
     /// Handles a user action on the `bubble` window (`Dismiss`, `Snooze`, `Expand`).
-    /// Returns the bubble's text when `Expand` is chosen so the caller can prefill/attach it
-    /// to the raised `panel` after pre-UI context freeze capture.
-    pub fn handle_bubble_action(&mut self, now_ms: u64, action: BubbleAction) -> Option<String> {
+    /// Returns the bubble's text and origin when `Expand` is chosen, so the caller knows whether
+    /// it may seed a new conversation (a proactive remark) or must reopen the answer's own one.
+    pub fn handle_bubble_action(
+        &mut self,
+        now_ms: u64,
+        action: BubbleAction,
+    ) -> Option<(String, BubbleOrigin)> {
         let taken = self.bubble.take();
         match action {
             BubbleAction::Dismiss => {
@@ -1220,7 +1254,7 @@ impl CompanionCoordinator {
             BubbleAction::Expand => {
                 self.highlight = None;
                 self.highlight_anchor = None;
-                taken.map(|b| b.text)
+                taken.map(|b| (b.text, b.origin))
             }
         }
     }
@@ -1295,6 +1329,7 @@ impl CompanionCoordinator {
                             persona: b.persona,
                             ttl_ms,
                             expires_at_ms: now_ms.saturating_add(ttl_ms),
+                            origin: self.pending_bubble_origin,
                         });
                     }
                 }
@@ -1788,9 +1823,31 @@ mod tests {
         assert!(step.highlight_rect.is_some());
 
         let expanded = coord.handle_bubble_action(1_200, BubbleAction::Expand);
-        assert_eq!(expanded.as_deref(), Some("Null check missing on user_id"));
+        assert_eq!(
+            expanded,
+            Some((
+                "Null check missing on user_id".to_string(),
+                BubbleOrigin::Proactive
+            ))
+        );
         assert!(!coord.bubble_view(1_200).visible);
         assert!(!coord.highlight_view().visible);
+    }
+
+    #[test]
+    fn an_answer_bubble_keeps_its_origin_through_expand() {
+        let mut coord = CompanionCoordinator::new();
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("The build is green again".into());
+        coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Answer);
+        assert!(coord.bubble_view(1_200).visible);
+
+        let expanded = coord.handle_bubble_action(1_200, BubbleAction::Expand);
+        assert_eq!(
+            expanded,
+            Some(("The build is green again".to_string(), BubbleOrigin::Answer)),
+            "the answer summary must not be mistaken for a proactive remark"
+        );
     }
 
     #[test]

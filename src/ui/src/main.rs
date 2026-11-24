@@ -39,9 +39,9 @@ use tauri::{
 };
 
 use crate::companion::{
-    AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE, ChatboxSide,
-    CompanionCoordinator, CompanionStep, HIGHLIGHT, TeleportAction, TeleportDecision, TeleportGate,
-    follow_chatbox_side, is_cursor_near_avatar, is_cursor_over_avatar_body,
+    AVATAR, AVATAR_SIZE, AvatarMotionController, AvatarView, BUBBLE, BUBBLE_SIZE, BubbleOrigin,
+    ChatboxSide, CompanionCoordinator, CompanionStep, HIGHLIGHT, TeleportAction, TeleportDecision,
+    TeleportGate, follow_chatbox_side, is_cursor_near_avatar, is_cursor_over_avatar_body,
     normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
 use crate::reader_job::{LATE_READ_GRACE, ReaderJob};
@@ -1432,6 +1432,7 @@ pub fn submit_companion_analysis(
     app: &AppHandle,
     result: AnalysisResult,
     escalation: Option<OutputGrade>,
+    origin: BubbleOrigin,
 ) {
     let state = app.state::<App>();
     let monitors = get_available_monitors(app);
@@ -1446,7 +1447,7 @@ pub fn submit_companion_analysis(
         if let Some(m) = active_monitor {
             companion.set_display(m.work_rect);
         }
-        companion.submit_analysis(now_ms(), result, escalation)
+        companion.submit_analysis_as(now_ms(), result, escalation, origin)
     };
     apply_companion_step(
         app,
@@ -1470,7 +1471,7 @@ pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversati
         let mut result = AnalysisResult::of(&scene, OutputGrade::Animation);
         result.animation = Some("nod".into());
         result.duration_ms = 900;
-        submit_companion_analysis(app, result, None);
+        submit_companion_analysis(app, result, None, BubbleOrigin::Answer);
         return;
     }
     let Some(summary) = conversation
@@ -1492,7 +1493,9 @@ pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversati
     result.animation = Some("curious".into());
     result.duration_ms = 1_200;
     result.ttl_ms = 8_000;
-    submit_companion_analysis(app, result, None);
+    // This bubble summarizes the answer the open conversation just received: Expand must reopen
+    // that conversation, not start one seeded with the summary (F3).
+    submit_companion_analysis(app, result, None, BubbleOrigin::Answer);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
