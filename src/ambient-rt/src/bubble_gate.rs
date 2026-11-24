@@ -15,8 +15,9 @@
 //!   [`MAX_COOLING`]× (80 min with the default). Engagement does not shorten it: the factor is a
 //!   user-protection invariant, not a tuning knob.
 //!
-//! Bubbles are capped per UTC day by `max-bubbles-per-day` (default 5). The gate is pure state:
-//! it reads no clock and shows nothing; the caller passes the time and reports the outcome.
+//! Bubbles are capped per UTC day by `max-bubbles-per-day` (default 5); a cap of 0 keeps the
+//! path silent. The gate is pure state: it reads no clock and shows nothing; the caller passes
+//! the time and reports the outcome.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, SystemTime};
@@ -80,9 +81,10 @@ pub struct BubbleGate {
     recent: VecDeque<BubbleOutcome>,
     /// Quiet-window multiplier from ignoring, 1, 2, 4 or 8.
     cooling: u8,
-    /// Bubbles shown on the UTC day `day`.
+    /// Bubbles shown on the UTC day `day`. `None` until the first `show`, so the cap is judged
+    /// from the very first candidate (a cap of 0 permits nothing).
     shown_today: usize,
-    day: u64,
+    day: Option<u64>,
     /// When each topic last spoke, so A–B–A still counts as the same topic.
     last_topic: HashMap<String, SystemTime>,
 }
@@ -97,7 +99,7 @@ impl BubbleGate {
             recent: VecDeque::with_capacity(IGNORE_WINDOW),
             cooling: 1,
             shown_today: 0,
-            day: 0,
+            day: None,
             last_topic: HashMap::new(),
         }
     }
@@ -155,14 +157,20 @@ impl BubbleGate {
             return GateDecision::Consent;
         }
         // A new UTC day starts fresh even before `show` moves the counter.
-        if self.day_index(at) == self.day && self.shown_today >= self.rules.max_bubbles_per_day {
+        let shown = if self.day == Some(self.day_index(at)) {
+            self.shown_today
+        } else {
+            0
+        };
+        if shown >= self.rules.max_bubbles_per_day {
             return GateDecision::DailyCap;
         }
         if let Some(last) = self.last_topic.get(topic) {
             let quiet = self.quiet_window();
-            if let Ok(elapsed) = at.duration_since(*last)
-                && elapsed < quiet
-            {
+            // A wall clock that stepped backwards counts as "just shown": the topic stays
+            // quiet rather than reopening on a clock change.
+            let elapsed = at.duration_since(*last).unwrap_or_default();
+            if elapsed < quiet {
                 return GateDecision::SameTopic {
                     remaining: quiet.saturating_sub(elapsed),
                 };
@@ -175,11 +183,12 @@ impl BubbleGate {
     /// before its outcome is known.
     pub fn show(&mut self, at: SystemTime, topic: &str) {
         let day = self.day_index(at);
-        if day != self.day {
-            self.day = day;
-            self.shown_today = 0;
+        if self.day == Some(day) {
+            self.shown_today += 1;
+        } else {
+            self.day = Some(day);
+            self.shown_today = 1;
         }
-        self.shown_today += 1;
         self.last_topic.insert(topic.to_owned(), at);
         self.prune(at);
     }
@@ -197,7 +206,9 @@ impl BubbleGate {
             .iter()
             .filter(|outcome| **outcome == BubbleOutcome::Ignored)
             .count();
-        if shown >= MIN_IGNORE_SAMPLES && ignored * 2 > shown {
+        // Only an ignored bubble adds cooling: engaging the newest bubble must never widen the
+        // quiet window, even when older bubbles in the window are still counted as ignored.
+        if outcome == BubbleOutcome::Ignored && shown >= MIN_IGNORE_SAMPLES && ignored * 2 > shown {
             self.cooling = self.cooling.saturating_mul(2).min(MAX_COOLING);
         }
     }
@@ -220,11 +231,13 @@ impl BubbleGate {
                 .saturating_mul(60)
                 .saturating_mul(u64::from(MAX_COOLING)),
         );
-        self.last_topic.retain(|_, shown_at| {
-            at.duration_since(*shown_at)
-                .map(|elapsed| elapsed < horizon)
-                .unwrap_or(true)
-        });
+        self.last_topic
+            .retain(|_, shown_at| match at.duration_since(*shown_at) {
+                Ok(elapsed) => elapsed < horizon,
+                // A step back keeps entries within the horizon (dedup stays closed); one further
+                // back than the horizon is forgotten, so the map cannot grow with a broken clock.
+                Err(behind) => behind.duration() < horizon,
+            });
     }
 
     fn day_index(&self, at: SystemTime) -> u64 {
@@ -238,13 +251,16 @@ impl BubbleGate {
 /// there is one, else the window title. Case and runs of whitespace are ignored; missing parts
 /// are skipped, so `None` everywhere is the empty key.
 pub fn topic_key(app: Option<&str>, host: Option<&str>, title: Option<&str>) -> String {
-    let parts: Vec<String> = [app, host.or(title)]
+    // Normalize each part before choosing: an empty host (`file://`, `about:blank`) is no host,
+    // so the title still separates distinct pages or documents.
+    let app = app.map(normalize).filter(|part| !part.is_empty());
+    let host = host.map(normalize).filter(|part| !part.is_empty());
+    let title = title.map(normalize).filter(|part| !part.is_empty());
+    [app, host.or(title)]
         .into_iter()
         .flatten()
-        .map(normalize)
-        .filter(|part| !part.is_empty())
-        .collect();
-    parts.join("|")
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 fn normalize(text: &str) -> String {
@@ -402,6 +418,64 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_daily_cap_permits_nothing() {
+        let gate = granted(ProactiveRules {
+            enabled: true,
+            max_bubbles_per_day: 0,
+            ..ProactiveRules::default()
+        });
+        assert_eq!(
+            gate.allow(at(0), "docs"),
+            GateDecision::DailyCap,
+            "the cap applies before the first show moves the day counter"
+        );
+    }
+
+    #[test]
+    fn engaging_after_ignores_does_not_widen_the_window() {
+        let mut gate = granted(enabled());
+        gate.record(BubbleOutcome::Ignored);
+        gate.record(BubbleOutcome::Ignored);
+        assert_eq!(gate.cooling(), 2);
+        gate.record(BubbleOutcome::Engaged);
+        assert_eq!(
+            gate.cooling(),
+            2,
+            "the window is still 2/3 ignored, but the newest bubble earned its interruption"
+        );
+    }
+
+    #[test]
+    fn a_backward_clock_keeps_the_topic_quiet() {
+        let mut gate = granted(enabled());
+        gate.show(at(10_000), "docs");
+        assert_eq!(
+            gate.allow(at(9_000), "docs"),
+            GateDecision::SameTopic {
+                remaining: minutes(10)
+            },
+            "a step back counts as just shown instead of reopening the topic"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_a_near_step_back_and_forgets_a_far_one() {
+        let mut gate = granted(enabled());
+        gate.show(at(1_000_000), "docs");
+        gate.prune(at(1_000_000 - 60));
+        assert_eq!(
+            gate.last_topic.len(),
+            1,
+            "an entry within the horizon survives a step back"
+        );
+        gate.prune(at(1));
+        assert!(
+            gate.last_topic.is_empty(),
+            "an entry beyond the horizon is forgotten"
+        );
+    }
+
+    #[test]
     fn the_topic_key_ignores_case_whitespace_and_falls_back_to_the_title() {
         assert_eq!(
             topic_key(Some("Safari"), Some("Example.COM"), Some("A page")),
@@ -410,6 +484,16 @@ mod tests {
         assert_eq!(
             topic_key(Some(" Notes "), None, Some("  My   Plan ")),
             "notes|my plan"
+        );
+        assert_eq!(
+            topic_key(Some("Notes"), Some(""), Some("My Plan")),
+            "notes|my plan",
+            "an empty host falls back to the title"
+        );
+        assert_eq!(
+            topic_key(Some("Notes"), Some("  "), None),
+            "notes",
+            "an empty host with no title leaves just the app"
         );
         assert_eq!(topic_key(None, None, None), "");
     }
