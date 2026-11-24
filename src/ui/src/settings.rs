@@ -77,7 +77,7 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
                 (
                     rules::RuleSet::default(),
                     Some(format!(
-                        "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie."
+                        "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie, or save from these pages to replace it."
                     )),
                 )
             }
