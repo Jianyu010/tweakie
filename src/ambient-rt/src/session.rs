@@ -267,6 +267,15 @@ impl Session {
             self.new_conversation();
             return;
         }
+        // The observation is the whole user-side block of the opening turn. A bubble can outlive
+        // the capture that produced it; an empty description would replay as an empty user
+        // message, which providers reject — say the description is missing instead.
+        let observation = observation.trim();
+        let observation = if observation.is_empty() {
+            "The cat spoke on its own; no screen description was available."
+        } else {
+            observation
+        };
         self.resume(Conversation {
             turns: vec![ConversationTurn::new("", remark, observation)],
             ..Conversation::default()
@@ -787,6 +796,19 @@ mod tests {
         let saved = s.finish(run).unwrap();
         assert_eq!(saved.turns.len(), 2);
         assert_eq!(saved.turns[1].question, "Why?");
+    }
+
+    #[test]
+    fn a_bubble_without_an_observation_still_has_user_text() {
+        let mut s = session();
+        s.resume_from_bubble("Heads up.", "   ");
+        let run = s.begin("Why?").expect("the continuation is a live turn");
+        let request = s.request(run, bundle(&s)).unwrap();
+        assert_eq!(request.history.len(), 1);
+        assert!(
+            !request.history[0].context_description.trim().is_empty(),
+            "an empty description would replay as an empty user message"
+        );
     }
 
     #[test]

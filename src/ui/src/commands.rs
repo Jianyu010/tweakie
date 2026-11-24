@@ -1470,11 +1470,12 @@ pub fn companion_avatar_click(app: AppHandle) {
     crate::ask_with_prefill(app, None);
 }
 
-/// A bubble's Expand opens a conversation only while the proactive path is on. Turning that
-/// switch off is the documented rollback for S8: the bubble is dismissed and nothing is captured
-/// or sent.
-fn bubble_may_open_conversation(rules: &rules::RuleSet) -> bool {
-    rules.proactive.enabled
+/// A bubble's Expand opens a conversation only while the proactive path is on. The gate is the
+/// switch authority (`App.rules` can hold a file value that `set_rules` deliberately keeps off);
+/// turning the switch off is the documented rollback for S8: the bubble is dismissed and nothing
+/// is captured or sent.
+fn bubble_may_open_conversation(gate: &ambient_rt::api::BubbleGate) -> bool {
+    gate.consent() == Consent::Granted && gate.rules().enabled
 }
 
 #[tauri::command]
@@ -1483,7 +1484,7 @@ pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: Bu
     let expanded_text = lock(&state.companion).handle_bubble_action(now, action);
     crate::sync_companion_overlays(&app);
     if let Some(text) = expanded_text
-        && bubble_may_open_conversation(&lock(&state.rules))
+        && bubble_may_open_conversation(&lock(&state.gate))
     {
         crate::ask_from_bubble(app, text);
     }
@@ -1640,13 +1641,19 @@ mod tests {
 
     #[test]
     fn the_proactive_switch_is_the_bubble_conversation_rollback() {
-        let mut rules = rules::RuleSet::default();
+        let rules = rules::RuleSet::default();
+        let mut gate = ambient_rt::api::BubbleGate::new(rules.proactive.clone());
         assert!(
-            !bubble_may_open_conversation(&rules),
-            "off by default, so no bubble raises a conversation"
+            !bubble_may_open_conversation(&gate),
+            "the prompt is unanswered, so no bubble raises a conversation"
         );
-        rules.proactive.enabled = true;
-        assert!(bubble_may_open_conversation(&rules));
+        gate.grant_consent();
+        assert!(bubble_may_open_conversation(&gate));
+        gate.set_enabled(false);
+        assert!(
+            !bubble_may_open_conversation(&gate),
+            "turning the switch off is the S8 rollback"
+        );
     }
 
     #[test]
