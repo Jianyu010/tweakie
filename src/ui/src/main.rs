@@ -109,6 +109,9 @@ pub struct App {
     pub rules_note: Mutex<Option<String>>,
     /// Where the settings page writes the rule tables.
     pub rules_path: PathBuf,
+    /// Serializes the rule read-edit-write cycles. Every save writes the same temp path and
+    /// renames it, so two overlapping saves could install a partial file (F5).
+    pub rules_save: Mutex<()>,
     /// The proactive switch's authority (`BubbleGate`): consent, the off switch and today's
     /// counts. Settings edits the numbers; only an answered prompt or the switch turns it on.
     pub gate: Mutex<ambient_rt::api::BubbleGate>,
@@ -661,7 +664,7 @@ pub fn ask_with_prefill(app: AppHandle, prefill: Option<String>) {
                         .apps
                         .is_visual(context.app_id.as_deref(), context.app_name.as_deref()),
                 ),
-                contracts::ImageConsent::Fallback,
+                rules.proactive.image_consent,
                 probe::api::SCREENSHOT_TTL,
             );
             let mut payload = probe::api::assemble_payload(&context, &clip, None, image);
@@ -2885,7 +2888,12 @@ fn main() {
             // hourly budget (ADR-0009). Only counts are written; details stay in memory. The
             // `[usage] persist` switch off keeps this run in memory only.
             let (mut ledger, ledger_issues) = if rules.usage.persist {
-                Ledger::open(UsageStore::default_path(&data_dir))
+                // Apply the configured retention before the opening prune: a window above the
+                // default must not lose buckets to it (F2).
+                Ledger::open_with_retention(
+                    UsageStore::default_path(&data_dir),
+                    rules.usage.retain_days,
+                )
             } else {
                 (Ledger::memory(), Vec::new())
             };
@@ -2916,6 +2924,7 @@ fn main() {
                 rules: Mutex::new(rules),
                 rules_note: Mutex::new(rules_note),
                 rules_path,
+                rules_save: Mutex::new(()),
                 gate: Mutex::new(gate),
                 provider: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),

@@ -46,7 +46,7 @@ const { listen } = TAURI.event;
  *   inputTokens: number, outputTokens: number, images: number, bodyChars: number,
  *   latencyMs: number }} UsageCall
  * @typedef {{ today: UsageSides, week: UsageSides, recent: UsageCall[], hourCalls: number,
- *   hourTokens: number, persisted: boolean, issues: string[] }} UsageView
+ *   hourTokens: number, persisted: boolean, persistSetting: boolean, issues: string[] }} UsageView
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -221,7 +221,12 @@ async function refresh() {
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
   rememberText.checked = s.rememberText;
-  fillProactive(s.proactive);
+  if (proactiveDirty) {
+    // A refresh fired by another control must not overwrite un-saved Proactive values (F6).
+    /** @type {HTMLInputElement} */ ($("p-enabled")).checked = s.proactive.enabled;
+  } else {
+    fillProactive(s.proactive);
+  }
   renderActivityMemory(s);
   applyConsent(s.proactiveConsent);
   fillUsageRules(s.usageRules);
@@ -481,6 +486,11 @@ function fieldNumber(id) {
 let proactiveConsent = "unasked";
 /** The user tried the switch while the question was unanswered: show it now. */
 let consentPromptWanted = false;
+/**
+ * The Proactive fields hold edits not saved yet. A rules-changed refresh then leaves them alone:
+ * toggling the switch or saving another page must not revert typed values (F6).
+ */
+let proactiveDirty = false;
 
 /** @param {string} consent */
 function applyConsent(consent) {
@@ -489,9 +499,13 @@ function applyConsent(consent) {
   $("p-consent").hidden = !(consentPromptWanted && consent === "unasked");
 }
 
-/** @param {ProactiveState} state */
+/**
+ * Applies the switch and the consent answer only. The numeric fields keep whatever the user has
+ * typed until a save succeeds (F6); `fillProactive` is for load and for a saved view.
+ * @param {ProactiveState} state
+ */
 function applyProactiveState(state) {
-  fillProactive(state.view);
+  /** @type {HTMLInputElement} */ ($("p-enabled")).checked = state.view.enabled;
   if (state.consent !== "unasked") consentPromptWanted = false;
   applyConsent(state.consent);
 }
@@ -524,10 +538,12 @@ function renderActivityMemory(s) {
 /**
  * The §4.2 estimate, shown beside the fields. The numbers always come from Rust
  * (`preview_rules`): the formula has one home, so the page cannot drift from what validation
- * enforces. `violations` are the errors a save of the same input would be refused with.
- * @param {RulePreview} preview
+ * enforces. `violations` are the errors a save of the same input would be refused with; a plain
+ * view from Rust has none, so the list is passed separately and defaults to empty (F1).
+ * @param {RulePreview | ProactiveSettings} preview
+ * @param {RuleViolation[]} [violations]
  */
-function renderProactiveCost(preview) {
+function renderProactiveCost(preview, violations = []) {
   const bubbles = fieldNumber("p-bubbles");
   const looks = preview.looksPerHour;
   $("proactive-cost").textContent =
@@ -535,7 +551,7 @@ function renderProactiveCost(preview) {
     `(${looks} look${looks === 1 ? "" : "s"} × ${formatTokens(preview.tokensPerCall)})` +
     ` · capped at ${formatTokens(preview.cappedTokensPerHour)}/hour` +
     ` · up to ${bubbles} bubble${bubbles === 1 ? "" : "s"}/day`;
-  renderViolations(preview.violations);
+  renderViolations(violations);
 }
 
 function proactiveInputFromForm() {
@@ -562,7 +578,7 @@ async function runPreview() {
     /** @type {RulePreview} */
     const preview = await invoke("preview_rules", { input });
     if (seq !== previewSeq) return;
-    renderProactiveCost(preview);
+    renderProactiveCost(preview, preview.violations);
   } catch {
     // A preview is advisory: the typed value stays visible and Save reports the real error.
   }
@@ -699,11 +715,14 @@ function startOfWeek() {
  * @param {UsageTotals} t @param {"dialogue" | "proactive"} kind
  */
 function usageSide(t, kind) {
-  if (t.calls === 0) return "No calls.";
-  const parts = [
-    `${t.calls} ${t.calls === 1 ? "call" : "calls"}`,
-    `${formatTokens(t.inputTokens + t.outputTokens)} tokens`,
-  ];
+  // An over-budget attempt counts as no call but must still be visible: it is the gate saying
+  // why nothing was spent (F8).
+  if (t.calls === 0 && t.overBudget === 0) return "No calls.";
+  const parts = [];
+  if (t.calls > 0) {
+    parts.push(`${t.calls} ${t.calls === 1 ? "call" : "calls"}`);
+    parts.push(`${formatTokens(t.inputTokens + t.outputTokens)} tokens`);
+  }
   if (kind === "proactive") {
     parts.push(t.spoke === 1 ? "1 bubble" : `${t.spoke} bubbles`);
   }
@@ -818,11 +837,18 @@ function renderUsage(view) {
 
   const storage = $("usage-storage");
   const notes = [];
-  if (!view.persisted) {
+  let warn = view.issues.length > 0;
+  if (!view.persistSetting) {
+    // Off is the user's choice, not a broken store (F7).
+    notes.push(
+      "Persistence is off for hourly totals, so the hourly budget restarts with Tweakie.",
+    );
+  } else if (!view.persisted) {
+    warn = true;
     notes.push("Hourly totals could not be saved, so the hourly budget restarts with Tweakie.");
   }
   notes.push(...view.issues);
-  storage.className = notes.length ? "status warn" : "status";
+  storage.className = warn ? "status warn" : "status";
   storage.textContent = notes.join(" ");
 }
 
@@ -987,6 +1013,8 @@ $("proactive-save").onclick = async () => {
   try {
     /** @type {ProactiveState} */
     const state = await invoke("save_proactive_rules", { input: proactiveInputFromForm() });
+    proactiveDirty = false;
+    fillProactive(state.view);
     applyProactiveState(state);
     showStatus("proactive-status", "Proactive settings saved and in effect.", "ok");
   } catch (e) {
@@ -1062,9 +1090,15 @@ $("p-ask-again").onclick = async () => {
 };
 
 for (const [id] of PROACTIVE_FIELDS) {
-  $(id).addEventListener("input", schedulePreview);
+  $(id).addEventListener("input", () => {
+    proactiveDirty = true;
+    schedulePreview();
+  });
 }
-$("p-image-consent").addEventListener("change", schedulePreview);
+$("p-image-consent").addEventListener("change", () => {
+  proactiveDirty = true;
+  schedulePreview();
+});
 
 $("usage-rules-save").onclick = async () => {
   const status = $("usage-rules-status");

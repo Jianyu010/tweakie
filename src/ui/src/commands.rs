@@ -741,6 +741,9 @@ pub struct UsageView {
     hour_tokens: u64,
     /// True when the hourly buckets are on disk, so the hourly budget survives a restart.
     persisted: bool,
+    /// The `[usage] persist` setting. Off is a choice, not a failure: the page says the budget
+    /// restarts with Tweakie without calling storage broken (F7).
+    persist_setting: bool,
     /// Storage notes: why the counts may have restarted, or why a write failed.
     issues: Vec<String>,
 }
@@ -767,6 +770,9 @@ pub fn usage_state(state: State<'_, App>, today_start: u64, week_start: u64) -> 
     };
     let to = hour_start(now).saturating_add(3_600);
     let from = |start: u64| hour_start(UNIX_EPOCH + Duration::from_secs(start));
+    // Read the rule table before the session lock: the page needs to tell a chosen memory-only
+    // ledger apart from a storage failure.
+    let persist_setting = lock(&state.rules).usage.persist;
     let session = lock(&state.session);
     let ledger = session.ledger();
     let hour = ledger.hour_totals(now);
@@ -800,6 +806,7 @@ pub fn usage_state(state: State<'_, App>, today_start: u64, week_start: u64) -> 
         hour_calls: hour.calls,
         hour_tokens: hour.tokens,
         persisted: ledger.path().is_some(),
+        persist_setting,
         issues: ledger
             .issues()
             .iter()
@@ -1036,8 +1043,13 @@ fn checked_rules(
     state: &App,
     edit: impl FnOnce(&mut rules::RuleSet),
 ) -> Result<rules::RuleSet, RuleSaveError> {
+    // One read-edit-write at a time: every save writes the same temp path (F5).
+    let _save = lock(&state.rules_save);
     let mut set = lock(&state.rules).clone();
     edit(&mut set);
+    // The gate is the switch authority: never persist a stale `enabled` carried through an edit
+    // or left by an earlier reload (F3).
+    set.proactive.enabled = lock(&state.gate).rules().enabled;
     let violations = set.violations();
     if !violations.is_empty() {
         return Err(RuleSaveError::violations(violations));
@@ -1107,6 +1119,8 @@ fn proactive_state(state: &App) -> ProactiveState {
 
 /// Writes the switch itself: the gate already decided; the file follows so a restart keeps it.
 fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), RuleSaveError> {
+    // Shares the save lock with `checked_rules`: both write the same temp path (F5).
+    let _save = lock(&state.rules_save);
     let mut set = lock(&state.rules).clone();
     set.proactive.enabled = enabled;
     let violations = set.violations();
@@ -1126,12 +1140,8 @@ pub fn save_proactive_rules(
     state: State<'_, App>,
     input: ProactiveInput,
 ) -> Result<ProactiveState, RuleSaveError> {
-    let enabled = lock(&state.gate).rules().enabled;
     checked_rules(&app, &state, |set| {
-        let mut proactive = input.into_rules();
-        // The switch is the gate's; a form save edits numbers and can never answer the prompt.
-        proactive.enabled = enabled;
-        set.proactive = proactive;
+        set.proactive = input.into_rules();
     })?;
     Ok(proactive_state(&state))
 }
@@ -1199,6 +1209,9 @@ pub fn ask_proactive_consent_again(
 /// through the same validation and the same gate as a save from Settings.
 #[tauri::command]
 pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
+    // A reload is another read-edit-write: a save landing between its read and swap would be
+    // overwritten in memory while the file holds the newer set (F5).
+    let _save = lock(&state.rules_save);
     let (loaded, note) = match state.rules_path.parent() {
         Some(dir) => crate::settings::load_rules(dir),
         None => (
@@ -1221,6 +1234,8 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     }
     apply_recorder_rules(&state, &loaded.proactive);
     let _ = app.emit("rules-changed", ());
+    // Release the save lock before `settings_state` consumes the `State` wrapper.
+    drop(_save);
     settings_state(state)
 }
 
@@ -1404,9 +1419,6 @@ pub fn set_text_span_settle(
 ) -> Result<ProactiveState, RuleSaveError> {
     checked_rules(&app, &state, |set| {
         set.proactive.text_span_settle_secs = seconds;
-        // The gate is the switch authority; a value save follows it rather than the file's
-        // possibly stale `enabled` (same rule as `save_proactive_rules`).
-        set.proactive.enabled = lock(&state.gate).rules().enabled;
     })?;
     Ok(proactive_state(&state))
 }

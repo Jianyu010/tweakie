@@ -99,6 +99,22 @@ impl Ledger {
     /// reading reported. A store this run cannot read leaves an empty memory ledger and an
     /// `Issue`, never a hard failure.
     pub fn open(path: impl Into<PathBuf>) -> (Self, Vec<Issue>) {
+        Self::open_pruned(path, DEFAULT_RETAIN_HOURS, false)
+    }
+
+    /// Opens the ledger with the configured `[usage] retain-days` applied *before* the first
+    /// prune. A window longer than the default must not lose buckets the setting promises to
+    /// keep: opening with the default and setting the longer window afterwards would already
+    /// have deleted them (F2).
+    pub fn open_with_retention(path: impl Into<PathBuf>, retain_days: u64) -> (Self, Vec<Issue>) {
+        Self::open_pruned(path, retain_days.saturating_mul(24), retain_days == 0)
+    }
+
+    fn open_pruned(
+        path: impl Into<PathBuf>,
+        retain_hours: u64,
+        today_only: bool,
+    ) -> (Self, Vec<Issue>) {
         let (store, mut issues) = UsageStore::open_with_issues(path);
         let (buckets, load_issues) = store.load();
         issues.extend(load_issues);
@@ -109,8 +125,8 @@ impl Ledger {
                 .collect(),
             recent: VecDeque::new(),
             detail_keep: DEFAULT_DETAIL_KEEP,
-            retain_hours: DEFAULT_RETAIN_HOURS,
-            today_only: false,
+            retain_hours,
+            today_only,
             last_prune_hour: None,
             issues: Vec::new(),
             store: Some(store),
@@ -685,6 +701,33 @@ mod tests {
             ledger.bucket(hour - forty_days, UsageMode::Dialogue).calls,
             0,
             "an hour older than the window is pruned"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn opening_with_a_longer_retention_keeps_older_buckets() {
+        let hour = current_hour();
+        let forty_days = 40 * 24 * SECONDS_PER_HOUR;
+        let path = unique_temp_dir("ledger-retention-open").join("usage.sqlite3");
+        {
+            let mut store = UsageStore::open(&path);
+            store.add(&UsageBucket {
+                hour: hour - forty_days,
+                mode: UsageMode::Dialogue,
+                calls: 1,
+                ..UsageBucket::default()
+            });
+        }
+
+        // The configured retention applies before the opening prune: a 60-day window keeps an
+        // hour that the 30-day default would have deleted for good (F2).
+        let (ledger, issues) = Ledger::open_with_retention(&path, 60);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            ledger.bucket(hour - forty_days, UsageMode::Dialogue).calls,
+            1,
+            "an hour inside the configured window survives a restart"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
