@@ -1121,6 +1121,12 @@ fn proactive_state(state: &App) -> ProactiveState {
 fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), RuleSaveError> {
     // Shares the save lock with `checked_rules`: both write the same temp path (F5).
     let _save = lock(&state.rules_save);
+    persist_switch_locked(app, state, enabled)
+}
+
+/// [`persist_switch`] for a caller that already holds `rules_save`, so the write and the gate
+/// change that follows it cannot be split by another save (F9).
+fn persist_switch_locked(app: &AppHandle, state: &App, enabled: bool) -> Result<(), RuleSaveError> {
     let mut set = lock(&state.rules).clone();
     set.proactive.enabled = enabled;
     let violations = set.violations();
@@ -1154,24 +1160,26 @@ pub fn set_proactive_enabled(
     state: State<'_, App>,
     enabled: bool,
 ) -> Result<ProactiveState, RuleSaveError> {
-    {
-        let mut gate = lock(&state.gate);
-        match gate.consent() {
-            Consent::Granted => gate.set_enabled(enabled),
-            _ if !enabled => gate.set_enabled(false),
-            Consent::Unasked => {
-                return Err(RuleSaveError::plain(
-                    "The first-run prompt has not been answered yet.",
-                ));
-            }
-            Consent::Declined => {
-                return Err(RuleSaveError::plain(
-                    "Proactive mode was declined; use “Ask me again” first.",
-                ));
-            }
+    // The file is written first and the gate changes only after it succeeds: a failed write
+    // must not leave the running gate switched while the page reports the toggle failed (F9).
+    let _save = lock(&state.rules_save);
+    match lock(&state.gate).consent() {
+        Consent::Granted => {}
+        _ if !enabled => {}
+        Consent::Unasked => {
+            return Err(RuleSaveError::plain(
+                "The first-run prompt has not been answered yet.",
+            ));
+        }
+        Consent::Declined => {
+            return Err(RuleSaveError::plain(
+                "Proactive mode was declined; use “Ask me again” first.",
+            ));
         }
     }
-    persist_switch(&app, &state, enabled)?;
+    persist_switch_locked(&app, &state, enabled)?;
+    lock(&state.gate).set_enabled(enabled);
+    drop(_save);
     Ok(proactive_state(&state))
 }
 
@@ -1180,8 +1188,10 @@ pub fn grant_proactive_consent(
     app: AppHandle,
     state: State<'_, App>,
 ) -> Result<ProactiveState, RuleSaveError> {
-    lock(&state.gate).grant_consent();
+    // Persist before answering: if the file cannot be written the gate keeps its previous
+    // state and the command reports the failure instead of the two disagreeing (F9).
     persist_switch(&app, &state, true)?;
+    lock(&state.gate).grant_consent();
     Ok(proactive_state(&state))
 }
 
@@ -1190,8 +1200,8 @@ pub fn decline_proactive_consent(
     app: AppHandle,
     state: State<'_, App>,
 ) -> Result<ProactiveState, RuleSaveError> {
-    lock(&state.gate).decline_consent();
     persist_switch(&app, &state, false)?;
+    lock(&state.gate).decline_consent();
     Ok(proactive_state(&state))
 }
 
@@ -1200,8 +1210,8 @@ pub fn ask_proactive_consent_again(
     app: AppHandle,
     state: State<'_, App>,
 ) -> Result<ProactiveState, RuleSaveError> {
-    lock(&state.gate).ask_again();
     persist_switch(&app, &state, false)?;
+    lock(&state.gate).ask_again();
     Ok(proactive_state(&state))
 }
 
@@ -1233,6 +1243,18 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
         }
     }
     apply_recorder_rules(&state, &loaded.proactive);
+    // A reloaded retention/detail window applies to the running ledger too, like a save does;
+    // otherwise the page shows the new numbers while the old windows keep pruning (F15).
+    // `persist` still applies at the next launch by design.
+    {
+        let mut session = lock(&state.session);
+        session
+            .ledger_mut()
+            .set_detail_keep(loaded.usage.detail_keep);
+        session
+            .ledger_mut()
+            .set_retain_days(loaded.usage.retain_days);
+    }
     let _ = app.emit("rules-changed", ());
     // Release the save lock before `settings_state` consumes the `State` wrapper.
     drop(_save);
@@ -1402,8 +1424,14 @@ pub fn set_record_activity(
 /// empties the ring (`remember_text`, default on).
 #[tauri::command]
 pub fn set_remember_text(state: State<'_, App>, enabled: bool) -> Result<(), String> {
+    // Save first, then apply: a failed write must not leave the switch showing the new value
+    // while the running recorder still holds the old one (F14).
+    let previous = lock(&state.settings).remember_text;
     lock(&state.settings).remember_text = enabled;
-    state.save_settings()?;
+    if let Err(error) = state.save_settings() {
+        lock(&state.settings).remember_text = previous;
+        return Err(error);
+    }
     state.recorder.set_text_ring_enabled(enabled);
     Ok(())
 }

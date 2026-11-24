@@ -326,6 +326,20 @@ fn validate_usage(u: &UsageRules, v: &mut Violations) {
             );
         }
     }
+    // The page offers 0..=3650 days and 0..=2000 records; a hand-edited file gets the same
+    // bounds instead of applying whatever number it carries (F11).
+    if u.retain_days > 3_650 {
+        v.push(
+            "usage.retain-days",
+            format!("must be in 0..=3650 (got {})", u.retain_days),
+        );
+    }
+    if u.detail_keep > 2_000 {
+        v.push(
+            "usage.detail-keep",
+            format!("must be in 0..=2000 (got {})", u.detail_keep),
+        );
+    }
 }
 
 /// Why a rule file was rejected.
@@ -864,6 +878,18 @@ mod tests {
             set.validate()[0].to_string(),
             "invalid rules: proactive.body-chars: must be in 200..=2000 (got 199)"
         );
+        assert!(RuleSet::default().violations().is_empty());
+    }
+
+    #[test]
+    fn the_usage_windows_have_bounds_too() {
+        let mut set = RuleSet::default();
+        set.usage.retain_days = 3_651;
+        set.usage.detail_keep = 2_001;
+        let violations = set.violations();
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert_eq!(violations[0].key, "usage.retain-days");
+        assert_eq!(violations[1].key, "usage.detail-keep");
         assert!(RuleSet::default().violations().is_empty());
     }
 

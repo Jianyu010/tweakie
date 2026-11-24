@@ -229,7 +229,8 @@ async function refresh() {
   }
   renderActivityMemory(s);
   applyConsent(s.proactiveConsent);
-  fillUsageRules(s.usageRules);
+  // Same rule for the Usage form: an edit waits for its own Save (F13).
+  if (!usageDirty) fillUsageRules(s.usageRules);
   if (!savingAllowedApps) {
     allowedApps = s.allowedApps;
     staleApps = s.staleApps;
@@ -491,6 +492,10 @@ let consentPromptWanted = false;
  * toggling the switch or saving another page must not revert typed values (F6).
  */
 let proactiveDirty = false;
+/** The Activity settle field has an edit that its save has not accepted yet (F13). */
+let activityDirty = false;
+/** The Usage form has an edit that its Save has not accepted yet (F13). */
+let usageDirty = false;
 
 /** @param {string} consent */
 function applyConsent(consent) {
@@ -527,7 +532,8 @@ function fillProactive(p) {
  * @param {SettingsState} s
  */
 function renderActivityMemory(s) {
-  activitySettle.value = String(s.proactive.textSpanSettleSecs);
+  // A refresh from another control must not overwrite a value typed here but not yet saved.
+  if (!activityDirty) activitySettle.value = String(s.proactive.textSpanSettleSecs);
   const minutes = Math.round(s.eventRetentionSecs / 60);
   $("activity-retention").textContent =
     `Screens, window switches and clicks are kept for about ${minutes} minutes — 30, ` +
@@ -915,6 +921,9 @@ rememberText.onchange = async () => {
 
 // The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
 // refused input shows the same field-level error, on both entries.
+activitySettle.addEventListener("input", () => {
+  activityDirty = true;
+});
 activitySettle.onchange = async () => {
   const note = $("activity-settle-note");
   note.className = "status";
@@ -923,6 +932,8 @@ activitySettle.onchange = async () => {
   try {
     /** @type {ProactiveState} */
     const state = await invoke("set_text_span_settle", { seconds: fieldNumber("a-span-settle") });
+    activityDirty = false;
+    activitySettle.value = String(state.view.textSpanSettleSecs);
     applyProactiveState(state);
   } catch (e) {
     note.className = "status warn";
@@ -1112,6 +1123,15 @@ $("p-image-consent").addEventListener("change", () => {
   schedulePreview();
 });
 
+for (const id of ["u-persist", "u-show-cost", "u-price-in", "u-price-out", "u-retain", "u-detail"]) {
+  $(id).addEventListener("input", () => {
+    usageDirty = true;
+  });
+  $(id).addEventListener("change", () => {
+    usageDirty = true;
+  });
+}
+
 $("usage-rules-save").onclick = async () => {
   const status = $("usage-rules-status");
   status.className = "status";
@@ -1119,6 +1139,7 @@ $("usage-rules-save").onclick = async () => {
   try {
     /** @type {UsageRules} */
     const saved = await invoke("save_usage_rules", { input: usageRuleInputFromForm() });
+    usageDirty = false;
     fillUsageRules(saved);
     await loadUsage();
     status.className = "status ok";
