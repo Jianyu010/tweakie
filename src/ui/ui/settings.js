@@ -1477,15 +1477,31 @@ $("advanced-save").onclick = async () => {
   }
 };
 
-$("adv-budgets-reset").onclick = () => {
+/** @param {string} id @param {() => void} run */
+function onGroupReset(id, run) {
+  $(id).onclick = (e) => {
+    // The button sits inside a <summary>; without this the click would also fold the group.
+    e.preventDefault();
+    e.stopPropagation();
+    advancedDirty = true;
+    run();
+  };
+}
+onGroupReset("adv-budgets-reset", () => {
   if (advancedView) resetAdvancedGroup(advancedView.budgets);
-};
-$("adv-debounce-reset").onclick = () => {
+});
+onGroupReset("adv-debounce-reset", () => {
   if (advancedView) resetAdvancedGroup(advancedView.debounce);
-};
-$("adv-persona-reset").onclick = () => {
+});
+onGroupReset("adv-persona-reset", () => {
   if (advancedView) resetAdvancedGroup(advancedView.persona);
-};
+});
+onGroupReset("adv-privacy-reset", () => {
+  // Both lists default to empty; clearing widens capture, so it waits for Save like any edit.
+  for (const id of ["adv-denied-apps", "adv-visual-apps"]) {
+    /** @type {HTMLTextAreaElement} */ ($(id)).value = "";
+  }
+});
 
 for (const id of ["adv-denied-apps", "adv-visual-apps"]) {
   $(id).addEventListener("input", () => {

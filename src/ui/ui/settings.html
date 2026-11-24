@@ -132,6 +132,11 @@
     .adv-input input { width: 104px; text-align: right; }
     .adv-input .field-error { flex-basis: 100%; text-align: right; }
     .row-reset { font-size: 12px; }
+    /* Advanced groups fold away one at a time; the summary keeps the card head's look. */
+    details.adv-group > summary { cursor: default; }
+    details.adv-group > summary::before { content: "▸"; flex: none; width: 10px; font-size: 11px; color: var(--muted); }
+    details.adv-group[open] > summary::before { content: "▾"; }
+    details.adv-group > div { border-top: 1px solid var(--row-line); }
     textarea { font: inherit; min-height: 68px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--card-line); background: var(--field-bg); color: var(--fg); resize: vertical; }
     textarea:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--nav-active); }
 
@@ -754,60 +759,74 @@
           </div>
           <div class="card-note">
             Every value on these pages lives in this file. A hand edit applies after Reload;
-            saving from this page rewrites the file and replaces hand edits.
+            saving from this page rewrites the file and loses hand edits and comments.
           </div>
           <div id="adv-path" class="status"></div>
           <div id="adv-rules-status" class="status" aria-live="polite"></div>
         </section>
 
         <section class="card">
-          <div class="card-head">
-            <h2>Cost caps</h2>
-            <span class="spacer"></span>
-            <button id="adv-budgets-reset" class="btn ghost" type="button">Reset group</button>
-          </div>
-          <div id="adv-budgets"></div>
+          <details class="adv-group" open>
+            <summary class="card-head">
+              <h2>Cost caps</h2>
+              <span class="spacer"></span>
+              <button id="adv-budgets-reset" class="btn ghost" type="button">Reset group</button>
+            </summary>
+            <div id="adv-budgets"></div>
+          </details>
         </section>
 
         <section class="card">
-          <div class="card-head">
-            <h2>Response rhythm</h2>
-            <span class="spacer"></span>
-            <button id="adv-debounce-reset" class="btn ghost" type="button">Reset group</button>
-          </div>
-          <div id="adv-debounce"></div>
+          <details class="adv-group" open>
+            <summary class="card-head">
+              <h2>Response rhythm</h2>
+              <span class="spacer"></span>
+              <button id="adv-debounce-reset" class="btn ghost" type="button">Reset group</button>
+            </summary>
+            <div id="adv-debounce"></div>
+          </details>
         </section>
 
         <section class="card">
-          <div class="card-head"><h2>Triggers</h2></div>
-          <div class="card-note">
-            Which events earn a look. The trigger and its response are fixed; a hand edit can add
-            rows, which then appear here for switching.
-          </div>
-          <div id="adv-activation"></div>
+          <details class="adv-group" open>
+            <summary class="card-head"><h2>Triggers</h2></summary>
+            <div class="card-note">
+              Which events earn a look. The trigger and its response are fixed; a hand edit can add
+              rows, which then appear here for switching.
+            </div>
+            <div id="adv-activation"></div>
+          </details>
         </section>
 
         <section class="card">
-          <div class="card-head">
-            <h2>Persona</h2>
-            <span class="spacer"></span>
-            <button id="adv-persona-reset" class="btn ghost" type="button">Reset group</button>
-          </div>
-          <div id="adv-persona"></div>
+          <details class="adv-group" open>
+            <summary class="card-head">
+              <h2>Persona</h2>
+              <span class="spacer"></span>
+              <button id="adv-persona-reset" class="btn ghost" type="button">Reset group</button>
+            </summary>
+            <div id="adv-persona"></div>
+          </details>
         </section>
 
         <section class="card">
-          <div class="card-head"><h2>Privacy lists</h2></div>
-          <div class="field">
-            <label for="adv-denied-apps">Never captured (one app per line)</label>
-            <textarea id="adv-denied-apps" spellcheck="false" rows="4"></textarea>
-            <div class="field-note">Matching apps are never captured, whatever their allowlist switch says.</div>
-          </div>
-          <div class="field">
-            <label for="adv-visual-apps">Counted as visual (one app per line)</label>
-            <textarea id="adv-visual-apps" spellcheck="false" rows="4"></textarea>
-            <div class="field-note">Apps whose gate result feeds the Visual class used by proactive looks.</div>
-          </div>
+          <details class="adv-group" open>
+            <summary class="card-head">
+              <h2>Privacy lists</h2>
+              <span class="spacer"></span>
+              <button id="adv-privacy-reset" class="btn ghost" type="button">Reset group</button>
+            </summary>
+            <div class="field">
+              <label for="adv-denied-apps">Never captured (one app per line)</label>
+              <textarea id="adv-denied-apps" spellcheck="false" rows="4"></textarea>
+              <div class="field-note">Matching apps are never captured, whatever their allowlist switch says.</div>
+            </div>
+            <div class="field">
+              <label for="adv-visual-apps">Counted as visual (one app per line)</label>
+              <textarea id="adv-visual-apps" spellcheck="false" rows="4"></textarea>
+              <div class="field-note">Apps whose gate result feeds the Visual class used by proactive looks. Only apps whose text cannot carry the answer belong here.</div>
+            </div>
+          </details>
         </section>
 
         <section class="card">
