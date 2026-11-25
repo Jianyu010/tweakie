@@ -124,8 +124,6 @@
     .field-input > input { flex: 1; }
     .field-note { font-size: 12px; line-height: 1.4; color: var(--muted); }
 
-    /* The Advanced rail item sits at the bottom, away from the everyday pages. */
-    .rail-spacer { flex: 1 1 auto; }
     /* A changed row: one dot beside its title and a Reset that returns it to the default. */
     .row-dot { display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent); vertical-align: 1px; }
     .adv-input { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; flex: none; }
@@ -292,8 +290,6 @@
         <span class="nav-label" data-i18n="settings.nav-shortcut.label">Shortcut</span>
         <span class="nav-flag" data-flag="shortcut" hidden aria-hidden="true"></span>
       </button>
-
-      <div class="rail-spacer" aria-hidden="true"></div>
 
       <button class="nav-item" type="button" data-page="advanced" aria-label="Advanced" title="Advanced" data-i18n-aria-label="settings.nav-advanced.aria_label" data-i18n-title="settings.nav-advanced.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 4.2h11.2M2.4 8h11.2M2.4 11.8h11.2"/><circle cx="5.4" cy="4.2" r="1.5"/><circle cx="10.6" cy="8" r="1.5"/><circle cx="6.8" cy="11.8" r="1.5"/></svg>
