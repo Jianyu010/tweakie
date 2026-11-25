@@ -220,14 +220,12 @@ VISIBLE_SET_ATTRIBUTE = re.compile(
     + r"\s*\)"
 )
 # Any conditional RHS — whichever branch holds the literal — is scanned literal by literal.
-# A literal inside `t`/`tn`/`tf` is translated and is skipped by position (see collect_js).
-ANY_ASSIGN_RHS = re.compile(rf'\.(?:{VISIBLE_SINK})\s*=\s*([^;]*)')
-ANY_PROPERTY_RHS = re.compile(
-    rf'\b(?:{VISIBLE_SINK})\s*:\s*((?:\([^()]*\)|[^;,}}])*)'
-)
-ANY_SET_ATTRIBUTE_RHS = re.compile(
+# The RHS extent comes from a quote-aware scan, so punctuation inside a branch string does not
+# end it early. A literal inside `t`/`tn`/`tf` is translated and is skipped by position.
+ASSIGN_SINK = re.compile(rf'\.(?:{VISIBLE_SINK})\s*=')
+PROPERTY_SINK = re.compile(rf'\b(?:{VISIBLE_SINK})\s*:')
+SET_ATTRIBUTE_SINK = re.compile(
     r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
-    r"((?:\([^)]*\)|[^;)])*)\)"
 )
 LITERAL_TOKEN = re.compile(
     r'"((?:[^"\\]|\\.)*)"|\'((?:[^\\\']|\\.)*)\'|`((?:[^`\\]|\\.)*)`', re.S
@@ -237,6 +235,58 @@ RUST_LITERAL = re.compile(r'"([^"\n]+)"')
 TR_CALL = re.compile(r'\btr\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
 TR_IN_CALL = re.compile(r'\btr_in\(\s*[^,]+,\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
 LABEL_SPEC = re.compile(r'label_key:\s*"([^"]+)"[^}]*?label:\s*"((?:[^"\\]|\\.)*)"', re.S)
+
+
+def expression_end(body: str, start: int, stops: str) -> int:
+    """The end of a JS expression, ignoring `stops` inside strings and nested parentheses."""
+    depth = 0
+    quote = ""
+    i = start
+    while i < len(body):
+        char = body[i]
+        if quote:
+            if char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0 and ")" in stops:
+                return i
+            depth -= 1
+        elif depth == 0 and char in stops:
+            return i
+        i += 1
+    return i
+
+
+def has_conditional(expression: str) -> bool:
+    """Whether a `?` conditional appears at the expression's top level."""
+    depth = 0
+    quote = ""
+    i = 0
+    while i < len(expression):
+        char = expression[i]
+        if quote:
+            if char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif char == "?" and depth == 0:
+            return True
+        i += 1
+    return False
 
 
 def translated_call_spans(body: str) -> list[tuple[int, int]]:
@@ -304,15 +354,20 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
                     )
     # Any other expression (a conditional, a concatenation) can still end in a literal branch.
     spans = translated_call_spans(body)
-    for pattern in (ANY_ASSIGN_RHS, ANY_PROPERTY_RHS, ANY_SET_ATTRIBUTE_RHS):
+    for pattern, stops in (
+        (ASSIGN_SINK, ";"),
+        (PROPERTY_SINK, ",}"),
+        (SET_ATTRIBUTE_SINK, ")"),
+    ):
         for match in pattern.finditer(body):
-            rhs = match.group(1)
-            if "?" not in rhs or re.match(r"\s*(?:t|tn|tf)\s*\(", rhs):
+            base = match.end()
+            end = expression_end(body, base, stops)
+            rhs = body[base:end]
+            if not has_conditional(rhs) or re.match(r"\s*(?:t|tn|tf)\s*\(", rhs):
                 continue
-            base = match.start(1)
             for literal_match in LITERAL_TOKEN.finditer(rhs):
                 position = base + literal_match.start()
-                if any(start <= position < end for start, end in spans):
+                if any(start <= position < stop for start, stop in spans):
                     continue
                 literal = next(group for group in literal_match.groups() if group is not None)
                 if is_unkeyed_copy(literal):

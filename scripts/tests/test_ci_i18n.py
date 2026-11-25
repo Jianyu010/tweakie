@@ -236,6 +236,17 @@ def test_a_keyed_conditional_inside_set_attribute_passes(tmp_path: Path) -> None
     assert errors(rooted) == []
 
 
+def test_punctuation_in_a_branch_string_does_not_hide_the_other_branch(tmp_path: Path) -> None:
+    cases = [
+        'el.textContent = busy ? "Stop; wait" : "Send";',
+        'Object.assign(el, { textContent: busy ? "Save, then close" : "Send" });',
+        'el.setAttribute("title", busy ? "Close (Esc)" : "Send");',
+    ]
+    for index, js in enumerate(cases):
+        rooted = tree(tmp_path / str(index), html="", catalog={}, js=js)
+        assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted)), js
+
+
 def test_a_plain_expression_branch_leaves_a_literal_to_check(tmp_path: Path) -> None:
     js = 'el.textContent = busy ? state.label : "Send";'
     rooted = tree(tmp_path, html="", catalog={}, js=js)
