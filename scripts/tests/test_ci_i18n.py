@@ -229,6 +229,46 @@ def test_a_condition_literal_is_not_visible_copy(tmp_path: Path) -> None:
     assert errors(rooted) == []
 
 
+def test_a_nullish_default_literal_fails(tmp_path: Path) -> None:
+    js = 'el.textContent = state.title ?? "Untitled";'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Untitled'" in e for e in errors(rooted))
+
+
+def test_a_concatenated_literal_fails(tmp_path: Path) -> None:
+    js = 'el.title = prefix + "Send";'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_a_grouped_literal_fails(tmp_path: Path) -> None:
+    js = 'el.textContent = ("Send");'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_a_literal_passed_to_a_call_is_not_painted_copy(tmp_path: Path) -> None:
+    js = 'el.textContent = format(state, "long");'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert errors(rooted) == []
+
+
+def test_a_nullish_default_inside_a_conditional_fails(tmp_path: Path) -> None:
+    js = 'el.textContent = busy ? state.label ?? "Stop" : "Send";'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    found = errors(rooted)
+    assert any("visible text is not keyed: 'Stop'" in e for e in found)
+    assert any("visible text is not keyed: 'Send'" in e for e in found)
+
+
+def test_a_nested_conditional_keeps_the_branch_prefix(tmp_path: Path) -> None:
+    js = 'el.title = busy ? "Stop " + (wait ? "soon" : "now") : "Close";'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    found = errors(rooted)
+    for text in ("Stop", "soon", "now", "Close"):
+        assert any(f"visible text is not keyed: {text!r}" in e for e in found), text
+
+
 def test_counted_noun_backtick_source_is_compared(tmp_path: Path) -> None:
     js = 'tn("settings.usage.calls", n, `${n} call`, `${n} calls`);'
     rooted = tree(

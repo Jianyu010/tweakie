@@ -230,7 +230,7 @@ SET_ATTRIBUTE_SINK = re.compile(
 LITERAL_TOKEN = re.compile(
     r'"((?:[^"\\]|\\.)*)"|\'((?:[^\\\']|\\.)*)\'|`((?:[^`\\]|\\.)*)`', re.S
 )
-TRANSLATED_CALL = re.compile(r"\b(?:t|tn|tf)\s*\(")
+CALL_OPEN = re.compile(r"\b[A-Za-z_$][A-Za-z0-9_$]*\s*\(")
 RUST_LITERAL = re.compile(r'"([^"\n]+)"')
 TR_CALL = re.compile(r'\btr\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
 TR_IN_CALL = re.compile(r'\btr_in\(\s*[^,]+,\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
@@ -264,11 +264,18 @@ def expression_end(body: str, start: int, stops: str) -> int:
     return i
 
 
+def is_ternary_question(expression: str, position: int) -> bool:
+    """A `?` that starts a conditional, not `?.`, `??` (either `?`) or `??=`."""
+    after = expression[position + 1 : position + 2]
+    before = expression[position - 1 : position] if position else ""
+    return after not in (".", "?") and before != "?"
+
+
 def find_question(expression: str) -> tuple[int, int] | None:
     """The first `?` conditional at the shallowest nesting depth, strings ignored.
 
     Depth does not have to be zero: a grouped ternary (`(busy ? "Stop" : "Send")`) is still a
-    conditional. Optional chaining and nullish coalescing are not conditionals.
+    conditional.
     """
     depth = 0
     quote = ""
@@ -288,7 +295,7 @@ def find_question(expression: str) -> tuple[int, int] | None:
             depth += 1
         elif char in ")]}":
             depth = max(0, depth - 1)
-        elif char == "?" and expression[i + 1 : i + 2] not in (".", "?"):
+        elif char == "?" and is_ternary_question(expression, i):
             if found is None or depth < found[1]:
                 found = (i, depth)
                 if depth == 0:
@@ -317,7 +324,7 @@ def matching_colon(expression: str, question: int, depth_of: int) -> int | None:
             depth += 1
         elif char in ")]}":
             depth -= 1
-        elif char == "?" and depth == depth_of and expression[i + 1 : i + 2] not in (".", "?"):
+        elif char == "?" and depth == depth_of and is_ternary_question(expression, i):
             nested += 1
         elif char == ":" and depth == depth_of:
             if nested:
@@ -328,12 +335,36 @@ def matching_colon(expression: str, question: int, depth_of: int) -> int | None:
     return None
 
 
+def unmatched_opener(expression: str, position: int) -> int | None:
+    """Index of the innermost `(`, `[` or `{` still open at `position`; strings ignored."""
+    stack: list[int] = []
+    quote = ""
+    i = 0
+    while i < position:
+        char = expression[i]
+        if quote:
+            if char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+        elif char in "([{":
+            stack.append(i)
+        elif char in ")]}" and stack:
+            stack.pop()
+        i += 1
+    return stack[-1] if stack else None
+
+
 def branch_segments(expression: str, offset: int = 0) -> list[tuple[int, str]] | None:
     """The value parts of a conditional, each with its offset in the whole expression.
 
-    The condition before `?` is excluded, so a data literal such as
-    `call.mode === "proactive"` is not mistaken for visible copy. Nested conditionals inside a
-    branch are split again. Returns None when the expression is not conditional.
+    The condition of each `?` is excluded, so a data literal such as
+    `call.mode === "proactive"` is not mistaken for visible copy. Only the text from the
+    innermost open group to the `?` is the condition: a prefix such as `"Stop " + (` before a
+    nested conditional is still copy. Returns None when the expression is not conditional.
     """
     question = find_question(expression)
     if question is None:
@@ -342,19 +373,27 @@ def branch_segments(expression: str, offset: int = 0) -> list[tuple[int, str]] |
     colon = matching_colon(expression, position, depth)
     if colon is None:
         return None
+    # At depth 0 the whole prefix is the condition; inside a group only that group's text is.
+    opener = unmatched_opener(expression, position)
+    prefix_end = opener if opener is not None else 0
+    segments = [(offset, expression[:prefix_end])] if prefix_end else []
     true_start, false_start = position + 1, colon + 1
     true_branch = expression[true_start:colon]
     false_branch = expression[false_start:]
-    segments = branch_segments(true_branch, offset + true_start) or [(offset + true_start, true_branch)]
+    segments += branch_segments(true_branch, offset + true_start) or [(offset + true_start, true_branch)]
     return segments + (
         branch_segments(false_branch, offset + false_start) or [(offset + false_start, false_branch)]
     )
 
 
-def translated_call_spans(body: str) -> list[tuple[int, int]]:
-    """Character ranges of t(...), tn(...) and tf(...) calls, strings included."""
+def call_spans(body: str) -> list[tuple[int, int]]:
+    """Character ranges of identifier calls, arguments included, strings respected.
+
+    Literals inside a call are arguments, not directly painted copy; a `t`/`tn`/`tf` argument
+    is translated and the others are data the call consumes.
+    """
     spans: list[tuple[int, int]] = []
-    for match in TRANSLATED_CALL.finditer(body):
+    for match in CALL_OPEN.finditer(body):
         opening = body.find("(", match.start())
         depth = 0
         quote = ""
@@ -374,7 +413,7 @@ def translated_call_spans(body: str) -> list[tuple[int, int]]:
             elif char == ")":
                 depth -= 1
                 if depth == 0:
-                    spans.append((opening, i + 1))
+                    spans.append((match.start(), i + 1))
                     break
             i += 1
     return spans
@@ -414,8 +453,9 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
                     errors.append(
                         f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
                     )
-    # Any other expression (a conditional, a concatenation) can still end in a literal branch.
-    spans = translated_call_spans(body)
+    # Any other expression can still paint copy: a conditional, a concatenation, a nullish
+    # default or a grouped literal. Literals inside a call are arguments, not painted directly.
+    spans = call_spans(body)
     for pattern, stops in (
         (ASSIGN_SINK, ";"),
         (PROPERTY_SINK, ",}"),
@@ -425,21 +465,27 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
             base = match.end()
             end = expression_end(body, base, stops)
             rhs = body[base:end]
-            segments = branch_segments(rhs)
-            if segments is None or re.match(r"\s*(?:t|tn|tf)\s*\(", rhs):
+            if re.match(r"\s*(?:t|tn|tf)\s*\(", rhs):
                 continue
+            segments = branch_segments(rhs) or [(0, rhs)]
             for offset, segment in segments:
                 for literal_match in LITERAL_TOKEN.finditer(segment):
                     position = base + offset + literal_match.start()
-                    if any(start <= position < stop for start, stop in spans):
+                    # The sink's own call (`setAttribute(`, `Object.assign(`) encloses the RHS;
+                    # only calls that begin inside the RHS own their literal arguments.
+                    if any(start >= base and start <= position < stop for start, stop in spans):
                         continue
                     literal = next(group for group in literal_match.groups() if group is not None)
+                    if is_key(literal):
+                        continue
                     if is_unkeyed_copy(literal):
                         line = body.count("\n", 0, position) + 1
                         errors.append(
                             f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
                         )
-    return errors
+    # The direct patterns above already reported a leading literal; a fallback scan may meet it
+    # again. One report per site is enough.
+    return list(dict.fromkeys(errors))
 
 
 def collect_rust(path: Path, sources: Sources) -> None:
