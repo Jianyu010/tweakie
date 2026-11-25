@@ -75,8 +75,17 @@ fn language_from_json<'de, D>(deserializer: D) -> Result<LanguageSetting, D::Err
 where
     D: serde::Deserializer<'de>,
 {
-    let tag = String::deserialize(deserializer)?;
-    Ok(LanguageSetting::from_tag(&tag))
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Tag(String),
+        Other(serde_json::Value),
+    }
+    Ok(match Saved::deserialize(deserializer)? {
+        Saved::Tag(tag) => LanguageSetting::from_tag(&tag),
+        Saved::Other(_) => LanguageSetting::System,
+    })
 }
 
 /// Drops malformed grant entries without discarding the rest of the settings file (#177 F5).
@@ -374,6 +383,23 @@ mod tests {
         );
         assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
         assert!(!settings.remember_text);
+    }
+
+    #[test]
+    fn a_non_string_language_does_not_reset_the_other_settings() {
+        for value in ["null", "42", r#"{"tag":"zh-Hans"}"#] {
+            let settings: Settings = serde_json::from_str(&format!(
+                r#"{{"language":{value},"agent":"anthropic-api","rememberText":false}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                settings.language,
+                LanguageSetting::System,
+                "a {value} language follows the system"
+            );
+            assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+            assert!(!settings.remember_text);
+        }
     }
 
     #[test]
