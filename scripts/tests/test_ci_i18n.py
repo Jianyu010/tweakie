@@ -165,6 +165,26 @@ def test_object_assign_visible_literal_fails(tmp_path: Path) -> None:
     assert any("visible text is not keyed: 'Clear history'" in e for e in errors(rooted))
 
 
+def test_conditional_js_literal_fails(tmp_path: Path) -> None:
+    js = 'const el = {}; el.textContent = busy ? "Stop" : "Send";'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    found = errors(rooted)
+    assert any("visible text is not keyed: 'Stop'" in e for e in found)
+    assert any("visible text is not keyed: 'Send'" in e for e in found)
+
+
+def test_multiline_template_literal_fails(tmp_path: Path) -> None:
+    js = 'const el = {}; el.title = `Open\nsettings`;'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Open settings'" in e for e in errors(rooted))
+
+
+def test_a_brand_only_expression_passes(tmp_path: Path) -> None:
+    js = 'el.textContent = persona ? `Tweakie · ${persona}` : "Tweakie";'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert errors(rooted) == []
+
+
 def test_a_template_of_data_is_not_copy(tmp_path: Path) -> None:
     js = "const el = {}; el.textContent = `${label} · ${id}`;"
     rooted = tree(tmp_path, html="", catalog={}, js=js)

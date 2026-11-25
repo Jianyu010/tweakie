@@ -107,7 +107,9 @@ def is_unkeyed_copy(text: str) -> bool:
     """Whether unkeyed text is English copy that still needs a catalog key."""
     # A template literal's interpolations are data, not copy: only the static text counts.
     text = normalize(re.sub(r"\$\{[^}]*\}", "", text))
-    if not text or text in UNKEYED_OK or text == "Tweakie":
+    # The brand stays English wherever it appears (`Tweakie · persona`).
+    text = normalize(re.sub(r"\bTweakie\b", "", text))
+    if not text or text in UNKEYED_OK:
         return False
     if "://" in text:
         return False
@@ -192,18 +194,22 @@ TN_CALL = re.compile(
 PAIR = re.compile(r'\[\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]')
 JS_LITERAL = re.compile(r'"([^"\n]+)"')
 # A page script painting visible copy directly instead of going through `t`/`tn`/`tf`.
-VISIBLE_ASSIGN = re.compile(
-    r'\.(?:textContent|innerText|innerHTML|title|placeholder|ariaLabel)\s*=\s*'
-    r'(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`)'
-)
+VISIBLE_SINK = r"textContent|innerText|innerHTML|title|placeholder|ariaLabel"
+VISIBLE_LITERAL = r'(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`]*)`)'
+VISIBLE_ASSIGN = re.compile(rf'\.(?:{VISIBLE_SINK})\s*=\s*{VISIBLE_LITERAL}')
 # The same sink written as an object property (`Object.assign(el, { textContent: "…" })`).
-VISIBLE_PROPERTY = re.compile(
-    r'\b(?:textContent|innerText|innerHTML|title|placeholder|ariaLabel)\s*:\s*'
-    r'(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`)'
-)
+VISIBLE_PROPERTY = re.compile(rf'\b(?:{VISIBLE_SINK})\s*:\s*{VISIBLE_LITERAL}')
 VISIBLE_SET_ATTRIBUTE = re.compile(
     r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
-    r'(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`)\s*\)'
+    + VISIBLE_LITERAL
+    + r"\s*\)"
+)
+# A conditional is still a literal unless each branch goes through t/tn/tf.
+VISIBLE_CONDITIONAL = re.compile(
+    rf'\.(?:{VISIBLE_SINK})\s*=\s*[^;\n]*?\?\s*{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}'
+)
+VISIBLE_PROPERTY_CONDITIONAL = re.compile(
+    rf'\b(?:{VISIBLE_SINK})\s*:\s*[^,}}\n]*?\?\s*{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}'
 )
 RUST_LITERAL = re.compile(r'"([^"\n]+)"')
 TR_CALL = re.compile(r'\btr\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
@@ -230,14 +236,20 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
     for key, english in PAIR.findall(body):
         if is_key(key):
             sources.add(key, english, f"{path.name}:map")
-    for pattern in (VISIBLE_ASSIGN, VISIBLE_PROPERTY, VISIBLE_SET_ATTRIBUTE):
+    for pattern in (
+        VISIBLE_ASSIGN,
+        VISIBLE_PROPERTY,
+        VISIBLE_SET_ATTRIBUTE,
+        VISIBLE_CONDITIONAL,
+        VISIBLE_PROPERTY_CONDITIONAL,
+    ):
         for match in pattern.finditer(body):
-            literal = next(group for group in match.groups() if group is not None)
-            if is_unkeyed_copy(literal):
-                line = body.count("\n", 0, match.start()) + 1
-                errors.append(
-                    f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
-                )
+            for literal in (group for group in match.groups() if group is not None):
+                if is_unkeyed_copy(literal):
+                    line = body.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
+                    )
     return errors
 
 
