@@ -583,7 +583,7 @@ mod tests {
             RecorderConfig {
                 tick: Duration::from_secs(60),
                 frame_interval: Duration::from_secs(60),
-                ..fast()
+                ..legacy()
             },
         );
         r.start();
@@ -1202,7 +1202,7 @@ mod tests {
         *driver.pause_during_capture.lock().unwrap() = Some(PauseReason::SecureInput);
         let config = RecorderConfig {
             tick: Duration::from_secs(60),
-            ..fast()
+            ..legacy()
         };
         let r = Recorder::with_config(driver.clone(), config);
         r.start();
@@ -1937,7 +1937,7 @@ mod tests {
     fn tweakie_windows_leave_no_frame_or_event() {
         let driver = Arc::new(FakeDriver::default());
         driver.own_front.store(true, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         std::thread::sleep(Duration::from_millis(50));
         driver.click();
@@ -2529,7 +2529,7 @@ mod tests {
     #[test]
     fn a_revision_published_elsewhere_clears_the_tail_before_it_hands_anything_back() {
         let driver = Arc::new(FakeDriver::default());
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
