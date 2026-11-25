@@ -219,51 +219,53 @@ VISIBLE_SET_ATTRIBUTE = re.compile(
     + VISIBLE_LITERAL
     + r"\s*\)"
 )
-# A conditional is still a literal unless the whole RHS is a t/tn/tf call. The lookahead
-# keeps a correctly keyed `t(cond ? "key-a" : "key-b", cond ? "A" : "B")` out of this check.
-VISIBLE_CONDITIONAL = re.compile(
-    rf'\.(?:{VISIBLE_SINK})\s*=\s*(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*'
-    rf"{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
+# Any conditional RHS — whichever branch holds the literal — is scanned literal by literal.
+# A literal inside `t`/`tn`/`tf` is translated and is skipped by position (see collect_js).
+ANY_ASSIGN_RHS = re.compile(rf'\.(?:{VISIBLE_SINK})\s*=\s*([^;]*)')
+ANY_PROPERTY_RHS = re.compile(
+    rf'\b(?:{VISIBLE_SINK})\s*:\s*((?:\([^()]*\)|[^;,}}])*)'
 )
-VISIBLE_PROPERTY_CONDITIONAL = re.compile(
-    rf'\b(?:{VISIBLE_SINK})\s*:\s*(?!\s*(?:t|tn|tf)\s*\()(?:[^;,}}]|\([^()]*\))*?\?\s*'
-    rf"{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
-)
-VISIBLE_SET_ATTRIBUTE_CONDITIONAL = re.compile(
+ANY_SET_ATTRIBUTE_RHS = re.compile(
     r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
-    rf"(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
+    r"((?:\([^)]*\)|[^;)])*)\)"
 )
-# One branch translated and one literal is still a literal.
-VISIBLE_MIXED_ELSE = re.compile(
-    rf'\.(?:{VISIBLE_SINK})\s*=\s*(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*'
-    rf"(?:t|tn|tf)\s*\([^;]*?:\s*{VISIBLE_LITERAL}"
+LITERAL_TOKEN = re.compile(
+    r'"((?:[^"\\]|\\.)*)"|\'((?:[^\\\']|\\.)*)\'|`((?:[^`\\]|\\.)*)`', re.S
 )
-VISIBLE_MIXED_THEN = re.compile(
-    rf'\.(?:{VISIBLE_SINK})\s*=\s*(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*'
-    rf"{VISIBLE_LITERAL}\s*:\s*(?:t|tn|tf)\s*\("
-)
-VISIBLE_PROPERTY_MIXED_ELSE = re.compile(
-    rf'\b(?:{VISIBLE_SINK})\s*:\s*(?!\s*(?:t|tn|tf)\s*\()(?:[^;,}}]|\([^()]*\))*?\?\s*'
-    rf"(?:t|tn|tf)\s*\([^;}}]*?:\s*{VISIBLE_LITERAL}"
-)
-VISIBLE_PROPERTY_MIXED_THEN = re.compile(
-    rf'\b(?:{VISIBLE_SINK})\s*:\s*(?!\s*(?:t|tn|tf)\s*\()(?:[^;,}}]|\([^()]*\))*?\?\s*'
-    rf"{VISIBLE_LITERAL}\s*:\s*(?:t|tn|tf)\s*\("
-)
-VISIBLE_SET_ATTRIBUTE_MIXED_ELSE = re.compile(
-    r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
-    rf"(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*"
-    rf"(?:t|tn|tf)\s*\([^;]*?:\s*{VISIBLE_LITERAL}"
-)
-VISIBLE_SET_ATTRIBUTE_MIXED_THEN = re.compile(
-    r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
-    rf"(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*"
-    rf"{VISIBLE_LITERAL}\s*:\s*(?:t|tn|tf)\s*\("
-)
+TRANSLATED_CALL = re.compile(r"\b(?:t|tn|tf)\s*\(")
 RUST_LITERAL = re.compile(r'"([^"\n]+)"')
 TR_CALL = re.compile(r'\btr\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
 TR_IN_CALL = re.compile(r'\btr_in\(\s*[^,]+,\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
 LABEL_SPEC = re.compile(r'label_key:\s*"([^"]+)"[^}]*?label:\s*"((?:[^"\\]|\\.)*)"', re.S)
+
+
+def translated_call_spans(body: str) -> list[tuple[int, int]]:
+    """Character ranges of t(...), tn(...) and tf(...) calls, strings included."""
+    spans: list[tuple[int, int]] = []
+    for match in TRANSLATED_CALL.finditer(body):
+        opening = body.find("(", match.start())
+        depth = 0
+        quote = ""
+        i = opening
+        while i < len(body):
+            char = body[i]
+            if quote:
+                if char == "\\":
+                    i += 2
+                    continue
+                if char == quote:
+                    quote = ""
+            elif char in "\"'`":
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    spans.append((opening, i + 1))
+                    break
+            i += 1
+    return spans
 
 
 def collect_js(path: Path, sources: Sources) -> list[str]:
@@ -292,24 +294,29 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
     for key, english in PAIR.findall(body):
         if is_key(key):
             sources.add(key, english, f"{path.name}:map")
-    for pattern in (
-        VISIBLE_ASSIGN,
-        VISIBLE_PROPERTY,
-        VISIBLE_SET_ATTRIBUTE,
-        VISIBLE_CONDITIONAL,
-        VISIBLE_PROPERTY_CONDITIONAL,
-        VISIBLE_SET_ATTRIBUTE_CONDITIONAL,
-        VISIBLE_MIXED_ELSE,
-        VISIBLE_MIXED_THEN,
-        VISIBLE_PROPERTY_MIXED_ELSE,
-        VISIBLE_PROPERTY_MIXED_THEN,
-        VISIBLE_SET_ATTRIBUTE_MIXED_ELSE,
-        VISIBLE_SET_ATTRIBUTE_MIXED_THEN,
-    ):
+    for pattern in (VISIBLE_ASSIGN, VISIBLE_PROPERTY, VISIBLE_SET_ATTRIBUTE):
         for match in pattern.finditer(body):
             for literal in (group for group in match.groups() if group is not None):
                 if is_unkeyed_copy(literal):
                     line = body.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
+                    )
+    # Any other expression (a conditional, a concatenation) can still end in a literal branch.
+    spans = translated_call_spans(body)
+    for pattern in (ANY_ASSIGN_RHS, ANY_PROPERTY_RHS, ANY_SET_ATTRIBUTE_RHS):
+        for match in pattern.finditer(body):
+            rhs = match.group(1)
+            if "?" not in rhs or re.match(r"\s*(?:t|tn|tf)\s*\(", rhs):
+                continue
+            base = match.start(1)
+            for literal_match in LITERAL_TOKEN.finditer(rhs):
+                position = base + literal_match.start()
+                if any(start <= position < end for start, end in spans):
+                    continue
+                literal = next(group for group in literal_match.groups() if group is not None)
+                if is_unkeyed_copy(literal):
+                    line = body.count("\n", 0, position) + 1
                     errors.append(
                         f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
                     )

@@ -236,6 +236,39 @@ def test_a_keyed_conditional_inside_set_attribute_passes(tmp_path: Path) -> None
     assert errors(rooted) == []
 
 
+def test_a_plain_expression_branch_leaves_a_literal_to_check(tmp_path: Path) -> None:
+    js = 'el.textContent = busy ? state.label : "Send";'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_a_plain_expression_then_branch_leaves_a_literal_to_check(tmp_path: Path) -> None:
+    js = 'el.textContent = busy ? "Stop" : state.label;'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Stop'" in e for e in errors(rooted))
+
+
+def test_a_plain_expression_property_branch_is_checked(tmp_path: Path) -> None:
+    js = 'Object.assign(el, { textContent: busy ? state.label : "Send" });'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_a_plain_expression_set_attribute_branch_is_checked(tmp_path: Path) -> None:
+    js = 'el.setAttribute("title", busy ? state.label : "Send");'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_a_keyed_call_in_a_conditional_branch_is_not_flagged(tmp_path: Path) -> None:
+    js = 'el.textContent = busy ? t("panel.stop", cond ? "A" : "B") : "Send";'
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.stop": "停止"}, js=js)
+    found = errors(rooted)
+    assert any("visible text is not keyed: 'Send'" in e for e in found)
+    assert not any("visible text is not keyed: 'A'" in e for e in found)
+    assert not any("visible text is not keyed: 'B'" in e for e in found)
+
+
 def test_a_mixed_property_conditional_fails(tmp_path: Path) -> None:
     js = 'Object.assign(el, { textContent: cond ? t("panel.stop", "Stop") : "Send" });'
     rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.stop": "停止"}, js=js)
