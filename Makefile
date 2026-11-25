@@ -4,7 +4,7 @@
 # `make check-mac` runs everything on a Mac, where the ui crate builds.
 
 .DEFAULT_GOAL := check
-.PHONY: check scripts-test layers usecases rust check-mac bundle hygiene
+.PHONY: check scripts-test layers i18n usecases rust check-mac bundle hygiene
 
 check: scripts-test layers i18n usecases ## Full gate = CI (Linux; scripts tests, layer check, i18n, use-case tree)
 scripts-test: ## pytest for scripts/ (ci_autolabel, ci_hygiene, ci_layers, …)

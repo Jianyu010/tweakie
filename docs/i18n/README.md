@@ -39,11 +39,13 @@ of `settings.json`.
 3. Run `make i18n` (or `python3 scripts/ci_i18n.py`; on Windows without `python3`,
    `py -3.12 scripts/ci_i18n.py`).
 
-The check fails on a missing translation, an orphan key, placeholder drift, a repeated key, an
-empty value, visible HTML text or a visible `title`/`aria-label`/`placeholder`/`alt` attribute
-without a key, or a page script painting a literal into `textContent`, `title` or another visible
-field instead of calling `t`/`tn`/`tf`. Only the brand `Tweakie`, bare symbols, numbers and URLs
-may stay unkeyed. `scripts/tests/test_ci_i18n.py` covers the check itself.
+The check fails on a missing translation, an orphan key, placeholder drift, a repeated key,
+different English text for one key, an empty value, visible HTML text or a visible
+`title`/`aria-label`/`placeholder`/`alt` attribute without a key, or a page script painting a
+literal into `textContent`, `title` or another visible field instead of calling `t`/`tn`/`tf`
+(including the `Object.assign(el, { textContent: "…" })` form). Only the brand `Tweakie`, bare
+symbols, numbers and URLs may stay unkeyed. `scripts/tests/test_ci_i18n.py` covers the check
+itself.
 
 Do not add a second language by copying the page markup. Add a catalog beside `zh-Hans.json`, add
 the language to `LanguageSetting`/`Language`, and keep the English fallback inline — that is what

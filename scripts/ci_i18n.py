@@ -105,7 +105,8 @@ def normalize(text: str) -> str:
 
 def is_unkeyed_copy(text: str) -> bool:
     """Whether unkeyed text is English copy that still needs a catalog key."""
-    text = normalize(text)
+    # A template literal's interpolations are data, not copy: only the static text counts.
+    text = normalize(re.sub(r"\$\{[^}]*\}", "", text))
     if not text or text in UNKEYED_OK or text == "Tweakie":
         return False
     if "://" in text:
@@ -163,7 +164,7 @@ class PageCollector(HTMLParser):
                 frame["parts"].append(data)
                 return
         text = normalize(data)
-        if text and text not in UNKEYED_OK:
+        if is_unkeyed_copy(text):
             self.unkeyed.append(text)
 
     def handle_endtag(self, tag: str) -> None:
@@ -192,7 +193,12 @@ PAIR = re.compile(r'\[\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]')
 JS_LITERAL = re.compile(r'"([^"\n]+)"')
 # A page script painting visible copy directly instead of going through `t`/`tn`/`tf`.
 VISIBLE_ASSIGN = re.compile(
-    r'\.(?:textContent|innerText|title|placeholder|ariaLabel)\s*=\s*'
+    r'\.(?:textContent|innerText|innerHTML|title|placeholder|ariaLabel)\s*=\s*'
+    r'(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`)'
+)
+# The same sink written as an object property (`Object.assign(el, { textContent: "…" })`).
+VISIBLE_PROPERTY = re.compile(
+    r'\b(?:textContent|innerText|innerHTML|title|placeholder|ariaLabel)\s*:\s*'
     r'(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`)'
 )
 VISIBLE_SET_ATTRIBUTE = re.compile(
@@ -224,7 +230,7 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
     for key, english in PAIR.findall(body):
         if is_key(key):
             sources.add(key, english, f"{path.name}:map")
-    for pattern in (VISIBLE_ASSIGN, VISIBLE_SET_ATTRIBUTE):
+    for pattern in (VISIBLE_ASSIGN, VISIBLE_PROPERTY, VISIBLE_SET_ATTRIBUTE):
         for match in pattern.finditer(body):
             literal = next(group for group in match.groups() if group is not None)
             if is_unkeyed_copy(literal):
@@ -301,6 +307,11 @@ def check(root: Path = ROOT) -> list[str]:
         errors.append(f"{CATALOG}: orphan key {key} (no source uses it)")
     for key in sorted(set(sources.where) - set(catalog)):
         errors.append(f"{CATALOG}: missing key {key}")
+
+    for key, texts in sources.text.items():
+        distinct = sorted({normalize(text) for text in texts})
+        if len(distinct) > 1:
+            errors.append(f"{key}: different English text at its sources: {distinct}")
 
     for key, value in catalog.items():
         if not is_key(key):

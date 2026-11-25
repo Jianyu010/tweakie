@@ -159,6 +159,35 @@ def test_unkeyed_js_set_attribute_fails(tmp_path: Path) -> None:
     assert any("visible text is not keyed: 'Open settings'" in e for e in errors(rooted))
 
 
+def test_object_assign_visible_literal_fails(tmp_path: Path) -> None:
+    js = 'const el = {}; Object.assign(el, { textContent: "Clear history" });'
+    rooted = tree(tmp_path, catalog={}, js=js)
+    assert any("visible text is not keyed: 'Clear history'" in e for e in errors(rooted))
+
+
+def test_a_template_of_data_is_not_copy(tmp_path: Path) -> None:
+    js = "const el = {}; el.textContent = `${label} · ${id}`;"
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert errors(rooted) == []
+
+
+def test_numeric_and_url_text_nodes_are_allowed(tmp_path: Path) -> None:
+    rooted = tree(tmp_path, html="<p>42</p><p>https://example.com</p>", catalog={})
+    assert errors(rooted) == []
+
+
+def test_different_english_for_one_key_fails(tmp_path: Path) -> None:
+    js = 't("settings.general.title", "Preferences");'
+    rooted = tree(tmp_path, js=js)
+    assert any("different English text" in e for e in errors(rooted))
+
+
+def test_same_english_for_one_key_passes(tmp_path: Path) -> None:
+    js = 't("settings.general.title", "General");'
+    rooted = tree(tmp_path, js=js)
+    assert errors(rooted) == []
+
+
 def test_translated_js_assignment_passes(tmp_path: Path) -> None:
     js = 'const el = {}; el.textContent = t("panel.clear", "Clear history");'
     rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.clear": "清除历史"}, js=js)
