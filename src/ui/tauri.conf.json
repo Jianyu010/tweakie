@@ -25,7 +25,10 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "14.0",
+      "files": {
+        "zh-Hans.lproj/InfoPlist.strings": "Resources/zh-Hans.lproj/InfoPlist.strings"
+      }
     }
   },
   "version": "0.1.0"

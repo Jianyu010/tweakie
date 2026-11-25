@@ -87,8 +87,21 @@ function render(next) {
 
   notesBtn.hidden = showingHistory || notes.length === 0;
   if (!notesBtn.hidden) {
-    notesBtn.textContent = `${notes.length} ${notes.length === 1 ? "note" : "notes"} — Details`;
-    notesBtn.setAttribute("aria-label", `${notes.length} context ${notes.length === 1 ? "note" : "notes"}. Open details.`);
+    notesBtn.textContent = tn(
+      "panel.notes.button",
+      notes.length,
+      `${notes.length} note — Details`,
+      `${notes.length} notes — Details`,
+    );
+    notesBtn.setAttribute(
+      "aria-label",
+      tn(
+        "panel.notes.aria",
+        notes.length,
+        `${notes.length} context note. Open details.`,
+        `${notes.length} context notes. Open details.`,
+      ),
+    );
   }
 
   updateStatus(context, notes);
@@ -130,12 +143,26 @@ function progressEl(s) {
       textContent: s.error,
     });
   }
-  const label = s.busy && (s.status ?? (s.answer ? null : "Thinking…"));
+  const label = s.busy && (s.status ?? (s.answer ? null : t("panel.thinking", "Thinking…")));
   if (!label) return null;
   const el = document.createElement("div");
   el.className = "progress muted";
   el.append(Object.assign(document.createElement("span"), { className: "spinner" }), label);
   return el;
+}
+
+/** The reader's freshness word is data; the page names it in the interface language. */
+const FRESHNESS = {
+  live: ["panel.freshness.live", "Live"],
+  saved: ["panel.freshness.saved", "Saved"],
+  stale: ["panel.freshness.stale", "Stale"],
+  unknown: ["panel.freshness.unknown", "Unknown"],
+};
+
+/** @param {string} value */
+function freshnessLabel(value) {
+  const pair = FRESHNESS[value];
+  return pair ? t(pair[0], pair[1]) : value;
 }
 
 /** The opening is L0 only: a place and an invitation, never a claim about the content. */
@@ -144,18 +171,26 @@ function updateOpening(/** @type {ContextSummary} */ c) {
   const place = c.app && detail ? `${c.app} — ${detail}` : c.app || detail || "";
   const vision = state?.vision === true;
   let line;
-  if (place) line = c.app ? `You're in ${place}.` : `You're looking at ${place}.`;
-  else if (c.screenshot && !vision) line = "I captured your screen; this model reads text only.";
-  else if (c.screenshot) line = "I can see your screen.";
-  else if ((c.issues ?? []).length) line = "I can't see your screen.";
-  else line = "I'm ready.";
+  if (place) {
+    line = c.app
+      ? tf(t("panel.opening.in", "You're in {place}."), { place })
+      : tf(t("panel.opening.looking-at", "You're looking at {place}."), { place });
+  } else if (c.screenshot && !vision) {
+    line = t("panel.opening.captured-text-only", "I captured your screen; this model reads text only.");
+  } else if (c.screenshot) {
+    line = t("panel.opening.can-see", "I can see your screen.");
+  } else if ((c.issues ?? []).length) {
+    line = t("panel.opening.cannot-see", "I can't see your screen.");
+  } else {
+    line = t("panel.opening.ready", "I'm ready.");
+  }
 
   let hint;
-  if (c.selectedChars) hint = "Ask about the selection.";
-  else if (c.screenshot && vision) hint = "Ask about what's here.";
-  else if (c.screenshot) hint = "Ask about it in words.";
-  else if ((c.issues ?? []).length) hint = "You can still type a question.";
-  else hint = "Ask me anything.";
+  if (c.selectedChars) hint = t("panel.hint.selection", "Ask about the selection.");
+  else if (c.screenshot && vision) hint = t("panel.hint.here", "Ask about what's here.");
+  else if (c.screenshot) hint = t("panel.hint.words", "Ask about it in words.");
+  else if ((c.issues ?? []).length) hint = t("panel.hint.type", "You can still type a question.");
+  else hint = t("panel.hint.anything", "Ask me anything.");
 
   $("opening-line").textContent = line;
   $("opening-hint").textContent = hint;
@@ -184,12 +219,19 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   // a read between the snapshot taking `reading` and the panel seeing it, and the pill must not
   // contradict the details in that gap.
   const body = reader
-    ? `Body ${compact(reader.bodyChars)}/${compact(reader.totalChars)}`
+    ? tf(t("panel.status.body", "Body {body}/{total}"), {
+        body: compact(reader.bodyChars),
+        total: compact(reader.totalChars),
+      })
     : reading
-      ? "Body reading…"
-      : "Body 0";
-  const events = `Events ${Number(recorder.events ?? 0).toLocaleString()}`;
-  const image = c.screenshot && state?.vision === true ? "Image" : "No image";
+      ? t("panel.status.body-reading", "Body reading…")
+      : t("panel.status.body-none", "Body 0");
+  const events = tf(t("panel.status.events", "Events {count}"), {
+    count: Number(recorder.events ?? 0).toLocaleString(I18N_LOCALE),
+  });
+  const image = c.screenshot && state?.vision === true
+    ? t("panel.status.image", "Image")
+    : t("panel.status.no-image", "No image");
   let tone = "ok";
   if (issues.length) tone = "warn";
   else if (!c.screenshot) tone = "off";
@@ -197,15 +239,23 @@ function updateStatus(/** @type {ContextSummary} */ c, /** @type {string[]} */ n
   statusLabel.textContent = [place, body, events, image].filter(Boolean).join(" · ");
   let visual = c.screenshot
     ? state?.vision === true
-      ? "image attached"
-      : "image captured, not sent"
-    : "no image";
+      ? t("panel.status.image-attached", "image attached")
+      : t("panel.status.image-captured", "image captured, not sent")
+    : t("panel.status.no-image-lower", "no image");
   let full = [place, visual, body, events, ...issues].filter(Boolean).join(" · ");
   if (state?.usage?.inputTokens != null && state.usage.outputTokens != null) {
-    full += ` · last call ${state.usage.inputTokens.toLocaleString()} in / ${state.usage.outputTokens.toLocaleString()} out`;
+    full += ` · ${tf(t("panel.status.last-call", "last call {input} in / {output} out"), {
+      input: state.usage.inputTokens.toLocaleString(I18N_LOCALE),
+      output: state.usage.outputTokens.toLocaleString(I18N_LOCALE),
+    })}`;
   }
-  statusBtn.title = full ? `Context: ${full}` : "Context";
-  statusBtn.setAttribute("aria-label", `Context: ${full || "nothing captured"}. Toggle details.`);
+  statusBtn.title = full ? tf(t("panel.status.context", "Context: {full}"), { full }) : t("panel.status.context-title", "Context");
+  statusBtn.setAttribute(
+    "aria-label",
+    full
+      ? tf(t("panel.status.context-aria", "Context: {full}. Toggle details."), { full })
+      : t("panel.status.context-aria-empty", "Context: nothing captured. Toggle details."),
+  );
   statusBtn.setAttribute("aria-expanded", String(detailsOpen));
 
   const key = JSON.stringify([c, notes, state?.vision === true, state?.reading === true, state?.usage]);
@@ -237,61 +287,118 @@ function buildDetails(c, notes) {
   /** @param {[string, string][]} pairs */
   const pairsText = (pairs) => pairs.map(([key, value]) => `${key}=${value}`).join(" · ");
 
-  group("Sensors");
-  if (c.app) add("App", c.app);
-  if (c.title) add("Window", c.title);
-  if (c.document) add("Document", c.document);
-  if (c.host) add("Page", c.host);
+  group(t("panel.details.sensors", "Sensors"));
+  if (c.app) add(t("panel.details.app", "App"), c.app);
+  if (c.title) add(t("panel.details.window", "Window"), c.title);
+  if (c.document) add(t("panel.details.document", "Document"), c.document);
+  if (c.host) add(t("panel.details.page", "Page"), c.host);
   if (c.selectedChars != null && c.selectedChars > 0) {
-    add("Selection", `${c.selectedChars.toLocaleString()} ${c.selectedChars === 1 ? "character" : "characters"}`);
+    add(
+      t("panel.details.selection", "Selection"),
+      tn(
+        "panel.details.characters",
+        c.selectedChars,
+        `${c.selectedChars.toLocaleString(I18N_LOCALE)} character`,
+        `${c.selectedChars.toLocaleString(I18N_LOCALE)} characters`,
+      ),
+    );
   }
-  let screenshot = "Not available";
+  let screenshot = t("panel.details.not-available", "Not available");
   if (c.screenshot) {
-    screenshot = state?.vision === true ? "Attached" : "Captured (not sent to this model)";
+    screenshot = state?.vision === true
+      ? t("panel.details.attached", "Attached")
+      : t("panel.details.captured-not-sent", "Captured (not sent to this model)");
   }
-  add("Screenshot", screenshot);
-  if (c.recentActivity) add("Recent activity", "Attached");
-  if (c.earlierScreens > 0) add("Earlier screens", String(c.earlierScreens));
-  if (c.afterAsking) add("After asking", "Attached");
-  if (c.previousTail) add("Previous tail", "Attached");
+  add(t("panel.details.screenshot", "Screenshot"), screenshot);
+  if (c.recentActivity) {
+    add(t("panel.details.recent-activity", "Recent activity"), t("panel.details.attached", "Attached"));
+  }
+  if (c.earlierScreens > 0) {
+    add(t("panel.details.earlier-screens", "Earlier screens"), String(c.earlierScreens));
+  }
+  if (c.afterAsking) {
+    add(t("panel.details.after-asking", "After asking"), t("panel.details.attached", "Attached"));
+  }
+  if (c.previousTail) {
+    add(t("panel.details.previous-tail", "Previous tail"), t("panel.details.attached", "Attached"));
+  }
 
-  group("Reader");
+  group(t("panel.details.reader", "Reader"));
   const reader = c.reader ?? null;
   if (reader) {
-    add("Tool", reader.tool);
-    if (reader.locator) add("Locator", reader.locator);
-    if (reader.position.length > 0) add("Position", pairsText(reader.position));
-    if (reader.attention.length > 0) add("Attention", pairsText(reader.attention));
-    add("Freshness", reader.freshness);
+    add(t("panel.details.tool", "Tool"), reader.tool);
+    if (reader.locator) add(t("panel.details.locator", "Locator"), reader.locator);
+    if (reader.position.length > 0) {
+      add(t("panel.details.position", "Position"), pairsText(reader.position));
+    }
+    if (reader.attention.length > 0) {
+      add(t("panel.details.attention", "Attention"), pairsText(reader.attention));
+    }
+    add(t("panel.details.freshness", "Freshness"), freshnessLabel(reader.freshness));
     add(
-      "Body",
-      `${reader.bodyChars.toLocaleString()} / ${reader.totalChars.toLocaleString()} characters${reader.truncated ? " (truncated)" : ""}`,
+      t("panel.details.body", "Body"),
+      tf(
+        t("panel.details.body-value", "{body} / {total} characters{truncated}"),
+        {
+          body: reader.bodyChars.toLocaleString(I18N_LOCALE),
+          total: reader.totalChars.toLocaleString(I18N_LOCALE),
+          truncated: reader.truncated ? t("panel.details.truncated", " (truncated)") : "",
+        },
+      ),
     );
   } else {
-    add("Body", state?.reading === true ? "Reading…" : "Not read");
+    add(
+      t("panel.details.body", "Body"),
+      state?.reading === true ? t("panel.details.reading", "Reading…") : t("panel.details.not-read", "Not read"),
+    );
   }
 
-  group("Recorder");
+  group(t("panel.details.recorder", "Recorder"));
   const recorder = c.recorder ?? { events: 0, focus: 0, clicks: 0, scrolls: 0, seconds: 0, spans: 0 };
   const breakdown = [
-    recorder.focus > 0 ? `focus ${recorder.focus}` : "",
-    recorder.clicks > 0 ? `click ${recorder.clicks}` : "",
-    recorder.scrolls > 0 ? `scroll ${recorder.scrolls}` : "",
+    recorder.focus > 0 ? tf(t("panel.details.focus", "focus {count}"), { count: recorder.focus }) : "",
+    recorder.clicks > 0 ? tf(t("panel.details.click", "click {count}"), { count: recorder.clicks }) : "",
+    recorder.scrolls > 0 ? tf(t("panel.details.scroll", "scroll {count}"), { count: recorder.scrolls }) : "",
   ].filter(Boolean);
-  add("Events", breakdown.length > 0 ? `${recorder.events} (${breakdown.join(" · ")})` : String(recorder.events));
-  add("Span", `${recorder.seconds} s`);
-  add("Text ring", `${recorder.spans.toLocaleString()} ${recorder.spans === 1 ? "entry" : "entries"}`);
+  add(
+    t("panel.details.events", "Events"),
+    breakdown.length > 0 ? `${recorder.events} (${breakdown.join(" · ")})` : String(recorder.events),
+  );
+  add(t("panel.details.span", "Span"), tf(t("panel.details.span-seconds", "{seconds} s"), { seconds: recorder.seconds }));
+  add(
+    t("panel.details.text-ring", "Text ring"),
+    tn(
+      "panel.details.entries",
+      recorder.spans,
+      `${recorder.spans.toLocaleString(I18N_LOCALE)} entry`,
+      `${recorder.spans.toLocaleString(I18N_LOCALE)} entries`,
+    ),
+  );
 
   // Counts only, never content: this is what the last real model call cost.
   if (state?.usage) {
-    group("Usage");
+    group(t("panel.details.usage", "Usage"));
     const usage = state.usage;
     if (usage.inputTokens != null && usage.outputTokens != null) {
-      add("Last call", `${usage.inputTokens.toLocaleString()} in · ${usage.outputTokens.toLocaleString()} out`);
+      add(
+        t("panel.details.last-call", "Last call"),
+        tf(t("panel.details.in-out", "{input} in · {output} out"), {
+          input: usage.inputTokens.toLocaleString(I18N_LOCALE),
+          output: usage.outputTokens.toLocaleString(I18N_LOCALE),
+        }),
+      );
     }
     add(
-      "This hour",
-      `${usage.hourCalls.toLocaleString()} ${usage.hourCalls === 1 ? "call" : "calls"} · ${usage.hourTokens.toLocaleString()} tokens`,
+      t("panel.details.this-hour", "This hour"),
+      tf(
+        tn(
+          "panel.details.hour",
+          usage.hourCalls,
+          `${usage.hourCalls.toLocaleString(I18N_LOCALE)} call · ${usage.hourTokens.toLocaleString(I18N_LOCALE)} tokens`,
+          `${usage.hourCalls.toLocaleString(I18N_LOCALE)} calls · ${usage.hourTokens.toLocaleString(I18N_LOCALE)} tokens`,
+        ),
+        { tokens: usage.hourTokens.toLocaleString(I18N_LOCALE) },
+      ),
     );
   }
   contextList.replaceChildren(...rows);
@@ -320,13 +427,21 @@ function setDetails(/** @type {boolean} */ open) {
 function renderSuggestions(/** @type {ContextSummary} */ c) {
   /** @type {string[]} */
   const candidates = [];
-  if (c.selectedChars) candidates.push("Explain the selection");
-  if (c.document) candidates.push("What's in this file?");
-  if (c.host) candidates.push("What's on this page?");
-  if (c.screenshot && state?.vision === true) candidates.push("Describe what you see");
+  if (c.selectedChars) {
+    candidates.push(t("panel.suggestion.selection", "Explain the selection"));
+  }
+  if (c.document) candidates.push(t("panel.suggestion.file", "What's in this file?"));
+  if (c.host) candidates.push(t("panel.suggestion.page", "What's on this page?"));
+  if (c.screenshot && state?.vision === true) {
+    candidates.push(t("panel.suggestion.describe", "Describe what you see"));
+  }
   if (candidates.length === 0) {
     const canSee = c.screenshot && state?.vision === true;
-    candidates.push(canSee ? "What can you see?" : "What can you help with?");
+    candidates.push(
+      canSee
+        ? t("panel.suggestion.can-see", "What can you see?")
+        : t("panel.suggestion.can-help", "What can you help with?"),
+    );
   }
 
   const seen = new Set();
@@ -368,19 +483,24 @@ function updateComposer() {
     input.focus();
   }
   input.placeholder = readOnly
-    ? "Read-only conversation"
+    ? t("panel.composer.read-only", "Read-only conversation")
     : (state?.turns?.length ?? 0) > 0 || state?.pending != null
-      ? "Ask a follow-up…"
+      ? t("panel.composer.follow-up", "Ask a follow-up…")
       : state?.context?.screenshot === true && state?.vision === true
-        ? "Ask about what's on your screen…"
-        : "Ask me anything…";
+        ? t("panel.composer.screen", "Ask about what's on your screen…")
+        : t("panel.composer.anything", "Ask me anything…");
   sendBtn.disabled = readOnly || (!busy && !text);
   sendBtn.classList.toggle("stop", busy);
   // `hidden` on SVGElement is not the HTMLElement IDL property; toggle the attribute instead.
   sendIcon.toggleAttribute("hidden", busy);
   stopIcon.toggleAttribute("hidden", !busy);
-  sendBtn.title = busy ? "Stop answering (Esc)" : "Send question (Enter)";
-  sendBtn.setAttribute("aria-label", busy ? "Stop answering" : "Send question");
+  sendBtn.title = busy
+    ? t("panel.composer.stop-title", "Stop answering (Esc)")
+    : t("panel.composer.send-title", "Send question (Enter)");
+  sendBtn.setAttribute(
+    "aria-label",
+    busy ? t("panel.composer.stop", "Stop answering") : t("panel.composer.send", "Send question"),
+  );
 
   const quiet = Boolean(
     state &&
@@ -409,9 +529,11 @@ function announce(/** @type {PanelState} */ s) {
   if (s.error && s.error !== lastError) {
     live.textContent = s.error;
   } else if (s.busy && !lastBusy) {
-    live.textContent = "Tweakie is looking at your screen.";
+    live.textContent = t("panel.live.looking", "Tweakie is looking at your screen.");
   } else if (!s.busy && lastBusy) {
-    live.textContent = justStopped ? "Answer stopped." : "Answer ready.";
+    live.textContent = justStopped
+      ? t("panel.live.stopped", "Answer stopped.")
+      : t("panel.live.ready", "Answer ready.");
     justStopped = false;
   }
   lastBusy = s.busy;
@@ -441,7 +563,10 @@ async function showHistory() {
   /** @type {HistoryItem[]} */
   const items = await invoke("history");
   if (items.length === 0) {
-    historyEl.replaceChildren(Object.assign(document.createElement("div"), { className: "muted", textContent: "No past conversations yet." }));
+    historyEl.replaceChildren(Object.assign(document.createElement("div"), {
+      className: "muted",
+      textContent: t("panel.history.empty", "No past conversations yet."),
+    }));
   } else {
     const rows = items.map((item) => {
       const row = document.createElement("button");
@@ -457,7 +582,10 @@ async function showHistory() {
       };
       return row;
     });
-    const clear = Object.assign(document.createElement("button"), { className: "link error", textContent: "Clear history" });
+    const clear = Object.assign(document.createElement("button"), {
+      className: "link error",
+      textContent: t("panel.history.clear", "Clear history"),
+    });
     clear.onclick = async () => {
       await invoke("clear_history");
       showHistory();
@@ -470,9 +598,14 @@ async function showHistory() {
 
 /** @param {HistoryItem} item */
 function subtitle(item) {
-  const count = item.turns === 1 ? "1 turn" : `${item.turns} turns`;
+  const count = tn(
+    "panel.history.turns",
+    item.turns,
+    `${item.turns} turn`,
+    `${item.turns} turns`,
+  );
   if (item.updatedAt === null) return count;
-  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  const rtf = new Intl.RelativeTimeFormat(I18N_LOCALE, { numeric: "auto" });
   const seconds = (item.updatedAt - Date.now()) / 1000;
   /** @type {[Intl.RelativeTimeFormatUnit, number][]} */
   const units = [["day", 86400], ["hour", 3600], ["minute", 60]];
@@ -577,6 +710,12 @@ document.addEventListener("keydown", (e) => {
   }
 });
 $("close-btn").onclick = close;
+// The shortcut label is platform-specific ("⌘N" on macOS, "Ctrl+N" elsewhere); the page is the
+// only place that knows which OS drew it.
+$("new-btn").title = t(
+  navigator.userAgent.includes("Mac OS") ? "panel.new-btn.title-mac" : "panel.new-btn.title-other",
+  navigator.userAgent.includes("Mac OS") ? "New conversation (⌘N)" : "New conversation (Ctrl+N)",
+);
 $("new-btn").onclick = newConversation;
 $("history-btn").onclick = () => {
   if (showingHistory) {

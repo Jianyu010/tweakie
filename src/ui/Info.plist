@@ -6,6 +6,13 @@
 <plist version="1.0">
 <dict>
     <key>LSUIElement</key><true/>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <!-- English strings live here; zh-Hans.lproj/InfoPlist.strings localizes them. -->
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
     <key>NSAppleEventsUsageDescription</key>
     <string>Tweakie reads the current page URL from your browser so your agent can open it directly.</string>
 </dict>

@@ -15,7 +15,8 @@ const { listen } = TAURI.event;
  * @typedef {{ apps: AllowedApp[], staleApps: string[] }} AllowedAppsState
  * @typedef {{ id: string, label: string, windows: number | null }} RunningApp
  * @typedef {{ id: string, label: string, windows: number | null, running: boolean }} AppAccessRow
- * @typedef {{ agent: string, agents: Choice[], provider: string | null,
+ * @typedef {{ language: string, activeLanguage: string, systemLanguage: string,
+ *   agent: string, agents: Choice[], provider: string | null,
  *   baseUrl: string | null, model: string | null, supportsImages: boolean,
  *   apiKeySaved: boolean, keyFromEnv: boolean, secretNote: string | null, hotkey: string, hotkeys: Choice[],
  *   hotkeyNote: string | null, recordActivity: boolean, rememberText: boolean,
@@ -65,6 +66,7 @@ const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
 const rememberText = /** @type {HTMLInputElement} */ ($("remember-text"));
 const activitySettle = /** @type {HTMLInputElement} */ ($("a-span-settle"));
 const appFilter = /** @type {HTMLInputElement} */ ($("app-filter"));
+const languageSelect = /** @type {HTMLSelectElement} */ ($("language"));
 /** @type {AllowedApp[]} */
 let allowedApps = [];
 /** @type {string[]} */
@@ -136,7 +138,10 @@ function flagPage(page, show) {
   if (flag) flag.hidden = !show;
   // The dot is decorative; carry the same state in the rail item's accessible name.
   const name = nav.title || page;
-  nav.setAttribute("aria-label", show ? `${name}, needs attention` : name);
+  nav.setAttribute(
+    "aria-label",
+    show ? tf(t("settings.nav.attention", "{name}, needs attention"), { name }) : name,
+  );
 }
 
 /* ---- Status --------------------------------------------------------------- */
@@ -158,6 +163,20 @@ function isApiAgent(agent) {
   return agent === "anthropic-api" || agent === "openai-compatible" || agent === "claude-code-api-key";
 }
 
+/* ---- General -------------------------------------------------------------- */
+
+/** What a saved choice resolves to while this process runs. @param {SettingsState} s @param {string} choice */
+function effectiveLanguage(s, choice) {
+  return choice === "system" ? s.systemLanguage : choice;
+}
+
+/** @param {SettingsState} s */
+function renderLanguage(s) {
+  languageSelect.value = s.language;
+  // Restarting is only offered when the saved choice would actually change the interface.
+  $("relaunch-row").hidden = effectiveLanguage(s, s.language) === s.activeLanguage;
+}
+
 /* ---- Model ---------------------------------------------------------------- */
 
 /** @param {SettingsState} s */
@@ -171,16 +190,27 @@ function fillModelFields(s) {
   $("supports-images-row").hidden = claudeCode;
 
   baseUrl.placeholder = openai ? "https://api.example.com/v1" : "https://api.anthropic.com";
-  modelInput.placeholder = openai ? "e.g. deepseek-chat" : claudeCode ? "Claude Code's default" : "claude-opus-5-5";
-  $("base-url-hint").textContent = openai
-    ? "The API root, usually ending in /v1. Blank uses https://api.openai.com/v1. Use https:// unless the endpoint is on this machine."
+  modelInput.placeholder = openai
+    ? t("settings.model.placeholder.model-openai", "e.g. deepseek-chat")
     : claudeCode
-      ? "Claude Code's ANTHROPIC_BASE_URL. Blank uses https://api.anthropic.com."
-      : "Blank uses https://api.anthropic.com. Use https:// unless the endpoint is on this machine.";
-  apiKey.placeholder = openai ? "API key (optional for local endpoints)" : claudeCode ? "API key or auth token" : "Anthropic API key";
+      ? t("settings.model.placeholder.model-claude-default", "Claude Code's default")
+      : "claude-opus-5-5";
+  $("base-url-hint").textContent = openai
+    ? t("settings.model.hint.base-openai", "The API root, usually ending in /v1. Blank uses https://api.openai.com/v1. Use https:// unless the endpoint is on this machine.")
+    : claudeCode
+      ? t("settings.model.hint.base-claude-code", "Claude Code's ANTHROPIC_BASE_URL. Blank uses https://api.anthropic.com.")
+      : t("settings.model.hint.base-anthropic", "Blank uses https://api.anthropic.com. Use https:// unless the endpoint is on this machine.");
+  apiKey.placeholder = openai
+    ? t("settings.model.placeholder.key-optional", "API key (optional for local endpoints)")
+    : claudeCode
+      ? t("settings.model.placeholder.key-auth-token", "API key or auth token")
+      : t("settings.model.placeholder.key-anthropic", "Anthropic API key");
   $("api-key-hint").textContent = claudeCode
-    ? "Kept in the OS credential store, passed only to the Claude Code CLI that Tweakie starts."
-    : `Kept in the OS credential store. ${openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} is used only when no key is saved here.`;
+    ? t("settings.model.hint.key-claude-code", "Kept in the OS credential store, passed only to the Claude Code CLI that Tweakie starts.")
+    : tf(
+        t("settings.model.hint.key-env", "Kept in the OS credential store. {name} is used only when no key is saved here."),
+        { name: openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY" },
+      );
 }
 
 /** @param {SettingsState} s */
@@ -189,42 +219,74 @@ function renderSecretStatus(s) {
     showStatus(
       "api-status",
       s.agent === "claude-code-api-key"
-        ? `Secure storage unavailable (${s.secretNote}), so no key can be saved.`
-        : `Secure storage unavailable (${s.secretNote}). Set ${s.agent === "openai-compatible" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"} before launching instead.`,
+        ? tf(t("settings.model.status.secret-unavailable", "Secure storage unavailable ({note}), so no key can be saved."), { note: s.secretNote })
+        : tf(
+            t(
+              "settings.model.status.secret-unavailable-env",
+              "Secure storage unavailable ({note}). Set {name} before launching instead.",
+            ),
+            { note: s.secretNote, name: s.agent === "openai-compatible" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY" },
+          ),
       "warn",
     );
   } else if (s.apiKeySaved) {
-    showStatus("api-status", "A key is saved in secure storage. The field stays empty for safety.", "ok");
+    showStatus(
+      "api-status",
+      t("settings.model.status.key-saved", "A key is saved in secure storage. The field stays empty for safety."),
+      "ok",
+    );
   } else if (s.keyFromEnv) {
     const name = s.agent === "openai-compatible" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN";
-    showStatus("api-status", `Using ${name} from the environment. Save a key here to stop depending on the shell.`, "muted");
+    showStatus(
+      "api-status",
+      tf(
+        t("settings.model.status.from-env", "Using {name} from the environment. Save a key here to stop depending on the shell."),
+        { name },
+      ),
+      "muted",
+    );
   } else if (s.agent === "openai-compatible") {
-    showStatus("api-status", "No key saved (fine for a local endpoint).", "muted");
+    showStatus(
+      "api-status",
+      t("settings.model.status.no-key-local", "No key saved (fine for a local endpoint)."),
+      "muted",
+    );
   } else {
-    showStatus("api-status", "No key saved yet.", "warn");
+    showStatus("api-status", t("settings.model.status.no-key", "No key saved yet."), "warn");
   }
 }
 
 /** @param {SettingsState} s */
 function providerNote(s) {
-  if (s.provider) return `Ready: ${s.provider}`;
-  if (s.agent === "claude-code") return "Claude Code is not available.";
+  if (s.provider) {
+    return tf(t("settings.model.status.ready", "Ready: {provider}"), { provider: s.provider });
+  }
+  if (s.agent === "claude-code") {
+    return t("settings.model.status.claude-unavailable", "Claude Code is not available.");
+  }
   if (s.agent === "claude-code-api-key") {
     return s.apiKeySaved
-      ? "Claude Code CLI not found. Install it from claude.com/claude-code."
-      : "Enter the API key, then click Save key.";
+      ? t("settings.model.status.cli-missing", "Claude Code CLI not found. Install it from claude.com/claude-code.")
+      : t("settings.model.status.enter-key", "Enter the API key, then click Save key.");
   }
   if (s.agent === "anthropic-api" && !s.apiKeySaved && !s.keyFromEnv) {
-    return "Anthropic API needs an API key. Enter it below and click Save key.";
+    return t(
+      "settings.model.status.anthropic-needs-key",
+      "Anthropic API needs an API key. Enter it below and click Save key.",
+    );
   }
-  if (!s.baseUrl) return "Enter the base URL and click Save model.";
-  if (!s.model) return "Enter the model id and click Save model.";
-  return "Not connected yet. Check the base URL and model, then click Save model.";
+  if (!s.baseUrl) return t("settings.model.status.enter-base", "Enter the base URL and click Save model.");
+  if (!s.model) return t("settings.model.status.enter-model", "Enter the model id and click Save model.");
+  return t(
+    "settings.model.status.not-connected",
+    "Not connected yet. Check the base URL and model, then click Save model.",
+  );
 }
 
 async function refresh() {
   /** @type {SettingsState} */
   const s = await invoke("settings_state");
+  renderLanguage(s);
   fill(agentSelect, s.agents, s.agent);
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
@@ -268,7 +330,12 @@ async function refresh() {
 
   const note = $("hotkey-note");
   note.hidden = !s.hotkeyNote;
-  note.textContent = s.hotkeyNote ? `${s.hotkeyNote}. Use the tray menu, or pick a different shortcut.` : "";
+  note.textContent = s.hotkeyNote
+    ? tf(
+        t("settings.shortcut.note", "{note}. Use the tray menu, or pick a different shortcut."),
+        { note: s.hotkeyNote },
+      )
+    : "";
   flagPage("shortcut", !!s.hotkeyNote);
 
   renderPermissions(s);
@@ -287,7 +354,7 @@ async function refresh() {
   const mtimeNote = $("rules-mtime");
   mtimeNote.hidden = !s.rulesChangedOnDisk;
   mtimeNote.textContent = s.rulesChangedOnDisk
-    ? "rules.toml changed on disk. Reload to apply the hand edit; saves are refused until you do."
+    ? t("settings.rules.changed", "rules.toml changed on disk. Reload to apply the hand edit; saves are refused until you do.")
     : "";
   flagPage("advanced", s.rulesChangedOnDisk || !!s.rulesNote);
   if (currentPage === "usage") loadUsage();
@@ -308,13 +375,13 @@ function renderAccessPill(s) {
   const missing = total - granted;
   if (total === 0) {
     pill.className = "pill";
-    pill.textContent = "No permissions reported";
+    pill.textContent = t("settings.access.pill.none", "No permissions reported");
   } else if (missing === 0) {
     pill.className = "pill ok";
-    pill.textContent = "All granted";
+    pill.textContent = t("settings.access.pill.all", "All granted");
   } else {
     pill.className = "pill warn";
-    pill.textContent = `${granted} of ${total} granted`;
+    pill.textContent = tf(t("settings.access.pill.some", "{granted} of {total} granted"), { granted, total });
   }
   flagPage("access", missing > 0 || s.rulesChangedOnDisk || !!s.rulesNote);
 }
@@ -325,7 +392,10 @@ function renderPermissions(s) {
   if (s.permissions.length === 0) {
     list.replaceChildren(Object.assign(document.createElement("div"), {
       className: "row status",
-      textContent: `The ${s.platform} driver doesn't report permissions yet.`,
+      textContent: tf(
+        t("settings.access.driver-no-permissions", "The {platform} driver doesn't report permissions yet."),
+        { platform: s.platform },
+      ),
     }));
     return;
   }
@@ -339,7 +409,10 @@ function renderPermissions(s) {
     });
     row.append(icon, Object.assign(document.createElement("span"), { className: "row-text", textContent: p.label }));
     if (p.granted !== true) {
-      const grant = Object.assign(document.createElement("button"), { textContent: "Grant…", className: "btn" });
+      const grant = Object.assign(document.createElement("button"), {
+        textContent: t("settings.access.grant", "Grant…"),
+        className: "btn",
+      });
       grant.onclick = () => invoke("request_permission", { id: p.id }).catch(alert);
       row.append(grant);
     }
@@ -369,9 +442,14 @@ function appAccessRows() {
 
 /** @param {AppAccessRow} app */
 function appStatus(app) {
-  return app.running
-    ? app.windows == null ? "" : `${app.windows} window${app.windows === 1 ? "" : "s"}`
-    : runningAppsKnown ? "Not running" : "Running status unavailable";
+  if (!app.running) {
+    return runningAppsKnown
+      ? t("settings.access.app.not-running", "Not running")
+      : t("settings.access.app.status-unknown", "Running status unavailable");
+  }
+  return app.windows == null
+    ? ""
+    : tn("settings.access.app.window", app.windows, `${app.windows} window`, `${app.windows} windows`);
 }
 
 function renderAllowedApps() {
@@ -392,14 +470,17 @@ function renderAllowedApps() {
   const count = $("app-count");
   /** @type {HTMLButtonElement} */ ($("app-refresh")).disabled = savingAllowedApps;
   count.textContent = filtering
-    ? `${rows.length} of ${all.length}`
-    : all.length === 1 ? "1 app" : `${all.length} apps`;
+    ? tf(t("settings.access.app.count-filtered", "{shown} of {total}"), { shown: rows.length, total: all.length })
+    : tn("settings.access.app.count", all.length, "1 app", `${all.length} apps`);
   if (rows.length === 0) {
     list.replaceChildren(Object.assign(document.createElement("div"), {
       className: "row status",
       textContent: all.length === 0
-        ? "No running apps to show. Open an app, then click Refresh."
-        : `No app matches “${appFilter.value.trim()}”.`,
+        ? t("settings.access.app.empty", "No running apps to show. Open an app, then click Refresh.")
+        : tf(
+            t("settings.access.app.no-match", "No app matches “{query}”."),
+            { query: appFilter.value.trim() },
+          ),
     }));
     return;
   }
@@ -421,14 +502,20 @@ function renderAllowedApps() {
     if (stale.has(appKey(app.id))) {
       text.append(Object.assign(document.createElement("span"), {
         className: "status warn",
-        textContent: "This path no longer exists. Turn access off, then enable the app's new path if it reappears.",
+        textContent: t(
+          "settings.access.app.stale",
+          "This path no longer exists. Turn access off, then enable the app's new path if it reappears.",
+        ),
       }));
     }
     const toggle = document.createElement("input");
     toggle.type = "checkbox";
     toggle.className = "switch";
     toggle.setAttribute("role", "switch");
-    toggle.setAttribute("aria-label", `Allow Tweakie to look at ${app.label}`);
+    toggle.setAttribute(
+      "aria-label",
+      tf(t("settings.access.app.toggle-label", "Allow Tweakie to look at {app}"), { app: app.label }),
+    );
     toggle.checked = allowed.has(appKey(app.id));
     toggle.disabled = savingAllowedApps;
     toggle.onchange = () => saveAppAccess(app, toggle.checked);
@@ -440,7 +527,7 @@ function renderAllowedApps() {
 async function loadRunningApps() {
   const note = $("allowed-app-note");
   note.className = "status";
-  note.textContent = "Loading running apps…";
+  note.textContent = t("settings.access.loading", "Loading running apps…");
   try {
     runningApps = await invoke("running_apps");
     runningAppsKnown = true;
@@ -449,7 +536,10 @@ async function loadRunningApps() {
     runningApps = [];
     runningAppsKnown = false;
     note.className = "status warn";
-    note.textContent = `Could not list running apps: ${e}. Saved permissions are unchanged.`;
+    note.textContent = tf(
+      t("settings.access.load-failed", "Could not list running apps: {error}. Saved permissions are unchanged."),
+      { error: String(e) },
+    );
   }
   renderAllowedApps();
 }
@@ -566,10 +656,13 @@ function renderActivityMemory(s) {
   // A refresh from another control must not overwrite a value typed here but not yet saved.
   if (!activityDirty) activitySettle.value = String(s.proactive.textSpanSettleSecs);
   const minutes = Math.round(s.eventRetentionSecs / 60);
-  $("activity-retention").textContent =
-    `Screens, window switches and clicks are kept for about ${minutes} minutes — 30, ` +
-    `or one and a half look intervals when you look less often. Page text stays until it is ` +
-    `replaced by newer pages or the memory clears.`;
+  $("activity-retention").textContent = tf(
+    t(
+      "settings.activity.retention",
+      "Screens, window switches and clicks are kept for about {minutes} minutes — 30, or one and a half look intervals when you look less often. Page text stays until it is replaced by newer pages or the memory clears.",
+    ),
+    { minutes },
+  );
 }
 
 /**
@@ -583,11 +676,31 @@ function renderActivityMemory(s) {
 function renderProactiveCost(preview, violations = []) {
   const bubbles = fieldNumber("p-bubbles");
   const looks = preview.looksPerHour;
-  $("proactive-cost").textContent =
-    `≈ ${formatTokens(preview.estimatedTokensPerHour)} tokens/hour ` +
-    `(${looks} look${looks === 1 ? "" : "s"} × ${formatTokens(preview.tokensPerCall)})` +
-    ` · capped at ${formatTokens(preview.cappedTokensPerHour)}/hour` +
-    ` · up to ${bubbles} bubble${bubbles === 1 ? "" : "s"}/day`;
+  const lookText = tn(
+    "settings.proactive.cost.looks",
+    looks,
+    "1 look",
+    `${looks} looks`,
+  );
+  const bubbleText = tn(
+    "settings.proactive.cost.bubbles",
+    bubbles,
+    "1 bubble",
+    `${bubbles} bubbles`,
+  );
+  $("proactive-cost").textContent = tf(
+    t(
+      "settings.proactive.cost",
+      "≈ {tokens} tokens/hour ({looks} × {per}) · capped at {cap}/hour · up to {bubbles}/day",
+    ),
+    {
+      tokens: formatTokens(preview.estimatedTokensPerHour),
+      looks: lookText,
+      per: formatTokens(preview.tokensPerCall),
+      cap: formatTokens(preview.cappedTokensPerHour),
+      bubbles: bubbleText,
+    },
+  );
   renderViolations(violations);
 }
 
@@ -716,20 +829,42 @@ function errorText(e) {
 
 /* ---- Usage ---------------------------------------------------------------- */
 
+/** `[catalog key, English]`, so an unknown trigger still shows its raw name. */
 const USAGE_TRIGGERS = {
-  hotkey: "ask",
-  dwell: "dwell",
-  baseline: "scheduled",
-  "switch-burst": "switch burst",
-  "content-changed": "content changed",
-  "idle-return": "back from idle",
+  hotkey: ["usage.trigger.ask", "ask"],
+  dwell: ["usage.trigger.dwell", "dwell"],
+  baseline: ["usage.trigger.scheduled", "scheduled"],
+  "switch-burst": ["usage.trigger.switch-burst", "switch burst"],
+  "content-changed": ["usage.trigger.content-changed", "content changed"],
+  "idle-return": ["usage.trigger.idle-return", "back from idle"],
 };
 const USAGE_OUTCOMES = {
-  spoke: "spoke",
-  silent: "silent",
-  error: "error",
-  "over-budget": "over budget",
+  spoke: ["usage.outcome.spoke", "spoke"],
+  silent: ["usage.outcome.silent", "silent"],
+  error: ["usage.outcome.error", "error"],
+  "over-budget": ["usage.outcome.over-budget", "over budget"],
 };
+const ACTIVATION_TRIGGERS = {
+  "mouse-move": ["activation.when.mouse-move", "Mouse move"],
+  "window-move": ["activation.when.window-move", "Window move"],
+  "typing-start": ["activation.when.typing-start", "Typing start"],
+  "selection-stable": ["activation.when.selection-stable", "Selection stable"],
+  "video-pause-or-seek": ["activation.when.video-pause-or-seek", "Video pause or seek"],
+  "error-dialog": ["activation.when.error-dialog", "Error dialog"],
+  hotkey: ["activation.when.hotkey", "Hotkey"],
+  explicit: ["activation.when.explicit", "Explicit"],
+};
+const ACTIVATION_RESPONSES = {
+  "mechanical-only": ["activation.response.mechanical-only", "Mechanical only"],
+  "session-or-animation": ["activation.response.session-or-animation", "Session or animation"],
+  "strong-trigger": ["activation.response.strong-trigger", "Strong trigger"],
+};
+
+/** @param {Record<string, [string, string]>} map @param {string} value */
+function mappedLabel(map, value) {
+  const pair = map[value];
+  return pair ? t(pair[0], pair[1]) : titleCase(value);
+}
 
 /** @param {number} n */
 function formatTokens(n) {
@@ -757,34 +892,57 @@ function startOfWeek() {
  * One mode's line for a period. Counts only, so it can say how much but never what.
  * @param {UsageTotals} t @param {"dialogue" | "proactive"} kind
  */
-function usageSide(t, kind) {
+function usageSide(totals, kind) {
   // An over-budget attempt counts as no call but must still be visible: it is the gate saying
   // why nothing was spent (F8).
-  if (t.calls === 0 && t.overBudget === 0) return "No calls.";
+  if (totals.calls === 0 && totals.overBudget === 0) {
+    return t("settings.usage.no-calls", "No calls.");
+  }
   const parts = [];
-  if (t.calls > 0) {
-    parts.push(`${t.calls} ${t.calls === 1 ? "call" : "calls"}`);
-    parts.push(`${formatTokens(t.inputTokens + t.outputTokens)} tokens`);
+  if (totals.calls > 0) {
+    parts.push(
+      tn("settings.usage.calls", totals.calls, `${totals.calls} call`, `${totals.calls} calls`),
+    );
+    parts.push(
+      tf(
+        t("settings.usage.tokens", "{tokens} tokens"),
+        { tokens: formatTokens(totals.inputTokens + totals.outputTokens) },
+      ),
+    );
   }
   if (kind === "proactive") {
-    parts.push(t.spoke === 1 ? "1 bubble" : `${t.spoke} bubbles`);
+    parts.push(
+      tn("settings.usage.bubbles", totals.spoke, `${totals.spoke} bubble`, `${totals.spoke} bubbles`),
+    );
   }
-  if (t.silent) parts.push(`${t.silent} silent`);
-  if (t.images) parts.push(t.images === 1 ? "1 image" : `${t.images} images`);
-  if (t.errors) parts.push(`${t.errors} failed`);
-  if (t.overBudget) parts.push(`${t.overBudget} over budget`);
-  const cost = usageCost(t);
-  if (cost != null) parts.push(`≈ $${cost.toFixed(2)}`);
+  if (totals.silent) {
+    parts.push(tf(t("settings.usage.silent", "{count} silent"), { count: totals.silent }));
+  }
+  if (totals.images) {
+    parts.push(
+      tn("settings.usage.images", totals.images, `${totals.images} image`, `${totals.images} images`),
+    );
+  }
+  if (totals.errors) {
+    parts.push(tf(t("settings.usage.failed", "{count} failed"), { count: totals.errors }));
+  }
+  if (totals.overBudget) {
+    parts.push(tf(t("settings.usage.over-budget", "{count} over budget"), { count: totals.overBudget }));
+  }
+  const cost = usageCost(totals);
+  if (cost != null) {
+    parts.push(tf(t("settings.usage.cost", "≈ ${cost}"), { cost: cost.toFixed(2) }));
+  }
   return parts.join(" · ");
 }
 
-/** @param {UsageTotals} t */
-function usageCost(t) {
+/** @param {UsageTotals} totals */
+function usageCost(totals) {
   if (!usageRules.showCost) return null;
   const input = usageRules.pricePerMInput;
   const output = usageRules.pricePerMOutput;
   if (input == null && output == null) return null;
-  const cost = (t.inputTokens / 1e6) * (input ?? 0) + (t.outputTokens / 1e6) * (output ?? 0);
+  const cost = (totals.inputTokens / 1e6) * (input ?? 0) + (totals.outputTokens / 1e6) * (output ?? 0);
   return cost > 0 ? cost : null;
 }
 
@@ -836,26 +994,39 @@ function usageRow(title, text) {
 /** @param {string} id @param {UsageSides} sides */
 function renderUsageList(id, sides) {
   $(id).replaceChildren(
-    usageRow("Ask", usageSide(sides.dialogue, "dialogue")),
-    usageRow("Proactive", usageSide(sides.proactive, "proactive")),
+    usageRow(t("settings.usage.side.ask", "Ask"), usageSide(sides.dialogue, "dialogue")),
+    usageRow(t("settings.usage.side.proactive", "Proactive"), usageSide(sides.proactive, "proactive")),
   );
 }
 
 /** @param {UsageCall} call */
 function usageRecentRow(call) {
-  const when = new Date(call.at * 1000).toLocaleTimeString([], {
+  const when = new Date(call.at * 1000).toLocaleTimeString(I18N_LOCALE, {
     hour: "2-digit",
     minute: "2-digit",
   });
   const title = [
     when,
-    call.mode === "proactive" ? "Proactive" : "Ask",
-    USAGE_TRIGGERS[call.trigger] ?? call.trigger,
-    `→ ${USAGE_OUTCOMES[call.outcome] ?? call.outcome}`,
+    call.mode === "proactive"
+      ? t("settings.usage.side.proactive", "Proactive")
+      : t("settings.usage.side.ask", "Ask"),
+    mappedLabel(USAGE_TRIGGERS, call.trigger),
+    tf(t("settings.usage.arrow", "→ {outcome}"), { outcome: mappedLabel(USAGE_OUTCOMES, call.outcome) }),
   ].join(" · ");
-  const detail = [`${formatTokens(call.inputTokens)} in / ${formatTokens(call.outputTokens)} out`];
-  if (call.images) detail.push(call.images === 1 ? "1 image" : `${call.images} images`);
-  detail.push(`${(call.latencyMs / 1000).toFixed(1)} s`);
+  const detail = [
+    tf(t("settings.usage.in-out", "{input} in / {output} out"), {
+      input: formatTokens(call.inputTokens),
+      output: formatTokens(call.outputTokens),
+    }),
+  ];
+  if (call.images) {
+    detail.push(
+      tn("settings.usage.images", call.images, `${call.images} image`, `${call.images} images`),
+    );
+  }
+  detail.push(
+    tf(t("settings.usage.latency", "{seconds} s"), { seconds: (call.latencyMs / 1000).toFixed(1) }),
+  );
   return usageRow(title, detail.join(" · "));
 }
 
@@ -865,14 +1036,17 @@ function renderUsage(view) {
   renderUsageList("usage-week", view.week);
   const hour = $("usage-hour");
   hour.className = "pill";
-  hour.textContent =
-    view.hourCalls === 0 ? "This hour: no calls" : `This hour: ${formatTokens(view.hourTokens)} tokens`;
+  hour.textContent = view.hourCalls === 0
+    ? t("settings.usage.hour.none", "This hour: no calls")
+    : tf(t("settings.usage.hour.tokens", "This hour: {tokens} tokens"), {
+        tokens: formatTokens(view.hourTokens),
+      });
 
   const recent = $("usage-recent");
   if (view.recent.length === 0) {
     recent.replaceChildren(Object.assign(document.createElement("div"), {
       className: "row status",
-      textContent: "No calls this run.",
+      textContent: t("settings.usage.none-run", "No calls this run."),
     }));
   } else {
     recent.replaceChildren(...view.recent.slice(0, 50).map(usageRecentRow));
@@ -888,18 +1062,30 @@ function renderUsage(view) {
     if (!view.persisted) {
       // Off is the user's choice, not a broken store (F7).
       notes.push(
-        "Persistence is off for hourly totals, so the hourly budget restarts with Tweakie.",
+        t(
+          "settings.usage.persistence.off",
+          "Persistence is off for hourly totals, so the hourly budget restarts with Tweakie.",
+        ),
       );
     }
   } else if (view.persisted) {
     notes.push(
-      "This run still saves hourly totals; the saved setting stops saving them from the next launch.",
+      t(
+        "settings.usage.persistence.pending-off",
+        "This run still saves hourly totals; the saved setting stops saving them from the next launch.",
+      ),
     );
   } else {
     notes.push(
       warn
-        ? "Hourly totals could not be saved, so the hourly budget restarts with Tweakie."
-        : "This run keeps hourly totals in memory; the saved setting starts saving them from the next launch.",
+        ? t(
+            "settings.usage.persistence.unsaved",
+            "Hourly totals could not be saved, so the hourly budget restarts with Tweakie.",
+          )
+        : t(
+            "settings.usage.persistence.pending-on",
+            "This run keeps hourly totals in memory; the saved setting starts saving them from the next launch.",
+          ),
     );
   }
   notes.push(...view.issues);
@@ -920,7 +1106,9 @@ async function loadUsage() {
     status.textContent = "";
   } catch (e) {
     status.className = "status warn";
-    status.textContent = `Could not read usage: ${e}`;
+    status.textContent = tf(t("settings.usage.load-failed", "Could not read usage: {error}"), {
+      error: String(e),
+    });
   }
 }
 
@@ -965,7 +1153,19 @@ function advancedRow(field) {
     title,
     Object.assign(document.createElement("span"), {
       className: "row-desc",
-      textContent: `Default ${field.default} ${field.unit} · range ${field.min}–${field.max} · takes effect: ${field.applies}`,
+      textContent: tf(
+        t(
+          "settings.advanced.field-note",
+          "Default {default} {unit} · range {min}–{max} · takes effect: {applies}",
+        ),
+        {
+          default: field.default,
+          unit: field.unit,
+          min: field.min,
+          max: field.max,
+          applies: field.applies,
+        },
+      ),
     }),
   );
   const control = document.createElement("span");
@@ -981,7 +1181,7 @@ function advancedRow(field) {
   const unit = Object.assign(document.createElement("span"), { className: "hint", textContent: field.unit });
   const reset = Object.assign(document.createElement("button"), {
     className: "btn ghost row-reset",
-    textContent: "Reset",
+    textContent: t("settings.advanced.row-reset", "Reset"),
     type: "button",
   });
   reset.hidden = true;
@@ -1020,7 +1220,7 @@ function renderActivation(rows) {
   if (rows.length === 0) {
     list.replaceChildren(Object.assign(document.createElement("div"), {
       className: "row status",
-      textContent: "No activation rows in the file.",
+      textContent: t("settings.advanced.no-activation", "No activation rows in the file."),
     }));
     return;
   }
@@ -1032,18 +1232,23 @@ function renderActivation(rows) {
     text.append(
       Object.assign(document.createElement("span"), {
         className: "row-title",
-        textContent: titleCase(row.when),
+        textContent: mappedLabel(ACTIVATION_TRIGGERS, row.when),
       }),
       Object.assign(document.createElement("span"), {
         className: "row-desc",
-        textContent: `${titleCase(row.response)} · ${row.id}`,
+        textContent: `${mappedLabel(ACTIVATION_RESPONSES, row.response)} · ${row.id}`,
       }),
     );
     const toggle = document.createElement("input");
     toggle.type = "checkbox";
     toggle.className = "switch";
     toggle.setAttribute("role", "switch");
-    toggle.setAttribute("aria-label", `Enable ${titleCase(row.when)}`);
+    toggle.setAttribute(
+      "aria-label",
+      tf(t("settings.advanced.enable", "Enable {when}"), {
+        when: mappedLabel(ACTIVATION_TRIGGERS, row.when),
+      }),
+    );
     toggle.checked = row.enabled;
     toggle.dataset.activationId = row.id;
     toggle.addEventListener("change", () => {
@@ -1093,7 +1298,13 @@ async function loadAdvanced(force = false) {
     advancedDirty = false;
     renderAdvanced(state);
   } catch (e) {
-    showStatus("adv-rules-status", `Could not read advanced settings: ${e}`, "error");
+    showStatus(
+      "adv-rules-status",
+      tf(t("settings.advanced.read-failed", "Could not read advanced settings: {error}"), {
+        error: String(e),
+      }),
+      "error",
+    );
   }
 }
 
@@ -1120,7 +1331,17 @@ function advancedProblems() {
     if (!Number.isInteger(value) || value < field.min || value > field.max) {
       problems.push({
         key: field.rulesKey,
-        message: `must be a whole number in ${field.min}..=${field.max} (got ${input?.value || "nothing"})`,
+        message: tf(
+          t(
+            "settings.advanced.range",
+            "must be a whole number in {min}..={max} (got {value})",
+          ),
+          {
+            min: field.min,
+            max: field.max,
+            value: input?.value || t("settings.advanced.nothing", "nothing"),
+          },
+        ),
       });
     }
   }
@@ -1170,11 +1391,42 @@ function resetAdvancedGroup(fields) {
 }
 
 async function checkClaudeCode() {
-  $("cc-status").textContent = "Checking…";
+  $("cc-status").textContent = t("settings.model.checking", "Checking…");
   $("cc-status").textContent = await invoke("claude_code_status");
 }
 
 /* ---- Wiring --------------------------------------------------------------- */
+
+languageSelect.onchange = async () => {
+  try {
+    await invoke("set_language", { language: languageSelect.value });
+    await refresh();
+    const needsRelaunch = !$("relaunch-row").hidden;
+    showStatus(
+      "general-status",
+      needsRelaunch
+        ? t("settings.general.saved-needs-relaunch", "Language saved. Relaunch Tweakie to apply it.")
+        : t("settings.general.saved", "Language saved."),
+      "ok",
+    );
+  } catch (e) {
+    showStatus("general-status", String(e), "error");
+    refresh();
+  }
+};
+
+$("relaunch-btn").onclick = () => {
+  $("relaunch-btn").disabled = true;
+  showStatus(
+    "general-status",
+    t("settings.general.relaunching", "Restarting Tweakie…"),
+    "muted",
+  );
+  // The process exits before the command can resolve; the catch is only for a failed spawn.
+  invoke("relaunch").catch(() => {
+    $("relaunch-btn").disabled = false;
+  });
+};
 
 agentSelect.onchange = async () => {
   apiKey.value = "";
@@ -1245,7 +1497,7 @@ $("model-save").onclick = async () => {
     // The save accepted these values; the refresh below may replace the form again.
     modelDirty = false;
     await refresh();
-    showStatus("model-status", "Model settings saved.", "ok");
+    showStatus("model-status", t("settings.model.saved", "Model settings saved."), "ok");
   } catch (e) {
     showStatus("model-status", String(e), "error");
   }
@@ -1253,7 +1505,7 @@ $("model-save").onclick = async () => {
 
 $("connection-test").onclick = async () => {
   testButton.disabled = true;
-  showStatus("connection-status", "Testing…", "muted");
+  showStatus("connection-status", t("settings.model.testing", "Testing…"), "muted");
   try {
     const enteredKey = apiKey.value.trim();
     const result = await invoke("test_connection", {
@@ -1262,7 +1514,9 @@ $("connection-test").onclick = async () => {
       supportsImages: supportsImages.checked,
       apiKey: enteredKey || null,
     });
-    const keep = enteredKey && !keySaved ? " Click “Save key” to keep this key." : "";
+    const keep = enteredKey && !keySaved
+      ? t("settings.model.test-keep-key", " Click “Save key” to keep this key.")
+      : "";
     showStatus("connection-status", `✓ ${result}${keep}`, "ok");
   } catch (e) {
     showStatus("connection-status", String(e), "error");
@@ -1274,14 +1528,14 @@ $("connection-test").onclick = async () => {
 $("api-save").onclick = async () => {
   const key = apiKey.value.trim();
   if (!key) {
-    showStatus("api-status", "Enter a key first.", "error");
+    showStatus("api-status", t("settings.model.key-first", "Enter a key first."), "error");
     return;
   }
   try {
     await invoke("save_api_key", { key });
     apiKey.value = "";
     await refresh();
-    showStatus("api-status", "Key saved in secure storage.", "ok");
+    showStatus("api-status", t("settings.model.key-saved", "Key saved in secure storage."), "ok");
   } catch (e) {
     showStatus("api-status", String(e), "error");
   }
@@ -1326,7 +1580,7 @@ $("perm-recheck").onclick = refresh;
 
 $("proactive-save").onclick = async () => {
   $("proactive-status").className = "status";
-  $("proactive-status").textContent = "Saving…";
+  $("proactive-status").textContent = t("settings.saving", "Saving…");
   clearViolations();
   try {
     /** @type {ProactiveState} */
@@ -1334,7 +1588,11 @@ $("proactive-save").onclick = async () => {
     proactiveDirty = false;
     fillProactive(state.view);
     applyProactiveState(state);
-    showStatus("proactive-status", "Proactive settings saved and in effect.", "ok");
+    showStatus(
+      "proactive-status",
+      t("settings.proactive.saved", "Proactive settings saved and in effect."),
+      "ok",
+    );
   } catch (e) {
     renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
     showStatus("proactive-status", errorText(e), "error");
@@ -1351,8 +1609,8 @@ $("p-enabled").onchange = async () => {
     showStatus(
       "proactive-status",
       proactiveConsent === "declined"
-        ? "You said no to proactive looks. Use “Ask me again” to reopen the question."
-        : "Answer the question above to turn proactive looks on.",
+        ? t("settings.proactive.declined-hint", "You said no to proactive looks. Use “Ask me again” to reopen the question.")
+        : t("settings.proactive.answer-hint", "Answer the question above to turn proactive looks on."),
       "warn",
     );
     return;
@@ -1363,7 +1621,9 @@ $("p-enabled").onchange = async () => {
     applyProactiveState(state);
     showStatus(
       "proactive-status",
-      toggle.checked ? "Proactive looks are on." : "Proactive looks are off.",
+      toggle.checked
+        ? t("settings.proactive.on", "Proactive looks are on.")
+        : t("settings.proactive.off", "Proactive looks are off."),
       "ok",
     );
   } catch (e) {
@@ -1377,7 +1637,7 @@ $("p-consent-yes").onclick = async () => {
     /** @type {ProactiveState} */
     const state = await invoke("grant_proactive_consent");
     applyProactiveState(state);
-    showStatus("proactive-status", "Proactive looks are on.", "ok");
+    showStatus("proactive-status", t("settings.proactive.on", "Proactive looks are on."), "ok");
   } catch (e) {
     showStatus("proactive-status", errorText(e), "error");
   }
@@ -1388,7 +1648,11 @@ $("p-consent-no").onclick = async () => {
     /** @type {ProactiveState} */
     const state = await invoke("decline_proactive_consent");
     applyProactiveState(state);
-    showStatus("proactive-status", "Proactive looks stay off. Nothing is sent.", "muted");
+    showStatus(
+      "proactive-status",
+      t("settings.proactive.stay-off", "Proactive looks stay off. Nothing is sent."),
+      "muted",
+    );
   } catch (e) {
     showStatus("proactive-status", errorText(e), "error");
   }
@@ -1401,7 +1665,11 @@ $("p-ask-again").onclick = async () => {
     applyProactiveState(state);
     consentPromptWanted = true;
     applyConsent(state.consent);
-    showStatus("proactive-status", "Answer the question above to turn proactive looks on.", "muted");
+    showStatus(
+      "proactive-status",
+      t("settings.proactive.answer-hint", "Answer the question above to turn proactive looks on."),
+      "muted",
+    );
   } catch (e) {
     showStatus("proactive-status", errorText(e), "error");
   }
@@ -1430,7 +1698,7 @@ for (const id of ["u-persist", "u-show-cost", "u-price-in", "u-price-out", "u-re
 $("usage-rules-save").onclick = async () => {
   const status = $("usage-rules-status");
   status.className = "status";
-  status.textContent = "Saving…";
+  status.textContent = t("settings.saving", "Saving…");
   try {
     /** @type {UsageRules} */
     const saved = await invoke("save_usage_rules", { input: usageRuleInputFromForm() });
@@ -1438,8 +1706,10 @@ $("usage-rules-save").onclick = async () => {
     fillUsageRules(saved);
     await loadUsage();
     status.className = "status ok";
-    status.textContent =
-      "Usage settings saved. Keeping totals on disk takes effect from the next launch.";
+    status.textContent = t(
+      "settings.usage.saved",
+      "Usage settings saved. Keeping totals on disk takes effect from the next launch.",
+    );
   } catch (e) {
     renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
     status.className = "status error";
@@ -1474,22 +1744,42 @@ $("usage-clear-confirm").onclick = async () => {
     await loadUsage();
     const hours =
       result.clearedHours === 0
-        ? "No hourly totals were stored"
-        : `Cleared ${result.clearedHours} hourly ${result.clearedHours === 1 ? "bucket" : "buckets"}`;
+        ? t("settings.usage.cleared.none", "No hourly totals were stored")
+        : tn(
+            "settings.usage.cleared.hours",
+            result.clearedHours,
+            "Cleared 1 hourly bucket",
+            `Cleared ${result.clearedHours} hourly buckets`,
+          );
     const calls =
       result.clearedCalls === 0
         ? ""
-        : ` and ${result.clearedCalls} recent ${result.clearedCalls === 1 ? "call" : "calls"}`;
-    const issues = result.issues.length ? ` The store reported: ${result.issues.join(" ")}` : "";
+        : tn(
+            "settings.usage.cleared.calls",
+            result.clearedCalls,
+            "; 1 recent call",
+            `; ${result.clearedCalls} recent calls`,
+          );
+    const issues = result.issues.length
+      ? tf(t("settings.usage.cleared.issues", " The store reported: {issues}"), {
+          issues: result.issues.join(" "),
+        })
+      : "";
     status.className = result.issues.length ? "status warn" : "status ok";
-    status.textContent = `${hours}${calls}. This hour's budget starts from 0 again.${issues}`;
+    status.textContent = tf(
+      t(
+        "settings.usage.cleared.tail",
+        "{hours}{calls}. This hour's budget starts from 0 again.{issues}",
+      ),
+      { hours, calls, issues },
+    );
   } catch (e) {
     status.className = "status error";
     status.textContent = String(e);
   }
 };
 $("rules-reload").onclick = async () => {
-  showStatus("rules-reload-status", "Reloading…", "muted");
+  showStatus("rules-reload-status", t("settings.reloading", "Reloading…"), "muted");
   try {
     await invoke("reload_rules");
     // Adopt the file here too: a draft on Advanced must not overwrite what was just reloaded.
@@ -1499,8 +1789,8 @@ $("rules-reload").onclick = async () => {
     showStatus(
       "rules-reload-status",
       rejected
-        ? "Reloaded, but the file was rejected; the defaults are in effect."
-        : "Rule file reloaded.",
+        ? t("settings.rules.rejected", "Reloaded, but the file was rejected; the defaults are in effect.")
+        : t("settings.rules.reloaded", "Rule file reloaded."),
       rejected ? "warn" : "ok",
     );
   } catch (e) {
@@ -1509,7 +1799,7 @@ $("rules-reload").onclick = async () => {
 };
 
 $("adv-reload").onclick = async () => {
-  showStatus("adv-rules-status", "Reloading…", "muted");
+  showStatus("adv-rules-status", t("settings.reloading", "Reloading…"), "muted");
   try {
     await invoke("reload_rules");
     // The app now holds the file's values; the form must adopt them even if it held a draft,
@@ -1520,8 +1810,8 @@ $("adv-reload").onclick = async () => {
     showStatus(
       "adv-rules-status",
       rejected
-        ? "Reloaded, but the file was rejected; the defaults are in effect."
-        : "Rule file reloaded.",
+        ? t("settings.rules.rejected", "Reloaded, but the file was rejected; the defaults are in effect.")
+        : t("settings.rules.reloaded", "Rule file reloaded."),
       rejected ? "warn" : "ok",
     );
   } catch (e) {
@@ -1532,9 +1822,17 @@ $("adv-reload").onclick = async () => {
 $("adv-open").onclick = async () => {
   try {
     await invoke("open_rules_file");
-    showStatus("adv-rules-status", "Opened rules.toml in the default editor.", "muted");
+    showStatus(
+      "adv-rules-status",
+      t("settings.advanced.opened", "Opened rules.toml in the default editor."),
+      "muted",
+    );
   } catch (e) {
-    showStatus("adv-rules-status", `Could not open rules.toml: ${e}`, "error");
+    showStatus(
+      "adv-rules-status",
+      tf(t("settings.advanced.open-failed", "Could not open rules.toml: {error}"), { error: String(e) }),
+      "error",
+    );
   }
 };
 
@@ -1545,16 +1843,20 @@ $("advanced-save").onclick = async () => {
   const problems = advancedProblems();
   if (problems.length > 0) {
     renderViolations(problems);
-    showStatus("advanced-status", "Fix the highlighted fields.", "error");
+    showStatus("advanced-status", t("settings.advanced.fix-fields", "Fix the highlighted fields."), "error");
     return;
   }
-  showStatus("advanced-status", "Saving…", "muted");
+  showStatus("advanced-status", t("settings.saving", "Saving…"), "muted");
   try {
     /** @type {AdvancedState} */
     const state = await invoke("save_advanced", { input: advancedInputFromForm() });
     advancedDirty = false;
     renderAdvanced(state);
-    showStatus("advanced-status", "Advanced settings saved and in effect.", "ok");
+    showStatus(
+      "advanced-status",
+      t("settings.advanced.saved", "Advanced settings saved and in effect."),
+      "ok",
+    );
   } catch (e) {
     renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
     showStatus("advanced-status", errorText(e), "error");

@@ -8,6 +8,7 @@
 
 mod commands;
 mod companion;
+mod i18n;
 mod reader_job;
 mod settings;
 
@@ -46,6 +47,7 @@ use crate::companion::{
     TeleportGate, follow_chatbox_side, is_cursor_near_avatar, is_cursor_over_avatar_body,
     normalize_to_screen_rect, place_chatbox_near_avatar, place_chatbox_on_side,
 };
+use crate::i18n::{fill, tr};
 use crate::reader_job::{LATE_READ_GRACE, ReaderJob};
 use crate::settings::Settings;
 use serde::Serialize;
@@ -325,9 +327,12 @@ impl App {
     }
 
     pub fn save_settings(&self) -> Result<(), String> {
-        lock(&self.settings)
-            .save(&self.settings_path)
-            .map_err(|e| format!("Could not save settings: {e}"))
+        lock(&self.settings).save(&self.settings_path).map_err(|e| {
+            fill(
+                &tr("error.save-settings", "Could not save settings: {error}"),
+                &[("error", &e.to_string())],
+            )
+        })
     }
 
     /// A secret from the OS store, if the driver has it.
@@ -419,7 +424,15 @@ impl App {
     fn panel_notes_for(&self, run: u64) -> Vec<String> {
         let mut notes: Vec<String> = lock(&self.hotkey_note)
             .iter()
-            .map(|note| format!("{note}. Open the panel from the tray menu instead."))
+            .map(|note| {
+                fill(
+                    &tr(
+                        "panel.hotkey-note",
+                        "{note}. Open the panel from the tray menu instead.",
+                    ),
+                    &[("note", note)],
+                )
+            })
             .collect();
         for slot in [&self.hunt_notes, &self.hunt_trace] {
             if let Some((_, lines)) = lock(slot).as_ref().filter(|(owner, _)| *owner == run) {
@@ -433,7 +446,10 @@ impl App {
     /// checked menu item and, on macOS, a dot next to the icon while it records.
     pub fn set_recording(&self, app: &AppHandle, on: bool) -> Result<(), String> {
         if on && !self.can_record() {
-            return Err("Recent activity is not available on this platform yet.".into());
+            return Err(tr(
+                "error.recent-activity-unavailable",
+                "Recent activity is not available on this platform yet.",
+            ));
         }
         let before = {
             let mut settings = lock(&self.settings);
@@ -543,13 +559,19 @@ impl App {
         }
         if let Some(tray) = app.tray_by_id(TRAY) {
             let tooltip = if on && cfg!(target_os = "macos") {
-                "Tweakie: recording recent activity (memory only). Click Allow when macOS asks about screen access."
+                tr(
+                    "tray.tooltip-recording-mac",
+                    "Tweakie: recording recent activity (memory only). Click Allow when macOS asks about screen access.",
+                )
             } else if on {
-                "Tweakie: recording recent activity (memory only)"
+                tr(
+                    "tray.tooltip-recording",
+                    "Tweakie: recording recent activity (memory only)",
+                )
             } else {
-                "Tweakie"
+                "Tweakie".to_owned()
             };
-            let _ = tray.set_tooltip(Some(tooltip));
+            let _ = tray.set_tooltip(Some(&tooltip));
             #[cfg(target_os = "macos")]
             let _ = tray.set_title(on.then_some("●"));
         }
@@ -570,13 +592,25 @@ impl App {
                 *lock(&self.hotkey_id) = Some(id);
                 None
             }
-            Err(e) => Some(format!("Shortcut {}: {e}", preset.title())),
+            Err(e) => Some(fill(
+                &tr("hotkey.register-failed", "Shortcut {shortcut}: {error}"),
+                &[("shortcut", &preset.title()), ("error", &e.to_string())],
+            )),
         };
         *lock(&self.hotkey_note) = note.clone();
         if let Some(item) = self.ask_item.get() {
             let title = match note {
-                None => format!("Ask Tweakie  {}", preset.title()),
-                Some(_) => format!("Ask Tweakie  ({} unavailable)", preset.title()),
+                None => fill(
+                    &tr("tray.ask-title", "Ask Tweakie  {shortcut}"),
+                    &[("shortcut", &preset.title())],
+                ),
+                Some(_) => fill(
+                    &tr(
+                        "tray.ask-title-unavailable",
+                        "Ask Tweakie  ({shortcut} unavailable)",
+                    ),
+                    &[("shortcut", &preset.title())],
+                ),
             };
             let _ = item.set_text(title);
         }
@@ -922,7 +956,8 @@ fn panel_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         return Ok(w);
     }
     let builder = WebviewWindowBuilder::new(app, PANEL, WebviewUrl::App("panel.html".into()))
-        .title("Tweakie")
+        .title(tr("window.panel", "Tweakie"))
+        .initialization_script(crate::i18n::init_script())
         .inner_size(PANEL_WIDTH, PANEL_COMPACT_HEIGHT)
         .decorations(false)
         .resizable(false)
@@ -1284,7 +1319,8 @@ fn avatar_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         return Ok(w);
     }
     let window = WebviewWindowBuilder::new(app, AVATAR, WebviewUrl::App("avatar.html".into()))
-        .title("Tweakie Companion")
+        .title(tr("window.avatar", "Tweakie Companion"))
+        .initialization_script(crate::i18n::init_script())
         .inner_size(AVATAR_SIZE.0, AVATAR_SIZE.1)
         .decorations(false)
         .resizable(false)
@@ -1305,7 +1341,8 @@ fn bubble_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         return Ok(w);
     }
     let builder = WebviewWindowBuilder::new(app, BUBBLE, WebviewUrl::App("bubble.html".into()))
-        .title("Tweakie Note")
+        .title(tr("window.bubble", "Tweakie Note"))
+        .initialization_script(crate::i18n::init_script())
         .inner_size(BUBBLE_SIZE.0, BUBBLE_SIZE.1)
         .decorations(false)
         .resizable(false)
@@ -1340,7 +1377,8 @@ fn highlight_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     }
     let window =
         WebviewWindowBuilder::new(app, HIGHLIGHT, WebviewUrl::App("highlight.html".into()))
-            .title("Tweakie Highlight")
+            .title(tr("window.highlight", "Tweakie Highlight"))
+            .initialization_script(crate::i18n::init_script())
             .inner_size(120.0, 48.0)
             .decorations(false)
             .resizable(false)
@@ -2883,7 +2921,8 @@ fn open_settings_page(app: &AppHandle, page: Option<&str>) -> bool {
         _ => "settings.html".to_string(),
     };
     let built = WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App(url.into()))
-        .title("Tweakie Settings")
+        .title(tr("window.settings", "Tweakie Settings"))
+        .initialization_script(crate::i18n::init_script())
         // Wide enough for the navigation rail beside one column of settings; narrower windows
         // collapse the rail to icons (settings.html's 620px breakpoint).
         .inner_size(720.0, 760.0)
@@ -2906,18 +2945,36 @@ fn open_settings_page(app: &AppHandle, page: Option<&str>) -> bool {
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<App>();
-    let ask_item = MenuItem::with_id(app, "ask", "Ask Tweakie", true, None::<&str>)?;
+    let ask_item = MenuItem::with_id(
+        app,
+        "ask",
+        tr("tray.ask", "Ask Tweakie"),
+        true,
+        None::<&str>,
+    )?;
     let record_item = CheckMenuItem::with_id(
         app,
         "record",
-        "Record Recent Activity",
+        tr("tray.record", "Record Recent Activity"),
         true,
         state.recording_wanted(),
         None::<&str>,
     )?;
-    let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(
+        app,
+        "settings",
+        tr("tray.settings", "Settings…"),
+        true,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit Tweakie", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "quit",
+        tr("tray.quit", "Quit Tweakie"),
+        true,
+        None::<&str>,
+    )?;
     let mut items: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = vec![&ask_item];
     // Only where the driver can pause recording: elsewhere it would record nothing.
     if state.can_record() {
@@ -2997,6 +3054,8 @@ fn main() {
             commands::save_api_key,
             commands::claude_code_status,
             commands::set_hotkey,
+            commands::set_language,
+            commands::relaunch,
             commands::set_record_activity,
             commands::avatar_state,
             commands::bubble_state,
@@ -3032,6 +3091,10 @@ fn main() {
             let config_dir = paths.app_config_dir()?;
             let settings_path = Settings::path(config_dir.clone());
             let rules_path = config_dir.join("rules.toml");
+            // Settings first: the interface language is resolved before any string is built
+            // (rules notes included), and it never changes again under this process.
+            let settings = Settings::load(&settings_path);
+            crate::i18n::init(settings.language);
             let (rules, rules_note) = crate::settings::load_rules(&config_dir);
             // What Settings compares against to notice a hand edit between launches.
             let rules_mtime = std::fs::metadata(&rules_path)
@@ -3064,7 +3127,6 @@ fn main() {
                 eprintln!("tweakie: usage ledger: {}", issue.message);
             }
             let media_base = data_dir.join("Tweakie");
-            let settings = Settings::load(&settings_path);
             let first_launch = settings.agent.is_none();
             // The text ring and the event window are the `[proactive]` table's numbers, not a
             // second copy in the Recorder: apply the loaded file at startup (spec §2.6, §5.1).

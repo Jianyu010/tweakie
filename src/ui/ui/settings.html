@@ -243,7 +243,7 @@
 </head>
 <body>
   <div class="layout">
-    <nav class="rail" aria-label="Settings sections">
+    <nav class="rail" aria-label="Settings sections" data-i18n-aria-label="settings.nav.aria_label">
       <div class="brand">
         <svg class="cat" viewBox="0 0 24 24" aria-hidden="true">
           <path d="M5.1 9.6 3.9 4.1l4.5 2.6a9.4 9.4 0 0 1 7.2 0l4.5-2.6-1.2 5.5a8.1 8.1 0 1 1-13.8 0Z" fill="#c97b4a"/>
@@ -255,54 +255,89 @@
         <span class="name">Tweakie</span>
       </div>
 
-      <button class="nav-item" type="button" data-page="model" aria-current="page" aria-label="Model" title="Model">
+      <button class="nav-item" type="button" data-page="general" aria-label="General" title="General" data-i18n-aria-label="settings.nav-general.aria_label" data-i18n-title="settings.nav-general.title">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="M1.8 8h12.4M8 1.8c1.9 1.7 2.9 3.8 2.9 6.2S9.9 12.5 8 14.2C6.1 12.5 5.1 10.4 5.1 8S6.1 3.5 8 1.8Z"/></svg>
+        <span class="nav-label" data-i18n="settings.nav-general.label">General</span>
+      </button>
+
+      <button class="nav-item" type="button" data-page="model" aria-current="page" aria-label="Model" title="Model" data-i18n-aria-label="settings.nav-model.aria_label" data-i18n-title="settings.nav-model.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.6"/><path d="M6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14"/></svg>
-        <span class="nav-label">Model</span>
+        <span class="nav-label" data-i18n="settings.nav-model.label">Model</span>
         <span class="nav-flag" data-flag="model" hidden aria-hidden="true"></span>
       </button>
 
-      <button class="nav-item" type="button" data-page="access" aria-label="Access" title="Access">
+      <button class="nav-item" type="button" data-page="access" aria-label="Access" title="Access" data-i18n-aria-label="settings.nav-access.aria_label" data-i18n-title="settings.nav-access.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.9 3 3.6v4.1c0 3 2.1 5.3 5 6.4 2.9-1.1 5-3.4 5-6.4V3.6Z"/><path d="m6 7.8 1.5 1.5L10.4 6"/></svg>
-        <span class="nav-label">Access</span>
+        <span class="nav-label" data-i18n="settings.nav-access.label">Access</span>
         <span class="nav-flag" data-flag="access" hidden aria-hidden="true"></span>
       </button>
 
-      <button class="nav-item" type="button" data-page="activity" aria-label="Activity" title="Activity">
+      <button class="nav-item" type="button" data-page="activity" aria-label="Activity" title="Activity" data-i18n-aria-label="settings.nav-activity.aria_label" data-i18n-title="settings.nav-activity.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 8a5.4 5.4 0 1 0 1.6-3.8"/><path d="M2.4 2.3v2.6h2.6"/><path d="M8 5.2v3.1l2 1.2"/></svg>
-        <span class="nav-label">Activity</span>
+        <span class="nav-label" data-i18n="settings.nav-activity.label">Activity</span>
       </button>
 
-      <button class="nav-item" type="button" data-page="usage" aria-label="Usage" title="Usage">
+      <button class="nav-item" type="button" data-page="usage" aria-label="Usage" title="Usage" data-i18n-aria-label="settings.nav-usage.aria_label" data-i18n-title="settings.nav-usage.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 13.4h10.8"/><path d="M4.6 11V8.2M8 11V4.6M11.4 11V6.4"/></svg>
-        <span class="nav-label">Usage</span>
+        <span class="nav-label" data-i18n="settings.nav-usage.label">Usage</span>
       </button>
 
-      <button class="nav-item" type="button" data-page="proactive" aria-label="Proactive" title="Proactive">
+      <button class="nav-item" type="button" data-page="proactive" aria-label="Proactive" title="Proactive" data-i18n-aria-label="settings.nav-proactive.aria_label" data-i18n-title="settings.nav-proactive.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8v2.1M8 12.1v2.1M1.8 8h2.1M12.1 8h2.1M3.6 3.6l1.5 1.5M10.9 10.9l1.5 1.5M12.4 3.6l-1.5 1.5M5.1 10.9l-1.5 1.5"/><circle cx="8" cy="8" r="2.3"/></svg>
-        <span class="nav-label">Proactive</span>
+        <span class="nav-label" data-i18n="settings.nav-proactive.label">Proactive</span>
       </button>
 
-      <button class="nav-item" type="button" data-page="shortcut" aria-label="Shortcut" title="Shortcut">
+      <button class="nav-item" type="button" data-page="shortcut" aria-label="Shortcut" title="Shortcut" data-i18n-aria-label="settings.nav-shortcut.aria_label" data-i18n-title="settings.nav-shortcut.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="4.2" width="12.4" height="7.6" rx="1.6"/><path d="M4.6 6.8h.01M7 6.8h.01M9.4 6.8h.01M11.8 6.8h.01M5.4 9.4h5.2"/></svg>
-        <span class="nav-label">Shortcut</span>
+        <span class="nav-label" data-i18n="settings.nav-shortcut.label">Shortcut</span>
         <span class="nav-flag" data-flag="shortcut" hidden aria-hidden="true"></span>
       </button>
 
       <div class="rail-spacer" aria-hidden="true"></div>
 
-      <button class="nav-item" type="button" data-page="advanced" aria-label="Advanced" title="Advanced">
+      <button class="nav-item" type="button" data-page="advanced" aria-label="Advanced" title="Advanced" data-i18n-aria-label="settings.nav-advanced.aria_label" data-i18n-title="settings.nav-advanced.title">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 4.2h11.2M2.4 8h11.2M2.4 11.8h11.2"/><circle cx="5.4" cy="4.2" r="1.5"/><circle cx="10.6" cy="8" r="1.5"/><circle cx="6.8" cy="11.8" r="1.5"/></svg>
-        <span class="nav-label">Advanced</span>
+        <span class="nav-label" data-i18n="settings.nav-advanced.label">Advanced</span>
         <span class="nav-flag" data-flag="advanced" hidden aria-hidden="true"></span>
       </button>
     </nav>
 
     <main class="content">
+      <section class="page" id="page-general" hidden>
+        <header class="page-head">
+          <div>
+            <h1 tabindex="-1" data-i18n="settings.general.title">General</h1>
+            <p class="sub" data-i18n="settings.general.subtitle">Interface language, and how Tweakie restarts.</p>
+          </div>
+        </header>
+
+        <section class="card">
+          <div class="card-head"><h2 data-i18n="settings.general.appearance">Interface</h2></div>
+          <div class="field">
+            <label for="language" data-i18n="settings.general.language">Language</label>
+            <select id="language">
+              <option value="system" data-i18n="settings.general.language-system">Follow system</option>
+              <option value="en" data-i18n="settings.general.language-en">English</option>
+              <option value="zh-Hans" data-i18n="settings.general.language-zh-hans">简体中文</option>
+            </select>
+            <div class="hint" data-i18n="settings.general.language-hint">Follow system uses your computer's language. A change applies after Tweakie restarts.</div>
+            <div id="general-status" class="status"></div>
+          </div>
+          <div class="row" id="relaunch-row" hidden>
+            <span class="row-text">
+              <span class="row-title" data-i18n="settings.general.relaunch-title">Restart to apply</span>
+              <span class="row-desc" data-i18n="settings.general.relaunch-hint">The interface changes to the saved language after Tweakie restarts.</span>
+            </span>
+            <button id="relaunch-btn" class="btn primary" data-i18n="settings.general.relaunch">Relaunch Tweakie</button>
+          </div>
+        </section>
+      </section>
+
       <section class="page" id="page-model">
         <header class="page-head">
           <div>
-            <h1 tabindex="-1">Model</h1>
-            <p class="sub">Which agent answers your asks, and how it is reached.</p>
+            <h1 tabindex="-1" data-i18n="settings.model.h1.title">Model</h1>
+            <p class="sub" data-i18n="settings.model.p.subtitle">Which agent answers your asks, and how it is reached.</p>
           </div>
         </header>
 
@@ -311,37 +346,37 @@
         <section class="card">
           <div class="row">
             <span class="row-text">
-              <span class="row-title">Connect</span>
-              <span class="row-desc">Claude Code uses your existing login. An API choice uses the endpoint below.</span>
+              <span class="row-title" data-i18n="settings.model.span.connect">Connect</span>
+              <span class="row-desc" data-i18n="settings.model.span.claude-code-uses-your-existing">Claude Code uses your existing login. An API choice uses the endpoint below.</span>
             </span>
-            <select id="agent" aria-label="Agent"></select>
+            <select id="agent" aria-label="Agent" data-i18n-aria-label="settings.model.agent.aria_label"></select>
           </div>
           <div id="claude-code" class="row" hidden>
             <span class="row-text">
-              <span id="cc-status" class="status">Checking…</span>
-              <span class="row-desc">Runs the Claude Code CLI on this machine, signed in with your subscription.</span>
+              <span id="cc-status" class="status" data-i18n="settings.model.cc-status.checking">Checking…</span>
+              <span class="row-desc" data-i18n="settings.model.claude-code.runs-the-claude-code-cli">Runs the Claude Code CLI on this machine, signed in with your subscription.</span>
             </span>
-            <button id="cc-recheck" class="btn">Re-check login</button>
+            <button id="cc-recheck" class="btn" data-i18n="settings.model.cc-recheck.re-check-login">Re-check login</button>
           </div>
         </section>
 
         <!-- display: contents keeps these two cards out of the wrapper's box, so hiding `api` hides both. -->
         <div id="api" style="display: contents">
           <section class="card">
-            <div class="card-head"><h2>Endpoint</h2></div>
+            <div class="card-head"><h2 data-i18n="settings.model.api.endpoint">Endpoint</h2></div>
             <div class="field">
-              <label for="base-url">Base URL</label>
-              <input id="base-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.anthropic.com">
+              <label for="base-url" data-i18n="settings.model.base-url.base-url">Base URL</label>
+              <input id="base-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.anthropic.com" data-i18n-placeholder="settings.model.base-url.placeholder">
               <div id="base-url-hint" class="hint"></div>
             </div>
             <div class="field">
-              <label for="model">Model</label>
+              <label for="model" data-i18n="settings.model.model.model">Model</label>
               <input id="model" type="text" autocomplete="off" spellcheck="false">
             </div>
             <label id="supports-images-row" class="row">
               <span class="row-text">
-                <span class="row-title">Model accepts images</span>
-                <span class="row-desc">Send the screenshot with the ask. Turn this off for text-only models.</span>
+                <span class="row-title" data-i18n="settings.model.supports-images-row.model-accepts-images">Model accepts images</span>
+                <span class="row-desc" data-i18n="settings.model.supports-images-row.send-the-screenshot-with-the">Send the screenshot with the ask. Turn this off for text-only models.</span>
               </span>
               <input id="supports-images" class="switch" type="checkbox">
             </label>
@@ -349,20 +384,20 @@
               <span class="row-text">
                 <span id="model-status" class="status"></span>
                 <span id="connection-status" class="status"></span>
-                <span class="hint">Testing uses these fields without saving them.</span>
+                <span class="hint" data-i18n="settings.model.api.testing-uses-these-fields-without">Testing uses these fields without saving them.</span>
               </span>
-              <button id="connection-test" class="btn" title="Test the endpoint and model without saving them">Test connection</button>
-              <button id="model-save" class="btn primary">Save model</button>
+              <button id="connection-test" class="btn" title="Test the endpoint and model without saving them" data-i18n-title="settings.model.connection-test.title" data-i18n="settings.model.connection-test.test-connection">Test connection</button>
+              <button id="model-save" class="btn primary" data-i18n="settings.model.model-save.save-model">Save model</button>
             </div>
           </section>
 
           <section class="card">
-            <div class="card-head"><h2>API key</h2></div>
+            <div class="card-head"><h2 data-i18n="settings.model.api.api-key">API key</h2></div>
             <div class="field">
-              <label for="api-key">Key</label>
+              <label for="api-key" data-i18n="settings.model.api-key.key">Key</label>
               <div class="field-input">
-                <input id="api-key" type="password" autocomplete="off" placeholder="API key">
-                <button id="api-save" class="btn">Save key</button>
+                <input id="api-key" type="password" autocomplete="off" placeholder="API key" data-i18n-placeholder="settings.model.api-key.placeholder">
+                <button id="api-save" class="btn" data-i18n="settings.model.api-save.save-key">Save key</button>
               </div>
               <div id="api-key-hint" class="hint"></div>
               <div id="api-status" class="status"></div>
@@ -374,8 +409,8 @@
       <section class="page" id="page-access" hidden>
         <header class="page-head">
           <div>
-            <h1 tabindex="-1">Access</h1>
-            <p class="sub">What Tweakie may look at while you use this computer.</p>
+            <h1 tabindex="-1" data-i18n="settings.access.h1.title">Access</h1>
+            <p class="sub" data-i18n="settings.access.p.subtitle">What Tweakie may look at while you use this computer.</p>
           </div>
           <span id="access-pill" class="pill"></span>
         </header>
@@ -385,11 +420,11 @@
         <section class="card">
           <div class="row">
             <span class="row-text">
-              <span class="row-title">Rule file</span>
-              <span class="row-desc">rules.toml holds the numbers on these pages. A hand edit applies after Reload; while the file is newer, saves are refused rather than overwriting it.</span>
+              <span class="row-title" data-i18n="settings.access.span.rule-file">Rule file</span>
+              <span class="row-desc" data-i18n="settings.access.span.rules-toml-holds-the-numbers">rules.toml holds the numbers on these pages. A hand edit applies after Reload; while the file is newer, saves are refused rather than overwriting it.</span>
             </span>
             <span class="spacer"></span>
-            <button id="rules-reload" class="btn ghost" type="button">Reload</button>
+            <button id="rules-reload" class="btn ghost" type="button" data-i18n="settings.access.rules-reload.reload">Reload</button>
           </div>
           <div id="rules-reload-status" class="status" aria-live="polite"></div>
           <div id="rules-mtime" class="status warn" role="status" hidden></div>
@@ -397,29 +432,29 @@
 
         <section class="card">
           <div class="card-head">
-            <h2>System permissions</h2>
+            <h2 data-i18n="settings.access.h2.system-permissions">System permissions</h2>
             <span class="spacer"></span>
-            <button id="perm-recheck" class="btn ghost">Re-check</button>
+            <button id="perm-recheck" class="btn ghost" data-i18n="settings.access.perm-recheck.re-check">Re-check</button>
           </div>
           <div id="permissions"></div>
         </section>
 
         <section class="card" id="app-access">
           <div class="card-head">
-            <h2>Apps</h2>
+            <h2 data-i18n="settings.access.app-access.apps">Apps</h2>
             <span id="app-count" class="hint"></span>
             <span class="spacer"></span>
-            <button id="app-refresh" class="btn ghost">Refresh</button>
+            <button id="app-refresh" class="btn ghost" data-i18n="settings.access.app-refresh.refresh">Refresh</button>
           </div>
           <div class="card-note">
-            Every app is blind until you enable it, including apps opened later.
+            <span data-i18n="settings.access.app-access.blind-until">Every app is blind until you enable it, including apps opened later.</span>
             <details class="more">
-              <summary>What enabling an app shares</summary>
-              <p>Enabled apps can contribute window images, titles, links, selections and activity to your asks; turning an app off clears its buffered activity. Past conversations can resume only while this list stays unchanged. Tweakie's own windows are never captured.</p>
+              <summary data-i18n="settings.access.app-access.what-enabling-an-app-shares">What enabling an app shares</summary>
+              <p data-i18n="settings.access.app-access.enabled-apps-can-contribute-window">Enabled apps can contribute window images, titles, links, selections and activity to your asks; turning an app off clears its buffered activity. Past conversations can resume only while this list stays unchanged. Tweakie's own windows are never captured.</p>
             </details>
           </div>
           <div class="search-row" id="app-filter-row">
-            <input id="app-filter" type="search" placeholder="Filter apps" aria-label="Filter apps">
+            <input id="app-filter" type="search" placeholder="Filter apps" aria-label="Filter apps" data-i18n-placeholder="settings.access.app-filter.placeholder" data-i18n-aria-label="settings.access.app-filter.aria_label">
           </div>
           <div id="allowed-apps" class="list"></div>
           <div id="allowed-app-note" class="status" aria-live="polite"></div>
@@ -429,45 +464,45 @@
       <section class="page" id="page-activity" hidden>
         <header class="page-head">
           <div>
-            <h1 tabindex="-1">Activity</h1>
-            <p class="sub">A short memory of what you were just doing.</p>
+            <h1 tabindex="-1" data-i18n="settings.activity.h1.title">Activity</h1>
+            <p class="sub" data-i18n="settings.activity.p.subtitle">A short memory of what you were just doing.</p>
           </div>
         </header>
 
         <section class="card" id="recent-activity">
           <label class="row">
             <span class="row-text">
-              <span class="row-title">Remember recent activity</span>
-              <span class="row-desc">Keeps the last few seconds of screens, window switches and clicks in memory, so Tweakie knows what you were looking at just before asking.</span>
+              <span class="row-title" data-i18n="settings.activity.recent-activity.remember-recent-activity">Remember recent activity</span>
+              <span class="row-desc" data-i18n="settings.activity.recent-activity.keeps-the-last-few-seconds">Keeps the last few seconds of screens, window switches and clicks in memory, so Tweakie knows what you were looking at just before asking.</span>
             </span>
             <input id="record-activity" class="switch" type="checkbox">
           </label>
           <div class="card-note">
-            Nothing is saved to disk or history. The tray shows ● while it records.<span id="record-mac"> macOS also asks whether Tweakie may access your screen directly: click “Allow”, and again whenever it asks.</span>
+            <span data-i18n="settings.activity.recent-activity.nothing-saved">Nothing is saved to disk or history. The tray shows ● while it records.</span><span id="record-mac" data-i18n="settings.activity.record-mac.macos-also-asks-whether-tweakie"> macOS also asks whether Tweakie may access your screen directly: click “Allow”, and again whenever it asks.</span>
           </div>
-          <div id="record-prompt" class="row status warn" hidden>
+          <div id="record-prompt" class="row status warn" hidden data-i18n="settings.activity.record-prompt.because-tweakie-keeps-watching-macos">
             Because Tweakie keeps watching, macOS repeats this question from time to time. Click “Allow” each time to keep recent activity working.
           </div>
           <details class="more">
-            <summary>What it needs</summary>
-            <p>Screen Recording is needed for the screens and Accessibility for clicks and window switches. Recording pauses while the screen is locked and, on macOS, while a password field is active. Activity stays on this computer and is never part of the settings file.</p>
+            <summary data-i18n="settings.activity.recent-activity.what-it-needs">What it needs</summary>
+            <p data-i18n="settings.activity.recent-activity.screen-recording-is-needed-for">Screen Recording is needed for the screens and Accessibility for clicks and window switches. Recording pauses while the screen is locked and, on macOS, while a password field is active. Activity stays on this computer and is never part of the settings file.</p>
           </details>
         </section>
 
         <section class="card" id="remember-text-card">
-          <div class="card-head"><h2>Page text</h2></div>
+          <div class="card-head"><h2 data-i18n="settings.activity.remember-text-card.page-text">Page text</h2></div>
           <label class="row">
             <span class="row-text">
-              <span class="row-title">Remember page text</span>
-              <span class="row-desc">Keeps the text of pages that stayed still, beside the screens, so a look can quote a page that has since changed. Off leaves screens, window switches and clicks only; the text held until now is cleared at once.</span>
+              <span class="row-title" data-i18n="settings.activity.remember-text-card.remember-page-text">Remember page text</span>
+              <span class="row-desc" data-i18n="settings.activity.remember-text-card.keeps-the-text-of-pages">Keeps the text of pages that stayed still, beside the screens, so a look can quote a page that has since changed. Off leaves screens, window switches and clicks only; the text held until now is cleared at once.</span>
             </span>
             <input id="remember-text" class="switch" type="checkbox">
           </label>
           <div class="field">
-            <label for="a-span-settle">Read a page after it stays still for (seconds, 2–30)</label>
+            <label for="a-span-settle" data-i18n="settings.activity.a-span-settle.read-a-page-after-it">Read a page after it stays still for (seconds, 2–30)</label>
             <div class="field-input"><input id="a-span-settle" type="number" min="2" max="30"></div>
           </div>
-          <div class="card-note">The same value as Proactive → “What it sends”; either entry sets it.</div>
+          <div class="card-note" data-i18n="settings.activity.remember-text-card.the-same-value-as-proactive">The same value as Proactive → “What it sends”; either entry sets it.</div>
           <div id="activity-settle-note" class="status" role="status"></div>
           <div class="card-note" id="activity-retention"></div>
         </section>
@@ -476,14 +511,14 @@
       <section class="page" id="page-usage" hidden>
         <header class="page-head">
           <div>
-            <h1 tabindex="-1">Usage</h1>
-            <p class="sub">Where the tokens went. Counts only — never what was on screen.</p>
+            <h1 tabindex="-1" data-i18n="settings.usage.h1.title">Usage</h1>
+            <p class="sub" data-i18n="settings.usage.p.subtitle">Where the tokens went. Counts only — never what was on screen.</p>
           </div>
         </header>
 
         <section class="card">
           <div class="card-head">
-            <h2>Today</h2>
+            <h2 data-i18n="settings.usage.h2.today">Today</h2>
             <span class="spacer"></span>
             <span id="usage-hour" class="pill"></span>
           </div>
@@ -491,73 +526,73 @@
         </section>
 
         <section class="card">
-          <div class="card-head"><h2>This week</h2></div>
+          <div class="card-head"><h2 data-i18n="settings.usage.h2.this-week">This week</h2></div>
           <div id="usage-week" class="list"></div>
         </section>
 
         <section class="card">
           <div class="card-head">
-            <h2>Recent calls</h2>
+            <h2 data-i18n="settings.usage.h2.recent-calls">Recent calls</h2>
             <span class="spacer"></span>
-            <button id="usage-refresh" class="btn ghost" type="button">Refresh</button>
+            <button id="usage-refresh" class="btn ghost" type="button" data-i18n="settings.usage.usage-refresh.refresh">Refresh</button>
           </div>
           <div id="usage-recent" class="list"></div>
           <div id="usage-storage" class="status" aria-live="polite"></div>
-          <div class="card-note">
+          <div class="card-note" data-i18n="settings.usage.div.kept-the-time-mode-trigger">
             Kept: the time, mode, trigger, model, token counts, image count, how many characters
             were sent, the outcome and the latency. Never text, titles, URLs or screenshots.
             Hourly totals stay on this computer for the retention window set below; the
             per-call list lasts until Tweakie restarts.
           </div>
-          <div class="card-note">
+          <div class="card-note" data-i18n="settings.usage.div.prompt-caching-providers-do-not">
             Prompt caching: providers do not report cached input tokens to Tweakie yet, so every
             input token is counted in full. A cached call looks more expensive here than on the
             provider's bill; cached tokens are not free, they are just cheaper.
           </div>
           <div class="row">
             <span class="row-text">
-              <span class="row-title">Clear usage records</span>
-              <span class="row-desc">Deletes the hourly totals on disk and the per-call list, so the hourly budget starts from zero.</span>
+              <span class="row-title" data-i18n="settings.usage.span.clear-usage-records">Clear usage records</span>
+              <span class="row-desc" data-i18n="settings.usage.span.deletes-the-hourly-totals-on">Deletes the hourly totals on disk and the per-call list, so the hourly budget starts from zero.</span>
             </span>
-            <button id="usage-clear" class="btn" type="button">Clear…</button>
+            <button id="usage-clear" class="btn" type="button" data-i18n="settings.usage.usage-clear.clear">Clear…</button>
           </div>
           <div id="usage-status" class="status" aria-live="polite"></div>
         </section>
 
         <section class="card">
           <div class="card-head">
-            <h2>What is kept</h2>
+            <h2 data-i18n="settings.usage.h2.what-is-kept">What is kept</h2>
             <span class="spacer"></span>
-            <button id="usage-rules-save" class="btn" type="button">Save</button>
+            <button id="usage-rules-save" class="btn" type="button" data-i18n="settings.usage.usage-rules-save.save">Save</button>
           </div>
           <label class="row">
             <span class="row-text">
-              <span class="row-title">Keep hourly totals on disk</span>
-              <span class="row-desc">Lets the hourly budget survive a restart. Applies from the next launch.</span>
+              <span class="row-title" data-i18n="settings.usage.span.keep-hourly-totals-on-disk">Keep hourly totals on disk</span>
+              <span class="row-desc" data-i18n="settings.usage.span.lets-the-hourly-budget-survive">Lets the hourly budget survive a restart. Applies from the next launch.</span>
             </span>
             <input id="u-persist" class="switch" type="checkbox">
           </label>
           <label class="row">
             <span class="row-text">
-              <span class="row-title">Show estimated cost</span>
-              <span class="row-desc">Needs a price below; tokens are shown either way.</span>
+              <span class="row-title" data-i18n="settings.usage.span.show-estimated-cost">Show estimated cost</span>
+              <span class="row-desc" data-i18n="settings.usage.span.needs-a-price-below-tokens">Needs a price below; tokens are shown either way.</span>
             </span>
             <input id="u-show-cost" class="switch" type="checkbox">
           </label>
           <div class="field">
-            <label for="u-price-in">Price per million input tokens</label>
-            <div class="field-input"><input id="u-price-in" type="number" min="0" step="0.01" placeholder="e.g. 3"></div>
+            <label for="u-price-in" data-i18n="settings.usage.u-price-in.price-per-million-input-tokens">Price per million input tokens</label>
+            <div class="field-input"><input id="u-price-in" type="number" min="0" step="0.01" placeholder="e.g. 3" data-i18n-placeholder="settings.usage.u-price-in.placeholder"></div>
           </div>
           <div class="field">
-            <label for="u-price-out">Price per million output tokens</label>
-            <div class="field-input"><input id="u-price-out" type="number" min="0" step="0.01" placeholder="e.g. 15"></div>
+            <label for="u-price-out" data-i18n="settings.usage.u-price-out.price-per-million-output-tokens">Price per million output tokens</label>
+            <div class="field-input"><input id="u-price-out" type="number" min="0" step="0.01" placeholder="e.g. 15" data-i18n-placeholder="settings.usage.u-price-out.placeholder"></div>
           </div>
           <div class="field">
-            <label for="u-retain">Keep hourly totals for (days, 0 = today only)</label>
+            <label for="u-retain" data-i18n="settings.usage.u-retain.keep-hourly-totals-for-days">Keep hourly totals for (days, 0 = today only)</label>
             <div class="field-input"><input id="u-retain" type="number" min="0" max="3650"></div>
           </div>
           <div class="field">
-            <label for="u-detail">Recent calls kept in memory</label>
+            <label for="u-detail" data-i18n="settings.usage.u-detail.recent-calls-kept-in-memory">Recent calls kept in memory</label>
             <div class="field-input"><input id="u-detail" type="number" min="0" max="2000" step="10"></div>
           </div>
           <div id="usage-rules-status" class="status" aria-live="polite"></div>
@@ -567,150 +602,150 @@
       <section class="page" id="page-proactive" hidden>
         <header class="page-head">
           <div>
-            <h1 tabindex="-1">Proactive</h1>
-            <p class="sub">Let the cat look on its own and speak when something is worth saying.</p>
+            <h1 tabindex="-1" data-i18n="settings.proactive.h1.title">Proactive</h1>
+            <p class="sub" data-i18n="settings.proactive.p.subtitle">Let the cat look on its own and speak when something is worth saying.</p>
           </div>
         </header>
 
         <section class="card">
           <label class="row">
             <span class="row-text">
-              <span class="row-title">Proactive looks</span>
-              <span class="row-desc">Off by default. When it is on, Tweakie sends short glimpses of screen text to your model provider from time to time. It asks once before the first look.</span>
+              <span class="row-title" data-i18n="settings.proactive.span.proactive-looks">Proactive looks</span>
+              <span class="row-desc" data-i18n="settings.proactive.span.off-by-default-when-it">Off by default. When it is on, Tweakie sends short glimpses of screen text to your model provider from time to time. It asks once before the first look.</span>
             </span>
             <input id="p-enabled" class="switch" type="checkbox">
           </label>
-          <div class="card-note">
+          <div class="card-note" data-i18n="settings.proactive.div.ignoring-bubbles-widens-the-quiet">
             Ignoring bubbles widens the quiet window (up to 8×); that gate is not a setting.
           </div>
         </section>
 
         <section class="card" id="p-consent" hidden>
-          <div class="card-head"><h2>Before the first look</h2></div>
-          <div class="card-note">
+          <div class="card-head"><h2 data-i18n="settings.proactive.p-consent.before-the-first-look">Before the first look</h2></div>
+          <div class="card-note" data-i18n="settings.proactive.p-consent.with-proactive-looks-on-tweakie">
             With proactive looks on, Tweakie sends short glimpses of the text on your screen to the
             model provider you configured. Tweakie's own windows are never captured. You can turn
             it off at any time, and saying no now does not change anything else.
           </div>
           <div class="row">
             <span class="row-text">
-              <span class="row-title">Allow proactive looks</span>
-              <span class="row-desc">This is the first-run question; it is asked once.</span>
+              <span class="row-title" data-i18n="settings.proactive.p-consent.allow-proactive-looks">Allow proactive looks</span>
+              <span class="row-desc" data-i18n="settings.proactive.p-consent.this-is-the-first-run">This is the first-run question; it is asked once.</span>
             </span>
             <span class="spacer"></span>
-            <button id="p-consent-no" class="btn ghost" type="button">Not now</button>
-            <button id="p-consent-yes" class="btn primary" type="button">Allow and turn on</button>
+            <button id="p-consent-no" class="btn ghost" type="button" data-i18n="settings.proactive.p-consent-no.not-now">Not now</button>
+            <button id="p-consent-yes" class="btn primary" type="button" data-i18n="settings.proactive.p-consent-yes.allow-and-turn-on">Allow and turn on</button>
           </div>
         </section>
 
         <section class="card" id="p-declined" hidden>
-          <div class="card-note">You said no to proactive looks. Nothing is sent, and the switch stays off.</div>
+          <div class="card-note" data-i18n="settings.proactive.p-declined.you-said-no-to-proactive">You said no to proactive looks. Nothing is sent, and the switch stays off.</div>
           <div class="row">
             <span class="row-text">
-              <span class="row-title">Ask me again</span>
-              <span class="row-desc">Re-open the first-run question; nothing is sent until you answer.</span>
+              <span class="row-title" data-i18n="settings.proactive.p-declined.ask-me-again">Ask me again</span>
+              <span class="row-desc" data-i18n="settings.proactive.p-declined.re-open-the-first-run">Re-open the first-run question; nothing is sent until you answer.</span>
             </span>
             <span class="spacer"></span>
-            <button id="p-ask-again" class="btn ghost" type="button">Ask me again</button>
+            <button id="p-ask-again" class="btn ghost" type="button" data-i18n="settings.proactive.p-ask-again.ask-me-again">Ask me again</button>
           </div>
         </section>
 
         <section class="card">
-          <div class="card-head"><h2>Rhythm and size</h2></div>
+          <div class="card-head"><h2 data-i18n="settings.proactive.h2.rhythm-and-size">Rhythm and size</h2></div>
           <div class="field">
-            <label for="p-look-every">Look every (seconds, 60–3600)</label>
+            <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds-60-3600">Look every (seconds, 60–3600)</label>
             <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60"></div>
           </div>
           <div class="field">
-            <label for="p-body-chars">Screen text per look (200–2000 characters)</label>
+            <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-per-look-200">Screen text per look (200–2000 characters)</label>
             <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50"></div>
           </div>
           <div class="field">
-            <label for="p-dialogue-body">Screen text per question (400–4000 characters)</label>
+            <label for="p-dialogue-body" data-i18n="settings.proactive.p-dialogue-body.screen-text-per-question-400">Screen text per question (400–4000 characters)</label>
             <div class="field-input"><input id="p-dialogue-body" type="number" min="400" max="4000" step="100"></div>
           </div>
           <div class="field">
-            <label for="p-text-floor">Send an image below this many characters (0–600)</label>
+            <label for="p-text-floor" data-i18n="settings.proactive.p-text-floor.send-an-image-below-this">Send an image below this many characters (0–600)</label>
             <div class="field-input"><input id="p-text-floor" type="number" min="0" max="600" step="50"></div>
           </div>
           <div class="row">
             <span class="row-text">
-              <span class="row-title">Images</span>
-              <span class="row-desc">Whether a screenshot may go with a look: never, only when the text is thin, or always.</span>
+              <span class="row-title" data-i18n="settings.proactive.span.images">Images</span>
+              <span class="row-desc" data-i18n="settings.proactive.span.whether-a-screenshot-may-go">Whether a screenshot may go with a look: never, only when the text is thin, or always.</span>
             </span>
-            <select id="p-image-consent" aria-label="Image policy">
-              <option value="never">Never</option>
-              <option value="fallback">When the text is thin</option>
-              <option value="always">Always</option>
+            <select id="p-image-consent" aria-label="Image policy" data-i18n-aria-label="settings.proactive.p-image-consent.aria_label">
+              <option value="never" data-i18n="settings.proactive.p-image-consent.never">Never</option>
+              <option value="fallback" data-i18n="settings.proactive.p-image-consent.when-the-text-is-thin">When the text is thin</option>
+              <option value="always" data-i18n="settings.proactive.p-image-consent.always">Always</option>
             </select>
           </div>
           <div class="card-note" id="proactive-cost"></div>
         </section>
 
         <section class="card">
-          <div class="card-head"><h2>Early looks</h2></div>
+          <div class="card-head"><h2 data-i18n="settings.proactive.h2.early-looks">Early looks</h2></div>
           <div class="field">
-            <label for="p-dwell-first">A first early look after staying on one window for (minutes, 5–120)</label>
+            <label for="p-dwell-first" data-i18n="settings.proactive.p-dwell-first.a-first-early-look-after">A first early look after staying on one window for (minutes, 5–120)</label>
             <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5"></div>
           </div>
           <div class="field">
-            <label for="p-dwell-second">A second early look after (minutes, 5–120; must exceed the first)</label>
+            <label for="p-dwell-second" data-i18n="settings.proactive.p-dwell-second.a-second-early-look-after">A second early look after (minutes, 5–120; must exceed the first)</label>
             <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5"></div>
           </div>
           <div class="field">
-            <label for="p-idle-return">Look when you come back after (quiet minutes, 5–120)</label>
+            <label for="p-idle-return" data-i18n="settings.proactive.p-idle-return.look-when-you-come-back">Look when you come back after (quiet minutes, 5–120)</label>
             <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5"></div>
           </div>
         </section>
 
         <section class="card">
-          <div class="card-head"><h2>What it sends</h2></div>
+          <div class="card-head"><h2 data-i18n="settings.proactive.h2.what-it-sends">What it sends</h2></div>
           <div class="field">
-            <label for="p-span-chars">Characters per text-ring span (200–800)</label>
+            <label for="p-span-chars" data-i18n="settings.proactive.p-span-chars.characters-per-text-ring-span">Characters per text-ring span (200–800)</label>
             <div class="field-input"><input id="p-span-chars" type="number" min="200" max="800" step="50"></div>
           </div>
           <div class="field">
-            <label for="p-span-keep">Spans kept (3–12)</label>
+            <label for="p-span-keep" data-i18n="settings.proactive.p-span-keep.spans-kept-3-12">Spans kept (3–12)</label>
             <div class="field-input"><input id="p-span-keep" type="number" min="3" max="12"></div>
           </div>
           <div class="field">
-            <label for="p-span-settle">A window must settle this long before it is read (2–30 s)</label>
+            <label for="p-span-settle" data-i18n="settings.proactive.p-span-settle.a-window-must-settle-this">A window must settle this long before it is read (2–30 s)</label>
             <div class="field-input"><input id="p-span-settle" type="number" min="2" max="30"></div>
           </div>
           <div class="field">
-            <label for="p-digest-chars">Characters per digest span (100–500)</label>
+            <label for="p-digest-chars" data-i18n="settings.proactive.p-digest-chars.characters-per-digest-span-100">Characters per digest span (100–500)</label>
             <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50"></div>
           </div>
           <div class="field">
-            <label for="p-digest-spans">Digest spans per look (0–4)</label>
+            <label for="p-digest-spans" data-i18n="settings.proactive.p-digest-spans.digest-spans-per-look-0">Digest spans per look (0–4)</label>
             <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4"></div>
           </div>
           <div class="field">
-            <label for="p-history">Past looks kept (0–12)</label>
+            <label for="p-history" data-i18n="settings.proactive.p-history.past-looks-kept-0-12">Past looks kept (0–12)</label>
             <div class="field-input"><input id="p-history" type="number" min="0" max="12"></div>
           </div>
         </section>
 
         <section class="card">
           <div class="card-head">
-            <h2>Limits</h2>
+            <h2 data-i18n="settings.proactive.h2.limits">Limits</h2>
             <span class="spacer"></span>
-            <button id="proactive-save" class="btn primary" type="button">Save</button>
+            <button id="proactive-save" class="btn primary" type="button" data-i18n="settings.proactive.proactive-save.save">Save</button>
           </div>
           <div class="field">
-            <label for="p-calls">Looks per hour, including early triggers (0–10)</label>
+            <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour-including-early">Looks per hour, including early triggers (0–10)</label>
             <div class="field-input"><input id="p-calls" type="number" min="0" max="10"></div>
           </div>
           <div class="field">
-            <label for="p-bubbles">Bubbles per day (0–20)</label>
+            <label for="p-bubbles" data-i18n="settings.proactive.p-bubbles.bubbles-per-day-0-20">Bubbles per day (0–20)</label>
             <div class="field-input"><input id="p-bubbles" type="number" min="0" max="20"></div>
           </div>
           <div class="field">
-            <label for="p-dedup">The same topic stays quiet (minutes, 0–60)</label>
+            <label for="p-dedup" data-i18n="settings.proactive.p-dedup.the-same-topic-stays-quiet">The same topic stays quiet (minutes, 0–60)</label>
             <div class="field-input"><input id="p-dedup" type="number" min="0" max="60" step="5"></div>
           </div>
           <div class="field">
-            <label for="p-max-tokens">Hourly token ceiling</label>
+            <label for="p-max-tokens" data-i18n="settings.proactive.p-max-tokens.hourly-token-ceiling">Hourly token ceiling</label>
             <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000"></div>
           </div>
           <div id="proactive-status" class="status" aria-live="polite"></div>
@@ -720,18 +755,18 @@
       <section class="page" id="page-shortcut" hidden>
         <header class="page-head">
           <div>
-            <h1 tabindex="-1">Shortcut</h1>
-            <p class="sub">How to call Tweakie from anywhere.</p>
+            <h1 tabindex="-1" data-i18n="settings.shortcut.h1.title">Shortcut</h1>
+            <p class="sub" data-i18n="settings.shortcut.p.subtitle">How to call Tweakie from anywhere.</p>
           </div>
         </header>
 
         <section class="card">
           <div class="row">
             <span class="row-text">
-              <span class="row-title">Ask Tweakie</span>
-              <span class="row-desc">Press it again, press Esc, or click elsewhere to dismiss. The tray menu's “Ask Tweakie” works too.</span>
+              <span class="row-title" data-i18n="settings.shortcut.span.ask-tweakie">Ask Tweakie</span>
+              <span class="row-desc" data-i18n="settings.shortcut.span.press-it-again-press-esc">Press it again, press Esc, or click elsewhere to dismiss. The tray menu's “Ask Tweakie” works too.</span>
             </span>
-            <select id="hotkey" aria-label="Shortcut"></select>
+            <select id="hotkey" aria-label="Shortcut" data-i18n-aria-label="settings.shortcut.hotkey.aria_label"></select>
           </div>
           <div id="hotkey-note" class="row status warn" hidden></div>
         </section>
@@ -740,12 +775,12 @@
       <section class="page" id="page-advanced" hidden>
         <header class="page-head">
           <div>
-            <h1 tabindex="-1">Advanced</h1>
-            <p class="sub">The numbers behind the other pages, and the full rule file.</p>
+            <h1 tabindex="-1" data-i18n="settings.advanced.h1.title">Advanced</h1>
+            <p class="sub" data-i18n="settings.advanced.p.subtitle">The numbers behind the other pages, and the full rule file.</p>
           </div>
         </header>
 
-        <div id="adv-changed" class="callout warn" hidden>
+        <div id="adv-changed" class="callout warn" hidden data-i18n="settings.advanced.adv-changed.rules-toml-changed-on-disk">
           rules.toml changed on disk since these pages loaded. Reload to read the new values —
           saves are refused until you do, so the hand edit is not overwritten.
         </div>
@@ -754,12 +789,12 @@
 
         <section class="card">
           <div class="card-head">
-            <h2>Rule file</h2>
+            <h2 data-i18n="settings.advanced.h2.rule-file">Rule file</h2>
             <span class="spacer"></span>
-            <button id="adv-open" class="btn ghost" type="button">Open file</button>
-            <button id="adv-reload" class="btn ghost" type="button">Reload</button>
+            <button id="adv-open" class="btn ghost" type="button" data-i18n="settings.advanced.adv-open.open-file">Open file</button>
+            <button id="adv-reload" class="btn ghost" type="button" data-i18n="settings.advanced.adv-reload.reload">Reload</button>
           </div>
-          <div class="card-note">
+          <div class="card-note" data-i18n="settings.advanced.div.every-value-on-these-pages">
             Every value on these pages lives in this file. A hand edit applies after Reload;
             while the file is newer than the loaded copy, saves are refused instead of
             overwriting the edit and its comments.
@@ -771,9 +806,9 @@
         <section class="card">
           <details class="adv-group" open>
             <summary class="card-head">
-              <h2>Cost caps</h2>
+              <h2 data-i18n="settings.advanced.h2.cost-caps">Cost caps</h2>
               <span class="spacer"></span>
-              <button id="adv-budgets-reset" class="btn ghost" type="button">Reset group</button>
+              <button id="adv-budgets-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-budgets-reset.reset-group">Reset group</button>
             </summary>
             <div id="adv-budgets"></div>
           </details>
@@ -782,9 +817,9 @@
         <section class="card">
           <details class="adv-group" open>
             <summary class="card-head">
-              <h2>Response rhythm</h2>
+              <h2 data-i18n="settings.advanced.h2.response-rhythm">Response rhythm</h2>
               <span class="spacer"></span>
-              <button id="adv-debounce-reset" class="btn ghost" type="button">Reset group</button>
+              <button id="adv-debounce-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-debounce-reset.reset-group">Reset group</button>
             </summary>
             <div id="adv-debounce"></div>
           </details>
@@ -792,8 +827,8 @@
 
         <section class="card">
           <details class="adv-group" open>
-            <summary class="card-head"><h2>Triggers</h2></summary>
-            <div class="card-note">
+            <summary class="card-head"><h2 data-i18n="settings.advanced.h2.triggers">Triggers</h2></summary>
+            <div class="card-note" data-i18n="settings.advanced.div.which-events-earn-a-look">
               Which events earn a look. The trigger and its response are fixed; a hand edit can add
               rows, which then appear here for switching.
             </div>
@@ -804,9 +839,9 @@
         <section class="card">
           <details class="adv-group" open>
             <summary class="card-head">
-              <h2>Persona</h2>
+              <h2 data-i18n="settings.advanced.h2.persona">Persona</h2>
               <span class="spacer"></span>
-              <button id="adv-persona-reset" class="btn ghost" type="button">Reset group</button>
+              <button id="adv-persona-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-persona-reset.reset-group">Reset group</button>
             </summary>
             <div id="adv-persona"></div>
           </details>
@@ -815,19 +850,19 @@
         <section class="card">
           <details class="adv-group" open>
             <summary class="card-head">
-              <h2>Privacy lists</h2>
+              <h2 data-i18n="settings.advanced.h2.privacy-lists">Privacy lists</h2>
               <span class="spacer"></span>
-              <button id="adv-privacy-reset" class="btn ghost" type="button">Reset group</button>
+              <button id="adv-privacy-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-privacy-reset.reset-group">Reset group</button>
             </summary>
             <div class="field">
-              <label for="adv-denied-apps">Never captured (one app per line)</label>
+              <label for="adv-denied-apps" data-i18n="settings.advanced.adv-denied-apps.never-captured-one-app-per">Never captured (one app per line)</label>
               <textarea id="adv-denied-apps" spellcheck="false" rows="4"></textarea>
-              <div class="field-note">Matching apps are never captured, whatever their allowlist switch says.</div>
+              <div class="field-note" data-i18n="settings.advanced.div.matching-apps-are-never-captured">Matching apps are never captured, whatever their allowlist switch says.</div>
             </div>
             <div class="field">
-              <label for="adv-visual-apps">Counted as visual (one app per line)</label>
+              <label for="adv-visual-apps" data-i18n="settings.advanced.adv-visual-apps.counted-as-visual-one-app">Counted as visual (one app per line)</label>
               <textarea id="adv-visual-apps" spellcheck="false" rows="4"></textarea>
-              <div class="field-note">Apps whose gate result feeds the Visual class used by proactive looks. Only apps whose text cannot carry the answer belong here.</div>
+              <div class="field-note" data-i18n="settings.advanced.div.apps-whose-gate-result-feeds">Apps whose gate result feeds the Visual class used by proactive looks. Only apps whose text cannot carry the answer belong here.</div>
             </div>
           </details>
         </section>
@@ -837,7 +872,7 @@
             <span class="row-text">
               <span id="advanced-status" class="status" aria-live="polite"></span>
             </span>
-            <button id="advanced-save" class="btn primary" type="button">Save</button>
+            <button id="advanced-save" class="btn primary" type="button" data-i18n="settings.advanced.advanced-save.save">Save</button>
           </div>
         </section>
       </section>
@@ -845,15 +880,16 @@
   </div>
 
   <dialog id="usage-clear-dialog" aria-labelledby="usage-clear-title">
-    <h2 id="usage-clear-title">Clear usage records?</h2>
-    <p>Resets this hour's budget bucket to zero, so the hourly budget can be spent again from now.</p>
-    <p>Does not clear history, screenshots or the app allowlist — none of those live in the usage records.</p>
-    <p>Does not reset today's proactive bubble cap; that keeps its own count.</p>
+    <h2 id="usage-clear-title" data-i18n="settings.usage-clear-title.clear-usage-records">Clear usage records?</h2>
+    <p data-i18n="settings.usage-clear-dialog.resets-this-hour-s-budget">Resets this hour's budget bucket to zero, so the hourly budget can be spent again from now.</p>
+    <p data-i18n="settings.usage-clear-dialog.does-not-clear-history-screenshots">Does not clear history, screenshots or the app allowlist — none of those live in the usage records.</p>
+    <p data-i18n="settings.usage-clear-dialog.does-not-reset-today-s">Does not reset today's proactive bubble cap; that keeps its own count.</p>
     <div class="dialog-actions">
-      <button id="usage-clear-cancel" class="btn" type="button">Cancel</button>
-      <button id="usage-clear-confirm" class="btn primary" type="button">Clear records</button>
+      <button id="usage-clear-cancel" class="btn" type="button" data-i18n="settings.usage-clear-cancel.cancel">Cancel</button>
+      <button id="usage-clear-confirm" class="btn primary" type="button" data-i18n="settings.usage-clear-confirm.clear-records">Clear records</button>
     </div>
   </dialog>
+  <script src="i18n.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

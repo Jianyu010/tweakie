@@ -7,9 +7,14 @@ use driver::{HotKey, Key, Modifiers};
 use model_call::api::{AgentChoice, ModelConfig};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{LanguageSetting, fill, tr};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    /// The interface language. `system` follows the OS; a change applies after a relaunch.
+    #[serde(default, deserialize_with = "language_from_json")]
+    pub language: LanguageSetting,
     /// `None` until the user picks an agent (first launch opens Settings).
     pub agent: Option<AgentChoice>,
     /// Base URL, model id and image support for the API choices. Shared by both API providers.
@@ -33,6 +38,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: LanguageSetting::default(),
             agent: None,
             model: ModelConfig::default(),
             hotkey: HotKeyPreset::default(),
@@ -61,6 +67,25 @@ impl AllowedApp {
     pub fn key(&self) -> &str {
         &self.id
     }
+}
+
+/// Reads the language tolerantly: one unknown tag must not invalidate the rest of the file and
+/// reset the agent, model, shortcut and allowlist to their defaults (#377 F2).
+fn language_from_json<'de, D>(deserializer: D) -> Result<LanguageSetting, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Tag(String),
+        Other(serde_json::Value),
+    }
+    Ok(match Saved::deserialize(deserializer)? {
+        Saved::Tag(tag) => LanguageSetting::from_tag(&tag),
+        Saved::Other(_) => LanguageSetting::System,
+    })
 }
 
 /// Drops malformed grant entries without discarding the rest of the settings file (#177 F5).
@@ -96,8 +121,12 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
                 eprintln!("tweakie: rules.toml: {error}; using the default rules");
                 (
                     rules::RuleSet::default(),
-                    Some(format!(
-                        "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie, or save from these pages to replace it."
+                    Some(fill(
+                        &tr(
+                            "rules.note-broken",
+                            "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie, or save from these pages to replace it.",
+                        ),
+                        &[("error", &error.to_string())],
                     )),
                 )
             }
@@ -109,8 +138,12 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
             eprintln!("tweakie: could not read rules.toml: {error}; using the default rules");
             (
                 rules::RuleSet::default(),
-                Some(format!(
-                    "rules.toml could not be read ({error}), so the built-in defaults are in effect."
+                Some(fill(
+                    &tr(
+                        "rules.note-unreadable",
+                        "rules.toml could not be read ({error}), so the built-in defaults are in effect.",
+                    ),
+                    &[("error", &error.to_string())],
                 )),
             )
         }
@@ -292,6 +325,7 @@ mod tests {
         let path = dir.join("settings.json");
         assert_eq!(Settings::load(&path), Settings::default());
         let s = Settings {
+            language: LanguageSetting::ZhHans,
             agent: Some(AgentChoice::AnthropicApi),
             model: ModelConfig {
                 base_url: Some("https://api.example.com/v1".into()),
@@ -310,6 +344,7 @@ mod tests {
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""language": "zh-Hans""#), "{raw}");
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
@@ -323,6 +358,7 @@ mod tests {
     #[test]
     fn settings_without_model_fields_still_load() {
         let settings: Settings = serde_json::from_str(r#"{"agent":"anthropic-api"}"#).unwrap();
+        assert_eq!(settings.language, LanguageSetting::System, "follow the OS");
         assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
         assert_eq!(settings.model, ModelConfig::default());
         assert!(!settings.record_activity);
@@ -332,6 +368,38 @@ mod tests {
         );
         assert!(!settings.record_notice_shown);
         assert!(settings.allowed_apps.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_language_does_not_reset_the_other_settings() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"language":"zh-Hant","agent":"anthropic-api","rememberText":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.language,
+            LanguageSetting::System,
+            "fall back, not fail"
+        );
+        assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+        assert!(!settings.remember_text);
+    }
+
+    #[test]
+    fn a_non_string_language_does_not_reset_the_other_settings() {
+        for value in ["null", "42", r#"{"tag":"zh-Hans"}"#] {
+            let settings: Settings = serde_json::from_str(&format!(
+                r#"{{"language":{value},"agent":"anthropic-api","rememberText":false}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                settings.language,
+                LanguageSetting::System,
+                "a {value} language follows the system"
+            );
+            assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+            assert!(!settings.remember_text);
+        }
     }
 
     #[test]

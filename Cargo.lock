@@ -4726,6 +4726,7 @@ dependencies = [
  "model-call",
  "objc2",
  "objc2-app-kit",
+ "objc2-foundation",
  "probe",
  "protocols",
  "recorder",
