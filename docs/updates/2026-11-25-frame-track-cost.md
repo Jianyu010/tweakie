@@ -8,19 +8,21 @@
 
     | | `Text` (default) | `Legacy` (rollback) |
     |---|---|---|
-    | recorder CPU | 5.4–5.6 s per minute (9.0–9.4% of one core) | 12.3 s per minute (20.4%) |
-    | process working set | 33 MiB (34 MiB after the switch back) | 52.5 MiB |
-    | frames retained | 0 keyframes / 0 bytes, no cursor crop | 56 frames / 14.1 MB, every one with a crop |
+    | recorder CPU | 5.4–5.7 s per minute (9.0–9.5% of one core) | 12.1–12.3 s per minute (20.1–20.4%) |
+    | process working set | 33 MiB (38 MiB after the switch back) | 50.7–52.5 MiB |
+    | frames retained | 0 keyframes / 0 bytes, no cursor crop | 56 frames / 12.7–14.1 MB, every one with a crop |
+
+    Ranges cover two runs.
 
     `Text` still captures the cursor display once a second — two identical samples are what
     makes a screen a keyframe — so the flip does not stop capture; it removes the cursor-crop
     encode and the dense/sparse retention. Per hour on Windows with one display that is ~3,600
     full-screen encodes instead of ~14,400 (7,200 screens + 7,200 crops), and the recorder's CPU
     roughly halves: ~6 min instead of ~12 min of one core per hour. Secondary displays keep the
-    2 s cadence in both policies (~1,800 encodes/h each). The working set falls back to ~34 MiB
-    after the switch to `Text`, so the 52.5 MiB phase difference belongs to the frame track, not
-    to process growth. A screen that never holds still for one interval keeps no keyframe: both
-    measured `Text` minutes ended with none.
+    2 s cadence in both policies (~1,800 encodes/h each). The working set falls to 38 MiB after
+    the switch back: most of the 51–52 MiB phase difference goes away, and what remains cannot be
+    frame retention — `Text` keeps 0 frames. A screen that never holds still for one interval
+    keeps no keyframe: both measured `Text` minutes ended with none.
   - **Scenario 2 ("the chart I just scrolled past").** Re-ran the S4-2 scenarios through the
     local gateway (answer `DeepSeek-V4.1-Flash-1017`, judge `GLM-5.3`, one repeat), arms
     B⁺=raw, B=screen-only, C=text, A=text-only:
@@ -34,10 +36,14 @@
     screen still answers, and page text alone still cannot. That is what the keyframe branch
     keeps available under the flipped default.
   - **Text ring.** The ring costs one focused-window read each time a page settles. Timing the
-    accessible reader's first step (`ui_tree` bound to the focused pid, in-process) gave a
-    median 33.0 ms wall / 15.0 ms CPU over three successful reads, so the plan's 10–40 s CPU/day
-    estimate corresponds to roughly 660–2,600 stable switches a day. The ring itself is a hash
-    plus at most `text-span-keep` bodies of ≤400 chars — single-digit KB.
+    accessible reader's first step (`ui_tree` bound to the focused pid, in-process) is a proxy.
+    Two windows sampled differently: a first, single-read sample gave 33 ms wall; a 20-read
+    batch — one before/after stats pair around the batch, so the sampler's own spawn is
+    amortised and the CPU figure is not one OS clock tick — gave a median 266.7 ms wall /
+    63.3 ms CPU per read. The walk's price follows the focused window's tree, so one number
+    would overstate or understate it; against the plan's 10–40 s CPU/day estimate that is
+    roughly 160–2,600 stable switches a day. The ring itself is a hash plus at most
+    `text-span-keep` bodies of ≤400 chars — single-digit KB.
   - **Not measured here.** macOS (run the same ignored evidence test on an interactive Mac) and
     the body reader proper: its wall time is dominated by the target app's UI-automation server,
     which the in-process read cannot see. The numbers above are a proxy, labeled as one.

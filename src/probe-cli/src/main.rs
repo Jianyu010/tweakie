@@ -1143,13 +1143,16 @@ mod tests {
         // accessible reader's first step and runs in this process, so timing it measures the
         // read's own cost; what it found is dropped, never printed. This is a proxy for a body
         // read, not the body reader itself. Only successful reads count: an `Err` (permission,
-        // unsupported platform) costs no tree walk and would misstate the ring's price.
+        // unsupported platform) costs no tree walk and would misstate the ring's price. The
+        // reads run as one batch between two stats samples: a per-read delta would charge the
+        // stats tool's own spawn to the read and quantise the remainder to one OS clock tick.
         let expected_pid = driver.focused_app().ok().and_then(|app| app.pid);
+        const READS: usize = 20;
+        let before = process_stats().map(|(cpu, _)| cpu);
+        let batch_started = Instant::now();
         let mut walls = Vec::new();
-        let mut cpus = Vec::new();
         let mut failed = 0;
-        for _ in 0..3 {
-            let before = process_stats().map(|(cpu, _)| cpu);
+        for _ in 0..READS {
             let started = Instant::now();
             let read = driver.ui_tree(&UiTreeRequest {
                 expected_pid,
@@ -1158,26 +1161,29 @@ mod tests {
             let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
             if read.is_ok() {
                 walls.push(wall_ms);
-                if let (Some(start), Some((end, _))) = (before, process_stats()) {
-                    cpus.push(((end - start).max(0.0)) * 1000.0);
-                }
             } else {
                 failed += 1;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        let batch_seconds = batch_started.elapsed().as_secs_f64();
+        let cpu = match (before, process_stats().map(|(cpu, _)| cpu)) {
+            (Some(start), Some(end)) if !walls.is_empty() => {
+                Some((end - start).max(0.0) * 1000.0 / walls.len() as f64)
+            }
+            _ => None,
+        };
         if walls.is_empty() {
             println!("frame cost evidence [uia read]: no read succeeded ({failed} failed)");
         } else {
             walls.sort_by(f64::total_cmp);
-            cpus.sort_by(f64::total_cmp);
             let median = walls[walls.len() / 2];
-            let cpu = cpus
-                .get(cpus.len() / 2)
-                .map_or("not readable".into(), |cpu| format!("{cpu:.1} ms cpu"));
+            let cpu = cpu.map_or("not readable".into(), |cpu| format!("{cpu:.1} ms cpu/read"));
             println!(
-                "frame cost evidence [uia read]: n={}, median {median:.1} ms wall, {cpu} ({failed} failed)",
+                "frame cost evidence [uia read]: {}/{} read(s) in a {batch_seconds:.1} s batch, \
+                 median {median:.1} ms wall, {cpu} ({failed} failed)",
                 walls.len(),
+                READS,
             );
         }
     }
