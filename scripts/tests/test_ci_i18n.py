@@ -205,6 +205,30 @@ def test_a_conditional_set_attribute_fails(tmp_path: Path) -> None:
     assert any("visible text is not keyed: 'Stop'" in e for e in errors(rooted))
 
 
+def test_a_parenthesized_conditional_fails(tmp_path: Path) -> None:
+    js = 'el.textContent = (busy ? "Stop" : "Send");'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    found = errors(rooted)
+    assert any("visible text is not keyed: 'Stop'" in e for e in found)
+    assert any("visible text is not keyed: 'Send'" in e for e in found)
+
+
+def test_a_parenthesized_set_attribute_conditional_fails(tmp_path: Path) -> None:
+    js = 'el.setAttribute("title", (busy ? "Stop" : "Send"));'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_a_condition_literal_is_not_visible_copy(tmp_path: Path) -> None:
+    js = (
+        'el.textContent = call.mode === "proactive" ? '
+        't("panel.proactive", "Proactive") : t("panel.ask", "Ask");'
+    )
+    catalog = {TITLE: "通用", "panel.proactive": "主动", "panel.ask": "询问"}
+    rooted = tree(tmp_path, catalog=catalog, js=js)
+    assert errors(rooted) == []
+
+
 def test_counted_noun_backtick_source_is_compared(tmp_path: Path) -> None:
     js = 'tn("settings.usage.calls", n, `${n} call`, `${n} calls`);'
     rooted = tree(

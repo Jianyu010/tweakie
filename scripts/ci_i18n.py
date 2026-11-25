@@ -264,10 +264,15 @@ def expression_end(body: str, start: int, stops: str) -> int:
     return i
 
 
-def has_conditional(expression: str) -> bool:
-    """Whether a `?` conditional appears at the expression's top level."""
+def find_question(expression: str) -> tuple[int, int] | None:
+    """The first `?` conditional at the shallowest nesting depth, strings ignored.
+
+    Depth does not have to be zero: a grouped ternary (`(busy ? "Stop" : "Send")`) is still a
+    conditional. Optional chaining and nullish coalescing are not conditionals.
+    """
     depth = 0
     quote = ""
+    found: tuple[int, int] | None = None
     i = 0
     while i < len(expression):
         char = expression[i]
@@ -279,14 +284,71 @@ def has_conditional(expression: str) -> bool:
                 quote = ""
         elif char in "\"'`":
             quote = char
-        elif char == "(":
+        elif char in "([{":
             depth += 1
-        elif char == ")":
+        elif char in ")]}":
             depth = max(0, depth - 1)
-        elif char == "?" and depth == 0:
-            return True
+        elif char == "?" and expression[i + 1 : i + 2] not in (".", "?"):
+            if found is None or depth < found[1]:
+                found = (i, depth)
+                if depth == 0:
+                    return found
         i += 1
-    return False
+    return found
+
+
+def matching_colon(expression: str, question: int, depth_of: int) -> int | None:
+    """The `:` that pairs with the `?` at `question`, skipping nested conditionals."""
+    depth = depth_of
+    nested = 0
+    quote = ""
+    i = question + 1
+    while i < len(expression):
+        char = expression[i]
+        if quote:
+            if char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "?" and depth == depth_of and expression[i + 1 : i + 2] not in (".", "?"):
+            nested += 1
+        elif char == ":" and depth == depth_of:
+            if nested:
+                nested -= 1
+            else:
+                return i
+        i += 1
+    return None
+
+
+def branch_segments(expression: str, offset: int = 0) -> list[tuple[int, str]] | None:
+    """The value parts of a conditional, each with its offset in the whole expression.
+
+    The condition before `?` is excluded, so a data literal such as
+    `call.mode === "proactive"` is not mistaken for visible copy. Nested conditionals inside a
+    branch are split again. Returns None when the expression is not conditional.
+    """
+    question = find_question(expression)
+    if question is None:
+        return None
+    position, depth = question
+    colon = matching_colon(expression, position, depth)
+    if colon is None:
+        return None
+    true_start, false_start = position + 1, colon + 1
+    true_branch = expression[true_start:colon]
+    false_branch = expression[false_start:]
+    segments = branch_segments(true_branch, offset + true_start) or [(offset + true_start, true_branch)]
+    return segments + (
+        branch_segments(false_branch, offset + false_start) or [(offset + false_start, false_branch)]
+    )
 
 
 def translated_call_spans(body: str) -> list[tuple[int, int]]:
@@ -363,18 +425,20 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
             base = match.end()
             end = expression_end(body, base, stops)
             rhs = body[base:end]
-            if not has_conditional(rhs) or re.match(r"\s*(?:t|tn|tf)\s*\(", rhs):
+            segments = branch_segments(rhs)
+            if segments is None or re.match(r"\s*(?:t|tn|tf)\s*\(", rhs):
                 continue
-            for literal_match in LITERAL_TOKEN.finditer(rhs):
-                position = base + literal_match.start()
-                if any(start <= position < stop for start, stop in spans):
-                    continue
-                literal = next(group for group in literal_match.groups() if group is not None)
-                if is_unkeyed_copy(literal):
-                    line = body.count("\n", 0, position) + 1
-                    errors.append(
-                        f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
-                    )
+            for offset, segment in segments:
+                for literal_match in LITERAL_TOKEN.finditer(segment):
+                    position = base + offset + literal_match.start()
+                    if any(start <= position < stop for start, stop in spans):
+                        continue
+                    literal = next(group for group in literal_match.groups() if group is not None)
+                    if is_unkeyed_copy(literal):
+                        line = body.count("\n", 0, position) + 1
+                        errors.append(
+                            f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
+                        )
     return errors
 
 
