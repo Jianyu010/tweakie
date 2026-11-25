@@ -165,6 +165,71 @@ def test_object_assign_visible_literal_fails(tmp_path: Path) -> None:
     assert any("visible text is not keyed: 'Clear history'" in e for e in errors(rooted))
 
 
+def test_a_keyed_ternary_inside_t_passes(tmp_path: Path) -> None:
+    js = (
+        'el.title = t(mac ? "panel.new-btn.title-mac" : "panel.new-btn.title-other", '
+        'mac ? "New conversation (⌘N)" : "New conversation (Ctrl+N)");'
+    )
+    catalog = {
+        TITLE: "通用",
+        "panel.new-btn.title-mac": "新对话（⌘N）",
+        "panel.new-btn.title-other": "新对话（Ctrl+N）",
+    }
+    rooted = tree(tmp_path, catalog=catalog, js=js)
+    assert errors(rooted) == []
+
+
+def test_a_mixed_conditional_fails(tmp_path: Path) -> None:
+    js = 'el.textContent = busy ? t("panel.stop", "Stop") : "Send";'
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.stop": "停止"}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_a_mixed_conditional_on_the_true_branch_fails(tmp_path: Path) -> None:
+    js = 'el.textContent = busy ? "Stop" : t("panel.send", "Send");'
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.send": "发送"}, js=js)
+    assert any("visible text is not keyed: 'Stop'" in e for e in errors(rooted))
+
+
+def test_a_multiline_conditional_fails(tmp_path: Path) -> None:
+    js = 'el.textContent = busy\n  ? "Stop"\n  : "Send";'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    found = errors(rooted)
+    assert any("visible text is not keyed: 'Stop'" in e for e in found)
+    assert any("visible text is not keyed: 'Send'" in e for e in found)
+
+
+def test_a_conditional_set_attribute_fails(tmp_path: Path) -> None:
+    js = 'el.setAttribute("title", busy ? "Stop" : "Send");'
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert any("visible text is not keyed: 'Stop'" in e for e in errors(rooted))
+
+
+def test_counted_noun_backtick_source_is_compared(tmp_path: Path) -> None:
+    js = 'tn("settings.usage.calls", n, `${n} call`, `${n} calls`);'
+    rooted = tree(
+        tmp_path,
+        html="",
+        catalog={"settings.usage.calls": "{count} 次调用"},
+        js=js,
+    )
+    assert errors(rooted) == []
+
+
+def test_counted_noun_divergent_sources_fail(tmp_path: Path) -> None:
+    js = (
+        'tn("settings.usage.calls", n, `${n} call`, `${n} calls`);\n'
+        'tn("settings.usage.calls", m, `${m} query`, `${m} queries`);'
+    )
+    rooted = tree(
+        tmp_path,
+        html="",
+        catalog={"settings.usage.calls": "{count} 次调用"},
+        js=js,
+    )
+    assert any("different English text" in e for e in errors(rooted))
+
+
 def test_conditional_js_literal_fails(tmp_path: Path) -> None:
     js = 'const el = {}; el.textContent = busy ? "Stop" : "Send";'
     rooted = tree(tmp_path, html="", catalog={}, js=js)

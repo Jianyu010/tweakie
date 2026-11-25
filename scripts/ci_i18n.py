@@ -113,6 +113,11 @@ def is_unkeyed_copy(text: str) -> bool:
         return False
     if "://" in text:
         return False
+    # Model ids and environment variable names are technical data, not interface copy.
+    if re.fullmatch(r"[a-z0-9][a-z0-9._/-]*", text) and re.search(r"[._/-]|\d", text):
+        return False
+    if re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+", text):
+        return False
     # Numbers, punctuation and symbols carry no words to translate.
     return re.search(r"[A-Za-z一-鿿]", text) is not None
 
@@ -188,7 +193,11 @@ class PageCollector(HTMLParser):
 T_CALL = re.compile(r'\bt\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)', re.S)
 TN_KEY = re.compile(r'\btn\(\s*"([^"]+)"')
 TN_CALL = re.compile(
-    r'\btn\(\s*"([^"]+)"\s*,\s*[^,]+,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)',
+    r'\btn\(\s*"([^"]+)"\s*,\s*[^,]+,\s*'
+    r'(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'|`((?:[^`\\]|\\.)*)`)'
+    r"\s*,\s*"
+    r'(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'|`((?:[^`\\]|\\.)*)`)'
+    r"\s*,?\s*\)",
     re.S,
 )
 PAIR = re.compile(r'\[\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]')
@@ -204,12 +213,28 @@ VISIBLE_SET_ATTRIBUTE = re.compile(
     + VISIBLE_LITERAL
     + r"\s*\)"
 )
-# A conditional is still a literal unless each branch goes through t/tn/tf.
+# A conditional is still a literal unless the whole RHS is a t/tn/tf call. The lookahead
+# keeps a correctly keyed `t(cond ? "key-a" : "key-b", cond ? "A" : "B")` out of this check.
 VISIBLE_CONDITIONAL = re.compile(
-    rf'\.(?:{VISIBLE_SINK})\s*=\s*[^;\n]*?\?\s*{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}'
+    rf'\.(?:{VISIBLE_SINK})\s*=\s*(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*'
+    rf"{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
 )
 VISIBLE_PROPERTY_CONDITIONAL = re.compile(
-    rf'\b(?:{VISIBLE_SINK})\s*:\s*[^,}}\n]*?\?\s*{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}'
+    rf'\b(?:{VISIBLE_SINK})\s*:\s*(?!\s*(?:t|tn|tf)\s*\()[^,}}]*?\?\s*'
+    rf"{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
+)
+VISIBLE_SET_ATTRIBUTE_CONDITIONAL = re.compile(
+    r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
+    rf"[^;]*?\?\s*{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
+)
+# One branch translated and one literal is still a literal.
+VISIBLE_MIXED_ELSE = re.compile(
+    rf'\.(?:{VISIBLE_SINK})\s*=\s*(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*'
+    rf"(?:t|tn|tf)\s*\([^;]*?:\s*{VISIBLE_LITERAL}"
+)
+VISIBLE_MIXED_THEN = re.compile(
+    rf'\.(?:{VISIBLE_SINK})\s*=\s*(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*'
+    rf"{VISIBLE_LITERAL}\s*:\s*(?:t|tn|tf)\s*\("
 )
 RUST_LITERAL = re.compile(r'"([^"\n]+)"')
 TR_CALL = re.compile(r'\btr\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
@@ -230,9 +255,16 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
     for key, english in T_CALL.findall(body):
         if is_key(key):
             sources.add(key, english, f"{path.name}:t")
-    for key, one, many in TN_CALL.findall(body):
-        if is_key(key):
-            sources.add(key, " / ".join((one, many)) + " {count}", f"{path.name}:tn")
+    for match in TN_CALL.finditer(body):
+        key = match.group(1)
+        if not is_key(key):
+            continue
+        one = next(group for group in match.groups()[1:4] if group is not None)
+        many = next(group for group in match.groups()[4:7] if group is not None)
+        # `${n}` is the same number under any variable name; compare the static words.
+        one = normalize(re.sub(r"\$\{[^}]*\}", "", one))
+        many = normalize(re.sub(r"\$\{[^}]*\}", "", many))
+        sources.add(key, f"{one} / {many} {{count}}", f"{path.name}:tn")
     for key, english in PAIR.findall(body):
         if is_key(key):
             sources.add(key, english, f"{path.name}:map")
@@ -242,6 +274,9 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
         VISIBLE_SET_ATTRIBUTE,
         VISIBLE_CONDITIONAL,
         VISIBLE_PROPERTY_CONDITIONAL,
+        VISIBLE_SET_ATTRIBUTE_CONDITIONAL,
+        VISIBLE_MIXED_ELSE,
+        VISIBLE_MIXED_THEN,
     ):
         for match in pattern.finditer(body):
             for literal in (group for group in match.groups() if group is not None):
