@@ -1069,6 +1069,207 @@ mod tests {
         );
     }
 
+    /// Live evidence for plan S5-5: what the frame track costs under the flipped default. One
+    /// real `Recorder` warms up for 15 s, runs a minute under the default `Text` policy, then a
+    /// minute under `Legacy` through the runtime switch, then a minute back under `Text`, on the
+    /// same host and session. The two `Text` samples bracket the `Legacy` one, so the report can
+    /// show the CPU range and the working set's high-water drift. Prints wall time, this
+    /// process's CPU seconds and working set for each phase, and what the snapshot retains —
+    /// never what was on screen. Run with `cargo test --release -p probe-cli -- --ignored
+    /// --nocapture frame_track_cost_evidence`; the debug profile is not representative.
+    #[test]
+    #[ignore = "live: captures the real screen; needs an interactive desktop"]
+    fn frame_track_cost_evidence() {
+        use recorder::api::{FramePolicy, RecorderConfig};
+
+        let driver = current_driver();
+        let allow: Vec<String> = match driver.running_apps() {
+            Ok(apps) => apps.into_iter().map(|app| app.id).collect(),
+            Err(error) => {
+                println!("frame cost evidence: no app list on this platform ({error})");
+                return;
+            }
+        };
+        // The recorder forwards the list to the driver, but the read below goes through the
+        // driver directly: apply it here too, as `main()` and `daemon_service()` do.
+        driver.set_allowed_apps(allow.clone());
+        let recorder = Recorder::with_config(driver.clone(), RecorderConfig::default());
+        recorder.set_allowed_apps(allow);
+        recorder.start();
+        assert_eq!(
+            recorder.frame_policy(),
+            FramePolicy::Text,
+            "the phase labeled text must run the default policy"
+        );
+        // Keep start-up work and the first captures out of the measured window.
+        std::thread::sleep(Duration::from_secs(15));
+
+        let text = sample_phase(&recorder, "text", 60);
+        recorder.set_frame_policy(FramePolicy::Legacy);
+        assert_eq!(
+            recorder.frame_policy(),
+            FramePolicy::Legacy,
+            "the switch must take effect before the legacy phase"
+        );
+        let legacy = sample_phase(&recorder, "legacy", 60);
+        recorder.set_frame_policy(FramePolicy::Text);
+        assert_eq!(
+            recorder.frame_policy(),
+            FramePolicy::Text,
+            "the switch back must take effect before the second text phase"
+        );
+        let text_after = sample_phase(&recorder, "text after legacy", 60);
+        recorder.stop();
+
+        for phase in [text, legacy, text_after] {
+            let cpu = match phase.cpu_seconds {
+                Some(cpu) => format!(
+                    "{cpu:.2} s ({:.1}% of one core)",
+                    cpu / phase.wall_seconds * 100.0
+                ),
+                None => "not readable".into(),
+            };
+            let rss = phase.rss_bytes.map_or("not readable".into(), |bytes| {
+                format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+            });
+            println!(
+                "frame cost evidence [{}]: {:.1} s, cpu {cpu}, rss {rss}, {} frame(s) / {} bytes \
+                 retained, {} with a cursor crop",
+                phase.label, phase.wall_seconds, phase.frames, phase.bytes, phase.crops,
+            );
+        }
+
+        // The text ring costs one focused-window read each time a page settles. `ui_tree` is the
+        // accessible reader's first step and runs in this process, so timing it measures the
+        // read's own cost; what it found is dropped, never printed. This is a proxy for a body
+        // read, not the body reader itself. Only successful reads count: an `Err` (permission,
+        // unsupported platform) costs no tree walk and would misstate the ring's price. The
+        // reads run as one batch between two stats samples: a per-read delta would charge the
+        // stats tool's own spawn to the read and quantise the remainder to one OS clock tick.
+        let expected_pid = driver.focused_app().ok().and_then(|app| app.pid);
+        const READS: usize = 20;
+        let before = process_stats().map(|(cpu, _)| cpu);
+        let batch_started = Instant::now();
+        let mut walls = Vec::new();
+        let mut failed = 0;
+        for _ in 0..READS {
+            let started = Instant::now();
+            let read = driver.ui_tree(&UiTreeRequest {
+                expected_pid,
+                ..UiTreeRequest::default()
+            });
+            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if read.is_ok() {
+                walls.push(wall_ms);
+            } else {
+                failed += 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let batch_seconds = batch_started.elapsed().as_secs_f64();
+        let cpu = match (before, process_stats().map(|(cpu, _)| cpu)) {
+            (Some(start), Some(end)) if !walls.is_empty() => {
+                Some((end - start).max(0.0) * 1000.0 / walls.len() as f64)
+            }
+            _ => None,
+        };
+        if walls.is_empty() {
+            println!("frame cost evidence [uia read]: no read succeeded ({failed} failed)");
+        } else {
+            walls.sort_by(f64::total_cmp);
+            let median = walls[walls.len() / 2];
+            let cpu = cpu.map_or("not readable".into(), |cpu| format!("{cpu:.1} ms cpu/read"));
+            println!(
+                "frame cost evidence [uia read]: {}/{} read(s) in a {batch_seconds:.1} s batch, \
+                 median {median:.1} ms wall, {cpu} ({failed} failed)",
+                walls.len(),
+                READS,
+            );
+        }
+    }
+
+    /// One phase's numbers: the process may do the sampling work itself, so the child that reads
+    /// the OS's accounting stays out of them.
+    struct Phase {
+        label: &'static str,
+        wall_seconds: f64,
+        cpu_seconds: Option<f64>,
+        rss_bytes: Option<u64>,
+        frames: usize,
+        bytes: usize,
+        crops: usize,
+    }
+
+    fn sample_phase(recorder: &Recorder, label: &'static str, seconds: u64) -> Phase {
+        let before = process_stats();
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_secs(seconds));
+        let wall_seconds = started.elapsed().as_secs_f64();
+        let after = process_stats();
+        let clip = recorder.snapshot(Duration::from_secs(600));
+        let bytes = clip
+            .frames
+            .iter()
+            .map(|f| f.jpeg.len() + f.cursor_crop.as_ref().map_or(0, |c| c.jpeg.len()))
+            .sum();
+        Phase {
+            label,
+            wall_seconds,
+            cpu_seconds: match (before, after) {
+                (Some((start, _)), Some((end, _))) => Some((end - start).max(0.0)),
+                _ => None,
+            },
+            rss_bytes: after.map(|(_, bytes)| bytes),
+            frames: clip.frames.len(),
+            bytes,
+            crops: clip
+                .frames
+                .iter()
+                .filter(|f| f.cursor_crop.is_some())
+                .count(),
+        }
+    }
+
+    /// This process's CPU seconds and working set from the OS's own accounting.
+    #[cfg(windows)]
+    fn process_stats() -> Option<(f64, u64)> {
+        let script = format!(
+            "$p = Get-Process -Id {}; Write-Output (\"{{0}} {{1}}\" -f \
+             [int64]$p.TotalProcessorTime.TotalMilliseconds, [int64]$p.WorkingSet64)",
+            std::process::id()
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut parts = text.split_whitespace();
+        let millis: i64 = parts.next()?.parse().ok()?;
+        let rss: u64 = parts.next()?.parse().ok()?;
+        Some((millis as f64 / 1000.0, rss))
+    }
+
+    /// `ps -o time=` prints `[[hh:]mm:]ss[.cc]` on macOS.
+    #[cfg(target_os = "macos")]
+    fn process_stats() -> Option<(f64, u64)> {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "time=,rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut parts = text.split_whitespace();
+        let cpu = parts.next()?.split(':').try_fold(0.0, |total, field| {
+            Some(total * 60.0 + field.parse::<f64>().ok()?)
+        })?;
+        let rss_kib: u64 = parts.next()?.parse().ok()?;
+        Some((cpu, rss_kib * 1024))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn process_stats() -> Option<(f64, u64)> {
+        None
+    }
+
     #[test]
     fn a_launch_token_is_read_only_from_its_own_variable() {
         assert_eq!(media_fetch_token(|_| None), None, "absent keeps fetch off");
