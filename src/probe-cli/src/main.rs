@@ -1070,8 +1070,10 @@ mod tests {
     }
 
     /// Live evidence for plan S5-5: what the frame track costs under the flipped default. One
-    /// real `Recorder` runs a minute under the default `Text` policy, then a minute under
-    /// `Legacy` through the runtime switch, on the same host and session. Prints wall time, this
+    /// real `Recorder` warms up for 15 s, runs a minute under the default `Text` policy, then a
+    /// minute under `Legacy` through the runtime switch, then a minute back under `Text`, on the
+    /// same host and session. The two `Text` samples bracket the `Legacy` one, so the report can
+    /// show the CPU range and the working set's high-water drift. Prints wall time, this
     /// process's CPU seconds and working set for each phase, and what the snapshot retains —
     /// never what was on screen. Run with `cargo test --release -p probe-cli -- --ignored
     /// --nocapture frame_track_cost_evidence`; the debug profile is not representative.
@@ -1088,16 +1090,38 @@ mod tests {
                 return;
             }
         };
+        // The recorder forwards the list to the driver, but the read below goes through the
+        // driver directly: apply it here too, as `main()` and `daemon_service()` do.
+        driver.set_allowed_apps(allow.clone());
         let recorder = Recorder::with_config(driver.clone(), RecorderConfig::default());
         recorder.set_allowed_apps(allow);
         recorder.start();
+        assert_eq!(
+            recorder.frame_policy(),
+            FramePolicy::Text,
+            "the phase labeled text must run the default policy"
+        );
+        // Keep start-up work and the first captures out of the measured window.
+        std::thread::sleep(Duration::from_secs(15));
 
         let text = sample_phase(&recorder, "text", 60);
         recorder.set_frame_policy(FramePolicy::Legacy);
+        assert_eq!(
+            recorder.frame_policy(),
+            FramePolicy::Legacy,
+            "the switch must take effect before the legacy phase"
+        );
         let legacy = sample_phase(&recorder, "legacy", 60);
+        recorder.set_frame_policy(FramePolicy::Text);
+        assert_eq!(
+            recorder.frame_policy(),
+            FramePolicy::Text,
+            "the switch back must take effect before the second text phase"
+        );
+        let text_after = sample_phase(&recorder, "text after legacy", 60);
         recorder.stop();
 
-        for phase in [text, legacy] {
+        for phase in [text, legacy, text_after] {
             let cpu = match phase.cpu_seconds {
                 Some(cpu) => format!(
                     "{cpu:.2} s ({:.1}% of one core)",
@@ -1118,29 +1142,44 @@ mod tests {
         // The text ring costs one focused-window read each time a page settles. `ui_tree` is the
         // accessible reader's first step and runs in this process, so timing it measures the
         // read's own cost; what it found is dropped, never printed. This is a proxy for a body
-        // read, not the body reader itself.
+        // read, not the body reader itself. Only successful reads count: an `Err` (permission,
+        // unsupported platform) costs no tree walk and would misstate the ring's price.
+        let expected_pid = driver.focused_app().ok().and_then(|app| app.pid);
         let mut walls = Vec::new();
         let mut cpus = Vec::new();
+        let mut failed = 0;
         for _ in 0..3 {
             let before = process_stats().map(|(cpu, _)| cpu);
             let started = Instant::now();
-            let _ = driver.ui_tree(&UiTreeRequest::default());
-            walls.push(started.elapsed().as_secs_f64() * 1000.0);
-            if let (Some(start), Some((end, _))) = (before, process_stats()) {
-                cpus.push(((end - start).max(0.0)) * 1000.0);
+            let read = driver.ui_tree(&UiTreeRequest {
+                expected_pid,
+                ..UiTreeRequest::default()
+            });
+            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if read.is_ok() {
+                walls.push(wall_ms);
+                if let (Some(start), Some((end, _))) = (before, process_stats()) {
+                    cpus.push(((end - start).max(0.0)) * 1000.0);
+                }
+            } else {
+                failed += 1;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        walls.sort_by(f64::total_cmp);
-        cpus.sort_by(f64::total_cmp);
-        let median = walls[walls.len() / 2];
-        let cpu = cpus
-            .get(cpus.len() / 2)
-            .map_or("not readable".into(), |cpu| format!("{cpu:.1} ms cpu"));
-        println!(
-            "frame cost evidence [uia read]: n={}, median {median:.1} ms wall, {cpu}",
-            walls.len(),
-        );
+        if walls.is_empty() {
+            println!("frame cost evidence [uia read]: no read succeeded ({failed} failed)");
+        } else {
+            walls.sort_by(f64::total_cmp);
+            cpus.sort_by(f64::total_cmp);
+            let median = walls[walls.len() / 2];
+            let cpu = cpus
+                .get(cpus.len() / 2)
+                .map_or("not readable".into(), |cpu| format!("{cpu:.1} ms cpu"));
+            println!(
+                "frame cost evidence [uia read]: n={}, median {median:.1} ms wall, {cpu} ({failed} failed)",
+                walls.len(),
+            );
+        }
     }
 
     /// One phase's numbers: the process may do the sampling work itself, so the child that reads
