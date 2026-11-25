@@ -230,6 +230,40 @@ def test_counted_noun_divergent_sources_fail(tmp_path: Path) -> None:
     assert any("different English text" in e for e in errors(rooted))
 
 
+def test_a_keyed_conditional_inside_set_attribute_passes(tmp_path: Path) -> None:
+    js = 'el.setAttribute("title", t("panel.save-or-delete", cond ? "Delete" : "Save"));'
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.save-or-delete": "删除或保存"}, js=js)
+    assert errors(rooted) == []
+
+
+def test_a_mixed_property_conditional_fails(tmp_path: Path) -> None:
+    js = 'Object.assign(el, { textContent: cond ? t("panel.stop", "Stop") : "Send" });'
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.stop": "停止"}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_a_mixed_set_attribute_conditional_fails(tmp_path: Path) -> None:
+    js = 'el.setAttribute("title", cond ? t("panel.stop", "Stop") : "Send");'
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.stop": "停止"}, js=js)
+    assert any("visible text is not keyed: 'Send'" in e for e in errors(rooted))
+
+
+def test_short_lowercase_copy_is_not_technical(tmp_path: Path) -> None:
+    for index, text in enumerate(["done.", "auto-save", "sign-in"]):
+        rooted = tree(tmp_path / str(index), html=f"<span>{text}</span>", catalog={})
+        assert any("visible text is not keyed" in e for e in errors(rooted)), text
+
+
+def test_technical_tokens_are_allowed(tmp_path: Path) -> None:
+    js = (
+        'el.textContent = "claude-opus-5-5";\n'
+        'el.setAttribute("aria-label", "OPENAI_API_KEY");\n'
+        'el.title = "settings.json";'
+    )
+    rooted = tree(tmp_path, html="", catalog={}, js=js)
+    assert errors(rooted) == []
+
+
 def test_conditional_js_literal_fails(tmp_path: Path) -> None:
     js = 'const el = {}; el.textContent = busy ? "Stop" : "Send";'
     rooted = tree(tmp_path, html="", catalog={}, js=js)

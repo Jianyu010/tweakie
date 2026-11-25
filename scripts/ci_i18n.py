@@ -113,8 +113,14 @@ def is_unkeyed_copy(text: str) -> bool:
         return False
     if "://" in text:
         return False
-    # Model ids and environment variable names are technical data, not interface copy.
-    if re.fullmatch(r"[a-z0-9][a-z0-9._/-]*", text) and re.search(r"[._/-]|\d", text):
+    # Technical data: model ids carry a digit, file names a known extension, and environment
+    # variable names are uppercase with underscores. A plain lowercase or hyphenated word is
+    # still interface copy (`done.`, `auto-save`, `sign-in`).
+    if re.fullmatch(r"[a-z0-9][a-z0-9._/-]*", text) and re.search(r"\d", text):
+        return False
+    if re.fullmatch(
+        r"[A-Za-z0-9._-]+\.(?:json|toml|md|html?|js|css|png|svg|txt|sh|rs|exe)", text
+    ):
         return False
     if re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+", text):
         return False
@@ -220,12 +226,12 @@ VISIBLE_CONDITIONAL = re.compile(
     rf"{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
 )
 VISIBLE_PROPERTY_CONDITIONAL = re.compile(
-    rf'\b(?:{VISIBLE_SINK})\s*:\s*(?!\s*(?:t|tn|tf)\s*\()[^,}}]*?\?\s*'
+    rf'\b(?:{VISIBLE_SINK})\s*:\s*(?!\s*(?:t|tn|tf)\s*\()(?:[^;,}}]|\([^()]*\))*?\?\s*'
     rf"{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
 )
 VISIBLE_SET_ATTRIBUTE_CONDITIONAL = re.compile(
     r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
-    rf"[^;]*?\?\s*{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
+    rf"(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*{VISIBLE_LITERAL}\s*:\s*{VISIBLE_LITERAL}"
 )
 # One branch translated and one literal is still a literal.
 VISIBLE_MIXED_ELSE = re.compile(
@@ -234,6 +240,24 @@ VISIBLE_MIXED_ELSE = re.compile(
 )
 VISIBLE_MIXED_THEN = re.compile(
     rf'\.(?:{VISIBLE_SINK})\s*=\s*(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*'
+    rf"{VISIBLE_LITERAL}\s*:\s*(?:t|tn|tf)\s*\("
+)
+VISIBLE_PROPERTY_MIXED_ELSE = re.compile(
+    rf'\b(?:{VISIBLE_SINK})\s*:\s*(?!\s*(?:t|tn|tf)\s*\()(?:[^;,}}]|\([^()]*\))*?\?\s*'
+    rf"(?:t|tn|tf)\s*\([^;}}]*?:\s*{VISIBLE_LITERAL}"
+)
+VISIBLE_PROPERTY_MIXED_THEN = re.compile(
+    rf'\b(?:{VISIBLE_SINK})\s*:\s*(?!\s*(?:t|tn|tf)\s*\()(?:[^;,}}]|\([^()]*\))*?\?\s*'
+    rf"{VISIBLE_LITERAL}\s*:\s*(?:t|tn|tf)\s*\("
+)
+VISIBLE_SET_ATTRIBUTE_MIXED_ELSE = re.compile(
+    r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
+    rf"(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*"
+    rf"(?:t|tn|tf)\s*\([^;]*?:\s*{VISIBLE_LITERAL}"
+)
+VISIBLE_SET_ATTRIBUTE_MIXED_THEN = re.compile(
+    r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
+    rf"(?!\s*(?:t|tn|tf)\s*\()[^;]*?\?\s*"
     rf"{VISIBLE_LITERAL}\s*:\s*(?:t|tn|tf)\s*\("
 )
 RUST_LITERAL = re.compile(r'"([^"\n]+)"')
@@ -277,6 +301,10 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
         VISIBLE_SET_ATTRIBUTE_CONDITIONAL,
         VISIBLE_MIXED_ELSE,
         VISIBLE_MIXED_THEN,
+        VISIBLE_PROPERTY_MIXED_ELSE,
+        VISIBLE_PROPERTY_MIXED_THEN,
+        VISIBLE_SET_ATTRIBUTE_MIXED_ELSE,
+        VISIBLE_SET_ATTRIBUTE_MIXED_THEN,
     ):
         for match in pattern.finditer(body):
             for literal in (group for group in match.groups() if group is not None):
