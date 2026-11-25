@@ -596,7 +596,7 @@ mod tests {
     fn records_changed_frames_focus_and_clicks() {
         let driver = Arc::new(FakeDriver::default());
         *driver.app.lock().unwrap() = "Safari".into();
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
 
@@ -1656,7 +1656,7 @@ mod tests {
         driver.switch_to("Preview", "com.apple.Preview");
         driver.set_displays(&[1, 2]);
         driver.window_display_unknown.store(true, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| {
             let clip = r.snapshot(window());
@@ -1758,7 +1758,7 @@ mod tests {
             driver,
             RecorderConfig {
                 cursor_crop_size: None,
-                ..fast()
+                ..legacy()
             },
         );
         r.start();
@@ -1777,7 +1777,7 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         driver.cursor_display.store(2, Ordering::Relaxed);
         driver.screenshot_display.store(1, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
         let clip = r.snapshot(window());
@@ -1957,7 +1957,7 @@ mod tests {
     fn a_tail_while_tweakie_stays_in_front_is_empty() {
         let driver = Arc::new(FakeDriver::default());
         driver.own_front.store(true, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         let tail = r.tail(
             TailKind::Return,
@@ -2104,7 +2104,7 @@ mod tests {
         for reason in [PauseReason::SecureInput, PauseReason::ScreenLocked] {
             let driver = Arc::new(FakeDriver::default());
             *driver.paused.lock().unwrap() = Some(reason);
-            let r = Recorder::with_config(driver.clone(), fast());
+            let r = Recorder::with_config(driver.clone(), legacy());
             r.start();
             let tail = r.tail(
                 TailKind::Return,
@@ -2364,7 +2364,7 @@ mod tests {
     fn switching_to_text_clears_a_frames_issue_from_the_old_track() {
         let driver = Arc::new(FakeDriver::default());
         driver.screenshot_fails.store(true, Ordering::Relaxed);
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(
             eventually(|| r
