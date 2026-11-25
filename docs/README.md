@@ -17,6 +17,7 @@ Read [protocols](protocols/README.md) first. Select other areas below as needed.
 | [plans](plans/README.md) | Milestones and ordered implementation plans. |
 | [ops](ops/README.md) | Runbooks, nightly use-case runner and privacy ship gate. |
 | [Windows driver guide](windows-driver.md) | How to implement and verify an `OsDriver` on Windows and macOS. |
+| [i18n](i18n/README.md) | Interface keys, the Simplified Chinese catalog, translation style and the `make i18n` gate. |
 | [updates](updates/README.md) | Pending documentation-history fragments (plus [status](status/README.md) feature status fragments). |
 
 ## Workspace crate map (src/)
