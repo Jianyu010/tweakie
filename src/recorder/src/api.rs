@@ -734,7 +734,7 @@ mod tests {
     fn returning_from_an_excluded_app_keeps_the_safe_stretch_before_it() {
         let driver = Arc::new(FakeDriver::default());
         driver.switch_to("Mail", "com.apple.mail");
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.set_allowed_apps(vec!["com.apple.mail".into()]);
         r.start();
         // A frame and a named focus event from the allowed app.
