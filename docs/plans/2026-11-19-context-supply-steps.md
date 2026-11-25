@@ -400,6 +400,8 @@ v2 稿从"S5-3 加闸（默认 Legacy）"直接跳到"S5-5 删码"，中间**没
 
 **S5-4 实施记录（#330，2026-11-24）**：`FramePolicy` 的 `#[default]` 从 `Legacy` 改为 `Text`，`RecorderConfig::default()` 因此以 `Text` 启动：正文环接管历史，"刚才那页"由最多 4 张稳定关键帧兜底，密集/稀疏轨、光标裁切与 tail 帧默认关闭。回退是一行——`RecorderConfig { frame_policy: FramePolicy::Legacy, ..default }`，运行时也可 `Recorder::set_frame_policy(FramePolicy::Legacy)`——切回后从当刻重新采密集帧，不恢复 `Text` 期间没有保留的画面。发版说明口径："正文环接管历史，帧轨可一键回退"。事件、点击/滚动、正文环与全部隐私闸门不受影响；原先依赖密集轨的 recorder 测试改为显式使用 `legacy()` 夹具，`Text` 路径由 `text_policy_recorder()` 与默认值断言覆盖。S5-5（#331）随后按翻转后的默认做对照测量。
 
+**S5-5 实施记录（#331，2026-11-25）**：`probe-cli` 新增忽略型实测 `frame_track_cost_evidence`（真实桌面、release 构建、只打印计数）：同一个 recorder 先跑 60 s 默认 `Text`，再运行时切 `Legacy` 跑 60 s。两次运行：`Text` 5.6–6.3 s CPU/min（单核 9.3–10.4%）、工作集 33–38 MiB、保留 0–1 张关键帧（≤34 KB、无裁切）；`Legacy` 12.0–12.5 s CPU/min（20.0–20.8%）、41–56 MiB、9–56 帧（1.7–13.5 MB，全部带裁切）。所以主屏编码从约 14 400 次/h 降到约 3 600 次/h（不再有光标裁切），但**不是 0**——稳定判定仍需 1 s 一次的抓图；常驻 CPU 大致减半（每核每小时约 12 min → 6 min），副屏两档都保持 2 s/块。场景 2 经本地网关复测（answer `DeepSeek-V4.1-Flash-1017`、judge `GLM-5.3`，各 1 次）：`scrolled-figure` 与 `scrolled-code` 的 raw(B⁺) 均 1.00，screen-only/text/text-only 均 0.00，与翻转前一致——带"刚才那屏"的包仍能答，纯正文仍不能，这正是关键帧中间态要兜住的东西。正文环：一次 `ui_tree` 代理读中位数 33.6 ms wall / 31.0 ms CPU，计划的 10–40 s CPU/天约合 320–1,300 次稳定切换/天；环本身只是 hash 加 ≤6 段 ×400 字。macOS 未测（需在交互桌面上跑同一忽略测试），正文 reader 的真实耗时主要在目标进程，未单独分离。详见 `docs/updates/2026-11-25-frame-track-cost.md`。
+
 ---
 
 ## 10. 阶段 S6：判读（6 步，M3）
