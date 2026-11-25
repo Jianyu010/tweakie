@@ -1309,7 +1309,7 @@ mod tests {
     fn a_frame_taken_while_focus_moves_is_dropped() {
         let driver = Arc::new(FakeDriver::default());
         *driver.app.lock().unwrap() = "Safari".into();
-        let r = Recorder::with_config(driver.clone(), fast());
+        let r = Recorder::with_config(driver.clone(), legacy());
         r.start();
         assert!(eventually(|| r.snapshot(window()).frames.len() == 1));
         driver.picture.store(1, Ordering::Relaxed);
@@ -2502,7 +2502,7 @@ mod tests {
             RecorderConfig {
                 // No further capture after the first, so only the snapshot reads the revision.
                 frame_interval: Duration::from_secs(60),
-                ..fast()
+                ..legacy()
             },
         );
         r.start();
