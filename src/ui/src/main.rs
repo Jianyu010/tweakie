@@ -2916,8 +2916,11 @@ fn open_settings_page(app: &AppHandle, page: Option<&str>) -> bool {
 
     if let Some(w) = app.get_webview_window(SETTINGS) {
         // A minimized window would be shown while still minimized, so asking for Settings
-        // again would look like nothing happened.
-        let _ = w.unminimize();
+        // again would look like nothing happened. Only then: `SW_RESTORE` also un-maximizes,
+        // and a maximized Settings window must stay maximized.
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
         let _ = w.show();
         let _ = w.set_focus();
         if let Some(page) = page {
