@@ -1,0 +1,298 @@
+"""Bilingual UI catalog check (issue #377). Standard library only.
+
+English is the source language and lives inline in the pages and Rust code. Every user-facing
+string carries a catalog key; the flat Simplified Chinese catalog
+(``src/ui/ui/i18n/zh-Hans.json``) must translate every key and nothing else.
+
+The check fails when:
+
+- a keyed string has no catalog entry, or the catalog has a key no source uses;
+- a placeholders in the English source and the Chinese value differ (``{name}``, and ``{count}``
+  for counted nouns);
+- two source sites define different English text for one key;
+- a visible HTML text node is neither keyed nor an allowed literal (the brand and symbols);
+- a catalog value is empty or the catalog repeats a key.
+
+Run: ``python3 scripts/ci_i18n.py`` (``make i18n``; part of ``make check``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+UI = Path("src/ui/ui")
+RUST = Path("src/ui/src")
+CATALOG = Path("src/ui/ui/i18n/zh-Hans.json")
+
+# Namespaces that hold interface copy. Filtering by prefix keeps bundle ids (`com.apple.mail`),
+# file names (`rules.toml`, `settings.json`) and rule-file keys (`budgets.*`) out of the key set.
+KEY_PREFIXES = (
+    "avatar.",
+    "bubble.",
+    "panel.",
+    "settings.",
+    "usage.",
+    "activation.",
+    "error.",
+    "claude.",
+    "hotkey.",
+    "tray.",
+    "window.",
+    "permission.",
+    "agent.",
+    "advanced.",
+)
+RULE_NOTE_PREFIX = "rules.note-"
+
+# Text that is deliberately not translated: the brand and bare symbols.
+UNKEYED_OK = {"Tweakie", "×", "●", "•", "·", "—", "–", "…"}
+
+# `tn` always fills `{count}`. A key composed with a later `tf` may carry a fill name the
+# fallback template hides inside `${...}`; list those explicitly.
+TN_EXTRA = {"panel.details.hour": {"tokens"}}
+
+ATTRIBUTES = {
+    "data-i18n-title": "title",
+    "data-i18n-aria-label": "aria-label",
+    "data-i18n-placeholder": "placeholder",
+    "data-i18n-alt": "alt",
+}
+
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+
+KEY_SHAPE = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$")
+FILE_SUFFIXES = {"html", "htm", "json", "js", "toml", "exe", "md", "css", "svg", "png", "ico", "txt", "sh", "rs"}
+
+
+def is_key(text: str) -> bool:
+    """An interface-catalog key, not a file name or a rule-file key."""
+    if text.rsplit(".", 1)[-1] in FILE_SUFFIXES or not KEY_SHAPE.match(text):
+        return False
+    return text.startswith(RULE_NOTE_PREFIX) or text.startswith(KEY_PREFIXES)
+
+
+@dataclass
+class Sources:
+    """English source text per key, with the places each key appeared."""
+
+    text: dict[str, list[str]] = field(default_factory=dict)
+    where: dict[str, list[str]] = field(default_factory=dict)
+    counted: set[str] = field(default_factory=set)
+
+    def add(self, key: str, english: str | None, where: str) -> None:
+        self.where.setdefault(key, []).append(where)
+        if english is not None:
+            self.text.setdefault(key, []).append(english)
+
+
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+class PageCollector(HTMLParser):
+    """Collects data-i18n keys, their English text and attribute sources, and unkeyed text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.sources = Sources()
+        self.stack: list[dict] = []
+        self.unkeyed: list[str] = []
+        self.file = ""
+
+    def _attributes(self, tag: str, attrs: list[tuple[str, str | None]]) -> dict[str, str | None]:
+        attributes = dict(attrs)
+        for data, source in ATTRIBUTES.items():
+            key = attributes.get(data)
+            if key is None:
+                continue
+            english = attributes.get(source)
+            self.sources.add(
+                key,
+                normalize(english) if english is not None else None,
+                f"{self.file}:<{tag} {data}>",
+            )
+        return attributes
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = self._attributes(tag, attrs)
+        if tag in VOID:
+            return
+        self.stack.append({"tag": tag, "key": attributes.get("data-i18n"), "parts": []})
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._attributes(tag, attrs)
+
+    def handle_data(self, data: str) -> None:
+        if any(frame["tag"] in {"script", "style", "title"} for frame in self.stack):
+            return
+        for frame in reversed(self.stack):
+            if frame["key"] is not None:
+                frame["parts"].append(data)
+                return
+        text = normalize(data)
+        if text and text not in UNKEYED_OK:
+            self.unkeyed.append(text)
+
+    def handle_endtag(self, tag: str) -> None:
+        index = next((i for i in range(len(self.stack) - 1, -1, -1) if self.stack[i]["tag"] == tag), None)
+        if index is None:
+            return
+        frame = self.stack.pop(index)
+        if frame["key"] is not None:
+            self.sources.add(frame["key"], normalize("".join(frame["parts"])), f"{self.file}:<{tag}>")
+        del self.stack[index:]
+
+    def feed_file(self, path: Path) -> list[str]:
+        self.file = path.name
+        self.feed(path.read_text(encoding="utf-8"))
+        self.close()
+        return self.unkeyed
+
+
+T_CALL = re.compile(r'\bt\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)', re.S)
+TN_KEY = re.compile(r'\btn\(\s*"([^"]+)"')
+TN_CALL = re.compile(
+    r'\btn\(\s*"([^"]+)"\s*,\s*[^,]+,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)',
+    re.S,
+)
+PAIR = re.compile(r'\[\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]')
+JS_LITERAL = re.compile(r'"([^"\n]+)"')
+RUST_LITERAL = re.compile(r'"([^"\n]+)"')
+TR_CALL = re.compile(r'\btr\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
+TR_IN_CALL = re.compile(r'\btr_in\(\s*[^,]+,\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
+LABEL_SPEC = re.compile(r'label_key:\s*"([^"]+)"[^}]*?label:\s*"((?:[^"\\]|\\.)*)"', re.S)
+
+
+def collect_js(path: Path, sources: Sources) -> None:
+    body = path.read_text(encoding="utf-8")
+    for key in JS_LITERAL.findall(body):
+        if is_key(key):
+            sources.add(key, None, f"{path.name}:key")
+    for key in TN_KEY.findall(body):
+        if is_key(key):
+            sources.counted.add(key)
+    for key, english in T_CALL.findall(body):
+        if is_key(key):
+            sources.add(key, english, f"{path.name}:t")
+    for key, one, many in TN_CALL.findall(body):
+        if is_key(key):
+            sources.add(key, " / ".join((one, many)) + " {count}", f"{path.name}:tn")
+    for key, english in PAIR.findall(body):
+        if is_key(key):
+            sources.add(key, english, f"{path.name}:map")
+
+
+def collect_rust(path: Path, sources: Sources) -> None:
+    body = path.read_text(encoding="utf-8")
+    for key in RUST_LITERAL.findall(body):
+        if is_key(key):
+            sources.add(key, None, f"{path.name}:key")
+    for key, english in TR_CALL.findall(body) + TR_IN_CALL.findall(body):
+        if is_key(key):
+            sources.add(key, english, f"{path.name}:tr")
+    for key, english in LABEL_SPEC.findall(body):
+        if is_key(key):
+            sources.add(key, english, f"{path.name}:field")
+
+
+def load_catalog(path: Path) -> tuple[dict[str, str], list[str]]:
+    duplicates: list[str] = []
+
+    def hook(pairs: list[tuple[str, object]]) -> dict:
+        seen: set[str] = set()
+        for key, _ in pairs:
+            if key in seen:
+                duplicates.append(key)
+            seen.add(key)
+        return dict(pairs)
+
+    with path.open(encoding="utf-8") as f:
+        catalog = json.load(f, object_pairs_hook=hook)
+    if not all(isinstance(value, str) for value in catalog.values()):
+        raise ValueError("catalog values must be strings")
+    return catalog, duplicates
+
+
+def check(root: Path = ROOT) -> list[str]:
+    ui, rust, catalog_path = root / UI, root / RUST, root / CATALOG
+    errors: list[str] = []
+    sources = Sources()
+
+    for page in sorted(ui.glob("*.html")):
+        collector = PageCollector()
+        for text in collector.feed_file(page):
+            errors.append(f"{page.name}: visible text is not keyed: {text!r}")
+        for key, texts in collector.sources.text.items():
+            for english in texts:
+                sources.add(key, english, f"{page.name}:text")
+        for key, places in collector.sources.where.items():
+            for place in places:
+                sources.add(key, None, place)
+
+    for script in sorted(ui.glob("*.js")):
+        collect_js(script, sources)
+    for module in sorted(rust.glob("*.rs")):
+        collect_rust(module, sources)
+
+    try:
+        catalog, duplicates = load_catalog(catalog_path)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        return [f"{CATALOG}: {error}"]
+
+    for key in duplicates:
+        errors.append(f"{CATALOG}: duplicate key {key}")
+
+    for key in sorted(set(catalog) - set(sources.where)):
+        errors.append(f"{CATALOG}: orphan key {key} (no source uses it)")
+    for key in sorted(set(sources.where) - set(catalog)):
+        errors.append(f"{CATALOG}: missing key {key}")
+
+    for key, value in catalog.items():
+        if not is_key(key):
+            errors.append(f"{CATALOG}: key {key} is outside the interface namespaces")
+        if not value.strip():
+            errors.append(f"{CATALOG}: {key} is empty")
+        if value != value.strip():
+            errors.append(f"{CATALOG}: {key} has leading or trailing whitespace")
+        found = set(PLACEHOLDER.findall(value))
+        expected: set[str] = set()
+        for english in sources.text.get(key, []):
+            expected |= set(PLACEHOLDER.findall(english))
+        if key in sources.counted:
+            expected.add("count")
+        allowed = expected | TN_EXTRA.get(key, set())
+        missing = found - allowed
+        extra = expected - found
+        if missing:
+            errors.append(f"{CATALOG}: {key} adds placeholders {sorted(missing)} not in the English source")
+        if extra:
+            errors.append(f"{CATALOG}: {key} drops placeholders {sorted(extra)} from the English source")
+
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args(argv)
+    errors = check(args.root)
+    for error in errors:
+        print(f"i18n check: {error}", file=sys.stderr)
+    if errors:
+        return 1
+    catalog, _ = load_catalog(args.root / CATALOG)
+    print(f"i18n check: {len(catalog)} keys, every interface string keyed and translated")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

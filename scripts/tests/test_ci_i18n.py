@@ -1,0 +1,162 @@
+"""Bilingual UI catalog check (scripts/ci_i18n.py)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from scripts.ci_i18n import ROOT, check, main
+
+TITLE = "settings.general.title"
+
+
+def tree(
+    tmp_path: Path,
+    catalog: dict[str, str] | None = None,
+    html: str | None = None,
+    js: str | None = None,
+    rust: str | None = None,
+) -> Path:
+    ui = tmp_path / "src" / "ui" / "ui"
+    (ui / "i18n").mkdir(parents=True)
+    page_html = html if html is not None else f'<p data-i18n="{TITLE}">General</p>'
+    (ui / "page.html").write_text(page_html, encoding="utf-8")
+    entries = {TITLE: "通用"} if catalog is None else catalog
+    (ui / "i18n" / "zh-Hans.json").write_text(
+        json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    if js is not None:
+        (ui / "page.js").write_text(js, encoding="utf-8")
+    if rust is not None:
+        source = tmp_path / "src" / "ui" / "src"
+        source.mkdir(parents=True)
+        (source / "main.rs").write_text(rust, encoding="utf-8")
+    return tmp_path
+
+
+def errors(root: Path) -> list[str]:
+    return check(root)
+
+
+def test_the_repo_passes() -> None:
+    assert check(ROOT) == []
+
+
+def test_a_translated_page_passes(tmp_path: Path) -> None:
+    assert errors(tree(tmp_path)) == []
+
+
+def test_missing_translation_fails(tmp_path: Path) -> None:
+    found = errors(tree(tmp_path, catalog={}))
+    assert any("missing key settings.general.title" in e for e in found)
+
+
+def test_orphan_translation_fails(tmp_path: Path) -> None:
+    found = errors(tree(tmp_path, catalog={TITLE: "通用", "tray.quit": "退出 Tweakie"}))
+    assert any("orphan key tray.quit" in e for e in found)
+
+
+def test_placeholder_mismatch_fails(tmp_path: Path) -> None:
+    root = tree(
+        tmp_path,
+        catalog={TITLE: "你好"},
+        html='<p data-i18n="settings.general.title">Hello {name}</p>',
+    )
+    found = errors(root)
+    assert any("drops placeholders ['name']" in e for e in found)
+
+
+def test_an_extra_placeholder_fails(tmp_path: Path) -> None:
+    root = tree(
+        tmp_path,
+        catalog={TITLE: "你好 {other}"},
+        html='<p data-i18n="settings.general.title">Hello</p>',
+    )
+    assert any("adds placeholders ['other']" in e for e in errors(root))
+
+
+def test_counted_noun_needs_the_count(tmp_path: Path) -> None:
+    js = 'const n = 2; tn("panel.notes.button", n, "note", "notes");'
+    rooted = tree(tmp_path, catalog={"panel.notes.button": "笔记"}, html="", js=js)
+    assert any("drops placeholders ['count']" in e for e in errors(rooted))
+
+
+def test_counted_noun_with_count_passes(tmp_path: Path) -> None:
+    js = 'const n = 2; tn("panel.notes.button", n, "note", "notes");'
+    rooted = tree(tmp_path, catalog={"panel.notes.button": "{count} 条笔记"}, html="", js=js)
+    assert errors(rooted) == []
+
+
+def test_rust_source_and_field_specs_are_read(tmp_path: Path) -> None:
+    rust = (
+        'fn f() { tr("tray.quit", "Quit Tweakie"); }\n'
+        'const S: [FieldSpec; 1] = [FieldSpec {\n'
+        '    label_key: "advanced.oneshot-tokens.label",\n'
+        '    label: "Tokens per one-shot call",\n'
+        '}];\n'
+    )
+    rooted = tree(
+        tmp_path,
+        catalog={
+            TITLE: "通用",
+            "tray.quit": "退出 Tweakie",
+            "advanced.oneshot-tokens.label": "单次调用 token 上限",
+        },
+        rust=rust,
+    )
+    assert errors(rooted) == []
+
+
+def test_file_like_literals_are_not_keys(tmp_path: Path) -> None:
+    rooted = tree(tmp_path, js='const page = "settings.html"; const app = "com.apple.mail";')
+    assert errors(rooted) == []
+
+
+def test_unkeyed_text_fails(tmp_path: Path) -> None:
+    rooted = tree(tmp_path, catalog={}, html="<p>Hello there</p>")
+    assert any("visible text is not keyed: 'Hello there'" in e for e in errors(rooted))
+
+
+def test_brand_and_symbols_are_allowed(tmp_path: Path) -> None:
+    rooted = tree(tmp_path, catalog={}, html="<p>Tweakie</p><button>×</button>")
+    assert errors(rooted) == []
+
+
+def test_attribute_source_is_checked(tmp_path: Path) -> None:
+    html = '<button data-i18n-title="panel.close-btn.title" title="Close {key}"></button>'
+    rooted = tree(tmp_path, catalog={"panel.close-btn.title": "关闭"}, html=html)
+    assert any("drops placeholders ['key']" in e for e in errors(rooted))
+
+
+def test_empty_translation_fails(tmp_path: Path) -> None:
+    rooted = tree(tmp_path, catalog={TITLE: "  "})
+    assert any(f"{TITLE} is empty" in e for e in errors(rooted))
+
+
+def test_duplicate_catalog_key_fails(tmp_path: Path) -> None:
+    rooted = tree(tmp_path)
+    (rooted / "src" / "ui" / "ui" / "i18n" / "zh-Hans.json").write_text(
+        '{ "settings.general.title": "通用", "settings.general.title": "通用" }',
+        encoding="utf-8",
+    )
+    assert any("duplicate key settings.general.title" in e for e in errors(rooted))
+
+
+def test_a_key_outside_the_namespaces_fails(tmp_path: Path) -> None:
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "tray.quit": "退出", "com.apple.mail": "x"})
+    assert any("outside the interface namespaces" in e for e in errors(rooted))
+
+
+@pytest.mark.parametrize(("passes", "exit_code"), [(True, 0), (False, 1)])
+def test_main_reports_the_tree(
+    tmp_path: Path, capsys: pytest.CaptureFixture, passes: bool, exit_code: int
+) -> None:
+    rooted = tree(tmp_path, catalog={TITLE: "通用"} if passes else {})
+    assert main(["--root", str(rooted)]) == exit_code
+    output = capsys.readouterr()
+    if passes:
+        assert "1 keys" in output.out
+    else:
+        assert "missing key" in output.err
