@@ -124,6 +124,47 @@ def test_brand_and_symbols_are_allowed(tmp_path: Path) -> None:
     assert errors(rooted) == []
 
 
+def test_an_unkeyed_visible_attribute_fails(tmp_path: Path) -> None:
+    rooted = tree(tmp_path, catalog={}, html='<button title="Dismiss">×</button>')
+    assert any(
+        'visible attribute is not keyed: <button title="Dismiss">' in e for e in errors(rooted)
+    )
+
+
+def test_a_keyed_visible_attribute_passes(tmp_path: Path) -> None:
+    html = '<button title="Dismiss" data-i18n-title="bubble.dismiss-btn.title">×</button>'
+    rooted = tree(
+        tmp_path,
+        catalog={"bubble.dismiss-btn.title": "关闭气泡"},
+        html=html,
+    )
+    assert errors(rooted) == []
+
+
+def test_technical_attributes_are_allowed(tmp_path: Path) -> None:
+    html = '<input placeholder="https://api.example.com"><button title="Tweakie">×</button>'
+    rooted = tree(tmp_path, catalog={}, html=html)
+    assert errors(rooted) == []
+
+
+def test_unkeyed_js_visible_literal_fails(tmp_path: Path) -> None:
+    js = 'const el = {}; el.textContent = "Clear history";'
+    rooted = tree(tmp_path, catalog={}, js=js)
+    assert any("visible text is not keyed: 'Clear history'" in e for e in errors(rooted))
+
+
+def test_unkeyed_js_set_attribute_fails(tmp_path: Path) -> None:
+    js = 'const el = {}; el.setAttribute("title", "Open settings");'
+    rooted = tree(tmp_path, catalog={}, js=js)
+    assert any("visible text is not keyed: 'Open settings'" in e for e in errors(rooted))
+
+
+def test_translated_js_assignment_passes(tmp_path: Path) -> None:
+    js = 'const el = {}; el.textContent = t("panel.clear", "Clear history");'
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.clear": "清除历史"}, js=js)
+    assert errors(rooted) == []
+
+
 def test_attribute_source_is_checked(tmp_path: Path) -> None:
     html = '<button data-i18n-title="panel.close-btn.title" title="Close {key}"></button>'
     rooted = tree(tmp_path, catalog={"panel.close-btn.title": "关闭"}, html=html)

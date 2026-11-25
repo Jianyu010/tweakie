@@ -58,6 +58,17 @@ impl LanguageSetting {
     /// Every choice, in the order the General page offers them.
     pub const ALL: [Self; 3] = [Self::System, Self::En, Self::ZhHans];
 
+    /// Lenient read for `settings.json`: an unknown value (a hand edit, or a tag from a newer
+    /// build) follows the system instead of invalidating the rest of the file. The command
+    /// argument still deserializes strictly, so a bad request cannot save an unknown value.
+    pub fn from_tag(tag: &str) -> Self {
+        match tag.trim() {
+            "en" => Self::En,
+            "zh-Hans" => Self::ZhHans,
+            _ => Self::System,
+        }
+    }
+
     pub fn language(self) -> Language {
         match self {
             Self::System => detect_system_language(),
@@ -136,20 +147,13 @@ fn detect_system_language() -> Language {
 
 #[cfg(windows)]
 fn language_for_langid(langid: u16) -> Language {
-    // LANG_CHINESE is 0x04. Only Simplified Chinese is offered, so a Traditional Chinese
-    // interface keeps English until the user picks Chinese in Settings.
-    if langid & 0x03ff == 0x04 && is_simplified_chinese_subtag(langid) {
+    // LANG_CHINESE is 0x04. Only a Simplified Chinese interface is offered, so any Chinese
+    // system language — Simplified, Traditional, Hong Kong or Macau — selects it (#377).
+    if langid & 0x03ff == 0x04 {
         Language::ZhHans
     } else {
         Language::En
     }
-}
-
-#[cfg(windows)]
-fn is_simplified_chinese_subtag(langid: u16) -> bool {
-    // SUBLANG_CHINESE_SIMPLIFIED 0x02, SINGAPORE 0x04; Hong Kong (0x03), Macau (0x05) and
-    // Taiwan (0x01) are Traditional.
-    matches!((langid >> 10) & 0x3f, 0x02 | 0x04)
 }
 
 /// macOS lists the user's preferred languages, best first.
@@ -187,13 +191,14 @@ fn detect_system_language() -> Language {
 #[cfg_attr(windows, allow(dead_code))]
 fn language_for_bcp47(tag: &str) -> Option<Language> {
     let lower = tag.to_ascii_lowercase().replace('_', "-");
-    if lower.starts_with("zh-hans") || lower.starts_with("zh-cn") || lower.starts_with("zh-sg") {
-        return Some(Language::ZhHans);
+    // Any Chinese tag (`zh`, `zh-Hant-TW`, `zh_CN.UTF-8`) gets the one Chinese interface
+    // Tweakie has (#377); other Chinese variants fall back to it rather than to English.
+    let primary = lower.split(['-', '.']).next().unwrap_or("");
+    match primary {
+        "zh" => Some(Language::ZhHans),
+        "en" => Some(Language::En),
+        _ => None,
     }
-    if lower.starts_with("en") {
-        return Some(Language::En);
-    }
-    None
 }
 
 #[cfg(test)]
@@ -249,23 +254,45 @@ mod tests {
     }
 
     #[test]
-    fn language_tags_recognize_simplified_chinese_and_english() {
+    fn language_tags_map_every_chinese_variant_to_the_chinese_catalog() {
         assert_eq!(language_for_bcp47("zh-Hans-CN"), Some(Language::ZhHans));
         assert_eq!(language_for_bcp47("zh_CN.UTF-8"), Some(Language::ZhHans));
         assert_eq!(language_for_bcp47("zh-SG"), Some(Language::ZhHans));
-        assert_eq!(language_for_bcp47("zh-Hant-TW"), None);
+        assert_eq!(language_for_bcp47("zh"), Some(Language::ZhHans));
+        assert_eq!(language_for_bcp47("zh-Hant-TW"), Some(Language::ZhHans));
+        assert_eq!(language_for_bcp47("zh_TW.UTF-8"), Some(Language::ZhHans));
         assert_eq!(language_for_bcp47("en-US"), Some(Language::En));
         assert_eq!(language_for_bcp47("fr-FR"), None);
     }
 
     #[cfg(windows)]
     #[test]
-    fn windows_langids_map_simplified_chinese_only() {
-        // 0x0804 = zh-CN, 0x1004 = zh-SG, 0x0404 = zh-TW, 0x0C04 = zh-HK, 0x0409 = en-US.
+    fn windows_langids_map_every_chinese_variant_to_the_chinese_catalog() {
+        // 0x0804 = zh-CN, 0x1004 = zh-SG, 0x0404 = zh-TW, 0x0C04 = zh-HK, 0x1404 = zh-MO,
+        // 0x0409 = en-US.
         assert_eq!(language_for_langid(0x0804), Language::ZhHans);
         assert_eq!(language_for_langid(0x1004), Language::ZhHans);
-        assert_eq!(language_for_langid(0x0404), Language::En);
-        assert_eq!(language_for_langid(0x0C04), Language::En);
+        assert_eq!(language_for_langid(0x0404), Language::ZhHans);
+        assert_eq!(language_for_langid(0x0C04), Language::ZhHans);
+        assert_eq!(language_for_langid(0x1404), Language::ZhHans);
         assert_eq!(language_for_langid(0x0409), Language::En);
+    }
+
+    #[test]
+    fn an_unknown_saved_language_follows_the_system() {
+        assert_eq!(LanguageSetting::from_tag("system"), LanguageSetting::System);
+        assert_eq!(LanguageSetting::from_tag("en"), LanguageSetting::En);
+        assert_eq!(
+            LanguageSetting::from_tag(" zh-Hans "),
+            LanguageSetting::ZhHans
+        );
+        assert_eq!(
+            LanguageSetting::from_tag("zh-Hant"),
+            LanguageSetting::System
+        );
+        assert_eq!(
+            LanguageSetting::from_tag("future-tag"),
+            LanguageSetting::System
+        );
     }
 }

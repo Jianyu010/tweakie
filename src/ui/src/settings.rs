@@ -13,6 +13,7 @@ use crate::i18n::{LanguageSetting, fill, tr};
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     /// The interface language. `system` follows the OS; a change applies after a relaunch.
+    #[serde(default, deserialize_with = "language_from_json")]
     pub language: LanguageSetting,
     /// `None` until the user picks an agent (first launch opens Settings).
     pub agent: Option<AgentChoice>,
@@ -66,6 +67,16 @@ impl AllowedApp {
     pub fn key(&self) -> &str {
         &self.id
     }
+}
+
+/// Reads the language tolerantly: one unknown tag must not invalidate the rest of the file and
+/// reset the agent, model, shortcut and allowlist to their defaults (#377 F2).
+fn language_from_json<'de, D>(deserializer: D) -> Result<LanguageSetting, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tag = String::deserialize(deserializer)?;
+    Ok(LanguageSetting::from_tag(&tag))
 }
 
 /// Drops malformed grant entries without discarding the rest of the settings file (#177 F5).
@@ -348,6 +359,21 @@ mod tests {
         );
         assert!(!settings.record_notice_shown);
         assert!(settings.allowed_apps.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_language_does_not_reset_the_other_settings() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"language":"zh-Hant","agent":"anthropic-api","rememberText":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.language,
+            LanguageSetting::System,
+            "fall back, not fail"
+        );
+        assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
+        assert!(!settings.remember_text);
     }
 
     #[test]

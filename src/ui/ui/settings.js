@@ -676,6 +676,18 @@ function renderActivityMemory(s) {
 function renderProactiveCost(preview, violations = []) {
   const bubbles = fieldNumber("p-bubbles");
   const looks = preview.looksPerHour;
+  const lookText = tn(
+    "settings.proactive.cost.looks",
+    looks,
+    "1 look",
+    `${looks} looks`,
+  );
+  const bubbleText = tn(
+    "settings.proactive.cost.bubbles",
+    bubbles,
+    "1 bubble",
+    `${bubbles} bubbles`,
+  );
   $("proactive-cost").textContent = tf(
     t(
       "settings.proactive.cost",
@@ -683,10 +695,10 @@ function renderProactiveCost(preview, violations = []) {
     ),
     {
       tokens: formatTokens(preview.estimatedTokensPerHour),
-      looks,
+      looks: lookText,
       per: formatTokens(preview.tokensPerCall),
       cap: formatTokens(preview.cappedTokensPerHour),
-      bubbles,
+      bubbles: bubbleText,
     },
   );
   renderViolations(violations);
@@ -1733,16 +1745,21 @@ $("usage-clear-confirm").onclick = async () => {
     const hours =
       result.clearedHours === 0
         ? t("settings.usage.cleared.none", "No hourly totals were stored")
-        : tf(
-            t("settings.usage.cleared.hours", "Cleared {count} hourly buckets"),
-            { count: result.clearedHours },
+        : tn(
+            "settings.usage.cleared.hours",
+            result.clearedHours,
+            "Cleared 1 hourly bucket",
+            `Cleared ${result.clearedHours} hourly buckets`,
           );
     const calls =
       result.clearedCalls === 0
         ? ""
-        : tf(t("settings.usage.cleared.calls", "; {count} recent calls"), {
-            count: result.clearedCalls,
-          });
+        : tn(
+            "settings.usage.cleared.calls",
+            result.clearedCalls,
+            "; 1 recent call",
+            `; ${result.clearedCalls} recent calls`,
+          );
     const issues = result.issues.length
       ? tf(t("settings.usage.cleared.issues", " The store reported: {issues}"), {
           issues: result.issues.join(" "),

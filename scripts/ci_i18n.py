@@ -10,7 +10,10 @@ The check fails when:
 - a placeholders in the English source and the Chinese value differ (``{name}``, and ``{count}``
   for counted nouns);
 - two source sites define different English text for one key;
-- a visible HTML text node is neither keyed nor an allowed literal (the brand and symbols);
+- a visible HTML text node or a non-empty `title`, `aria-label`, `placeholder` or `alt`
+  attribute is neither keyed nor an allowed literal (the brand, symbols and URLs);
+- a page script assigns a literal to visible text (`textContent`, `title`, …) instead of going
+  through `t`/`tn`/`tf`;
 - a catalog value is empty or the catalog repeats a key.
 
 Run: ``python3 scripts/ci_i18n.py`` (``make i18n``; part of ``make check``).
@@ -64,6 +67,8 @@ ATTRIBUTES = {
     "data-i18n-placeholder": "placeholder",
     "data-i18n-alt": "alt",
 }
+# Attributes a user can read. One without its `data-i18n-*` counterpart ships English.
+VISIBLE_ATTRIBUTES = tuple(ATTRIBUTES.values())
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 PLACEHOLDER = re.compile(r"\{(\w+)\}")
@@ -98,6 +103,17 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def is_unkeyed_copy(text: str) -> bool:
+    """Whether unkeyed text is English copy that still needs a catalog key."""
+    text = normalize(text)
+    if not text or text in UNKEYED_OK or text == "Tweakie":
+        return False
+    if "://" in text:
+        return False
+    # Numbers, punctuation and symbols carry no words to translate.
+    return re.search(r"[A-Za-z一-鿿]", text) is not None
+
+
 class PageCollector(HTMLParser):
     """Collects data-i18n keys, their English text and attribute sources, and unkeyed text."""
 
@@ -106,6 +122,7 @@ class PageCollector(HTMLParser):
         self.sources = Sources()
         self.stack: list[dict] = []
         self.unkeyed: list[str] = []
+        self.unkeyed_attributes: list[str] = []
         self.file = ""
 
     def _attributes(self, tag: str, attrs: list[tuple[str, str | None]]) -> dict[str, str | None]:
@@ -120,6 +137,13 @@ class PageCollector(HTMLParser):
                 normalize(english) if english is not None else None,
                 f"{self.file}:<{tag} {data}>",
             )
+        for source in VISIBLE_ATTRIBUTES:
+            value = attributes.get(source)
+            data = next(data for data, attr in ATTRIBUTES.items() if attr == source)
+            if value is None or data in attributes:
+                continue
+            if is_unkeyed_copy(value):
+                self.unkeyed_attributes.append(f'<{tag} {source}="{normalize(value)}">')
         return attributes
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -166,13 +190,24 @@ TN_CALL = re.compile(
 )
 PAIR = re.compile(r'\[\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]')
 JS_LITERAL = re.compile(r'"([^"\n]+)"')
+# A page script painting visible copy directly instead of going through `t`/`tn`/`tf`.
+VISIBLE_ASSIGN = re.compile(
+    r'\.(?:textContent|innerText|title|placeholder|ariaLabel)\s*=\s*'
+    r'(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`)'
+)
+VISIBLE_SET_ATTRIBUTE = re.compile(
+    r'\.setAttribute\(\s*"(?:title|aria-label|placeholder|alt)"\s*,\s*'
+    r'(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`)\s*\)'
+)
 RUST_LITERAL = re.compile(r'"([^"\n]+)"')
 TR_CALL = re.compile(r'\btr\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
 TR_IN_CALL = re.compile(r'\btr_in\(\s*[^,]+,\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
 LABEL_SPEC = re.compile(r'label_key:\s*"([^"]+)"[^}]*?label:\s*"((?:[^"\\]|\\.)*)"', re.S)
 
 
-def collect_js(path: Path, sources: Sources) -> None:
+def collect_js(path: Path, sources: Sources) -> list[str]:
+    """Adds keyed sources and returns visible literals the page painted without a key."""
+    errors: list[str] = []
     body = path.read_text(encoding="utf-8")
     for key in JS_LITERAL.findall(body):
         if is_key(key):
@@ -189,6 +224,15 @@ def collect_js(path: Path, sources: Sources) -> None:
     for key, english in PAIR.findall(body):
         if is_key(key):
             sources.add(key, english, f"{path.name}:map")
+    for pattern in (VISIBLE_ASSIGN, VISIBLE_SET_ATTRIBUTE):
+        for match in pattern.finditer(body):
+            literal = next(group for group in match.groups() if group is not None)
+            if is_unkeyed_copy(literal):
+                line = body.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{path.name}:{line}: visible text is not keyed: {normalize(literal)!r}"
+                )
+    return errors
 
 
 def collect_rust(path: Path, sources: Sources) -> None:
@@ -231,6 +275,8 @@ def check(root: Path = ROOT) -> list[str]:
         collector = PageCollector()
         for text in collector.feed_file(page):
             errors.append(f"{page.name}: visible text is not keyed: {text!r}")
+        for attribute in collector.unkeyed_attributes:
+            errors.append(f"{page.name}: visible attribute is not keyed: {attribute}")
         for key, texts in collector.sources.text.items():
             for english in texts:
                 sources.add(key, english, f"{page.name}:text")
@@ -239,7 +285,7 @@ def check(root: Path = ROOT) -> list[str]:
                 sources.add(key, None, place)
 
     for script in sorted(ui.glob("*.js")):
-        collect_js(script, sources)
+        errors.extend(collect_js(script, sources))
     for module in sorted(rust.glob("*.rs")):
         collect_rust(module, sources)
 

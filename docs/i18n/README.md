@@ -24,7 +24,10 @@ Page scripts read the injected `messages` and `locale` (`en` or `zh-CN`) through
 `Settings → General → Language` offers **Follow system**, **English**, and **简体中文** and saves the
 choice as `language` in `settings.json`. The setting is resolved once per process; a change shows a
 relaunch row and applies after Tweakie restarts. Follow-system detection uses the Windows UI
-language and the macOS preferred-language list; a POSIX locale is the last resort.
+language and the macOS preferred-language list; a POSIX locale is the last resort. Every Chinese
+variant (`zh`, `zh-Hant`, `zh-TW`, `zh-HK`, `zh-MO` as well as `zh-Hans`) selects the one Chinese
+interface, and an unknown saved value falls back to Follow system instead of invalidating the rest
+of `settings.json`.
 
 ## Adding or changing strings
 
@@ -37,8 +40,10 @@ language and the macOS preferred-language list; a POSIX locale is the last resor
    `py -3.12 scripts/ci_i18n.py`).
 
 The check fails on a missing translation, an orphan key, placeholder drift, a repeated key, an
-empty value, or visible HTML text without a key. Only the brand `Tweakie` and bare symbols may stay
-unkeyed. `scripts/tests/test_ci_i18n.py` covers the check itself.
+empty value, visible HTML text or a visible `title`/`aria-label`/`placeholder`/`alt` attribute
+without a key, or a page script painting a literal into `textContent`, `title` or another visible
+field instead of calling `t`/`tn`/`tf`. Only the brand `Tweakie`, bare symbols, numbers and URLs
+may stay unkeyed. `scripts/tests/test_ci_i18n.py` covers the check itself.
 
 Do not add a second language by copying the page markup. Add a catalog beside `zh-Hans.json`, add
 the language to `LanguageSetting`/`Language`, and keep the English fallback inline — that is what
@@ -92,8 +97,8 @@ makes every new string impossible to ship untranslated.
 
 ## Platform notes
 
-- Windows: the UI language comes from `GetUserDefaultUILanguage` (Simplified Chinese LANGIDs),
-  enabled by the `Win32_Globalization` feature.
+- Windows: the UI language comes from `GetUserDefaultUILanguage` (any Chinese LANGID selects the
+  Chinese interface), enabled by the `Win32_Globalization` feature.
 - macOS: the preferred-language list comes from `NSLocale`; the bundle ships
   `zh-Hans.lproj/InfoPlist.strings` with `CFBundleLocalizations` so the system permission dialogs
   can follow the language too. `scripts/bundle-app.sh` copies that folder before signing.
