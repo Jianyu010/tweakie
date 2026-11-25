@@ -2,7 +2,8 @@
   a cat click.
   - **Minimized Settings is recalled.** Tray → Settings called `show()` and `set_focus()` on the
     existing window but left it minimized, so the window stayed collapsed. `open_settings_page`
-    now un-minimizes first, then shows and focuses.
+    now un-minimizes first — only when `is_minimized()` is true, because `SW_RESTORE` would also
+    return a maximized window to normal size — then shows and focuses.
   - **Advanced is in the rail's list.** A flex spacer pushed Advanced to the bottom while it is
     one of the same navigation pages; the spacer and its CSS are gone, so the rail reads General,
     Model, Access, Activity, Usage, Proactive, Shortcut, Advanced.
