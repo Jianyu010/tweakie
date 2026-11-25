@@ -465,8 +465,8 @@ def collect_js(path: Path, sources: Sources) -> list[str]:
             base = match.end()
             end = expression_end(body, base, stops)
             rhs = body[base:end]
-            if re.match(r"\s*(?:t|tn|tf)\s*\(", rhs):
-                continue
+            # A translation call no longer hides the rest of the expression: its own arguments
+            # are skipped by `call_spans`, and any unkeyed suffix outside it is still checked.
             segments = branch_segments(rhs) or [(0, rhs)]
             for offset, segment in segments:
                 for literal_match in LITERAL_TOKEN.finditer(segment):

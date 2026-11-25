@@ -253,6 +253,12 @@ def test_a_literal_passed_to_a_call_is_not_painted_copy(tmp_path: Path) -> None:
     assert errors(rooted) == []
 
 
+def test_an_unkeyed_suffix_after_a_translation_call_fails(tmp_path: Path) -> None:
+    js = 'el.title = t("panel.general", "General") + " (beta)";'
+    rooted = tree(tmp_path, catalog={TITLE: "通用", "panel.general": "通用"}, js=js)
+    assert any("visible text is not keyed: '(beta)'" in e for e in errors(rooted))
+
+
 def test_a_nullish_default_inside_a_conditional_fails(tmp_path: Path) -> None:
     js = 'el.textContent = busy ? state.label ?? "Stop" : "Send";'
     rooted = tree(tmp_path, html="", catalog={}, js=js)
