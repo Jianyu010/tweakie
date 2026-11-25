@@ -41,9 +41,11 @@
     batch — one before/after stats pair around the batch, so the sampler's own spawn is
     amortised and the CPU figure is not one OS clock tick — gave a median 266.7 ms wall /
     63.3 ms CPU per read. The walk's price follows the focused window's tree, so one number
-    would overstate or understate it; against the plan's 10–40 s CPU/day estimate that is
-    roughly 160–2,600 stable switches a day. The ring itself is a hash plus at most
-    `text-span-keep` bodies of ≤400 chars — single-digit KB.
+    would overstate or understate it; against the plan's 10–40 s CPU/day estimate the batched
+    figure puts the ceiling at roughly 160–630 stable switches a day. The ring itself holds up
+    to `MAX_SPANS` (200) bodies of ≤`text-span-chars` (400) characters — ~80 KB of ASCII, up to
+    ~240 KB of UTF-8 CJK, plus overhead. One attention clip carries only the newest
+    `text-span-keep` (default 6) of them, ≤2.4k characters.
   - **Not measured here.** macOS (run the same ignored evidence test on an interactive Mac) and
     the body reader proper: its wall time is dominated by the target app's UI-automation server,
     which the in-process read cannot see. The numbers above are a proxy, labeled as one.
