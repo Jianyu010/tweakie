@@ -1325,6 +1325,10 @@ fn avatar_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .decorations(false)
         .resizable(false)
         .focused(false)
+        // A click on the cat must not activate Tweakie: the pre-UI capture has to see the app
+        // the user was using. `focusable(false)` keeps `WS_EX_NOACTIVATE` in tao's own flag set;
+        // patching the extended style alone loses it on the next window-flag update.
+        .focusable(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
@@ -1347,6 +1351,9 @@ fn bubble_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .decorations(false)
         .resizable(false)
         .focused(false)
+        // Same reason as the avatar: a bubble click must not activate Tweakie ahead of the
+        // pre-UI capture.
+        .focusable(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
@@ -1383,6 +1390,7 @@ fn highlight_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             .decorations(false)
             .resizable(false)
             .focused(false)
+            .focusable(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .visible_on_all_workspaces(true)
@@ -2907,6 +2915,12 @@ fn open_settings_page(app: &AppHandle, page: Option<&str>) -> bool {
     let _ = state.save_settings();
 
     if let Some(w) = app.get_webview_window(SETTINGS) {
+        // A minimized window would be shown while still minimized, so asking for Settings
+        // again would look like nothing happened. Only then: `SW_RESTORE` also un-maximizes,
+        // and a maximized Settings window must stay maximized.
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
         let _ = w.show();
         let _ = w.set_focus();
         if let Some(page) = page {
