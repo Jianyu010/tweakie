@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 use crate::companion::{
     AvatarView, BubbleAction, BubbleOrigin, BubbleView, CompanionAnalysisInput, HighlightView,
 };
+use crate::i18n::{LanguageSetting, fill, tr};
 use crate::settings::{
     AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, looks_like_path,
     normalize_path_id,
@@ -574,13 +575,21 @@ pub struct Choice {
 #[serde(rename_all = "camelCase")]
 pub struct PermissionRow {
     id: &'static str,
-    label: &'static str,
+    label: String,
     granted: Option<bool>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsState {
+    /// The saved choice (`system`, `en`, `zh-Hans`); the General page compares it with what is
+    /// running to offer Relaunch.
+    language: LanguageSetting,
+    /// The language the running process resolved, so the page can say what a relaunch shows.
+    active_language: &'static str,
+    /// What `system` currently means, so the page can tell whether a saved `system` choice is
+    /// already what is running.
+    system_language: &'static str,
     agent: AgentChoice,
     agents: Vec<Choice>,
     /// Name of the connected provider, if the current choice is usable.
@@ -630,6 +639,24 @@ const PERMISSIONS: [(&str, Permission); 3] = [
     ("automation", Permission::Automation),
 ];
 
+fn permission_label(permission: Permission) -> String {
+    match permission {
+        Permission::ScreenCapture => tr("permission.screen-capture", permission.label()),
+        Permission::Accessibility => tr("permission.accessibility", permission.label()),
+        Permission::Automation => tr("permission.automation", permission.label()),
+    }
+}
+
+/// The card titles, keyed by id so Settings and the tray's wording stay one catalog apart.
+fn agent_title(agent: AgentChoice) -> String {
+    match agent {
+        AgentChoice::ClaudeCode => tr("agent.claude-code", agent.title()),
+        AgentChoice::ClaudeCodeApiKey => tr("agent.claude-code-key", agent.title()),
+        AgentChoice::AnthropicApi => tr("agent.anthropic-api", agent.title()),
+        AgentChoice::OpenAiCompatible => tr("agent.openai-compatible", agent.title()),
+    }
+}
+
 #[tauri::command]
 pub fn settings_state(state: State<'_, App>) -> SettingsState {
     let settings = lock(&state.settings).clone();
@@ -654,12 +681,15 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
     };
     let statuses = state.driver.permissions();
     SettingsState {
+        language: settings.language,
+        active_language: crate::i18n::current().tag(),
+        system_language: LanguageSetting::System.language().tag(),
         agent,
         agents: AgentChoice::ALL
             .iter()
             .map(|c| Choice {
                 id: serde_json::to_value(c).unwrap_or_default(),
-                title: c.title().into(),
+                title: agent_title(*c),
             })
             .collect(),
         provider: lock(&state.provider).as_ref().map(|p| p.display_name()),
@@ -690,7 +720,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
                 let status = statuses.iter().find(|s| s.permission == *p)?;
                 Some(PermissionRow {
                     id,
-                    label: p.label(),
+                    label: permission_label(*p),
                     granted: match status.state {
                         PermissionState::Granted => Some(true),
                         PermissionState::Denied => Some(false),
@@ -1067,7 +1097,12 @@ fn mark_rules_mtime(state: &App) {
 
 /// Why a save is refused after a hand edit: the page hides nothing and the Reload entry is one
 /// click away on Advanced.
-const RELOAD_FIRST: &str = "rules.toml changed on disk. Reload it on the Advanced page before saving, so the save does not overwrite the hand edit.";
+fn reload_first() -> String {
+    tr(
+        "error.reload-first",
+        "rules.toml changed on disk. Reload it on the Advanced page before saving, so the save does not overwrite the hand edit.",
+    )
+}
 
 /// Whether `rules.toml` changed on disk since this app loaded or wrote it.
 fn rules_changed_on_disk(state: &App) -> bool {
@@ -1091,7 +1126,7 @@ fn checked_rules(
     // in-memory table over it would lose the edit and its comments without asking (F7). The
     // check is under `rules_save`, so no save can slip between it and the write.
     if rules_changed_on_disk(state) {
-        return Err(RuleSaveError::plain(RELOAD_FIRST));
+        return Err(RuleSaveError::plain(reload_first()));
     }
     let mut set = lock(&state.rules).clone();
     edit(&mut set);
@@ -1176,7 +1211,7 @@ fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), Rul
     // Same refusal as any other save: the caller holds `rules_save`, so this check and the
     // write cannot be split by a concurrent save (F7).
     if rules_changed_on_disk(state) {
-        return Err(RuleSaveError::plain(RELOAD_FIRST));
+        return Err(RuleSaveError::plain(reload_first()));
     }
     let mut set = lock(&state.rules).clone();
     set.proactive.enabled = enabled;
@@ -1219,14 +1254,16 @@ pub fn set_proactive_enabled(
         Consent::Granted => {}
         _ if !enabled => {}
         Consent::Unasked => {
-            return Err(RuleSaveError::plain(
+            return Err(RuleSaveError::plain(tr(
+                "error.consent-unasked",
                 "The first-run prompt has not been answered yet.",
-            ));
+            )));
         }
         Consent::Declined => {
-            return Err(RuleSaveError::plain(
+            return Err(RuleSaveError::plain(tr(
+                "error.consent-declined",
                 "Proactive mode was declined; use “Ask me again” first.",
-            ));
+            )));
         }
     }
     persist_switch(&app, &state, enabled)?;
@@ -1284,7 +1321,10 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
         Some(dir) => crate::settings::load_rules(dir),
         None => (
             rules::RuleSet::default(),
-            Some("rules.toml has no folder to load from.".to_string()),
+            Some(tr(
+                "error.rules-no-folder",
+                "rules.toml has no folder to load from.",
+            )),
         ),
     };
     *lock(&state.rules) = loaded.clone();
@@ -1349,19 +1389,20 @@ pub struct AdvancedField {
     key: &'static str,
     /// The `rules.toml` key a violation names.
     rules_key: &'static str,
-    label: &'static str,
+    label: String,
     value: u64,
     default: u64,
     min: u64,
     max: u64,
-    unit: &'static str,
+    unit: String,
     /// When the value starts to apply (the page shows it as the row's note).
-    applies: &'static str,
+    applies: String,
 }
 
 struct FieldSpec {
     key: &'static str,
     rules_key: &'static str,
+    label_key: &'static str,
     label: &'static str,
     default: u64,
     min: u64,
@@ -1374,6 +1415,7 @@ const BUDGET_SPECS: [FieldSpec; 5] = [
     FieldSpec {
         key: "oneshotModelMaxTokens",
         rules_key: "budgets.oneshot-model-max-tokens",
+        label_key: "advanced.oneshot-tokens.label",
         label: "Tokens per one-shot call",
         default: 2048,
         min: 64,
@@ -1384,6 +1426,7 @@ const BUDGET_SPECS: [FieldSpec; 5] = [
     FieldSpec {
         key: "oneshotModelTimeSecs",
         rules_key: "budgets.oneshot-model-time-secs",
+        label_key: "advanced.oneshot-time.label",
         label: "Time per one-shot call",
         default: 20,
         min: 1,
@@ -1394,6 +1437,7 @@ const BUDGET_SPECS: [FieldSpec; 5] = [
     FieldSpec {
         key: "agentSessionTimeSecs",
         rules_key: "budgets.agent-session-time-secs",
+        label_key: "advanced.agent-session-time.label",
         label: "Time per agent session",
         default: 300,
         min: 10,
@@ -1404,6 +1448,7 @@ const BUDGET_SPECS: [FieldSpec; 5] = [
     FieldSpec {
         key: "sessionTokenBudget",
         rules_key: "budgets.session-token-budget",
+        label_key: "advanced.session-token-budget.label",
         label: "Tokens per theme session",
         default: 100_000,
         min: 1_000,
@@ -1414,6 +1459,7 @@ const BUDGET_SPECS: [FieldSpec; 5] = [
     FieldSpec {
         key: "sessionQuietAfterSecs",
         rules_key: "budgets.session-quiet-after-secs",
+        label_key: "advanced.session-quiet.label",
         label: "Quiet before a session ends",
         default: 1_800,
         min: 60,
@@ -1427,6 +1473,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
     FieldSpec {
         key: "selectionStableMs",
         rules_key: "debounce.selection-stable-ms",
+        label_key: "advanced.selection-stable.label",
         label: "Selection stays still",
         default: 1_500,
         min: 100,
@@ -1437,6 +1484,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
     FieldSpec {
         key: "typingStartQuietMs",
         rules_key: "debounce.typing-start-quiet-ms",
+        label_key: "advanced.typing-start-quiet.label",
         label: "Quiet after typing starts",
         default: 2_000,
         min: 100,
@@ -1447,6 +1495,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
     FieldSpec {
         key: "videoEventQuietMs",
         rules_key: "debounce.video-event-quiet-ms",
+        label_key: "advanced.video-quiet.label",
         label: "Between video pause/seek",
         default: 500,
         min: 100,
@@ -1457,6 +1506,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
     FieldSpec {
         key: "errorDialogQuietMs",
         rules_key: "debounce.error-dialog-quiet-ms",
+        label_key: "advanced.error-dialog-quiet.label",
         label: "Between error dialogs",
         default: 3_000,
         min: 500,
@@ -1467,6 +1517,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
     FieldSpec {
         key: "mouseMoveQuietMs",
         rules_key: "debounce.mouse-move-quiet-ms",
+        label_key: "advanced.mouse-move-quiet.label",
         label: "Between mouse-move updates",
         default: 250,
         min: 50,
@@ -1477,6 +1528,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
     FieldSpec {
         key: "windowMoveQuietMs",
         rules_key: "debounce.window-move-quiet-ms",
+        label_key: "advanced.window-move-quiet.label",
         label: "Between window-move updates",
         default: 250,
         min: 50,
@@ -1487,6 +1539,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
     FieldSpec {
         key: "strongTriggerCooldownMs",
         rules_key: "debounce.strong-trigger-cooldown-ms",
+        label_key: "advanced.strong-trigger-cooldown.label",
         label: "Same strong trigger again after",
         default: 30_000,
         min: 1_000,
@@ -1499,6 +1552,7 @@ const DEBOUNCE_SPECS: [FieldSpec; 7] = [
 const PERSONA_SPECS: [FieldSpec; 1] = [FieldSpec {
     key: "bubbleCommentsPerSession",
     rules_key: "persona.bubble-comments-per-session",
+    label_key: "advanced.bubble-comments.label",
     label: "Bubble comments per session",
     default: 1,
     min: 0,
@@ -1507,17 +1561,37 @@ const PERSONA_SPECS: [FieldSpec; 1] = [FieldSpec {
     applies: "the next session",
 }];
 
+/// The unit and timing notes repeat across rows; one catalog entry serves every row that uses
+/// the same phrase.
+fn unit_key(unit: &str) -> &'static str {
+    match unit {
+        "tokens" => "advanced.unit.tokens",
+        "s" => "advanced.unit.seconds",
+        "ms" => "advanced.unit.ms",
+        "comments" => "advanced.unit.comments",
+        _ => "",
+    }
+}
+
+fn applies_key(applies: &str) -> &'static str {
+    match applies {
+        "the next look" => "advanced.applies.next-look",
+        "the next session" => "advanced.applies.next-session",
+        _ => "",
+    }
+}
+
 fn advanced_field(spec: &FieldSpec, value: u64) -> AdvancedField {
     AdvancedField {
         key: spec.key,
         rules_key: spec.rules_key,
-        label: spec.label,
+        label: tr(spec.label_key, spec.label),
         value,
         default: spec.default,
         min: spec.min,
         max: spec.max,
-        unit: spec.unit,
-        applies: spec.applies,
+        unit: tr(unit_key(spec.unit), spec.unit),
+        applies: tr(applies_key(spec.applies), spec.applies),
     }
 }
 
@@ -1554,7 +1628,14 @@ fn range_violations(
         if *value < spec.min || *value > spec.max {
             violations.push(rules::RuleViolation {
                 key: spec.rules_key.to_string(),
-                message: format!("must be in {}..={} (got {value})", spec.min, spec.max),
+                message: fill(
+                    &tr("error.range", "must be in {min}..={max} (got {value})"),
+                    &[
+                        ("min", &spec.min.to_string()),
+                        ("max", &spec.max.to_string()),
+                        ("value", &value.to_string()),
+                    ],
+                ),
             });
         }
     }
@@ -1786,8 +1867,12 @@ fn open_path(path: &std::path::Path) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "The system could not open the rule file ({status})."
+        Err(fill(
+            &tr(
+                "error.open-rules",
+                "The system could not open the rule file ({status}).",
+            ),
+            &[("status", &status.to_string())],
         ))
     }
 }
@@ -1803,15 +1888,22 @@ fn open_path(path: &std::path::Path) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "The system could not open the rule file ({status})."
+        Err(fill(
+            &tr(
+                "error.open-rules",
+                "The system could not open the rule file ({status}).",
+            ),
+            &[("status", &status.to_string())],
         ))
     }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn open_path(_path: &std::path::Path) -> Result<(), String> {
-    Err("Opening the rules file is not supported on this platform.".to_string())
+    Err(tr(
+        "error.open-rules-unsupported",
+        "Opening the rules file is not supported on this platform.",
+    ))
 }
 
 #[tauri::command]
@@ -1841,10 +1933,16 @@ fn validate_model(agent: AgentChoice, config: &ModelConfig) -> Result<(), String
     if let Some(url) = config.base_url()
         && !(url.starts_with("https://") || url.starts_with("http://"))
     {
-        return Err("The base URL must start with https:// or http://.".into());
+        return Err(tr(
+            "error.base-url",
+            "The base URL must start with https:// or http://.",
+        ));
     }
     if agent == AgentChoice::OpenAiCompatible && config.model().is_none() {
-        return Err("Enter the model id for this OpenAI-compatible endpoint.".into());
+        return Err(tr(
+            "error.model-id",
+            "Enter the model id for this OpenAI-compatible endpoint.",
+        ));
     }
     Ok(())
 }
@@ -1908,17 +2006,22 @@ pub fn save_api_key(app: AppHandle, state: State<'_, App>, key: String) -> Resul
     let agent = lock(&state.settings)
         .agent
         .unwrap_or_else(AgentChoice::detect);
-    let account = agent
-        .secret_account()
-        .ok_or("Claude Code uses its own login and does not need an API key.")?;
+    let account = agent.secret_account().ok_or_else(|| {
+        tr(
+            "error.claude-own-login",
+            "Claude Code uses its own login and does not need an API key.",
+        )
+    })?;
     let key = key.trim();
     if key.is_empty() {
-        return Err("Enter an API key first.".into());
+        return Err(tr("error.api-key-first", "Enter an API key first."));
     }
-    state
-        .driver
-        .secret_set(account, key)
-        .map_err(|e| format!("Could not save the key: {e}"))?;
+    state.driver.secret_set(account, key).map_err(|e| {
+        fill(
+            &tr("error.save-key", "Could not save the key: {error}"),
+            &[("error", &e.to_string())],
+        )
+    })?;
     state.reload_provider();
     // A newly usable provider can change what the open card may claim to attach.
     emit_panel(&app);
@@ -1928,12 +2031,21 @@ pub fn save_api_key(app: AppHandle, state: State<'_, App>, key: String) -> Resul
 #[tauri::command]
 pub async fn claude_code_status() -> String {
     let Some(exe) = ClaudeCodeProvider::locate() else {
-        return "Claude Code CLI not found. Install it from claude.com/claude-code.".into();
+        return tr(
+            "claude.not-found",
+            "Claude Code CLI not found. Install it from claude.com/claude-code.",
+        );
     };
     if ClaudeCodeProvider::new(&exe).is_logged_in().await {
-        format!("✓ Logged in ({})", exe.display())
+        fill(
+            &tr("claude.logged-in", "✓ Logged in ({path})"),
+            &[("path", &exe.display().to_string())],
+        )
     } else {
-        "Not logged in. Run `claude auth login` in a terminal, then re-check.".into()
+        tr(
+            "claude.not-logged-in",
+            "Not logged in. Run `claude auth login` in a terminal, then re-check.",
+        )
     }
 }
 
@@ -1946,6 +2058,28 @@ pub fn set_hotkey(
     lock(&state.settings).hotkey = hotkey;
     state.save_settings()?;
     Ok(state.register_hotkey(&app))
+}
+
+/// Saves the interface language. Windows, tray items and catalogs are resolved once at startup,
+/// so the page offers Relaunch; nothing here pretends the running UI switched.
+#[tauri::command]
+pub fn set_language(state: State<'_, App>, language: LanguageSetting) -> Result<(), String> {
+    let previous = lock(&state.settings).language;
+    lock(&state.settings).language = language;
+    if let Err(error) = state.save_settings() {
+        // Put the saved value back so a reload of the page does not show a choice the file
+        // does not hold.
+        lock(&state.settings).language = previous;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Restarts the app so a new language takes effect. Tauri reuses the same binary and the tray
+/// app comes back the same way; only the resolved strings differ.
+#[tauri::command]
+pub fn relaunch(app: AppHandle) {
+    app.restart();
 }
 
 #[tauri::command]
@@ -2131,15 +2265,26 @@ pub fn set_allowed_apps(
 fn normalize_allowed_apps(apps: Vec<AllowedApp>) -> Result<Vec<AllowedApp>, String> {
     let mut out: Vec<AllowedApp> = Vec::new();
     for app in apps {
-        let app = normalize_path_id(app, cfg!(target_os = "windows"))
-            .ok_or("An executable path cannot allow a macOS app; pick its bundle id instead.")?;
+        let app = normalize_path_id(app, cfg!(target_os = "windows")).ok_or_else(|| {
+            tr(
+                "error.app-path",
+                "An executable path cannot allow a macOS app; pick its bundle id instead.",
+            )
+        })?;
         let id = app.id.trim();
         if id.is_empty() {
-            return Err("Every allowed app needs a stable id.".into());
+            return Err(tr(
+                "error.allowed-app-id",
+                "Every allowed app needs a stable id.",
+            ));
         }
         if id.chars().count() > MAX_ALLOWED_APP_CHARS {
-            return Err(format!(
-                "An app id is longer than {MAX_ALLOWED_APP_CHARS} characters."
+            return Err(fill(
+                &tr(
+                    "error.app-id-long",
+                    "An app id is longer than {max} characters.",
+                ),
+                &[("max", &MAX_ALLOWED_APP_CHARS.to_string())],
             ));
         }
         if out
@@ -2149,7 +2294,10 @@ fn normalize_allowed_apps(apps: Vec<AllowedApp>) -> Result<Vec<AllowedApp>, Stri
             continue;
         }
         if out.len() == MAX_ALLOWED_APPS {
-            return Err(format!("At most {MAX_ALLOWED_APPS} apps can be allowed."));
+            return Err(fill(
+                &tr("error.too-many-apps", "At most {max} apps can be allowed."),
+                &[("max", &MAX_ALLOWED_APPS.to_string())],
+            ));
         }
         let label = if app.label.trim().is_empty() {
             id.to_owned()
@@ -2169,7 +2317,7 @@ pub fn request_permission(state: State<'_, App>, id: String) -> Result<(), Strin
     let (_, permission) = PERMISSIONS
         .iter()
         .find(|(name, _)| *name == id)
-        .ok_or("Unknown permission")?;
+        .ok_or_else(|| tr("error.unknown-permission", "Unknown permission"))?;
     state
         .driver
         .request_permission(*permission)
@@ -2250,6 +2398,9 @@ mod tests {
     #[test]
     fn settings_state_exposes_flat_model_fields() {
         let state = SettingsState {
+            language: LanguageSetting::System,
+            active_language: "en",
+            system_language: "en",
             agent: AgentChoice::OpenAiCompatible,
             agents: Vec::new(),
             provider: Some("OpenAI-compatible (mock)".into()),
@@ -2277,6 +2428,8 @@ mod tests {
             rules_changed_on_disk: false,
         };
         let json = serde_json::to_value(state).unwrap();
+        assert_eq!(json["language"], "system");
+        assert_eq!(json["activeLanguage"], "en");
         assert_eq!(json["baseUrl"], "https://api.example.com/v1");
         assert_eq!(json["model"], "mock");
         assert_eq!(json["supportsImages"], false);

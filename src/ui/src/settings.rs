@@ -7,9 +7,13 @@ use driver::{HotKey, Key, Modifiers};
 use model_call::api::{AgentChoice, ModelConfig};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{LanguageSetting, fill, tr};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    /// The interface language. `system` follows the OS; a change applies after a relaunch.
+    pub language: LanguageSetting,
     /// `None` until the user picks an agent (first launch opens Settings).
     pub agent: Option<AgentChoice>,
     /// Base URL, model id and image support for the API choices. Shared by both API providers.
@@ -33,6 +37,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: LanguageSetting::default(),
             agent: None,
             model: ModelConfig::default(),
             hotkey: HotKeyPreset::default(),
@@ -96,8 +101,12 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
                 eprintln!("tweakie: rules.toml: {error}; using the default rules");
                 (
                     rules::RuleSet::default(),
-                    Some(format!(
-                        "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie, or save from these pages to replace it."
+                    Some(fill(
+                        &tr(
+                            "rules.note-broken",
+                            "rules.toml could not be used ({error}), so the built-in defaults are in effect. Fix the file and restart Tweakie, or save from these pages to replace it.",
+                        ),
+                        &[("error", &error.to_string())],
                     )),
                 )
             }
@@ -109,8 +118,12 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
             eprintln!("tweakie: could not read rules.toml: {error}; using the default rules");
             (
                 rules::RuleSet::default(),
-                Some(format!(
-                    "rules.toml could not be read ({error}), so the built-in defaults are in effect."
+                Some(fill(
+                    &tr(
+                        "rules.note-unreadable",
+                        "rules.toml could not be read ({error}), so the built-in defaults are in effect.",
+                    ),
+                    &[("error", &error.to_string())],
                 )),
             )
         }
@@ -292,6 +305,7 @@ mod tests {
         let path = dir.join("settings.json");
         assert_eq!(Settings::load(&path), Settings::default());
         let s = Settings {
+            language: LanguageSetting::ZhHans,
             agent: Some(AgentChoice::AnthropicApi),
             model: ModelConfig {
                 base_url: Some("https://api.example.com/v1".into()),
@@ -310,6 +324,7 @@ mod tests {
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""language": "zh-Hans""#), "{raw}");
         assert!(raw.contains(r#""agent": "anthropic-api""#), "{raw}");
         assert!(raw.contains(r#""supportsImages": false"#), "{raw}");
         assert!(raw.contains(r#""recordActivity": true"#), "{raw}");
@@ -323,6 +338,7 @@ mod tests {
     #[test]
     fn settings_without_model_fields_still_load() {
         let settings: Settings = serde_json::from_str(r#"{"agent":"anthropic-api"}"#).unwrap();
+        assert_eq!(settings.language, LanguageSetting::System, "follow the OS");
         assert_eq!(settings.agent, Some(AgentChoice::AnthropicApi));
         assert_eq!(settings.model, ModelConfig::default());
         assert!(!settings.record_activity);

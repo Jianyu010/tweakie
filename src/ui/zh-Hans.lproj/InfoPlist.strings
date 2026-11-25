@@ -1,0 +1,2 @@
+/* 系统询问 Tweakie 能否通过 Apple Events 读取浏览器页面时显示。 */
+"NSAppleEventsUsageDescription" = "Tweakie 会从浏览器读取当前页面的网址，以便你的智能体直接打开它。";

@@ -155,8 +155,8 @@ function renderState(state) {
   btn.dataset.snoozed = serverSnoozed ? "true" : "false";
   btn.dataset.facing = String(targetFacing);
   btn.title = serverSnoozed
-    ? "Ask Tweakie (Cat is napping — bubbles snoozed)"
-    : "Ask Tweakie";
+    ? t("avatar.tooltip.snoozed", "Ask Tweakie (Cat is napping — bubbles snoozed)")
+    : t("avatar.tooltip.ask", "Ask Tweakie");
 }
 
 btn.addEventListener("mouseenter", () => {
