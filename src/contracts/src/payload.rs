@@ -192,12 +192,14 @@ pub enum ImageReason {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ImageConsent {
-    /// Never capture or send an image.
+    /// Never send an image with a request. The shared pre-UI capture may still take an in-memory
+    /// snapshot until it can be gated on this value; capture gating is a separate change.
     Never,
-    /// Capture, then send only when the body is not enough.
+    /// Send the current screen only when the text body is absent, empty, below the text floor,
+    /// or the app is classified Visual.
     #[default]
     Fallback,
-    /// Always send the image.
+    /// Send the current screen whenever the target model accepts images.
     Always,
 }
 

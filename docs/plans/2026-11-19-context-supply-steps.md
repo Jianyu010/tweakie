@@ -455,7 +455,7 @@ spec §12 写着"区间摘要覆盖率 13%"。为什么低：现有 `probe/src/a
 
 §2.6 的 19 键（16 + 2026-11-24 修订新增的 3 个提前触发键）与 §7.1 的 6 键在 S1-3 已经落地，本步只做界面 + 清除按钮。**清除按钮要真的清 `UsageBucket`**，不是只清 UI 缓存——否则"我清过了"是假的。**热加载也要在这一步补**：生产链路今天一律 `RuleSet::default()`，`from_toml` 只在测试里被调（`tables.rs:371`、`model_router.rs:515`，均在 `#[cfg(test)]`）——不补加载路径，设置窗口把值写进文件也不会被读（spec §2.6）。
 
-2026-11-24 修订后拆三片（避免一个巨 diff）：第 1+2 片 = Rust 底座 + Proactive/Activity/Usage 页（#338，PR #366）；第 3 片 = 清除确认、Advanced 页、行级默认与 Reset、打开设置时的 mtime 检查、a11y（#367）。`text-span-*` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，保存/Reload 时直接推给运行中的 Recorder。`remember_text` 在 `settings.json`（默认开），活动页另有 `text-span-settle-secs` 的第二入口与只读事件保留。`judge_schedule` 的宿主循环随 #339 接入，本步只把开关交给 `BubbleGate` 并落盘。
+2026-11-24 修订后拆三片（避免一个巨 diff）：第 1+2 片 = Rust 底座 + Proactive/Activity/Usage 页（#338，PR #366）；第 3 片 = 清除确认、Advanced 页、行级默认与 Reset、打开设置时的 mtime 检查、a11y（#367）。`text-span-*` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，保存/Reload 时直接推给运行中的 Recorder。`remember_text` 在 `settings.json`（默认开），活动页另有 `text-span-settle-secs` 的第二入口与只读事件保留。`judge_schedule` 的宿主循环随 #339 接入，本步只把开关交给 `BubbleGate` 并落盘。2026-11-26 补（#385）：`dialogue-body-chars` 已进入 reader（替换硬编码 1500），`image-consent` / `text-floor` 改为在最终请求上决定是否随图；一次提问最多带当前屏一张图，更早帧与 return tail 帧不随提问发送。这些是界面搬迁前的行为修正，Proactive 页其余判读项仍需明确标注"已保存、尚未运行"。
 
 ---
 

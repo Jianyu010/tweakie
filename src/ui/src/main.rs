@@ -720,7 +720,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 },
             )
         });
-        let (context, clip, reader_context, reader_context_issues, refused) =
+        let (mut context, clip, reader_context, reader_context_issues, refused) =
             match tauri::async_runtime::spawn_blocking(move || {
                 let mut snapshot = || {
                     recorder
@@ -806,6 +806,16 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 }
             };
         commands::abort_task(&state);
+        // An ask carries at most one image: the screen the user is on now. The recorder's earlier
+        // screens and the previous turn's tail frames stay out of the request (their text and
+        // events remain), so `image-consent` governs every image the model can receive.
+        context.earlier_frames.clear();
+        if let Some(tail) = context.post_tail.as_mut() {
+            tail.frames.clear();
+        }
+        if let Some(tail) = context.return_tail.as_mut() {
+            tail.frames.clear();
+        }
         // A new ask starts a new conversation: the previous one's handles expire with its cache
         // (#4, slice E), so a stale handle can never reach this ask's evidence.
         state.evidence_cache.clear();
@@ -832,20 +842,27 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 denied_apps: &denied,
                 frontmost_app: context.app_id.as_deref(),
             };
-            let (image, image_issues) = probe::api::image_part(
-                &context,
-                &*media,
-                &capture,
-                probe::api::dialogue_image_reason(
-                    None,
-                    rules.proactive.text_floor,
-                    rules
-                        .apps
-                        .is_visual(context.app_id.as_deref(), context.app_name.as_deref()),
-                ),
-                rules.proactive.image_consent,
-                probe::api::SCREENSHOT_TTL,
-            );
+            // `never` does not store the capture's bytes at all. The in-memory snapshot is still
+            // taken for the shared capture path; gating that itself is a separate Probe change.
+            let (image, image_issues) =
+                if rules.proactive.image_consent == contracts::ImageConsent::Never {
+                    (None, Vec::new())
+                } else {
+                    probe::api::image_part(
+                        &context,
+                        &*media,
+                        &capture,
+                        probe::api::dialogue_image_reason(
+                            None,
+                            rules.proactive.text_floor,
+                            rules
+                                .apps
+                                .is_visual(context.app_id.as_deref(), context.app_name.as_deref()),
+                        ),
+                        rules.proactive.image_consent,
+                        probe::api::SCREENSHOT_TTL,
+                    )
+                };
             let mut payload = probe::api::assemble_payload(&context, &clip, None, image);
             // A store that refuses the put would otherwise be silent: the request still attaches
             // the packet's screenshot in S3-5a, so the panel must be able to say why the payload
@@ -873,10 +890,12 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // The readers are started now, before the panel appears: at submit the panel is
         // frontmost and a second look would be refused (spec §3.0).
         if !refused && !state.readers.is_empty() {
+            let dialogue_body_chars = lock(&state.rules).proactive.dialogue_body_chars;
             let job = ReaderJob::start(
                 Arc::clone(&state.readers),
                 reader_context,
                 reader_context_issues,
+                dialogue_body_chars,
             );
             *lock(&state.reader_job) = Some(Arc::clone(&job));
             // A read that outlives the completion task's wait still has to end `reading…`, and
@@ -896,12 +915,15 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                     return;
                 }
                 let rules = lock(&state.rules).clone();
+                let supports_images = lock(&state.provider)
+                    .as_ref()
+                    .is_some_and(|provider| provider.supports_images());
                 let mut session = lock(&state.session);
                 if let Some(payload) = session.payload_mut()
                     && payload.reader.is_none()
                     && let Some(read) = current.try_take()
                 {
-                    reader_job::apply_read(payload, &read, &rules);
+                    reader_job::apply_read(payload, &read, &rules, supports_images);
                 }
                 drop(session);
                 drop(slot);
@@ -933,13 +955,16 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                     return;
                 }
                 let rules = lock(&state.rules).clone();
+                let supports_images = lock(&state.provider)
+                    .as_ref()
+                    .is_some_and(|provider| provider.supports_images());
                 let mut session = lock(&state.session);
                 // A reader part the ladder wrote is the one the hunt used for this ask; a
                 // grace-caught pre-read must not replace it behind the model's back.
                 if let Some(payload) = session.payload_mut()
                     && payload.reader.is_none()
                 {
-                    reader_job::apply_read(payload, &read, &rules);
+                    reader_job::apply_read(payload, &read, &rules, supports_images);
                 }
                 drop(session);
                 drop(slot);

@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime};
 
 use contracts::{
     AttentionClip, AttentionTail, ContextBundle, ContextPacket, ContextPayload, ContextSummary,
-    TailKind, UsageMode, UsageOutcome, UsageRecord, UsageTrigger,
+    ImagePart, TailKind, UsageMode, UsageOutcome, UsageRecord, UsageTrigger,
 };
 use media_manager::api::{Conversation, ConversationTurn};
 use model_call::api::{AgentOutput, AskRequest};
@@ -27,6 +27,10 @@ pub struct Session {
     /// that arrives after the panel is open. `None` before S3-5 assembles one (and for a
     /// conversation created without a capture).
     payload: Option<ContextPayload>,
+    /// The look's captured image as the panel assembled it. The payload's copy can be cleared by
+    /// a policy decision while the look is open; this one lets a later submit that sends the
+    /// screen put the same image (a `MediaRef`, never pixels) back into the mirror.
+    look_image: Option<ImagePart>,
     /// What the user did right after asking, once the tail settles. It is not part of the packet:
     /// it becomes `ContextBundle::return_tail` of this turn's request (#4, slice D).
     return_tail: Option<AttentionTail>,
@@ -121,6 +125,7 @@ impl Session {
             context: ContextPacket::default(),
             clip: Arc::new(AttentionClip::default()),
             payload: None,
+            look_image: None,
             return_tail: None,
             conversation: Conversation::default(),
             baseline: None,
@@ -180,6 +185,7 @@ impl Session {
         self.context = context;
         self.clip = Arc::new(clip);
         self.payload = None;
+        self.look_image = None;
         self.new_conversation();
     }
 
@@ -193,13 +199,20 @@ impl Session {
     ) {
         self.context = context;
         self.clip = Arc::new(clip);
+        self.look_image = payload.image.clone();
         self.payload = Some(payload);
         self.new_conversation();
     }
 
     /// Replaces the payload, e.g. after a capture was retaken before the panel appeared.
     pub fn set_payload(&mut self, payload: ContextPayload) {
+        self.look_image = payload.image.clone();
         self.payload = Some(payload);
+    }
+
+    /// The look's captured image, kept even after a policy cleared the payload's mirror.
+    pub fn look_image(&self) -> Option<&ImagePart> {
+        self.look_image.as_ref()
     }
 
     /// The payload for this ask, when one was assembled.
@@ -594,6 +607,48 @@ mod tests {
         let shown = s.snapshot(Vec::new());
         assert_eq!(shown.context.app.as_deref(), Some("Slack"));
         assert_eq!(shown.context.selected_chars, Some(5));
+    }
+
+    #[test]
+    fn the_look_image_survives_a_cleared_payload_mirror() {
+        let mut s = session();
+        let image = contracts::ImagePart {
+            media: contracts::MediaRef {
+                id: "look-screen".into(),
+                kind: contracts::MediaKind::Screenshot,
+                location: contracts::MediaLocation::Memory,
+                ttl: None,
+                size_bytes: 3,
+                created_at: SystemTime::now(),
+                issues: Vec::new(),
+            },
+            width: 100,
+            height: 100,
+            display: 0,
+            region: contracts::ImageRegion::FullDisplay,
+            cursor: None,
+            reason: contracts::ImageReason::TextTooShort,
+            consent: contracts::ImageConsent::Fallback,
+        };
+        let context = s.context().clone();
+        s.reset_with_payload(
+            context,
+            AttentionClip::default(),
+            ContextPayload {
+                image: Some(image.clone()),
+                ..Default::default()
+            },
+        );
+        s.payload_mut().expect("payload set").image = None;
+        assert_eq!(
+            s.look_image(),
+            Some(&image),
+            "a policy-cleared mirror can still be restored for a later submit"
+        );
+
+        let context = s.context().clone();
+        s.reset(context);
+        assert!(s.look_image().is_none(), "a new look starts without one");
     }
 
     #[test]

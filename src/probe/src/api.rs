@@ -20,8 +20,8 @@ pub use crate::connector::{
 };
 pub use crate::context_extractor::{Extraction, extract as extract_context};
 pub use crate::payload::{
-    DIALOGUE_BODY_CHARS, LOOK_BODY_CHARS, SCREENSHOT_TTL, assemble_payload, dialogue_image_reason,
-    first_body, image_part, reader_part,
+    DIALOGUE_BODY_CHARS, LOOK_BODY_CHARS, SCREENSHOT_TTL, ask_sends_image, assemble_payload,
+    dialogue_image_reason, first_body, image_part, limit_ask_images, reader_part,
 };
 pub use crate::ports::{
     CapturePolicy, EvidenceCachePort, MediaPort, MediaPriority, MediaPutPolicy, MediaRead,
