@@ -15,8 +15,8 @@
     off, the card shows one inline note and a "Turn on recent activity" button that calls the
     existing `set_record_activity` command. The note is a reminder plus a one-click fix, not a
     second gate; the consent question and the rules are unchanged.
-  - All new copy is keyed and translated (the catalog grows to 508 keys). The rule tables,
+  - All new copy is keyed and translated (the catalog grows to 507 keys). The rule tables,
     defaults, validation and preview stay in `rules`; this changes the surface only, and no
     `rules.toml` key is renamed. Verified with `cargo fmt --all --check`, `cargo clippy -p ui
     --all-targets -- -D warnings`, `cargo test -p ui` (89 passed), the 344 script tests and the
-    i18n, layer and usecase gates. Refs #381.
+    i18n, layer and usecase gates (507 keys). Refs #381.
