@@ -2,7 +2,7 @@
   every rule as a bare input, so choosing how talkative the cat should be meant understanding
   `look-every-secs`, span sizes, digest sizes and two token caps first.
   - **One Pace control.** Quiet (a look every 30 minutes, 2 looks/hour, 1 bubble/day), Balanced
-    (10 minutes, 6, 5) and Frequent (5 minutes, 10, 6) each also set the two early-look dwell
+    (15 minutes, 6, 5) and Frequent (5 minutes, 10, 6) each also set the two early-look dwell
     values and the idle-return value, so a preset is a complete answer that passes validation on
     its own. The select is derived from the values on screen: a saved rules file whose values
     match a preset reads as that preset, and any hand edit switches it to Custom.
