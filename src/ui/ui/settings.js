@@ -26,7 +26,9 @@ const UI = SettingsUI;
  *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
- *   proactiveConsent: string, usageRules: UsageRules, rulesChangedOnDisk: boolean }} SettingsState
+ *   proactiveConsent: string, usageRules: UsageRules, privacy: PrivacyView,
+ *   rulesChangedOnDisk: boolean }} SettingsState
+ * @typedef {{ deniedApps: string[] }} PrivacyView
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
  *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
@@ -56,8 +58,9 @@ const UI = SettingsUI;
  *   min: number, max: number, unit: string, applies: string }} AdvancedField
  * @typedef {{ id: string, when: string, response: string, enabled: boolean }} ActivationRow
  * @typedef {{ budgets: AdvancedField[], debounce: AdvancedField[], persona: AdvancedField[],
- *   activation: ActivationRow[], deniedApps: string[], visualApps: string[],
- *   rulesPath: string, rulesChangedOnDisk: boolean }} AdvancedState
+ *   activation: ActivationRow[], visualApps: string[], rulesPath: string,
+ *   rulesChangedOnDisk: boolean }} AdvancedState
+ * @typedef {AdvancedState & PrivacyView} AdvancedPageState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -674,9 +677,10 @@ function renderActivityMemory(s) {
 
 /**
  * The §4.2 estimate, shown beside the fields. The numbers always come from Rust
- * (`preview_rules`): the formula has one home, so the page cannot drift from what validation
- * enforces. `violations` are the errors a save of the same input would be refused with; a plain
- * view from Rust has none, so the list is passed separately and defaults to empty (F1).
+ * (`preview_proactive_patch`): the formula has one home, so the page cannot drift from what
+ * validation enforces. `violations` are the errors a save of the same input would be refused
+ * with; a plain view from Rust has none, so the list is passed separately and defaults to empty
+ * (F1).
  * @param {RulePreview | ProactiveSettings} preview
  * @param {RuleViolation[]} [violations]
  */
@@ -712,17 +716,36 @@ function renderProactiveCost(preview, violations = []) {
   UI.violations({ violations }, proactiveForm?.root ?? $("page-proactive"), true);
 }
 
-/** The saved part of the Proactive form; the switch is immediate and not a draft. */
+/**
+ * The groups a Proactive card can save, by the `data-field` names it shows. A group is sent only
+ * when its page shows every field in it: a value that a later change moves to another card is
+ * omitted here instead of being saved by a page that no longer owns it. The switch is immediate
+ * and never part of a draft or a patch.
+ */
+const PROACTIVE_GROUPS = {
+  ask: ["dialogueBodyChars", "textFloor", "imageConsent"],
+  memory: ["textSpanChars", "textSpanKeep", "textSpanSettleSecs"],
+  rhythm: ["lookEverySecs", "dwellFirstMins", "dwellSecondMins", "idleReturnMins"],
+  payload: ["bodyChars", "digestSpanChars", "digestSpansPerCall", "historyLooks"],
+  limits: ["maxCallsPerHour", "maxBubblesPerDay", "dedupTopicMins", "maxTokensPerHour"],
+};
+
+/** @returns {Record<string, Record<string, string | number>>} */
 function proactiveInputFromForm() {
-  /** @type {any} */
-  const input = {};
-  for (const element of document.querySelectorAll("#page-proactive [data-field]")) {
-    const field = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
-    const key = field.dataset.field;
-    if (!key) continue;
-    input[key] = field instanceof HTMLSelectElement ? field.value : Number(field.value) || 0;
+  /** @type {Record<string, Record<string, string | number>>} */
+  const patch = {};
+  for (const [group, names] of Object.entries(PROACTIVE_GROUPS)) {
+    /** @type {Record<string, string | number>} */
+    const values = {};
+    for (const name of names) {
+      const element = document.querySelector(`#page-proactive [data-field="${name}"]`);
+      if (!element) break;
+      const field = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
+      values[name] = field instanceof HTMLSelectElement ? field.value : Number(field.value) || 0;
+    }
+    if (Object.keys(values).length === names.length) patch[group] = values;
   }
-  return input;
+  return patch;
 }
 
 /** Proactive fields, with one preview in flight at a time and a 150 ms debounce. */
@@ -734,15 +757,12 @@ function schedulePreview() {
 }
 async function runPreview() {
   const seq = ++previewSeq;
-  // The preview validates the tuning table, not just the draft fields: the switch is immediate
-  // but `preview_rules` still reads it from the same input a save would send.
-  const input = {
-    ...proactiveInputFromForm(),
-    enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
-  };
+  // The preview merges this patch over the saved rules, exactly as a save would: the groups the
+  // page does not show are estimated from their saved values.
+  const patch = proactiveInputFromForm();
   try {
     /** @type {RulePreview} */
-    const preview = await invoke("preview_rules", { input });
+    const preview = await invoke("preview_proactive_patch", { patch });
     if (seq !== previewSeq) return;
     renderProactiveCost(preview, preview.violations);
   } catch {
@@ -1191,7 +1211,7 @@ function setAdvancedChanged(changed) {
   flagPage("advanced", changed || rulesRejected);
 }
 
-/** @param {AdvancedState} state */
+/** @param {AdvancedPageState} state */
 function renderAdvanced(state) {
   advancedView = state;
   renderAdvancedFields("adv-budgets", state.budgets);
@@ -1216,11 +1236,15 @@ async function loadAdvanced(force = false) {
   if (!advancedForm) return;
   if (advancedForm.isDirty() && !force) return;
   try {
-    /** @type {AdvancedState} */
-    const state = await invoke("advanced_state");
+    // The page shows the never-captured list beside the Advanced groups, but the list is saved
+    // by its own command. Read both so the form's draft tracks the whole card.
+    const [state, privacy] = await Promise.all([
+      /** @type {Promise<AdvancedState>} */ (invoke("advanced_state")),
+      /** @type {Promise<PrivacyView>} */ (invoke("privacy_state")),
+    ]);
     // Edits started while the read was in flight: keep them.
     if (advancedForm.isDirty() && !force) return;
-    advancedForm.refresh(state, force);
+    advancedForm.refresh({ ...state, deniedApps: privacy.deniedApps }, force);
   } catch (e) {
     showStatus(
       "adv-rules-status",
@@ -1370,13 +1394,7 @@ proactiveForm = UI.form({
   // The settle seconds also appear on Activity; a refusal or a success must mark or clear both.
   violationRoots: [$("page-proactive"), $("page-activity")],
   read: proactiveInputFromForm,
-  save: (value) =>
-    invoke("save_proactive_rules", {
-      input: {
-        ...value,
-        enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
-      },
-    }),
+  save: (patch) => invoke("save_proactive_patch", { patch }),
   apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
     // A load passes the tuning table; a save passes the state that also carries the switch and
     // consent answer. Both end with the fields showing the accepted values.
@@ -1408,9 +1426,17 @@ advancedForm = UI.form({
   name: "advanced",
   root: $("page-advanced"),
   read: advancedInputFromForm,
-  save: (input) => {
+  save: async (value) => {
     if (!advancedView) throw new Error(t("settings.advanced.not-loaded", "Advanced values are not loaded yet."));
-    return invoke("save_advanced", { input });
+    // The denied list belongs to `[privacy]`, not to any Advanced group: it is saved through its
+    // own command so a refusal names the list and no other card can overwrite it. Saving it
+    // first means a rejection leaves every other group untouched too.
+    const { deniedApps, ...patch } = value;
+    /** @type {PrivacyView} */
+    const privacy = await invoke("save_privacy_rules", { input: { deniedApps } });
+    /** @type {AdvancedState} */
+    const state = await invoke("save_advanced_patch", { patch });
+    return { ...state, deniedApps: privacy.deniedApps };
   },
   apply: renderAdvanced,
   beforeSave: () => (advancedView ? advancedProblems() : []),
