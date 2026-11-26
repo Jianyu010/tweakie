@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use ambient_rt::api::Cancel;
 use contracts::{Budget, ContextPayload, Evidence, Issue, ToolManifest};
-use probe::api::{DIALOGUE_BODY_CHARS, ToolFailure, ToolOutcome, ToolRegistryPort};
+use probe::api::{ToolFailure, ToolOutcome, ToolRegistryPort};
 use protocols::api::{ReaderContext, ReaderRegistry};
 
 /// How long the readers get after the context sample. The same ceiling bounds a submit's join:
@@ -44,6 +44,9 @@ pub struct ReaderJob {
     /// The notes the pre-UI context sample produced. Kept here, not only in the thread's result,
     /// so the fallback after a join timeout still carries them (F11).
     context_issues: Vec<Issue>,
+    /// The `proactive.dialogue-body-chars` rule this ask read: the pool and the ladder fallback
+    /// both window every reader body to it (spec §2.6).
+    body_chars: usize,
     cancel: Cancel,
     /// When the read must be finished by. A submit that arrives later gets whatever it found;
     /// the reader itself was bounded by the same budget and is exiting.
@@ -64,11 +67,13 @@ impl ReaderJob {
         registry: Arc<ReaderRegistry>,
         context: ReaderContext,
         context_issues: Vec<Issue>,
+        body_chars: usize,
     ) -> Arc<Self> {
         let job = Arc::new(Self {
             registry,
             context,
             context_issues: context_issues.clone(),
+            body_chars,
             cancel: Cancel::default(),
             deadline: Instant::now() + READER_BUDGET,
             done: Mutex::new(Done {
@@ -100,7 +105,7 @@ impl ReaderJob {
                     // The ask path has no admission lease, so the high-cost video and audio
                     // readers stay off, as they do for a port built without one (spec §2.4.1).
                     false,
-                    Some(DIALOGUE_BODY_CHARS),
+                    Some(worker.body_chars),
                 )
             }));
             let read = match captured {
@@ -234,8 +239,20 @@ pub fn apply_bundle(
         payload.sensors.app_id.as_deref(),
         payload.sensors.app_name.as_deref(),
     );
-    if let Some(image) = &mut payload.image {
-        image.reason = probe::api::dialogue_image_reason(chars, rules.proactive.text_floor, visual);
+    if probe::api::ask_sends_image(
+        rules.proactive.image_consent,
+        chars,
+        rules.proactive.text_floor,
+        visual,
+    ) {
+        if let Some(image) = &mut payload.image {
+            image.reason =
+                probe::api::dialogue_image_reason(chars, rules.proactive.text_floor, visual);
+        }
+    } else {
+        // The panel and the request must agree: a body the fallback does not need (or a `never`
+        // consent) leaves no image behind.
+        payload.image = None;
     }
     for issue in issues {
         if !payload.sensors.capture_issues.contains(&issue.message) {
@@ -260,7 +277,7 @@ pub fn reader_port(job: Arc<ReaderJob>) -> Option<ReaderRung> {
 /// is still visible (F11).
 fn rung_from(job: &ReaderJob, read: Option<ReaderRead>) -> ReaderRung {
     let port = probe::api::ReaderToolPort::new(Arc::clone(&job.registry), job.context().clone())
-        .with_limits(false, Some(DIALOGUE_BODY_CHARS));
+        .with_limits(false, Some(job.body_chars));
     let port: Arc<dyn ToolRegistryPort> = match read {
         Some(read) => {
             // Decide on a body, not on whether evidence came back: a reader that ran and found
@@ -443,12 +460,13 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader.clone()])),
             ReaderContext::default(),
             Vec::new(),
+            probe::api::DIALOGUE_BODY_CHARS,
         );
         let read = job.join().expect("the read finished inside its budget");
         assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
 
         let mut payload = image_payload();
-        apply_read(&mut payload, &read, &rules::RuleSet::default());
+        apply_read(&mut payload, &read, &always_image_rules());
         let part = payload.reader.expect("the body reaches the payload");
         assert_eq!(part.body, LONG_BODY);
         assert_eq!(
@@ -456,6 +474,76 @@ mod tests {
             ImageReason::UserAsked,
             "a body at the floor is the user's own text, not a failed read"
         );
+    }
+
+    fn always_image_rules() -> rules::RuleSet {
+        let mut rules = rules::RuleSet::default();
+        rules.proactive.image_consent = ImageConsent::Always;
+        rules
+    }
+
+    #[test]
+    fn a_long_body_drops_the_fallback_image() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader])),
+            ReaderContext::default(),
+            Vec::new(),
+            probe::api::DIALOGUE_BODY_CHARS,
+        );
+        let read = job.join().expect("the read finished inside its budget");
+        let mut payload = image_payload();
+        apply_read(&mut payload, &read, &rules::RuleSet::default());
+        assert!(
+            payload.image.is_none(),
+            "fallback sends no screen once the body is sufficient"
+        );
+    }
+
+    #[test]
+    fn never_drops_the_image_even_without_a_body() {
+        let mut rules = rules::RuleSet::default();
+        rules.proactive.image_consent = ImageConsent::Never;
+        let mut payload = image_payload();
+        apply_bundle(&mut payload, &[], &[], &rules);
+        assert!(payload.image.is_none());
+    }
+
+    #[test]
+    fn a_visual_app_keeps_the_fallback_image_for_a_long_body() {
+        let mut rules = rules::RuleSet::default();
+        rules.apps.visual = vec!["code.exe".into()];
+        let mut payload = image_payload();
+        payload.sensors.app_name = Some("code.exe".into());
+        apply_bundle(&mut payload, &[], &[], &rules);
+        assert_eq!(
+            payload.image.expect("visual keeps the screen").reason,
+            ImageReason::VisualApp
+        );
+    }
+
+    #[test]
+    fn the_question_body_limit_reaches_the_reader() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader])),
+            ReaderContext::default(),
+            Vec::new(),
+            40,
+        );
+        let read = job.join().expect("the read finished inside its budget");
+        let body = probe::api::first_body(&read.evidence)
+            .expect("the read produced a body")
+            .body;
+        assert_eq!(body.chars().count(), 40);
     }
 
     #[test]
@@ -469,6 +557,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
+            probe::api::DIALOGUE_BODY_CHARS,
         );
         let joined = job.join().expect("the read finished inside its budget");
         assert!(job.is_finished(), "the panel can leave `reading…`");
@@ -500,6 +589,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
+            probe::api::DIALOGUE_BODY_CHARS,
         );
         // Registered while the reader still runs: the worker fires it after storing, not before.
         // `join` can return before the notice runs, so the channel is what waits for it.
@@ -537,6 +627,7 @@ mod tests {
             Arc::new(ReaderRegistry::new(vec![reader])),
             ReaderContext::default(),
             Vec::new(),
+            probe::api::DIALOGUE_BODY_CHARS,
         );
         let joined = job.join().expect("the read finished inside its budget");
         let fired = Arc::new(AtomicUsize::new(0));
@@ -573,6 +664,7 @@ mod tests {
                 contracts::IssueKind::Failed,
                 "the identity read failed",
             )],
+            probe::api::DIALOGUE_BODY_CHARS,
         );
         // The read itself is not waited on: `None` is what a join timeout hands the rung.
         let rung = rung_from(&job, None);
@@ -609,6 +701,7 @@ mod tests {
                 contracts::IssueKind::Failed,
                 "the identity read failed",
             )],
+            probe::api::DIALOGUE_BODY_CHARS,
         );
         let pre = job.join().expect("the pre-read finished");
         assert_eq!(

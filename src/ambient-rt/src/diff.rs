@@ -1,6 +1,8 @@
 //! Cross-turn text diff (#4, slice F): on a follow-up, the description-backed text items become
-//! a line diff against the previous turn instead of being sent again, while images are always
-//! resent (a model sent no pixels for a turn has nothing to look at). The base is the previous
+//! a line diff against the previous turn instead of being sent again, while the current screen is
+//! never diffed (a model sent no pixels for a turn has nothing to look at). The app's ask policy
+//! still decides afterwards whether that one image is sent; earlier-frame and return-tail images
+//! are dropped before the request. The base is the previous
 //! turn's stored context description, which the conversation history replays, so the model has
 //! the unchanged lines there.
 //!

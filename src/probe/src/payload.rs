@@ -9,9 +9,9 @@
 use std::time::Duration;
 
 use contracts::{
-    AttentionClip, BodyAnchor, ContextPacket, ContextPayload, Evidence, EvidenceContent, Freshness,
-    ImageConsent, ImagePart, ImageReason, ImageRegion, Issue, MediaKind, ReaderPart, RecorderPart,
-    SensorsPart,
+    AttentionClip, BodyAnchor, ContextBundle, ContextPacket, ContextPayload, Evidence,
+    EvidenceContent, Freshness, ImageConsent, ImagePart, ImageReason, ImageRegion, Issue,
+    MediaKind, ReaderPart, RecorderPart, SensorsPart,
 };
 
 use crate::ports::{CapturePolicy, MediaPort};
@@ -156,11 +156,44 @@ pub fn image_part(
     (Some(image), issues)
 }
 
-/// Why a dialogue turn carries its image. The ask path attaches the screenshot to every turn; a
-/// `Visual` app (spec §9) is the strongest reason, since its text read is the one the gate found
-/// insufficient, and a body below the floor is the fallback case. A sufficient body for a `Text`
-/// app leaves the image recorded as part of the user's dialogue turn rather than pretending a
-/// reader failed.
+/// Whether an ask may send its one current-screen image (spec §2.5). The ask carries no earlier
+/// frames and no return-tail image, so this decision covers everything the user's consent reaches.
+/// `Fallback` sends when the reader found no usable body or one below the floor; a sufficient
+/// body for a `Text` app leaves the screen out. A `Visual` app sends regardless of body length.
+/// The caller still combines this with the provider's image capability.
+pub fn ask_sends_image(
+    consent: ImageConsent,
+    body_chars: Option<usize>,
+    text_floor: usize,
+    visual_app: bool,
+) -> bool {
+    match consent {
+        ImageConsent::Never => false,
+        ImageConsent::Always => true,
+        ImageConsent::Fallback => {
+            visual_app || !body_chars.is_some_and(|chars| chars > 0 && chars >= text_floor)
+        }
+    }
+}
+
+/// Keep the ask's image budget to its one screen: the return tail never carries an image, and
+/// when the policy says no image, no evidence image survives either. The caller removes the
+/// seed's earlier frames before this runs; this is the final guard before the request is sent.
+pub fn limit_ask_images(bundle: &mut ContextBundle, send_image: bool) {
+    if let Some(tail) = bundle.return_tail.as_mut() {
+        tail.frames.clear();
+    }
+    if !send_image {
+        bundle
+            .evidence
+            .retain(|item| !matches!(item.content, EvidenceContent::Image(_)));
+    }
+}
+
+/// Why a dialogue turn carries its image. A `Visual` app (spec §9) is the strongest reason, since
+/// its text read is the one the gate found insufficient, and a body below the floor is the
+/// fallback case. A sufficient body for a `Text` app is the user's own dialogue turn rather than a
+/// failed read; `ask_sends_image` decides whether that turn carries the image at all.
 pub fn dialogue_image_reason(
     body_chars: Option<usize>,
     text_floor: usize,
@@ -359,6 +392,100 @@ mod tests {
             cost: Budget::default(),
             estimate_tokens: None,
         }
+    }
+
+    fn image_evidence() -> Evidence {
+        Evidence {
+            handle: EvidenceHandle("h-image".into()),
+            tier: Tier::Screenshot,
+            content: EvidenceContent::Image(contracts::Image {
+                jpeg: vec![1, 2, 3],
+                width: 1512,
+                height: 982,
+                display: Some(7),
+                region: ImageRegion::FullDisplay,
+                cursor: None,
+            }),
+            provenance: Provenance {
+                tool: "screenshot".into(),
+                source: None,
+                at: at(10),
+                method: CaptureMethod::Screenshot,
+                confidence: Confidence::High,
+            },
+            trust: Trust::Untrusted,
+            redaction: Redaction {
+                status: RedactionStatus::None,
+            },
+            cost: Budget::default(),
+            estimate_tokens: None,
+        }
+    }
+
+    fn tail_with_frame() -> AttentionTail {
+        AttentionTail {
+            kind: TailKind::Return,
+            left_at: at(11),
+            returned_to: None,
+            frames: vec![contracts::Frame {
+                at: at(11),
+                display: 1,
+                tier: contracts::FrameTier::Dense,
+                jpeg: vec![9],
+                cursor_crop: None,
+            }],
+            events: Vec::new(),
+            issues: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ask_image_policy_follows_consent_body_and_visual_class() {
+        for (consent, body, floor, visual, sends) in [
+            (ImageConsent::Never, None, 200, false, false),
+            (ImageConsent::Never, Some(10), 200, true, false),
+            (ImageConsent::Fallback, None, 200, false, true),
+            (ImageConsent::Fallback, Some(0), 200, false, true),
+            (ImageConsent::Fallback, Some(199), 200, false, true),
+            (ImageConsent::Fallback, Some(200), 200, false, false),
+            (ImageConsent::Fallback, Some(10), 200, true, true),
+            (ImageConsent::Always, Some(2_000), 200, false, true),
+            (ImageConsent::Fallback, Some(1), 0, false, false),
+            (ImageConsent::Fallback, Some(0), 0, false, true),
+        ] {
+            assert_eq!(
+                ask_sends_image(consent, body, floor, visual),
+                sends,
+                "consent {consent:?}, body {body:?}, floor {floor}, visual {visual}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_no_image_ask_drops_every_image_and_the_tail_frame() {
+        let mut bundle = ContextBundle {
+            evidence: vec![image_evidence(), text_evidence("body")],
+            return_tail: Some(tail_with_frame()),
+        };
+        limit_ask_images(&mut bundle, false);
+        assert!(
+            bundle
+                .evidence
+                .iter()
+                .all(|item| { !matches!(item.content, EvidenceContent::Image(_)) })
+        );
+        assert!(bundle.return_tail.expect("tail kept").frames.is_empty());
+    }
+
+    #[test]
+    fn an_image_ask_never_carries_the_return_tail_frame() {
+        let mut bundle = ContextBundle {
+            evidence: vec![image_evidence()],
+            return_tail: Some(tail_with_frame()),
+        };
+        limit_ask_images(&mut bundle, true);
+        assert_eq!(bundle.evidence.len(), 1, "the screen is kept");
+        assert!(bundle.return_tail.expect("tail kept").frames.is_empty());
     }
 
     #[test]
