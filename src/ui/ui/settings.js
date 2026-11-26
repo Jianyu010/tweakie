@@ -1343,6 +1343,8 @@ apiForm = UI.form({
   root: $("api-key-card"),
   rules: false,
   read: () => ({ key: apiKey.value.trim() }),
+  // An empty field means "no new key", not a draft to save: there is nothing to remove here.
+  isEmpty: (/** @type {{ key: string }} */ value) => value.key === "",
   save: async ({ key }) => {
     if (!key) throw new Error(t("settings.model.key-first", "Enter a key first."));
     await invoke("save_api_key", { key });

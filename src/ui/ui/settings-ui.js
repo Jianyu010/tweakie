@@ -15,6 +15,7 @@
  *   saved?: string | ((value: any) => string),
  *   beforeSave?: () => { key: string, message: string }[],
  *   afterSave?: (value: any) => Promise<void> | void,
+ *   isEmpty?: (value: any) => boolean,
  *   rules?: boolean,
  * }} FormOptions
  */
@@ -122,7 +123,14 @@ const SettingsUI = (() => {
     let applied = JSON.stringify(options.read());
     let saving = false;
 
-    const dirty = () => JSON.stringify(options.read()) !== applied;
+    // A form may know that one of its values means "nothing to save" (an empty API-key field).
+    // Such a draft is never dirty, so clearing it after a save cannot leave Save enabled with
+    // nothing valid to send.
+    const dirty = () => {
+      const value = options.read();
+      if (options.isEmpty?.(value)) return false;
+      return JSON.stringify(value) !== applied;
+    };
 
     function sync() {
       const changed = dirty();
