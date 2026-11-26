@@ -1787,11 +1787,13 @@ fn debounce_values(d: &rules::DebounceRules) -> [u64; 7] {
 /// only refuses what the form itself would not have offered.
 fn range_violations(
     specs: &[FieldSpec],
-    values: &[u64],
+    values: &[Option<u64>],
     violations: &mut Vec<rules::RuleViolation>,
 ) {
     for (spec, value) in specs.iter().zip(values) {
-        if *value < spec.min || *value > spec.max {
+        // An omitted field is not being saved, so it has nothing to refuse.
+        let Some(value) = *value else { continue };
+        if value < spec.min || value > spec.max {
             violations.push(rules::RuleViolation {
                 key: spec.rules_key.to_string(),
                 message: fill(
@@ -1810,15 +1812,15 @@ fn range_violations(
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BudgetInput {
-    oneshot_model_max_tokens: u64,
-    oneshot_model_time_secs: u64,
-    agent_session_time_secs: u64,
-    session_token_budget: u64,
-    session_quiet_after_secs: u64,
+    oneshot_model_max_tokens: Option<u64>,
+    oneshot_model_time_secs: Option<u64>,
+    agent_session_time_secs: Option<u64>,
+    session_token_budget: Option<u64>,
+    session_quiet_after_secs: Option<u64>,
 }
 
 impl BudgetInput {
-    fn values(&self) -> [u64; 5] {
+    fn values(&self) -> [Option<u64>; 5] {
         [
             self.oneshot_model_max_tokens,
             self.oneshot_model_time_secs,
@@ -1828,13 +1830,21 @@ impl BudgetInput {
         ]
     }
 
-    fn into_rules(self) -> rules::BudgetRules {
-        rules::BudgetRules {
-            oneshot_model_max_tokens: self.oneshot_model_max_tokens,
-            oneshot_model_time_secs: self.oneshot_model_time_secs,
-            agent_session_time_secs: self.agent_session_time_secs,
-            session_token_budget: self.session_token_budget,
-            session_quiet_after_secs: self.session_quiet_after_secs,
+    fn apply(self, rules: &mut rules::BudgetRules) {
+        if let Some(value) = self.oneshot_model_max_tokens {
+            rules.oneshot_model_max_tokens = value;
+        }
+        if let Some(value) = self.oneshot_model_time_secs {
+            rules.oneshot_model_time_secs = value;
+        }
+        if let Some(value) = self.agent_session_time_secs {
+            rules.agent_session_time_secs = value;
+        }
+        if let Some(value) = self.session_token_budget {
+            rules.session_token_budget = value;
+        }
+        if let Some(value) = self.session_quiet_after_secs {
+            rules.session_quiet_after_secs = value;
         }
     }
 }
@@ -1842,17 +1852,17 @@ impl BudgetInput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DebounceInput {
-    selection_stable_ms: u64,
-    typing_start_quiet_ms: u64,
-    video_event_quiet_ms: u64,
-    error_dialog_quiet_ms: u64,
-    mouse_move_quiet_ms: u64,
-    window_move_quiet_ms: u64,
-    strong_trigger_cooldown_ms: u64,
+    selection_stable_ms: Option<u64>,
+    typing_start_quiet_ms: Option<u64>,
+    video_event_quiet_ms: Option<u64>,
+    error_dialog_quiet_ms: Option<u64>,
+    mouse_move_quiet_ms: Option<u64>,
+    window_move_quiet_ms: Option<u64>,
+    strong_trigger_cooldown_ms: Option<u64>,
 }
 
 impl DebounceInput {
-    fn values(&self) -> [u64; 7] {
+    fn values(&self) -> [Option<u64>; 7] {
         [
             self.selection_stable_ms,
             self.typing_start_quiet_ms,
@@ -1864,15 +1874,27 @@ impl DebounceInput {
         ]
     }
 
-    fn into_rules(self) -> rules::DebounceRules {
-        rules::DebounceRules {
-            selection_stable_ms: self.selection_stable_ms,
-            typing_start_quiet_ms: self.typing_start_quiet_ms,
-            video_event_quiet_ms: self.video_event_quiet_ms,
-            error_dialog_quiet_ms: self.error_dialog_quiet_ms,
-            mouse_move_quiet_ms: self.mouse_move_quiet_ms,
-            window_move_quiet_ms: self.window_move_quiet_ms,
-            strong_trigger_cooldown_ms: self.strong_trigger_cooldown_ms,
+    fn apply(self, rules: &mut rules::DebounceRules) {
+        if let Some(value) = self.selection_stable_ms {
+            rules.selection_stable_ms = value;
+        }
+        if let Some(value) = self.typing_start_quiet_ms {
+            rules.typing_start_quiet_ms = value;
+        }
+        if let Some(value) = self.video_event_quiet_ms {
+            rules.video_event_quiet_ms = value;
+        }
+        if let Some(value) = self.error_dialog_quiet_ms {
+            rules.error_dialog_quiet_ms = value;
+        }
+        if let Some(value) = self.mouse_move_quiet_ms {
+            rules.mouse_move_quiet_ms = value;
+        }
+        if let Some(value) = self.window_move_quiet_ms {
+            rules.window_move_quiet_ms = value;
+        }
+        if let Some(value) = self.strong_trigger_cooldown_ms {
+            rules.strong_trigger_cooldown_ms = value;
         }
     }
 }
@@ -1994,10 +2016,10 @@ pub struct AdvancedPatch {
 impl AdvancedPatch {
     fn apply(self, set: &mut rules::RuleSet) {
         if let Some(budgets) = self.budgets {
-            set.budgets = budgets.into_rules();
+            budgets.apply(&mut set.budgets);
         }
         if let Some(debounce) = self.debounce {
-            set.debounce = debounce.into_rules();
+            debounce.apply(&mut set.debounce);
         }
         if let Some(persona_comments) = self.persona_comments {
             set.persona.bubble_comments_per_session = persona_comments;
@@ -2023,7 +2045,11 @@ impl AdvancedPatch {
             range_violations(&DEBOUNCE_SPECS, &debounce.values(), &mut violations);
         }
         if let Some(persona_comments) = self.persona_comments {
-            range_violations(&PERSONA_SPECS, &[persona_comments as u64], &mut violations);
+            range_violations(
+                &PERSONA_SPECS,
+                &[Some(persona_comments as u64)],
+                &mut violations,
+            );
         }
         violations
     }
@@ -2801,6 +2827,22 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_advanced_group_applies_only_its_own_fields() {
+        let mut set = rules::RuleSet::default();
+        let saved = set.budgets.clone();
+        let debounce = set.debounce.clone();
+        serde_json::from_str::<AdvancedPatch>(r#"{"budgets":{"oneshotModelMaxTokens":4096}}"#)
+            .unwrap()
+            .apply(&mut set);
+        assert_eq!(set.budgets.oneshot_model_max_tokens, 4096);
+        assert_eq!(set.budgets.session_token_budget, saved.session_token_budget);
+        assert_eq!(
+            set.debounce.selection_stable_ms,
+            debounce.selection_stable_ms
+        );
+    }
+
+    #[test]
     fn a_preview_estimates_the_saved_rules_with_the_patch_applied() {
         let mut set = rules::RuleSet::default();
         let saved_body = set.proactive.body_chars;
@@ -2903,7 +2945,7 @@ mod tests {
         let mut violations = Vec::new();
         range_violations(
             &BUDGET_SPECS,
-            &[10, 20, 300, 100_000, 1_800],
+            &[Some(10), Some(20), Some(300), Some(100_000), Some(1_800)],
             &mut violations,
         );
         assert_eq!(violations.len(), 1);
@@ -2915,7 +2957,7 @@ mod tests {
         );
 
         let mut violations = Vec::new();
-        range_violations(&PERSONA_SPECS, &[11], &mut violations);
+        range_violations(&PERSONA_SPECS, &[Some(11)], &mut violations);
         assert_eq!(violations[0].key, "persona.bubble-comments-per-session");
     }
 
