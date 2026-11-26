@@ -313,7 +313,7 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 | **发不发** | 装配时（已知正文量） | `body` 为空或 < `text-floor`；或属视觉类应用 | 正文够就不发 |
 | **发哪块** | 装配时 | 前台窗口 rect vs 光标区 | 裁切优先 |
 
-**2026-11-26 落地（P0 / #385）**：一次提问最多带一张图，且只带用户此刻所在的屏幕；Recorder 的更早帧与上一轮的 return tail 帧不随提问发送（它们的事件与文字仍在）。决定点在最终 `ContextBundle` 上（提问由 hunt bundle 构建，`ImagePart` 只是面板载荷的镜像），所以 reader 的最终正文已经知道：`never` 一张不发；`fallback` 只在正文缺失、为空、低于 `text-floor` 或应用属视觉类时发当前屏；`always` 在有图片能力时发当前屏；`supports_images=false` 恒优先。面板的 `ImagePart` 按同一判据清除，用量计数按过滤后的请求统计，因此与实际发送一致。`never` 只承诺"不发"，不承诺"不拍"：UI 出现前的共享抓取路径仍会生成内存快照，把抓取本身也关掉需要 Probe/协议上的开关，另作后续项；界面的选项名也应写成"Never send"，而不是"Never capture"。`dialogue-body-chars` 现在真正传给 reader，替换了原先硬编码的 1500。
+**2026-11-26 落地（P0 / #385）**：一次提问最多带一张图，且只带用户此刻所在的屏幕；Recorder 的更早帧与上一轮的 return tail 帧不随提问发送（它们的事件与文字仍在）。决定点以最终 `ContextBundle` 为准（提问由 hunt bundle 构建，`ImagePart` 只是面板载荷的镜像），所以 reader 的最终正文已经知道；预读已经拿到正文时，hunt 在装配前就用它决定，避免先为一张随后要丢弃的图挤掉文字：`never` 一张不发；`fallback` 只在正文缺失、为空、低于 `text-floor` 或应用属视觉类时发当前屏；`always` 在有图片能力时发当前屏；`supports_images=false` 恒优先。面板的 `ImagePart` 按同一判据清除，用量计数按过滤后的请求统计，因此与实际发送一致。`never` 只承诺"不发"，不承诺"不拍"：UI 出现前的共享抓取路径仍会生成内存快照，把抓取本身也关掉需要 Probe/协议上的开关，另作后续项；界面的选项名也应写成"Never send"，而不是"Never capture"。`dialogue-body-chars` 现在真正传给 reader，替换了原先硬编码的 1500。
 
 判据必须诚实：**driver 没有窗口类名**（`FocusedApp` 只有 name/id/pid/title/document/display/window，`driver/src/lib.rs:361-378`）。所以"视觉类"先用三个现成信号拼：SMTC 正在播放、app_id 名单（放 `rules` 当数据，`AppClass::Visual` 是 v2 要新建的分类，今天 `rules` 里没有）、全屏。注意**全屏不能写成 `VisibleWindow.rect == display`**：`rect` 是 0..=1 的分数矩形（`driver/src/lib.rs:417-418`）、`display` 是 `DisplayId`，两者不可比，要另取显示器尺寸换算。
 

@@ -151,20 +151,30 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // The loaded rules decide the floor and the app class for this ask.
         let rules = lock(&state.rules).clone();
         let text_floor = rules.proactive.text_floor;
+        let image_consent = rules.proactive.image_consent;
         let visual_app = rules
             .apps
             .is_visual(packet.app_id.as_deref(), packet.app_name.as_deref());
         // The payload's reader part re-applies the same class when the read settles.
         let payload_rules = rules;
-        // `never` is already a text-only hunt: do not gather a screen or hold an image's budget
-        // for one that the final filter would strip.
-        let hunt_images = supports_images
-            && payload_rules.proactive.image_consent != contracts::ImageConsent::Never;
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             // Join the read started before the panel appeared (spec §3.0); an empty pre-read
             // leaves the ladder bound to the pre-UI context.
             let rung = reader_job.and_then(crate::reader_job::reader_port);
             let readers = rung.as_ref().map(crate::reader_job::ReaderRung::port);
+            // Decide the image from the pre-read body before the assembler prices one: a
+            // sufficient fallback body would only have the image stripped afterwards, after the
+            // assembler had already evicted text to make room. `never`, and a text-only model,
+            // stay text-only. An unknown body (follow-up or timeout) keeps the image until the
+            // final request filter proves it unnecessary.
+            let hunt_images = supports_images
+                && probe::api::ask_sends_image(
+                    image_consent,
+                    rung.as_ref()
+                        .and_then(crate::reader_job::ReaderRung::body_chars),
+                    text_floor,
+                    visual_app,
+                );
             // The opening ask serves a pre-read and keeps the screen; a follow-up has no
             // pre-read and takes the ladder's usual replacement rule.
             let keep_screen = readers.is_some();
@@ -278,6 +288,7 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                     &outcome.bundle.evidence,
                     &issues,
                     &payload_rules,
+                    supports_images,
                 );
             }
         }
@@ -334,8 +345,15 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 visual_app,
             );
         probe::api::limit_ask_images(&mut request.bundle, send_images);
-        if !send_images && let Some(payload) = lock(&state.session).payload_mut() {
-            payload.image = None;
+        if !send_images {
+            // A newer ask may own the session by now: clear only this run's mirror, or the
+            // superseded task would hide the next ask's image while its request still sends it.
+            let mut session = lock(&state.session);
+            if session.run_id() == run
+                && let Some(payload) = session.payload_mut()
+            {
+                payload.image = None;
+            }
         }
         // The usage record names the provider and counts what was sent, never the text itself.
         // The run may have been abandoned between `request` and here; the checked setter refuses

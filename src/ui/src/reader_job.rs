@@ -216,9 +216,21 @@ impl ReaderJob {
 
 /// Writes a finished read into the payload: the reader part, the image's reason once the body is
 /// known, and the read's notes. Kept here so the ask's completion and submit agree. `rules` is the
-/// loaded table: its floor and `[apps]` class decide the settled image reason.
-pub fn apply_read(payload: &mut ContextPayload, read: &ReaderRead, rules: &rules::RuleSet) {
-    apply_bundle(payload, &read.evidence, &read.issues, rules);
+/// loaded table: its floor and `[apps]` class decide the settled image reason. `supports_images`
+/// is the selected provider's capability: a text-only provider never gets the mirror either.
+pub fn apply_read(
+    payload: &mut ContextPayload,
+    read: &ReaderRead,
+    rules: &rules::RuleSet,
+    supports_images: bool,
+) {
+    apply_bundle(
+        payload,
+        &read.evidence,
+        &read.issues,
+        rules,
+        supports_images,
+    );
 }
 
 /// [`apply_read`] for the hunt's outcome: whatever the reader rung read, pre-read or ladder,
@@ -228,6 +240,7 @@ pub fn apply_bundle(
     evidence: &[Evidence],
     issues: &[Issue],
     rules: &rules::RuleSet,
+    supports_images: bool,
 ) {
     payload.reader = probe::api::first_body(evidence);
     let chars = payload
@@ -239,12 +252,14 @@ pub fn apply_bundle(
         payload.sensors.app_id.as_deref(),
         payload.sensors.app_name.as_deref(),
     );
-    if probe::api::ask_sends_image(
-        rules.proactive.image_consent,
-        chars,
-        rules.proactive.text_floor,
-        visual,
-    ) {
+    if supports_images
+        && probe::api::ask_sends_image(
+            rules.proactive.image_consent,
+            chars,
+            rules.proactive.text_floor,
+            visual,
+        )
+    {
         if let Some(image) = &mut payload.image {
             image.reason =
                 probe::api::dialogue_image_reason(chars, rules.proactive.text_floor, visual);
@@ -278,6 +293,13 @@ pub fn reader_port(job: Arc<ReaderJob>) -> Option<ReaderRung> {
 fn rung_from(job: &ReaderJob, read: Option<ReaderRead>) -> ReaderRung {
     let port = probe::api::ReaderToolPort::new(Arc::clone(&job.registry), job.context().clone())
         .with_limits(false, Some(job.body_chars));
+    // The pre-read's body lets the hunt skip a screen the fallback would strip anyway. A ladder
+    // body is not known before the hunt runs, so that case still gathers the image and relies on
+    // the final request filter.
+    let body_chars = read
+        .as_ref()
+        .and_then(|read| probe::api::first_body(&read.evidence))
+        .map(|part| part.body.chars().count());
     let port: Arc<dyn ToolRegistryPort> = match read {
         Some(read) => {
             // Decide on a body, not on whether evidence came back: a reader that ran and found
@@ -298,20 +320,27 @@ fn rung_from(job: &ReaderJob, read: Option<ReaderRead>) -> ReaderRung {
             reported: Arc::clone(&reported),
         }),
         reported,
+        body_chars,
     }
 }
 
 /// The reader rung and what it reported. `port` goes to the hunt; `reported` decides whether the
-/// payload may be updated at all.
+/// payload may be updated at all; `body_chars` is the pre-read's body length when it found one.
 pub struct ReaderRung {
     port: Arc<dyn ToolRegistryPort>,
     reported: Arc<Mutex<Option<Vec<Issue>>>>,
+    body_chars: Option<usize>,
 }
 
 impl ReaderRung {
     /// The port to hand [`ambient_rt::api::HuntInput::readers`].
     pub fn port(&self) -> Arc<dyn ToolRegistryPort> {
         Arc::clone(&self.port)
+    }
+
+    /// The pre-read's body length, or `None` when it found no body or did not finish in time.
+    pub fn body_chars(&self) -> Option<usize> {
+        self.body_chars
     }
 
     /// The notes of the rung's invocation, or `None` when the hunt never called it. Only an
@@ -466,7 +495,7 @@ mod tests {
         assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
 
         let mut payload = image_payload();
-        apply_read(&mut payload, &read, &always_image_rules());
+        apply_read(&mut payload, &read, &always_image_rules(), true);
         let part = payload.reader.expect("the body reaches the payload");
         assert_eq!(part.body, LONG_BODY);
         assert_eq!(
@@ -497,7 +526,7 @@ mod tests {
         );
         let read = job.join().expect("the read finished inside its budget");
         let mut payload = image_payload();
-        apply_read(&mut payload, &read, &rules::RuleSet::default());
+        apply_read(&mut payload, &read, &rules::RuleSet::default(), true);
         assert!(
             payload.image.is_none(),
             "fallback sends no screen once the body is sufficient"
@@ -509,8 +538,18 @@ mod tests {
         let mut rules = rules::RuleSet::default();
         rules.proactive.image_consent = ImageConsent::Never;
         let mut payload = image_payload();
-        apply_bundle(&mut payload, &[], &[], &rules);
+        apply_bundle(&mut payload, &[], &[], &rules, true);
         assert!(payload.image.is_none());
+    }
+
+    #[test]
+    fn a_text_only_provider_drops_the_panel_image() {
+        let mut payload = image_payload();
+        apply_bundle(&mut payload, &[], &[], &always_image_rules(), false);
+        assert!(
+            payload.image.is_none(),
+            "the panel mirror must agree with a request that sends no image"
+        );
     }
 
     #[test]
@@ -519,7 +558,7 @@ mod tests {
         rules.apps.visual = vec!["code.exe".into()];
         let mut payload = image_payload();
         payload.sensors.app_name = Some("code.exe".into());
-        apply_bundle(&mut payload, &[], &[], &rules);
+        apply_bundle(&mut payload, &[], &[], &rules, true);
         assert_eq!(
             payload.image.expect("visual keeps the screen").reason,
             ImageReason::VisualApp
@@ -544,6 +583,23 @@ mod tests {
             .expect("the read produced a body")
             .body;
         assert_eq!(body.chars().count(), 40);
+    }
+
+    #[test]
+    fn the_rung_reports_the_pre_read_body_for_the_hunt_image_decision() {
+        let reader = Arc::new(FakeReader {
+            body: LONG_BODY,
+            calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        let job = ReaderJob::start(
+            Arc::new(ReaderRegistry::new(vec![reader])),
+            ReaderContext::default(),
+            Vec::new(),
+            probe::api::DIALOGUE_BODY_CHARS,
+        );
+        let rung = reader_port(job).expect("the pre-read supplies a rung");
+        assert_eq!(rung.body_chars(), Some(LONG_BODY.chars().count()));
     }
 
     #[test]
@@ -642,7 +698,7 @@ mod tests {
     #[test]
     fn a_short_body_leaves_the_screenshot_as_the_fallback_reason() {
         let mut payload = image_payload();
-        apply_bundle(&mut payload, &[], &[], &rules::RuleSet::default());
+        apply_bundle(&mut payload, &[], &[], &rules::RuleSet::default(), true);
         assert!(payload.reader.is_none());
         assert_eq!(
             payload.image.expect("image kept").reason,

@@ -915,12 +915,15 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                     return;
                 }
                 let rules = lock(&state.rules).clone();
+                let supports_images = lock(&state.provider)
+                    .as_ref()
+                    .is_some_and(|provider| provider.supports_images());
                 let mut session = lock(&state.session);
                 if let Some(payload) = session.payload_mut()
                     && payload.reader.is_none()
                     && let Some(read) = current.try_take()
                 {
-                    reader_job::apply_read(payload, &read, &rules);
+                    reader_job::apply_read(payload, &read, &rules, supports_images);
                 }
                 drop(session);
                 drop(slot);
@@ -952,13 +955,16 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                     return;
                 }
                 let rules = lock(&state.rules).clone();
+                let supports_images = lock(&state.provider)
+                    .as_ref()
+                    .is_some_and(|provider| provider.supports_images());
                 let mut session = lock(&state.session);
                 // A reader part the ladder wrote is the one the hunt used for this ask; a
                 // grace-caught pre-read must not replace it behind the model's back.
                 if let Some(payload) = session.payload_mut()
                     && payload.reader.is_none()
                 {
-                    reader_job::apply_read(payload, &read, &rules);
+                    reader_job::apply_read(payload, &read, &rules, supports_images);
                 }
                 drop(session);
                 drop(slot);
