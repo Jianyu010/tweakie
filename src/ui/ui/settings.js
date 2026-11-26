@@ -603,6 +603,7 @@ const PROACTIVE_ID_BY_FIELD = Object.fromEntries(PROACTIVE_FIELDS.map(([id, key]
  * who want a number the presets do not cover. The values the fields already hold are compared to
  * these, so a saved rules file with an exact preset reads as that preset.
  */
+/** @type {Record<string, Record<string, number>>} */
 const PROACTIVE_PRESETS = {
   quiet: {
     lookEverySecs: 1800,
@@ -646,6 +647,11 @@ function updateProactiveActivityHint() {
 
 /** The Pace select mirrors the numbers; a hand edit that no longer matches a preset reads Custom. */
 function syncPreset() {
+  if (presetEdited) {
+    /** @type {HTMLSelectElement} */ ($("p-preset")).value = "custom";
+    return;
+  }
+  /** @type {Record<string, number>} */
   const current = {};
   for (const [id, key] of PROACTIVE_FIELDS) current[key] = fieldNumber(id);
   const match = Object.entries(PROACTIVE_PRESETS).find(([, preset]) =>
@@ -663,6 +669,7 @@ function applyPreset(name) {
     if (!id) continue;
     /** @type {HTMLInputElement} */ ($(id)).value = String(value);
   }
+  presetEdited = false;
   proactiveDirty = true;
   syncPreset();
   schedulePreview();
@@ -678,6 +685,12 @@ let consentPromptWanted = false;
  * toggling the switch or saving another page must not revert typed values (F6).
  */
 let proactiveDirty = false;
+/**
+ * A Fine-tuning field was edited, or Custom was chosen, since the last preset. Sticky across
+ * refreshes and saves: a refresh must not snap the select back to a preset the user changed.
+ * Applying a preset clears it; a relaunch re-derives the pace from the saved values.
+ */
+let presetEdited = false;
 /** The Activity settle field has an edit that its save has not accepted yet (F13). */
 let activityDirty = false;
 /** The Usage form has an edit that its Save has not accepted yet (F13). */
@@ -1753,6 +1766,7 @@ $("p-ask-again").onclick = async () => {
 
 for (const [id] of PROACTIVE_FIELDS) {
   $(id).addEventListener("input", () => {
+    presetEdited = true;
     proactiveDirty = true;
     syncPreset();
     schedulePreview();
@@ -1764,7 +1778,13 @@ $("p-image-consent").addEventListener("change", () => {
 });
 $("p-preset").onchange = () => {
   const name = /** @type {HTMLSelectElement} */ ($("p-preset")).value;
-  if (name !== "custom") applyPreset(name);
+  if (name === "custom") {
+    // Keep the manual choice across refreshes even while the six pace numbers still match.
+    presetEdited = true;
+    syncPreset();
+    return;
+  }
+  applyPreset(name);
 };
 $("p-activity-enable").onclick = async () => {
   try {

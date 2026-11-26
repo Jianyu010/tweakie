@@ -5,7 +5,8 @@
     (15 minutes, 6, 5) and Frequent (5 minutes, 10, 6) each also set the two early-look dwell
     values and the idle-return value, so a preset is a complete answer that passes validation on
     its own. The select is derived from the values on screen: a saved rules file whose values
-    match a preset reads as that preset, and any hand edit switches it to Custom.
+    match a preset reads as that preset, and any hand edit switches it to Custom and keeps it
+    there across refreshes and saves until a preset is chosen again.
   - **Fine-tuning is folded away.** The seventeen numbers remain, in four groups with plain
     labels ("Seconds between looks", "Pages kept in memory", "Pause the same topic for") and one
     line per group saying what it changes. Save sits on the visible card, so changing a preset
