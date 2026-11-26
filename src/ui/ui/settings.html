@@ -133,9 +133,6 @@
     .adv-input .field-error { flex-basis: 100%; text-align: right; }
     .row-reset { font-size: 12px; }
     /* Advanced groups fold away one at a time; the summary keeps the card head's look. */
-    details.adv-group > summary { cursor: default; }
-    details.adv-group > summary::before { content: "▸"; flex: none; width: 10px; font-size: 11px; color: var(--muted); }
-    details.adv-group[open] > summary::before { content: "▾"; }
     details.adv-group > div { border-top: 1px solid var(--row-line); }
     textarea { font: inherit; min-height: 68px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--card-line); background: var(--field-bg); color: var(--fg); resize: vertical; }
     textarea:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--nav-active); }
@@ -225,11 +222,13 @@
 
     /* Secondary explanations, opened on request. `disclosure` is the shared name for the help
        summaries and the Advanced groups, so both read the same way. */
-    details.more, details.disclosure { padding: 9px 14px; border-top: 1px solid var(--row-line); }
-    details.more > summary, details.disclosure > summary { font-size: 12px; color: var(--muted); cursor: default; list-style: none; }
-    details.more > summary::before, details.disclosure > summary::before { content: "▸ "; }
-    details.more[open] > summary::before, details.disclosure[open] > summary::before { content: "▾ "; }
-    details.more > summary:hover, details.disclosure > summary:hover { color: var(--fg); }
+    /* One disclosure affordance; `.more` adds the help text's page-level padding. */
+    details.disclosure > summary { cursor: default; list-style: none; }
+    details.disclosure > summary::before { content: "▸"; flex: none; width: 10px; margin-right: 4px; font-size: 11px; color: var(--muted); }
+    details.disclosure[open] > summary::before { content: "▾"; }
+    details.disclosure > summary:hover { color: var(--fg); }
+    details.more { padding: 9px 14px; border-top: 1px solid var(--row-line); }
+    details.more > summary { font-size: 12px; color: var(--muted); }
     details.more p { margin: 7px 0 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
 
     /* The footer is the only place a form saves: fields above, one state line, one button. */
@@ -432,8 +431,8 @@
         <section class="card" id="question-sends-card" data-form="question-sends">
           <div class="card-head"><h2 data-i18n="settings.model.question-sends.title">What a question sends</h2></div>
           <div class="field">
-            <label for="q-dialogue-body" data-i18n="settings.model.question-sends.body">Screen text per question (400–4000 characters)</label>
-            <div class="field-input"><input id="q-dialogue-body" type="number" min="400" max="4000" step="100" data-field="dialogueBodyChars" data-group="ask" data-rule-key="proactive.dialogue-body-chars"></div>
+            <label for="q-dialogue-body" data-i18n="settings.model.question-sends.body">Screen text per question (characters)</label>
+            <div class="field-input"><input id="q-dialogue-body" type="number" min="400" max="4000" step="100" data-default="1500" data-field="dialogueBodyChars" data-group="ask" data-rule-key="proactive.dialogue-body-chars"></div>
           </div>
           <div class="row">
             <span class="row-text">
@@ -447,8 +446,8 @@
             </select>
           </div>
           <div class="field">
-            <label for="q-text-floor" data-i18n="settings.model.question-sends.floor">Count the text as thin below (characters, 0–600)</label>
-            <div class="field-input"><input id="q-text-floor" type="number" min="0" max="600" step="50" data-field="textFloor" data-group="ask" data-rule-key="proactive.text-floor"></div>
+            <label for="q-text-floor" data-i18n="settings.model.question-sends.floor">Count the text as thin below (characters)</label>
+            <div class="field-input"><input id="q-text-floor" type="number" min="0" max="600" step="50" data-default="200" data-field="textFloor" data-group="ask" data-rule-key="proactive.text-floor"></div>
             <div class="field-note" data-i18n="settings.model.question-sends.floor-note">Only used with “When the text is thin”.</div>
           </div>
           <div class="card-note" data-i18n="settings.model.question-sends.note">A question carries at most one screenshot: the current screen. Earlier screens travel as text. “Never send” means no screenshot is attached to the question, not that nothing was captured for it.</div>
@@ -488,7 +487,7 @@
           </div>
           <div class="card-note">
             <span data-i18n="settings.access.app-access.blind-until">Every app is blind until you enable it, including apps opened later.</span>
-            <details class="more">
+            <details class="disclosure more">
               <summary data-i18n="settings.access.app-access.what-enabling-an-app-shares">What enabling an app shares</summary>
               <p data-i18n="settings.access.app-access.enabled-apps-can-contribute-window">Enabled apps can contribute window images, titles, links, selections and activity to your asks; turning an app off clears its buffered activity. Past conversations can resume only while this list stays unchanged. Tweakie's own windows are never captured.</p>
             </details>
@@ -539,7 +538,7 @@
           <div id="record-prompt" class="row status warn" hidden data-i18n="settings.activity.record-prompt.because-tweakie-keeps-watching-macos">
             Because Tweakie keeps watching, macOS repeats this question from time to time. Click “Allow” each time to keep recent activity working.
           </div>
-          <details class="more">
+          <details class="disclosure more">
             <summary data-i18n="settings.activity.recent-activity.what-it-needs">What it needs</summary>
             <p data-i18n="settings.activity.recent-activity.screen-recording-is-needed-for">Screen Recording is needed for the screens and Accessibility for clicks and window switches. Recording pauses while the screen is locked and, on macOS, while a password field is active. Activity stays on this computer and is never part of the settings file.</p>
           </details>
@@ -555,16 +554,16 @@
             <input id="remember-text" class="switch" type="checkbox">
           </label>
           <div class="field">
-            <label for="a-span-settle" data-i18n="settings.activity.page-text.settle">Read a page after it stays still for (seconds, 2–30)</label>
-            <div class="field-input"><input id="a-span-settle" type="number" min="2" max="30" data-field="textSpanSettleSecs" data-group="memory" data-rule-key="proactive.text-span-settle-secs"></div>
+            <label for="a-span-settle" data-i18n="settings.activity.page-text.settle">Read a page after it stays still for (seconds)</label>
+            <div class="field-input"><input id="a-span-settle" type="number" min="2" max="30" data-default="5" data-field="textSpanSettleSecs" data-group="memory" data-rule-key="proactive.text-span-settle-secs"></div>
           </div>
           <div class="field">
-            <label for="a-span-chars" data-i18n="settings.activity.page-text.chars">Characters per page span (200–800)</label>
-            <div class="field-input"><input id="a-span-chars" type="number" min="200" max="800" step="50" data-field="textSpanChars" data-group="memory" data-rule-key="proactive.text-span-chars"></div>
+            <label for="a-span-chars" data-i18n="settings.activity.page-text.chars">Characters per page span</label>
+            <div class="field-input"><input id="a-span-chars" type="number" min="200" max="800" step="50" data-default="400" data-field="textSpanChars" data-group="memory" data-rule-key="proactive.text-span-chars"></div>
           </div>
           <div class="field">
-            <label for="a-span-keep" data-i18n="settings.activity.page-text.keep">Page spans kept (3–12)</label>
-            <div class="field-input"><input id="a-span-keep" type="number" min="3" max="12" data-field="textSpanKeep" data-group="memory" data-rule-key="proactive.text-span-keep"></div>
+            <label for="a-span-keep" data-i18n="settings.activity.page-text.keep">Page spans kept</label>
+            <div class="field-input"><input id="a-span-keep" type="number" min="3" max="12" data-default="6" data-field="textSpanKeep" data-group="memory" data-rule-key="proactive.text-span-keep"></div>
           </div>
           <div class="card-note" data-i18n="settings.activity.page-text.note">New pages are read only after they have stayed still this long, then kept up to the span limit.</div>
           <div id="remember-status" class="status" role="status"></div>
@@ -606,6 +605,7 @@
             <button id="usage-refresh" class="btn ghost" type="button" data-i18n="settings.usage.usage-refresh.refresh">Refresh</button>
           </div>
           <div id="usage-recent" class="list"></div>
+          <div id="usage-recent-count" class="field-meta"></div>
           <div id="usage-storage" class="status" aria-live="polite"></div>
           <div class="card-note" data-i18n="settings.usage.div.kept-the-time-mode-trigger">
             Kept: the time, mode, trigger, model, token counts, image count, how many characters
@@ -645,20 +645,22 @@
             <input id="u-show-cost" class="switch" type="checkbox" data-field="showCost" data-rule-key="usage.show-cost">
           </label>
           <div class="field">
-            <label for="u-price-in" data-i18n="settings.usage.u-price-in.price-per-million-input-tokens">Price per million input tokens</label>
+            <label for="u-price-in" data-i18n="settings.usage.u-price-in.price-per-million-input-tokens">Price per million input tokens (USD)</label>
             <div class="field-input"><input id="u-price-in" type="number" min="0" step="0.01" placeholder="e.g. 3" data-field="pricePerMInput" data-rule-key="usage.price-per-m-input" data-i18n-placeholder="settings.usage.u-price-in.placeholder"></div>
+            <div class="field-meta" data-i18n="settings.usage.price-meta">Optional. Used only for the cost estimate.</div>
           </div>
           <div class="field">
-            <label for="u-price-out" data-i18n="settings.usage.u-price-out.price-per-million-output-tokens">Price per million output tokens</label>
+            <label for="u-price-out" data-i18n="settings.usage.u-price-out.price-per-million-output-tokens">Price per million output tokens (USD)</label>
             <div class="field-input"><input id="u-price-out" type="number" min="0" step="0.01" placeholder="e.g. 15" data-field="pricePerMOutput" data-rule-key="usage.price-per-m-output" data-i18n-placeholder="settings.usage.u-price-out.placeholder"></div>
+            <div class="field-meta" data-i18n="settings.usage.price-meta">Optional. Used only for the cost estimate.</div>
           </div>
           <div class="field">
-            <label for="u-retain" data-i18n="settings.usage.u-retain.keep-hourly-totals-for-days">Keep hourly totals for (days, 0 = today only)</label>
-            <div class="field-input"><input id="u-retain" type="number" min="0" max="3650" data-field="retainDays" data-rule-key="usage.retain-days"></div>
+            <label for="u-retain" data-i18n="settings.usage.u-retain.keep-hourly-totals-for-days">Keep hourly totals for (days; 0 = today only)</label>
+            <div class="field-input"><input id="u-retain" type="number" min="0" max="3650" data-default="30" data-field="retainDays" data-rule-key="usage.retain-days"></div>
           </div>
           <div class="field">
             <label for="u-detail" data-i18n="settings.usage.u-detail.recent-calls-kept-in-memory">Recent calls kept in memory</label>
-            <div class="field-input"><input id="u-detail" type="number" min="0" max="2000" step="10" data-field="detailKeep" data-rule-key="usage.detail-keep"></div>
+            <div class="field-input"><input id="u-detail" type="number" min="0" max="2000" step="10" data-default="200" data-field="detailKeep" data-rule-key="usage.detail-keep"></div>
           </div>
           <div class="save-bar">
             <span id="usage-rules-status" class="status" aria-live="polite" data-status></span>
@@ -752,59 +754,59 @@
             </select>
           </div>
           <div class="field">
-            <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds-60-3600">Look every (seconds, 60–3600)</label>
-            <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60" data-field="lookEverySecs" data-group="rhythm" data-rule-key="proactive.look-every-secs"></div>
+            <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds-60-3600">Look every (seconds)</label>
+            <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60" data-default="900" data-field="lookEverySecs" data-group="rhythm" data-rule-key="proactive.look-every-secs"></div>
           </div>
           <div class="field">
-            <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-per-look-200">Screen text per look (200–2000 characters)</label>
-            <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50" data-field="bodyChars" data-group="payload" data-rule-key="proactive.body-chars"></div>
+            <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-per-look-200">Screen text per look (characters)</label>
+            <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50" data-default="400" data-field="bodyChars" data-group="payload" data-rule-key="proactive.body-chars"></div>
           </div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.early-looks">Early looks</h3>
           <div class="field">
-            <label for="p-dwell-first" data-i18n="settings.proactive.p-dwell-first.a-first-early-look-after">A first early look after staying on one window for (minutes, 5–120)</label>
-            <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5" data-field="dwellFirstMins" data-group="rhythm" data-rule-key="proactive.dwell-first-mins"></div>
+            <label for="p-dwell-first" data-i18n="settings.proactive.p-dwell-first.a-first-early-look-after">A first early look after staying on one window for (minutes)</label>
+            <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5" data-default="20" data-field="dwellFirstMins" data-group="rhythm" data-rule-key="proactive.dwell-first-mins"></div>
           </div>
           <div class="field">
-            <label for="p-dwell-second" data-i18n="settings.proactive.p-dwell-second.a-second-early-look-after">A second early look after (minutes, 5–120; must exceed the first)</label>
-            <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5" data-field="dwellSecondMins" data-group="rhythm" data-rule-key="proactive.dwell-second-mins"></div>
+            <label for="p-dwell-second" data-i18n="settings.proactive.p-dwell-second.a-second-early-look-after">A second early look after (minutes, later than the first)</label>
+            <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5" data-default="60" data-field="dwellSecondMins" data-group="rhythm" data-rule-key="proactive.dwell-second-mins"></div>
           </div>
           <div class="field">
-            <label for="p-idle-return" data-i18n="settings.proactive.p-idle-return.look-when-you-come-back">Look when you come back after (quiet minutes, 5–120)</label>
-            <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5" data-field="idleReturnMins" data-group="rhythm" data-rule-key="proactive.idle-return-mins"></div>
+            <label for="p-idle-return" data-i18n="settings.proactive.p-idle-return.look-when-you-come-back">Look when you come back after (quiet minutes)</label>
+            <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5" data-default="20" data-field="idleReturnMins" data-group="rhythm" data-rule-key="proactive.idle-return-mins"></div>
           </div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.what-it-sends">What it sends</h3>
           <div class="field">
-            <label for="p-digest-chars" data-i18n="settings.proactive.p-digest-chars.characters-per-digest-span-100">Characters per digest span (100–500)</label>
-            <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50" data-field="digestSpanChars" data-group="payload" data-rule-key="proactive.digest-span-chars"></div>
+            <label for="p-digest-chars" data-i18n="settings.proactive.p-digest-chars.characters-per-digest-span-100">Characters per digest span</label>
+            <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50" data-default="250" data-field="digestSpanChars" data-group="payload" data-rule-key="proactive.digest-span-chars"></div>
           </div>
           <div class="field">
-            <label for="p-digest-spans" data-i18n="settings.proactive.p-digest-spans.digest-spans-per-look-0">Digest spans per look (0–4)</label>
-            <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4" data-field="digestSpansPerCall" data-group="payload" data-rule-key="proactive.digest-spans-per-call"></div>
+            <label for="p-digest-spans" data-i18n="settings.proactive.p-digest-spans.digest-spans-per-look-0">Digest spans per look</label>
+            <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4" data-default="2" data-field="digestSpansPerCall" data-group="payload" data-rule-key="proactive.digest-spans-per-call"></div>
           </div>
           <div class="field">
-            <label for="p-history" data-i18n="settings.proactive.p-history.past-looks-kept-0-12">Past looks kept (0–12)</label>
-            <div class="field-input"><input id="p-history" type="number" min="0" max="12" data-field="historyLooks" data-group="payload" data-rule-key="proactive.history-looks"></div>
+            <label for="p-history" data-i18n="settings.proactive.p-history.past-looks-kept-0-12">Past looks kept</label>
+            <div class="field-input"><input id="p-history" type="number" min="0" max="12" data-default="6" data-field="historyLooks" data-group="payload" data-rule-key="proactive.history-looks"></div>
           </div>
           <div class="card-note" data-i18n="settings.proactive.note.page-text-shared">Page text, the question body and the screenshot policy live on Activity and Model, where their effects are.</div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.limits">Limits</h3>
           <div class="field">
-            <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour-including-early">Looks per hour, including early triggers (0–10)</label>
-            <div class="field-input"><input id="p-calls" type="number" min="0" max="10" data-field="maxCallsPerHour" data-group="limits" data-rule-key="proactive.max-calls-per-hour"></div>
+            <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour-including-early">Looks per hour, including early triggers</label>
+            <div class="field-input"><input id="p-calls" type="number" min="0" max="10" data-default="6" data-field="maxCallsPerHour" data-group="limits" data-rule-key="proactive.max-calls-per-hour"></div>
           </div>
           <div class="field">
-            <label for="p-bubbles" data-i18n="settings.proactive.p-bubbles.bubbles-per-day-0-20">Bubbles per day (0–20)</label>
-            <div class="field-input"><input id="p-bubbles" type="number" min="0" max="20" data-field="maxBubblesPerDay" data-group="limits" data-rule-key="proactive.max-bubbles-per-day"></div>
+            <label for="p-bubbles" data-i18n="settings.proactive.p-bubbles.bubbles-per-day-0-20">Bubbles per day</label>
+            <div class="field-input"><input id="p-bubbles" type="number" min="0" max="20" data-default="5" data-field="maxBubblesPerDay" data-group="limits" data-rule-key="proactive.max-bubbles-per-day"></div>
           </div>
           <div class="field">
-            <label for="p-dedup" data-i18n="settings.proactive.p-dedup.the-same-topic-stays-quiet">The same topic stays quiet (minutes, 0–60)</label>
-            <div class="field-input"><input id="p-dedup" type="number" min="0" max="60" step="5" data-field="dedupTopicMins" data-group="limits" data-rule-key="proactive.dedup-topic-mins"></div>
+            <label for="p-dedup" data-i18n="settings.proactive.p-dedup.the-same-topic-stays-quiet">The same topic stays quiet (minutes)</label>
+            <div class="field-input"><input id="p-dedup" type="number" min="0" max="60" step="5" data-default="10" data-field="dedupTopicMins" data-group="limits" data-rule-key="proactive.dedup-topic-mins"></div>
           </div>
           <div class="field">
             <label for="p-max-tokens" data-i18n="settings.proactive.p-max-tokens.hourly-token-ceiling">Hourly token ceiling</label>
-            <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000" data-field="maxTokensPerHour" data-group="limits" data-rule-key="proactive.max-tokens-per-hour"></div>
+            <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000" data-default="20000" data-field="maxTokensPerHour" data-group="limits" data-rule-key="proactive.max-tokens-per-hour"></div>
           </div>
           <div class="save-bar">
             <span id="proactive-status" class="status" aria-live="polite" data-status></span>
@@ -859,7 +861,7 @@
         </section>
 
         <section class="card" id="adv-budgets-card">
-          <details class="adv-group" open>
+          <details class="disclosure adv-group" open>
             <summary class="card-head">
               <h2 data-i18n="settings.advanced.h2.cost-caps">Cost caps</h2>
               <span class="spacer"></span>
@@ -875,7 +877,7 @@
         </section>
 
         <section class="card" id="adv-debounce-card">
-          <details class="adv-group" open>
+          <details class="disclosure adv-group" open>
             <summary class="card-head">
               <h2 data-i18n="settings.advanced.h2.response-rhythm">Response rhythm</h2>
               <span class="spacer"></span>
@@ -891,7 +893,7 @@
         </section>
 
         <section class="card" id="adv-activation-card">
-          <details class="adv-group" open>
+          <details class="disclosure adv-group" open>
             <summary class="card-head"><h2 data-i18n="settings.advanced.h2.triggers">Triggers</h2></summary>
             <div class="card-note" data-i18n="settings.advanced.div.which-events-earn-a-look">
               Which events earn a look. The trigger and its response are fixed; a hand edit can add
@@ -907,7 +909,7 @@
         </section>
 
         <section class="card" id="adv-persona-card">
-          <details class="adv-group" open>
+          <details class="disclosure adv-group" open>
             <summary class="card-head">
               <h2 data-i18n="settings.advanced.h2.persona">Persona</h2>
               <span class="spacer"></span>
@@ -923,7 +925,7 @@
         </section>
 
         <section class="card" id="adv-app-classes-card">
-          <details class="adv-group" open>
+          <details class="disclosure adv-group" open>
             <summary class="card-head">
               <h2 data-i18n="settings.advanced.h2.app-classes">App classes</h2>
               <span class="spacer"></span>

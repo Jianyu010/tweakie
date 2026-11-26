@@ -459,6 +459,8 @@ spec §12 写着"区间摘要覆盖率 13%"。为什么低：现有 `probe/src/a
 
 2026-11-24 修订后拆三片（避免一个巨 diff）：第 1+2 片 = Rust 底座 + Proactive/Activity/Usage 页（#338，PR #366）；第 3 片 = 清除确认、Advanced 页、行级默认与 Reset、打开设置时的 mtime 检查、a11y（#367）。`text-span-*` 与事件窗口只有 `[proactive]` 一个来源：`RecorderConfig` 从 `RuleSet` 派生，保存/Reload 时直接推给运行中的 Recorder。`remember_text` 在 `settings.json`（默认开），活动页另有 `text-span-settle-secs` 的第二入口与只读事件保留。`judge_schedule` 的宿主循环随 #339 接入，本步只把开关交给 `BubbleGate` 并落盘。2026-11-26 补（#385）：`dialogue-body-chars` 已进入 reader（替换硬编码 1500），`image-consent` / `text-floor` 改为在最终请求上决定是否随图；一次提问最多带当前屏一张图，更早帧与 return tail 帧不随提问发送。这些是界面搬迁前的行为修正，Proactive 页其余判读项仍需明确标注"已保存、尚未运行"。
 
+**设置面重排实施记录（#383，P0–P5，2026-11-26～27）**：按"值归谁"分六片落地。P0 先修提问链路（见上）；P1 引入 `settings-ui.js`，把卡片、行、保存统一成 `status` / `form` / `instant` / `violations` / `reload` 一套词汇；P2 改为按卡片局部补丁保存，未显示的组原样保留；P3 把 Recorder 内存搬到活动页、提问内容搬到模型页、永不捕获列表搬到访问页；P4 让主动页用 Rust 的 `looksActive` 区分"已保存"和"正在运行"，节奏预设写真实间隔，规则文件陈旧改由顶部一条横幅负责；P5 补字段默认/范围说明、USD 标注、最近调用计数与中英文案。不重命名或删除任何 `rules.toml` 键，前端与后端同步发布。
+
 ---
 
 ## 11. 阶段 S7 / S8（后置，不在 M1–M3 里）

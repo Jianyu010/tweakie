@@ -96,6 +96,11 @@ makes every new string impossible to ship untranslated.
 | allowlist | 允许列表 | |
 | capture | 捕获 | Never translate as `截取`; screenshots are `截图` |
 | never captured | 永不捕获 | Privacy list heading |
+| question body | 问题正文 | Screen text an ask sends; the card is 提问时发送的内容 |
+| screenshot policy | 截图策略 | Never send / When the text is thin / Always send |
+| pace / how often it looks | 节奏 / 查看间隔 | A preset sets the same `look-every-secs` value |
+| not running yet | 尚未运行 | Saved, but the look loop is not composed in this build |
+| advanced rule groups | 高级规则组 | Technical `rules.toml` groups on the Advanced page |
 
 ## Platform notes
 
