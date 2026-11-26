@@ -669,26 +669,26 @@
           <div class="card-head"><h2 data-i18n="settings.proactive.h2.rhythm-and-size">Rhythm and size</h2></div>
           <div class="field">
             <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds-60-3600">Look every (seconds, 60–3600)</label>
-            <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60" data-field="lookEverySecs" data-rule-key="proactive.look-every-secs"></div>
+            <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60" data-field="lookEverySecs" data-group="rhythm" data-rule-key="proactive.look-every-secs"></div>
           </div>
           <div class="field">
             <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-per-look-200">Screen text per look (200–2000 characters)</label>
-            <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50" data-field="bodyChars" data-rule-key="proactive.body-chars"></div>
+            <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50" data-field="bodyChars" data-group="payload" data-rule-key="proactive.body-chars"></div>
           </div>
           <div class="field">
             <label for="p-dialogue-body" data-i18n="settings.proactive.p-dialogue-body.screen-text-per-question-400">Screen text per question (400–4000 characters)</label>
-            <div class="field-input"><input id="p-dialogue-body" type="number" min="400" max="4000" step="100" data-field="dialogueBodyChars" data-rule-key="proactive.dialogue-body-chars"></div>
+            <div class="field-input"><input id="p-dialogue-body" type="number" min="400" max="4000" step="100" data-field="dialogueBodyChars" data-group="ask" data-rule-key="proactive.dialogue-body-chars"></div>
           </div>
           <div class="field">
             <label for="p-text-floor" data-i18n="settings.proactive.p-text-floor.send-an-image-below-this">Send an image below this many characters (0–600)</label>
-            <div class="field-input"><input id="p-text-floor" type="number" min="0" max="600" step="50" data-field="textFloor" data-rule-key="proactive.text-floor"></div>
+            <div class="field-input"><input id="p-text-floor" type="number" min="0" max="600" step="50" data-field="textFloor" data-group="ask" data-rule-key="proactive.text-floor"></div>
           </div>
           <div class="row">
             <span class="row-text">
               <span class="row-title" data-i18n="settings.proactive.span.images">Images</span>
               <span class="row-desc" data-i18n="settings.proactive.span.whether-a-screenshot-may-go">Whether a screenshot may go with a look: never, only when the text is thin, or always.</span>
             </span>
-            <select id="p-image-consent" aria-label="Image policy" data-field="imageConsent" data-i18n-aria-label="settings.proactive.p-image-consent.aria_label">
+            <select id="p-image-consent" aria-label="Image policy" data-field="imageConsent" data-group="ask" data-i18n-aria-label="settings.proactive.p-image-consent.aria_label">
               <option value="never" data-i18n="settings.proactive.p-image-consent.never">Never</option>
               <option value="fallback" data-i18n="settings.proactive.p-image-consent.when-the-text-is-thin">When the text is thin</option>
               <option value="always" data-i18n="settings.proactive.p-image-consent.always">Always</option>
@@ -701,15 +701,15 @@
           <div class="card-head"><h2 data-i18n="settings.proactive.h2.early-looks">Early looks</h2></div>
           <div class="field">
             <label for="p-dwell-first" data-i18n="settings.proactive.p-dwell-first.a-first-early-look-after">A first early look after staying on one window for (minutes, 5–120)</label>
-            <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5" data-field="dwellFirstMins" data-rule-key="proactive.dwell-first-mins"></div>
+            <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5" data-field="dwellFirstMins" data-group="rhythm" data-rule-key="proactive.dwell-first-mins"></div>
           </div>
           <div class="field">
             <label for="p-dwell-second" data-i18n="settings.proactive.p-dwell-second.a-second-early-look-after">A second early look after (minutes, 5–120; must exceed the first)</label>
-            <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5" data-field="dwellSecondMins" data-rule-key="proactive.dwell-second-mins"></div>
+            <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5" data-field="dwellSecondMins" data-group="rhythm" data-rule-key="proactive.dwell-second-mins"></div>
           </div>
           <div class="field">
             <label for="p-idle-return" data-i18n="settings.proactive.p-idle-return.look-when-you-come-back">Look when you come back after (quiet minutes, 5–120)</label>
-            <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5" data-field="idleReturnMins" data-rule-key="proactive.idle-return-mins"></div>
+            <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5" data-field="idleReturnMins" data-group="rhythm" data-rule-key="proactive.idle-return-mins"></div>
           </div>
         </section>
 
@@ -717,23 +717,23 @@
           <div class="card-head"><h2 data-i18n="settings.proactive.h2.what-it-sends">What it sends</h2></div>
           <div class="field">
             <label for="p-span-chars" data-i18n="settings.proactive.p-span-chars.characters-per-text-ring-span">Characters per text-ring span (200–800)</label>
-            <div class="field-input"><input id="p-span-chars" type="number" min="200" max="800" step="50" data-field="textSpanChars" data-rule-key="proactive.text-span-chars"></div>
+            <div class="field-input"><input id="p-span-chars" type="number" min="200" max="800" step="50" data-field="textSpanChars" data-group="memory" data-rule-key="proactive.text-span-chars"></div>
           </div>
           <div class="field">
             <label for="p-span-keep" data-i18n="settings.proactive.p-span-keep.spans-kept-3-12">Spans kept (3–12)</label>
-            <div class="field-input"><input id="p-span-keep" type="number" min="3" max="12" data-field="textSpanKeep" data-rule-key="proactive.text-span-keep"></div>
+            <div class="field-input"><input id="p-span-keep" type="number" min="3" max="12" data-field="textSpanKeep" data-group="memory" data-rule-key="proactive.text-span-keep"></div>
           </div>
           <div class="field">
             <label for="p-digest-chars" data-i18n="settings.proactive.p-digest-chars.characters-per-digest-span-100">Characters per digest span (100–500)</label>
-            <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50" data-field="digestSpanChars" data-rule-key="proactive.digest-span-chars"></div>
+            <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50" data-field="digestSpanChars" data-group="payload" data-rule-key="proactive.digest-span-chars"></div>
           </div>
           <div class="field">
             <label for="p-digest-spans" data-i18n="settings.proactive.p-digest-spans.digest-spans-per-look-0">Digest spans per look (0–4)</label>
-            <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4" data-field="digestSpansPerCall" data-rule-key="proactive.digest-spans-per-call"></div>
+            <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4" data-field="digestSpansPerCall" data-group="payload" data-rule-key="proactive.digest-spans-per-call"></div>
           </div>
           <div class="field">
             <label for="p-history" data-i18n="settings.proactive.p-history.past-looks-kept-0-12">Past looks kept (0–12)</label>
-            <div class="field-input"><input id="p-history" type="number" min="0" max="12" data-field="historyLooks" data-rule-key="proactive.history-looks"></div>
+            <div class="field-input"><input id="p-history" type="number" min="0" max="12" data-field="historyLooks" data-group="payload" data-rule-key="proactive.history-looks"></div>
           </div>
         </section>
 
@@ -741,19 +741,19 @@
           <div class="card-head"><h2 data-i18n="settings.proactive.h2.limits">Limits</h2></div>
           <div class="field">
             <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour-including-early">Looks per hour, including early triggers (0–10)</label>
-            <div class="field-input"><input id="p-calls" type="number" min="0" max="10" data-field="maxCallsPerHour" data-rule-key="proactive.max-calls-per-hour"></div>
+            <div class="field-input"><input id="p-calls" type="number" min="0" max="10" data-field="maxCallsPerHour" data-group="limits" data-rule-key="proactive.max-calls-per-hour"></div>
           </div>
           <div class="field">
             <label for="p-bubbles" data-i18n="settings.proactive.p-bubbles.bubbles-per-day-0-20">Bubbles per day (0–20)</label>
-            <div class="field-input"><input id="p-bubbles" type="number" min="0" max="20" data-field="maxBubblesPerDay" data-rule-key="proactive.max-bubbles-per-day"></div>
+            <div class="field-input"><input id="p-bubbles" type="number" min="0" max="20" data-field="maxBubblesPerDay" data-group="limits" data-rule-key="proactive.max-bubbles-per-day"></div>
           </div>
           <div class="field">
             <label for="p-dedup" data-i18n="settings.proactive.p-dedup.the-same-topic-stays-quiet">The same topic stays quiet (minutes, 0–60)</label>
-            <div class="field-input"><input id="p-dedup" type="number" min="0" max="60" step="5" data-field="dedupTopicMins" data-rule-key="proactive.dedup-topic-mins"></div>
+            <div class="field-input"><input id="p-dedup" type="number" min="0" max="60" step="5" data-field="dedupTopicMins" data-group="limits" data-rule-key="proactive.dedup-topic-mins"></div>
           </div>
           <div class="field">
             <label for="p-max-tokens" data-i18n="settings.proactive.p-max-tokens.hourly-token-ceiling">Hourly token ceiling</label>
-            <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000" data-field="maxTokensPerHour" data-rule-key="proactive.max-tokens-per-hour"></div>
+            <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000" data-field="maxTokensPerHour" data-group="limits" data-rule-key="proactive.max-tokens-per-hour"></div>
           </div>
           <div class="save-bar">
             <span id="proactive-status" class="status" aria-live="polite" data-status></span>

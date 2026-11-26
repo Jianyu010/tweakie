@@ -21,9 +21,12 @@
     because that Activity control still calls it.
   - **Preview merges.** `preview_proactive_patch` clones the saved rules, applies only the fields
     the card sent, and estimates from the result, so the cost line never depends on a value the
-    card does not show. The page builds its patch from the `data-field` names its own root shows;
-    a value moved to another card in a later change drops out of this card's patch instead of
-    being saved by a page that no longer owns it.
+    card does not show. The Proactive page builds its patch from the controls on the page, each
+    carrying its `data-group`; no second field-name table can drift from `settings.html`. A
+    control added there joins the patch and the dirty check by itself, and a field moved to
+    another card drops out of this card's patch instead of being saved by a page that no longer
+    owns it. The Advanced draft is built the same way: a group whose rows have left the card is
+    omitted, not sent from the server view.
   - **Tests.** Omitted groups, omitted fields and the switch survive an ask or memory save; an
     Advanced group save preserves budgets, persona, activation and the privacy list; the preview
     estimates the patched set; `SettingsState` exposes the privacy view, the Advanced page state

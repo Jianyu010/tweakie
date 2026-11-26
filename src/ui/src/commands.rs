@@ -1955,10 +1955,12 @@ fn advanced_state_now(state: &App) -> AdvancedState {
 }
 
 fn advanced_page_state(state: &App) -> AdvancedPageState {
-    let denied_apps = lock(&state.rules).privacy.denied_apps.clone();
+    // One snapshot for both halves: a reload between two reads could otherwise show the list
+    // from one rule set and the groups from another.
+    let rule_set = lock(&state.rules).clone();
     AdvancedPageState {
-        advanced: advanced_state_now(state),
-        denied_apps,
+        advanced: advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(state)),
+        denied_apps: rule_set.privacy.denied_apps.clone(),
     }
 }
 

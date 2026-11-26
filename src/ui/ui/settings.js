@@ -717,34 +717,23 @@ function renderProactiveCost(preview, violations = []) {
 }
 
 /**
- * The groups a Proactive card can save, by the `data-field` names it shows. The builder sends
- * only the fields that the page actually shows, so a value moved to another card drops out of
- * this card's patch instead of being saved by a page that no longer owns it; the fields a group
- * still shows keep saving and still make the form dirty. The switch is immediate and never part
- * of a draft or a patch.
+ * The saved part of the Proactive page, grouped by each field's own `data-group`. Nothing here
+ * keeps a second list of field names: a control added or moved in `settings.html` joins the
+ * patch and the dirty check by itself, and a field moved to another card drops out with it.
+ * The switch is immediate and never part of a draft or a patch.
+ * @param {ParentNode} [root]
+ * @returns {Record<string, Record<string, string | number>>}
  */
-const PROACTIVE_GROUPS = {
-  ask: ["dialogueBodyChars", "textFloor", "imageConsent"],
-  memory: ["textSpanChars", "textSpanKeep"],
-  rhythm: ["lookEverySecs", "dwellFirstMins", "dwellSecondMins", "idleReturnMins"],
-  payload: ["bodyChars", "digestSpanChars", "digestSpansPerCall", "historyLooks"],
-  limits: ["maxCallsPerHour", "maxBubblesPerDay", "dedupTopicMins", "maxTokensPerHour"],
-};
-
-/** @returns {Record<string, Record<string, string | number>>} */
-function proactiveInputFromForm() {
+function proactiveInputFromForm(root = /** @type {ParentNode} */ ($("page-proactive"))) {
   /** @type {Record<string, Record<string, string | number>>} */
   const patch = {};
-  for (const [group, names] of Object.entries(PROACTIVE_GROUPS)) {
-    /** @type {Record<string, string | number>} */
-    const values = {};
-    for (const name of names) {
-      const element = document.querySelector(`#page-proactive [data-field="${name}"]`);
-      if (!element) continue;
-      const field = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
-      values[name] = field instanceof HTMLSelectElement ? field.value : Number(field.value) || 0;
-    }
-    if (Object.keys(values).length > 0) patch[group] = values;
+  for (const element of root.querySelectorAll("[data-field][data-group]")) {
+    const field = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
+    const group = /** @type {string} */ (field.dataset.group);
+    const key = /** @type {string} */ (field.dataset.field);
+    const values = (patch[group] ??= {});
+    values[key] =
+      field instanceof HTMLSelectElement ? field.value : Number(field.value) || 0;
   }
   return patch;
 }
@@ -1274,7 +1263,9 @@ function advancedProblems() {
   ];
   for (const field of fields) {
     const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
-    const value = Number(input?.value);
+    // A row that left the card is not part of this save; the command omits it too.
+    if (!input) continue;
+    const value = Number(input.value);
     if (!Number.isInteger(value) || value < field.min || value > field.max) {
       problems.push({
         key: field.rulesKey,
@@ -1295,36 +1286,53 @@ function advancedProblems() {
   return problems;
 }
 
+/**
+ * The card's draft, built from the controls that are actually on the page. A group whose inputs
+ * have left the card is omitted rather than sent from the server view, so a later move cannot
+ * make this card save a value it no longer shows. The spec lists only say which ids to read.
+ * @returns {Record<string, any>}
+ */
 function advancedInputFromForm() {
-  const values = (/** @type {AdvancedField[]} */ fields) => {
+  /** @param {AdvancedField[] | undefined} fields */
+  const values = (fields) => {
     /** @type {Record<string, number>} */
     const out = {};
-    for (const field of fields) {
+    for (const field of fields ?? []) {
       const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
-      out[field.key] = input ? wholeNumber(input.value) : field.value;
+      if (!input) continue;
+      out[field.key] = wholeNumber(input.value);
     }
     return out;
   };
-  /** @type {string[]} */
-  const activation = [];
-  for (const toggle of document.querySelectorAll("#adv-activation input[data-activation-id]")) {
-    const input = /** @type {HTMLInputElement} */ (toggle);
-    if (input.checked) activation.push(/** @type {string} */ (input.dataset.activationId));
-  }
-  /** @param {string} id */
-  const lines = (id) => /** @type {HTMLTextAreaElement} */ ($(id)).value.split(/\r?\n/);
-  const persona = advancedView ? advancedView.persona[0] : undefined;
+  /** @type {Record<string, any>} */
+  const draft = {};
+  /** @param {ReadonlyArray<AdvancedField> | undefined} fields */
+  const group = (name, fields) => {
+    const out = values(fields);
+    if (Object.keys(out).length > 0) draft[name] = out;
+  };
+  group("budgets", advancedView?.budgets);
+  group("debounce", advancedView?.debounce);
+  const persona = advancedView?.persona?.[0];
   const personaInput = persona
     ? /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${persona.key}`))
     : null;
-  return {
-    budgets: values(advancedView?.budgets ?? []),
-    debounce: values(advancedView?.debounce ?? []),
-    personaComments: personaInput ? wholeNumber(personaInput.value) : 0,
-    activation,
-    deniedApps: lines("adv-denied-apps"),
-    visualApps: lines("adv-visual-apps"),
-  };
+  if (personaInput) draft.personaComments = wholeNumber(personaInput.value);
+  const toggles = document.querySelectorAll("#adv-activation input[data-activation-id]");
+  if (toggles.length > 0) {
+    /** @type {string[]} */
+    const activation = [];
+    for (const toggle of toggles) {
+      const input = /** @type {HTMLInputElement} */ (toggle);
+      if (input.checked) activation.push(/** @type {string} */ (input.dataset.activationId));
+    }
+    draft.activation = activation;
+  }
+  /** @param {string} id */
+  const lines = (id) => /** @type {HTMLTextAreaElement} */ ($(id)).value.split(/\r?\n/);
+  if (document.getElementById("adv-denied-apps")) draft.deniedApps = lines("adv-denied-apps");
+  if (document.getElementById("adv-visual-apps")) draft.visualApps = lines("adv-visual-apps");
+  return draft;
 }
 
 /** @param {AdvancedField[]} fields */
