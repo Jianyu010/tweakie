@@ -736,6 +736,36 @@ function readLines(id) {
 }
 
 /**
+ * Bounded numbers carry their default and range under the field instead of in the label. The
+ * values come from the input's own `data-default`, `min` and `max`, so the line cannot drift from
+ * what the control enforces.
+ */
+function renderFieldMeta() {
+  for (const element of document.querySelectorAll(".field-input > input[data-default]")) {
+    const input = /** @type {HTMLInputElement} */ (element);
+    const field = input.closest(".field");
+    if (!field || field.querySelector(".field-meta")) continue;
+    const min = input.getAttribute("min");
+    const max = input.getAttribute("max");
+    const meta = document.createElement("div");
+    meta.className = "field-meta";
+    meta.textContent =
+      min != null && max != null
+        ? tf(
+            t(
+              "settings.field-meta.range",
+              "Default {default} · {min}–{max} · saves with this card",
+            ),
+            { default: input.dataset.default ?? "", min, max },
+          )
+        : tf(t("settings.field-meta.default", "Default {default} · saves with this card"), {
+            default: input.dataset.default ?? "",
+          });
+    field.append(meta);
+  }
+}
+
+/**
  * Writes the tuning fields from a saved view.
  * @param {ProactiveSettings} p
  */
@@ -1112,13 +1142,23 @@ function renderUsage(view) {
       });
 
   const recent = $("usage-recent");
+  const recentCount = $("usage-recent-count");
   if (view.recent.length === 0) {
     recent.replaceChildren(Object.assign(document.createElement("div"), {
       className: "row status",
       textContent: t("settings.usage.none-run", "No calls this run."),
     }));
+    recentCount.textContent = "";
   } else {
-    recent.replaceChildren(...view.recent.slice(0, 50).map(usageRecentRow));
+    const shown = view.recent.slice(0, 50);
+    recent.replaceChildren(...shown.map(usageRecentRow));
+    // The list stops at 50 rows; say how many kept calls are behind it instead of hiding them.
+    recentCount.textContent = view.recent.length > shown.length
+      ? tf(t("settings.usage.recent-count", "Showing {shown} of {kept} kept calls."), {
+          shown: shown.length,
+          kept: view.recent.length,
+        })
+      : "";
   }
 
   const storage = $("usage-storage");
@@ -2001,6 +2041,8 @@ listen("rules-changed", () => refresh());
 // A refused save can be the first sign that rules.toml changed under the window. Re-reading the
 // state reveals the one banner and its Reload; dirty cards keep their own drafts.
 window.addEventListener("settings-save-error", () => refresh());
+
+renderFieldMeta();
 
 // A window opened for one flow (the macOS recording notice) arrives as settings.html#activity;
 // an unknown id falls back to Model inside showPage.
