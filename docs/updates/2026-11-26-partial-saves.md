@@ -12,8 +12,9 @@
   - **One owner for the never-captured list.** `denied_apps` left the Advanced rule groups; it is
     read from `SettingsState.privacy` and at the top level of the Advanced page state. The card
     that displays the list saves it in the same `checked_rules` edit as its own groups
-    (`save_advanced_card`), so one refused field leaves nothing half saved. `save_privacy_rules`
-    is the list's own save for the Access card that will own it next.
+    (`save_advanced_card`), so one refused field leaves nothing half saved; omitting the list
+    from that input leaves the saved one alone. `save_privacy_rules` is the list's own save for
+    the Access card that will own it next.
   - **One owner for the settle value.** The Proactive page no longer shows
     `text-span-settle-secs`; the Activity entry is its only control and only save path. The
     Proactive memory group now carries just the ring's characters and span count, so no form has

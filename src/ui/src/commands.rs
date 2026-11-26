@@ -2076,7 +2076,9 @@ pub fn save_advanced_patch(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdvancedCardInput {
     patch: AdvancedPatch,
-    denied_apps: Vec<String>,
+    /// Optional: once the list moves to Access this card no longer shows a textarea for it, and
+    /// omitting the key must leave the saved list alone rather than fail deserialization.
+    denied_apps: Option<Vec<String>>,
 }
 
 #[tauri::command]
@@ -2085,14 +2087,17 @@ pub fn save_advanced_card(
     state: State<'_, App>,
     input: AdvancedCardInput,
 ) -> Result<AdvancedPageState, RuleSaveError> {
-    let violations = input.patch.violations();
+    let AdvancedCardInput { patch, denied_apps } = input;
+    let violations = patch.violations();
     if !violations.is_empty() {
         return Err(RuleSaveError::violations(violations));
     }
-    let denied_apps = clean_list(input.denied_apps);
+    let denied_apps = denied_apps.map(clean_list);
     checked_rules(&app, &state, |set| {
-        input.patch.apply(set);
-        set.privacy.denied_apps = denied_apps;
+        patch.apply(set);
+        if let Some(denied_apps) = denied_apps {
+            set.privacy.denied_apps = denied_apps;
+        }
     })?;
     Ok(advanced_page_state(&state))
 }
@@ -2959,6 +2964,16 @@ mod tests {
         let mut violations = Vec::new();
         range_violations(&PERSONA_SPECS, &[Some(11)], &mut violations);
         assert_eq!(violations[0].key, "persona.bubble-comments-per-session");
+    }
+
+    #[test]
+    fn a_card_save_may_omit_the_never_captured_list() {
+        let input: AdvancedCardInput =
+            serde_json::from_str(r#"{"patch":{"visualApps":["com.example.video"]}}"#).unwrap();
+        assert!(
+            input.denied_apps.is_none(),
+            "a card without the list still saves its own groups"
+        );
     }
 
     #[test]
