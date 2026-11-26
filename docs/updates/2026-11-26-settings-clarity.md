@@ -19,7 +19,9 @@
     `adv-changed` / `adv-rules-note` / Reload duplicate are removed; the Advanced rule-file card
     keeps Open file, the path and the hand-edit note. Opening Advanced performs a full refresh, so
     a hand edit that landed while the window stayed focused cannot leave the only Reload hidden;
-    hiding the banner also clears an old reload error from its live region.
+    hiding the banner also clears an old reload error from its live region. A save refused for a
+    stale file re-reads the state, so the banner appears on the very refusal that detected it, and
+    the refusal text points at the banner instead of the removed Advanced-page button.
   - **Per-card Advanced saves**: Cost caps, Response rhythm, Triggers, Persona and App classes
     each own a form and a Save. A save sends only its group and applies the returned state to its
     own card, so one card's save cannot replace another card's draft; a reload refreshes every

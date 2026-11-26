@@ -219,6 +219,9 @@ const SettingsUI = (() => {
           tf(t("settings.form.save-failed", "Could not save: {error}"), { error: errorText(error) }),
           "error",
         );
+        // A refusal can be the first sign that rules.toml changed under the window; the page
+        // listens so it can reveal the one banner with its Reload.
+        window.dispatchEvent(new CustomEvent("settings-save-error", { detail: error }));
         return;
       }
       // Edits made while the command ran are a newer draft: applying the server state now
@@ -344,6 +347,7 @@ const SettingsUI = (() => {
         if (options.revertOnError ?? true) apply(applied);
         if (options.root) violations(error, options.root, false, options.keys);
         status(options.status, errorText(error), "error");
+        window.dispatchEvent(new CustomEvent("settings-save-error", { detail: error }));
         control.disabled = false;
         return;
       }

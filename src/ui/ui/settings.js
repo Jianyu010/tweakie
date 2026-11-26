@@ -1984,6 +1984,9 @@ listen("recording-changed", () => refresh());
 window.addEventListener("focus", () => refresh());
 // A rules save or a hand-edit reload changes what every reader sees; redraw from the state.
 listen("rules-changed", () => refresh());
+// A refused save can be the first sign that rules.toml changed under the window. Re-reading the
+// state reveals the one banner and its Reload; dirty cards keep their own drafts.
+window.addEventListener("settings-save-error", () => refresh());
 
 // A window opened for one flow (the macOS recording notice) arrives as settings.html#activity;
 // an unknown id falls back to Model inside showPage.

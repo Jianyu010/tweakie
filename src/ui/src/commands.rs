@@ -1264,12 +1264,12 @@ fn mark_rules_mtime(state: &App) {
     *lock(&state.rules_mtime) = mtime;
 }
 
-/// Why a save is refused after a hand edit: the page hides nothing and the Reload entry is one
-/// click away on Advanced.
+/// Why a save is refused after a hand edit: the page hides nothing and the one Reload button is
+/// in the rules banner at the top of Settings.
 fn reload_first() -> String {
     tr(
         "error.reload-first",
-        "rules.toml changed on disk. Reload it on the Advanced page before saving, so the save does not overwrite the hand edit.",
+        "rules.toml changed on disk. Use Reload in the banner at the top of Settings before saving, so the save does not overwrite the hand edit.",
     )
 }
 

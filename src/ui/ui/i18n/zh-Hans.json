@@ -415,7 +415,7 @@
   "settings.advanced.saved": "高级设置已保存并生效。",
   "settings.advanced.saved-not-running": "高级设置已保存。查看循环运行时才会生效，当前版本尚未运行。",
   "settings.advanced.app-classes-saved": "已保存。视觉应用列表会用于下一次提问和查看。",
-  "error.reload-first": "rules.toml 已在磁盘上被修改。请先在“高级”页面重新加载，再保存，以免覆盖手动修改。",
+  "error.reload-first": "rules.toml 已在磁盘上被修改。请先用设置页顶部横幅中的“重新加载”，再保存，以免覆盖手动修改。",
   "error.consent-unasked": "首次运行的问题还没有回答。",
   "error.consent-declined": "已拒绝主动模式；请先点击“再问我一次”。",
   "error.rules-no-folder": "rules.toml 没有可用于加载的文件夹。",
