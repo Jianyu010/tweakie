@@ -36,6 +36,7 @@ pub use crate::sensing::{
 pub use crate::server::{
     MAX_MEDIA_CHUNK_BYTES, ProbeDaemon, ProbeService, read_frame, write_frame,
 };
+pub use crate::text_sampler::{SampleGate, Sampled, SpanSink, TextSampler, TextSamplerHandle};
 pub use crate::v0::bundle_from_packet as v0_bundle;
 pub use crate::v0::screen_from_packet as v0_screen;
 pub use crate::v0::seed_from_packet as v0_seed;

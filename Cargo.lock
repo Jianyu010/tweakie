@@ -2950,6 +2950,7 @@ dependencies = [
  "driver",
  "media-manager",
  "protocols",
+ "recorder",
  "rules",
  "serde_json",
 ]

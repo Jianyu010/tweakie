@@ -141,6 +141,13 @@ impl EventTrack {
             .collect()
     }
 
+    /// The newest event's time, or `None` when the track is empty. The Probe's sampler uses it
+    /// to tell whether the page has been still since its last read: any focus, click or scroll
+    /// after that read means a new stillness has to settle first.
+    pub(crate) fn last_at(&self) -> Option<SystemTime> {
+        self.events.back().map(|event| event.at)
+    }
+
     /// The moments frames are tied to (`frames.rs`): every focus change and click, and each
     /// run of scrolls once it has settled, `SETTLE` after its last scroll with no scroll, focus
     /// change or click in between, up to `now`.

@@ -148,6 +148,8 @@ pub struct TextSpan {
 - 按每天 200 次"稳定切换"算 ≈ 10–40 s CPU/天；
 - 去重：同 target 且正文 hash 相同则不新增；
 - 可关：`text-ring = false` 时退化为"只有事件"，代价是"刚才那页写了什么"丢失。
+
+**采样器（#384，2026-11-26）**：生产写入端落在 `probe::text_sampler`，由 UI 进程与 Probe daemon 各启动一个，写各自进程的 Recorder。判定用三条同时成立的静默——前台窗口、事件环（focus/click/scroll）无新事件、`driver.idle_time()` ≥ `text-span-settle-secs`——然后走与捕获相同的 `read_reader_context` + `ReaderRegistry::capture(..., chars = text-span-chars)`；`TargetKey` 从 reader 的 locator 取（URL 取 host、文件/未保存文档取 path/名字）。同一段静默只读一次（`SampleGate` 记已处理的最新事件时刻），新的焦点/点击/滚动才开启下一段。读取前后都核对 `capture_policy_revision`，期间变了就丢弃正文；pause 不可读、app 被排除、Tweakie 自己的窗口都不读；`remember_text` 关闭时不读。循环挂在 Recorder 的 focus source 上（事件立刻唤醒，1 s 兜底只查开关与静默时钟），不做内容轮询。`text-span-settle-secs` 在每次等待前从 Recorder 的原子量读取，设置保存即刻生效。
 - **环的份数要盖住一个判读间隔**：K=3 是按 30 秒级切换写的；判读间隔 900 s 时，一个间隔内可能有 3–6 个不同页面，所以 `text-span-keep` 默认 **6**（§11 已不再待定此项）。
 
 **清空时机**（任一发生即整环清空；D6 在 v2 的 pause/allowlist/策略 revision 之外补全了后两条）：
@@ -285,7 +287,7 @@ let manifest = on_tier.iter().copied().find(|m| m.side_effect <= MutatesShadowVi
 
 `Lane::Quick` 给的是 `time: Some(2s)` + `tokens: Some(10_000)`（`ambient-rt/src/lanes.rs:25-26`）；`executor::run` 用它算 deadline（`executor.rs:89-91`），`narrowed()` 传给每个工具的是 `deadline - now`（`:318-338`）。所以 reader 拿到的是**剩余量**，而前面截图/种子已经用掉一部分。
 
-两个后果：**(a)** 能进 S1 热路径的 reader 必须是便宜的（文件解析尚可；网页匿名 fetch 大概会经常 `OverBudget`，`registry.rs:260-277` 超时即丢弃结果）——这正是 §2.2 正文环存在的理由：预先读好，热路径只取快照。**(b)** 正文环需要 app 内一个常驻采样循环（"稳定 ≥5 s 读一次"），而今天没有这个东西（UI 只有 `sleep` 循环，`main.rs:1500`、`:1509`），所以 S2 实际依赖"宿主要有常驻采集线程"，§9 的 S2 行必须写明。
+两个后果：**(a)** 能进 S1 热路径的 reader 必须是便宜的（文件解析尚可；网页匿名 fetch 大概会经常 `OverBudget`，`registry.rs:260-277` 超时即丢弃结果）——这正是 §2.2 正文环存在的理由：预先读好，热路径只取快照。**(b)** 正文环需要 app 内一个常驻采样循环（"稳定 ≥5 s 读一次"）；它已由 `probe::text_sampler`（#384）在 UI 与 daemon 两个宿主中实现，挂在 Recorder 的焦点源上，不再依赖 UI 的 `sleep` 循环。
 
 ### 2.5 image：提出来的一张图
 
@@ -664,7 +666,7 @@ impl Recorder {
 - 今天真值（`recording.rs:56-63`）：tick 250 ms、`frame_interval` 500 ms（2 fps）、dense 10 s、sparse 180 s、events 600 s、`max_dimension` 1280、`other_frame_interval` 2 s、`cursor_crop` `Some((800, 600))`。
 
 - **帧轨删除，不是"默认关"**。灰度期留 `frame_policy` 作回退开关（施工 S5-3 装闸、默认仍 Legacy，S5-4 翻转默认，S5-5 对照测量，S5-6 删码）；`AttentionTail.frames`（`attention.rs:41`）灰度期保留但正文路径恒空，删码时一并移除（破坏性，升协议版本，见 §6）。
-- **正文环由 probe 填**（`recorder` 是 L2，不能调 `protocols`；`recorder/Cargo.toml:10-12` 只有 common/contracts/driver）：probe 判定"稳定 ≥5 s"→ 读一次 → `record_span()`。
+- **正文环由 probe 填**（`recorder` 是 L2，不能调 `protocols`；`recorder/Cargo.toml:10-12` 只有 common/contracts/driver）：probe 判定"稳定 ≥5 s"→ 读一次 → `record_span()`。实现是 `probe::text_sampler`（#384）：`SpanSink` 把 Recorder 的开关/上限/静默时刻与 `record_span` 收成窄接口，两个宿主（UI 进程、Probe daemon）各起一个采样线程；`Recorder` 新增 `text_span_chars` / `text_span_settle_secs` / `last_activity_at` 访问器与运行期 `set_text_span_settle`，规则保存与启动都推送。
 - 隐私语义全部沿用并补全：环随 `capture_pause`、allowlist、策略 revision、**会话切换/退出**（D6 补）、进程退出清空（§2.2）。
 
 ### 5.2 sensor：拆成两个

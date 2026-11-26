@@ -27,7 +27,7 @@ use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
 };
 use model_call::api::{AgentChoice, AgentProvider, ProxySettings};
-use probe::api::SensePort;
+use probe::api::{SensePort, TextSampler, TextSamplerHandle};
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
     NotepadPositionProvider, OfficePositionProvider, PdfReader, ReaderRegistry, VideoReader,
@@ -178,6 +178,9 @@ pub struct App {
     /// The monitor `displayed_avatar` belongs to. Mixed-DPI logical rects can overlap, so the
     /// area a point falls in is ambiguous; the monitor the cat was actually placed on is not.
     displayed_monitor: Mutex<Option<MonitorInfo>>,
+    /// The Probe's stable-page sampler (#384). It reads the foreground page into the text ring;
+    /// dropping this handle stops it.
+    _text_sampler: TextSamplerHandle,
 }
 
 /// One walk leg, interpolated in physical pixels between its endpoints; `from`/`to` are the
@@ -3174,9 +3177,15 @@ fn main() {
                 rules.proactive.text_span_chars,
             );
             recorder.set_event_window(Duration::from_secs(rules.proactive.event_window_secs()));
+            recorder.set_text_span_settle(rules.proactive.text_span_settle_secs);
             // Page-text memory is the Activity page's privacy switch (`settings.json`, default
             // on); screens and events record independently of it.
             recorder.set_text_ring_enabled(settings.remember_text);
+            // The producer for the text ring (#384): reads the foreground page once it has been
+            // still, into this process's Recorder. It checks the live switch and settle values
+            // on every wait, so Settings needs no restart.
+            let text_sampler = TextSampler::new(driver.clone(), readers.clone(), recorder.clone())
+                .spawn(Cancel::default());
             let companion = CompanionCoordinator::new();
             let displayed_avatar = companion.avatar_rect();
             app.manage(App {
@@ -3216,6 +3225,7 @@ fn main() {
                 chatbox_size: Mutex::new((PANEL_WIDTH, PANEL_COMPACT_HEIGHT)),
                 displayed_avatar: Mutex::new(displayed_avatar),
                 displayed_monitor: Mutex::new(None),
+                _text_sampler: text_sampler,
             });
 
             let handle = app.handle();

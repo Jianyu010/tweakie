@@ -81,6 +81,36 @@ impl Recorder {
         self.recording.set_text_ring_enabled(enabled);
     }
 
+    /// Applies `text-span-settle-secs` from the live rule table, without a restart: the Probe's
+    /// sampler reads the new value before its next wait, so a save changes how long a page must
+    /// stay still before it is read. The app calls this at startup and after every rules save or
+    /// reload.
+    pub fn set_text_span_settle(&self, secs: u64) {
+        self.recording.set_text_span_settle(secs);
+    }
+
+    /// Whether the Probe should read pages at all (`remember_text`). The sampler checks this
+    /// before every read and stops reading at once when it turns off.
+    pub fn text_ring_enabled(&self) -> bool {
+        self.recording.text_ring_enabled()
+    }
+
+    /// Per-span body cap (`text-span-chars`) in force. The sampler slices each read to it.
+    pub fn text_span_chars(&self) -> usize {
+        self.recording.text_span_chars()
+    }
+
+    /// How long a page must stay still before it is read (`text-span-settle-secs`).
+    pub fn text_span_settle_secs(&self) -> u64 {
+        self.recording.text_span_settle_secs()
+    }
+
+    /// The newest focus, click or scroll in the event track, or `None` while it is empty. The
+    /// sampler uses it to tell a still page from one that moved since its last read.
+    pub fn last_activity_at(&self) -> Option<SystemTime> {
+        self.recording.last_activity_at()
+    }
+
     /// Applies the frame policy without a restart (spec §5.1, plan S5-3): `Legacy` keeps ADR-0003's
     /// dense and sparse frame tracks; `Text` keeps only the stable keyframes (spec §9 branch) —
     /// no dense or sparse track and no tail frames. A switch empties the frames already buffered,
@@ -2200,6 +2230,25 @@ mod tests {
                 .iter()
                 .map(|span| span.text.clone())
                 .collect::<Vec<_>>()
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn the_sampler_reads_the_live_caps_and_the_settle_interval() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver, fast());
+        r.start();
+        assert!(r.text_ring_enabled());
+        r.set_text_ring(3, 120);
+        r.set_text_span_settle(9);
+        assert_eq!(r.text_span_chars(), 120);
+        assert_eq!(r.text_span_settle_secs(), 9);
+        r.set_text_ring_enabled(false);
+        assert!(!r.text_ring_enabled());
+        assert!(
+            eventually(|| r.last_activity_at().is_some()),
+            "the sampler needs the event ring's newest moment"
         );
         r.stop();
     }

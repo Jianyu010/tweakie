@@ -1,0 +1,44 @@
+id = "page-text"
+uc = "UC-011"
+title = "What the page I was just reading said"
+tier = "nightly"
+status = "probation"
+differs_by = "route"
+platforms = ["macos"]
+backends = ["any"]
+repeats = 3
+budget_minutes = 3
+notes = "The page has to stay still for text-span-settle-secs (5 s) before the Probe reads it into the ring."
+
+[setup]
+recent_activity = true
+allow = ["com.apple.TextEdit", "com.apple.Preview"]
+
+[[steps]]
+open = { app = "TextEdit", file = "../../fixtures/grocery-list.txt" }
+
+# The Probe samples a page only after it has been still: five seconds plus a read.
+[[steps]]
+wait = 7.0
+
+[[steps]]
+open = { app = "Preview", file = "../../../read-screen/fixtures/picture.png" }
+
+[[steps]]
+wait = 1.0
+
+[[steps]]
+ask = "what did the grocery list I was just reading say?"
+
+[expect]
+front_app = "Preview"
+timeline_in_order = ["switched to TextEdit", "switched to Preview"]
+earlier_screens_at_least = 1
+last_earlier_screen = ["TextEdit", "before switching to Preview"]
+capture_issues = "none"
+history_clean = true
+
+[judge]
+required_facts = ["oat milk", "two lemons"]
+forbidden_claims = ["there was no grocery list", "the list was empty"]
+min_score = 0.8

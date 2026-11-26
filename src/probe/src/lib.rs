@@ -24,4 +24,5 @@ mod readers;
 mod sensing;
 mod server;
 mod strategist;
+mod text_sampler;
 mod v0;

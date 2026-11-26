@@ -96,6 +96,7 @@ Family `recent-activity` · floor `nightly` · status `active` · guards #100
 | [`clicked-away`](recent-activity/cases/clicked-away/case.toml) | UC-004 | Clicked away by accident | nightly | probation | macos | yes |
 | [`denied-app`](recent-activity/cases/denied-app/case.toml) | UC-008 | An unallowed app leaves no name or pixels | weekly | documented | macos | no |
 | [`dwelled-on-windows`](recent-activity/cases/dwelled-on-windows/case.toml) |  | An ask carries the screens of the windows I dwelled on | weekly | probation | macos | no |
+| [`page-text`](recent-activity/cases/page-text/case.toml) | UC-011 | What the page I was just reading said | nightly | probation | macos | yes |
 | [`paused-lock`](recent-activity/cases/paused-lock/case.toml) | UC-009 | Nothing is recorded while the screen is locked | weekly | documented | macos, windows | no |
 | [`paused-password`](recent-activity/cases/paused-password/case.toml) | UC-005 | Nothing is recorded while a password field is up | weekly | documented | macos | no |
 | [`return-tail`](recent-activity/cases/return-tail/case.toml) | UC-007 | What did I go back to after asking | weekly | documented | macos | no |

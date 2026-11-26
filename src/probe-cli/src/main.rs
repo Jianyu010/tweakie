@@ -36,8 +36,8 @@ use driver::{OsDriver, PauseReason, UiNode, UiTreeRequest};
 use media_manager::api::MediaManager;
 use probe::api::{
     HighCost, MAX_MEDIA_CHUNK_BYTES, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort,
-    MediaRead, ProbeDaemon, ProbeService, SCREENSHOT_TTL, assemble_payload, capture_readers_from,
-    extract_context, image_part,
+    MediaRead, ProbeDaemon, ProbeService, SCREENSHOT_TTL, TextSampler, TextSamplerHandle,
+    assemble_payload, capture_readers_from, extract_context, image_part,
 };
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
@@ -349,7 +349,7 @@ fn daemon_service(driver: Arc<dyn OsDriver>, allowed: Vec<String>) -> DaemonServ
         "probe: starting the Recorder for the daemon ({} allowed app(s))",
         allowed.len()
     );
-    let recorder = Recorder::new(driver.clone());
+    let recorder = Arc::new(Recorder::new(driver.clone()));
     recorder.set_allowed_apps(allowed);
     recorder.start();
     let manager = MediaManager::new(media_base()).with_ephemeral_budget(MEDIA_CAP_BYTES);
@@ -367,7 +367,7 @@ fn daemon_service(driver: Arc<dyn OsDriver>, allowed: Vec<String>) -> DaemonServ
     // sidecar and the Windows SMTC position still work, a browser position joins when a
     // provider is attached, and no frame is extracted unless a caller enables it. The generic
     // reader stays last: it runs only when no specific reader produced evidence (#240).
-    let readers = ReaderRegistry::new(vec![
+    let readers = Arc::new(ReaderRegistry::new(vec![
         Arc::new(WebPageReader::new()),
         Arc::new(VideoReader::new()),
         Arc::new(AudioReader::new()),
@@ -385,12 +385,17 @@ fn daemon_service(driver: Arc<dyn OsDriver>, allowed: Vec<String>) -> DaemonServ
             ]),
         ))),
         Arc::new(AccessibleTextReader::new(driver.clone())),
-    ]);
+    ]));
+    // The daemon's own Recorder feeds the text ring too (#384). It reads the same switches and
+    // settle value the Recorder holds, so a host that edits them reaches this sampler live.
+    let sampler = TextSampler::new(driver.clone(), readers.clone(), recorder.clone())
+        .spawn(Cancel::default());
     DaemonService {
         recorder,
         media: ambient_rt::api::media_port(Arc::new(std::sync::Mutex::new(manager))),
         driver,
         readers,
+        _sampler: sampler,
         freeze_revision: Mutex::new(0),
     }
 }
@@ -398,12 +403,14 @@ fn daemon_service(driver: Arc<dyn OsDriver>, allowed: Vec<String>) -> DaemonServ
 /// The daemon's capture implementation: a Recorder snapshot packaged by the Probe's context
 /// extractor, with media stored through the injected port.
 struct DaemonService {
-    recorder: Recorder,
+    recorder: Arc<Recorder>,
     media: Arc<dyn MediaPort>,
     /// The same default-deny driver the Recorder uses; readers may read the focused app but never
     /// take a second screenshot.
     driver: Arc<dyn OsDriver>,
-    readers: ReaderRegistry,
+    readers: Arc<ReaderRegistry>,
+    /// The stable-page sampler (#384). Dropping the service stops it.
+    _sampler: TextSamplerHandle,
     /// The newest freeze policy revision applied. A freeze built on an older policy is stale and
     /// is refused before it reads anything (spec §6). The lock also keeps two freezes from
     /// interleaving their policy with each other's capture.

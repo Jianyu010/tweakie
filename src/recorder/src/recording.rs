@@ -63,8 +63,8 @@ pub struct RecorderConfig {
     /// Per-span body cap (`text-span-chars`, default 400): what the ring stores of each read.
     pub text_span_chars: usize,
     /// How long a page must stay still before the Probe reads it (`text-span-settle-secs`,
-    /// default 5). The recorder keeps the setting; the Probe's sampling loop reads it when it
-    /// lands (plan S6).
+    /// default 5). The Probe's sampler reads the live value through
+    /// [`crate::api::Recorder::text_span_settle_secs`], so a rule save applies without a restart.
     pub text_span_settle_secs: u64,
     /// Which frame track the loop runs (spec §5.1). `Text` (the default since plan S5-4) keeps
     /// only stable keyframes (spec §9); `Legacy` is ADR-0003's dense/sparse track, kept as the
@@ -220,6 +220,12 @@ pub(crate) struct Recording {
     /// `text-span-keep` as Settings has it now; the constructor's copy can be stale once the
     /// loaded `rules.toml` differs from the built-in defaults.
     text_span_keep: AtomicUsize,
+    /// `text-span-chars` as Settings has it now. The ring itself is re-capped under the buffer
+    /// lock; this copy lets the Probe slice its next read without taking that lock.
+    text_span_chars: AtomicUsize,
+    /// `text-span-settle-secs` as Settings has it now. The constructor's copy can be stale once
+    /// the loaded `rules.toml` differs from the built-in defaults.
+    text_span_settle_secs: AtomicU64,
     /// Whether page text is remembered at all (`remember_text` in `settings.json`, default on).
     /// The Activity page flips this without a restart; off clears the ring at once.
     text_ring: AtomicBool,
@@ -423,6 +429,8 @@ impl Recording {
             ))),
             driver,
             text_span_keep: AtomicUsize::new(config.text_span_keep),
+            text_span_chars: AtomicUsize::new(config.text_span_chars),
+            text_span_settle_secs: AtomicU64::new(config.text_span_settle_secs),
             text_ring: AtomicBool::new(config.text_ring),
             config,
             state: Mutex::new(None),
@@ -486,8 +494,35 @@ impl Recording {
     /// is memory only, so this needs no restart (spec §2.6).
     pub(crate) fn set_text_ring(&self, keep: usize, chars: usize) {
         self.text_span_keep.store(keep, Ordering::Relaxed);
+        self.text_span_chars.store(chars, Ordering::Relaxed);
         let mut b = lock(&self.buffer);
         b.spans.set_max_chars(chars);
+    }
+
+    /// Applies `text-span-settle-secs` from the live rule table. The Probe's sampler reads it
+    /// before every wait; a save therefore changes how long the next page must stay still
+    /// without restarting the sampler.
+    pub(crate) fn set_text_span_settle(&self, secs: u64) {
+        self.text_span_settle_secs.store(secs, Ordering::Relaxed);
+    }
+
+    pub(crate) fn text_ring_enabled(&self) -> bool {
+        self.text_ring.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn text_span_chars(&self) -> usize {
+        self.text_span_chars.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn text_span_settle_secs(&self) -> u64 {
+        self.text_span_settle_secs.load(Ordering::Relaxed)
+    }
+
+    /// The newest event's time, across focus, clicks and scrolls. `None` before the first event
+    /// or after a clear. The Probe's sampler treats a time newer than its last read as a new
+    /// stillness that has to settle again.
+    pub(crate) fn last_activity_at(&self) -> Option<SystemTime> {
+        lock(&self.buffer).events.last_at()
     }
 
     /// Turns page-text memory on or off at once (`remember_text`). Turning it off also empties

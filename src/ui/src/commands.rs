@@ -1137,6 +1137,11 @@ fn apply_recorder_rules(state: &App, proactive: &rules::ProactiveRules) {
     state
         .recorder
         .set_text_ring(proactive.text_span_keep, proactive.text_span_chars);
+    // The Probe's sampler reads the settle interval before every wait, so a save applies
+    // without restarting it (spec §2.2, #384).
+    state
+        .recorder
+        .set_text_span_settle(proactive.text_span_settle_secs);
     state
         .recorder
         .set_event_window(Duration::from_secs(proactive.event_window_secs()));
