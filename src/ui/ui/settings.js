@@ -26,7 +26,9 @@ const UI = SettingsUI;
  *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
- *   proactiveConsent: string, usageRules: UsageRules, rulesChangedOnDisk: boolean }} SettingsState
+ *   proactiveConsent: string, usageRules: UsageRules, privacy: PrivacyView,
+ *   rulesChangedOnDisk: boolean }} SettingsState
+ * @typedef {{ deniedApps: string[] }} PrivacyView
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
  *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
@@ -56,8 +58,9 @@ const UI = SettingsUI;
  *   min: number, max: number, unit: string, applies: string }} AdvancedField
  * @typedef {{ id: string, when: string, response: string, enabled: boolean }} ActivationRow
  * @typedef {{ budgets: AdvancedField[], debounce: AdvancedField[], persona: AdvancedField[],
- *   activation: ActivationRow[], deniedApps: string[], visualApps: string[],
- *   rulesPath: string, rulesChangedOnDisk: boolean }} AdvancedState
+ *   activation: ActivationRow[], visualApps: string[], rulesPath: string,
+ *   rulesChangedOnDisk: boolean }} AdvancedState
+ * @typedef {AdvancedState & PrivacyView} AdvancedPageState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -650,9 +653,9 @@ function fillProactive(p) {
 }
 
 /**
- * The Activity page's second entry for the settle value and its read-only retention line. Both
- * numbers come from Rust: the settle value is the `[proactive]` one the Proactive page edits, and
- * the retention window is derived from `look-every-secs`, so the page copies no formula.
+ * The Activity page's settle entry and its read-only retention line. Both numbers come from
+ * Rust: the settle interval is the `[proactive]` value this page owns, and the retention window
+ * is derived from `look-every-secs`, so the page copies no formula.
  * @param {SettingsState} s
  */
 function renderActivityMemory(s) {
@@ -674,9 +677,10 @@ function renderActivityMemory(s) {
 
 /**
  * The §4.2 estimate, shown beside the fields. The numbers always come from Rust
- * (`preview_rules`): the formula has one home, so the page cannot drift from what validation
- * enforces. `violations` are the errors a save of the same input would be refused with; a plain
- * view from Rust has none, so the list is passed separately and defaults to empty (F1).
+ * (`preview_proactive_patch`): the formula has one home, so the page cannot drift from what
+ * validation enforces. `violations` are the errors a save of the same input would be refused
+ * with; a plain view from Rust has none, so the list is passed separately and defaults to empty
+ * (F1).
  * @param {RulePreview | ProactiveSettings} preview
  * @param {RuleViolation[]} [violations]
  */
@@ -712,17 +716,26 @@ function renderProactiveCost(preview, violations = []) {
   UI.violations({ violations }, proactiveForm?.root ?? $("page-proactive"), true);
 }
 
-/** The saved part of the Proactive form; the switch is immediate and not a draft. */
-function proactiveInputFromForm() {
-  /** @type {any} */
-  const input = {};
-  for (const element of document.querySelectorAll("#page-proactive [data-field]")) {
+/**
+ * The saved part of the Proactive page, grouped by each field's own `data-group`. Nothing here
+ * keeps a second list of field names: a control added or moved in `settings.html` joins the
+ * patch and the dirty check by itself, and a field moved to another card drops out with it.
+ * The switch is immediate and never part of a draft or a patch.
+ * @param {ParentNode} [root]
+ * @returns {Record<string, Record<string, string | number>>}
+ */
+function proactiveInputFromForm(root = /** @type {ParentNode} */ ($("page-proactive"))) {
+  /** @type {Record<string, Record<string, string | number>>} */
+  const patch = {};
+  for (const element of root.querySelectorAll("[data-field][data-group]")) {
     const field = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
-    const key = field.dataset.field;
-    if (!key) continue;
-    input[key] = field instanceof HTMLSelectElement ? field.value : Number(field.value) || 0;
+    const group = /** @type {string} */ (field.dataset.group);
+    const key = /** @type {string} */ (field.dataset.field);
+    const values = (patch[group] ??= {});
+    values[key] =
+      field instanceof HTMLSelectElement ? field.value : Number(field.value) || 0;
   }
-  return input;
+  return patch;
 }
 
 /** Proactive fields, with one preview in flight at a time and a 150 ms debounce. */
@@ -734,15 +747,12 @@ function schedulePreview() {
 }
 async function runPreview() {
   const seq = ++previewSeq;
-  // The preview validates the tuning table, not just the draft fields: the switch is immediate
-  // but `preview_rules` still reads it from the same input a save would send.
-  const input = {
-    ...proactiveInputFromForm(),
-    enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
-  };
+  // The preview merges this patch over the saved rules, exactly as a save would: the groups the
+  // page does not show are estimated from their saved values.
+  const patch = proactiveInputFromForm();
   try {
     /** @type {RulePreview} */
-    const preview = await invoke("preview_rules", { input });
+    const preview = await invoke("preview_proactive_patch", { patch });
     if (seq !== previewSeq) return;
     renderProactiveCost(preview, preview.violations);
   } catch {
@@ -1191,7 +1201,7 @@ function setAdvancedChanged(changed) {
   flagPage("advanced", changed || rulesRejected);
 }
 
-/** @param {AdvancedState} state */
+/** @param {AdvancedPageState} state */
 function renderAdvanced(state) {
   advancedView = state;
   renderAdvancedFields("adv-budgets", state.budgets);
@@ -1216,7 +1226,9 @@ async function loadAdvanced(force = false) {
   if (!advancedForm) return;
   if (advancedForm.isDirty() && !force) return;
   try {
-    /** @type {AdvancedState} */
+    // The page shows the never-captured list beside the Advanced groups, and the state carries
+    // both, so the form's draft tracks everything the card can save.
+    /** @type {AdvancedPageState} */
     const state = await invoke("advanced_state");
     // Edits started while the read was in flight: keep them.
     if (advancedForm.isDirty() && !force) return;
@@ -1251,7 +1263,9 @@ function advancedProblems() {
   ];
   for (const field of fields) {
     const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
-    const value = Number(input?.value);
+    // A row that left the card is not part of this save; the command omits it too.
+    if (!input) continue;
+    const value = Number(input.value);
     if (!Number.isInteger(value) || value < field.min || value > field.max) {
       problems.push({
         key: field.rulesKey,
@@ -1272,36 +1286,53 @@ function advancedProblems() {
   return problems;
 }
 
+/**
+ * The card's draft, built from the controls that are actually on the page. A group whose inputs
+ * have left the card is omitted rather than sent from the server view, so a later move cannot
+ * make this card save a value it no longer shows. The spec lists only say which ids to read.
+ * @returns {Record<string, any>}
+ */
 function advancedInputFromForm() {
-  const values = (/** @type {AdvancedField[]} */ fields) => {
+  /** @param {AdvancedField[] | undefined} fields */
+  const values = (fields) => {
     /** @type {Record<string, number>} */
     const out = {};
-    for (const field of fields) {
+    for (const field of fields ?? []) {
       const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
-      out[field.key] = input ? wholeNumber(input.value) : field.value;
+      if (!input) continue;
+      out[field.key] = wholeNumber(input.value);
     }
     return out;
   };
-  /** @type {string[]} */
-  const activation = [];
-  for (const toggle of document.querySelectorAll("#adv-activation input[data-activation-id]")) {
-    const input = /** @type {HTMLInputElement} */ (toggle);
-    if (input.checked) activation.push(/** @type {string} */ (input.dataset.activationId));
-  }
-  /** @param {string} id */
-  const lines = (id) => /** @type {HTMLTextAreaElement} */ ($(id)).value.split(/\r?\n/);
-  const persona = advancedView ? advancedView.persona[0] : undefined;
+  /** @type {Record<string, any>} */
+  const draft = {};
+  /** @param {ReadonlyArray<AdvancedField> | undefined} fields */
+  const group = (name, fields) => {
+    const out = values(fields);
+    if (Object.keys(out).length > 0) draft[name] = out;
+  };
+  group("budgets", advancedView?.budgets);
+  group("debounce", advancedView?.debounce);
+  const persona = advancedView?.persona?.[0];
   const personaInput = persona
     ? /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${persona.key}`))
     : null;
-  return {
-    budgets: values(advancedView?.budgets ?? []),
-    debounce: values(advancedView?.debounce ?? []),
-    personaComments: personaInput ? wholeNumber(personaInput.value) : 0,
-    activation,
-    deniedApps: lines("adv-denied-apps"),
-    visualApps: lines("adv-visual-apps"),
-  };
+  if (personaInput) draft.personaComments = wholeNumber(personaInput.value);
+  const toggles = document.querySelectorAll("#adv-activation input[data-activation-id]");
+  if (toggles.length > 0) {
+    /** @type {string[]} */
+    const activation = [];
+    for (const toggle of toggles) {
+      const input = /** @type {HTMLInputElement} */ (toggle);
+      if (input.checked) activation.push(/** @type {string} */ (input.dataset.activationId));
+    }
+    draft.activation = activation;
+  }
+  /** @param {string} id */
+  const lines = (id) => /** @type {HTMLTextAreaElement} */ ($(id)).value.split(/\r?\n/);
+  if (document.getElementById("adv-denied-apps")) draft.deniedApps = lines("adv-denied-apps");
+  if (document.getElementById("adv-visual-apps")) draft.visualApps = lines("adv-visual-apps");
+  return draft;
 }
 
 /** @param {AdvancedField[]} fields */
@@ -1367,16 +1398,8 @@ apiForm = UI.form({
 proactiveForm = UI.form({
   name: "proactive",
   root: $("page-proactive"),
-  // The settle seconds also appear on Activity; a refusal or a success must mark or clear both.
-  violationRoots: [$("page-proactive"), $("page-activity")],
   read: proactiveInputFromForm,
-  save: (value) =>
-    invoke("save_proactive_rules", {
-      input: {
-        ...value,
-        enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
-      },
-    }),
+  save: (patch) => invoke("save_proactive_patch", { patch }),
   apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
     // A load passes the tuning table; a save passes the state that also carries the switch and
     // consent answer. Both end with the fields showing the accepted values.
@@ -1408,9 +1431,12 @@ advancedForm = UI.form({
   name: "advanced",
   root: $("page-advanced"),
   read: advancedInputFromForm,
-  save: (input) => {
+  save: (value) => {
     if (!advancedView) throw new Error(t("settings.advanced.not-loaded", "Advanced values are not loaded yet."));
-    return invoke("save_advanced", { input });
+    // The denied list is not an Advanced group, but this card shows it: both go in one command
+    // and one checked_rules edit, so a rejected list cannot leave the other groups half saved.
+    const { deniedApps, ...patch } = value;
+    return invoke("save_advanced_card", { input: { patch, deniedApps } });
   },
   apply: renderAdvanced,
   beforeSave: () => (advancedView ? advancedProblems() : []),
@@ -1474,30 +1500,18 @@ hotkeyControl = UI.instant({
   saved: () => "",
 });
 
-/** The `[proactive]` key the Activity and Proactive entries both show. */
-const SETTLE_RULE_KEY = "proactive.text-span-settle-secs";
-
-// The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
-// a refusal marks the field on either page, because both carry the same `data-rule-key`. Both
-// entries are marked and cleared together, the page the user is on gets the focus, and only
-// this key is touched — other fields on either page keep their own refusals.
+// The settle interval has one owner and one save path: this Activity entry. The Proactive page
+// no longer shows a second entry, so no other form has to adopt or mirror the value.
 activitySettleControl = UI.instant({
   control: activitySettle,
   run: (seconds) => invoke("set_text_span_settle", { seconds: Number(seconds) || 0 }),
   after: (/** @type {ProactiveState} */ state) => {
     activitySettle.value = String(state.view.textSpanSettleSecs);
     applyProactiveState(state);
-    // A dirty Proactive form is deliberately not refreshed (its other drafts must survive), but
-    // the settle value is shared: its entry and the form's baseline take the saved value, or the
-    // next Proactive save would write the old one back.
-    $("p-span-settle").value = String(state.view.textSpanSettleSecs);
-    proactiveForm?.adopt({ textSpanSettleSecs: state.view.textSpanSettleSecs });
-    proactiveForm?.refresh(state.view);
   },
   status: $("activity-settle-note"),
   saved: () => "",
-  root: [$("page-activity"), $("page-proactive")],
-  keys: [SETTLE_RULE_KEY],
+  root: $("page-activity"),
   // A refused number stays as typed, so the message describes what is still on screen.
   revertOnError: false,
 });

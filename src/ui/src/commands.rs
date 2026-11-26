@@ -681,6 +681,9 @@ pub struct SettingsState {
     /// `unasked`, `granted` or `declined`: the first-run prompt's answer, as the gate holds it.
     proactive_consent: &'static str,
     usage_rules: UsageRuleView,
+    /// The never-captured list. Only the card that shows it writes it (`save_advanced_card`
+    /// today, `save_privacy_rules` once Access owns it), so no other card can overwrite it.
+    privacy: PrivacyView,
     /// Set when `rules.toml` exists but was ignored, so the Visual list and tighter values are
     /// not in effect; Settings shows this instead of letting the fallback stay silent.
     rules_note: Option<String>,
@@ -795,6 +798,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             view
         },
         usage_rules: UsageRuleView::of(&rule_set.usage),
+        privacy: PrivacyView::of(&rule_set),
     }
 }
 
@@ -996,52 +1000,132 @@ impl ProactiveView {
     }
 }
 
+/// What a question sends. Owned by the Model card once the value moves there; a save of
+/// another group must leave it alone.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProactiveInput {
-    enabled: bool,
-    look_every_secs: u64,
-    body_chars: usize,
-    dialogue_body_chars: usize,
-    text_span_chars: usize,
-    text_span_keep: usize,
-    text_span_settle_secs: u64,
-    digest_span_chars: usize,
-    digest_spans_per_call: usize,
-    history_looks: usize,
-    max_calls_per_hour: usize,
-    max_bubbles_per_day: usize,
-    dedup_topic_mins: u64,
-    max_tokens_per_hour: usize,
-    text_floor: usize,
-    image_consent: ImageConsent,
-    dwell_first_mins: u64,
-    dwell_second_mins: u64,
-    idle_return_mins: u64,
+pub struct AskContentInput {
+    dialogue_body_chars: Option<usize>,
+    text_floor: Option<usize>,
+    image_consent: Option<ImageConsent>,
 }
 
-impl ProactiveInput {
-    fn into_rules(self) -> rules::ProactiveRules {
-        rules::ProactiveRules {
-            enabled: self.enabled,
-            look_every_secs: self.look_every_secs,
-            body_chars: self.body_chars,
-            dialogue_body_chars: self.dialogue_body_chars,
-            text_span_chars: self.text_span_chars,
-            text_span_keep: self.text_span_keep,
-            text_span_settle_secs: self.text_span_settle_secs,
-            digest_span_chars: self.digest_span_chars,
-            digest_spans_per_call: self.digest_spans_per_call,
-            history_looks: self.history_looks,
-            max_calls_per_hour: self.max_calls_per_hour,
-            max_bubbles_per_day: self.max_bubbles_per_day,
-            dedup_topic_mins: self.dedup_topic_mins,
-            max_tokens_per_hour: self.max_tokens_per_hour,
-            text_floor: self.text_floor,
-            image_consent: self.image_consent,
-            dwell_first_mins: self.dwell_first_mins,
-            dwell_second_mins: self.dwell_second_mins,
-            idle_return_mins: self.idle_return_mins,
+/// The Recorder's text ring. The card that owns the ring does not show the settle interval, and
+/// an omitted value must survive the save rather than become 0.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecorderMemoryInput {
+    text_span_chars: Option<usize>,
+    text_span_keep: Option<usize>,
+    text_span_settle_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RhythmInput {
+    look_every_secs: Option<u64>,
+    dwell_first_mins: Option<u64>,
+    dwell_second_mins: Option<u64>,
+    idle_return_mins: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PayloadInput {
+    body_chars: Option<usize>,
+    digest_span_chars: Option<usize>,
+    digest_spans_per_call: Option<usize>,
+    history_looks: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LimitsInput {
+    max_calls_per_hour: Option<usize>,
+    max_bubbles_per_day: Option<usize>,
+    dedup_topic_mins: Option<u64>,
+    max_tokens_per_hour: Option<usize>,
+}
+
+/// A partial `[proactive]` edit: the page sends only the groups its card owns, and inside a
+/// group only the fields that page shows. Every omitted value keeps its saved one, so a field a
+/// card does not display can never be overwritten by that card. The gate switch is not part of
+/// any patch; `checked_rules` restores it from the gate.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProactivePatch {
+    ask: Option<AskContentInput>,
+    memory: Option<RecorderMemoryInput>,
+    rhythm: Option<RhythmInput>,
+    payload: Option<PayloadInput>,
+    limits: Option<LimitsInput>,
+}
+
+impl ProactivePatch {
+    fn apply(self, proactive: &mut rules::ProactiveRules) {
+        if let Some(ask) = self.ask {
+            if let Some(value) = ask.dialogue_body_chars {
+                proactive.dialogue_body_chars = value;
+            }
+            if let Some(value) = ask.text_floor {
+                proactive.text_floor = value;
+            }
+            if let Some(value) = ask.image_consent {
+                proactive.image_consent = value;
+            }
+        }
+        if let Some(memory) = self.memory {
+            if let Some(value) = memory.text_span_chars {
+                proactive.text_span_chars = value;
+            }
+            if let Some(value) = memory.text_span_keep {
+                proactive.text_span_keep = value;
+            }
+            if let Some(value) = memory.text_span_settle_secs {
+                proactive.text_span_settle_secs = value;
+            }
+        }
+        if let Some(rhythm) = self.rhythm {
+            if let Some(value) = rhythm.look_every_secs {
+                proactive.look_every_secs = value;
+            }
+            if let Some(value) = rhythm.dwell_first_mins {
+                proactive.dwell_first_mins = value;
+            }
+            if let Some(value) = rhythm.dwell_second_mins {
+                proactive.dwell_second_mins = value;
+            }
+            if let Some(value) = rhythm.idle_return_mins {
+                proactive.idle_return_mins = value;
+            }
+        }
+        if let Some(payload) = self.payload {
+            if let Some(value) = payload.body_chars {
+                proactive.body_chars = value;
+            }
+            if let Some(value) = payload.digest_span_chars {
+                proactive.digest_span_chars = value;
+            }
+            if let Some(value) = payload.digest_spans_per_call {
+                proactive.digest_spans_per_call = value;
+            }
+            if let Some(value) = payload.history_looks {
+                proactive.history_looks = value;
+            }
+        }
+        if let Some(limits) = self.limits {
+            if let Some(value) = limits.max_calls_per_hour {
+                proactive.max_calls_per_hour = value;
+            }
+            if let Some(value) = limits.max_bubbles_per_day {
+                proactive.max_bubbles_per_day = value;
+            }
+            if let Some(value) = limits.dedup_topic_mins {
+                proactive.dedup_topic_mins = value;
+            }
+            if let Some(value) = limits.max_tokens_per_hour {
+                proactive.max_tokens_per_hour = value;
+            }
         }
     }
 }
@@ -1090,6 +1174,22 @@ impl UsageInput {
             show_cost: self.show_cost,
             price_per_m_input: self.price_per_m_input,
             price_per_m_output: self.price_per_m_output,
+        }
+    }
+}
+
+/// The never-captured app list. One source: `[privacy] denied-apps` in `rules.toml`, read here
+/// for every card that needs it and written only by the card that shows it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyView {
+    denied_apps: Vec<String>,
+}
+
+impl PrivacyView {
+    fn of(set: &rules::RuleSet) -> Self {
+        Self {
+            denied_apps: set.privacy.denied_apps.clone(),
         }
     }
 }
@@ -1223,19 +1323,26 @@ pub struct RulePreview {
     violations: Vec<rules::RuleViolation>,
 }
 
-#[tauri::command]
-pub fn preview_rules(state: State<'_, App>, input: ProactiveInput) -> RulePreview {
-    let mut set = lock(&state.rules).clone();
-    let mut proactive = input.into_rules();
-    proactive.enabled = lock(&state.gate).rules().enabled;
-    set.proactive = proactive;
-    RulePreview {
-        tokens_per_call: set.proactive.estimated_tokens_per_call(),
-        looks_per_hour: set.proactive.looks_per_hour(),
-        estimated_tokens_per_hour: set.proactive.estimated_tokens_per_hour(),
-        capped_tokens_per_hour: set.proactive.capped_tokens_per_hour(),
-        violations: set.violations(),
+impl RulePreview {
+    fn of(set: &rules::RuleSet) -> Self {
+        Self {
+            tokens_per_call: set.proactive.estimated_tokens_per_call(),
+            looks_per_hour: set.proactive.looks_per_hour(),
+            estimated_tokens_per_hour: set.proactive.estimated_tokens_per_hour(),
+            capped_tokens_per_hour: set.proactive.capped_tokens_per_hour(),
+            // The whole set is what a save would validate, not only the patched fields.
+            violations: set.violations(),
+        }
     }
+}
+
+/// Estimates the cost of the saved rules with the patch's groups applied. Groups the patch omits
+/// keep the saved values, so a card's cost line never depends on fields it does not show.
+#[tauri::command]
+pub fn preview_proactive_patch(state: State<'_, App>, patch: ProactivePatch) -> RulePreview {
+    let mut set = lock(&state.rules).clone();
+    patch.apply(&mut set.proactive);
+    RulePreview::of(&set)
 }
 
 /// The proactive page's state: the switch follows the gate, not the file alone.
@@ -1289,14 +1396,12 @@ fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), Rul
 }
 
 #[tauri::command]
-pub fn save_proactive_rules(
+pub fn save_proactive_patch(
     app: AppHandle,
     state: State<'_, App>,
-    input: ProactiveInput,
+    patch: ProactivePatch,
 ) -> Result<ProactiveState, RuleSaveError> {
-    checked_rules(&app, &state, |set| {
-        set.proactive = input.into_rules();
-    })?;
+    checked_rules(&app, &state, |set| patch.apply(&mut set.proactive))?;
     Ok(proactive_state(&state))
 }
 
@@ -1446,7 +1551,7 @@ pub fn save_usage_rules(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdvancedField {
-    /// The camelCase key the page sends back in `AdvancedInput`.
+    /// The camelCase key the page sends back in an `AdvancedPatch` group.
     key: &'static str,
     /// The `rules.toml` key a violation names.
     rules_key: &'static str,
@@ -1682,11 +1787,13 @@ fn debounce_values(d: &rules::DebounceRules) -> [u64; 7] {
 /// only refuses what the form itself would not have offered.
 fn range_violations(
     specs: &[FieldSpec],
-    values: &[u64],
+    values: &[Option<u64>],
     violations: &mut Vec<rules::RuleViolation>,
 ) {
     for (spec, value) in specs.iter().zip(values) {
-        if *value < spec.min || *value > spec.max {
+        // An omitted field is not being saved, so it has nothing to refuse.
+        let Some(value) = *value else { continue };
+        if value < spec.min || value > spec.max {
             violations.push(rules::RuleViolation {
                 key: spec.rules_key.to_string(),
                 message: fill(
@@ -1705,15 +1812,15 @@ fn range_violations(
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BudgetInput {
-    oneshot_model_max_tokens: u64,
-    oneshot_model_time_secs: u64,
-    agent_session_time_secs: u64,
-    session_token_budget: u64,
-    session_quiet_after_secs: u64,
+    oneshot_model_max_tokens: Option<u64>,
+    oneshot_model_time_secs: Option<u64>,
+    agent_session_time_secs: Option<u64>,
+    session_token_budget: Option<u64>,
+    session_quiet_after_secs: Option<u64>,
 }
 
 impl BudgetInput {
-    fn values(&self) -> [u64; 5] {
+    fn values(&self) -> [Option<u64>; 5] {
         [
             self.oneshot_model_max_tokens,
             self.oneshot_model_time_secs,
@@ -1723,13 +1830,21 @@ impl BudgetInput {
         ]
     }
 
-    fn into_rules(self) -> rules::BudgetRules {
-        rules::BudgetRules {
-            oneshot_model_max_tokens: self.oneshot_model_max_tokens,
-            oneshot_model_time_secs: self.oneshot_model_time_secs,
-            agent_session_time_secs: self.agent_session_time_secs,
-            session_token_budget: self.session_token_budget,
-            session_quiet_after_secs: self.session_quiet_after_secs,
+    fn apply(self, rules: &mut rules::BudgetRules) {
+        if let Some(value) = self.oneshot_model_max_tokens {
+            rules.oneshot_model_max_tokens = value;
+        }
+        if let Some(value) = self.oneshot_model_time_secs {
+            rules.oneshot_model_time_secs = value;
+        }
+        if let Some(value) = self.agent_session_time_secs {
+            rules.agent_session_time_secs = value;
+        }
+        if let Some(value) = self.session_token_budget {
+            rules.session_token_budget = value;
+        }
+        if let Some(value) = self.session_quiet_after_secs {
+            rules.session_quiet_after_secs = value;
         }
     }
 }
@@ -1737,17 +1852,17 @@ impl BudgetInput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DebounceInput {
-    selection_stable_ms: u64,
-    typing_start_quiet_ms: u64,
-    video_event_quiet_ms: u64,
-    error_dialog_quiet_ms: u64,
-    mouse_move_quiet_ms: u64,
-    window_move_quiet_ms: u64,
-    strong_trigger_cooldown_ms: u64,
+    selection_stable_ms: Option<u64>,
+    typing_start_quiet_ms: Option<u64>,
+    video_event_quiet_ms: Option<u64>,
+    error_dialog_quiet_ms: Option<u64>,
+    mouse_move_quiet_ms: Option<u64>,
+    window_move_quiet_ms: Option<u64>,
+    strong_trigger_cooldown_ms: Option<u64>,
 }
 
 impl DebounceInput {
-    fn values(&self) -> [u64; 7] {
+    fn values(&self) -> [Option<u64>; 7] {
         [
             self.selection_stable_ms,
             self.typing_start_quiet_ms,
@@ -1759,15 +1874,27 @@ impl DebounceInput {
         ]
     }
 
-    fn into_rules(self) -> rules::DebounceRules {
-        rules::DebounceRules {
-            selection_stable_ms: self.selection_stable_ms,
-            typing_start_quiet_ms: self.typing_start_quiet_ms,
-            video_event_quiet_ms: self.video_event_quiet_ms,
-            error_dialog_quiet_ms: self.error_dialog_quiet_ms,
-            mouse_move_quiet_ms: self.mouse_move_quiet_ms,
-            window_move_quiet_ms: self.window_move_quiet_ms,
-            strong_trigger_cooldown_ms: self.strong_trigger_cooldown_ms,
+    fn apply(self, rules: &mut rules::DebounceRules) {
+        if let Some(value) = self.selection_stable_ms {
+            rules.selection_stable_ms = value;
+        }
+        if let Some(value) = self.typing_start_quiet_ms {
+            rules.typing_start_quiet_ms = value;
+        }
+        if let Some(value) = self.video_event_quiet_ms {
+            rules.video_event_quiet_ms = value;
+        }
+        if let Some(value) = self.error_dialog_quiet_ms {
+            rules.error_dialog_quiet_ms = value;
+        }
+        if let Some(value) = self.mouse_move_quiet_ms {
+            rules.mouse_move_quiet_ms = value;
+        }
+        if let Some(value) = self.window_move_quiet_ms {
+            rules.window_move_quiet_ms = value;
+        }
+        if let Some(value) = self.strong_trigger_cooldown_ms {
+            rules.strong_trigger_cooldown_ms = value;
         }
     }
 }
@@ -1790,7 +1917,7 @@ pub struct AdvancedState {
     debounce: Vec<AdvancedField>,
     persona: Vec<AdvancedField>,
     activation: Vec<ActivationRow>,
-    denied_apps: Vec<String>,
+    /// A look classification, not a privacy list: the never-captured list is `PrivacyView`.
     visual_apps: Vec<String>,
     rules_path: String,
     rules_changed_on_disk: bool,
@@ -1827,17 +1954,41 @@ fn advanced_state_of(
                 enabled: rule.enabled,
             })
             .collect(),
-        denied_apps: rule_set.privacy.denied_apps.clone(),
         visual_apps: rule_set.apps.visual.clone(),
         rules_path: rules_path.display().to_string(),
         rules_changed_on_disk: changed,
     }
 }
 
-#[tauri::command]
-pub fn advanced_state(state: State<'_, App>) -> AdvancedState {
+/// The Advanced page's view while the card still shows the never-captured list beside its own
+/// groups. The list keeps its own field at the top level, so a card save can write both in one
+/// atomic edit without the list becoming an Advanced rule group.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvancedPageState {
+    #[serde(flatten)]
+    advanced: AdvancedState,
+    denied_apps: Vec<String>,
+}
+
+fn advanced_state_now(state: &App) -> AdvancedState {
     let rule_set = lock(&state.rules).clone();
-    advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(&state))
+    advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(state))
+}
+
+fn advanced_page_state(state: &App) -> AdvancedPageState {
+    // One snapshot for both halves: a reload between two reads could otherwise show the list
+    // from one rule set and the groups from another.
+    let rule_set = lock(&state.rules).clone();
+    AdvancedPageState {
+        advanced: advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(state)),
+        denied_apps: rule_set.privacy.denied_apps.clone(),
+    }
+}
+
+#[tauri::command]
+pub fn advanced_state(state: State<'_, App>) -> AdvancedPageState {
+    advanced_page_state(&state)
 }
 
 /// One list from a textarea: trim each line, drop blanks, keep order. Range and duplicate checks
@@ -1850,52 +2001,124 @@ fn clean_list(lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// A partial Advanced edit. Each group is one card; omitted groups keep their saved values.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AdvancedInput {
-    budgets: BudgetInput,
-    debounce: DebounceInput,
-    persona_comments: u32,
+pub struct AdvancedPatch {
+    budgets: Option<BudgetInput>,
+    debounce: Option<DebounceInput>,
+    persona_comments: Option<u32>,
     /// The ids whose enable switch is on; every other row is off.
-    activation: Vec<String>,
-    denied_apps: Vec<String>,
-    visual_apps: Vec<String>,
+    activation: Option<Vec<String>>,
+    visual_apps: Option<Vec<String>>,
+}
+
+impl AdvancedPatch {
+    fn apply(self, set: &mut rules::RuleSet) {
+        if let Some(budgets) = self.budgets {
+            budgets.apply(&mut set.budgets);
+        }
+        if let Some(debounce) = self.debounce {
+            debounce.apply(&mut set.debounce);
+        }
+        if let Some(persona_comments) = self.persona_comments {
+            set.persona.bubble_comments_per_session = persona_comments;
+        }
+        if let Some(enabled) = self.activation {
+            for rule in &mut set.activation.rules {
+                rule.enabled = enabled.contains(&rule.id);
+            }
+        }
+        if let Some(visual_apps) = self.visual_apps {
+            set.apps.visual = clean_list(visual_apps);
+        }
+    }
+
+    /// Range checks for the groups this patch carries; the whole-set validation in
+    /// `checked_rules` still runs afterwards.
+    fn violations(&self) -> Vec<rules::RuleViolation> {
+        let mut violations = Vec::new();
+        if let Some(budgets) = &self.budgets {
+            range_violations(&BUDGET_SPECS, &budgets.values(), &mut violations);
+        }
+        if let Some(debounce) = &self.debounce {
+            range_violations(&DEBOUNCE_SPECS, &debounce.values(), &mut violations);
+        }
+        if let Some(persona_comments) = self.persona_comments {
+            range_violations(
+                &PERSONA_SPECS,
+                &[Some(persona_comments as u64)],
+                &mut violations,
+            );
+        }
+        violations
+    }
 }
 
 #[tauri::command]
-pub fn save_advanced(
+pub fn save_advanced_patch(
     app: AppHandle,
     state: State<'_, App>,
-    input: AdvancedInput,
+    patch: AdvancedPatch,
 ) -> Result<AdvancedState, RuleSaveError> {
-    let mut violations = Vec::new();
-    range_violations(&BUDGET_SPECS, &input.budgets.values(), &mut violations);
-    range_violations(&DEBOUNCE_SPECS, &input.debounce.values(), &mut violations);
-    range_violations(
-        &PERSONA_SPECS,
-        &[input.persona_comments as u64],
-        &mut violations,
-    );
+    let violations = patch.violations();
     if !violations.is_empty() {
         return Err(RuleSaveError::violations(violations));
     }
-    let enabled = input.activation;
-    let denied_apps = clean_list(input.denied_apps);
-    let visual_apps = clean_list(input.visual_apps);
-    let budgets = input.budgets.into_rules();
-    let debounce = input.debounce.into_rules();
-    let persona_comments = input.persona_comments;
+    checked_rules(&app, &state, |set| patch.apply(set))?;
+    Ok(advanced_state_now(&state))
+}
+
+/// What the Advanced card sends while it still displays the never-captured list: its own groups
+/// and the list, written in one `checked_rules` edit. Two commands would let the first write
+/// stand when the second is refused, so the card could report a failed save that partly happened.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdvancedCardInput {
+    patch: AdvancedPatch,
+    /// Optional: once the list moves to Access this card no longer shows a textarea for it, and
+    /// omitting the key must leave the saved list alone rather than fail deserialization.
+    denied_apps: Option<Vec<String>>,
+}
+
+#[tauri::command]
+pub fn save_advanced_card(
+    app: AppHandle,
+    state: State<'_, App>,
+    input: AdvancedCardInput,
+) -> Result<AdvancedPageState, RuleSaveError> {
+    let AdvancedCardInput { patch, denied_apps } = input;
+    let violations = patch.violations();
+    if !violations.is_empty() {
+        return Err(RuleSaveError::violations(violations));
+    }
+    let denied_apps = denied_apps.map(clean_list);
     checked_rules(&app, &state, |set| {
-        set.budgets = budgets;
-        set.debounce = debounce;
-        set.persona.bubble_comments_per_session = persona_comments;
-        for rule in &mut set.activation.rules {
-            rule.enabled = enabled.contains(&rule.id);
+        patch.apply(set);
+        if let Some(denied_apps) = denied_apps {
+            set.privacy.denied_apps = denied_apps;
         }
-        set.privacy.denied_apps = denied_apps;
-        set.apps.visual = visual_apps;
     })?;
-    Ok(advanced_state(state))
+    Ok(advanced_page_state(&state))
+}
+
+/// The never-captured list's own save, for the Access card that will own it. Kept apart from
+/// Advanced and Proactive so no other card can write the list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PrivacyInput {
+    denied_apps: Vec<String>,
+}
+
+#[tauri::command]
+pub fn save_privacy_rules(
+    app: AppHandle,
+    state: State<'_, App>,
+    input: PrivacyInput,
+) -> Result<PrivacyView, RuleSaveError> {
+    let denied_apps = clean_list(input.denied_apps);
+    checked_rules(&app, &state, |set| set.privacy.denied_apps = denied_apps)?;
+    Ok(PrivacyView::of(&lock(&state.rules)))
 }
 
 /// Opens `rules.toml` in the OS's default editor. A missing file is written from the current
@@ -2486,6 +2709,9 @@ mod tests {
             proactive_consent: "unasked",
             proactive: ProactiveView::of(&rules::ProactiveRules::default()),
             usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
+            privacy: PrivacyView {
+                denied_apps: vec!["com.bank.app".into()],
+            },
             rules_changed_on_disk: false,
         };
         let json = serde_json::to_value(state).unwrap();
@@ -2512,6 +2738,137 @@ mod tests {
             serde_json::json!([{ "id": "com.apple.mail", "label": "Mail" }])
         );
         assert!(json.get("deniedApps").is_none());
+        assert_eq!(
+            json["privacy"]["deniedApps"],
+            serde_json::json!(["com.bank.app"]),
+            "the never-captured list has one owner, not a copy on every state"
+        );
+    }
+
+    fn patch_json(raw: &str) -> ProactivePatch {
+        serde_json::from_str(raw).unwrap()
+    }
+
+    #[test]
+    fn a_proactive_patch_leaves_omitted_groups_and_the_switch_alone() {
+        let mut set = rules::RuleSet::default();
+        set.proactive.enabled = true;
+        set.proactive.text_span_chars = 777;
+        set.proactive.body_chars = 999;
+        patch_json(r#"{"ask":{"dialogueBodyChars":1200,"textFloor":40,"imageConsent":"always"}}"#)
+            .apply(&mut set.proactive);
+        assert_eq!(set.proactive.dialogue_body_chars, 1200);
+        assert_eq!(set.proactive.text_floor, 40);
+        assert_eq!(set.proactive.image_consent, ImageConsent::Always);
+        assert_eq!(
+            set.proactive.text_span_chars, 777,
+            "a card that does not show this value must not overwrite it"
+        );
+        assert_eq!(set.proactive.body_chars, 999);
+        assert!(
+            set.proactive.enabled,
+            "the gate owns the switch; no patch carries it"
+        );
+    }
+
+    #[test]
+    fn a_memory_patch_may_omit_the_settle_seconds() {
+        let mut set = rules::RuleSet::default();
+        set.proactive.text_span_settle_secs = 7;
+        set.proactive.text_span_keep = 4;
+        patch_json(r#"{"memory":{"textSpanChars":1200}}"#).apply(&mut set.proactive);
+        assert_eq!(set.proactive.text_span_chars, 1200);
+        assert_eq!(
+            set.proactive.text_span_keep, 4,
+            "a field the page does not carry is preserved, not re-sent as a default"
+        );
+        assert_eq!(
+            set.proactive.text_span_settle_secs, 7,
+            "an unshown value is preserved, not zeroed"
+        );
+    }
+
+    #[test]
+    fn a_partial_group_applies_only_the_fields_it_carries() {
+        let mut set = rules::RuleSet::default();
+        set.proactive.dialogue_body_chars = 2000;
+        patch_json(r#"{"ask":{"textFloor":40}}"#).apply(&mut set.proactive);
+        assert_eq!(set.proactive.text_floor, 40);
+        assert_eq!(
+            set.proactive.dialogue_body_chars, 2000,
+            "an absent field keeps its saved value"
+        );
+        assert_eq!(
+            set.proactive.image_consent,
+            rules::ProactiveRules::default().image_consent
+        );
+    }
+
+    #[test]
+    fn an_advanced_group_save_preserves_the_other_groups() {
+        let mut set = rules::RuleSet::default();
+        set.persona.bubble_comments_per_session = 3;
+        set.privacy.denied_apps = vec!["com.bank.app".into()];
+        let activation = set
+            .activation
+            .rules
+            .iter()
+            .map(|rule| (rule.id.clone(), rule.enabled))
+            .collect::<Vec<_>>();
+        serde_json::from_str::<AdvancedPatch>(r#"{"visualApps":["com.example.video"]}"#)
+            .unwrap()
+            .apply(&mut set);
+        assert_eq!(set.apps.visual, ["com.example.video"]);
+        assert_eq!(set.persona.bubble_comments_per_session, 3);
+        assert_eq!(set.privacy.denied_apps, ["com.bank.app"]);
+        assert_eq!(
+            set.activation
+                .rules
+                .iter()
+                .map(|rule| (rule.id.clone(), rule.enabled))
+                .collect::<Vec<_>>(),
+            activation
+        );
+    }
+
+    #[test]
+    fn a_partial_advanced_group_applies_only_its_own_fields() {
+        let mut set = rules::RuleSet::default();
+        let saved = set.budgets.clone();
+        let debounce = set.debounce.clone();
+        serde_json::from_str::<AdvancedPatch>(r#"{"budgets":{"oneshotModelMaxTokens":4096}}"#)
+            .unwrap()
+            .apply(&mut set);
+        assert_eq!(set.budgets.oneshot_model_max_tokens, 4096);
+        assert_eq!(set.budgets.session_token_budget, saved.session_token_budget);
+        assert_eq!(
+            set.debounce.selection_stable_ms,
+            debounce.selection_stable_ms
+        );
+    }
+
+    #[test]
+    fn a_preview_estimates_the_saved_rules_with_the_patch_applied() {
+        let mut set = rules::RuleSet::default();
+        let saved_body = set.proactive.body_chars;
+        patch_json(
+            r#"{"limits":{"maxCallsPerHour":2,"maxBubblesPerDay":3,"dedupTopicMins":10,"maxTokensPerHour":500}}"#,
+        )
+        .apply(&mut set.proactive);
+        let preview = RulePreview::of(&set);
+        assert_eq!(
+            preview.capped_tokens_per_hour,
+            2 * set.proactive.estimated_tokens_per_call(),
+            "the patch's call cap reaches the cost line"
+        );
+        assert_eq!(
+            set.proactive.max_tokens_per_hour, 500,
+            "the omitted groups' values are the saved ones, the patched group is the draft's"
+        );
+        assert_eq!(
+            set.proactive.body_chars, saved_body,
+            "a group the patch omits keeps the saved value"
+        );
     }
 
     #[test]
@@ -2593,7 +2950,7 @@ mod tests {
         let mut violations = Vec::new();
         range_violations(
             &BUDGET_SPECS,
-            &[10, 20, 300, 100_000, 1_800],
+            &[Some(10), Some(20), Some(300), Some(100_000), Some(1_800)],
             &mut violations,
         );
         assert_eq!(violations.len(), 1);
@@ -2605,14 +2962,44 @@ mod tests {
         );
 
         let mut violations = Vec::new();
-        range_violations(&PERSONA_SPECS, &[11], &mut violations);
+        range_violations(&PERSONA_SPECS, &[Some(11)], &mut violations);
         assert_eq!(violations[0].key, "persona.bubble-comments-per-session");
+    }
+
+    #[test]
+    fn a_card_save_may_omit_the_never_captured_list() {
+        let input: AdvancedCardInput =
+            serde_json::from_str(r#"{"patch":{"visualApps":["com.example.video"]}}"#).unwrap();
+        assert!(
+            input.denied_apps.is_none(),
+            "a card without the list still saves its own groups"
+        );
+    }
+
+    #[test]
+    fn the_advanced_page_carries_the_list_beside_its_groups() {
+        let set = rules::RuleSet::default();
+        let page = AdvancedPageState {
+            advanced: advanced_state_of(&set, std::path::Path::new("rules.toml"), false),
+            denied_apps: vec!["com.bank.app".into()],
+        };
+        let json = serde_json::to_value(page).unwrap();
+        assert_eq!(json["deniedApps"], serde_json::json!(["com.bank.app"]));
+        assert!(
+            json["budgets"][0]["value"].is_number(),
+            "the rule groups stay at the top level"
+        );
     }
 
     #[test]
     fn advanced_state_copies_the_tables_and_the_mtime_flag() {
         let set = rules::RuleSet::default();
         let state = advanced_state_of(&set, std::path::Path::new("rules.toml"), true);
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(
+            json.get("deniedApps").is_none(),
+            "the never-captured list is not an Advanced value"
+        );
         assert_eq!(state.budgets.len(), BUDGET_SPECS.len());
         assert_eq!(state.debounce.len(), DEBOUNCE_SPECS.len());
         assert_eq!(state.budgets[0].value, 2048);
