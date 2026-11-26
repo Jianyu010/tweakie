@@ -340,7 +340,8 @@ async function refresh() {
   renderActivityRetention(s);
   applyConsent(s.proactiveConsent);
   renderProactiveStatus(s.proactive.enabled, s.looksActive);
-  renderRecordReminder(s);
+  recordSupported = s.recordSupported;
+  renderRecordReminder();
   proactiveRecordControl?.refresh(s.recordActivity);
   // A draft waits for its own Save; a clean form follows the state.
   usageForm?.refresh(s.usageRules);
@@ -633,12 +634,31 @@ function renderProactiveStatus(enabled, active) {
   $("p-not-running").hidden = !(enabled && !active);
 }
 
+/** Platforms that report no recorder never see the reminder. */
+let recordSupported = true;
+
 /**
- * Looks have nothing to read while recording is off; offer the same switch in place.
- * @param {SettingsState} s
+ * Looks have nothing to read while recording is off, but only once looks themselves are on and
+ * allowed; before that the card would offer an action that cannot help yet.
  */
-function renderRecordReminder(s) {
-  $("p-record-reminder").hidden = s.recordActivity || !s.recordSupported;
+function renderRecordReminder() {
+  const enabled = /** @type {HTMLInputElement} */ ($("p-enabled")).checked;
+  const eligible = enabled && proactiveConsent === "granted";
+  $("p-record-reminder").hidden = !eligible || recordActivity.checked || !recordSupported;
+}
+
+/**
+ * "On" means saved, not running: this build does not compose the look loop. The switch and the
+ * consent answer report from `looksActive` like the callout above them.
+ * @param {boolean} active
+ */
+function proactiveOnText(active) {
+  return active
+    ? t("settings.proactive.on", "Proactive looks are on.")
+    : t(
+        "settings.proactive.on-saved",
+        "Proactive looks are on, but the look loop is not running in this build.",
+      );
 }
 
 /**
@@ -675,6 +695,7 @@ function applyProactiveState(state) {
   if (state.consent !== "unasked") consentPromptWanted = false;
   applyConsent(state.consent);
   renderProactiveStatus(state.view.enabled, state.looksActive);
+  renderRecordReminder();
 }
 
 /**
@@ -721,11 +742,14 @@ let lastCustomPace = null;
  */
 function syncPace() {
   const lookEvery = /** @type {HTMLInputElement} */ ($("p-look-every"));
-  const value = String(Number(lookEvery.value) || 0);
-  const preset = PACE_PRESETS.includes(value);
-  if (!preset) lastCustomPace = lookEvery.value;
+  const value = Number(lookEvery.value);
+  const valid = Number.isInteger(value) && value >= 60 && value <= 3600;
+  const preset = valid && PACE_PRESETS.includes(String(value));
+  // Only a usable interval is worth restoring. A cleared or out-of-range field must not become
+  // the value Custom brings back, or Custom would restore a draft that cannot be saved.
+  if (valid && !preset) lastCustomPace = String(value);
   if (paceCustom) return;
-  /** @type {HTMLSelectElement} */ ($("p-pace")).value = preset ? value : "custom";
+  /** @type {HTMLSelectElement} */ ($("p-pace")).value = preset ? String(value) : "custom";
 }
 
 /** A preset writes the number; Custom keeps the last custom value and leaves focus there. */
@@ -1284,18 +1308,15 @@ function renderActivation(rows) {
  */
 async function loadAdvanced(force = false) {
   if (advancedForms.length === 0) return;
-  const dirty = () => advancedForms.some((form) => form.isDirty());
-  if (dirty() && !force) return;
   try {
     /** @type {AdvancedState} */
     const state = await invoke("advanced_state");
-    // Edits started while the read was in flight: keep them.
-    if (dirty() && !force) return;
     advancedView = state;
     const path = $("adv-path");
     path.textContent = state.rulesPath;
     path.title = state.rulesPath;
-    // Each card renders only its own group, so one card's refresh cannot replace another's draft.
+    // Each card renders only its own group and skips its own draft, so a dirty card neither
+    // blocks the others from refreshing nor loses the edits it has not saved yet.
     for (const form of advancedForms) form.refresh(state, force);
   } catch (e) {
     showStatus(
@@ -1463,7 +1484,13 @@ proactiveForm = UI.form({
       fillProactive(value);
     }
   },
-  saved: () => t("settings.proactive.saved", "Proactive settings saved and in effect."),
+  saved: (state) =>
+    state?.looksActive === true
+      ? t("settings.proactive.saved", "Proactive settings saved and in effect.")
+      : t(
+          "settings.proactive.saved-not-running",
+          "Proactive settings saved. The look loop is not running in this build, so they take effect when it ships.",
+        ),
 });
 
 usageForm = UI.form({
@@ -1723,10 +1750,11 @@ $("p-enabled").onchange = async () => {
     showStatus(
       "proactive-status",
       toggle.checked
-        ? t("settings.proactive.on", "Proactive looks are on.")
+        ? proactiveOnText(state.looksActive)
         : t("settings.proactive.off", "Proactive looks are off."),
       "ok",
     );
+    renderRecordReminder();
   } catch (e) {
     toggle.checked = !toggle.checked;
     showStatus("proactive-status", errorText(e), "error");
@@ -1738,7 +1766,7 @@ $("p-consent-yes").onclick = async () => {
     /** @type {ProactiveState} */
     const state = await invoke("grant_proactive_consent");
     applyProactiveState(state);
-    showStatus("proactive-status", t("settings.proactive.on", "Proactive looks are on."), "ok");
+    showStatus("proactive-status", proactiveOnText(state.looksActive), "ok");
   } catch (e) {
     showStatus("proactive-status", errorText(e), "error");
   }

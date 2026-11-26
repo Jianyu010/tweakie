@@ -4,21 +4,24 @@
   - **Proactive · not running yet**: `SettingsState` and `ProactiveState` carry `looksActive`,
     backed by a Rust constant that is `false` until the look loop is composed. With the switch on
     and the flag false the page shows "On, but not running yet"; it disappears on its own when the
-    loop ships, so the copy cannot go stale. `JudgeSchedule` is not implemented in this change.
+    loop ships, so the copy cannot go stale. The switch status, the consent confirmation and the
+    card's save confirmation read the same flag, so none of them claims the saved tuning is
+    running. `JudgeSchedule` is not implemented in this change.
   - **Pace**: a Frequent / Balanced / Relaxed / Custom select writes the real look interval
     (`proactive.look-every-secs`), so it is a shortcut over the number, not a second copy of the
     value. Choosing Custom is sticky and restores the last non-preset number; the ordinary field
     still accepts any 60–3600 value and stays the thing that is saved.
-  - **Recent-activity reminder**: when recording is off, Proactive offers the same
-    `set_record_activity` switch in place, because a look has nothing to read without it.
+  - **Recent-activity reminder**: once looks are on and consented, and only then, Proactive
+    offers the same `set_record_activity` switch in place; recording off means a look would have
+    nothing to read.
   - **One rules banner**: a hand-edited or rejected `rules.toml` is reported once, above every
     page, with the only Reload button. The Access rule-file card and the Advanced page's
     `adv-changed` / `adv-rules-note` / Reload duplicate are removed; the Advanced rule-file card
     keeps Open file, the path and the hand-edit note.
   - **Per-card Advanced saves**: Cost caps, Response rhythm, Triggers, Persona and App classes
     each own a form and a Save. A save sends only its group and applies the returned state to its
-    own card, so one card's save cannot replace another card's draft. Field marks still use the
-    whole page as their root, so a whole-set refusal names and focuses the field on whichever card
-    owns it.
+    own card, so one card's save cannot replace another card's draft; a reload refreshes every
+    clean card and leaves only the dirty one alone. Field marks still use the whole page as their
+    root, so a whole-set refusal names and focuses the field on whichever card owns it.
   - No `rules.toml` key changes and no new save path. Tests: the settings snapshot asserts
-    `looksActive: false`. The i18n catalog is 514 keys; no usecase (Settings is not covered).
+    `looksActive: false`. The i18n catalog is 516 keys; no usecase (Settings is not covered).
