@@ -1,6 +1,6 @@
 //! `cargo run -p probe-cli [-- --screenshot out.jpg] [--ui-tree] [--ui-tree-evidence]
 //! [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]`
-//! `cargo run -p probe-cli -- daemon [--port <port>]`
+//! `cargo run -p probe-cli -- daemon [--port <port>] [--allow <stable-id>]... [--remember-text]`
 //!
 //! Captures context through this platform's driver and prints what the model would see,
 //! plus the capture notes. `--ui-tree` also prints the focused window's UI tree;
@@ -254,6 +254,10 @@ fn main() -> ExitCode {
 struct DaemonConfig {
     port: u16,
     allowed: Vec<String>,
+    /// Whether the daemon may read page bodies into its text ring (`remember_text`, #384).
+    /// Off by default: the daemon never reads `settings.json`, so the app's switch cannot reach
+    /// it; only an operator at launch may allow page text, like the capture allowlist.
+    remember_text: bool,
 }
 
 /// Parse the `daemon` subcommand's flags and env overrides; testable without a process env.
@@ -269,9 +273,16 @@ fn parse_daemon_config(
             None => 0,
         },
         allowed: Vec::new(),
+        remember_text: env("TWEAKIE_PROBE_REMEMBER_TEXT").is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        }),
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--remember-text" => config.remember_text = true,
             "--port" => {
                 let value = args.next().ok_or("--port needs a value")?;
                 config.port = value
@@ -309,7 +320,7 @@ fn daemon(args: Vec<String>) -> ExitCode {
     };
 
     let driver = current_driver();
-    let service = daemon_service(driver, config.allowed);
+    let service = daemon_service(driver, config.allowed, config.remember_text);
     let listener = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -341,7 +352,11 @@ fn media_fetch_token(env: impl Fn(&str) -> Option<String>) -> Option<String> {
 /// The daemon's service around one driver: the Recorder and default-deny policy start first,
 /// then the media store and readers. Kept separate from the listen loop so a live test can call
 /// [`DaemonService::freeze`] and time it.
-fn daemon_service(driver: Arc<dyn OsDriver>, allowed: Vec<String>) -> DaemonService {
+fn daemon_service(
+    driver: Arc<dyn OsDriver>,
+    allowed: Vec<String>,
+    remember_text: bool,
+) -> DaemonService {
     // Default-deny, exactly as the packet path does (#164, #177): the allowlist is applied to
     // the shared driver policy and the Recorder before anything starts capturing.
     driver.set_allowed_apps(allowed.clone());
@@ -350,6 +365,9 @@ fn daemon_service(driver: Arc<dyn OsDriver>, allowed: Vec<String>) -> DaemonServ
         allowed.len()
     );
     let recorder = Arc::new(Recorder::new(driver.clone()));
+    // The daemon cannot see the app's `remember_text` switch, so page text is off unless the
+    // operator allowed it at launch (`--remember-text`); screens and events are unaffected.
+    recorder.set_text_ring_enabled(remember_text);
     recorder.set_allowed_apps(allowed);
     recorder.start();
     let manager = MediaManager::new(media_base()).with_ephemeral_budget(MEDIA_CAP_BYTES);
@@ -386,10 +404,11 @@ fn daemon_service(driver: Arc<dyn OsDriver>, allowed: Vec<String>) -> DaemonServ
         ))),
         Arc::new(AccessibleTextReader::new(driver.clone())),
     ]));
-    // The daemon's own Recorder feeds the text ring too (#384). It reads the same switches and
-    // settle value the Recorder holds, so a host that edits them reaches this sampler live.
-    let sampler = TextSampler::new(driver.clone(), readers.clone(), recorder.clone())
-        .spawn(Cancel::default());
+    // The daemon's own Recorder feeds the text ring too (#384), but only when the launch
+    // allowed page text. The sampler reads the settle value and switches live either way.
+    let sampler = remember_text.then(|| {
+        TextSampler::new(driver.clone(), readers.clone(), recorder.clone()).spawn(Cancel::default())
+    });
     DaemonService {
         recorder,
         media: ambient_rt::api::media_port(Arc::new(std::sync::Mutex::new(manager))),
@@ -409,8 +428,9 @@ struct DaemonService {
     /// take a second screenshot.
     driver: Arc<dyn OsDriver>,
     readers: Arc<ReaderRegistry>,
-    /// The stable-page sampler (#384). Dropping the service stops it.
-    _sampler: TextSamplerHandle,
+    /// The stable-page sampler (#384) when `--remember-text` allowed one. Dropping the service
+    /// stops it.
+    _sampler: Option<TextSamplerHandle>,
     /// The newest freeze policy revision applied. A freeze built on an older policy is stale and
     /// is refused before it reads anything (spec §6). The lock also keeps two freezes from
     /// interleaving their policy with each other's capture.
@@ -681,7 +701,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: probe-cli [--screenshot <out.jpg>] [--ui-tree] [--ui-tree-evidence] \
          [--attention <seconds>] [--allow <app-id>]... [--stop-recorder]\n\
-         \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]..."
+         \x20      probe-cli daemon [--port <port>] [--allow <stable-id>]... [--remember-text]"
     );
     ExitCode::from(2)
 }
@@ -808,6 +828,25 @@ mod tests {
         let config = parse(&[], &[]).unwrap();
         assert_eq!(config.port, 0);
         assert!(config.allowed.is_empty(), "default-deny: nothing captured");
+        assert!(
+            !config.remember_text,
+            "page text stays out of the ring until the operator allows it"
+        );
+    }
+
+    #[test]
+    fn daemon_page_text_is_opt_in_by_flag_or_env() {
+        assert!(parse(&["--remember-text"], &[]).unwrap().remember_text);
+        assert!(
+            parse(&[], &[("TWEAKIE_PROBE_REMEMBER_TEXT", "true")])
+                .unwrap()
+                .remember_text
+        );
+        assert!(
+            !parse(&[], &[("TWEAKIE_PROBE_REMEMBER_TEXT", "0")])
+                .unwrap()
+                .remember_text
+        );
     }
 
     #[test]
@@ -1036,7 +1075,7 @@ mod tests {
                 return;
             }
         };
-        let service = daemon_service(driver.clone(), allow.clone());
+        let service = daemon_service(driver.clone(), allow.clone(), false);
         let token = "freeze-evidence";
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();

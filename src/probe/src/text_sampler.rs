@@ -45,6 +45,9 @@ pub trait SpanSink: Send + Sync {
     fn text_span_settle_secs(&self) -> u64;
     /// The newest focus, click or scroll. A time newer than the last read means a new stillness.
     fn last_activity_at(&self) -> Option<SystemTime>;
+    /// How many times the ring was emptied without new attention. A change means the page still
+    /// in front was forgotten and has to be read again, even though no event arrived.
+    fn text_ring_clears(&self) -> u64;
     /// Returns whether the body entered the ring. The ring deduplicates target and hash, so
     /// `false` here can mean "the same page again", not a failure.
     fn record_span(&self, span: TextSpan) -> bool;
@@ -71,6 +74,10 @@ impl SpanSink for Recorder {
 
     fn last_activity_at(&self) -> Option<SystemTime> {
         Recorder::last_activity_at(self)
+    }
+
+    fn text_ring_clears(&self) -> u64 {
+        Recorder::text_ring_clears(self)
     }
 
     fn record_span(&self, span: TextSpan) -> bool {
@@ -116,9 +123,12 @@ pub enum Sampled {
 
 /// What the sampler has already handled. `handled` names the newest event whose stillness has
 /// been read or refused, so the same stillness is not read again and a quiet page is not polled.
+/// `ring_clears` is the recorder's clear counter at that time: a clear forgets the page without
+/// adding an event, so it also forgets the gate.
 #[derive(Debug, Default)]
 pub struct SampleGate {
     handled: Option<SystemTime>,
+    ring_clears: u64,
 }
 
 /// Reads still pages and feeds them to a [`SpanSink`].
@@ -143,12 +153,6 @@ impl TextSampler {
             sink,
             policy: PrivacyPolicy::default(),
         }
-    }
-
-    /// A sampler with the request's privacy policy (`include_urls`, `include_selection`, …).
-    pub fn with_policy(mut self, policy: PrivacyPolicy) -> Self {
-        self.policy = policy;
-        self
     }
 
     /// Run until `cancel` fires or the Recorder stops. The returned handle detaches on drop;
@@ -202,6 +206,13 @@ impl TextSampler {
         if !self.sink.text_ring_enabled() {
             return Sampled::Disabled;
         }
+        // A cleared ring no longer holds what the gate believed was read (conversation switch,
+        // `remember_text` off and on): the page in front has to be read again.
+        let clears = self.sink.text_ring_clears();
+        if clears != gate.ring_clears {
+            gate.ring_clears = clears;
+            gate.handled = None;
+        }
         let Some(last_event) = self.sink.last_activity_at() else {
             return Sampled::NoActivity;
         };
@@ -233,7 +244,9 @@ impl TextSampler {
             Err(_) => return Sampled::Denied,
         };
         if app.pid == Some(std::process::id()) {
-            gate.handled = Some(last_event);
+            // Do not consume this stillness. The Recorder does not record a focus event while
+            // Tweakie's own window is in front, so closing the panel and returning to the same
+            // page produces no new event; marking it handled would hide that page forever.
             return Sampled::OwnApp;
         }
         if self.driver.is_excluded(&app) {
@@ -309,10 +322,9 @@ fn truncate_chars(text: &str, chars: usize) -> String {
 fn target_of(app_id: Option<&str>, part: &ReaderPart) -> TargetKey {
     let (kind, value) = &part.locator;
     let (host, document) = match kind.as_str() {
-        "url" if !value.is_empty() => (
-            Some(common::url_host(value).unwrap_or(value).to_owned()),
-            None,
-        ),
+        // A URL without a host (`file:`, `about:`, a malformed string) is not a web site: leave
+        // both labels empty rather than putting the whole locator, query and all, into one.
+        "url" if !value.is_empty() => (common::url_host(value).map(str::to_owned), None),
         "file" | "unsaved" if !value.is_empty() => (None, Some(value.clone())),
         _ => (None, None),
     };
@@ -385,6 +397,7 @@ mod tests {
         enabled: AtomicBool,
         chars: AtomicUsize,
         settle: AtomicU64,
+        clears: AtomicU64,
         last_event: Mutex<Option<SystemTime>>,
         spans: Mutex<Vec<TextSpan>>,
     }
@@ -407,6 +420,12 @@ mod tests {
         fn event(&self, at: SystemTime) {
             *self.last_event.lock().unwrap() = Some(at);
         }
+
+        /// Model `clear_spans` / a `remember_text` switch: the ring is empty but no event came.
+        fn cleared(&self) {
+            self.spans.lock().unwrap().clear();
+            self.clears.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     impl SpanSink for FakeSink {
@@ -424,6 +443,9 @@ mod tests {
         }
         fn last_activity_at(&self) -> Option<SystemTime> {
             *self.last_event.lock().unwrap()
+        }
+        fn text_ring_clears(&self) -> u64 {
+            self.clears.load(Ordering::Relaxed)
         }
         fn record_span(&self, span: TextSpan) -> bool {
             let mut spans = self.spans.lock().unwrap();
@@ -446,6 +468,8 @@ mod tests {
         idle: Duration,
         pause: Option<PauseReason>,
         excluded: bool,
+        /// Whether the focused window belongs to this process (Tweakie's own panel).
+        own: AtomicBool,
         revision: Arc<AtomicU64>,
     }
 
@@ -464,6 +488,7 @@ mod tests {
                 idle: Duration::from_secs(600),
                 pause: None,
                 excluded: false,
+                own: AtomicBool::new(false),
                 revision: Arc::new(AtomicU64::new(1)),
             }
         }
@@ -480,7 +505,11 @@ mod tests {
             Ok(())
         }
         fn focused_app(&self) -> driver::Result<FocusedApp> {
-            Ok(self.app.clone())
+            let mut app = self.app.clone();
+            if self.own.load(Ordering::Relaxed) {
+                app.pid = Some(std::process::id());
+            }
+            Ok(app)
         }
         fn selected_text(&self, _: Option<&FocusedApp>) -> driver::Result<Option<String>> {
             Ok(None)
@@ -734,15 +763,60 @@ mod tests {
     }
 
     #[test]
-    fn tweakies_own_window_is_not_read() {
+    fn tweakies_own_window_is_not_read_and_does_not_use_up_the_stillness() {
         let sink = Arc::new(FakeSink::new());
         sink.event(t(10));
-        let mut driver = FakeDriver::default();
-        driver.app.pid = Some(std::process::id());
-        let (sampler, _driver) = sampler(driver, "abstract", sink.clone());
+        let driver = FakeDriver {
+            own: AtomicBool::new(true),
+            ..FakeDriver::default()
+        };
+        let (sampler, driver) = sampler(driver, "abstract", sink.clone());
         let mut gate = SampleGate::default();
         assert_eq!(sampler.sample_at(&mut gate, t(20)), Sampled::OwnApp);
         assert!(sink.spans().is_empty());
+
+        // The panel closes and the same page is in front again without a focus event: the
+        // stillness was not consumed, so the page is read now.
+        driver.own.store(false, Ordering::Relaxed);
+        assert_eq!(sampler.sample_at(&mut gate, t(21)), Sampled::Recorded);
+        assert_eq!(sink.spans().len(), 1);
+    }
+
+    #[test]
+    fn a_cleared_ring_allows_the_page_in_front_to_be_read_again() {
+        let sink = Arc::new(FakeSink::new());
+        sink.event(t(10));
+        let (sampler, _driver) = sampler(FakeDriver::default(), "abstract", sink.clone());
+        let mut gate = SampleGate::default();
+        assert_eq!(sampler.sample_at(&mut gate, t(16)), Sampled::Recorded);
+        assert_eq!(sampler.sample_at(&mut gate, t(20)), Sampled::Duplicate);
+
+        // A conversation switch empties the ring but leaves the event track: no new attention.
+        sink.cleared();
+        assert_eq!(sampler.sample_at(&mut gate, t(21)), Sampled::Recorded);
+    }
+
+    #[test]
+    fn a_url_without_a_host_has_no_target_label() {
+        let part = ReaderPart {
+            tool: "web_page_reader".into(),
+            locator: ("url".into(), "file:///Users/me/notes.html".into()),
+            position: Vec::new(),
+            attention: Vec::new(),
+            freshness: contracts::Freshness::Saved,
+            body: "text".into(),
+            total_chars: 4,
+            truncated: false,
+            anchor: contracts::BodyAnchor::Head,
+        };
+        assert_eq!(
+            target_of(Some(APP_ID), &part),
+            TargetKey {
+                app_id: Some(APP_ID.into()),
+                host: None,
+                document: None,
+            }
+        );
     }
 
     #[test]

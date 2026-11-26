@@ -111,6 +111,12 @@ impl Recorder {
         self.recording.last_activity_at()
     }
 
+    /// How many times the ring was emptied without new attention (conversation switch,
+    /// `remember_text` either way). The sampler re-reads the page in front when this advances.
+    pub fn text_ring_clears(&self) -> u64 {
+        self.recording.text_ring_clears()
+    }
+
     /// Applies the frame policy without a restart (spec §5.1, plan S5-3): `Legacy` keeps ADR-0003's
     /// dense and sparse frame tracks; `Text` keeps only the stable keyframes (spec §9 branch) —
     /// no dense or sparse track and no tail frames. A switch empties the frames already buffered,
@@ -2267,6 +2273,17 @@ mod tests {
         r.set_text_ring_enabled(true);
         assert!(r.record_span(span("example.com", "after", 3)));
         assert_eq!(r.recording.spans(10)[0].text, "after");
+        // The sampler must re-read the page in front after a clear with no new event.
+        let clears = r.text_ring_clears();
+        assert!(clears >= 2, "each switch is a new start");
+        r.set_text_ring_enabled(true);
+        assert_eq!(
+            r.text_ring_clears(),
+            clears,
+            "an unchanged switch is not a new start"
+        );
+        r.clear_spans();
+        assert_eq!(r.text_ring_clears(), clears + 1);
         r.stop();
     }
 

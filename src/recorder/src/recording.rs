@@ -229,6 +229,10 @@ pub(crate) struct Recording {
     /// Whether page text is remembered at all (`remember_text` in `settings.json`, default on).
     /// The Activity page flips this without a restart; off clears the ring at once.
     text_ring: AtomicBool,
+    /// How many times the ring was emptied without clearing the event track (a conversation
+    /// switch, `remember_text` off). The Probe's sampler compares it with its own copy: a read
+    /// that happened before the clear must not count as handled for the page still in front.
+    text_ring_clears: AtomicU64,
     state: Mutex<Option<Running>>,
     /// Hands each tail a token, so overlapping tails clear only their own capture entry.
     next_tail: AtomicU64,
@@ -432,6 +436,7 @@ impl Recording {
             text_span_chars: AtomicUsize::new(config.text_span_chars),
             text_span_settle_secs: AtomicU64::new(config.text_span_settle_secs),
             text_ring: AtomicBool::new(config.text_ring),
+            text_ring_clears: AtomicU64::new(0),
             config,
             state: Mutex::new(None),
             next_tail: AtomicU64::new(0),
@@ -528,12 +533,23 @@ impl Recording {
     /// Turns page-text memory on or off at once (`remember_text`). Turning it off also empties
     /// the ring: a switch that says no must not hand back what it already holds, even once.
     pub(crate) fn set_text_ring_enabled(&self, enabled: bool) {
-        self.text_ring.store(enabled, Ordering::Relaxed);
+        if self.text_ring.swap(enabled, Ordering::Relaxed) == enabled {
+            return;
+        }
         if !enabled {
             let mut b = lock(&self.buffer);
             b.spans.clear();
             b.spans_cleared_at = SystemTime::now();
         }
+        // A switch either way is a new start: the sampler must not treat the page still in
+        // front as already read from before it.
+        self.text_ring_clears.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many times the ring was emptied without a new attention event. A reader compares it
+    /// with its own copy; a change means the page it handled before must be read again.
+    pub(crate) fn text_ring_clears(&self) -> u64 {
+        self.text_ring_clears.load(Ordering::Relaxed)
     }
 
     /// Applies the frame policy without a restart (spec §5.1, plan S5-3). A switch empties the
@@ -575,6 +591,7 @@ impl Recording {
         let mut b = lock(&self.buffer);
         b.spans.clear();
         b.spans_cleared_at = SystemTime::now();
+        self.text_ring_clears.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The newest `keep` ring entries, oldest first. Tests that care about the ring itself read it
