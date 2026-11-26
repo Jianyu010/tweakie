@@ -23,7 +23,7 @@ use common::Cancel;
 use contracts::{Budget, PrivacyPolicy, ReaderPart, TargetKey, TextSpan};
 use driver::{FocusEvents, OsDriver};
 use protocols::api::{ReaderRegistry, read_reader_context};
-use recorder::api::Recorder;
+use recorder::api::{Recorder, SpanOutcome};
 
 use crate::payload::first_body;
 
@@ -48,9 +48,10 @@ pub trait SpanSink: Send + Sync {
     /// How many times the ring was emptied without new attention. A change means the page still
     /// in front was forgotten and has to be read again, even though no event arrived.
     fn text_ring_clears(&self) -> u64;
-    /// Returns whether the body entered the ring. The ring deduplicates target and hash, so
-    /// `false` here can mean "the same page again", not a failure.
-    fn record_span(&self, span: TextSpan) -> bool;
+    /// What the ring did with the body. The ring deduplicates target and hash, so `Duplicate` is
+    /// a handled stillness too; `Refused` means the ring was not accepting at that moment and the
+    /// body was dropped, so the read has to be attempted again.
+    fn record_span(&self, span: TextSpan) -> SpanOutcome;
     /// The running session's focus source, or `None` while recording is off.
     fn focus_events(&self) -> Option<FocusEvents>;
 }
@@ -80,7 +81,7 @@ impl SpanSink for Recorder {
         Recorder::text_ring_clears(self)
     }
 
-    fn record_span(&self, span: TextSpan) -> bool {
+    fn record_span(&self, span: TextSpan) -> SpanOutcome {
         Recorder::record_span(self, span)
     }
 
@@ -97,6 +98,10 @@ pub enum Sampled {
     Recorded,
     /// The body was read, but the ring already held this target and hash.
     Suppressed,
+    /// The body was read, but the Recorder refused it at that moment (a pause it saw first, a
+    /// clear or a resume at or after the read). Nothing was stored; the stillness is not
+    /// consumed, so the page is read again on the next tick.
+    Refused,
     /// No new focus/click/scroll since the last read (or the last handled stillness).
     Duplicate,
     /// The foreground window and event ring have not been quiet long enough yet.
@@ -299,12 +304,19 @@ impl TextSampler {
             total_chars: part.total_chars,
             anchor: part.anchor,
         };
-        let recorded = self.sink.record_span(span);
-        gate.handled = Some(last_event);
-        if recorded {
-            Sampled::Recorded
-        } else {
-            Sampled::Suppressed
+        match self.sink.record_span(span) {
+            SpanOutcome::Entered => {
+                gate.handled = Some(last_event);
+                Sampled::Recorded
+            }
+            SpanOutcome::Duplicate => {
+                gate.handled = Some(last_event);
+                Sampled::Suppressed
+            }
+            // The Recorder was not accepting at that moment and dropped the body. Leaving the
+            // stillness unhandled makes the next tick read the page again, instead of losing it
+            // until the user does something else.
+            SpanOutcome::Refused => Sampled::Refused,
         }
     }
 }
@@ -398,6 +410,9 @@ mod tests {
         chars: AtomicUsize,
         settle: AtomicU64,
         clears: AtomicU64,
+        /// Model the Recorder not accepting just then (a pause it saw first, a clear or a
+        /// resume at the same moment): the body is dropped and may be read again.
+        refuse: AtomicBool,
         last_event: Mutex<Option<SystemTime>>,
         spans: Mutex<Vec<TextSpan>>,
     }
@@ -447,16 +462,19 @@ mod tests {
         fn text_ring_clears(&self) -> u64 {
             self.clears.load(Ordering::Relaxed)
         }
-        fn record_span(&self, span: TextSpan) -> bool {
+        fn record_span(&self, span: TextSpan) -> SpanOutcome {
+            if self.refuse.load(Ordering::Relaxed) {
+                return SpanOutcome::Refused;
+            }
             let mut spans = self.spans.lock().unwrap();
             if spans
                 .iter()
                 .any(|kept| kept.target == span.target && kept.hash == span.hash)
             {
-                return false;
+                return SpanOutcome::Duplicate;
             }
             spans.push(span);
-            true
+            SpanOutcome::Entered
         }
         fn focus_events(&self) -> Option<FocusEvents> {
             None
@@ -779,6 +797,25 @@ mod tests {
         // stillness was not consumed, so the page is read now.
         driver.own.store(false, Ordering::Relaxed);
         assert_eq!(sampler.sample_at(&mut gate, t(21)), Sampled::Recorded);
+        assert_eq!(sink.spans().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_record_is_read_again() {
+        let sink = Arc::new(FakeSink::new());
+        sink.event(t(10));
+        let (sampler, _driver) = sampler(FakeDriver::default(), "abstract", sink.clone());
+        let mut gate = SampleGate::default();
+
+        // Returning from Tweakie's own panel: the Recorder wakes on the same focus event and is
+        // not taking bodies yet (it resumes a moment later than the read). A refusal is not a
+        // handled stillness, so the page is read again instead of being lost.
+        sink.refuse.store(true, Ordering::Relaxed);
+        assert_eq!(sampler.sample_at(&mut gate, t(16)), Sampled::Refused);
+        assert!(sink.spans().is_empty());
+
+        sink.refuse.store(false, Ordering::Relaxed);
+        assert_eq!(sampler.sample_at(&mut gate, t(17)), Sampled::Recorded);
         assert_eq!(sink.spans().len(), 1);
     }
 

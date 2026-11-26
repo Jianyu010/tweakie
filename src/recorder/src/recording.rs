@@ -413,6 +413,19 @@ fn tail_saw_unchanged(b: &Buffer, tail: Option<&TailCapture>, display: u64) -> b
     })
 }
 
+/// What [`Recording::record_span`] did with a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanOutcome {
+    /// The body entered the ring.
+    Entered,
+    /// The ring already held this target and body: the entry was refreshed, not duplicated.
+    Duplicate,
+    /// The ring was not accepting just then (a pause it saw first, a clear or a resume at or
+    /// after the read, or `remember_text` off). Nothing was stored. The caller may read again;
+    /// this is how the Probe tells a refused body apart from a handled stillness.
+    Refused,
+}
+
 /// Notes that this display was captured during a tail and its screen was unchanged, so its
 /// newest stored frame is still what is on screen.
 fn note_unchanged_screen(b: &mut Buffer, display: u64) {
@@ -466,32 +479,35 @@ impl Recording {
     /// A span read before the ring was last cleared, or before recording last resumed, is
     /// refused even though it arrives after the clear: the Probe may deliver it late, and a body
     /// from the old conversation or from behind a password field must not come back.
-    /// Returns whether a new body entered; an unchanged target refreshes its entry instead.
-    pub(crate) fn record_span(&self, span: TextSpan) -> bool {
+    pub(crate) fn record_span(&self, span: TextSpan) -> SpanOutcome {
         if !self.text_ring.load(Ordering::Relaxed) {
-            return false;
+            return SpanOutcome::Refused;
         }
         // The loop may be up to one tick behind a pause (a password field, the lock screen), and
         // a body read just before it must not land in the ring. `check_pause` clears the ring
         // when the pause begins.
         let now = SystemTime::now();
         if check_pause(&*self.driver, &self.buffer, now) {
-            return false;
+            return SpanOutcome::Refused;
         }
         let mut b = lock(&self.buffer);
         // Another writer may have changed the allowlist without going through this Recorder: the
         // ring may hold text from an app that is no longer allowed.
         sync_policy(&mut b, &*self.driver, now);
         if !b.listening() {
-            return false;
+            return SpanOutcome::Refused;
         }
         // A read stamped exactly at the clear or resume moment is dropped too: on a coarse clock
         // it may be the read the clear was meant to stop. A backward wall-clock step between the
         // read and the clear cannot be told apart by time alone; the clear still empties the ring.
         if span.at <= b.spans_cleared_at || span.at <= b.active_since {
-            return false;
+            return SpanOutcome::Refused;
         }
-        b.spans.record(span)
+        if b.spans.record(span) {
+            SpanOutcome::Entered
+        } else {
+            SpanOutcome::Duplicate
+        }
     }
 
     /// Applies `text-span-keep` / `text-span-chars` from the live rule table: a shorter cap

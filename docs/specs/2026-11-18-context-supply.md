@@ -666,7 +666,7 @@ impl Recorder {
 - 今天真值（`recording.rs:56-63`）：tick 250 ms、`frame_interval` 500 ms（2 fps）、dense 10 s、sparse 180 s、events 600 s、`max_dimension` 1280、`other_frame_interval` 2 s、`cursor_crop` `Some((800, 600))`。
 
 - **帧轨删除，不是"默认关"**。灰度期留 `frame_policy` 作回退开关（施工 S5-3 装闸、默认仍 Legacy，S5-4 翻转默认，S5-5 对照测量，S5-6 删码）；`AttentionTail.frames`（`attention.rs:41`）灰度期保留但正文路径恒空，删码时一并移除（破坏性，升协议版本，见 §6）。
-- **正文环由 probe 填**（`recorder` 是 L2，不能调 `protocols`；`recorder/Cargo.toml:10-12` 只有 common/contracts/driver）：probe 判定"稳定 ≥5 s"→ 读一次 → `record_span()`。实现是 `probe::text_sampler`（#384）：`SpanSink` 把 Recorder 的开关/上限/静默时刻与 `record_span` 收成窄接口，两个宿主（UI 进程、Probe daemon）各起一个采样线程；`Recorder` 新增 `text_span_chars` / `text_span_settle_secs` / `last_activity_at` 访问器与运行期 `set_text_span_settle`，规则保存与启动都推送。
+- **正文环由 probe 填**（`recorder` 是 L2，不能调 `protocols`；`recorder/Cargo.toml:10-12` 只有 common/contracts/driver）：probe 判定"稳定 ≥5 s"→ 读一次 → `record_span()`。实现是 `probe::text_sampler`（#384）：`SpanSink` 把 Recorder 的开关/上限/静默时刻与 `record_span` 收成窄接口，两个宿主（UI 进程、Probe daemon）各起一个采样线程；`Recorder` 新增 `text_span_chars` / `text_span_settle_secs` / `last_activity_at` 访问器与运行期 `set_text_span_settle`，规则保存与启动都推送。`record_span` 返回写入 / 重复 / 拒绝三态：环当时不收（pause、清空或恢复时刻不早于本次读取）时静默不算已处理，采样器下一 tick 重读；"稳定"以事件环内时间最大值计，不按入队顺序。
 - 隐私语义全部沿用并补全：环随 `capture_pause`、allowlist、策略 revision、**会话切换/退出**（D6 补）、进程退出清空（§2.2）。
 
 ### 5.2 sensor：拆成两个

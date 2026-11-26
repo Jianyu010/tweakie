@@ -10,9 +10,13 @@
     ring emptied without new attention (a conversation switch, `remember_text` either way) bumps
     the Recorder's clear counter and makes the page in front readable again. Tweakie's own window
     does not consume the stillness: the Recorder records no focus event for it, so the page the
-    user returns to after closing the panel must still be read. The loop waits on the Recorder's
-    focus source, so a switch wakes it at once; the one-second fallback only re-reads local
-    switches and the settle clock, never page content.
+    user returns to after closing the panel must still be read, and a Recorder that woke on the
+    same return event and was not accepting yet refuses the body (`SpanOutcome::Refused`) without
+    consuming the stillness, so the next tick reads the page again instead of losing it. The
+    settle clock is the event ring's newest moment by time, not the last event pushed: a click
+    reported late (its element lookup finishes after the fact) carries an earlier time. The loop
+    waits on the Recorder's focus source, so a switch wakes it at once; the one-second fallback
+    only re-reads local switches and the settle clock, never page content.
   - **What it reads.** The same seam a capture uses: `read_reader_context` (allowlist, pause,
     identity, revision) then `ReaderRegistry::capture(..., allow_high_cost = false,
     chars = Some(text-span-chars))`. The body is truncated to the live character cap and stored as
@@ -29,7 +33,8 @@
   - **Tests.** Unit tests cover one read per stillness, no re-read without new attention, dedupe
     of an unchanged page, a changed body as a new span, pause / denied / own window / stale
     revision / `remember_text = false` refusing, live settle and character caps, a cleared ring
-    allowing a re-read, own-window non-consumption, unhosted URL targets, and file targets.
+    allowing a re-read, own-window non-consumption, a refused record being read again, out-of-order
+    event times in the settle clock, unhosted URL targets, and file targets.
     `usecases/recent-activity` gains `page-text`: read a grocery list, switch away, and ask what
     it said. The daemon has no `settings.json` of its own, so page text there is opt-in at launch
     with `--remember-text` (or `TWEAKIE_PROBE_REMEMBER_TEXT`), off by default like its capture
