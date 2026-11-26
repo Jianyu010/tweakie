@@ -681,8 +681,8 @@ pub struct SettingsState {
     /// `unasked`, `granted` or `declined`: the first-run prompt's answer, as the gate holds it.
     proactive_consent: &'static str,
     usage_rules: UsageRuleView,
-    /// The never-captured list. It saves through `save_privacy_rules`, never through another
-    /// card's save, so a card that does not show it can not overwrite it.
+    /// The never-captured list. Only the card that shows it writes it (`save_advanced_card`
+    /// today, `save_privacy_rules` once Access owns it), so no other card can overwrite it.
     privacy: PrivacyView,
     /// Set when `rules.toml` exists but was ignored, so the Visual list and tighter values are
     /// not in effect; Settings shows this instead of letting the fallback stay silent.
@@ -1005,51 +1005,52 @@ impl ProactiveView {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AskContentInput {
-    dialogue_body_chars: usize,
-    text_floor: usize,
-    image_consent: ImageConsent,
+    dialogue_body_chars: Option<usize>,
+    text_floor: Option<usize>,
+    image_consent: Option<ImageConsent>,
 }
 
-/// The Recorder's text ring. `text_span_settle_secs` is optional: the Activity card that owns
-/// the ring does not show it, and an omitted value must survive the save rather than become 0.
+/// The Recorder's text ring. The card that owns the ring does not show the settle interval, and
+/// an omitted value must survive the save rather than become 0.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecorderMemoryInput {
-    text_span_chars: usize,
-    text_span_keep: usize,
+    text_span_chars: Option<usize>,
+    text_span_keep: Option<usize>,
     text_span_settle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RhythmInput {
-    look_every_secs: u64,
-    dwell_first_mins: u64,
-    dwell_second_mins: u64,
-    idle_return_mins: u64,
+    look_every_secs: Option<u64>,
+    dwell_first_mins: Option<u64>,
+    dwell_second_mins: Option<u64>,
+    idle_return_mins: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PayloadInput {
-    body_chars: usize,
-    digest_span_chars: usize,
-    digest_spans_per_call: usize,
-    history_looks: usize,
+    body_chars: Option<usize>,
+    digest_span_chars: Option<usize>,
+    digest_spans_per_call: Option<usize>,
+    history_looks: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LimitsInput {
-    max_calls_per_hour: usize,
-    max_bubbles_per_day: usize,
-    dedup_topic_mins: u64,
-    max_tokens_per_hour: usize,
+    max_calls_per_hour: Option<usize>,
+    max_bubbles_per_day: Option<usize>,
+    dedup_topic_mins: Option<u64>,
+    max_tokens_per_hour: Option<usize>,
 }
 
-/// A partial `[proactive]` edit: the page sends only the groups its card owns. Omitted groups
-/// keep their saved values, so a card that does not show a field can never overwrite it. The gate
-/// switch is not part of any patch; `checked_rules` restores it from the gate.
+/// A partial `[proactive]` edit: the page sends only the groups its card owns, and inside a
+/// group only the fields that page shows. Every omitted value keeps its saved one, so a field a
+/// card does not display can never be overwritten by that card. The gate switch is not part of
+/// any patch; `checked_rules` restores it from the gate.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProactivePatch {
@@ -1063,34 +1064,68 @@ pub struct ProactivePatch {
 impl ProactivePatch {
     fn apply(self, proactive: &mut rules::ProactiveRules) {
         if let Some(ask) = self.ask {
-            proactive.dialogue_body_chars = ask.dialogue_body_chars;
-            proactive.text_floor = ask.text_floor;
-            proactive.image_consent = ask.image_consent;
+            if let Some(value) = ask.dialogue_body_chars {
+                proactive.dialogue_body_chars = value;
+            }
+            if let Some(value) = ask.text_floor {
+                proactive.text_floor = value;
+            }
+            if let Some(value) = ask.image_consent {
+                proactive.image_consent = value;
+            }
         }
         if let Some(memory) = self.memory {
-            proactive.text_span_chars = memory.text_span_chars;
-            proactive.text_span_keep = memory.text_span_keep;
-            if let Some(settle) = memory.text_span_settle_secs {
-                proactive.text_span_settle_secs = settle;
+            if let Some(value) = memory.text_span_chars {
+                proactive.text_span_chars = value;
+            }
+            if let Some(value) = memory.text_span_keep {
+                proactive.text_span_keep = value;
+            }
+            if let Some(value) = memory.text_span_settle_secs {
+                proactive.text_span_settle_secs = value;
             }
         }
         if let Some(rhythm) = self.rhythm {
-            proactive.look_every_secs = rhythm.look_every_secs;
-            proactive.dwell_first_mins = rhythm.dwell_first_mins;
-            proactive.dwell_second_mins = rhythm.dwell_second_mins;
-            proactive.idle_return_mins = rhythm.idle_return_mins;
+            if let Some(value) = rhythm.look_every_secs {
+                proactive.look_every_secs = value;
+            }
+            if let Some(value) = rhythm.dwell_first_mins {
+                proactive.dwell_first_mins = value;
+            }
+            if let Some(value) = rhythm.dwell_second_mins {
+                proactive.dwell_second_mins = value;
+            }
+            if let Some(value) = rhythm.idle_return_mins {
+                proactive.idle_return_mins = value;
+            }
         }
         if let Some(payload) = self.payload {
-            proactive.body_chars = payload.body_chars;
-            proactive.digest_span_chars = payload.digest_span_chars;
-            proactive.digest_spans_per_call = payload.digest_spans_per_call;
-            proactive.history_looks = payload.history_looks;
+            if let Some(value) = payload.body_chars {
+                proactive.body_chars = value;
+            }
+            if let Some(value) = payload.digest_span_chars {
+                proactive.digest_span_chars = value;
+            }
+            if let Some(value) = payload.digest_spans_per_call {
+                proactive.digest_spans_per_call = value;
+            }
+            if let Some(value) = payload.history_looks {
+                proactive.history_looks = value;
+            }
         }
         if let Some(limits) = self.limits {
-            proactive.max_calls_per_hour = limits.max_calls_per_hour;
-            proactive.max_bubbles_per_day = limits.max_bubbles_per_day;
-            proactive.dedup_topic_mins = limits.dedup_topic_mins;
-            proactive.max_tokens_per_hour = limits.max_tokens_per_hour;
+            if let Some(value) = limits.max_calls_per_hour {
+                proactive.max_calls_per_hour = value;
+            }
+            if let Some(value) = limits.max_bubbles_per_day {
+                proactive.max_bubbles_per_day = value;
+            }
+            if let Some(value) = limits.dedup_topic_mins {
+                proactive.dedup_topic_mins = value;
+            }
+            if let Some(value) = limits.max_tokens_per_hour {
+                proactive.max_tokens_per_hour = value;
+            }
         }
     }
 }
@@ -1143,8 +1178,8 @@ impl UsageInput {
     }
 }
 
-/// The never-captured app list. One source: `[privacy] denied-apps` in `rules.toml`, read here for
-/// every card that needs it and written only by `save_privacy_rules`.
+/// The never-captured app list. One source: `[privacy] denied-apps` in `rules.toml`, read here
+/// for every card that needs it and written only by the card that shows it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyView {
@@ -1903,10 +1938,33 @@ fn advanced_state_of(
     }
 }
 
-#[tauri::command]
-pub fn advanced_state(state: State<'_, App>) -> AdvancedState {
+/// The Advanced page's view while the card still shows the never-captured list beside its own
+/// groups. The list keeps its own field at the top level, so a card save can write both in one
+/// atomic edit without the list becoming an Advanced rule group.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvancedPageState {
+    #[serde(flatten)]
+    advanced: AdvancedState,
+    denied_apps: Vec<String>,
+}
+
+fn advanced_state_now(state: &App) -> AdvancedState {
     let rule_set = lock(&state.rules).clone();
-    advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(&state))
+    advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(state))
+}
+
+fn advanced_page_state(state: &App) -> AdvancedPageState {
+    let denied_apps = lock(&state.rules).privacy.denied_apps.clone();
+    AdvancedPageState {
+        advanced: advanced_state_now(state),
+        denied_apps,
+    }
+}
+
+#[tauri::command]
+pub fn advanced_state(state: State<'_, App>) -> AdvancedPageState {
+    advanced_page_state(&state)
 }
 
 /// One list from a textarea: trim each line, drop blanks, keep order. Range and duplicate checks
@@ -1980,11 +2038,39 @@ pub fn save_advanced_patch(
         return Err(RuleSaveError::violations(violations));
     }
     checked_rules(&app, &state, |set| patch.apply(set))?;
-    Ok(advanced_state(state))
+    Ok(advanced_state_now(&state))
 }
 
-/// The never-captured list's own save. Kept apart from Advanced and Proactive so a card that
-/// shows the list can save it without sending any other card's fields.
+/// What the Advanced card sends while it still displays the never-captured list: its own groups
+/// and the list, written in one `checked_rules` edit. Two commands would let the first write
+/// stand when the second is refused, so the card could report a failed save that partly happened.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdvancedCardInput {
+    patch: AdvancedPatch,
+    denied_apps: Vec<String>,
+}
+
+#[tauri::command]
+pub fn save_advanced_card(
+    app: AppHandle,
+    state: State<'_, App>,
+    input: AdvancedCardInput,
+) -> Result<AdvancedPageState, RuleSaveError> {
+    let violations = input.patch.violations();
+    if !violations.is_empty() {
+        return Err(RuleSaveError::violations(violations));
+    }
+    let denied_apps = clean_list(input.denied_apps);
+    checked_rules(&app, &state, |set| {
+        input.patch.apply(set);
+        set.privacy.denied_apps = denied_apps;
+    })?;
+    Ok(advanced_page_state(&state))
+}
+
+/// The never-captured list's own save, for the Access card that will own it. Kept apart from
+/// Advanced and Proactive so no other card can write the list.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PrivacyInput {
@@ -1999,12 +2085,7 @@ pub fn save_privacy_rules(
 ) -> Result<PrivacyView, RuleSaveError> {
     let denied_apps = clean_list(input.denied_apps);
     checked_rules(&app, &state, |set| set.privacy.denied_apps = denied_apps)?;
-    Ok(privacy_state(state))
-}
-
-#[tauri::command]
-pub fn privacy_state(state: State<'_, App>) -> PrivacyView {
-    PrivacyView::of(&lock(&state.rules))
+    Ok(PrivacyView::of(&lock(&state.rules)))
 }
 
 /// Opens `rules.toml` in the OS's default editor. A missing file is written from the current
@@ -2661,13 +2742,32 @@ mod tests {
     fn a_memory_patch_may_omit_the_settle_seconds() {
         let mut set = rules::RuleSet::default();
         set.proactive.text_span_settle_secs = 7;
-        patch_json(r#"{"memory":{"textSpanChars":1200,"textSpanKeep":40}}"#)
-            .apply(&mut set.proactive);
+        set.proactive.text_span_keep = 4;
+        patch_json(r#"{"memory":{"textSpanChars":1200}}"#).apply(&mut set.proactive);
         assert_eq!(set.proactive.text_span_chars, 1200);
-        assert_eq!(set.proactive.text_span_keep, 40);
+        assert_eq!(
+            set.proactive.text_span_keep, 4,
+            "a field the page does not carry is preserved, not re-sent as a default"
+        );
         assert_eq!(
             set.proactive.text_span_settle_secs, 7,
             "an unshown value is preserved, not zeroed"
+        );
+    }
+
+    #[test]
+    fn a_partial_group_applies_only_the_fields_it_carries() {
+        let mut set = rules::RuleSet::default();
+        set.proactive.dialogue_body_chars = 2000;
+        patch_json(r#"{"ask":{"textFloor":40}}"#).apply(&mut set.proactive);
+        assert_eq!(set.proactive.text_floor, 40);
+        assert_eq!(
+            set.proactive.dialogue_body_chars, 2000,
+            "an absent field keeps its saved value"
+        );
+        assert_eq!(
+            set.proactive.image_consent,
+            rules::ProactiveRules::default().image_consent
         );
     }
 
@@ -2815,6 +2915,21 @@ mod tests {
         let mut violations = Vec::new();
         range_violations(&PERSONA_SPECS, &[11], &mut violations);
         assert_eq!(violations[0].key, "persona.bubble-comments-per-session");
+    }
+
+    #[test]
+    fn the_advanced_page_carries_the_list_beside_its_groups() {
+        let set = rules::RuleSet::default();
+        let page = AdvancedPageState {
+            advanced: advanced_state_of(&set, std::path::Path::new("rules.toml"), false),
+            denied_apps: vec!["com.bank.app".into()],
+        };
+        let json = serde_json::to_value(page).unwrap();
+        assert_eq!(json["deniedApps"], serde_json::json!(["com.bank.app"]));
+        assert!(
+            json["budgets"][0]["value"].is_number(),
+            "the rule groups stay at the top level"
+        );
     }
 
     #[test]

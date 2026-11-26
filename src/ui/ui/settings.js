@@ -653,9 +653,9 @@ function fillProactive(p) {
 }
 
 /**
- * The Activity page's second entry for the settle value and its read-only retention line. Both
- * numbers come from Rust: the settle value is the `[proactive]` one the Proactive page edits, and
- * the retention window is derived from `look-every-secs`, so the page copies no formula.
+ * The Activity page's settle entry and its read-only retention line. Both numbers come from
+ * Rust: the settle interval is the `[proactive]` value this page owns, and the retention window
+ * is derived from `look-every-secs`, so the page copies no formula.
  * @param {SettingsState} s
  */
 function renderActivityMemory(s) {
@@ -717,14 +717,15 @@ function renderProactiveCost(preview, violations = []) {
 }
 
 /**
- * The groups a Proactive card can save, by the `data-field` names it shows. A group is sent only
- * when its page shows every field in it: a value that a later change moves to another card is
- * omitted here instead of being saved by a page that no longer owns it. The switch is immediate
- * and never part of a draft or a patch.
+ * The groups a Proactive card can save, by the `data-field` names it shows. The builder sends
+ * only the fields that the page actually shows, so a value moved to another card drops out of
+ * this card's patch instead of being saved by a page that no longer owns it; the fields a group
+ * still shows keep saving and still make the form dirty. The switch is immediate and never part
+ * of a draft or a patch.
  */
 const PROACTIVE_GROUPS = {
   ask: ["dialogueBodyChars", "textFloor", "imageConsent"],
-  memory: ["textSpanChars", "textSpanKeep", "textSpanSettleSecs"],
+  memory: ["textSpanChars", "textSpanKeep"],
   rhythm: ["lookEverySecs", "dwellFirstMins", "dwellSecondMins", "idleReturnMins"],
   payload: ["bodyChars", "digestSpanChars", "digestSpansPerCall", "historyLooks"],
   limits: ["maxCallsPerHour", "maxBubblesPerDay", "dedupTopicMins", "maxTokensPerHour"],
@@ -739,11 +740,11 @@ function proactiveInputFromForm() {
     const values = {};
     for (const name of names) {
       const element = document.querySelector(`#page-proactive [data-field="${name}"]`);
-      if (!element) break;
+      if (!element) continue;
       const field = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
       values[name] = field instanceof HTMLSelectElement ? field.value : Number(field.value) || 0;
     }
-    if (Object.keys(values).length === names.length) patch[group] = values;
+    if (Object.keys(values).length > 0) patch[group] = values;
   }
   return patch;
 }
@@ -1236,15 +1237,13 @@ async function loadAdvanced(force = false) {
   if (!advancedForm) return;
   if (advancedForm.isDirty() && !force) return;
   try {
-    // The page shows the never-captured list beside the Advanced groups, but the list is saved
-    // by its own command. Read both so the form's draft tracks the whole card.
-    const [state, privacy] = await Promise.all([
-      /** @type {Promise<AdvancedState>} */ (invoke("advanced_state")),
-      /** @type {Promise<PrivacyView>} */ (invoke("privacy_state")),
-    ]);
+    // The page shows the never-captured list beside the Advanced groups, and the state carries
+    // both, so the form's draft tracks everything the card can save.
+    /** @type {AdvancedPageState} */
+    const state = await invoke("advanced_state");
     // Edits started while the read was in flight: keep them.
     if (advancedForm.isDirty() && !force) return;
-    advancedForm.refresh({ ...state, deniedApps: privacy.deniedApps }, force);
+    advancedForm.refresh(state, force);
   } catch (e) {
     showStatus(
       "adv-rules-status",
@@ -1391,8 +1390,6 @@ apiForm = UI.form({
 proactiveForm = UI.form({
   name: "proactive",
   root: $("page-proactive"),
-  // The settle seconds also appear on Activity; a refusal or a success must mark or clear both.
-  violationRoots: [$("page-proactive"), $("page-activity")],
   read: proactiveInputFromForm,
   save: (patch) => invoke("save_proactive_patch", { patch }),
   apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
@@ -1426,17 +1423,12 @@ advancedForm = UI.form({
   name: "advanced",
   root: $("page-advanced"),
   read: advancedInputFromForm,
-  save: async (value) => {
+  save: (value) => {
     if (!advancedView) throw new Error(t("settings.advanced.not-loaded", "Advanced values are not loaded yet."));
-    // The denied list belongs to `[privacy]`, not to any Advanced group: it is saved through its
-    // own command so a refusal names the list and no other card can overwrite it. Saving it
-    // first means a rejection leaves every other group untouched too.
+    // The denied list is not an Advanced group, but this card shows it: both go in one command
+    // and one checked_rules edit, so a rejected list cannot leave the other groups half saved.
     const { deniedApps, ...patch } = value;
-    /** @type {PrivacyView} */
-    const privacy = await invoke("save_privacy_rules", { input: { deniedApps } });
-    /** @type {AdvancedState} */
-    const state = await invoke("save_advanced_patch", { patch });
-    return { ...state, deniedApps: privacy.deniedApps };
+    return invoke("save_advanced_card", { input: { patch, deniedApps } });
   },
   apply: renderAdvanced,
   beforeSave: () => (advancedView ? advancedProblems() : []),
@@ -1500,32 +1492,18 @@ hotkeyControl = UI.instant({
   saved: () => "",
 });
 
-/** The `[proactive]` key the Activity and Proactive entries both show. */
-const SETTLE_RULE_KEY = "proactive.text-span-settle-secs";
-
-// The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
-// a refusal marks the field on either page, because both carry the same `data-rule-key`. Both
-// entries are marked and cleared together, the page the user is on gets the focus, and only
-// this key is touched — other fields on either page keep their own refusals.
+// The settle interval has one owner and one save path: this Activity entry. The Proactive page
+// no longer shows a second entry, so no other form has to adopt or mirror the value.
 activitySettleControl = UI.instant({
   control: activitySettle,
   run: (seconds) => invoke("set_text_span_settle", { seconds: Number(seconds) || 0 }),
   after: (/** @type {ProactiveState} */ state) => {
     activitySettle.value = String(state.view.textSpanSettleSecs);
     applyProactiveState(state);
-    // A dirty Proactive form is deliberately not refreshed (its other drafts must survive), but
-    // the settle value is shared: its entry and the form's baseline take the saved value, or the
-    // next Proactive save would write the old one back.
-    $("p-span-settle").value = String(state.view.textSpanSettleSecs);
-    proactiveForm?.adopt({
-      memory: { textSpanSettleSecs: state.view.textSpanSettleSecs },
-    });
-    proactiveForm?.refresh(state.view);
   },
   status: $("activity-settle-note"),
   saved: () => "",
-  root: [$("page-activity"), $("page-proactive")],
-  keys: [SETTLE_RULE_KEY],
+  root: $("page-activity"),
   // A refused number stays as typed, so the message describes what is still on screen.
   revertOnError: false,
 });
