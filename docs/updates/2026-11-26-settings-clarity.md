@@ -22,6 +22,8 @@
     each own a form and a Save. A save sends only its group and applies the returned state to its
     own card, so one card's save cannot replace another card's draft; a reload refreshes every
     clean card and leaves only the dirty one alone. Field marks still use the whole page as their
-    root, so a whole-set refusal names and focuses the field on whichever card owns it.
+    root, so a whole-set refusal names and focuses the field on whichever card owns it. Each save
+    bar is a polite live region, and its confirmation says the values wait for the look loop while
+    that loop is not running.
   - No `rules.toml` key changes and no new save path. Tests: the settings snapshot asserts
-    `looksActive: false`. The i18n catalog is 516 keys; no usecase (Settings is not covered).
+    `looksActive: false`. The i18n catalog is 518 keys; no usecase (Settings is not covered).

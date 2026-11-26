@@ -340,6 +340,7 @@ async function refresh() {
   renderActivityRetention(s);
   applyConsent(s.proactiveConsent);
   renderProactiveStatus(s.proactive.enabled, s.looksActive);
+  looksActive = s.looksActive;
   recordSupported = s.recordSupported;
   renderRecordReminder();
   proactiveRecordControl?.refresh(s.recordActivity);
@@ -636,6 +637,8 @@ function renderProactiveStatus(enabled, active) {
 
 /** Platforms that report no recorder never see the reminder. */
 let recordSupported = true;
+/** Last known "the look loop is running" flag; save confirmations read it outside Proactive. */
+let looksActive = false;
 
 /**
  * Looks have nothing to read while recording is off, but only once looks themselves are on and
@@ -694,6 +697,7 @@ function applyProactiveState(state) {
   /** @type {HTMLInputElement} */ ($("p-enabled")).checked = state.view.enabled;
   if (state.consent !== "unasked") consentPromptWanted = false;
   applyConsent(state.consent);
+  looksActive = state.looksActive;
   renderProactiveStatus(state.view.enabled, state.looksActive);
   renderRecordReminder();
 }
@@ -1484,13 +1488,23 @@ proactiveForm = UI.form({
       fillProactive(value);
     }
   },
-  saved: (state) =>
-    state?.looksActive === true
+  saved: (state) => {
+    const active = state?.looksActive ?? looksActive;
+    const enabled =
+      state?.view?.enabled ?? /** @type {HTMLInputElement} */ ($("p-enabled")).checked;
+    if (!active) {
+      return t(
+        "settings.proactive.saved-not-running",
+        "Proactive settings saved. The look loop is not running in this build, so they take effect when it ships.",
+      );
+    }
+    return enabled
       ? t("settings.proactive.saved", "Proactive settings saved and in effect.")
       : t(
-          "settings.proactive.saved-not-running",
-          "Proactive settings saved. The look loop is not running in this build, so they take effect when it ships.",
-        ),
+          "settings.proactive.saved-while-off",
+          "Proactive settings saved. Proactive looks are off, so they wait until you turn them on.",
+        );
+  },
 });
 
 usageForm = UI.form({
@@ -1533,7 +1547,14 @@ function advancedCardForm(options) {
     },
     beforeSave: options.beforeSave,
     violationRoots: [$("page-advanced")],
-    saved: () => t("settings.advanced.saved", "Advanced settings saved and in effect."),
+    // Every Advanced group feeds the look loop or its sessions, which this build does not run.
+    saved: () =>
+      looksActive
+        ? t("settings.advanced.saved", "Advanced settings saved and in effect.")
+        : t(
+            "settings.advanced.saved-not-running",
+            "Advanced settings saved. They apply when the look loop runs, which this build does not do yet.",
+          ),
   });
   advancedForms.push(form);
 }
