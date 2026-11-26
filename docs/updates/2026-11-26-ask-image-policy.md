@@ -5,8 +5,9 @@
   sends only when the body is absent, empty, below `text-floor`, or the app is Visual, and
   `always` sends whenever the model accepts images; `supports_images=false` still wins. When the
   pre-read already has a body, the hunt decides before assembly, so a screen the fallback would
-  strip does not evict text first. The panel payload mirrors the decision (including the model's
-  image capability) and usage counts what was actually sent. `dialogue-body-chars`
+  strip does not evict text first. The final guard keeps only the newest image when one is
+  allowed, the panel payload mirrors the decision (including the model's image capability) and can
+  restore the look's image if a later submit sends it, and usage counts what was actually sent. `dialogue-body-chars`
   now reaches the reader, replacing the hardcoded 1500. `never` means "never send", not "never
   capture": the pre-UI in-memory snapshot remains until capture gating has its own Probe/protocol
   flag. Refs #385, #383, #331.

@@ -187,6 +187,26 @@ pub fn limit_ask_images(bundle: &mut ContextBundle, send_image: bool) {
         bundle
             .evidence
             .retain(|item| !matches!(item.content, EvidenceContent::Image(_)));
+        return;
+    }
+    // The final guard also enforces the cap when an image is allowed: only the newest image
+    // survives, which is the screen the user is on now. The caller normally removed the earlier
+    // frames already; this keeps a second producer from raising cost or exposure.
+    let keep = bundle
+        .evidence
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| matches!(item.content, EvidenceContent::Image(_)))
+        .max_by_key(|(index, item)| (item.provenance.at, *index))
+        .map(|(index, _)| index);
+    if let Some(keep) = keep {
+        let mut kept = Vec::with_capacity(bundle.evidence.len());
+        for (index, item) in std::mem::take(&mut bundle.evidence).into_iter().enumerate() {
+            if index == keep || !matches!(item.content, EvidenceContent::Image(_)) {
+                kept.push(item);
+            }
+        }
+        bundle.evidence = kept;
     }
 }
 
@@ -475,6 +495,30 @@ mod tests {
                 .all(|item| { !matches!(item.content, EvidenceContent::Image(_)) })
         );
         assert!(bundle.return_tail.expect("tail kept").frames.is_empty());
+    }
+
+    #[test]
+    fn an_image_ask_keeps_only_the_newest_screen() {
+        let mut older = image_evidence();
+        older.handle = EvidenceHandle("h-older".into());
+        older.provenance.at = at(5);
+        let mut newer = image_evidence();
+        newer.handle = EvidenceHandle("h-newer".into());
+        newer.provenance.at = at(20);
+        let mut bundle = ContextBundle {
+            evidence: vec![older, text_evidence("body"), newer],
+            return_tail: None,
+        };
+        limit_ask_images(&mut bundle, true);
+        let images: Vec<_> = bundle
+            .evidence
+            .iter()
+            .filter_map(|item| match &item.content {
+                EvidenceContent::Image(_) => Some(item.handle.0.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, ["h-newer"], "the cap keeps the current screen only");
     }
 
     #[test]

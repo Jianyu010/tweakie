@@ -345,14 +345,26 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 visual_app,
             );
         probe::api::limit_ask_images(&mut request.bundle, send_images);
-        if !send_images {
-            // A newer ask may own the session by now: clear only this run's mirror, or the
+        {
+            // A newer ask may own the session by now: change only this run's mirror, or the
             // superseded task would hide the next ask's image while its request still sends it.
             let mut session = lock(&state.session);
-            if session.run_id() == run
-                && let Some(payload) = session.payload_mut()
-            {
-                payload.image = None;
+            if session.run_id() == run {
+                if !send_images {
+                    if let Some(payload) = session.payload_mut() {
+                        payload.image = None;
+                    }
+                } else if let Some(mut image) = session.look_image().cloned()
+                    && let Some(payload) = session.payload_mut()
+                {
+                    // The look-time decision may have cleared the mirror before a settings or
+                    // provider change made this request send the screen. Restore the same
+                    // `MediaRef` so the panel agrees with the request and the usage count.
+                    image.reason =
+                        probe::api::dialogue_image_reason(reader_body, text_floor, visual_app);
+                    image.consent = image_consent;
+                    payload.image = Some(image);
+                }
             }
         }
         // The usage record names the provider and counts what was sent, never the text itself.
