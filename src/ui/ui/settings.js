@@ -869,6 +869,10 @@ const USAGE_FIELD_IDS = {
 /** @param {RuleViolation[]} violations */
 function renderViolations(violations) {
   clearViolations();
+  // A refused proactive value must not hide inside the closed Fine-tuning fold.
+  if (violations.some((v) => v.key.startsWith("proactive."))) {
+    /** @type {HTMLDetailsElement} */ ($("p-fine-tune")).open = true;
+  }
   for (const v of violations) {
     for (const id of fieldsForViolation(v.key)) {
       const input = document.getElementById(id);

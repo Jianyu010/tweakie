@@ -9,8 +9,9 @@
   - **Fine-tuning is folded away.** The seventeen numbers remain, in four groups with plain
     labels ("Seconds between looks", "Pages kept in memory", "Pause the same topic for") and one
     line per group saying what it changes. Save sits on the visible card, so changing a preset
-    never requires opening the fold. The bubble-ignore note moves from the switch to Limits,
-    worded as what it does: ignoring a bubble lengthens the pause, up to 8×.
+    never requires opening the fold. A refused value opens the fold, so its field error is
+    visible rather than hidden. The bubble-ignore note moves from the switch to Limits, worded
+    as what it does: ignoring a bubble lengthens the pause, up to 8×.
   - **Proactive without recent activity says so.** With proactive looks on and recent activity
     off, the card shows one inline note and a "Turn on recent activity" button that calls the
     existing `set_record_activity` command. The note is a reminder plus a one-click fix, not a
