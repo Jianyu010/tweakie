@@ -135,6 +135,20 @@
     details.adv-group > summary::before { content: "▸"; flex: none; width: 10px; font-size: 11px; color: var(--muted); }
     details.adv-group[open] > summary::before { content: "▾"; }
     details.adv-group > div { border-top: 1px solid var(--row-line); }
+    /* Proactive: presets up front, the numbers folded away until someone asks for them. */
+    details.fine-tune > summary { cursor: pointer; }
+    details.fine-tune > summary::before { content: "▸"; flex: none; width: 10px; font-size: 11px; color: var(--muted); }
+    details.fine-tune[open] > summary::before { content: "▾"; }
+    .fine-tune-body { border-top: 1px solid var(--row-line); }
+    .fine-tune-body > .card-note { border-bottom: 1px solid var(--row-line); }
+    .fine-group { padding: 9px 14px 0; }
+    .fine-group + .fine-group { border-top: 1px solid var(--row-line); }
+    .fine-group h3 { margin: 0; font-size: 12.5px; font-weight: 600; }
+    .fine-group > .card-note { padding: 2px 0 4px; }
+    .fine-group .field { padding: 8px 0; }
+    .fine-group .field:last-child { padding-bottom: 10px; }
+    #p-activity-hint { align-items: center; justify-content: space-between; flex-wrap: wrap; row-gap: 8px; margin: 10px 14px; }
+    #p-activity-hint button { flex: none; }
     textarea { font: inherit; min-height: 68px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--card-line); background: var(--field-bg); color: var(--fg); resize: vertical; }
     textarea:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--nav-active); }
 
@@ -646,23 +660,23 @@
           </div>
         </section>
 
-        <section class="card">
-          <div class="card-head"><h2 data-i18n="settings.proactive.h2.rhythm-and-size">Rhythm and size</h2></div>
-          <div class="field">
-            <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds-60-3600">Look every (seconds, 60–3600)</label>
-            <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60"></div>
+        <section class="card" id="p-glance">
+          <div class="card-head">
+            <h2 data-i18n="settings.proactive.h2.how-it-behaves">How it behaves</h2>
+            <span class="spacer"></span>
+            <button id="proactive-save" class="btn primary" type="button" data-i18n="settings.proactive.proactive-save.save">Save</button>
           </div>
           <div class="field">
-            <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-per-look-200">Screen text per look (200–2000 characters)</label>
-            <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50"></div>
-          </div>
-          <div class="field">
-            <label for="p-dialogue-body" data-i18n="settings.proactive.p-dialogue-body.screen-text-per-question-400">Screen text per question (400–4000 characters)</label>
-            <div class="field-input"><input id="p-dialogue-body" type="number" min="400" max="4000" step="100"></div>
-          </div>
-          <div class="field">
-            <label for="p-text-floor" data-i18n="settings.proactive.p-text-floor.send-an-image-below-this">Send an image below this many characters (0–600)</label>
-            <div class="field-input"><input id="p-text-floor" type="number" min="0" max="600" step="50"></div>
+            <label for="p-preset" data-i18n="settings.proactive.p-preset.pace">Pace</label>
+            <div class="field-input">
+              <select id="p-preset" aria-label="Pace" data-i18n-aria-label="settings.proactive.p-preset.aria_label">
+                <option value="quiet" data-i18n="settings.proactive.p-preset.quiet">Quiet — a look every 30 minutes</option>
+                <option value="balanced" data-i18n="settings.proactive.p-preset.balanced">Balanced — a look every 10 minutes</option>
+                <option value="frequent" data-i18n="settings.proactive.p-preset.frequent">Frequent — a look every 5 minutes</option>
+                <option value="custom" data-i18n="settings.proactive.p-preset.custom">Custom — set below</option>
+              </select>
+            </div>
+            <div class="field-note" data-i18n="settings.proactive.p-preset.a-preset-fills-in-the">A preset fills in the look interval, hourly and daily limits, and early-look timing. Editing any number under Fine-tuning switches this to Custom.</div>
           </div>
           <div class="row">
             <span class="row-text">
@@ -676,76 +690,108 @@
             </select>
           </div>
           <div class="card-note" id="proactive-cost"></div>
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2 data-i18n="settings.proactive.h2.early-looks">Early looks</h2></div>
-          <div class="field">
-            <label for="p-dwell-first" data-i18n="settings.proactive.p-dwell-first.a-first-early-look-after">A first early look after staying on one window for (minutes, 5–120)</label>
-            <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5"></div>
-          </div>
-          <div class="field">
-            <label for="p-dwell-second" data-i18n="settings.proactive.p-dwell-second.a-second-early-look-after">A second early look after (minutes, 5–120; must exceed the first)</label>
-            <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5"></div>
-          </div>
-          <div class="field">
-            <label for="p-idle-return" data-i18n="settings.proactive.p-idle-return.look-when-you-come-back">Look when you come back after (quiet minutes, 5–120)</label>
-            <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5"></div>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head"><h2 data-i18n="settings.proactive.h2.what-it-sends">What it sends</h2></div>
-          <div class="field">
-            <label for="p-span-chars" data-i18n="settings.proactive.p-span-chars.characters-per-text-ring-span">Characters per text-ring span (200–800)</label>
-            <div class="field-input"><input id="p-span-chars" type="number" min="200" max="800" step="50"></div>
-          </div>
-          <div class="field">
-            <label for="p-span-keep" data-i18n="settings.proactive.p-span-keep.spans-kept-3-12">Spans kept (3–12)</label>
-            <div class="field-input"><input id="p-span-keep" type="number" min="3" max="12"></div>
-          </div>
-          <div class="field">
-            <label for="p-span-settle" data-i18n="settings.proactive.p-span-settle.a-window-must-settle-this">A window must settle this long before it is read (2–30 s)</label>
-            <div class="field-input"><input id="p-span-settle" type="number" min="2" max="30"></div>
-          </div>
-          <div class="field">
-            <label for="p-digest-chars" data-i18n="settings.proactive.p-digest-chars.characters-per-digest-span-100">Characters per digest span (100–500)</label>
-            <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50"></div>
-          </div>
-          <div class="field">
-            <label for="p-digest-spans" data-i18n="settings.proactive.p-digest-spans.digest-spans-per-look-0">Digest spans per look (0–4)</label>
-            <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4"></div>
-          </div>
-          <div class="field">
-            <label for="p-history" data-i18n="settings.proactive.p-history.past-looks-kept-0-12">Past looks kept (0–12)</label>
-            <div class="field-input"><input id="p-history" type="number" min="0" max="12"></div>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
-            <h2 data-i18n="settings.proactive.h2.limits">Limits</h2>
-            <span class="spacer"></span>
-            <button id="proactive-save" class="btn primary" type="button" data-i18n="settings.proactive.proactive-save.save">Save</button>
-          </div>
-          <div class="field">
-            <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour-including-early">Looks per hour, including early triggers (0–10)</label>
-            <div class="field-input"><input id="p-calls" type="number" min="0" max="10"></div>
-          </div>
-          <div class="field">
-            <label for="p-bubbles" data-i18n="settings.proactive.p-bubbles.bubbles-per-day-0-20">Bubbles per day (0–20)</label>
-            <div class="field-input"><input id="p-bubbles" type="number" min="0" max="20"></div>
-          </div>
-          <div class="field">
-            <label for="p-dedup" data-i18n="settings.proactive.p-dedup.the-same-topic-stays-quiet">The same topic stays quiet (minutes, 0–60)</label>
-            <div class="field-input"><input id="p-dedup" type="number" min="0" max="60" step="5"></div>
-          </div>
-          <div class="field">
-            <label for="p-max-tokens" data-i18n="settings.proactive.p-max-tokens.hourly-token-ceiling">Hourly token ceiling</label>
-            <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000"></div>
+          <div id="p-activity-hint" class="callout warn" hidden>
+            <span data-i18n="settings.proactive.p-activity-hint.recent-activity-is-off">Recent activity is off. Proactive looks can still read the current screen, but they miss what you have been doing; turning it on gives them more to notice.</span>
+            <button id="p-activity-enable" class="btn ghost" type="button" data-i18n="settings.proactive.p-activity-enable.turn-on-recent-activity">Turn on recent activity</button>
           </div>
           <div id="proactive-status" class="status" aria-live="polite"></div>
         </section>
+
+        <details class="card fine-tune" id="p-fine-tune">
+          <summary class="card-head">
+            <h2 data-i18n="settings.proactive.h2.fine-tuning">Fine-tuning</h2>
+          </summary>
+          <div class="fine-tune-body">
+            <div class="card-note" data-i18n="settings.proactive.fine-tuning.summary">The numbers behind the presets, and the text and cost limits. The estimate above updates as you type.</div>
+            <div class="fine-group">
+              <h3 data-i18n="settings.proactive.h2.rhythm-and-size">Rhythm and size</h3>
+              <div class="card-note" data-i18n="settings.proactive.rhythm-and-size.this-sets-how-often">How often it looks, how much text it reads, and how long it remembers.</div>
+              <div class="field">
+                <label for="p-look-every" data-i18n="settings.proactive.p-look-every.seconds-between-looks-60-3600">Seconds between looks (60–3600)</label>
+                <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60"></div>
+              </div>
+              <div class="field">
+                <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-in-one-look">Screen text in one look (characters, 200–2000)</label>
+                <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50"></div>
+              </div>
+              <div class="field">
+                <label for="p-dialogue-body" data-i18n="settings.proactive.p-dialogue-body.screen-text-when-you-ask">Screen text when you ask (characters, 400–4000)</label>
+                <div class="field-input"><input id="p-dialogue-body" type="number" min="400" max="4000" step="100"></div>
+              </div>
+              <div class="field">
+                <label for="p-text-floor" data-i18n="settings.proactive.p-text-floor.attach-an-image-when-text-is-shorter">Attach an image when text is shorter than (characters, 0–600)</label>
+                <div class="field-input"><input id="p-text-floor" type="number" min="0" max="600" step="50"></div>
+              </div>
+            </div>
+
+            <div class="fine-group">
+              <h3 data-i18n="settings.proactive.h2.early-looks">Early looks</h3>
+              <div class="card-note" data-i18n="settings.proactive.early-looks.extra-looks-when-you-stay">Extra looks when you stay on one window or come back from a break.</div>
+              <div class="field">
+                <label for="p-dwell-first" data-i18n="settings.proactive.p-dwell-first.first-early-look-after-staying">First early look after staying on one window (minutes, 5–120)</label>
+                <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5"></div>
+              </div>
+              <div class="field">
+                <label for="p-dwell-second" data-i18n="settings.proactive.p-dwell-second.second-early-look-after">Second early look after (minutes, 5–120, above the first)</label>
+                <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5"></div>
+              </div>
+              <div class="field">
+                <label for="p-idle-return" data-i18n="settings.proactive.p-idle-return.look-when-you-come-back-after">Look when you come back after this much quiet (minutes, 5–120)</label>
+                <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5"></div>
+              </div>
+            </div>
+
+            <div class="fine-group">
+              <h3 data-i18n="settings.proactive.h2.what-it-sends">What it sends</h3>
+              <div class="card-note" data-i18n="settings.proactive.what-it-sends.the-text-memory-a-look">The text memory a look draws on, and how much of it leaves the device.</div>
+              <div class="field">
+                <label for="p-span-chars" data-i18n="settings.proactive.p-span-chars.characters-kept-from-each-page">Characters kept from each page (200–800)</label>
+                <div class="field-input"><input id="p-span-chars" type="number" min="200" max="800" step="50"></div>
+              </div>
+              <div class="field">
+                <label for="p-span-keep" data-i18n="settings.proactive.p-span-keep.pages-kept-in-memory-3-12">Pages kept in memory (3–12)</label>
+                <div class="field-input"><input id="p-span-keep" type="number" min="3" max="12"></div>
+              </div>
+              <div class="field">
+                <label for="p-span-settle" data-i18n="settings.proactive.p-span-settle.wait-before-reading-a-settled">Wait before reading a settled page (seconds, 2–30)</label>
+                <div class="field-input"><input id="p-span-settle" type="number" min="2" max="30"></div>
+              </div>
+              <div class="field">
+                <label for="p-digest-chars" data-i18n="settings.proactive.p-digest-chars.characters-per-recent-page">Characters per recent page in the digest (100–500)</label>
+                <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50"></div>
+              </div>
+              <div class="field">
+                <label for="p-digest-spans" data-i18n="settings.proactive.p-digest-spans.recent-pages-in-each-digest">Recent pages in each digest (0–4)</label>
+                <div class="field-input"><input id="p-digest-spans" type="number" min="0" max="4"></div>
+              </div>
+              <div class="field">
+                <label for="p-history" data-i18n="settings.proactive.p-history.earlier-looks-remembered-0">Earlier looks remembered (0–12)</label>
+                <div class="field-input"><input id="p-history" type="number" min="0" max="12"></div>
+              </div>
+            </div>
+
+            <div class="fine-group">
+              <h3 data-i18n="settings.proactive.h2.limits">Limits</h3>
+              <div class="card-note" data-i18n="settings.proactive.limits.hard-caps-the-estimate-above">Hard caps. The estimate above shows what they allow.</div>
+              <div class="field">
+                <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour-early-looks">Looks per hour, early looks included (0–10)</label>
+                <div class="field-input"><input id="p-calls" type="number" min="0" max="10"></div>
+              </div>
+              <div class="field">
+                <label for="p-bubbles" data-i18n="settings.proactive.p-bubbles.bubbles-per-day-0-20">Bubbles per day (0–20)</label>
+                <div class="field-input"><input id="p-bubbles" type="number" min="0" max="20"></div>
+              </div>
+              <div class="field">
+                <label for="p-dedup" data-i18n="settings.proactive.p-dedup.pause-the-same-topic-for">Pause the same topic for (minutes, 0–60)</label>
+                <div class="field-input"><input id="p-dedup" type="number" min="0" max="60" step="5"></div>
+              </div>
+              <div class="field">
+                <label for="p-max-tokens" data-i18n="settings.proactive.p-max-tokens.hourly-token-ceiling">Token ceiling per hour</label>
+                <div class="field-input"><input id="p-max-tokens" type="number" min="0" step="1000"></div>
+              </div>
+            </div>
+          </div>
+        </details>
       </section>
 
       <section class="page" id="page-shortcut" hidden>

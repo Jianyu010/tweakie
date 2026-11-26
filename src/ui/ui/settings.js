@@ -291,6 +291,7 @@ async function refresh() {
   fill(hotkeySelect, s.hotkeys, s.hotkey);
   recordActivity.checked = s.recordActivity;
   rememberText.checked = s.rememberText;
+  recordSupported = s.recordSupported;
   if (proactiveDirty) {
     // A refresh fired by another control must not overwrite un-saved Proactive values (F6).
     /** @type {HTMLInputElement} */ ($("p-enabled")).checked = s.proactive.enabled;
@@ -593,9 +594,78 @@ const PROACTIVE_FIELDS = [
   ["p-max-tokens", "maxTokensPerHour"],
 ];
 
+/** @type {Record<string, string>} */
+const PROACTIVE_ID_BY_FIELD = Object.fromEntries(PROACTIVE_FIELDS.map(([id, key]) => [key, id]));
+
+/**
+ * The three paces the Proactive page shows. Each also sets the hourly and daily ceilings and the
+ * early-look timing, so choosing one is a complete, valid answer; Fine-tuning is only for people
+ * who want a number the presets do not cover. The values the fields already hold are compared to
+ * these, so a saved rules file with an exact preset reads as that preset.
+ */
+const PROACTIVE_PRESETS = {
+  quiet: {
+    lookEverySecs: 1800,
+    maxCallsPerHour: 2,
+    maxBubblesPerDay: 1,
+    dwellFirstMins: 30,
+    dwellSecondMins: 60,
+    idleReturnMins: 30,
+  },
+  balanced: {
+    lookEverySecs: 900,
+    maxCallsPerHour: 6,
+    maxBubblesPerDay: 5,
+    dwellFirstMins: 20,
+    dwellSecondMins: 60,
+    idleReturnMins: 20,
+  },
+  frequent: {
+    lookEverySecs: 300,
+    maxCallsPerHour: 10,
+    maxBubblesPerDay: 6,
+    dwellFirstMins: 10,
+    dwellSecondMins: 20,
+    idleReturnMins: 10,
+  },
+};
+
 /** @param {string} id */
 function fieldNumber(id) {
   return Number(/** @type {HTMLInputElement} */ ($(id)).value) || 0;
+}
+
+/** Whether the platform has a recorder, so the recent-activity reminder is meaningful. */
+let recordSupported = true;
+
+/** Shows the one reminder this page has: Proactive is on, but there is nothing to look at. */
+function updateProactiveActivityHint() {
+  const enabled = /** @type {HTMLInputElement} */ ($("p-enabled")).checked;
+  $("p-activity-hint").hidden = !(enabled && recordSupported && !recordActivity.checked);
+}
+
+/** The Pace select mirrors the numbers; a hand edit that no longer matches a preset reads Custom. */
+function syncPreset() {
+  const current = {};
+  for (const [id, key] of PROACTIVE_FIELDS) current[key] = fieldNumber(id);
+  const match = Object.entries(PROACTIVE_PRESETS).find(([, preset]) =>
+    Object.entries(preset).every(([key, value]) => current[key] === value),
+  );
+  /** @type {HTMLSelectElement} */ ($("p-preset")).value = match ? match[0] : "custom";
+}
+
+/** @param {string} name */
+function applyPreset(name) {
+  const preset = PROACTIVE_PRESETS[name];
+  if (!preset) return;
+  for (const [key, value] of Object.entries(preset)) {
+    const id = PROACTIVE_ID_BY_FIELD[key];
+    if (!id) continue;
+    /** @type {HTMLInputElement} */ ($(id)).value = String(value);
+  }
+  proactiveDirty = true;
+  syncPreset();
+  schedulePreview();
 }
 
 /** The gate's answer to the first-run question: `unasked`, `granted` or `declined`. */
@@ -623,6 +693,7 @@ function applyConsent(consent) {
   proactiveConsent = consent;
   $("p-declined").hidden = consent !== "declined";
   $("p-consent").hidden = !(consentPromptWanted && consent === "unasked");
+  updateProactiveActivityHint();
 }
 
 /**
@@ -643,6 +714,7 @@ function fillProactive(p) {
     /** @type {any} */ (/** @type {HTMLInputElement} */ ($(id))).value = String(p[key]);
   }
   /** @type {HTMLSelectElement} */ ($("p-image-consent")).value = p.imageConsent;
+  syncPreset();
   renderProactiveCost(p);
 }
 
@@ -1678,6 +1750,7 @@ $("p-ask-again").onclick = async () => {
 for (const [id] of PROACTIVE_FIELDS) {
   $(id).addEventListener("input", () => {
     proactiveDirty = true;
+    syncPreset();
     schedulePreview();
   });
 }
@@ -1685,6 +1758,23 @@ $("p-image-consent").addEventListener("change", () => {
   proactiveDirty = true;
   schedulePreview();
 });
+$("p-preset").onchange = () => {
+  const name = /** @type {HTMLSelectElement} */ ($("p-preset")).value;
+  if (name !== "custom") applyPreset(name);
+};
+$("p-activity-enable").onclick = async () => {
+  try {
+    await invoke("set_record_activity", { enabled: true });
+    await refresh();
+    showStatus(
+      "proactive-status",
+      t("settings.proactive.activity-on", "Recent activity is on. Proactive looks can now draw on it."),
+      "ok",
+    );
+  } catch (e) {
+    showStatus("proactive-status", errorText(e), "error");
+  }
+};
 
 for (const id of ["u-persist", "u-show-cost", "u-price-in", "u-price-out", "u-retain", "u-detail"]) {
   $(id).addEventListener("input", () => {
