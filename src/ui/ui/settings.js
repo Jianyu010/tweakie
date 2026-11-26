@@ -189,6 +189,16 @@ function showStatus(id, text, kind = "muted") {
   UI.status($(id), text, kind);
 }
 
+/**
+ * A refused rule save can be the first sign that rules.toml changed under the window. The form
+ * runtime raises the same event; bespoke handlers use this so the page re-reads state and reveals
+ * the one banner and its Reload.
+ * @param {unknown} error
+ */
+function announceSaveError(error) {
+  window.dispatchEvent(new CustomEvent("settings-save-error", { detail: error }));
+}
+
 /** @param {HTMLSelectElement} select @param {Choice[]} choices @param {string} value */
 function fill(select, choices, value) {
   select.replaceChildren(...choices.map((c) => new Option(c.title, c.id, false, c.id === value)));
@@ -1790,6 +1800,7 @@ $("p-enabled").onchange = async () => {
     renderRecordReminder();
   } catch (e) {
     toggle.checked = !toggle.checked;
+    announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");
   }
 };
@@ -1801,6 +1812,7 @@ $("p-consent-yes").onclick = async () => {
     applyProactiveState(state);
     showStatus("proactive-status", proactiveOnText(state.looksActive), "ok");
   } catch (e) {
+    announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");
   }
 };
@@ -1816,6 +1828,7 @@ $("p-consent-no").onclick = async () => {
       "muted",
     );
   } catch (e) {
+    announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");
   }
 };
@@ -1833,6 +1846,7 @@ $("p-ask-again").onclick = async () => {
       "muted",
     );
   } catch (e) {
+    announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");
   }
 };
