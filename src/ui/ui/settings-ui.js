@@ -16,6 +16,7 @@
  *   beforeSave?: () => { key: string, message: string }[],
  *   afterSave?: (value: any) => Promise<void> | void,
  *   isEmpty?: (value: any) => boolean,
+ *   violationRoot?: ParentNode,
  *   rules?: boolean,
  * }} FormOptions
  */
@@ -120,6 +121,10 @@ const SettingsUI = (() => {
     const stateElement = /** @type {HTMLElement | null} */ (
       options.root.querySelector("[data-form-state]")
     );
+    // One value can be shown on more than one page (the settle seconds today). Marks follow the
+    // value, so a refusal on either page highlights every entry and a success clears them all;
+    // fields, status and Save still stay inside the card's own root.
+    const violationRoot = options.violationRoot ?? options.root;
     let applied = JSON.stringify(options.read());
     let saving = false;
 
@@ -147,10 +152,10 @@ const SettingsUI = (() => {
 
     async function submit() {
       if (saving) return;
-      clearViolations(options.root);
+      clearViolations(violationRoot);
       const problems = options.beforeSave?.() ?? [];
       if (problems.length > 0) {
-        violations({ violations: problems }, options.root);
+        violations({ violations: problems }, violationRoot);
         status(
           statusElement,
           t("settings.advanced.fix-fields", "Fix the highlighted fields."),
@@ -169,7 +174,7 @@ const SettingsUI = (() => {
       } catch (error) {
         saving = false;
         sync();
-        violations(error, options.root);
+        violations(error, violationRoot);
         status(
           statusElement,
           tf(t("settings.form.save-failed", "Could not save: {error}"), { error: errorText(error) }),

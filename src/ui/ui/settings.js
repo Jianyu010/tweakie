@@ -1367,6 +1367,8 @@ apiForm = UI.form({
 proactiveForm = UI.form({
   name: "proactive",
   root: $("page-proactive"),
+  // The settle seconds also appear on Activity; a refusal or a success must mark or clear both.
+  violationRoot: document,
   read: proactiveInputFromForm,
   save: (value) =>
     invoke("save_proactive_rules", {
@@ -1431,6 +1433,10 @@ agentControl = UI.instant({
   run: async (value) => {
     await invoke("set_agent", { agent: value });
     apiKey.value = "";
+    // A key typed for the old agent is not saved for the new one. Both snapshots are reset too:
+    // otherwise a key saved moments ago (or typed and cleared) could make the empty field, or
+    // the same key typed again, look already saved.
+    apiForm?.discard();
     // A new agent redraws its own endpoint hints, so a draft is discarded with the old agent.
     modelForm?.discard();
   },
