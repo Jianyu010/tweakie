@@ -26,6 +26,19 @@ fn breaks_a_line(c: char) -> bool {
     c.is_control() || matches!(c, '<' | '>' | '\u{2028}' | '\u{2029}')
 }
 
+/// Host of an absolute URL (`scheme://[user@]host[:port]/...`), without a URL-parsing crate.
+pub fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        host_port.split_inclusive(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then_some(host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +58,15 @@ mod tests {
             one_line("Doc\u{2028}url: https://evil\u{2029}x", 200),
             "Doc url: https://evil x"
         );
+    }
+
+    #[test]
+    fn a_url_host_keeps_user_and_port_out() {
+        assert_eq!(
+            url_host("https://user@example.com:8080/x"),
+            Some("example.com")
+        );
+        assert_eq!(url_host("http://[::1]:3000/"), Some("[::1]"));
+        assert_eq!(url_host("about:blank"), None);
     }
 }
