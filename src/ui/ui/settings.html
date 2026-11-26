@@ -123,6 +123,8 @@
     .field-input { display: flex; align-items: center; gap: 8px; }
     .field-input > input { flex: 1; }
     .field-note { font-size: 12px; line-height: 1.4; color: var(--muted); }
+    /* A subheading that groups related rows inside one card. */
+    .group-title { margin: 0; padding: 10px 14px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); border-top: 1px solid var(--row-line); }
 
     /* A changed row: one dot beside its title and a Reset that returns it to the default. */
     .row-dot { display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent); vertical-align: 1px; }
@@ -416,6 +418,36 @@
             </div>
           </section>
         </div>
+
+        <section class="card" id="question-sends-card" data-form="question-sends">
+          <div class="card-head"><h2 data-i18n="settings.model.question-sends.title">What a question sends</h2></div>
+          <div class="field">
+            <label for="q-dialogue-body" data-i18n="settings.model.question-sends.body">Screen text per question (400–4000 characters)</label>
+            <div class="field-input"><input id="q-dialogue-body" type="number" min="400" max="4000" step="100" data-field="dialogueBodyChars" data-group="ask" data-rule-key="proactive.dialogue-body-chars"></div>
+          </div>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title" data-i18n="settings.model.question-sends.screenshot">Screenshot</span>
+              <span class="row-desc" data-i18n="settings.model.question-sends.screenshot-desc">Whether a screenshot may go with a question: never, only when the text is thin, or always.</span>
+            </span>
+            <select id="q-image-consent" aria-label="Screenshot policy" data-field="imageConsent" data-group="ask" data-i18n-aria-label="settings.model.question-sends.screenshot-aria_label">
+              <option value="never" data-i18n="settings.model.question-sends.never">Never send</option>
+              <option value="fallback" data-i18n="settings.model.question-sends.when-the-text-is-thin">When the text is thin</option>
+              <option value="always" data-i18n="settings.model.question-sends.always">Always send</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="q-text-floor" data-i18n="settings.model.question-sends.floor">Count the text as thin below (characters, 0–600)</label>
+            <div class="field-input"><input id="q-text-floor" type="number" min="0" max="600" step="50" data-field="textFloor" data-group="ask" data-rule-key="proactive.text-floor"></div>
+            <div class="field-note" data-i18n="settings.model.question-sends.floor-note">Only used with “When the text is thin”.</div>
+          </div>
+          <div class="card-note" data-i18n="settings.model.question-sends.note">A question carries at most one screenshot: the current screen. Earlier screens travel as text. “Never send” means no screenshot is attached to the question, not that nothing was captured for it.</div>
+          <div class="save-bar">
+            <span id="question-sends-status" class="status" data-status></span>
+            <span class="form-state" data-form-state></span>
+            <button id="question-sends-save" class="btn primary" data-save data-i18n="settings.model.question-sends.save">Save</button>
+          </div>
+        </section>
       </section>
 
       <section class="page" id="page-access" hidden>
@@ -472,6 +504,21 @@
           <div id="allowed-apps" class="list"></div>
           <div id="allowed-app-note" class="status" aria-live="polite"></div>
         </section>
+
+        <section class="card" id="never-captured" data-form="privacy">
+          <div class="card-head"><h2 data-i18n="settings.access.never-captured.title">Never captured</h2></div>
+          <div class="card-note" data-i18n="settings.access.never-captured.note">Apps on this list are never captured, whatever their switch above says. Tweakie's own windows are always left out.</div>
+          <div class="field">
+            <label for="a-denied-apps" data-i18n="settings.access.never-captured.label">One app per line</label>
+            <textarea id="a-denied-apps" spellcheck="false" rows="4" data-field="deniedApps" data-rule-key="privacy.denied-apps"></textarea>
+            <div class="field-note" data-i18n="settings.access.never-captured.field-note">An app name matches regardless of case and surrounding spaces; a path or bundle id also works.</div>
+          </div>
+          <div class="save-bar">
+            <span id="never-captured-status" class="status" data-status></span>
+            <span class="form-state" data-form-state></span>
+            <button id="never-captured-save" class="btn" data-save data-i18n="settings.access.never-captured.save">Save</button>
+          </div>
+        </section>
       </section>
 
       <section class="page" id="page-activity" hidden>
@@ -503,7 +550,7 @@
           </details>
         </section>
 
-        <section class="card" id="remember-text-card">
+        <section class="card" id="remember-text-card" data-form="page-text">
           <div class="card-head"><h2 data-i18n="settings.activity.remember-text-card.page-text">Page text</h2></div>
           <label class="row">
             <span class="row-text">
@@ -513,12 +560,24 @@
             <input id="remember-text" class="switch" type="checkbox">
           </label>
           <div class="field">
-            <label for="a-span-settle" data-i18n="settings.activity.a-span-settle.read-a-page-after-it">Read a page after it stays still for (seconds, 2–30)</label>
-            <div class="field-input"><input id="a-span-settle" type="number" min="2" max="30" data-rule-key="proactive.text-span-settle-secs"></div>
+            <label for="a-span-settle" data-i18n="settings.activity.page-text.settle">Read a page after it stays still for (seconds, 2–30)</label>
+            <div class="field-input"><input id="a-span-settle" type="number" min="2" max="30" data-field="textSpanSettleSecs" data-group="memory" data-rule-key="proactive.text-span-settle-secs"></div>
           </div>
-          <div class="card-note" data-i18n="settings.activity.remember-text-card.read-after-stillness">A page is read only after it has stayed still this long.</div>
-          <div id="activity-settle-note" class="status" role="status"></div>
+          <div class="field">
+            <label for="a-span-chars" data-i18n="settings.activity.page-text.chars">Characters per page span (200–800)</label>
+            <div class="field-input"><input id="a-span-chars" type="number" min="200" max="800" step="50" data-field="textSpanChars" data-group="memory" data-rule-key="proactive.text-span-chars"></div>
+          </div>
+          <div class="field">
+            <label for="a-span-keep" data-i18n="settings.activity.page-text.keep">Page spans kept (3–12)</label>
+            <div class="field-input"><input id="a-span-keep" type="number" min="3" max="12" data-field="textSpanKeep" data-group="memory" data-rule-key="proactive.text-span-keep"></div>
+          </div>
+          <div class="card-note" data-i18n="settings.activity.page-text.note">New pages are read only after they have stayed still this long, then kept up to the span limit.</div>
           <div id="remember-status" class="status" role="status"></div>
+          <div class="save-bar">
+            <span id="page-text-status" class="status" data-status></span>
+            <span class="form-state" data-form-state></span>
+            <button id="page-text-save" class="btn" data-save data-i18n="settings.activity.page-text.save">Save</button>
+          </div>
           <div class="card-note" id="activity-retention"></div>
         </section>
       </section>
@@ -666,7 +725,10 @@
         </section>
 
         <section class="card">
-          <div class="card-head"><h2 data-i18n="settings.proactive.h2.rhythm-and-size">Rhythm and size</h2></div>
+          <div class="card-head"><h2 data-i18n="settings.proactive.h2.how-it-looks">How it looks</h2></div>
+          <div class="card-note" id="proactive-cost"></div>
+
+          <h3 class="group-title" data-i18n="settings.proactive.h2.rhythm-and-size">Rhythm and size</h3>
           <div class="field">
             <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds-60-3600">Look every (seconds, 60–3600)</label>
             <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60" data-field="lookEverySecs" data-group="rhythm" data-rule-key="proactive.look-every-secs"></div>
@@ -675,30 +737,8 @@
             <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-per-look-200">Screen text per look (200–2000 characters)</label>
             <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50" data-field="bodyChars" data-group="payload" data-rule-key="proactive.body-chars"></div>
           </div>
-          <div class="field">
-            <label for="p-dialogue-body" data-i18n="settings.proactive.p-dialogue-body.screen-text-per-question-400">Screen text per question (400–4000 characters)</label>
-            <div class="field-input"><input id="p-dialogue-body" type="number" min="400" max="4000" step="100" data-field="dialogueBodyChars" data-group="ask" data-rule-key="proactive.dialogue-body-chars"></div>
-          </div>
-          <div class="field">
-            <label for="p-text-floor" data-i18n="settings.proactive.p-text-floor.send-an-image-below-this">Send an image below this many characters (0–600)</label>
-            <div class="field-input"><input id="p-text-floor" type="number" min="0" max="600" step="50" data-field="textFloor" data-group="ask" data-rule-key="proactive.text-floor"></div>
-          </div>
-          <div class="row">
-            <span class="row-text">
-              <span class="row-title" data-i18n="settings.proactive.span.images">Images</span>
-              <span class="row-desc" data-i18n="settings.proactive.span.whether-a-screenshot-may-go">Whether a screenshot may go with a look: never, only when the text is thin, or always.</span>
-            </span>
-            <select id="p-image-consent" aria-label="Image policy" data-field="imageConsent" data-group="ask" data-i18n-aria-label="settings.proactive.p-image-consent.aria_label">
-              <option value="never" data-i18n="settings.proactive.p-image-consent.never">Never</option>
-              <option value="fallback" data-i18n="settings.proactive.p-image-consent.when-the-text-is-thin">When the text is thin</option>
-              <option value="always" data-i18n="settings.proactive.p-image-consent.always">Always</option>
-            </select>
-          </div>
-          <div class="card-note" id="proactive-cost"></div>
-        </section>
 
-        <section class="card">
-          <div class="card-head"><h2 data-i18n="settings.proactive.h2.early-looks">Early looks</h2></div>
+          <h3 class="group-title" data-i18n="settings.proactive.h2.early-looks">Early looks</h3>
           <div class="field">
             <label for="p-dwell-first" data-i18n="settings.proactive.p-dwell-first.a-first-early-look-after">A first early look after staying on one window for (minutes, 5–120)</label>
             <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5" data-field="dwellFirstMins" data-group="rhythm" data-rule-key="proactive.dwell-first-mins"></div>
@@ -711,18 +751,8 @@
             <label for="p-idle-return" data-i18n="settings.proactive.p-idle-return.look-when-you-come-back">Look when you come back after (quiet minutes, 5–120)</label>
             <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5" data-field="idleReturnMins" data-group="rhythm" data-rule-key="proactive.idle-return-mins"></div>
           </div>
-        </section>
 
-        <section class="card">
-          <div class="card-head"><h2 data-i18n="settings.proactive.h2.what-it-sends">What it sends</h2></div>
-          <div class="field">
-            <label for="p-span-chars" data-i18n="settings.proactive.p-span-chars.characters-per-text-ring-span">Characters per text-ring span (200–800)</label>
-            <div class="field-input"><input id="p-span-chars" type="number" min="200" max="800" step="50" data-field="textSpanChars" data-group="memory" data-rule-key="proactive.text-span-chars"></div>
-          </div>
-          <div class="field">
-            <label for="p-span-keep" data-i18n="settings.proactive.p-span-keep.spans-kept-3-12">Spans kept (3–12)</label>
-            <div class="field-input"><input id="p-span-keep" type="number" min="3" max="12" data-field="textSpanKeep" data-group="memory" data-rule-key="proactive.text-span-keep"></div>
-          </div>
+          <h3 class="group-title" data-i18n="settings.proactive.h2.what-it-sends">What it sends</h3>
           <div class="field">
             <label for="p-digest-chars" data-i18n="settings.proactive.p-digest-chars.characters-per-digest-span-100">Characters per digest span (100–500)</label>
             <div class="field-input"><input id="p-digest-chars" type="number" min="100" max="500" step="50" data-field="digestSpanChars" data-group="payload" data-rule-key="proactive.digest-span-chars"></div>
@@ -735,10 +765,9 @@
             <label for="p-history" data-i18n="settings.proactive.p-history.past-looks-kept-0-12">Past looks kept (0–12)</label>
             <div class="field-input"><input id="p-history" type="number" min="0" max="12" data-field="historyLooks" data-group="payload" data-rule-key="proactive.history-looks"></div>
           </div>
-        </section>
+          <div class="card-note" data-i18n="settings.proactive.note.page-text-shared">Page text, the question body and the screenshot policy live on Activity and Model, where their effects are.</div>
 
-        <section class="card">
-          <div class="card-head"><h2 data-i18n="settings.proactive.h2.limits">Limits</h2></div>
+          <h3 class="group-title" data-i18n="settings.proactive.h2.limits">Limits</h3>
           <div class="field">
             <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour-including-early">Looks per hour, including early triggers (0–10)</label>
             <div class="field-input"><input id="p-calls" type="number" min="0" max="10" data-field="maxCallsPerHour" data-group="limits" data-rule-key="proactive.max-calls-per-hour"></div>
@@ -862,20 +891,16 @@
         <section class="card">
           <details class="adv-group" open>
             <summary class="card-head">
-              <h2 data-i18n="settings.advanced.h2.privacy-lists">Privacy lists</h2>
+              <h2 data-i18n="settings.advanced.h2.app-classes">App classes</h2>
               <span class="spacer"></span>
-              <button id="adv-privacy-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-privacy-reset.reset-group">Reset group</button>
+              <button id="adv-app-classes-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-app-classes-reset.reset-group">Reset group</button>
             </summary>
-            <div class="field">
-              <label for="adv-denied-apps" data-i18n="settings.advanced.adv-denied-apps.never-captured-one-app-per">Never captured (one app per line)</label>
-              <textarea id="adv-denied-apps" spellcheck="false" rows="4" data-field="deniedApps" data-rule-key="privacy.denied-apps"></textarea>
-              <div class="field-note" data-i18n="settings.advanced.div.matching-apps-are-never-captured">Matching apps are never captured, whatever their allowlist switch says.</div>
-            </div>
             <div class="field">
               <label for="adv-visual-apps" data-i18n="settings.advanced.adv-visual-apps.counted-as-visual-one-app">Counted as visual (one app per line)</label>
               <textarea id="adv-visual-apps" spellcheck="false" rows="4" data-field="visualApps" data-rule-key="apps.visual"></textarea>
               <div class="field-note" data-i18n="settings.advanced.div.apps-whose-gate-result-feeds">Apps whose gate result feeds the Visual class used by proactive looks. Only apps whose text cannot carry the answer belong here.</div>
             </div>
+            <div class="card-note" data-i18n="settings.advanced.note.never-captured-on-access">The never-captured list is on Access, with the app switches it overrides.</div>
           </details>
         </section>
 

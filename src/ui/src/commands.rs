@@ -681,8 +681,8 @@ pub struct SettingsState {
     /// `unasked`, `granted` or `declined`: the first-run prompt's answer, as the gate holds it.
     proactive_consent: &'static str,
     usage_rules: UsageRuleView,
-    /// The never-captured list. Only the card that shows it writes it (`save_advanced_card`
-    /// today, `save_privacy_rules` once Access owns it), so no other card can overwrite it.
+    /// The never-captured list. Only the Access card that shows it writes it
+    /// (`save_privacy_rules`), so no other card can overwrite it.
     privacy: PrivacyView,
     /// Set when `rules.toml` exists but was ignored, so the Visual list and tighter values are
     /// not in effect; Settings shows this instead of letting the fallback stay silent.
@@ -1960,35 +1960,14 @@ fn advanced_state_of(
     }
 }
 
-/// The Advanced page's view while the card still shows the never-captured list beside its own
-/// groups. The list keeps its own field at the top level, so a card save can write both in one
-/// atomic edit without the list becoming an Advanced rule group.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdvancedPageState {
-    #[serde(flatten)]
-    advanced: AdvancedState,
-    denied_apps: Vec<String>,
-}
-
 fn advanced_state_now(state: &App) -> AdvancedState {
     let rule_set = lock(&state.rules).clone();
     advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(state))
 }
 
-fn advanced_page_state(state: &App) -> AdvancedPageState {
-    // One snapshot for both halves: a reload between two reads could otherwise show the list
-    // from one rule set and the groups from another.
-    let rule_set = lock(&state.rules).clone();
-    AdvancedPageState {
-        advanced: advanced_state_of(&rule_set, &state.rules_path, rules_changed_on_disk(state)),
-        denied_apps: rule_set.privacy.denied_apps.clone(),
-    }
-}
-
 #[tauri::command]
-pub fn advanced_state(state: State<'_, App>) -> AdvancedPageState {
-    advanced_page_state(&state)
+pub fn advanced_state(state: State<'_, App>) -> AdvancedState {
+    advanced_state_now(&state)
 }
 
 /// One list from a textarea: trim each line, drop blanks, keep order. Range and duplicate checks
@@ -2069,40 +2048,7 @@ pub fn save_advanced_patch(
     Ok(advanced_state_now(&state))
 }
 
-/// What the Advanced card sends while it still displays the never-captured list: its own groups
-/// and the list, written in one `checked_rules` edit. Two commands would let the first write
-/// stand when the second is refused, so the card could report a failed save that partly happened.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AdvancedCardInput {
-    patch: AdvancedPatch,
-    /// Optional: once the list moves to Access this card no longer shows a textarea for it, and
-    /// omitting the key must leave the saved list alone rather than fail deserialization.
-    denied_apps: Option<Vec<String>>,
-}
-
-#[tauri::command]
-pub fn save_advanced_card(
-    app: AppHandle,
-    state: State<'_, App>,
-    input: AdvancedCardInput,
-) -> Result<AdvancedPageState, RuleSaveError> {
-    let AdvancedCardInput { patch, denied_apps } = input;
-    let violations = patch.violations();
-    if !violations.is_empty() {
-        return Err(RuleSaveError::violations(violations));
-    }
-    let denied_apps = denied_apps.map(clean_list);
-    checked_rules(&app, &state, |set| {
-        patch.apply(set);
-        if let Some(denied_apps) = denied_apps {
-            set.privacy.denied_apps = denied_apps;
-        }
-    })?;
-    Ok(advanced_page_state(&state))
-}
-
-/// The never-captured list's own save, for the Access card that will own it. Kept apart from
+/// The never-captured list's own save, owned by the Access card that shows it. Kept apart from
 /// Advanced and Proactive so no other card can write the list.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2392,9 +2338,10 @@ pub fn set_remember_text(state: State<'_, App>, enabled: bool) -> Result<(), Str
     Ok(())
 }
 
-/// The Activity page's second entry for `text-span-settle-secs`. It edits the same `[proactive]`
-/// value the Proactive page does, through the same validation, atomic write and gate swap; the
-/// field has one home, so the two entries cannot drift (§2.6, revised #338).
+/// Compatibility entry for `text-span-settle-secs`: the Activity “Page text” card saves the value
+/// with the rest of the memory group through `save_proactive_patch`, so the UI no longer calls
+/// this. It stays registered for older frontends and goes through the same validation, atomic
+/// write and gate swap.
 #[tauri::command]
 pub fn set_text_span_settle(
     app: AppHandle,
@@ -2967,27 +2914,14 @@ mod tests {
     }
 
     #[test]
-    fn a_card_save_may_omit_the_never_captured_list() {
-        let input: AdvancedCardInput =
-            serde_json::from_str(r#"{"patch":{"visualApps":["com.example.video"]}}"#).unwrap();
-        assert!(
-            input.denied_apps.is_none(),
-            "a card without the list still saves its own groups"
-        );
-    }
-
-    #[test]
-    fn the_advanced_page_carries_the_list_beside_its_groups() {
-        let set = rules::RuleSet::default();
-        let page = AdvancedPageState {
-            advanced: advanced_state_of(&set, std::path::Path::new("rules.toml"), false),
-            denied_apps: vec!["com.bank.app".into()],
-        };
-        let json = serde_json::to_value(page).unwrap();
-        assert_eq!(json["deniedApps"], serde_json::json!(["com.bank.app"]));
-        assert!(
-            json["budgets"][0]["value"].is_number(),
-            "the rule groups stay at the top level"
+    fn a_privacy_save_trims_the_list() {
+        let input: PrivacyInput = serde_json::from_str(
+            r#"{"deniedApps":[" com.bank.app ","","  ","com.example.passwords"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            clean_list(input.denied_apps),
+            ["com.bank.app", "com.example.passwords"]
         );
     }
 

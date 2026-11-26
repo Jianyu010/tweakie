@@ -60,7 +60,6 @@ const UI = SettingsUI;
  * @typedef {{ budgets: AdvancedField[], debounce: AdvancedField[], persona: AdvancedField[],
  *   activation: ActivationRow[], visualApps: string[], rulesPath: string,
  *   rulesChangedOnDisk: boolean }} AdvancedState
- * @typedef {AdvancedState & PrivacyView} AdvancedPageState
  */
 
 const $ = (/** @type {string} */ id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -70,7 +69,6 @@ const agentSelect = /** @type {HTMLSelectElement} */ ($("agent"));
 const hotkeySelect = /** @type {HTMLSelectElement} */ ($("hotkey"));
 const recordActivity = /** @type {HTMLInputElement} */ ($("record-activity"));
 const rememberText = /** @type {HTMLInputElement} */ ($("remember-text"));
-const activitySettle = /** @type {HTMLInputElement} */ ($("a-span-settle"));
 const appFilter = /** @type {HTMLInputElement} */ ($("app-filter"));
 const languageSelect = /** @type {HTMLSelectElement} */ ($("language"));
 /** @type {AllowedApp[]} */
@@ -124,7 +122,11 @@ let rememberControl = null;
 /** @type {any} */
 let hotkeyControl = null;
 /** @type {any} */
-let activitySettleControl = null;
+let pageTextForm = null;
+/** @type {any} */
+let questionSendsForm = null;
+/** @type {any} */
+let privacyForm = null;
 
 /* ---- Pages ---------------------------------------------------------------- */
 
@@ -328,7 +330,12 @@ async function refresh() {
   else rememberText.checked = s.rememberText;
   /** @type {HTMLInputElement} */ ($("p-enabled")).checked = s.proactive.enabled;
   proactiveForm?.refresh(s.proactive);
-  renderActivityMemory(s);
+  // The three cards that own a part of `[proactive]` each refresh from the same view, so a
+  // background change reaches every card while its own draft stays untouched.
+  pageTextForm?.refresh(s.proactive);
+  questionSendsForm?.refresh(s.proactive);
+  privacyForm?.refresh(s.privacy);
+  renderActivityRetention(s);
   applyConsent(s.proactiveConsent);
   // A draft waits for its own Save; a clean form follows the state.
   usageForm?.refresh(s.usageRules);
@@ -638,33 +645,40 @@ function applyProactiveState(state) {
 }
 
 /**
- * Writes the tuning fields from a saved view. The page's inputs carry their own field names, so
- * this does not keep a second id list in step with the HTML.
+ * Writes a saved `[proactive]` view into the `data-field` controls inside `root`. Every card that
+ * shows one of those values fills from the same view, so no page keeps a field-name table.
+ * @param {ParentNode} root
+ * @param {Record<string, any>} values
+ */
+function fillFields(root, values) {
+  for (const element of root.querySelectorAll("[data-field]")) {
+    const input = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
+    const key = input.dataset.field;
+    if (key && key in values) input.value = String(values[key]);
+  }
+}
+
+/** One line per entry, as the list textareas are written. @param {string} id */
+function readLines(id) {
+  return /** @type {HTMLTextAreaElement} */ ($(id)).value.split(/\r?\n/);
+}
+
+/**
+ * Writes the tuning fields from a saved view.
  * @param {ProactiveSettings} p
  */
 function fillProactive(p) {
   /** @type {HTMLInputElement} */ ($("p-enabled")).checked = p.enabled;
-  for (const element of document.querySelectorAll("#page-proactive [data-field]")) {
-    const input = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
-    const key = input.dataset.field;
-    if (key) input.value = String(/** @type {any} */ (p)[key]);
-  }
+  fillFields($("page-proactive"), p);
   renderProactiveCost(p);
 }
 
 /**
- * The Activity page's settle entry and its read-only retention line. Both numbers come from
- * Rust: the settle interval is the `[proactive]` value this page owns, and the retention window
- * is derived from `look-every-secs`, so the page copies no formula.
+ * The Activity page's read-only retention line. The window is derived from `look-every-secs` in
+ * Rust, so the page copies no formula.
  * @param {SettingsState} s
  */
-function renderActivityMemory(s) {
-  // A refresh from another control must not overwrite a value typed here but not yet saved.
-  if (activitySettleControl) {
-    activitySettleControl.refresh(String(s.proactive.textSpanSettleSecs));
-  } else {
-    activitySettle.value = String(s.proactive.textSpanSettleSecs);
-  }
+function renderActivityRetention(s) {
   const minutes = Math.round(s.eventRetentionSecs / 60);
   $("activity-retention").textContent = tf(
     t(
@@ -717,14 +731,14 @@ function renderProactiveCost(preview, violations = []) {
 }
 
 /**
- * The saved part of the Proactive page, grouped by each field's own `data-group`. Nothing here
- * keeps a second list of field names: a control added or moved in `settings.html` joins the
- * patch and the dirty check by itself, and a field moved to another card drops out with it.
- * The switch is immediate and never part of a draft or a patch.
- * @param {ParentNode} [root]
+ * The saved part of a card, grouped by each field's own `data-group`. Nothing here keeps a
+ * second list of field names: a control added or moved in `settings.html` joins the patch and
+ * the dirty check by itself, and a field moved to another card drops out with it. The gates and
+ * switches are immediate and never part of a draft or a patch.
+ * @param {ParentNode} root
  * @returns {Record<string, Record<string, string | number>>}
  */
-function proactiveInputFromForm(root = /** @type {ParentNode} */ ($("page-proactive"))) {
+function patchFromControls(root) {
   /** @type {Record<string, Record<string, string | number>>} */
   const patch = {};
   for (const element of root.querySelectorAll("[data-field][data-group]")) {
@@ -749,7 +763,7 @@ async function runPreview() {
   const seq = ++previewSeq;
   // The preview merges this patch over the saved rules, exactly as a save would: the groups the
   // page does not show are estimated from their saved values.
-  const patch = proactiveInputFromForm();
+  const patch = patchFromControls($("page-proactive"));
   try {
     /** @type {RulePreview} */
     const preview = await invoke("preview_proactive_patch", { patch });
@@ -1201,14 +1215,13 @@ function setAdvancedChanged(changed) {
   flagPage("advanced", changed || rulesRejected);
 }
 
-/** @param {AdvancedPageState} state */
+/** @param {AdvancedState} state */
 function renderAdvanced(state) {
   advancedView = state;
   renderAdvancedFields("adv-budgets", state.budgets);
   renderAdvancedFields("adv-debounce", state.debounce);
   renderAdvancedFields("adv-persona", state.persona);
   renderActivation(state.activation);
-  /** @type {HTMLTextAreaElement} */ ($("adv-denied-apps")).value = state.deniedApps.join("\n");
   /** @type {HTMLTextAreaElement} */ ($("adv-visual-apps")).value = state.visualApps.join("\n");
   const path = $("adv-path");
   path.textContent = state.rulesPath;
@@ -1226,9 +1239,7 @@ async function loadAdvanced(force = false) {
   if (!advancedForm) return;
   if (advancedForm.isDirty() && !force) return;
   try {
-    // The page shows the never-captured list beside the Advanced groups, and the state carries
-    // both, so the form's draft tracks everything the card can save.
-    /** @type {AdvancedPageState} */
+    /** @type {AdvancedState} */
     const state = await invoke("advanced_state");
     // Edits started while the read was in flight: keep them.
     if (advancedForm.isDirty() && !force) return;
@@ -1328,10 +1339,9 @@ function advancedInputFromForm() {
     }
     draft.activation = activation;
   }
-  /** @param {string} id */
-  const lines = (id) => /** @type {HTMLTextAreaElement} */ ($(id)).value.split(/\r?\n/);
-  if (document.getElementById("adv-denied-apps")) draft.deniedApps = lines("adv-denied-apps");
-  if (document.getElementById("adv-visual-apps")) draft.visualApps = lines("adv-visual-apps");
+  if (document.getElementById("adv-visual-apps")) {
+    draft.visualApps = readLines("adv-visual-apps");
+  }
   return draft;
 }
 
@@ -1395,10 +1405,22 @@ apiForm = UI.form({
   },
 });
 
+questionSendsForm = UI.form({
+  name: "question-sends",
+  root: $("question-sends-card"),
+  read: () => patchFromControls($("question-sends-card")),
+  save: (patch) => invoke("save_proactive_patch", { patch }),
+  apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
+    fillFields($("question-sends-card"), "view" in value ? value.view : value);
+  },
+  saved: () =>
+    t("settings.model.question-sends.saved", "Saved. New questions use these values."),
+});
+
 proactiveForm = UI.form({
   name: "proactive",
   root: $("page-proactive"),
-  read: proactiveInputFromForm,
+  read: () => patchFromControls($("page-proactive")),
   save: (patch) => invoke("save_proactive_patch", { patch }),
   apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
     // A load passes the tuning table; a save passes the state that also carries the switch and
@@ -1433,10 +1455,9 @@ advancedForm = UI.form({
   read: advancedInputFromForm,
   save: (value) => {
     if (!advancedView) throw new Error(t("settings.advanced.not-loaded", "Advanced values are not loaded yet."));
-    // The denied list is not an Advanced group, but this card shows it: both go in one command
-    // and one checked_rules edit, so a rejected list cannot leave the other groups half saved.
-    const { deniedApps, ...patch } = value;
-    return invoke("save_advanced_card", { input: { patch, deniedApps } });
+    // The never-captured list left this card with the Access move; this patch carries only the
+    // groups whose controls are still on the page.
+    return invoke("save_advanced_patch", { patch: value });
   },
   apply: renderAdvanced,
   beforeSave: () => (advancedView ? advancedProblems() : []),
@@ -1500,20 +1521,30 @@ hotkeyControl = UI.instant({
   saved: () => "",
 });
 
-// The settle interval has one owner and one save path: this Activity entry. The Proactive page
-// no longer shows a second entry, so no other form has to adopt or mirror the value.
-activitySettleControl = UI.instant({
-  control: activitySettle,
-  run: (seconds) => invoke("set_text_span_settle", { seconds: Number(seconds) || 0 }),
-  after: (/** @type {ProactiveState} */ state) => {
-    activitySettle.value = String(state.view.textSpanSettleSecs);
-    applyProactiveState(state);
+// The page-text memory has one owner and one save path: this Activity card. The Proactive page
+// no longer shows these values, so no other form has to adopt or mirror them.
+pageTextForm = UI.form({
+  name: "page-text",
+  root: $("remember-text-card"),
+  read: () => patchFromControls($("remember-text-card")),
+  save: (patch) => invoke("save_proactive_patch", { patch }),
+  apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
+    fillFields($("remember-text-card"), "view" in value ? value.view : value);
   },
-  status: $("activity-settle-note"),
-  saved: () => "",
-  root: $("page-activity"),
-  // A refused number stays as typed, so the message describes what is still on screen.
-  revertOnError: false,
+  saved: () => t("settings.activity.page-text.saved", "Saved. New pages follow these limits."),
+});
+
+// The never-captured list is a privacy list, not an Advanced group: Access owns it, and its Save
+// applies the effective allowlist at once through the same checked_rules path.
+privacyForm = UI.form({
+  name: "privacy",
+  root: $("never-captured"),
+  read: () => ({ deniedApps: readLines("a-denied-apps") }),
+  save: (input) => invoke("save_privacy_rules", { input }),
+  apply: (/** @type {PrivacyView} */ view) => {
+    /** @type {HTMLTextAreaElement} */ ($("a-denied-apps")).value = view.deniedApps.join("\n");
+  },
+  saved: () => t("settings.access.never-captured.saved", "Saved. The list applies at once."),
 });
 
 $("relaunch-btn").onclick = () => {
@@ -1776,13 +1807,11 @@ onGroupReset("adv-debounce-reset", () => {
 onGroupReset("adv-persona-reset", () => {
   if (advancedView) resetAdvancedGroup(advancedView.persona);
 });
-onGroupReset("adv-privacy-reset", () => {
-  // Both lists default to empty; clearing widens capture, so it waits for Save like any edit.
-  for (const id of ["adv-denied-apps", "adv-visual-apps"]) {
-    const area = /** @type {HTMLTextAreaElement} */ ($(id));
-    area.value = "";
-    area.dispatchEvent(new Event("input", { bubbles: true }));
-  }
+onGroupReset("adv-app-classes-reset", () => {
+  // The list defaults to empty; clearing it waits for Save like any edit.
+  const area = /** @type {HTMLTextAreaElement} */ ($("adv-visual-apps"));
+  area.value = "";
+  area.dispatchEvent(new Event("input", { bubbles: true }));
 });
 
 // The tray toggles recording too; keep the switch in step with it.
