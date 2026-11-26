@@ -26,8 +26,8 @@ const UI = SettingsUI;
  *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
- *   proactiveConsent: string, usageRules: UsageRules, privacy: PrivacyView,
- *   rulesChangedOnDisk: boolean }} SettingsState
+ *   proactiveConsent: string, looksActive: boolean, usageRules: UsageRules,
+ *   privacy: PrivacyView, rulesChangedOnDisk: boolean }} SettingsState
  * @typedef {{ deniedApps: string[] }} PrivacyView
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
@@ -37,7 +37,7 @@ const UI = SettingsUI;
  *   imageConsent: string, dwellFirstMins: number, dwellSecondMins: number,
  *   idleReturnMins: number, tokensPerCall: number, looksPerHour: number,
  *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
- * @typedef {{ view: ProactiveSettings, consent: string }} ProactiveState
+ * @typedef {{ view: ProactiveSettings, consent: string, looksActive: boolean }} ProactiveState
  * @typedef {{ key: string, message: string }} RuleViolation
  * @typedef {{ summary: string, violations: RuleViolation[] }} RuleSaveError
  * @typedef {{ tokensPerCall: number, looksPerHour: number,
@@ -109,14 +109,16 @@ let apiForm = null;
 let proactiveForm = null;
 /** @type {any} */
 let usageForm = null;
-/** @type {any} */
-let advancedForm = null;
+/** One form per Advanced card: a save writes only that card's group. @type {any[]} */
+let advancedForms = [];
 /** @type {any} */
 let languageControl = null;
 /** @type {any} */
 let agentControl = null;
 /** @type {any} */
 let recordControl = null;
+/** @type {any} */
+let proactiveRecordControl = null;
 /** @type {any} */
 let rememberControl = null;
 /** @type {any} */
@@ -155,7 +157,9 @@ function showPage(page, focusTitle = false) {
   }
   // Counts move while the window stays open, so the page reads them whenever it is shown.
   if (page === "usage") loadUsage();
-  if (page === "advanced") loadAdvanced();
+  // A full refresh also re-reads the rules banner and rail flag, then redraws Advanced; a bare
+  // `loadAdvanced` would leave the only Reload button hidden after a hand edit lands on disk.
+  if (page === "advanced") refresh();
 }
 
 for (const nav of document.querySelectorAll(".nav-item")) {
@@ -183,6 +187,16 @@ function flagPage(page, show) {
 /** @param {string} id @param {string} text @param {"muted" | "ok" | "warn" | "error"} [kind] */
 function showStatus(id, text, kind = "muted") {
   UI.status($(id), text, kind);
+}
+
+/**
+ * A refused rule save can be the first sign that rules.toml changed under the window. The form
+ * runtime raises the same event; bespoke handlers use this so the page re-reads state and reveals
+ * the one banner and its Reload.
+ * @param {unknown} error
+ */
+function announceSaveError(error) {
+  window.dispatchEvent(new CustomEvent("settings-save-error", { detail: error }));
 }
 
 /** @param {HTMLSelectElement} select @param {Choice[]} choices @param {string} value */
@@ -337,6 +351,11 @@ async function refresh() {
   privacyForm?.refresh(s.privacy);
   renderActivityRetention(s);
   applyConsent(s.proactiveConsent);
+  renderProactiveStatus(s.proactive.enabled, s.looksActive);
+  looksActive = s.looksActive;
+  recordSupported = s.recordSupported;
+  renderRecordReminder();
+  proactiveRecordControl?.refresh(s.recordActivity);
   // A draft waits for its own Save; a clean form follows the state.
   usageForm?.refresh(s.usageRules);
   if (!savingAllowedApps) {
@@ -377,26 +396,10 @@ async function refresh() {
 
   renderPermissions(s);
   renderAccessPill(s);
-  // A rules file that exists but was ignored leaves the defaults (and no Visual list) in
-  // effect; say so rather than letting the fallback be silent.
-  const rulesNote = $("rules-note");
-  rulesNote.hidden = !s.rulesNote;
-  rulesNote.textContent = s.rulesNote ?? "";
-  // The same refusal must be visible on Advanced, whose values are then the defaults (F5).
-  const advRulesNote = $("adv-rules-note");
-  advRulesNote.hidden = !s.rulesNote;
-  advRulesNote.textContent = s.rulesNote ?? "";
-  rulesRejected = !!s.rulesNote;
-  // A hand edit to rules.toml is only applied by Reload, so the page says it is waiting.
-  const mtimeNote = $("rules-mtime");
-  mtimeNote.hidden = !s.rulesChangedOnDisk;
-  mtimeNote.textContent = s.rulesChangedOnDisk
-    ? t("settings.rules.changed", "rules.toml changed on disk. Reload to apply the hand edit; saves are refused until you do.")
-    : "";
+  renderRulesBanner(s);
   flagPage("advanced", s.rulesChangedOnDisk || !!s.rulesNote);
   if (currentPage === "usage") loadUsage();
   if (currentPage === "advanced") {
-    setAdvancedChanged(s.rulesChangedOnDisk);
     // Redraw from the file unless the page holds edits its own Save has not accepted yet.
     loadAdvanced();
   }
@@ -634,6 +637,72 @@ function applyConsent(consent) {
 }
 
 /**
+ * The one honest "not running" line: the switch can be on while the look loop is not composed.
+ * Rust owns the flag, so the callout disappears when the loop ships instead of becoming stale
+ * copy.
+ * @param {boolean} enabled
+ * @param {boolean} active
+ */
+function renderProactiveStatus(enabled, active) {
+  $("p-not-running").hidden = !(enabled && !active);
+}
+
+/** Platforms that report no recorder never see the reminder. */
+let recordSupported = true;
+/** Last known "the look loop is running" flag; save confirmations read it outside Proactive. */
+let looksActive = false;
+
+/**
+ * Looks have nothing to read while recording is off, but only once looks themselves are on and
+ * allowed; before that the card would offer an action that cannot help yet.
+ */
+function renderRecordReminder() {
+  const enabled = /** @type {HTMLInputElement} */ ($("p-enabled")).checked;
+  const eligible = enabled && proactiveConsent === "granted";
+  $("p-record-reminder").hidden = !eligible || recordActivity.checked || !recordSupported;
+}
+
+/**
+ * "On" means saved, not running: this build does not compose the look loop. The switch and the
+ * consent answer report from `looksActive` like the callout above them.
+ * @param {boolean} active
+ */
+function proactiveOnText(active) {
+  return active
+    ? t("settings.proactive.on", "Proactive looks are on.")
+    : t(
+        "settings.proactive.on-saved",
+        "Proactive looks are on, but the look loop is not running in this build.",
+      );
+}
+
+/**
+ * The banner above every page is the only place a hand-edited or rejected `rules.toml` is
+ * reported; Reload lives with it.
+ * @param {SettingsState} s
+ */
+function renderRulesBanner(s) {
+  const banner = $("rules-banner");
+  banner.hidden = !s.rulesNote && !s.rulesChangedOnDisk;
+  // A failed reload wrote its error here; a hidden banner must not keep it for the next one.
+  if (banner.hidden) showStatus("rules-reload-status", "", "muted");
+  $("rules-banner-text").textContent = s.rulesNote
+    ? tf(
+        t(
+          "settings.rules.rejected-banner",
+          "rules.toml was rejected, so the defaults are in effect. {note}",
+        ),
+        { note: s.rulesNote },
+      )
+    : s.rulesChangedOnDisk
+      ? t(
+          "settings.rules.changed",
+          "rules.toml changed on disk. Reload to apply the hand edit; saves are refused until you do.",
+        )
+      : "";
+}
+
+/**
  * Applies the switch and the consent answer only. The numeric fields keep whatever the user has
  * typed until a save succeeds (F6); `fillProactive` is for load and for a saved view.
  * @param {ProactiveState} state
@@ -642,6 +711,9 @@ function applyProactiveState(state) {
   /** @type {HTMLInputElement} */ ($("p-enabled")).checked = state.view.enabled;
   if (state.consent !== "unasked") consentPromptWanted = false;
   applyConsent(state.consent);
+  looksActive = state.looksActive;
+  renderProactiveStatus(state.view.enabled, state.looksActive);
+  renderRecordReminder();
 }
 
 /**
@@ -670,7 +742,47 @@ function readLines(id) {
 function fillProactive(p) {
   /** @type {HTMLInputElement} */ ($("p-enabled")).checked = p.enabled;
   fillFields($("page-proactive"), p);
+  syncPace();
   renderProactiveCost(p);
+}
+
+/** The interval presets members may pick instead of typing seconds. */
+const PACE_PRESETS = ["300", "900", "1800"];
+/** Choosing Custom keeps it selected even if the number later equals a preset. */
+let paceCustom = false;
+/** The last non-preset number, so choosing Custom again restores it. */
+/** @type {string | null} */
+let lastCustomPace = null;
+
+/**
+ * Keeps the pace select in step with the number. A value that is not a preset reads as Custom,
+ * but only an explicit Custom choice makes that sticky (`paceCustom`).
+ */
+function syncPace() {
+  const lookEvery = /** @type {HTMLInputElement} */ ($("p-look-every"));
+  const value = Number(lookEvery.value);
+  const valid = Number.isInteger(value) && value >= 60 && value <= 3600;
+  const preset = valid && PACE_PRESETS.includes(String(value));
+  // Only a usable interval is worth restoring. A cleared or out-of-range field must not become
+  // the value Custom brings back, or Custom would restore a draft that cannot be saved.
+  if (valid && !preset) lastCustomPace = String(value);
+  if (paceCustom) return;
+  /** @type {HTMLSelectElement} */ ($("p-pace")).value = preset ? String(value) : "custom";
+}
+
+/** A preset writes the number; Custom keeps the last custom value and leaves focus there. */
+function choosePace() {
+  const pace = /** @type {HTMLSelectElement} */ ($("p-pace"));
+  const lookEvery = /** @type {HTMLInputElement} */ ($("p-look-every"));
+  if (pace.value === "custom") {
+    if (lastCustomPace != null) lookEvery.value = lastCustomPace;
+    paceCustom = true;
+    lookEvery.focus();
+  } else {
+    lookEvery.value = pace.value;
+    paceCustom = false;
+  }
+  lookEvery.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 /**
@@ -1076,8 +1188,6 @@ async function loadUsage() {
  * values, defaults and ranges all come from `advanced_state`, so the page cannot drift from the
  * tables that enforce them; this file only lays them out and remembers which row changed.
  */
-/** rules.toml exists but was rejected: the defaults are in effect, so the page must say so. */
-let rulesRejected = false;
 /** @type {AdvancedState | null} */
 let advancedView = null;
 
@@ -1208,42 +1318,24 @@ function renderActivation(rows) {
   }));
 }
 
-/** @param {boolean} changed */
-function setAdvancedChanged(changed) {
-  $("adv-changed").hidden = !changed;
-  // A rejected file keeps the rail flag too: the values shown are defaults, not the file's.
-  flagPage("advanced", changed || rulesRejected);
-}
-
-/** @param {AdvancedState} state */
-function renderAdvanced(state) {
-  advancedView = state;
-  renderAdvancedFields("adv-budgets", state.budgets);
-  renderAdvancedFields("adv-debounce", state.debounce);
-  renderAdvancedFields("adv-persona", state.persona);
-  renderActivation(state.activation);
-  /** @type {HTMLTextAreaElement} */ ($("adv-visual-apps")).value = state.visualApps.join("\n");
-  const path = $("adv-path");
-  path.textContent = state.rulesPath;
-  path.title = state.rulesPath;
-  setAdvancedChanged(state.rulesChangedOnDisk);
-}
-
 /**
  * Reads the tables into the page. Unsaved edits win over a plain load (F3): a navigation to the
  * page, or a response that arrives after typing began, must not wipe the draft. A Reload passes
- * `force` because the command has just adopted the file, so the form must adopt it too (F1).
+ * `force` because the command has just adopted the file, so every card must adopt it too (F1).
  * @param {boolean} [force]
  */
 async function loadAdvanced(force = false) {
-  if (!advancedForm) return;
-  if (advancedForm.isDirty() && !force) return;
+  if (advancedForms.length === 0) return;
   try {
     /** @type {AdvancedState} */
     const state = await invoke("advanced_state");
-    // Edits started while the read was in flight: keep them.
-    if (advancedForm.isDirty() && !force) return;
-    advancedForm.refresh(state, force);
+    advancedView = state;
+    const path = $("adv-path");
+    path.textContent = state.rulesPath;
+    path.title = state.rulesPath;
+    // Each card renders only its own group and skips its own draft, so a dirty card neither
+    // blocks the others from refreshing nor loses the edits it has not saved yet.
+    for (const form of advancedForms) form.refresh(state, force);
   } catch (e) {
     showStatus(
       "adv-rules-status",
@@ -1263,16 +1355,11 @@ function wholeNumber(raw) {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-/** The Advanced inputs that the command would refuse, checked before invoking it (F4). */
-function advancedProblems() {
+/** The inputs one card would send, checked before invoking the command (F4). */
+function advancedProblems(fields) {
   /** @type {RuleViolation[]} */
   const problems = [];
-  const fields = [
-    ...(advancedView?.budgets ?? []),
-    ...(advancedView?.debounce ?? []),
-    ...(advancedView?.persona ?? []),
-  ];
-  for (const field of fields) {
+  for (const field of fields ?? []) {
     const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
     // A row that left the card is not part of this save; the command omits it too.
     if (!input) continue;
@@ -1298,51 +1385,34 @@ function advancedProblems() {
 }
 
 /**
- * The card's draft, built from the controls that are actually on the page. A group whose inputs
- * have left the card is omitted rather than sent from the server view, so a later move cannot
- * make this card save a value it no longer shows. The spec lists only say which ids to read.
- * @returns {Record<string, any>}
+ * One group's draft, built from the inputs that are actually on the page. A row that left the
+ * card is omitted rather than sent from the server view, so a later move cannot make this card
+ * save a value it no longer shows.
+ * @param {AdvancedField[] | undefined} fields
+ * @returns {Record<string, number>}
  */
-function advancedInputFromForm() {
-  /** @param {AdvancedField[] | undefined} fields */
-  const values = (fields) => {
-    /** @type {Record<string, number>} */
-    const out = {};
-    for (const field of fields ?? []) {
-      const input = /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${field.key}`));
-      if (!input) continue;
-      out[field.key] = wholeNumber(input.value);
-    }
-    return out;
-  };
-  /** @type {Record<string, any>} */
-  const draft = {};
-  /** @param {ReadonlyArray<AdvancedField> | undefined} fields */
-  const group = (name, fields) => {
-    const out = values(fields);
-    if (Object.keys(out).length > 0) draft[name] = out;
-  };
-  group("budgets", advancedView?.budgets);
-  group("debounce", advancedView?.debounce);
-  const persona = advancedView?.persona?.[0];
-  const personaInput = persona
-    ? /** @type {HTMLInputElement | null} */ (document.getElementById(`adv-${persona.key}`))
-    : null;
-  if (personaInput) draft.personaComments = wholeNumber(personaInput.value);
+function advancedValues(fields) {
+  /** @type {Record<string, number>} */
+  const out = {};
+  for (const field of fields ?? []) {
+    const input = document.getElementById(`adv-${field.key}`);
+    if (!input) continue;
+    out[field.key] = wholeNumber(/** @type {HTMLInputElement} */ (input).value);
+  }
+  return out;
+}
+
+/** The enabled trigger ids, or an empty draft when the card has no rows. */
+function activationDraft() {
   const toggles = document.querySelectorAll("#adv-activation input[data-activation-id]");
-  if (toggles.length > 0) {
-    /** @type {string[]} */
-    const activation = [];
-    for (const toggle of toggles) {
-      const input = /** @type {HTMLInputElement} */ (toggle);
-      if (input.checked) activation.push(/** @type {string} */ (input.dataset.activationId));
-    }
-    draft.activation = activation;
+  if (toggles.length === 0) return {};
+  /** @type {string[]} */
+  const activation = [];
+  for (const toggle of toggles) {
+    const input = /** @type {HTMLInputElement} */ (toggle);
+    if (input.checked) activation.push(/** @type {string} */ (input.dataset.activationId));
   }
-  if (document.getElementById("adv-visual-apps")) {
-    draft.visualApps = readLines("adv-visual-apps");
-  }
-  return draft;
+  return { activation };
 }
 
 /** @param {AdvancedField[]} fields */
@@ -1432,7 +1502,23 @@ proactiveForm = UI.form({
       fillProactive(value);
     }
   },
-  saved: () => t("settings.proactive.saved", "Proactive settings saved and in effect."),
+  saved: (state) => {
+    const active = state?.looksActive ?? looksActive;
+    const enabled =
+      state?.view?.enabled ?? /** @type {HTMLInputElement} */ ($("p-enabled")).checked;
+    if (!active) {
+      return t(
+        "settings.proactive.saved-not-running",
+        "Proactive settings saved. The look loop is not running in this build, so they take effect when it ships.",
+      );
+    }
+    return enabled
+      ? t("settings.proactive.saved", "Proactive settings saved and in effect.")
+      : t(
+          "settings.proactive.saved-while-off",
+          "Proactive settings saved. Proactive looks are off, so they wait until you turn them on.",
+        );
+  },
 });
 
 usageForm = UI.form({
@@ -1449,19 +1535,98 @@ usageForm = UI.form({
   afterSave: loadUsage,
 });
 
-advancedForm = UI.form({
-  name: "advanced",
-  root: $("page-advanced"),
-  read: advancedInputFromForm,
-  save: (value) => {
-    if (!advancedView) throw new Error(t("settings.advanced.not-loaded", "Advanced values are not loaded yet."));
-    // The never-captured list left this card with the Access move; this patch carries only the
-    // groups whose controls are still on the page.
-    return invoke("save_advanced_patch", { patch: value });
+/**
+ * One Advanced card's form. The save carries only the group this card shows; the returned state
+ * is written back into this card only, so another card's draft survives a save here. Marks use
+ * the whole page as their root, so a whole-set refusal names and focuses the field on whichever
+ * card owns it.
+ * @param {{ name: string, card: string, read: () => Record<string, any>,
+ *   apply: (state: AdvancedState) => void,
+ *   beforeSave?: () => RuleViolation[],
+ *   saved?: () => string }} options
+ */
+function advancedCardForm(options) {
+  const form = UI.form({
+    name: options.name,
+    root: $(options.card),
+    read: options.read,
+    save: (patch) => {
+      if (!advancedView) {
+        throw new Error(t("settings.advanced.not-loaded", "Advanced values are not loaded yet."));
+      }
+      return invoke("save_advanced_patch", { patch });
+    },
+    apply: (state) => {
+      advancedView = state;
+      options.apply(state);
+    },
+    beforeSave: options.beforeSave,
+    violationRoots: [$("page-advanced")],
+    // Most groups feed the look loop or its sessions, which this build does not run. A card whose
+    // value is already live (App classes feeds the next ask) passes its own message instead.
+    saved:
+      options.saved ??
+      (() =>
+        looksActive
+          ? t("settings.advanced.saved", "Advanced settings saved and in effect.")
+          : t(
+              "settings.advanced.saved-not-running",
+              "Advanced settings saved. They apply when the look loop runs, which this build does not do yet.",
+            )),
+  });
+  advancedForms.push(form);
+}
+
+advancedCardForm({
+  name: "adv-budgets",
+  card: "adv-budgets-card",
+  read: () => ({ budgets: advancedValues(advancedView?.budgets) }),
+  apply: (state) => renderAdvancedFields("adv-budgets", state.budgets),
+  beforeSave: () => advancedProblems(advancedView?.budgets),
+});
+
+advancedCardForm({
+  name: "adv-debounce",
+  card: "adv-debounce-card",
+  read: () => ({ debounce: advancedValues(advancedView?.debounce) }),
+  apply: (state) => renderAdvancedFields("adv-debounce", state.debounce),
+  beforeSave: () => advancedProblems(advancedView?.debounce),
+});
+
+advancedCardForm({
+  name: "adv-activation",
+  card: "adv-activation-card",
+  read: activationDraft,
+  apply: (state) => renderActivation(state.activation),
+});
+
+advancedCardForm({
+  name: "adv-persona",
+  card: "adv-persona-card",
+  read: () => {
+    const persona = advancedView?.persona?.[0];
+    if (!persona) return {};
+    const input = /** @type {HTMLInputElement | null} */ (
+      document.getElementById(`adv-${persona.key}`)
+    );
+    return input ? { personaComments: wholeNumber(input.value) } : {};
   },
-  apply: renderAdvanced,
-  beforeSave: () => (advancedView ? advancedProblems() : []),
-  saved: () => t("settings.advanced.saved", "Advanced settings saved and in effect."),
+  apply: (state) => renderAdvancedFields("adv-persona", state.persona),
+  beforeSave: () => advancedProblems(advancedView?.persona),
+});
+
+advancedCardForm({
+  name: "adv-app-classes",
+  card: "adv-app-classes-card",
+  read: () =>
+    document.getElementById("adv-visual-apps") ? { visualApps: readLines("adv-visual-apps") } : {},
+  apply: (state) => {
+    /** @type {HTMLTextAreaElement} */ ($("adv-visual-apps")).value = state.visualApps.join("\n");
+  },
+  // The ask path reads this list through `rules.apps.is_visual`, so it is live now, not with
+  // the look loop.
+  saved: () =>
+    t("settings.advanced.app-classes-saved", "Saved. The visual app list applies to the next ask and look."),
 });
 
 languageControl = UI.instant({
@@ -1502,6 +1667,15 @@ recordControl = UI.instant({
   run: (enabled) => invoke("set_record_activity", { enabled }),
   after: () => refresh(),
   status: $("record-status"),
+  saved: () => "",
+});
+
+// The same setting as the Activity switch, offered where its absence blocks looks.
+proactiveRecordControl = UI.instant({
+  control: /** @type {HTMLInputElement} */ ($("p-record-activity")),
+  run: (enabled) => invoke("set_record_activity", { enabled }),
+  after: () => refresh(),
+  status: $("p-record-status"),
   saved: () => "",
 });
 
@@ -1619,12 +1793,14 @@ $("p-enabled").onchange = async () => {
     showStatus(
       "proactive-status",
       toggle.checked
-        ? t("settings.proactive.on", "Proactive looks are on.")
+        ? proactiveOnText(state.looksActive)
         : t("settings.proactive.off", "Proactive looks are off."),
       "ok",
     );
+    renderRecordReminder();
   } catch (e) {
     toggle.checked = !toggle.checked;
+    announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");
   }
 };
@@ -1634,8 +1810,9 @@ $("p-consent-yes").onclick = async () => {
     /** @type {ProactiveState} */
     const state = await invoke("grant_proactive_consent");
     applyProactiveState(state);
-    showStatus("proactive-status", t("settings.proactive.on", "Proactive looks are on."), "ok");
+    showStatus("proactive-status", proactiveOnText(state.looksActive), "ok");
   } catch (e) {
+    announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");
   }
 };
@@ -1651,6 +1828,7 @@ $("p-consent-no").onclick = async () => {
       "muted",
     );
   } catch (e) {
+    announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");
   }
 };
@@ -1668,6 +1846,7 @@ $("p-ask-again").onclick = async () => {
       "muted",
     );
   } catch (e) {
+    announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");
   }
 };
@@ -1678,6 +1857,11 @@ for (const event of ["input", "change"]) {
     if (/** @type {Element | null} */ (e.target)?.closest("[data-field]")) schedulePreview();
   });
 }
+
+// The pace select is a shortcut for the number, not a second copy of the value: it writes the
+// field and lets the form's own dirty check and preview see an ordinary edit.
+$("p-pace").addEventListener("change", choosePace);
+$("p-look-every").addEventListener("input", syncPace);
 
 $("usage-refresh").onclick = () => loadUsage();
 
@@ -1742,35 +1926,28 @@ $("usage-clear-confirm").onclick = async () => {
     UI.status(status, String(e), "error");
   }
 };
-/** @param {string} statusId */
-async function reloadRules(statusId) {
-  showStatus(statusId, t("settings.reloading", "Reloading…"), "muted");
+/**
+ * Reload from the one banner. Success is visible as the banner disappearing (or turning into the
+ * rejected text); a failed read names its error there instead of hiding it.
+ */
+async function reloadRules() {
+  showStatus("rules-reload-status", t("settings.reloading", "Reloading…"), "muted");
   try {
-    const reloaded = await UI.reload(async () => {
+    await UI.reload(async () => {
       await invoke("reload_rules");
       // Adopt the file here too: a draft must not overwrite what was just reloaded.
       await loadAdvanced(true);
       await refresh();
     });
-    if (!reloaded) {
-      showStatus(statusId, "", "muted");
-      return;
-    }
-    const rejected = !$("rules-note").hidden;
-    showStatus(
-      statusId,
-      rejected
-        ? t("settings.rules.rejected", "Reloaded, but the file was rejected; the defaults are in effect.")
-        : t("settings.rules.reloaded", "Rule file reloaded."),
-      rejected ? "warn" : "ok",
-    );
+    // Success needs no message: the banner either disappears or turns into the rejection text.
+    showStatus("rules-reload-status", "", "muted");
   } catch (e) {
-    showStatus(statusId, errorText(e), "error");
+    $("rules-banner").hidden = false;
+    showStatus("rules-reload-status", errorText(e), "error");
   }
 }
 
-$("rules-reload").onclick = () => reloadRules("rules-reload-status");
-$("adv-reload").onclick = () => reloadRules("adv-rules-status");
+$("rules-reload").onclick = () => reloadRules();
 
 $("adv-open").onclick = async () => {
   try {
@@ -1821,6 +1998,9 @@ listen("recording-changed", () => refresh());
 window.addEventListener("focus", () => refresh());
 // A rules save or a hand-edit reload changes what every reader sees; redraw from the state.
 listen("rules-changed", () => refresh());
+// A refused save can be the first sign that rules.toml changed under the window. Re-reading the
+// state reveals the one banner and its Reload; dirty cards keep their own drafts.
+window.addEventListener("settings-save-error", () => refresh());
 
 // A window opened for one flow (the macOS recording notice) arrives as settings.html#activity;
 // an unknown id falls back to Model inside showPage.

@@ -635,6 +635,11 @@ pub struct PermissionRow {
     granted: Option<bool>,
 }
 
+/// Whether the proactive look loop is running. `JudgeSchedule` is not composed into the app yet,
+/// so the saved tuning does not run; Settings reads this flag instead of implying that the
+/// switch and numbers are live. It flips to `true` when the loop is composed.
+const LOOKS_ACTIVE: bool = false;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsState {
@@ -680,6 +685,8 @@ pub struct SettingsState {
     proactive: ProactiveView,
     /// `unasked`, `granted` or `declined`: the first-run prompt's answer, as the gate holds it.
     proactive_consent: &'static str,
+    /// False while the look loop is not composed; the Proactive page says "saved, not running".
+    looks_active: bool,
     usage_rules: UsageRuleView,
     /// The never-captured list. Only the Access card that shows it writes it
     /// (`save_privacy_rules`), so no other card can overwrite it.
@@ -792,6 +799,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         rules_note: lock(&state.rules_note).clone(),
         rules_changed_on_disk: rules_changed_on_disk(&state),
         proactive_consent,
+        looks_active: LOOKS_ACTIVE,
         proactive: {
             let mut view = ProactiveView::of(&rule_set.proactive);
             view.enabled = proactive_enabled;
@@ -1256,12 +1264,12 @@ fn mark_rules_mtime(state: &App) {
     *lock(&state.rules_mtime) = mtime;
 }
 
-/// Why a save is refused after a hand edit: the page hides nothing and the Reload entry is one
-/// click away on Advanced.
+/// Why a save is refused after a hand edit: the page hides nothing and the one Reload button is
+/// in the rules banner at the top of Settings.
 fn reload_first() -> String {
     tr(
         "error.reload-first",
-        "rules.toml changed on disk. Reload it on the Advanced page before saving, so the save does not overwrite the hand edit.",
+        "rules.toml changed on disk. Use Reload in the banner at the top of Settings before saving, so the save does not overwrite the hand edit.",
     )
 }
 
@@ -1352,6 +1360,8 @@ pub struct ProactiveState {
     view: ProactiveView,
     /// `unasked`, `granted` or `declined`; the page picks its first-run prompt from this.
     consent: &'static str,
+    /// False while the look loop is not composed; the page says "saved, not running".
+    looks_active: bool,
 }
 
 fn consent_name(consent: Consent) -> &'static str {
@@ -1369,7 +1379,11 @@ fn proactive_state(state: &App) -> ProactiveState {
     };
     let mut view = ProactiveView::of(&lock(&state.rules).proactive);
     view.enabled = enabled;
-    ProactiveState { view, consent }
+    ProactiveState {
+        view,
+        consent,
+        looks_active: LOOKS_ACTIVE,
+    }
 }
 
 /// Writes the switch itself so a restart keeps it. The caller holds `rules_save` (shared with
@@ -2654,6 +2668,7 @@ mod tests {
             platform: "Windows",
             rules_note: None,
             proactive_consent: "unasked",
+            looks_active: false,
             proactive: ProactiveView::of(&rules::ProactiveRules::default()),
             usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
             privacy: PrivacyView {
@@ -2674,6 +2689,10 @@ mod tests {
         assert_eq!(json["proactive"]["dwellFirstMins"], 20);
         assert_eq!(json["proactive"]["idleReturnMins"], 20);
         assert_eq!(json["proactiveConsent"], "unasked");
+        assert_eq!(
+            json["looksActive"], false,
+            "the Proactive page must not claim the uncomposed loop is running"
+        );
         assert_eq!(json["rememberText"], true);
         assert_eq!(
             json["eventRetentionSecs"], 1_800,
