@@ -15,6 +15,7 @@
  *   saved?: string | ((value: any) => string),
  *   beforeSave?: () => { key: string, message: string }[],
  *   afterSave?: (value: any) => Promise<void> | void,
+ *   rules?: boolean,
  * }} FormOptions
  */
 
@@ -72,7 +73,8 @@ const SettingsUI = (() => {
         : [];
     /** @type {HTMLElement | null} */
     let first = null;
-    for (const [index, violation] of list.entries()) {
+    let hintIndex = 0;
+    for (const violation of list) {
       const targets = root.querySelectorAll(
         /** @type {string} */ (`[data-rule-key="${violation.key}"]`),
       );
@@ -82,7 +84,9 @@ const SettingsUI = (() => {
         input.setAttribute("aria-invalid", "true");
         const hint = document.createElement("div");
         hint.className = "field-error";
-        hint.id = `settings-error-${index}-${violation.key.replace(/[^a-z0-9-]/gi, "-")}`;
+        // One rule key can name more than one control (a value shown on two pages); each hint
+        // still needs its own id so `aria-describedby` points at the right message.
+        hint.id = `settings-error-${hintIndex++}-${violation.key.replace(/[^a-z0-9-]/gi, "-")}`;
         hint.textContent = violation.message;
         const described = (input.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
         described.push(hint.id);
@@ -150,17 +154,10 @@ const SettingsUI = (() => {
       saving = true;
       sync();
       status(statusElement, t("settings.saving", "Saving…"), "muted");
+      const sent = JSON.stringify(options.read());
+      let result;
       try {
-        const result = await options.save(options.read());
-        // Tauri commands that return nothing arrive as null; only a real state is applied.
-        if (result != null) options.apply(result);
-        applied = JSON.stringify(options.read());
-        saving = false;
-        const saved = options.saved;
-        const message = typeof saved === "function" ? saved(result) : (saved ?? "");
-        status(statusElement, message, "ok");
-        await options.afterSave?.(result);
-        sync();
+        result = await options.save(options.read());
       } catch (error) {
         saving = false;
         sync();
@@ -170,7 +167,36 @@ const SettingsUI = (() => {
           tf(t("settings.form.save-failed", "Could not save: {error}"), { error: errorText(error) }),
           "error",
         );
+        return;
       }
+      // Edits made while the command ran are a newer draft: applying the server state now
+      // would replace them and mark them clean. Keep them, and treat the sent values as saved.
+      const editedMeanwhile = JSON.stringify(options.read()) !== sent;
+      if (!editedMeanwhile) {
+        // Tauri commands that return nothing arrive as null; only a real state is applied.
+        if (result != null) options.apply(result);
+        applied = JSON.stringify(options.read());
+      } else {
+        applied = sent;
+      }
+      saving = false;
+      const saved = options.saved;
+      const message = typeof saved === "function" ? saved(result) : (saved ?? "");
+      status(statusElement, message, "ok");
+      sync();
+      // The save succeeded; a failed follow-up read must not be reported as a failed save.
+      try {
+        await options.afterSave?.(result);
+      } catch (error) {
+        status(
+          statusElement,
+          tf(t("settings.form.refresh-failed", "Saved, but refreshing failed: {error}"), {
+            error: errorText(error),
+          }),
+          "warn",
+        );
+      }
+      sync();
     }
 
     // Only fields marked `data-field` make the form dirty. Immediate controls (a switch that
@@ -192,6 +218,8 @@ const SettingsUI = (() => {
     const controller = {
       name: options.name,
       root: options.root,
+      /** Whether the form edits `rules.toml`; only those drafts block a rules reload. */
+      rules: options.rules ?? true,
       /** Applies server state while clean, or on `force` after a confirmed reload. */
       refresh(value, force = false) {
         if (!force && dirty()) return false;
@@ -251,18 +279,34 @@ const SettingsUI = (() => {
         t("settings.saving", "Saving…"),
         "muted",
       );
+      let result;
       try {
-        const result = await options.run(next);
-        if (options.root) clearViolations(options.root);
-        await options.after?.(result, next);
-        // `after` may write the server's accepted value back into the control.
-        applied = read();
-        const saved = options.saved;
-        status(options.status, typeof saved === "function" ? saved(next) : (saved ?? ""), "ok");
+        result = await options.run(next);
       } catch (error) {
         apply(applied);
         if (options.root) violations(error, options.root);
         status(options.status, errorText(error), "error");
+        control.disabled = false;
+        return;
+      }
+      // The command succeeded: the control keeps its new value even if the follow-up read
+      // fails, so a refresh error cannot make a saved change look reverted.
+      applied = read();
+      if (options.root) clearViolations(options.root);
+      const saved = options.saved;
+      status(options.status, typeof saved === "function" ? saved(next) : (saved ?? ""), "ok");
+      try {
+        await options.after?.(result, next);
+        // `after` may write the server's accepted value back into the control.
+        applied = read();
+      } catch (error) {
+        status(
+          options.status,
+          tf(t("settings.form.refresh-failed", "Saved, but refreshing failed: {error}"), {
+            error: errorText(error),
+          }),
+          "warn",
+        );
       } finally {
         control.disabled = false;
       }
@@ -288,7 +332,9 @@ const SettingsUI = (() => {
    * @param {() => Promise<void>} run
    */
   async function reload(run) {
-    const drafts = forms.filter((f) => f.isDirty());
+    // Only rule-backed drafts are replaced by the file. The model endpoint and API key live in
+    // `settings.json`; discarding them here would leave a typed key visible but unsaveable.
+    const drafts = forms.filter((f) => f.rules && f.isDirty());
     if (
       drafts.length > 0 &&
       !window.confirm(

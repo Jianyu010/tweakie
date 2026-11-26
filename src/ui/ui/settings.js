@@ -732,7 +732,12 @@ function schedulePreview() {
 }
 async function runPreview() {
   const seq = ++previewSeq;
-  const input = proactiveInputFromForm();
+  // The preview validates the tuning table, not just the draft fields: the switch is immediate
+  // but `preview_rules` still reads it from the same input a save would send.
+  const input = {
+    ...proactiveInputFromForm(),
+    enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
+  };
   try {
     /** @type {RulePreview} */
     const preview = await invoke("preview_rules", { input });
@@ -1317,6 +1322,7 @@ async function checkClaudeCode() {
 modelForm = UI.form({
   name: "model",
   root: $("model-endpoint-card"),
+  rules: false,
   read: () => ({
     baseUrl: baseUrl.value.trim(),
     model: modelInput.value.trim(),
@@ -1333,6 +1339,7 @@ modelForm = UI.form({
 apiForm = UI.form({
   name: "api-key",
   root: $("api-key-card"),
+  rules: false,
   read: () => ({ key: apiKey.value.trim() }),
   save: async ({ key }) => {
     if (!key) throw new Error(t("settings.model.key-first", "Enter a key first."));

@@ -370,6 +370,7 @@
   "settings.saving": "正在保存…",
   "settings.form.unsaved": "有未保存的修改",
   "settings.form.save-failed": "无法保存：{error}",
+  "settings.form.refresh-failed": "已保存，但刷新失败：{error}",
   "settings.reload-discard": "重新加载 rules.toml 会丢弃未保存的修改。继续吗？",
   "settings.advanced.not-loaded": "高级设置尚未读取，无法保存。",
   "settings.proactive.saved": "主动设置已保存并生效。",
