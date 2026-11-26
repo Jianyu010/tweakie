@@ -345,25 +345,31 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
                 visual_app,
             );
         probe::api::limit_ask_images(&mut request.bundle, send_images);
+        // Mirror what the filtered request actually keeps, not what it intended to keep: the
+        // assembler can trim the body below the floor, and a pre-read body can leave the hunt
+        // text-only, so `send_images` alone can disagree with the bundle. When the request keeps
+        // no image the mirror is cleared; when it keeps one, the look's `MediaRef` is restored.
+        let kept_image = request
+            .bundle
+            .evidence
+            .iter()
+            .any(|item| matches!(item.content, EvidenceContent::Image(_)));
         {
             // A newer ask may own the session by now: change only this run's mirror, or the
             // superseded task would hide the next ask's image while its request still sends it.
             let mut session = lock(&state.session);
             if session.run_id() == run {
-                if !send_images {
-                    if let Some(payload) = session.payload_mut() {
-                        payload.image = None;
-                    }
-                } else if let Some(mut image) = session.look_image().cloned()
-                    && let Some(payload) = session.payload_mut()
-                {
-                    // The look-time decision may have cleared the mirror before a settings or
-                    // provider change made this request send the screen. Restore the same
-                    // `MediaRef` so the panel agrees with the request and the usage count.
-                    image.reason =
-                        probe::api::dialogue_image_reason(reader_body, text_floor, visual_app);
-                    image.consent = image_consent;
-                    payload.image = Some(image);
+                let restored = kept_image
+                    .then(|| session.look_image().cloned())
+                    .flatten()
+                    .map(|mut image| {
+                        image.reason =
+                            probe::api::dialogue_image_reason(reader_body, text_floor, visual_app);
+                        image.consent = image_consent;
+                        image
+                    });
+                if let Some(payload) = session.payload_mut() {
+                    payload.image = restored;
                 }
             }
         }
