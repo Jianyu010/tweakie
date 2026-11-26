@@ -1474,20 +1474,32 @@ hotkeyControl = UI.instant({
   saved: () => "",
 });
 
+/** The `[proactive]` key the Activity and Proactive entries both show. */
+const SETTLE_RULE_KEY = "proactive.text-span-settle-secs";
+
 // The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
 // a refusal marks the field on either page, because both carry the same `data-rule-key`. Both
-// entries are marked and cleared together, and the page the user is on gets the focus.
+// entries are marked and cleared together, the page the user is on gets the focus, and only
+// this key is touched — other fields on either page keep their own refusals.
 activitySettleControl = UI.instant({
   control: activitySettle,
   run: (seconds) => invoke("set_text_span_settle", { seconds: Number(seconds) || 0 }),
   after: (/** @type {ProactiveState} */ state) => {
     activitySettle.value = String(state.view.textSpanSettleSecs);
     applyProactiveState(state);
+    // A dirty Proactive form is deliberately not refreshed (its other drafts must survive), but
+    // the settle value is shared: its entry and the form's baseline take the saved value, or the
+    // next Proactive save would write the old one back.
+    $("p-span-settle").value = String(state.view.textSpanSettleSecs);
+    proactiveForm?.adopt({ textSpanSettleSecs: state.view.textSpanSettleSecs });
     proactiveForm?.refresh(state.view);
   },
   status: $("activity-settle-note"),
   saved: () => "",
   root: [$("page-activity"), $("page-proactive")],
+  keys: [SETTLE_RULE_KEY],
+  // A refused number stays as typed, so the message describes what is still on screen.
+  revertOnError: false,
 });
 
 $("relaunch-btn").onclick = () => {

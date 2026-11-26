@@ -47,12 +47,26 @@ const SettingsUI = (() => {
   }
 
   /**
-   * Clears the field marks and inline errors inside one or several roots. Roots are separate
-   * pages, never nested.
-   * @param {ParentNode | ParentNode[]} roots
+   * Whether a marked element belongs to `keys`. No `keys` means every key: the whole root.
+   * @param {Element} element
+   * @param {string[]} [keys]
    */
-  function clearViolations(roots) {
+  function ownsMark(element, keys) {
+    if (!keys) return true;
+    const key = /** @type {HTMLElement} */ (element).dataset.ruleKey;
+    return key != null && keys.includes(key);
+  }
+
+  /**
+   * Clears the field marks and inline errors inside one or several roots. Roots are separate
+   * pages, never nested; `keys` narrows the clear to those rule keys, for a control that owns
+   * only part of the pages it marks.
+   * @param {ParentNode | ParentNode[]} roots
+   * @param {string[]} [keys]
+   */
+  function clearViolations(roots, keys) {
     for (const input of queryAll(roots, ".invalid")) {
+      if (!ownsMark(input, keys)) continue;
       input.classList.remove("invalid");
       input.removeAttribute("aria-invalid");
       const described = (input.getAttribute("aria-describedby") ?? "")
@@ -61,7 +75,9 @@ const SettingsUI = (() => {
       if (described.length) input.setAttribute("aria-describedby", described.join(" "));
       else input.removeAttribute("aria-describedby");
     }
-    for (const hint of queryAll(roots, ".field-error")) hint.remove();
+    for (const hint of queryAll(roots, ".field-error")) {
+      if (ownsMark(hint, keys)) hint.remove();
+    }
   }
 
   /**
@@ -83,13 +99,16 @@ const SettingsUI = (() => {
    * @param {SaveError | unknown} error
    * @param {ParentNode | ParentNode[]} roots
    * @param {boolean} [quiet] Mark fields only; a live preview must not steal focus or unfold.
+   * @param {string[]} [keys] Mark only these rule keys; a control that owns part of the pages.
    */
-  function violations(error, roots, quiet = false) {
-    clearViolations(roots);
-    const list =
+  function violations(error, roots, quiet = false, keys) {
+    clearViolations(roots, keys);
+    /** @type {{ key: string, message: string }[]} */
+    let list =
       error && typeof error === "object" && "violations" in error
         ? /** @type {SaveError} */ (error).violations ?? []
         : [];
+    if (keys) list = list.filter((violation) => keys.includes(violation.key));
     /** @type {HTMLElement | null} */
     let first = null;
     let hintIndex = 0;
@@ -103,6 +122,8 @@ const SettingsUI = (() => {
         input.setAttribute("aria-invalid", "true");
         const hint = document.createElement("div");
         hint.className = "field-error";
+        // The hint carries its key like the field does, so a later partial clear can leave it.
+        hint.dataset.ruleKey = violation.key;
         // One rule key can name more than one control (a value shown on two pages); each hint
         // still needs its own id so `aria-describedby` points at the right message.
         hint.id = `settings-error-${hintIndex++}-${violation.key.replace(/[^a-z0-9-]/gi, "-")}`;
@@ -264,6 +285,17 @@ const SettingsUI = (() => {
         applied = JSON.stringify(options.read());
         sync();
       },
+      /**
+       * Re-baselines the fields `patch` names, keeping every other draft. For a value another
+       * control on another page saved: the caller has already written it into the DOM, and a
+       * full refresh is a no-op while this form is dirty.
+       * @param {Record<string, any>} patch
+       */
+      adopt(patch) {
+        if (applied == null) return;
+        applied = JSON.stringify({ ...JSON.parse(/** @type {string} */ (applied)), ...patch });
+        sync();
+      },
       /** A failed reload must leave the draft visibly unsaved rather than silently accepted. */
       invalidate() {
         applied = null;
@@ -286,7 +318,13 @@ const SettingsUI = (() => {
    *   saved?: string | ((value: any) => string),
    *   after?: (result: any, value: any) => Promise<void> | void,
    *   root?: ParentNode | ParentNode[],
+   *   keys?: string[],
+   *   revertOnError?: boolean,
    * }} options
+   *
+   * `keys` narrows violation marking to those rule keys when the control owns only part of the
+   * pages in `root`. `revertOnError: false` keeps a rejected number as typed, so the inline
+   * message describes the value the user can still see and correct.
    */
   function instant(options) {
     const { control } = options;
@@ -314,8 +352,8 @@ const SettingsUI = (() => {
       try {
         result = await options.run(next);
       } catch (error) {
-        apply(applied);
-        if (options.root) violations(error, options.root);
+        if (options.revertOnError ?? true) apply(applied);
+        if (options.root) violations(error, options.root, false, options.keys);
         status(options.status, errorText(error), "error");
         control.disabled = false;
         return;
@@ -323,7 +361,7 @@ const SettingsUI = (() => {
       // The command succeeded: the control keeps its new value even if the follow-up read
       // fails, so a refresh error cannot make a saved change look reverted.
       applied = read();
-      if (options.root) clearViolations(options.root);
+      if (options.root) clearViolations(options.root, options.keys);
       try {
         await options.after?.(result, next);
         // `after` may write the server's accepted value back into the control.
