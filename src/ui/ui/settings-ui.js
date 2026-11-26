@@ -293,12 +293,14 @@ const SettingsUI = (() => {
       // fails, so a refresh error cannot make a saved change look reverted.
       applied = read();
       if (options.root) clearViolations(options.root);
-      const saved = options.saved;
-      status(options.status, typeof saved === "function" ? saved(next) : (saved ?? ""), "ok");
       try {
         await options.after?.(result, next);
         // `after` may write the server's accepted value back into the control.
         applied = read();
+        // The saved message can depend on refreshed state (for example, whether a relaunch is
+        // now offered), so it is written only after `after` has run.
+        const saved = options.saved;
+        status(options.status, typeof saved === "function" ? saved(next) : (saved ?? ""), "ok");
       } catch (error) {
         status(
           options.status,

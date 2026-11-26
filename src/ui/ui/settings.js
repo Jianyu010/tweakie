@@ -86,6 +86,8 @@ const apiKey = /** @type {HTMLInputElement} */ ($("api-key"));
 const testButton = /** @type {HTMLButtonElement} */ ($("connection-test"));
 /** @type {boolean} */
 let keySaved = false;
+/** The key the in-flight save sent, so the field is emptied only if it still holds that key. */
+let sentApiKey = "";
 /** The usage rules the money line reads. Refreshed with every settings state. */
 /** @type {UsageRules} */
 let usageRules = {
@@ -1344,11 +1346,18 @@ apiForm = UI.form({
   save: async ({ key }) => {
     if (!key) throw new Error(t("settings.model.key-first", "Enter a key first."));
     await invoke("save_api_key", { key });
-    apiKey.value = "";
+    sentApiKey = key;
   },
   apply: () => {},
   saved: () => t("settings.model.key-saved", "Key saved in secure storage."),
   afterSave: async () => {
+    // The stored key is never echoed back, so empty the field after the save settles — but only
+    // while it still holds the key that was sent, so a newer draft typed in the meantime stays.
+    if (sentApiKey && apiKey.value.trim() === sentApiKey) {
+      apiKey.value = "";
+      apiForm?.discard();
+    }
+    sentApiKey = "";
     await refresh();
   },
 });
