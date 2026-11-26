@@ -3120,7 +3120,6 @@ fn main() {
             commands::save_usage_rules,
             commands::advanced_state,
             commands::save_advanced_patch,
-            commands::save_advanced_card,
             commands::save_privacy_rules,
             commands::open_rules_file,
             commands::set_remember_text,
