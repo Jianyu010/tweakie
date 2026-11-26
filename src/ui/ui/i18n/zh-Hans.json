@@ -146,7 +146,7 @@
   "settings.proactive.p-preset.pace": "节奏",
   "settings.proactive.p-preset.aria_label": "节奏",
   "settings.proactive.p-preset.quiet": "安静——每 30 分钟看一眼",
-  "settings.proactive.p-preset.balanced": "均衡——每 10 分钟看一眼",
+  "settings.proactive.p-preset.balanced": "均衡——每 15 分钟看一眼",
   "settings.proactive.p-preset.frequent": "频繁——每 5 分钟看一眼",
   "settings.proactive.p-preset.custom": "自定义——在下方设置",
   "settings.proactive.p-preset.a-preset-fills-in-the": "预设会一并设定查看间隔、每小时与每日上限，以及提前查看的时机。改动“微调”中的任一数字后，这里会切换为“自定义”。",
