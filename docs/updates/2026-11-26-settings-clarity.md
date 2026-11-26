@@ -17,13 +17,16 @@
   - **One rules banner**: a hand-edited or rejected `rules.toml` is reported once, above every
     page, with the only Reload button. The Access rule-file card and the Advanced page's
     `adv-changed` / `adv-rules-note` / Reload duplicate are removed; the Advanced rule-file card
-    keeps Open file, the path and the hand-edit note.
+    keeps Open file, the path and the hand-edit note. Opening Advanced performs a full refresh, so
+    a hand edit that landed while the window stayed focused cannot leave the only Reload hidden;
+    hiding the banner also clears an old reload error from its live region.
   - **Per-card Advanced saves**: Cost caps, Response rhythm, Triggers, Persona and App classes
     each own a form and a Save. A save sends only its group and applies the returned state to its
     own card, so one card's save cannot replace another card's draft; a reload refreshes every
     clean card and leaves only the dirty one alone. Field marks still use the whole page as their
     root, so a whole-set refusal names and focuses the field on whichever card owns it. Each save
     bar is a polite live region, and its confirmation says the values wait for the look loop while
-    that loop is not running.
+    that loop is not running. App classes is the exception: the ask path reads `apps.visual`, so
+    that card's confirmation says the list applies to the next ask now.
   - No `rules.toml` key changes and no new save path. Tests: the settings snapshot asserts
-    `looksActive: false`. The i18n catalog is 518 keys; no usecase (Settings is not covered).
+    `looksActive: false`. The i18n catalog is 519 keys; no usecase (Settings is not covered).

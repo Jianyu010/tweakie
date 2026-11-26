@@ -157,7 +157,9 @@ function showPage(page, focusTitle = false) {
   }
   // Counts move while the window stays open, so the page reads them whenever it is shown.
   if (page === "usage") loadUsage();
-  if (page === "advanced") loadAdvanced();
+  // A full refresh also re-reads the rules banner and rail flag, then redraws Advanced; a bare
+  // `loadAdvanced` would leave the only Reload button hidden after a hand edit lands on disk.
+  if (page === "advanced") refresh();
 }
 
 for (const nav of document.querySelectorAll(".nav-item")) {
@@ -672,6 +674,8 @@ function proactiveOnText(active) {
 function renderRulesBanner(s) {
   const banner = $("rules-banner");
   banner.hidden = !s.rulesNote && !s.rulesChangedOnDisk;
+  // A failed reload wrote its error here; a hidden banner must not keep it for the next one.
+  if (banner.hidden) showStatus("rules-reload-status", "", "muted");
   $("rules-banner-text").textContent = s.rulesNote
     ? tf(
         t(
@@ -1528,7 +1532,8 @@ usageForm = UI.form({
  * card owns it.
  * @param {{ name: string, card: string, read: () => Record<string, any>,
  *   apply: (state: AdvancedState) => void,
- *   beforeSave?: () => RuleViolation[] }} options
+ *   beforeSave?: () => RuleViolation[],
+ *   saved?: () => string }} options
  */
 function advancedCardForm(options) {
   const form = UI.form({
@@ -1547,14 +1552,17 @@ function advancedCardForm(options) {
     },
     beforeSave: options.beforeSave,
     violationRoots: [$("page-advanced")],
-    // Every Advanced group feeds the look loop or its sessions, which this build does not run.
-    saved: () =>
-      looksActive
-        ? t("settings.advanced.saved", "Advanced settings saved and in effect.")
-        : t(
-            "settings.advanced.saved-not-running",
-            "Advanced settings saved. They apply when the look loop runs, which this build does not do yet.",
-          ),
+    // Most groups feed the look loop or its sessions, which this build does not run. A card whose
+    // value is already live (App classes feeds the next ask) passes its own message instead.
+    saved:
+      options.saved ??
+      (() =>
+        looksActive
+          ? t("settings.advanced.saved", "Advanced settings saved and in effect.")
+          : t(
+              "settings.advanced.saved-not-running",
+              "Advanced settings saved. They apply when the look loop runs, which this build does not do yet.",
+            )),
   });
   advancedForms.push(form);
 }
@@ -1605,6 +1613,10 @@ advancedCardForm({
   apply: (state) => {
     /** @type {HTMLTextAreaElement} */ ($("adv-visual-apps")).value = state.visualApps.join("\n");
   },
+  // The ask path reads this list through `rules.apps.is_visual`, so it is live now, not with
+  // the look loop.
+  saved: () =>
+    t("settings.advanced.app-classes-saved", "Saved. The visual app list applies to the next ask and look."),
 });
 
 languageControl = UI.instant({
