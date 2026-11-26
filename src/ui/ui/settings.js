@@ -1368,7 +1368,7 @@ proactiveForm = UI.form({
   name: "proactive",
   root: $("page-proactive"),
   // The settle seconds also appear on Activity; a refusal or a success must mark or clear both.
-  violationRoot: document,
+  violationRoots: [$("page-proactive"), $("page-activity")],
   read: proactiveInputFromForm,
   save: (value) =>
     invoke("save_proactive_rules", {
@@ -1475,7 +1475,8 @@ hotkeyControl = UI.instant({
 });
 
 // The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
-// a refusal marks the field on either page, because both carry the same `data-rule-key`.
+// a refusal marks the field on either page, because both carry the same `data-rule-key`. Both
+// entries are marked and cleared together, and the page the user is on gets the focus.
 activitySettleControl = UI.instant({
   control: activitySettle,
   run: (seconds) => invoke("set_text_span_settle", { seconds: Number(seconds) || 0 }),
@@ -1486,7 +1487,7 @@ activitySettleControl = UI.instant({
   },
   status: $("activity-settle-note"),
   saved: () => "",
-  root: document,
+  root: [$("page-activity"), $("page-proactive")],
 });
 
 $("relaunch-btn").onclick = () => {

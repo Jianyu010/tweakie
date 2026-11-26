@@ -16,7 +16,7 @@
  *   beforeSave?: () => { key: string, message: string }[],
  *   afterSave?: (value: any) => Promise<void> | void,
  *   isEmpty?: (value: any) => boolean,
- *   violationRoot?: ParentNode,
+ *   violationRoots?: ParentNode[],
  *   rules?: boolean,
  * }} FormOptions
  */
@@ -46,9 +46,13 @@ const SettingsUI = (() => {
     return String(error);
   }
 
-  /** Clears the field marks and inline errors inside `root`. @param {ParentNode} root */
-  function clearViolations(root) {
-    for (const input of root.querySelectorAll(".invalid")) {
+  /**
+   * Clears the field marks and inline errors inside one or several roots. Roots are separate
+   * pages, never nested.
+   * @param {ParentNode | ParentNode[]} roots
+   */
+  function clearViolations(roots) {
+    for (const input of queryAll(roots, ".invalid")) {
       input.classList.remove("invalid");
       input.removeAttribute("aria-invalid");
       const described = (input.getAttribute("aria-describedby") ?? "")
@@ -57,18 +61,31 @@ const SettingsUI = (() => {
       if (described.length) input.setAttribute("aria-describedby", described.join(" "));
       else input.removeAttribute("aria-describedby");
     }
-    for (const hint of root.querySelectorAll(".field-error")) hint.remove();
+    for (const hint of queryAll(roots, ".field-error")) hint.remove();
+  }
+
+  /**
+   * `querySelectorAll` over one root or several, in the given order. The order is what decides
+   * where a violation shared by two pages is focused: the page the user acted on comes first.
+   * @param {ParentNode | ParentNode[]} roots
+   * @param {string} selector
+   * @returns {Element[]}
+   */
+  function queryAll(roots, selector) {
+    const list = Array.isArray(roots) ? roots : [roots];
+    return list.flatMap((root) => [...root.querySelectorAll(selector)]);
   }
 
   /**
    * Marks every field that a rule save named, opens its disclosure and focuses the first one.
-   * The mapping is the field's own `data-rule-key`; no page keeps a key → id table.
+   * The mapping is the field's own `data-rule-key`; no page keeps a key → id table. The first
+   * match across the roots, in the order given, is focused and scrolled to.
    * @param {SaveError | unknown} error
-   * @param {ParentNode} root
+   * @param {ParentNode | ParentNode[]} roots
    * @param {boolean} [quiet] Mark fields only; a live preview must not steal focus or unfold.
    */
-  function violations(error, root, quiet = false) {
-    clearViolations(root);
+  function violations(error, roots, quiet = false) {
+    clearViolations(roots);
     const list =
       error && typeof error === "object" && "violations" in error
         ? /** @type {SaveError} */ (error).violations ?? []
@@ -77,10 +94,10 @@ const SettingsUI = (() => {
     let first = null;
     let hintIndex = 0;
     for (const violation of list) {
-      const targets = root.querySelectorAll(
+      for (const target of queryAll(
+        roots,
         /** @type {string} */ (`[data-rule-key="${violation.key}"]`),
-      );
-      for (const target of targets) {
+      )) {
         const input = /** @type {HTMLElement} */ (target);
         input.classList.add("invalid");
         input.setAttribute("aria-invalid", "true");
@@ -123,8 +140,9 @@ const SettingsUI = (() => {
     );
     // One value can be shown on more than one page (the settle seconds today). Marks follow the
     // value, so a refusal on either page highlights every entry and a success clears them all;
-    // fields, status and Save still stay inside the card's own root.
-    const violationRoot = options.violationRoot ?? options.root;
+    // fields, status and Save still stay inside the card's own root, and marks on unrelated cards
+    // are never touched. The caller lists its own page first, so its field is the one focused.
+    const violationRoots = options.violationRoots ?? [options.root];
     let applied = JSON.stringify(options.read());
     let saving = false;
 
@@ -152,10 +170,10 @@ const SettingsUI = (() => {
 
     async function submit() {
       if (saving) return;
-      clearViolations(violationRoot);
+      clearViolations(violationRoots);
       const problems = options.beforeSave?.() ?? [];
       if (problems.length > 0) {
-        violations({ violations: problems }, violationRoot);
+        violations({ violations: problems }, violationRoots);
         status(
           statusElement,
           t("settings.advanced.fix-fields", "Fix the highlighted fields."),
@@ -174,7 +192,7 @@ const SettingsUI = (() => {
       } catch (error) {
         saving = false;
         sync();
-        violations(error, violationRoot);
+        violations(error, violationRoots);
         status(
           statusElement,
           tf(t("settings.form.save-failed", "Could not save: {error}"), { error: errorText(error) }),
@@ -267,7 +285,7 @@ const SettingsUI = (() => {
    *   status: HTMLElement | null,
    *   saved?: string | ((value: any) => string),
    *   after?: (result: any, value: any) => Promise<void> | void,
-   *   root?: ParentNode,
+   *   root?: ParentNode | ParentNode[],
    * }} options
    */
   function instant(options) {
