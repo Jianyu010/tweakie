@@ -63,8 +63,8 @@ pub struct RecorderConfig {
     /// Per-span body cap (`text-span-chars`, default 400): what the ring stores of each read.
     pub text_span_chars: usize,
     /// How long a page must stay still before the Probe reads it (`text-span-settle-secs`,
-    /// default 5). The recorder keeps the setting; the Probe's sampling loop reads it when it
-    /// lands (plan S6).
+    /// default 5). The Probe's sampler reads the live value through
+    /// [`crate::api::Recorder::text_span_settle_secs`], so a rule save applies without a restart.
     pub text_span_settle_secs: u64,
     /// Which frame track the loop runs (spec §5.1). `Text` (the default since plan S5-4) keeps
     /// only stable keyframes (spec §9); `Legacy` is ADR-0003's dense/sparse track, kept as the
@@ -220,9 +220,19 @@ pub(crate) struct Recording {
     /// `text-span-keep` as Settings has it now; the constructor's copy can be stale once the
     /// loaded `rules.toml` differs from the built-in defaults.
     text_span_keep: AtomicUsize,
+    /// `text-span-chars` as Settings has it now. The ring itself is re-capped under the buffer
+    /// lock; this copy lets the Probe slice its next read without taking that lock.
+    text_span_chars: AtomicUsize,
+    /// `text-span-settle-secs` as Settings has it now. The constructor's copy can be stale once
+    /// the loaded `rules.toml` differs from the built-in defaults.
+    text_span_settle_secs: AtomicU64,
     /// Whether page text is remembered at all (`remember_text` in `settings.json`, default on).
     /// The Activity page flips this without a restart; off clears the ring at once.
     text_ring: AtomicBool,
+    /// How many times the ring was emptied without clearing the event track (a conversation
+    /// switch, `remember_text` off). The Probe's sampler compares it with its own copy: a read
+    /// that happened before the clear must not count as handled for the page still in front.
+    text_ring_clears: AtomicU64,
     state: Mutex<Option<Running>>,
     /// Hands each tail a token, so overlapping tails clear only their own capture entry.
     next_tail: AtomicU64,
@@ -403,6 +413,19 @@ fn tail_saw_unchanged(b: &Buffer, tail: Option<&TailCapture>, display: u64) -> b
     })
 }
 
+/// What [`Recording::record_span`] did with a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanOutcome {
+    /// The body entered the ring.
+    Entered,
+    /// The ring already held this target and body: the entry was refreshed, not duplicated.
+    Duplicate,
+    /// The ring was not accepting just then (a pause it saw first, a clear or a resume at or
+    /// after the read, or `remember_text` off). Nothing was stored. The caller may read again;
+    /// this is how the Probe tells a refused body apart from a handled stillness.
+    Refused,
+}
+
 /// Notes that this display was captured during a tail and its screen was unchanged, so its
 /// newest stored frame is still what is on screen.
 fn note_unchanged_screen(b: &mut Buffer, display: u64) {
@@ -423,7 +446,10 @@ impl Recording {
             ))),
             driver,
             text_span_keep: AtomicUsize::new(config.text_span_keep),
+            text_span_chars: AtomicUsize::new(config.text_span_chars),
+            text_span_settle_secs: AtomicU64::new(config.text_span_settle_secs),
             text_ring: AtomicBool::new(config.text_ring),
+            text_ring_clears: AtomicU64::new(0),
             config,
             state: Mutex::new(None),
             next_tail: AtomicU64::new(0),
@@ -453,32 +479,35 @@ impl Recording {
     /// A span read before the ring was last cleared, or before recording last resumed, is
     /// refused even though it arrives after the clear: the Probe may deliver it late, and a body
     /// from the old conversation or from behind a password field must not come back.
-    /// Returns whether a new body entered; an unchanged target refreshes its entry instead.
-    pub(crate) fn record_span(&self, span: TextSpan) -> bool {
+    pub(crate) fn record_span(&self, span: TextSpan) -> SpanOutcome {
         if !self.text_ring.load(Ordering::Relaxed) {
-            return false;
+            return SpanOutcome::Refused;
         }
         // The loop may be up to one tick behind a pause (a password field, the lock screen), and
         // a body read just before it must not land in the ring. `check_pause` clears the ring
         // when the pause begins.
         let now = SystemTime::now();
         if check_pause(&*self.driver, &self.buffer, now) {
-            return false;
+            return SpanOutcome::Refused;
         }
         let mut b = lock(&self.buffer);
         // Another writer may have changed the allowlist without going through this Recorder: the
         // ring may hold text from an app that is no longer allowed.
         sync_policy(&mut b, &*self.driver, now);
         if !b.listening() {
-            return false;
+            return SpanOutcome::Refused;
         }
         // A read stamped exactly at the clear or resume moment is dropped too: on a coarse clock
         // it may be the read the clear was meant to stop. A backward wall-clock step between the
         // read and the clear cannot be told apart by time alone; the clear still empties the ring.
         if span.at <= b.spans_cleared_at || span.at <= b.active_since {
-            return false;
+            return SpanOutcome::Refused;
         }
-        b.spans.record(span)
+        if b.spans.record(span) {
+            SpanOutcome::Entered
+        } else {
+            SpanOutcome::Duplicate
+        }
     }
 
     /// Applies `text-span-keep` / `text-span-chars` from the live rule table: a shorter cap
@@ -486,19 +515,57 @@ impl Recording {
     /// is memory only, so this needs no restart (spec §2.6).
     pub(crate) fn set_text_ring(&self, keep: usize, chars: usize) {
         self.text_span_keep.store(keep, Ordering::Relaxed);
+        self.text_span_chars.store(chars, Ordering::Relaxed);
         let mut b = lock(&self.buffer);
         b.spans.set_max_chars(chars);
+    }
+
+    /// Applies `text-span-settle-secs` from the live rule table. The Probe's sampler reads it
+    /// before every wait; a save therefore changes how long the next page must stay still
+    /// without restarting the sampler.
+    pub(crate) fn set_text_span_settle(&self, secs: u64) {
+        self.text_span_settle_secs.store(secs, Ordering::Relaxed);
+    }
+
+    pub(crate) fn text_ring_enabled(&self) -> bool {
+        self.text_ring.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn text_span_chars(&self) -> usize {
+        self.text_span_chars.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn text_span_settle_secs(&self) -> u64 {
+        self.text_span_settle_secs.load(Ordering::Relaxed)
+    }
+
+    /// The newest event's time, across focus, clicks and scrolls. `None` before the first event
+    /// or after a clear. The Probe's sampler treats a time newer than its last read as a new
+    /// stillness that has to settle again.
+    pub(crate) fn last_activity_at(&self) -> Option<SystemTime> {
+        lock(&self.buffer).events.last_at()
     }
 
     /// Turns page-text memory on or off at once (`remember_text`). Turning it off also empties
     /// the ring: a switch that says no must not hand back what it already holds, even once.
     pub(crate) fn set_text_ring_enabled(&self, enabled: bool) {
-        self.text_ring.store(enabled, Ordering::Relaxed);
+        if self.text_ring.swap(enabled, Ordering::Relaxed) == enabled {
+            return;
+        }
         if !enabled {
             let mut b = lock(&self.buffer);
             b.spans.clear();
             b.spans_cleared_at = SystemTime::now();
         }
+        // A switch either way is a new start: the sampler must not treat the page still in
+        // front as already read from before it.
+        self.text_ring_clears.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many times the ring was emptied without a new attention event. A reader compares it
+    /// with its own copy; a change means the page it handled before must be read again.
+    pub(crate) fn text_ring_clears(&self) -> u64 {
+        self.text_ring_clears.load(Ordering::Relaxed)
     }
 
     /// Applies the frame policy without a restart (spec §5.1, plan S5-3). A switch empties the
@@ -540,6 +607,7 @@ impl Recording {
         let mut b = lock(&self.buffer);
         b.spans.clear();
         b.spans_cleared_at = SystemTime::now();
+        self.text_ring_clears.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The newest `keep` ring entries, oldest first. Tests that care about the ring itself read it

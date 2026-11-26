@@ -8,4 +8,4 @@ pub mod tokens;
 
 pub use cancel::Cancel;
 pub use clock::rfc3339_utc;
-pub use text::one_line;
+pub use text::{one_line, url_host};

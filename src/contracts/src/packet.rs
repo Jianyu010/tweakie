@@ -1,6 +1,6 @@
 use std::time::SystemTime;
 
-use common::{one_line, rfc3339_utc};
+use common::{one_line, rfc3339_utc, url_host};
 use serde::{Deserialize, Serialize};
 
 use crate::payload::{ContextPayload, Freshness, ReaderPart, RecorderPart};
@@ -544,19 +544,6 @@ pub struct EarlierFrame {
 /// Last path component for both `/` and `\` separators.
 fn file_name(path: &str) -> Option<&str> {
     path.rsplit(['/', '\\']).find(|s| !s.is_empty())
-}
-
-/// Host of an absolute URL (`scheme://[user@]host[:port]/...`), without a URL-parsing crate.
-fn url_host(url: &str) -> Option<&str> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if host_port.starts_with('[') {
-        host_port.split_inclusive(']').next()?
-    } else {
-        host_port.split(':').next()?
-    };
-    (!host.is_empty()).then_some(host)
 }
 
 #[cfg(test)]

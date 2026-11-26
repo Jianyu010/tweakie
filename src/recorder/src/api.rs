@@ -8,8 +8,8 @@ use contracts::{AttentionClip, AttentionTail, TailKind, TextSpan};
 use driver::{FocusEvents, OsDriver};
 
 pub use crate::frames::FramePolicy;
-pub use crate::recording::RecorderConfig;
 use crate::recording::Recording;
+pub use crate::recording::{RecorderConfig, SpanOutcome};
 
 /// The rolling attention buffer (ADR-0003). Off until [`Recorder::start`]; memory only.
 pub struct Recorder {
@@ -63,8 +63,9 @@ impl Recorder {
 
     /// Records one body the Probe read while a page stayed still (spec §2.2, #327). The Probe
     /// slices the body; the recorder stores it in memory only, deduplicates an unchanged target,
-    /// and drops it under the ring's clearing policies. Returns whether a new body entered.
-    pub fn record_span(&self, span: TextSpan) -> bool {
+    /// and drops it under the ring's clearing policies. The outcome tells an entered body, the
+    /// same body again, and a refusal (the ring was not accepting just then) apart.
+    pub fn record_span(&self, span: TextSpan) -> SpanOutcome {
         self.recording.record_span(span)
     }
 
@@ -79,6 +80,42 @@ impl Recorder {
     /// also empties the ring at once: the next clip carries screens and events only.
     pub fn set_text_ring_enabled(&self, enabled: bool) {
         self.recording.set_text_ring_enabled(enabled);
+    }
+
+    /// Applies `text-span-settle-secs` from the live rule table, without a restart: the Probe's
+    /// sampler reads the new value before its next wait, so a save changes how long a page must
+    /// stay still before it is read. The app calls this at startup and after every rules save or
+    /// reload.
+    pub fn set_text_span_settle(&self, secs: u64) {
+        self.recording.set_text_span_settle(secs);
+    }
+
+    /// Whether the Probe should read pages at all (`remember_text`). The sampler checks this
+    /// before every read and stops reading at once when it turns off.
+    pub fn text_ring_enabled(&self) -> bool {
+        self.recording.text_ring_enabled()
+    }
+
+    /// Per-span body cap (`text-span-chars`) in force. The sampler slices each read to it.
+    pub fn text_span_chars(&self) -> usize {
+        self.recording.text_span_chars()
+    }
+
+    /// How long a page must stay still before it is read (`text-span-settle-secs`).
+    pub fn text_span_settle_secs(&self) -> u64 {
+        self.recording.text_span_settle_secs()
+    }
+
+    /// The newest focus, click or scroll in the event track, or `None` while it is empty. The
+    /// sampler uses it to tell a still page from one that moved since its last read.
+    pub fn last_activity_at(&self) -> Option<SystemTime> {
+        self.recording.last_activity_at()
+    }
+
+    /// How many times the ring was emptied without new attention (conversation switch,
+    /// `remember_text` either way). The sampler re-reads the page in front when this advances.
+    pub fn text_ring_clears(&self) -> u64 {
+        self.recording.text_ring_clears()
     }
 
     /// Applies the frame policy without a restart (spec §5.1, plan S5-3): `Legacy` keeps ADR-0003's
@@ -2134,12 +2171,19 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "first", 1)));
-        assert!(
-            !r.record_span(span("example.com", "first", 1)),
+        assert_eq!(
+            r.record_span(span("example.com", "first", 1)),
+            SpanOutcome::Entered
+        );
+        assert_eq!(
+            r.record_span(span("example.com", "first", 1)),
+            SpanOutcome::Duplicate,
             "an unchanged page stays one entry"
         );
-        assert!(r.record_span(span("example.com", "second", 2)));
+        assert_eq!(
+            r.record_span(span("example.com", "second", 2)),
+            SpanOutcome::Entered
+        );
         assert_eq!(r.recording.spans(10).len(), 2);
 
         r.clear_spans();
@@ -2161,9 +2205,18 @@ mod tests {
             },
         );
         r.start();
-        assert!(r.record_span(span("first.example", "page one", 1)));
-        assert!(r.record_span(span("second.example", "page two", 2)));
-        assert!(r.record_span(span("third.example", "page three", 3)));
+        assert_eq!(
+            r.record_span(span("first.example", "page one", 1)),
+            SpanOutcome::Entered
+        );
+        assert_eq!(
+            r.record_span(span("second.example", "page two", 2)),
+            SpanOutcome::Entered
+        );
+        assert_eq!(
+            r.record_span(span("third.example", "page three", 3)),
+            SpanOutcome::Entered
+        );
 
         let texts: Vec<_> = r
             .snapshot(window())
@@ -2184,7 +2237,10 @@ mod tests {
         let r = Recorder::with_config(Arc::new(FakeDriver::default()), fast());
         r.start();
         for index in 0..3 {
-            assert!(r.record_span(span("example.com", &format!("page {index}"), index as u64)));
+            assert_eq!(
+                r.record_span(span("example.com", &format!("page {index}"), index as u64)),
+                SpanOutcome::Entered
+            );
         }
         r.set_text_ring(2, 4);
         let clip = r.snapshot(window());
@@ -2205,19 +2261,58 @@ mod tests {
     }
 
     #[test]
+    fn the_sampler_reads_the_live_caps_and_the_settle_interval() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver, fast());
+        r.start();
+        assert!(r.text_ring_enabled());
+        r.set_text_ring(3, 120);
+        r.set_text_span_settle(9);
+        assert_eq!(r.text_span_chars(), 120);
+        assert_eq!(r.text_span_settle_secs(), 9);
+        r.set_text_ring_enabled(false);
+        assert!(!r.text_ring_enabled());
+        assert!(
+            eventually(|| r.last_activity_at().is_some()),
+            "the sampler needs the event ring's newest moment"
+        );
+        r.stop();
+    }
+
+    #[test]
     fn the_text_memory_switch_also_empties_what_it_held() {
         let r = Recorder::with_config(Arc::new(FakeDriver::default()), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "before", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "before", 1)),
+            SpanOutcome::Entered
+        );
         r.set_text_ring_enabled(false);
         assert!(
             r.recording.spans(10).is_empty(),
             "a switch that says no must not hand back what it already holds"
         );
-        assert!(!r.record_span(span("example.com", "while off", 2)));
+        assert_eq!(
+            r.record_span(span("example.com", "while off", 2)),
+            SpanOutcome::Refused
+        );
         r.set_text_ring_enabled(true);
-        assert!(r.record_span(span("example.com", "after", 3)));
+        assert_eq!(
+            r.record_span(span("example.com", "after", 3)),
+            SpanOutcome::Entered
+        );
         assert_eq!(r.recording.spans(10)[0].text, "after");
+        // The sampler must re-read the page in front after a clear with no new event.
+        let clears = r.text_ring_clears();
+        assert!(clears >= 2, "each switch is a new start");
+        r.set_text_ring_enabled(true);
+        assert_eq!(
+            r.text_ring_clears(),
+            clears,
+            "an unchanged switch is not a new start"
+        );
+        r.clear_spans();
+        assert_eq!(r.text_ring_clears(), clears + 1);
         r.stop();
     }
 
@@ -2255,8 +2350,9 @@ mod tests {
             clip.frames.iter().all(|f| f.cursor_crop.is_none()),
             "a keyframe is compared on the screen alone and carries no crop"
         );
-        assert!(
+        assert_eq!(
             r.record_span(span("example.com", "body", 1)),
+            SpanOutcome::Entered,
             "the text ring is unaffected by the frame policy"
         );
         assert_eq!(r.snapshot(window()).spans.len(), 1);
@@ -2409,7 +2505,10 @@ mod tests {
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
         assert!(r.snapshot(window()).spans.is_empty());
-        assert!(r.record_span(span("example.com", "first", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "first", 1)),
+            SpanOutcome::Entered
+        );
         assert_eq!(r.snapshot(window()).spans.len(), 1);
         r.stop();
     }
@@ -2417,7 +2516,10 @@ mod tests {
     #[test]
     fn a_body_is_not_recorded_while_the_recorder_is_stopped() {
         let r = Recorder::with_config(Arc::new(FakeDriver::default()), fast());
-        assert!(!r.record_span(span("example.com", "first", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "first", 1)),
+            SpanOutcome::Refused
+        );
         assert!(r.recording.spans(10).is_empty());
     }
 
@@ -2426,11 +2528,15 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "first", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "first", 1)),
+            SpanOutcome::Entered
+        );
 
         *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
-        assert!(
-            !r.record_span(span("example.com", "typed into a password field", 2)),
+        assert_eq!(
+            r.record_span(span("example.com", "typed into a password field", 2)),
+            SpanOutcome::Refused,
             "the read just before a pause does not land in the ring"
         );
         assert!(r.recording.spans(10).is_empty());
@@ -2442,7 +2548,10 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "first", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "first", 1)),
+            SpanOutcome::Entered
+        );
 
         r.set_allowed_apps(vec!["com.apple.mail".into()]);
         assert!(
@@ -2457,18 +2566,27 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "before", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "before", 1)),
+            SpanOutcome::Entered
+        );
 
         // Another in-process writer replaces the allowlist without going through this Recorder.
         driver.set_allowed_apps(vec!["com.apple.mail".into()]);
         // A body read before the change was noticed is dropped, not stored under the new policy.
-        assert!(!r.record_span(span("example.com", "read before the change was seen", 2)));
+        assert_eq!(
+            r.record_span(span("example.com", "read before the change was seen", 2)),
+            SpanOutcome::Refused
+        );
         assert!(
             r.recording.spans(10).is_empty(),
             "text from an app that may no longer be allowed must not be handed back"
         );
         // A body read after the change is the ring's next entry.
-        assert!(r.record_span(span("example.com", "after", 3)));
+        assert_eq!(
+            r.record_span(span("example.com", "after", 3)),
+            SpanOutcome::Entered
+        );
         let spans = r.recording.spans(10);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].text, "after");
@@ -2480,7 +2598,10 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "read under the old allowlist", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "read under the old allowlist", 1)),
+            SpanOutcome::Entered
+        );
         assert_eq!(r.snapshot(window()).spans.len(), 1);
 
         // Another writer revokes access without going through this Recorder. The next read of the
@@ -2519,8 +2640,9 @@ mod tests {
 
         // The voided clip moved the buffer onto the new revision in the same step. A stale cache
         // would clear again on this read and refuse a body read after the change (F5).
-        assert!(
+        assert_eq!(
             r.record_span(span("example.com", "after the change", 1)),
+            SpanOutcome::Entered,
             "a body read after the change is accepted at once"
         );
         r.stop();
@@ -2554,7 +2676,10 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "before", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "before", 1)),
+            SpanOutcome::Entered
+        );
 
         // Another writer changes the driver's policy; this Recorder has not seen it yet.
         driver.set_allowed_apps(vec!["com.apple.mail".into()]);
@@ -2573,18 +2698,27 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "previous conversation", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "previous conversation", 1)),
+            SpanOutcome::Entered
+        );
 
         r.clear_spans();
         // The Probe may deliver a read that began before the switch: it must not re-enter.
-        assert!(!r.record_span(span_at(
-            "example.com",
-            "read before the switch",
-            2,
-            SystemTime::now() - Duration::from_secs(1)
-        )));
+        assert_eq!(
+            r.record_span(span_at(
+                "example.com",
+                "read before the switch",
+                2,
+                SystemTime::now() - Duration::from_secs(1)
+            )),
+            SpanOutcome::Refused
+        );
         assert!(r.recording.spans(10).is_empty());
-        assert!(r.record_span(span("example.com", "after the switch", 3)));
+        assert_eq!(
+            r.record_span(span("example.com", "after the switch", 3)),
+            SpanOutcome::Entered
+        );
         assert_eq!(r.recording.spans(10).len(), 1);
         r.stop();
     }
@@ -2594,7 +2728,10 @@ mod tests {
         let driver = Arc::new(FakeDriver::default());
         let r = Recorder::with_config(driver.clone(), fast());
         r.start();
-        assert!(r.record_span(span("example.com", "before the pause", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "before the pause", 1)),
+            SpanOutcome::Entered
+        );
 
         *driver.paused.lock().unwrap() = Some(PauseReason::SecureInput);
         assert!(eventually(|| {
@@ -2610,13 +2747,16 @@ mod tests {
             "example.com",
             "after the pause",
             2
-        ))));
-        assert!(!r.record_span(span_at(
-            "example.com",
-            "read during the pause",
-            3,
-            SystemTime::now() - Duration::from_secs(30)
-        )));
+        )) == SpanOutcome::Entered));
+        assert_eq!(
+            r.record_span(span_at(
+                "example.com",
+                "read during the pause",
+                3,
+                SystemTime::now() - Duration::from_secs(30)
+            )),
+            SpanOutcome::Refused
+        );
         let texts: Vec<_> = r
             .recording
             .spans(10)
@@ -2638,7 +2778,10 @@ mod tests {
             },
         );
         r.start();
-        assert!(!r.record_span(span("example.com", "first", 1)));
+        assert_eq!(
+            r.record_span(span("example.com", "first", 1)),
+            SpanOutcome::Refused
+        );
         assert!(r.recording.spans(10).is_empty());
         r.stop();
     }

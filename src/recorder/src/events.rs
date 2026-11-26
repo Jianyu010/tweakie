@@ -141,6 +141,16 @@ impl EventTrack {
             .collect()
     }
 
+    /// The newest event's time, or `None` when the track is empty. The Probe's sampler uses it
+    /// to tell whether the page has been still since its last read: any focus, click or scroll
+    /// after that read means a new stillness has to settle first. The ring is ordered by push,
+    /// and an input event can be reported after a focus event with a later time (the click's
+    /// element lookup finishes after the fact), so this is the maximum time, not the last one
+    /// pushed.
+    pub(crate) fn last_at(&self) -> Option<SystemTime> {
+        self.events.iter().map(|event| event.at).max()
+    }
+
     /// The moments frames are tied to (`frames.rs`): every focus change and click, and each
     /// run of scrolls once it has settled, `SETTLE` after its last scroll with no scroll, focus
     /// change or click in between, up to `now`.
@@ -337,5 +347,29 @@ mod tests {
             track.push(t(i / 100), AttentionEventKind::Scroll { display: 1 });
         }
         assert_eq!(track.since(t(0)).len(), MAX_EVENTS);
+    }
+
+    #[test]
+    fn last_at_is_the_newest_time_not_the_last_pushed() {
+        let mut track = EventTrack::new(Duration::from_secs(600));
+        track.focus(t(9), Some("Safari".into()), Some("Paper".into()), None);
+        // The click's element lookup finishes after the focus change was pushed: the track now
+        // ends with an older moment, but the page has been still since the newer one.
+        track.push(
+            t(8),
+            AttentionEventKind::Click {
+                display: 1,
+                x: 0.0,
+                y: 0.0,
+                element: None,
+            },
+        );
+        assert_eq!(
+            track.last_at(),
+            Some(t(9)),
+            "the sampler waits for the newest moment, not the newest push"
+        );
+        track.clear();
+        assert_eq!(track.last_at(), None);
     }
 }
