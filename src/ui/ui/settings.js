@@ -7,6 +7,9 @@
 const TAURI = /** @type {any} */ (window).__TAURI__;
 const { invoke } = TAURI.core;
 const { listen } = TAURI.event;
+// The component runtime is a classic script loaded before this file; it is the only global.
+// @ts-ignore -- declared in settings-ui.js
+const UI = SettingsUI;
 
 /**
  * @typedef {{ id: string, title: string }} Choice
@@ -94,6 +97,30 @@ let usageRules = {
   pricePerMOutput: null,
 };
 
+/** Form and immediate controllers are created in the wiring section, before the first refresh. */
+/** @type {any} */
+let modelForm = null;
+/** @type {any} */
+let apiForm = null;
+/** @type {any} */
+let proactiveForm = null;
+/** @type {any} */
+let usageForm = null;
+/** @type {any} */
+let advancedForm = null;
+/** @type {any} */
+let languageControl = null;
+/** @type {any} */
+let agentControl = null;
+/** @type {any} */
+let recordControl = null;
+/** @type {any} */
+let rememberControl = null;
+/** @type {any} */
+let hotkeyControl = null;
+/** @type {any} */
+let activitySettleControl = null;
+
 /* ---- Pages ---------------------------------------------------------------- */
 
 /** @type {string} */
@@ -148,9 +175,7 @@ function flagPage(page, show) {
 
 /** @param {string} id @param {string} text @param {"muted" | "ok" | "warn" | "error"} [kind] */
 function showStatus(id, text, kind = "muted") {
-  const element = $(id);
-  element.className = kind === "muted" ? "status" : `status ${kind}`;
-  element.textContent = text;
+  UI.status($(id), text, kind);
 }
 
 /** @param {HTMLSelectElement} select @param {Choice[]} choices @param {string} value */
@@ -172,7 +197,8 @@ function effectiveLanguage(s, choice) {
 
 /** @param {SettingsState} s */
 function renderLanguage(s) {
-  languageSelect.value = s.language;
+  if (languageControl) languageControl.refresh(s.language);
+  else languageSelect.value = s.language;
   // Restarting is only offered when the saved choice would actually change the interface.
   $("relaunch-row").hidden = effectiveLanguage(s, s.language) === s.activeLanguage;
 }
@@ -288,19 +314,19 @@ async function refresh() {
   const s = await invoke("settings_state");
   renderLanguage(s);
   fill(agentSelect, s.agents, s.agent);
+  agentControl?.adopt();
   fill(hotkeySelect, s.hotkeys, s.hotkey);
-  recordActivity.checked = s.recordActivity;
-  rememberText.checked = s.rememberText;
-  if (proactiveDirty) {
-    // A refresh fired by another control must not overwrite un-saved Proactive values (F6).
-    /** @type {HTMLInputElement} */ ($("p-enabled")).checked = s.proactive.enabled;
-  } else {
-    fillProactive(s.proactive);
-  }
+  hotkeyControl?.adopt();
+  if (recordControl) recordControl.refresh(s.recordActivity);
+  else recordActivity.checked = s.recordActivity;
+  if (rememberControl) rememberControl.refresh(s.rememberText);
+  else rememberText.checked = s.rememberText;
+  /** @type {HTMLInputElement} */ ($("p-enabled")).checked = s.proactive.enabled;
+  proactiveForm?.refresh(s.proactive);
   renderActivityMemory(s);
   applyConsent(s.proactiveConsent);
-  // Same rule for the Usage form: an edit waits for its own Save (F13).
-  if (!usageDirty) fillUsageRules(s.usageRules);
+  // A draft waits for its own Save; a clean form follows the state.
+  usageForm?.refresh(s.usageRules);
   if (!savingAllowedApps) {
     allowedApps = s.allowedApps;
     staleApps = s.staleApps;
@@ -317,8 +343,7 @@ async function refresh() {
   $("api").hidden = !isApiAgent(s.agent);
   keySaved = s.apiKeySaved;
   if (isApiAgent(s.agent)) {
-    // Same rule as the other forms: an edit waits for its own Save (F8).
-    if (!modelDirty) fillModelFields(s);
+    modelForm?.refresh(s);
     renderSecretStatus(s);
   }
 
@@ -361,7 +386,7 @@ async function refresh() {
   if (currentPage === "advanced") {
     setAdvancedChanged(s.rulesChangedOnDisk);
     // Redraw from the file unless the page holds edits its own Save has not accepted yet.
-    if (!advancedDirty) loadAdvanced();
+    loadAdvanced();
   }
 }
 
@@ -413,7 +438,15 @@ function renderPermissions(s) {
         textContent: t("settings.access.grant", "Grant…"),
         className: "btn",
       });
-      grant.onclick = () => invoke("request_permission", { id: p.id }).catch(alert);
+      grant.onclick = async () => {
+        try {
+          await invoke("request_permission", { id: p.id });
+          showStatus("perm-status", "", "muted");
+          await refresh();
+        } catch (e) {
+          showStatus("perm-status", errorText(e), "error");
+        }
+      };
       row.append(grant);
     }
     return row;
@@ -525,20 +558,21 @@ function renderAllowedApps() {
 }
 
 async function loadRunningApps() {
-  const note = $("allowed-app-note");
-  note.className = "status";
-  note.textContent = t("settings.access.loading", "Loading running apps…");
+  UI.status($("allowed-app-note"), t("settings.access.loading", "Loading running apps…"), "muted");
   try {
     runningApps = await invoke("running_apps");
     runningAppsKnown = true;
-    note.textContent = "";
+    UI.status($("allowed-app-note"), "", "muted");
   } catch (e) {
     runningApps = [];
     runningAppsKnown = false;
-    note.className = "status warn";
-    note.textContent = tf(
-      t("settings.access.load-failed", "Could not list running apps: {error}. Saved permissions are unchanged."),
-      { error: String(e) },
+    UI.status(
+      $("allowed-app-note"),
+      tf(
+        t("settings.access.load-failed", "Could not list running apps: {error}. Saved permissions are unchanged."),
+        { error: String(e) },
+      ),
+      "warn",
     );
   }
   renderAllowedApps();
@@ -551,9 +585,7 @@ async function saveAppAccess(app, allow) {
   const kept = allowedApps.filter((entry) => appKey(entry.id) !== appKey(app.id));
   allowedApps = allow ? [...kept, { id: app.id, label: app.label }] : kept;
   savingAllowedApps = true;
-  const note = $("allowed-app-note");
-  note.className = "status";
-  note.textContent = "";
+  UI.status($("allowed-app-note"), "", "muted");
   renderAllowedApps();
   try {
     /** @type {AllowedAppsState} */
@@ -562,8 +594,7 @@ async function saveAppAccess(app, allow) {
     staleApps = saved.staleApps;
   } catch (e) {
     allowedApps = previous;
-    note.className = "status warn";
-    note.textContent = String(e);
+    UI.status($("allowed-app-note"), String(e), "warn");
   } finally {
     savingAllowedApps = false;
     renderAllowedApps();
@@ -571,27 +602,6 @@ async function saveAppAccess(app, allow) {
 }
 
 /* ---- Proactive ------------------------------------------------------------ */
-
-/** DOM id ↔ field name of `ProactiveSettings`, in the order the page shows them. */
-const PROACTIVE_FIELDS = [
-  ["p-look-every", "lookEverySecs"],
-  ["p-body-chars", "bodyChars"],
-  ["p-dialogue-body", "dialogueBodyChars"],
-  ["p-text-floor", "textFloor"],
-  ["p-dwell-first", "dwellFirstMins"],
-  ["p-dwell-second", "dwellSecondMins"],
-  ["p-idle-return", "idleReturnMins"],
-  ["p-span-chars", "textSpanChars"],
-  ["p-span-keep", "textSpanKeep"],
-  ["p-span-settle", "textSpanSettleSecs"],
-  ["p-digest-chars", "digestSpanChars"],
-  ["p-digest-spans", "digestSpansPerCall"],
-  ["p-history", "historyLooks"],
-  ["p-calls", "maxCallsPerHour"],
-  ["p-bubbles", "maxBubblesPerDay"],
-  ["p-dedup", "dedupTopicMins"],
-  ["p-max-tokens", "maxTokensPerHour"],
-];
 
 /** @param {string} id */
 function fieldNumber(id) {
@@ -603,20 +613,6 @@ function fieldNumber(id) {
 let proactiveConsent = "unasked";
 /** The user tried the switch while the question was unanswered: show it now. */
 let consentPromptWanted = false;
-/**
- * The Proactive fields hold edits not saved yet. A rules-changed refresh then leaves them alone:
- * toggling the switch or saving another page must not revert typed values (F6).
- */
-let proactiveDirty = false;
-/** The Activity settle field has an edit that its save has not accepted yet (F13). */
-let activityDirty = false;
-/** The Usage form has an edit that its Save has not accepted yet (F13). */
-let usageDirty = false;
-/**
- * The Model form holds edits not saved yet. A background refresh (window focus, a rules or
- * recording event) then leaves the endpoint, model id and image switch alone (F8).
- */
-let modelDirty = false;
 
 /** @param {string} consent */
 function applyConsent(consent) {
@@ -636,13 +632,18 @@ function applyProactiveState(state) {
   applyConsent(state.consent);
 }
 
-/** @param {ProactiveSettings} p */
+/**
+ * Writes the tuning fields from a saved view. The page's inputs carry their own field names, so
+ * this does not keep a second id list in step with the HTML.
+ * @param {ProactiveSettings} p
+ */
 function fillProactive(p) {
   /** @type {HTMLInputElement} */ ($("p-enabled")).checked = p.enabled;
-  for (const [id, key] of PROACTIVE_FIELDS) {
-    /** @type {any} */ (/** @type {HTMLInputElement} */ ($(id))).value = String(p[key]);
+  for (const element of document.querySelectorAll("#page-proactive [data-field]")) {
+    const input = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
+    const key = input.dataset.field;
+    if (key) input.value = String(/** @type {any} */ (p)[key]);
   }
-  /** @type {HTMLSelectElement} */ ($("p-image-consent")).value = p.imageConsent;
   renderProactiveCost(p);
 }
 
@@ -654,7 +655,11 @@ function fillProactive(p) {
  */
 function renderActivityMemory(s) {
   // A refresh from another control must not overwrite a value typed here but not yet saved.
-  if (!activityDirty) activitySettle.value = String(s.proactive.textSpanSettleSecs);
+  if (activitySettleControl) {
+    activitySettleControl.refresh(String(s.proactive.textSpanSettleSecs));
+  } else {
+    activitySettle.value = String(s.proactive.textSpanSettleSecs);
+  }
   const minutes = Math.round(s.eventRetentionSecs / 60);
   $("activity-retention").textContent = tf(
     t(
@@ -701,16 +706,20 @@ function renderProactiveCost(preview, violations = []) {
       bubbles: bubbleText,
     },
   );
-  renderViolations(violations);
+  // A preview is advisory: mark the fields, never move focus or unfold a card while typing.
+  UI.violations({ violations }, proactiveForm?.root ?? $("page-proactive"), true);
 }
 
+/** The saved part of the Proactive form; the switch is immediate and not a draft. */
 function proactiveInputFromForm() {
   /** @type {any} */
-  const input = {
-    enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
-    imageConsent: /** @type {HTMLSelectElement} */ ($("p-image-consent")).value,
-  };
-  for (const [id, key] of PROACTIVE_FIELDS) input[key] = fieldNumber(id);
+  const input = {};
+  for (const element of document.querySelectorAll("#page-proactive [data-field]")) {
+    const field = /** @type {HTMLInputElement | HTMLSelectElement} */ (element);
+    const key = field.dataset.field;
+    if (!key) continue;
+    input[key] = field instanceof HTMLSelectElement ? field.value : Number(field.value) || 0;
+  }
   return input;
 }
 
@@ -735,89 +744,6 @@ async function runPreview() {
 }
 
 /* ---- Rule errors --------------------------------------------------------- */
-
-/**
- * Rule keys of the `[proactive]` table → the inputs that show them. The page's ids abbreviate
- * (`p-span-keep` for `text-span-keep`), so the mapping is explicit rather than derived from the
- * key. `text-span-settle-secs` has two entries — the Proactive page and the Activity page — and a
- * refusal highlights both.
- * @type {Record<string, string[]>}
- */
-const PROACTIVE_FIELD_IDS = {
-  "look-every-secs": ["p-look-every"],
-  "body-chars": ["p-body-chars"],
-  "dialogue-body-chars": ["p-dialogue-body"],
-  "text-floor": ["p-text-floor"],
-  "dwell-first-mins": ["p-dwell-first"],
-  "dwell-second-mins": ["p-dwell-second"],
-  "idle-return-mins": ["p-idle-return"],
-  "text-span-chars": ["p-span-chars"],
-  "text-span-keep": ["p-span-keep"],
-  "text-span-settle-secs": ["p-span-settle", "a-span-settle"],
-  "digest-span-chars": ["p-digest-chars"],
-  "digest-spans-per-call": ["p-digest-spans"],
-  "history-looks": ["p-history"],
-  "max-calls-per-hour": ["p-calls"],
-  "max-bubbles-per-day": ["p-bubbles"],
-  "dedup-topic-mins": ["p-dedup"],
-  "max-tokens-per-hour": ["p-max-tokens"],
-};
-
-/**
- * The dotted rule key a violation names → the inputs that show it.
- * @param {string} key
- * @returns {string[]}
- */
-function fieldsForViolation(key) {
-  const [table, name] = key.split(".");
-  if (table === "proactive") return PROACTIVE_FIELD_IDS[name] ?? [];
-  if (table === "usage") {
-    const id = USAGE_FIELD_IDS[name];
-    return id ? [id] : [];
-  }
-  // Advanced rows are rendered from Rust's own field list, so the key→input mapping is built
-  // while they render instead of being copied here.
-  if (table === "budgets" || table === "debounce" || table === "persona") {
-    const id = ADVANCED_RULE_IDS.get(key);
-    return id ? [id] : [];
-  }
-  return [];
-}
-
-/** @type {Record<string, string>} */
-const USAGE_FIELD_IDS = {
-  persist: "u-persist",
-  "retain-days": "u-retain",
-  "detail-keep": "u-detail",
-  "show-cost": "u-show-cost",
-  "price-per-m-input": "u-price-in",
-  "price-per-m-output": "u-price-out",
-};
-
-/** @param {RuleViolation[]} violations */
-function renderViolations(violations) {
-  clearViolations();
-  for (const v of violations) {
-    for (const id of fieldsForViolation(v.key)) {
-      const input = document.getElementById(id);
-      if (!input) continue;
-      input.classList.add("invalid");
-      input.setAttribute("aria-invalid", "true");
-      const hint = document.createElement("div");
-      hint.className = "field-error";
-      hint.textContent = v.message;
-      (input.closest(".field") ?? input.parentElement)?.append(hint);
-    }
-  }
-}
-
-function clearViolations() {
-  for (const input of document.querySelectorAll(".invalid")) {
-    input.classList.remove("invalid");
-    input.removeAttribute("aria-invalid");
-  }
-  for (const hint of document.querySelectorAll(".field-error")) hint.remove();
-}
 
 /** The one-line text for a refused save (the fields carry the details). @param {unknown} e */
 function errorText(e) {
@@ -1102,13 +1028,13 @@ async function loadUsage() {
       weekStart: startOfWeek(),
     });
     renderUsage(view);
-    status.className = "status";
-    status.textContent = "";
+    UI.status(status, "", "muted");
   } catch (e) {
-    status.className = "status warn";
-    status.textContent = tf(t("settings.usage.load-failed", "Could not read usage: {error}"), {
-      error: String(e),
-    });
+    UI.status(
+      status,
+      tf(t("settings.usage.load-failed", "Could not read usage: {error}"), { error: String(e) }),
+      "warn",
+    );
   }
 }
 
@@ -1119,14 +1045,10 @@ async function loadUsage() {
  * values, defaults and ranges all come from `advanced_state`, so the page cannot drift from the
  * tables that enforce them; this file only lays them out and remembers which row changed.
  */
-let advancedDirty = false;
 /** rules.toml exists but was rejected: the defaults are in effect, so the page must say so. */
 let rulesRejected = false;
 /** @type {AdvancedState | null} */
 let advancedView = null;
-/** rules key (`budgets.oneshot-model-max-tokens`) → the input that shows it. */
-/** @type {Map<string, string>} */
-const ADVANCED_RULE_IDS = new Map();
 
 /** @param {string} word */
 function titleCase(word) {
@@ -1177,7 +1099,8 @@ function advancedRow(field) {
   input.max = String(field.max);
   input.value = String(field.value);
   input.setAttribute("aria-label", field.label);
-  ADVANCED_RULE_IDS.set(field.rulesKey, input.id);
+  input.dataset.field = `adv-${field.key}`;
+  input.dataset.ruleKey = field.rulesKey;
   const unit = Object.assign(document.createElement("span"), { className: "hint", textContent: field.unit });
   const reset = Object.assign(document.createElement("button"), {
     className: "btn ghost row-reset",
@@ -1190,10 +1113,7 @@ function advancedRow(field) {
     dot.hidden = !changed;
     reset.hidden = !changed;
   };
-  input.addEventListener("input", () => {
-    advancedDirty = true;
-    sync();
-  });
+  input.addEventListener("input", sync);
   reset.onclick = () => {
     input.value = String(field.default);
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1251,9 +1171,7 @@ function renderActivation(rows) {
     );
     toggle.checked = row.enabled;
     toggle.dataset.activationId = row.id;
-    toggle.addEventListener("change", () => {
-      advancedDirty = true;
-    });
+    toggle.dataset.field = `activation-${row.id}`;
     label.append(text, toggle);
     return label;
   }));
@@ -1269,7 +1187,6 @@ function setAdvancedChanged(changed) {
 /** @param {AdvancedState} state */
 function renderAdvanced(state) {
   advancedView = state;
-  ADVANCED_RULE_IDS.clear();
   renderAdvancedFields("adv-budgets", state.budgets);
   renderAdvancedFields("adv-debounce", state.debounce);
   renderAdvancedFields("adv-persona", state.persona);
@@ -1289,14 +1206,14 @@ function renderAdvanced(state) {
  * @param {boolean} [force]
  */
 async function loadAdvanced(force = false) {
-  if (advancedDirty && !force) return;
+  if (!advancedForm) return;
+  if (advancedForm.isDirty() && !force) return;
   try {
     /** @type {AdvancedState} */
     const state = await invoke("advanced_state");
     // Edits started while the read was in flight: keep them.
-    if (advancedDirty && !force) return;
-    advancedDirty = false;
-    renderAdvanced(state);
+    if (advancedForm.isDirty() && !force) return;
+    advancedForm.refresh(state, force);
   } catch (e) {
     showStatus(
       "adv-rules-status",
@@ -1397,23 +1314,156 @@ async function checkClaudeCode() {
 
 /* ---- Wiring --------------------------------------------------------------- */
 
-languageSelect.onchange = async () => {
-  try {
-    await invoke("set_language", { language: languageSelect.value });
+modelForm = UI.form({
+  name: "model",
+  root: $("model-endpoint-card"),
+  read: () => ({
+    baseUrl: baseUrl.value.trim(),
+    model: modelInput.value.trim(),
+    supportsImages: supportsImages.checked,
+  }),
+  save: (value) => invoke("save_model", value),
+  apply: (s) => fillModelFields(s),
+  saved: () => t("settings.model.saved", "Model settings saved."),
+  afterSave: async () => {
     await refresh();
-    const needsRelaunch = !$("relaunch-row").hidden;
-    showStatus(
-      "general-status",
-      needsRelaunch
-        ? t("settings.general.saved-needs-relaunch", "Language saved. Relaunch Tweakie to apply it.")
-        : t("settings.general.saved", "Language saved."),
-      "ok",
-    );
-  } catch (e) {
-    showStatus("general-status", String(e), "error");
-    refresh();
-  }
-};
+  },
+});
+
+apiForm = UI.form({
+  name: "api-key",
+  root: $("api-key-card"),
+  read: () => ({ key: apiKey.value.trim() }),
+  save: async ({ key }) => {
+    if (!key) throw new Error(t("settings.model.key-first", "Enter a key first."));
+    await invoke("save_api_key", { key });
+    apiKey.value = "";
+  },
+  apply: () => {},
+  saved: () => t("settings.model.key-saved", "Key saved in secure storage."),
+  afterSave: async () => {
+    await refresh();
+  },
+});
+
+proactiveForm = UI.form({
+  name: "proactive",
+  root: $("page-proactive"),
+  read: proactiveInputFromForm,
+  save: (value) =>
+    invoke("save_proactive_rules", {
+      input: {
+        ...value,
+        enabled: /** @type {HTMLInputElement} */ ($("p-enabled")).checked,
+      },
+    }),
+  apply: (/** @type {ProactiveState | ProactiveSettings} */ value) => {
+    // A load passes the tuning table; a save passes the state that also carries the switch and
+    // consent answer. Both end with the fields showing the accepted values.
+    if ("view" in value) {
+      fillProactive(value.view);
+      applyProactiveState(value);
+    } else {
+      fillProactive(value);
+    }
+  },
+  saved: () => t("settings.proactive.saved", "Proactive settings saved and in effect."),
+});
+
+usageForm = UI.form({
+  name: "usage",
+  root: $("usage-kept"),
+  read: usageRuleInputFromForm,
+  save: (input) => invoke("save_usage_rules", { input }),
+  apply: fillUsageRules,
+  saved: () =>
+    t(
+      "settings.usage.saved",
+      "Usage settings saved. Keeping totals on disk takes effect from the next launch.",
+    ),
+  afterSave: loadUsage,
+});
+
+advancedForm = UI.form({
+  name: "advanced",
+  root: $("page-advanced"),
+  read: advancedInputFromForm,
+  save: (input) => {
+    if (!advancedView) throw new Error(t("settings.advanced.not-loaded", "Advanced values are not loaded yet."));
+    return invoke("save_advanced", { input });
+  },
+  apply: renderAdvanced,
+  beforeSave: () => (advancedView ? advancedProblems() : []),
+  saved: () => t("settings.advanced.saved", "Advanced settings saved and in effect."),
+});
+
+languageControl = UI.instant({
+  control: languageSelect,
+  run: (value) => invoke("set_language", { language: value }),
+  after: () => refresh(),
+  status: $("general-status"),
+  saved: () =>
+    $("relaunch-row").hidden
+      ? t("settings.general.saved", "Language saved.")
+      : t("settings.general.saved-needs-relaunch", "Language saved. Relaunch Tweakie to apply it."),
+});
+
+agentControl = UI.instant({
+  control: agentSelect,
+  run: async (value) => {
+    await invoke("set_agent", { agent: value });
+    apiKey.value = "";
+    // A new agent redraws its own endpoint hints, so a draft is discarded with the old agent.
+    modelForm?.discard();
+  },
+  after: async (_result, value) => {
+    await refresh();
+    showStatus("connection-status", "", "muted");
+    testButton.disabled = false;
+    if (value === "claude-code") checkClaudeCode();
+  },
+  status: $("model-status"),
+  saved: () => "",
+});
+
+recordControl = UI.instant({
+  control: recordActivity,
+  run: (enabled) => invoke("set_record_activity", { enabled }),
+  after: () => refresh(),
+  status: $("record-status"),
+  saved: () => "",
+});
+
+rememberControl = UI.instant({
+  control: rememberText,
+  run: (enabled) => invoke("set_remember_text", { enabled }),
+  after: () => refresh(),
+  status: $("remember-status"),
+  saved: () => "",
+});
+
+hotkeyControl = UI.instant({
+  control: hotkeySelect,
+  run: (hotkey) => invoke("set_hotkey", { hotkey }),
+  after: () => refresh(),
+  status: $("hotkey-status"),
+  saved: () => "",
+});
+
+// The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
+// a refusal marks the field on either page, because both carry the same `data-rule-key`.
+activitySettleControl = UI.instant({
+  control: activitySettle,
+  run: (seconds) => invoke("set_text_span_settle", { seconds: Number(seconds) || 0 }),
+  after: (/** @type {ProactiveState} */ state) => {
+    activitySettle.value = String(state.view.textSpanSettleSecs);
+    applyProactiveState(state);
+    proactiveForm?.refresh(state.view);
+  },
+  status: $("activity-settle-note"),
+  saved: () => "",
+  root: document,
+});
 
 $("relaunch-btn").onclick = () => {
   $("relaunch-btn").disabled = true;
@@ -1428,80 +1478,7 @@ $("relaunch-btn").onclick = () => {
   });
 };
 
-agentSelect.onchange = async () => {
-  apiKey.value = "";
-  try {
-    await invoke("set_agent", { agent: agentSelect.value });
-  } catch (e) {
-    showStatus("model-status", String(e), "error");
-    return;
-  }
-  // A new agent redraws its own endpoint hints, so the Model form follows the saved values.
-  modelDirty = false;
-  await refresh();
-  showStatus("model-status", "", "muted");
-  showStatus("connection-status", "", "muted");
-  testButton.disabled = false;
-  if (agentSelect.value === "claude-code") checkClaudeCode();
-};
-
-recordActivity.onchange = async () => {
-  await invoke("set_record_activity", { enabled: recordActivity.checked }).catch(alert);
-  refresh();
-};
-
-rememberText.onchange = async () => {
-  await invoke("set_remember_text", { enabled: rememberText.checked }).catch(alert);
-  refresh();
-};
-
-// The Activity page's settle entry edits the same `[proactive]` value as the Proactive page:
-// refused input shows the same field-level error, on both entries.
-activitySettle.addEventListener("input", () => {
-  activityDirty = true;
-});
-activitySettle.onchange = async () => {
-  const note = $("activity-settle-note");
-  note.className = "status";
-  note.textContent = "";
-  clearViolations();
-  try {
-    /** @type {ProactiveState} */
-    const state = await invoke("set_text_span_settle", { seconds: fieldNumber("a-span-settle") });
-    activityDirty = false;
-    activitySettle.value = String(state.view.textSpanSettleSecs);
-    applyProactiveState(state);
-  } catch (e) {
-    note.className = "status warn";
-    note.textContent = errorText(e);
-    if (e && typeof e === "object" && "violations" in e) {
-      renderViolations(/** @type {RuleSaveError} */ (e).violations);
-    }
-  }
-};
-
 $("app-refresh").onclick = () => loadRunningApps();
-
-hotkeySelect.onchange = async () => {
-  await invoke("set_hotkey", { hotkey: hotkeySelect.value }).catch(alert);
-  refresh();
-};
-
-$("model-save").onclick = async () => {
-  try {
-    await invoke("save_model", {
-      baseUrl: baseUrl.value.trim(),
-      model: modelInput.value.trim(),
-      supportsImages: supportsImages.checked,
-    });
-    // The save accepted these values; the refresh below may replace the form again.
-    modelDirty = false;
-    await refresh();
-    showStatus("model-status", t("settings.model.saved", "Model settings saved."), "ok");
-  } catch (e) {
-    showStatus("model-status", String(e), "error");
-  }
-};
 
 $("connection-test").onclick = async () => {
   testButton.disabled = true;
@@ -1525,47 +1502,6 @@ $("connection-test").onclick = async () => {
   }
 };
 
-$("api-save").onclick = async () => {
-  const key = apiKey.value.trim();
-  if (!key) {
-    showStatus("api-status", t("settings.model.key-first", "Enter a key first."), "error");
-    return;
-  }
-  try {
-    await invoke("save_api_key", { key });
-    apiKey.value = "";
-    await refresh();
-    showStatus("api-status", t("settings.model.key-saved", "Key saved in secure storage."), "ok");
-  } catch (e) {
-    showStatus("api-status", String(e), "error");
-  }
-};
-
-apiKey.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    $("api-save").click();
-  }
-});
-
-for (const input of [baseUrl, modelInput]) {
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      $("model-save").click();
-    }
-  });
-}
-
-for (const input of [baseUrl, modelInput, supportsImages]) {
-  input.addEventListener("input", () => {
-    modelDirty = true;
-  });
-  input.addEventListener("change", () => {
-    modelDirty = true;
-  });
-}
-
 appFilter.addEventListener("input", () => renderAllowedApps());
 appFilter.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && appFilter.value) {
@@ -1577,27 +1513,6 @@ appFilter.addEventListener("keydown", (e) => {
 
 $("cc-recheck").onclick = checkClaudeCode;
 $("perm-recheck").onclick = refresh;
-
-$("proactive-save").onclick = async () => {
-  $("proactive-status").className = "status";
-  $("proactive-status").textContent = t("settings.saving", "Saving…");
-  clearViolations();
-  try {
-    /** @type {ProactiveState} */
-    const state = await invoke("save_proactive_rules", { input: proactiveInputFromForm() });
-    proactiveDirty = false;
-    fillProactive(state.view);
-    applyProactiveState(state);
-    showStatus(
-      "proactive-status",
-      t("settings.proactive.saved", "Proactive settings saved and in effect."),
-      "ok",
-    );
-  } catch (e) {
-    renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
-    showStatus("proactive-status", errorText(e), "error");
-  }
-};
 
 $("p-enabled").onchange = async () => {
   const toggle = /** @type {HTMLInputElement} */ ($("p-enabled"));
@@ -1675,47 +1590,12 @@ $("p-ask-again").onclick = async () => {
   }
 };
 
-for (const [id] of PROACTIVE_FIELDS) {
-  $(id).addEventListener("input", () => {
-    proactiveDirty = true;
-    schedulePreview();
+// Any tuning edit updates the estimate; the form itself owns the dirty state.
+for (const event of ["input", "change"]) {
+  $("page-proactive").addEventListener(event, (e) => {
+    if (/** @type {Element | null} */ (e.target)?.closest("[data-field]")) schedulePreview();
   });
 }
-$("p-image-consent").addEventListener("change", () => {
-  proactiveDirty = true;
-  schedulePreview();
-});
-
-for (const id of ["u-persist", "u-show-cost", "u-price-in", "u-price-out", "u-retain", "u-detail"]) {
-  $(id).addEventListener("input", () => {
-    usageDirty = true;
-  });
-  $(id).addEventListener("change", () => {
-    usageDirty = true;
-  });
-}
-
-$("usage-rules-save").onclick = async () => {
-  const status = $("usage-rules-status");
-  status.className = "status";
-  status.textContent = t("settings.saving", "Saving…");
-  try {
-    /** @type {UsageRules} */
-    const saved = await invoke("save_usage_rules", { input: usageRuleInputFromForm() });
-    usageDirty = false;
-    fillUsageRules(saved);
-    await loadUsage();
-    status.className = "status ok";
-    status.textContent = t(
-      "settings.usage.saved",
-      "Usage settings saved. Keeping totals on disk takes effect from the next launch.",
-    );
-  } catch (e) {
-    renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
-    status.className = "status error";
-    status.textContent = errorText(e);
-  }
-};
 
 $("usage-refresh").onclick = () => loadUsage();
 
@@ -1765,59 +1645,50 @@ $("usage-clear-confirm").onclick = async () => {
           issues: result.issues.join(" "),
         })
       : "";
-    status.className = result.issues.length ? "status warn" : "status ok";
-    status.textContent = tf(
-      t(
-        "settings.usage.cleared.tail",
-        "{hours}{calls}. This hour's budget starts from 0 again.{issues}",
+    UI.status(
+      status,
+      tf(
+        t(
+          "settings.usage.cleared.tail",
+          "{hours}{calls}. This hour's budget starts from 0 again.{issues}",
+        ),
+        { hours, calls, issues },
       ),
-      { hours, calls, issues },
+      result.issues.length ? "warn" : "ok",
     );
   } catch (e) {
-    status.className = "status error";
-    status.textContent = String(e);
+    UI.status(status, String(e), "error");
   }
 };
-$("rules-reload").onclick = async () => {
-  showStatus("rules-reload-status", t("settings.reloading", "Reloading…"), "muted");
+/** @param {string} statusId */
+async function reloadRules(statusId) {
+  showStatus(statusId, t("settings.reloading", "Reloading…"), "muted");
   try {
-    await invoke("reload_rules");
-    // Adopt the file here too: a draft on Advanced must not overwrite what was just reloaded.
-    await loadAdvanced(true);
-    await refresh();
+    const reloaded = await UI.reload(async () => {
+      await invoke("reload_rules");
+      // Adopt the file here too: a draft must not overwrite what was just reloaded.
+      await loadAdvanced(true);
+      await refresh();
+    });
+    if (!reloaded) {
+      showStatus(statusId, "", "muted");
+      return;
+    }
     const rejected = !$("rules-note").hidden;
     showStatus(
-      "rules-reload-status",
+      statusId,
       rejected
         ? t("settings.rules.rejected", "Reloaded, but the file was rejected; the defaults are in effect.")
         : t("settings.rules.reloaded", "Rule file reloaded."),
       rejected ? "warn" : "ok",
     );
   } catch (e) {
-    showStatus("rules-reload-status", errorText(e), "error");
+    showStatus(statusId, errorText(e), "error");
   }
-};
+}
 
-$("adv-reload").onclick = async () => {
-  showStatus("adv-rules-status", t("settings.reloading", "Reloading…"), "muted");
-  try {
-    await invoke("reload_rules");
-    // The app now holds the file's values; the form must adopt them even if it held a draft,
-    // or its next Save would overwrite what was just loaded (F1).
-    await loadAdvanced(true);
-    await refresh();
-    const rejected = !$("rules-note").hidden;
-    showStatus(
-      "adv-rules-status",
-      rejected
-        ? t("settings.rules.rejected", "Reloaded, but the file was rejected; the defaults are in effect.")
-        : t("settings.rules.reloaded", "Rule file reloaded."),
-      rejected ? "warn" : "ok",
-    );
-  } catch (e) {
-    showStatus("adv-rules-status", errorText(e), "error");
-  }
-};
+$("rules-reload").onclick = () => reloadRules("rules-reload-status");
+$("adv-reload").onclick = () => reloadRules("adv-rules-status");
 
 $("adv-open").onclick = async () => {
   try {
@@ -1836,40 +1707,12 @@ $("adv-open").onclick = async () => {
   }
 };
 
-$("advanced-save").onclick = async () => {
-  // The page has not read the tables yet: there is nothing coherent to save.
-  if (!advancedView) return;
-  clearViolations();
-  const problems = advancedProblems();
-  if (problems.length > 0) {
-    renderViolations(problems);
-    showStatus("advanced-status", t("settings.advanced.fix-fields", "Fix the highlighted fields."), "error");
-    return;
-  }
-  showStatus("advanced-status", t("settings.saving", "Saving…"), "muted");
-  try {
-    /** @type {AdvancedState} */
-    const state = await invoke("save_advanced", { input: advancedInputFromForm() });
-    advancedDirty = false;
-    renderAdvanced(state);
-    showStatus(
-      "advanced-status",
-      t("settings.advanced.saved", "Advanced settings saved and in effect."),
-      "ok",
-    );
-  } catch (e) {
-    renderViolations(/** @type {RuleSaveError} */ (e)?.violations ?? []);
-    showStatus("advanced-status", errorText(e), "error");
-  }
-};
-
 /** @param {string} id @param {() => void} run */
 function onGroupReset(id, run) {
   $(id).onclick = (e) => {
     // The button sits inside a <summary>; without this the click would also fold the group.
     e.preventDefault();
     e.stopPropagation();
-    advancedDirty = true;
     run();
   };
 }
@@ -1885,15 +1728,11 @@ onGroupReset("adv-persona-reset", () => {
 onGroupReset("adv-privacy-reset", () => {
   // Both lists default to empty; clearing widens capture, so it waits for Save like any edit.
   for (const id of ["adv-denied-apps", "adv-visual-apps"]) {
-    /** @type {HTMLTextAreaElement} */ ($(id)).value = "";
+    const area = /** @type {HTMLTextAreaElement} */ ($(id));
+    area.value = "";
+    area.dispatchEvent(new Event("input", { bubbles: true }));
   }
 });
-
-for (const id of ["adv-denied-apps", "adv-visual-apps"]) {
-  $(id).addEventListener("input", () => {
-    advancedDirty = true;
-  });
-}
 
 // The tray toggles recording too; keep the switch in step with it.
 listen("recording-changed", () => refresh());

@@ -1,0 +1,314 @@
+// @ts-check
+// Settings presentation components. This file owns the card/row/save vocabulary: one status
+// channel, one dirty check, one place that maps rule violations back to fields. It holds no
+// application state; settings.js still reads and saves through Tauri commands.
+
+/**
+ * @typedef {{ violations?: { key: string, message: string }[] }} SaveError
+ * @typedef {(value: any) => void} Apply
+ * @typedef {{
+ *   name: string,
+ *   root: HTMLElement,
+ *   read: () => any,
+ *   save: (value: any) => Promise<any>,
+ *   apply: Apply,
+ *   saved?: string | ((value: any) => string),
+ *   beforeSave?: () => { key: string, message: string }[],
+ *   afterSave?: (value: any) => Promise<void> | void,
+ * }} FormOptions
+ */
+
+const SettingsUI = (() => {
+  /** @type {ReturnType<typeof form>[]} */
+  const forms = [];
+
+  /**
+   * The one status path. `muted` is the quiet default; the other kinds match the stylesheet.
+   * @param {HTMLElement | null} element
+   * @param {string} message
+   * @param {"muted" | "ok" | "warn" | "error"} [kind]
+   */
+  function status(element, message, kind = "muted") {
+    if (!element) return;
+    element.className = kind === "muted" ? "status" : `status ${kind}`;
+    element.textContent = message;
+  }
+
+  /** @param {unknown} error */
+  function errorText(error) {
+    if (error && typeof error === "object" && "summary" in error) {
+      const summary = /** @type {{ summary?: unknown }} */ (error).summary;
+      if (typeof summary === "string") return summary;
+    }
+    return String(error);
+  }
+
+  /** Clears the field marks and inline errors inside `root`. @param {ParentNode} root */
+  function clearViolations(root) {
+    for (const input of root.querySelectorAll(".invalid")) {
+      input.classList.remove("invalid");
+      input.removeAttribute("aria-invalid");
+      const described = (input.getAttribute("aria-describedby") ?? "")
+        .split(/\s+/)
+        .filter((id) => id && !id.startsWith("settings-error-"));
+      if (described.length) input.setAttribute("aria-describedby", described.join(" "));
+      else input.removeAttribute("aria-describedby");
+    }
+    for (const hint of root.querySelectorAll(".field-error")) hint.remove();
+  }
+
+  /**
+   * Marks every field that a rule save named, opens its disclosure and focuses the first one.
+   * The mapping is the field's own `data-rule-key`; no page keeps a key → id table.
+   * @param {SaveError | unknown} error
+   * @param {ParentNode} root
+   * @param {boolean} [quiet] Mark fields only; a live preview must not steal focus or unfold.
+   */
+  function violations(error, root, quiet = false) {
+    clearViolations(root);
+    const list =
+      error && typeof error === "object" && "violations" in error
+        ? /** @type {SaveError} */ (error).violations ?? []
+        : [];
+    /** @type {HTMLElement | null} */
+    let first = null;
+    for (const [index, violation] of list.entries()) {
+      const targets = root.querySelectorAll(
+        /** @type {string} */ (`[data-rule-key="${violation.key}"]`),
+      );
+      for (const target of targets) {
+        const input = /** @type {HTMLElement} */ (target);
+        input.classList.add("invalid");
+        input.setAttribute("aria-invalid", "true");
+        const hint = document.createElement("div");
+        hint.className = "field-error";
+        hint.id = `settings-error-${index}-${violation.key.replace(/[^a-z0-9-]/gi, "-")}`;
+        hint.textContent = violation.message;
+        const described = (input.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+        described.push(hint.id);
+        input.setAttribute("aria-describedby", described.join(" "));
+        (input.closest(".field") ?? input.closest("[data-field-wrap]") ?? input.parentElement)?.append(hint);
+        if (quiet) continue;
+        /** @type {HTMLDetailsElement | null} */ (input.closest("details"))?.setAttribute("open", "");
+        first ??= input;
+      }
+    }
+    if (first) {
+      first.focus({ preventScroll: true });
+      first.scrollIntoView({ block: "nearest" });
+    }
+    return list.length;
+  }
+
+  /**
+   * One card (or page) form. Dirty means the current values differ from the last applied
+   * snapshot. A background refresh is ignored while dirty, so it cannot replace a draft.
+   * @param {FormOptions} options
+   */
+  function form(options) {
+    const saveButton = /** @type {HTMLButtonElement | null} */ (
+      options.root.querySelector("[data-save]")
+    );
+    const statusElement = /** @type {HTMLElement | null} */ (
+      options.root.querySelector("[data-status]")
+    );
+    const stateElement = /** @type {HTMLElement | null} */ (
+      options.root.querySelector("[data-form-state]")
+    );
+    let applied = JSON.stringify(options.read());
+    let saving = false;
+
+    const dirty = () => JSON.stringify(options.read()) !== applied;
+
+    function sync() {
+      const changed = dirty();
+      options.root.classList.toggle("is-dirty", changed);
+      if (saveButton) saveButton.disabled = saving || !changed;
+      if (stateElement) {
+        stateElement.textContent = saving
+          ? t("settings.saving", "Saving…")
+          : changed
+            ? t("settings.form.unsaved", "Unsaved changes")
+            : "";
+      }
+    }
+
+    async function submit() {
+      if (saving) return;
+      clearViolations(options.root);
+      const problems = options.beforeSave?.() ?? [];
+      if (problems.length > 0) {
+        violations({ violations: problems }, options.root);
+        status(
+          statusElement,
+          t("settings.advanced.fix-fields", "Fix the highlighted fields."),
+          "error",
+        );
+        return;
+      }
+      if (!dirty()) return;
+      saving = true;
+      sync();
+      status(statusElement, t("settings.saving", "Saving…"), "muted");
+      try {
+        const result = await options.save(options.read());
+        // Tauri commands that return nothing arrive as null; only a real state is applied.
+        if (result != null) options.apply(result);
+        applied = JSON.stringify(options.read());
+        saving = false;
+        const saved = options.saved;
+        const message = typeof saved === "function" ? saved(result) : (saved ?? "");
+        status(statusElement, message, "ok");
+        await options.afterSave?.(result);
+        sync();
+      } catch (error) {
+        saving = false;
+        sync();
+        violations(error, options.root);
+        status(
+          statusElement,
+          tf(t("settings.form.save-failed", "Could not save: {error}"), { error: errorText(error) }),
+          "error",
+        );
+      }
+    }
+
+    // Only fields marked `data-field` make the form dirty. Immediate controls (a switch that
+    // saves itself, an action button) live in the same card without pretending to be drafts.
+    for (const event of ["input", "change"]) {
+      options.root.addEventListener(event, (e) => {
+        if (/** @type {Element | null} */ (e.target)?.closest("[data-field]")) sync();
+      });
+    }
+    options.root.addEventListener("keydown", (e) => {
+      const target = /** @type {HTMLElement} */ (e.target);
+      if (e.key !== "Enter" || e.isComposing) return;
+      if (target.tagName === "TEXTAREA" || !target.closest("[data-field]")) return;
+      e.preventDefault();
+      submit();
+    });
+    saveButton?.addEventListener("click", submit);
+
+    const controller = {
+      name: options.name,
+      root: options.root,
+      /** Applies server state while clean, or on `force` after a confirmed reload. */
+      refresh(value, force = false) {
+        if (!force && dirty()) return false;
+        options.apply(value);
+        applied = JSON.stringify(options.read());
+        sync();
+        return true;
+      },
+      /** Marks the current DOM as the applied state. Used after a confirmed reload. */
+      discard() {
+        applied = JSON.stringify(options.read());
+        sync();
+      },
+      /** A failed reload must leave the draft visibly unsaved rather than silently accepted. */
+      invalidate() {
+        applied = null;
+        sync();
+      },
+      isDirty: dirty,
+      save: submit,
+    };
+    forms.push(controller);
+    sync();
+    return controller;
+  }
+
+  /**
+   * An immediate control (switch/select): disabled in flight, one status line, revert on error.
+   * @param {{
+   *   control: HTMLInputElement | HTMLSelectElement,
+   *   run: (value: any) => Promise<any>,
+   *   status: HTMLElement | null,
+   *   saved?: string | ((value: any) => string),
+   *   after?: (result: any, value: any) => Promise<void> | void,
+   *   root?: ParentNode,
+   * }} options
+   */
+  function instant(options) {
+    const { control } = options;
+    const read = () =>
+      control instanceof HTMLInputElement && control.type === "checkbox"
+        ? control.checked
+        : control.value;
+    const apply = (value) => {
+      if (control instanceof HTMLInputElement && control.type === "checkbox") {
+        control.checked = Boolean(value);
+      } else {
+        control.value = String(value);
+      }
+    };
+    let applied = read();
+    control.addEventListener("change", async () => {
+      const next = read();
+      control.disabled = true;
+      status(
+        options.status,
+        t("settings.saving", "Saving…"),
+        "muted",
+      );
+      try {
+        const result = await options.run(next);
+        if (options.root) clearViolations(options.root);
+        await options.after?.(result, next);
+        // `after` may write the server's accepted value back into the control.
+        applied = read();
+        const saved = options.saved;
+        status(options.status, typeof saved === "function" ? saved(next) : (saved ?? ""), "ok");
+      } catch (error) {
+        apply(applied);
+        if (options.root) violations(error, options.root);
+        status(options.status, errorText(error), "error");
+      } finally {
+        control.disabled = false;
+      }
+    });
+    return {
+      /** Applies server state only while the control still shows its last saved value. */
+      refresh(value) {
+        if (read() !== applied) return false;
+        apply(value);
+        applied = read();
+        return true;
+      },
+      /** After filling a dynamic select, treat the shown option as the last saved value. */
+      adopt() {
+        applied = read();
+      },
+    };
+  }
+
+  /**
+   * Runs a rules reload. A draft would be replaced by the file without being saved, so the user
+   * is asked before anything is discarded; a declined reload leaves every draft untouched.
+   * @param {() => Promise<void>} run
+   */
+  async function reload(run) {
+    const drafts = forms.filter((f) => f.isDirty());
+    if (
+      drafts.length > 0 &&
+      !window.confirm(
+        t(
+          "settings.reload-discard",
+          "Reloading rules.toml discards your unsaved changes. Continue?",
+        ),
+      )
+    ) {
+      return false;
+    }
+    for (const draft of drafts) draft.discard();
+    try {
+      await run();
+    } catch (error) {
+      for (const draft of drafts) draft.invalidate();
+      throw error;
+    }
+    return true;
+  }
+
+  return { status, form, instant, violations, clearViolations, reload };
+})();
