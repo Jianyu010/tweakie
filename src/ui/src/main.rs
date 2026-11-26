@@ -3183,8 +3183,14 @@ fn main() {
             recorder.set_text_ring_enabled(settings.remember_text);
             // The producer for the text ring (#384): reads the foreground page once it has been
             // still, into this process's Recorder. It checks the live switch and settle values
-            // on every wait, so Settings needs no restart.
+            // on every wait, so Settings needs no restart. The policy matches the one an ask
+            // reads with: the rule table's never-captured apps; the driver allowlist still gates
+            // every read on its own.
             let text_sampler = TextSampler::new(driver.clone(), readers.clone(), recorder.clone())
+                .with_policy(PrivacyPolicy {
+                    denied_apps: rules.privacy.denied_apps.clone(),
+                    ..PrivacyPolicy::default()
+                })
                 .spawn(Cancel::default());
             let companion = CompanionCoordinator::new();
             let displayed_avatar = companion.avatar_rect();
