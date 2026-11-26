@@ -288,12 +288,22 @@ const SettingsUI = (() => {
       /**
        * Re-baselines the fields `patch` names, keeping every other draft. For a value another
        * control on another page saved: the caller has already written it into the DOM, and a
-       * full refresh is a no-op while this form is dirty.
+       * full refresh is a no-op while this form is dirty. A patch shaped like the form's own
+       * value (a save group such as `{ memory: { ... } }`) merges one level, so the group's
+       * other fields keep the values that were last saved instead of being re-baselined too.
        * @param {Record<string, any>} patch
        */
       adopt(patch) {
         if (applied == null) return;
-        applied = JSON.stringify({ ...JSON.parse(/** @type {string} */ (applied)), ...patch });
+        /** @param {unknown} value */
+        const record = (value) =>
+          typeof value === "object" && value !== null && !Array.isArray(value);
+        const base = JSON.parse(/** @type {string} */ (applied));
+        for (const [key, value] of Object.entries(patch)) {
+          base[key] =
+            record(value) && record(base[key]) ? { ...base[key], ...value } : value;
+        }
+        applied = JSON.stringify(base);
         sync();
       },
       /** A failed reload must leave the draft visibly unsaved rather than silently accepted. */

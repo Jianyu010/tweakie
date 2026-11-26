@@ -1517,7 +1517,9 @@ activitySettleControl = UI.instant({
     // the settle value is shared: its entry and the form's baseline take the saved value, or the
     // next Proactive save would write the old one back.
     $("p-span-settle").value = String(state.view.textSpanSettleSecs);
-    proactiveForm?.adopt({ textSpanSettleSecs: state.view.textSpanSettleSecs });
+    proactiveForm?.adopt({
+      memory: { textSpanSettleSecs: state.view.textSpanSettleSecs },
+    });
     proactiveForm?.refresh(state.view);
   },
   status: $("activity-settle-note"),
