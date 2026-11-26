@@ -193,6 +193,10 @@
 
     /* Page-level verdict, so "am I set up?" is answered before the fields. */
     .callout { display: flex; gap: 8px; padding: 9px 12px; border: 1px solid; border-radius: 9px; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
+    /* The rules.toml banner sits above every page, at the page column's width. */
+    .rules-banner { max-width: 560px; margin: 0 auto 14px; align-items: center; }
+    #rules-banner-text { flex: 1; }
+    #rules-reload-status:not(:empty) { flex-basis: 100%; }
     .callout::before { content: "✓"; flex: none; font-weight: 700; }
     .callout.ok { color: var(--ok); border-color: var(--ok-line); background: var(--ok-tint); }
     .callout.warn { color: var(--warn); border-color: var(--warn-line); background: var(--warn-tint); }
@@ -312,6 +316,12 @@
     </nav>
 
     <main class="content">
+      <div id="rules-banner" class="callout warn rules-banner" role="status" hidden>
+        <span id="rules-banner-text"></span>
+        <button id="rules-reload" class="btn ghost" type="button" data-i18n="settings.rules.reload">Reload</button>
+        <span id="rules-reload-status" class="status" aria-live="polite"></span>
+      </div>
+
       <section class="page" id="page-general" hidden>
         <header class="page-head">
           <div>
@@ -458,21 +468,6 @@
           </div>
           <span id="access-pill" class="pill"></span>
         </header>
-
-        <div id="rules-note" class="callout warn" hidden></div>
-
-        <section class="card">
-          <div class="row">
-            <span class="row-text">
-              <span class="row-title" data-i18n="settings.access.span.rule-file">Rule file</span>
-              <span class="row-desc" data-i18n="settings.access.span.rules-toml-holds-the-numbers">rules.toml holds the numbers on these pages. A hand edit applies after Reload; while the file is newer, saves are refused rather than overwriting it.</span>
-            </span>
-            <span class="spacer"></span>
-            <button id="rules-reload" class="btn ghost" type="button" data-i18n="settings.access.rules-reload.reload">Reload</button>
-          </div>
-          <div id="rules-reload-status" class="status" aria-live="polite"></div>
-          <div id="rules-mtime" class="status warn" role="status" hidden></div>
-        </section>
 
         <section class="card">
           <div class="card-head">
@@ -694,6 +689,21 @@
           </div>
         </section>
 
+        <div id="p-not-running" class="callout warn" role="status" hidden data-i18n="settings.proactive.not-running">
+          On, but not running yet: this build does not run the look loop. Your settings are saved for when it does.
+        </div>
+
+        <section class="card" id="p-record-reminder" hidden>
+          <label class="row">
+            <span class="row-text">
+              <span class="row-title" data-i18n="settings.proactive.record-reminder.title">Turn on recent activity</span>
+              <span class="row-desc" data-i18n="settings.proactive.record-reminder.note">Proactive looks read the recent-activity memory. It is off, so a look would have nothing to read.</span>
+            </span>
+            <input id="p-record-activity" class="switch" type="checkbox">
+          </label>
+          <div id="p-record-status" class="status" role="status"></div>
+        </section>
+
         <section class="card" id="p-consent" hidden>
           <div class="card-head"><h2 data-i18n="settings.proactive.p-consent.before-the-first-look">Before the first look</h2></div>
           <div class="card-note" data-i18n="settings.proactive.p-consent.with-proactive-looks-on-tweakie">
@@ -729,6 +739,18 @@
           <div class="card-note" id="proactive-cost"></div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.rhythm-and-size">Rhythm and size</h3>
+          <div class="row">
+            <span class="row-text">
+              <span class="row-title" data-i18n="settings.proactive.pace.title">Pace</span>
+              <span class="row-desc" data-i18n="settings.proactive.pace.note">A preset sets the look interval below; Custom keeps your own number.</span>
+            </span>
+            <select id="p-pace" aria-label="Pace" data-i18n-aria-label="settings.proactive.pace.aria_label">
+              <option value="300" data-i18n="settings.proactive.pace.frequent">Frequent — every 5 minutes</option>
+              <option value="900" data-i18n="settings.proactive.pace.balanced">Balanced — every 15 minutes</option>
+              <option value="1800" data-i18n="settings.proactive.pace.relaxed">Relaxed — every 30 minutes</option>
+              <option value="custom" data-i18n="settings.proactive.pace.custom">Custom</option>
+            </select>
+          </div>
           <div class="field">
             <label for="p-look-every" data-i18n="settings.proactive.p-look-every.look-every-seconds-60-3600">Look every (seconds, 60–3600)</label>
             <div class="field-input"><input id="p-look-every" type="number" min="60" max="3600" step="60" data-field="lookEverySecs" data-group="rhythm" data-rule-key="proactive.look-every-secs"></div>
@@ -821,30 +843,22 @@
           </div>
         </header>
 
-        <div id="adv-changed" class="callout warn" hidden data-i18n="settings.advanced.adv-changed.rules-toml-changed-on-disk">
-          rules.toml changed on disk since these pages loaded. Reload to read the new values —
-          saves are refused until you do, so the hand edit is not overwritten.
-        </div>
-
-        <div id="adv-rules-note" class="callout warn" hidden></div>
-
-        <section class="card">
+        <section class="card" id="adv-rule-file-card">
           <div class="card-head">
             <h2 data-i18n="settings.advanced.h2.rule-file">Rule file</h2>
             <span class="spacer"></span>
             <button id="adv-open" class="btn ghost" type="button" data-i18n="settings.advanced.adv-open.open-file">Open file</button>
-            <button id="adv-reload" class="btn ghost" type="button" data-i18n="settings.advanced.adv-reload.reload">Reload</button>
           </div>
           <div class="card-note" data-i18n="settings.advanced.div.every-value-on-these-pages">
-            Every value on these pages lives in this file. A hand edit applies after Reload;
-            while the file is newer than the loaded copy, saves are refused instead of
-            overwriting the edit and its comments.
+            Every value on these pages lives in this file. A hand edit applies after the Reload
+            in the banner above; while the file is newer than the loaded copy, saves are refused
+            instead of overwriting the edit and its comments.
           </div>
           <div id="adv-path" class="status"></div>
           <div id="adv-rules-status" class="status" aria-live="polite"></div>
         </section>
 
-        <section class="card">
+        <section class="card" id="adv-budgets-card">
           <details class="adv-group" open>
             <summary class="card-head">
               <h2 data-i18n="settings.advanced.h2.cost-caps">Cost caps</h2>
@@ -852,10 +866,15 @@
               <button id="adv-budgets-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-budgets-reset.reset-group">Reset group</button>
             </summary>
             <div id="adv-budgets"></div>
+            <div class="save-bar">
+              <span id="adv-budgets-status" class="status" data-status></span>
+              <span class="form-state" data-form-state></span>
+              <button id="adv-budgets-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
+            </div>
           </details>
         </section>
 
-        <section class="card">
+        <section class="card" id="adv-debounce-card">
           <details class="adv-group" open>
             <summary class="card-head">
               <h2 data-i18n="settings.advanced.h2.response-rhythm">Response rhythm</h2>
@@ -863,10 +882,15 @@
               <button id="adv-debounce-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-debounce-reset.reset-group">Reset group</button>
             </summary>
             <div id="adv-debounce"></div>
+            <div class="save-bar">
+              <span id="adv-debounce-status" class="status" data-status></span>
+              <span class="form-state" data-form-state></span>
+              <button id="adv-debounce-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
+            </div>
           </details>
         </section>
 
-        <section class="card">
+        <section class="card" id="adv-activation-card">
           <details class="adv-group" open>
             <summary class="card-head"><h2 data-i18n="settings.advanced.h2.triggers">Triggers</h2></summary>
             <div class="card-note" data-i18n="settings.advanced.div.which-events-earn-a-look">
@@ -874,10 +898,15 @@
               rows, which then appear here for switching.
             </div>
             <div id="adv-activation"></div>
+            <div class="save-bar">
+              <span id="adv-activation-status" class="status" data-status></span>
+              <span class="form-state" data-form-state></span>
+              <button id="adv-activation-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
+            </div>
           </details>
         </section>
 
-        <section class="card">
+        <section class="card" id="adv-persona-card">
           <details class="adv-group" open>
             <summary class="card-head">
               <h2 data-i18n="settings.advanced.h2.persona">Persona</h2>
@@ -885,10 +914,15 @@
               <button id="adv-persona-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-persona-reset.reset-group">Reset group</button>
             </summary>
             <div id="adv-persona"></div>
+            <div class="save-bar">
+              <span id="adv-persona-status" class="status" data-status></span>
+              <span class="form-state" data-form-state></span>
+              <button id="adv-persona-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
+            </div>
           </details>
         </section>
 
-        <section class="card">
+        <section class="card" id="adv-app-classes-card">
           <details class="adv-group" open>
             <summary class="card-head">
               <h2 data-i18n="settings.advanced.h2.app-classes">App classes</h2>
@@ -901,15 +935,12 @@
               <div class="field-note" data-i18n="settings.advanced.div.apps-whose-gate-result-feeds">Apps whose gate result feeds the Visual class used by proactive looks. Only apps whose text cannot carry the answer belong here.</div>
             </div>
             <div class="card-note" data-i18n="settings.advanced.note.never-captured-on-access">The never-captured list is on Access, with the app switches it overrides.</div>
+            <div class="save-bar">
+              <span id="adv-app-classes-status" class="status" data-status></span>
+              <span class="form-state" data-form-state></span>
+              <button id="adv-app-classes-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
+            </div>
           </details>
-        </section>
-
-        <section class="card">
-          <div class="save-bar">
-            <span id="advanced-status" class="status" aria-live="polite" data-status></span>
-            <span class="form-state" data-form-state></span>
-            <button id="advanced-save" class="btn primary" type="button" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
-          </div>
         </section>
       </section>
     </main>
