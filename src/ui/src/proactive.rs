@@ -116,13 +116,40 @@ impl Drop for RunningFlag {
     }
 }
 
+/// Whether the capture policy and pause state are still the ones the ring was copied under.
+/// Settings publishes a change and starts a provider under `policy_change`; taking the same lock
+/// orders this check with it, so a revocation that already landed cannot be crossed. A stopped
+/// recorder holds capture.
+fn capture_unchanged(state: &App, policy_revision: u64) -> bool {
+    let _change = lock(&state.policy_change);
+    state.driver.capture_policy_revision() == policy_revision && !state.recorder.capture_paused()
+}
+
+/// Whether the frontmost app is one the policy allows right now. The loop checked the geometry
+/// snapshot's front at poll time; a blocking call gives the user time to switch away, and a
+/// bubble over a private or unidentified app would speak about what they left. Tweakie's own
+/// windows are never a look target, as the recorder excludes them.
+fn front_allowed(state: &App) -> bool {
+    common::counters::os_query();
+    match state.driver.focused_app() {
+        Ok(front) if front.pid != Some(std::process::id()) => front
+            .id
+            .or(front.name)
+            .is_some_and(|id| state.capture_allows(&id)),
+        _ => false,
+    }
+}
+
 /// Makes the blocking judge call for `look` on a worker, places the line it returned, and settles
-/// with whether the bubble actually appeared. `running` is set by the caller before this is
-/// called; it is cleared here when the worker ends.
+/// with whether the bubble actually appeared. `policy_revision` is the capture policy the ring
+/// was copied under; the worker re-checks it (and the pause state) before sending and again
+/// before showing. `running` is set by the caller before this is called; it is cleared here when
+/// the worker ends.
 pub fn spawn_look(
     app: &AppHandle,
     host: Arc<Mutex<LookHost>>,
     look: Look,
+    policy_revision: u64,
     running: Arc<AtomicBool>,
 ) {
     let handle = app.clone();
@@ -150,21 +177,30 @@ pub fn spawn_look(
                 config: Arc::clone(&config),
                 budget,
             };
+            // The ring was valid when the loop copied it, but the worker may have waited behind
+            // another look. A lock, Secure Input, a revocation or a stopped recorder in that gap
+            // means the prompt's interval is gone: skip without a call, so nothing is spent.
+            if !capture_unchanged(&state, policy_revision) {
+                eprintln!("tweakie: proactive look skipped: capture changed before the call");
+                return;
+            }
             let started = Instant::now();
             let result = judge.judge(&look.prompt);
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let model = judge.model();
-            // Place the bubble first, then settle with what the user actually saw. The gate is
-            // re-checked here because seconds passed since the poll; the companion may still
+            // Place the bubble first, then settle with what the user actually saw. Privacy and
+            // the gate are re-checked here because the blocking call gave the user time to lock
+            // the screen, revoke an app or switch to a private one; the companion may still
             // decline (a snoozed cat, a deferral), and `shown` is false then. The host's settle
             // then records silence rather than capping the day or muting the topic for a remark
             // nobody saw.
             let shown = match result.as_ref().ok().and_then(spoken_line) {
                 Some(line) => {
-                    let may_speak = {
-                        let gate = lock(&state.gate);
-                        gate.allow(SystemTime::now(), &look.topic) == GateDecision::Allow
-                    };
+                    let may_speak =
+                        capture_unchanged(&state, policy_revision) && front_allowed(&state) && {
+                            let gate = lock(&state.gate);
+                            gate.allow(SystemTime::now(), &look.topic) == GateDecision::Allow
+                        };
                     if may_speak {
                         let scene = lock(&state.companion).active_scene();
                         let mut bubble = AnalysisResult::of(&scene, OutputGrade::Bubble);

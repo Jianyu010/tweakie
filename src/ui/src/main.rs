@@ -1541,6 +1541,11 @@ fn set_companion_window_pos(
     }
 }
 
+/// Applies `step` to the companion windows and returns whether the bubble surface is actually on
+/// screen. `step.bubble_view.visible` is only the coordinator's intent; a window that failed to
+/// build or show is not a bubble the user saw, and a caller that reports it as shown would spend
+/// the daily cap and mute the topic for a remark nobody read. `is_visible` waits for the window
+/// message it follows, so the answer includes a hide that was already queued.
 fn apply_companion_step(
     app: &AppHandle,
     step: &CompanionStep,
@@ -1548,7 +1553,7 @@ fn apply_companion_step(
     cursor_logical: Option<(f64, f64)>,
     monitor: Option<&MonitorInfo>,
     used_physical: bool,
-) {
+) -> bool {
     if let Ok(avatar) = avatar_window(app) {
         if set_avatar_pos {
             set_companion_window_pos(
@@ -1570,6 +1575,7 @@ fn apply_companion_step(
         }
         let _ = app.emit_to(AVATAR, "avatar-state", &step.avatar_view);
     }
+    let mut bubble_shown = false;
     match step.bubble_rect {
         Some(rect) if step.bubble_view.visible => {
             if let Ok(bubble) = bubble_window(app) {
@@ -1580,6 +1586,7 @@ fn apply_companion_step(
                 if !bubble.is_visible().unwrap_or(false) {
                     let _ = bubble.show();
                 }
+                bubble_shown = bubble.is_visible().unwrap_or(false);
             }
         }
         _ => {
@@ -1618,6 +1625,7 @@ fn apply_companion_step(
     if step.dismiss_chatbox {
         hide_panel(app);
     }
+    bubble_shown
 }
 
 /// The cat shows that an answer is being prepared while the chatbox is open.
@@ -1659,7 +1667,7 @@ pub fn submit_companion_analysis(
     };
     let visible =
         step.bubble_view.visible && submitted.as_deref() == Some(step.bubble_view.text.as_str());
-    apply_companion_step(
+    let surface = apply_companion_step(
         app,
         &step,
         false,
@@ -1667,7 +1675,8 @@ pub fn submit_companion_analysis(
         active_monitor.as_ref(),
         used_physical,
     );
-    visible
+    // Both must hold: this remark is the bubble's text, and its window is actually on screen.
+    visible && surface
 }
 
 pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversation) {
@@ -2660,7 +2669,13 @@ fn start_companion_loop(app: AppHandle) {
                     };
                     if let Poll::Due(look) = polled {
                         look_running.store(true, Ordering::Release);
-                        proactive::spawn_look(&app, look_host.clone(), look, look_running.clone());
+                        proactive::spawn_look(
+                            &app,
+                            look_host.clone(),
+                            look,
+                            ring.policy_revision,
+                            look_running.clone(),
+                        );
                     }
                 }
             }

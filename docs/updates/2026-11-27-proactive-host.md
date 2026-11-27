@@ -8,9 +8,10 @@
     or the cap would reject never reaches the model. `settle` charges only the proactive
     `UsageMode` bucket, re-checks the gate after the call (a switch turned off mid-call wins),
     and records the verdict as Spoke, Silent or Error; an error counts no tokens. A line counts
-    as Spoke only when the caller reports that the bubble was actually placed — the arbiter can
-    still decline it (a snoozed cat, a deferral), and a remark the user never saw must not spend
-    the daily cap, mute its topic or enter the next prompt as something already said. The prompt
+    as Spoke only when the bubble was actually on screen — the coordinator's "visible" is an
+    intent, so the UI also checks the bubble window after showing it; the arbiter can still
+    decline it (a snoozed cat, a deferral), and a remark the user never saw must not spend the
+    daily cap, mute its topic or enter the next prompt as something already said. The prompt
     carries the last three lines spoken (`SAID_RECENTLY`). Time is an argument and the judge is
     a port, so nine fake-port tests cover due, not-due, paused, excluded, gated, over-budget,
     silent, error, an unplaced bubble and the prompt history; no test calls a model. The
@@ -25,7 +26,13 @@
     every 5 s and an `AtomicBool` keeps at most one look in flight, so the 16–500 ms loop never
     blocks. A rule save replaces the host's rules on the next check (the interval clock restarts;
     the lines already said stay). Capture pause, the lock screen and an excluded or unidentified
-    frontmost app silence the look before any prompt is built. A Claude Code subscription has no
+    frontmost app silence the look before any prompt is built. The worker re-checks privacy on
+    both sides of the call: under the same `policy_change` lock Settings publishes with, it
+    requires the ring's capture-policy revision and a live pause probe before sending, so a
+    revocation or lock landing while the worker was queued cannot reach the model; before
+    showing, it requires both again plus a frontmost app the allowlist still permits, so a
+    switch to a private or revoked app during the blocking call is silence, not a bubble. A
+    Claude Code subscription has no
     structured HTTP endpoint, so the judge is absent, the look stays silent, and Settings keeps
     "saved, not running"; for the API-key choices and the OpenAI-compatible endpoint the callout
     clears. Claude Code with an API key keeps its stored-key-only contract, as the CLI owns the
@@ -35,8 +42,10 @@
     frames or probing the OS, so the 5 s check does not run a full snapshot. The coverage start is
     the newest of the retention cutoff, the last privacy clear, the last resume and the session
     start: a pause or lock inside the interval can no longer be summarized as if it had been seen.
-    A policy revision another writer publishes during the read returns nothing instead of stale
-    text.
+    The view also carries the capture-policy revision its contents were valid for, and
+    `Recorder::capture_paused` probes pause on demand (one OS query) for a caller that speaks
+    after a delay. A policy revision another writer publishes during the read returns nothing
+    instead of stale text.
   - **The gate learns from the user's answer**: expanding a proactive bubble records `Engaged`;
     dismissing or snoozing it, or letting it time out, records `Ignored`. The coordinator reports
     an expiry once, so the count cannot double. Bubbles from the dialogue are not counted, and no

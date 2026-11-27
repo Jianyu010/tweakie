@@ -449,6 +449,10 @@ pub struct LookRing {
     /// Paused, locked, blind, frontmost-unknown or Tweakie in front. The recorder loop refreshes
     /// this on its tick; the view is at most one tick behind.
     pub paused: bool,
+    /// The capture policy revision the copied contents were valid for. A caller that hands the
+    /// view to another thread re-reads the live revision before using it: a revocation landing
+    /// after the copy must void the interval, not be sent from it.
+    pub policy_revision: u64,
 }
 
 impl Recording {
@@ -661,7 +665,18 @@ impl Recording {
             spans,
             since,
             paused: !b.listening(),
+            policy_revision: revision,
         })
+    }
+
+    /// The driver's pause probe right now: a locked screen, Secure Input or a failing probe holds
+    /// capture. A caller that is about to send a prompt or show a bubble after a delay asks this
+    /// again, because the tick's cached `look_ring().paused` can be one tick behind and a pause
+    /// landing during a blocking call must not let the look speak. The frontmost app is a
+    /// separate question; this is only the pause state. One OS query, counted in `check_pause`.
+    pub(crate) fn capture_paused(&self) -> bool {
+        // A stopped recorder reads as held: there is no live capture to speak from.
+        !self.is_running() || check_pause(&*self.driver, &self.buffer, SystemTime::now())
     }
 
     pub(crate) fn set_allowed_apps(&self, apps: Vec<String>) {
