@@ -12,9 +12,10 @@
   - `ProbeSense::look_from_payload` maps only `recorder.tail` back to
     `ContextPacket.post_tail`; it ignores a top-level payload tail. A freeze reply happens
     before submission, so it cannot carry a return tail — and an old assembler's payload put
-    the post tail there, which must not be relabelled as a look the user never took.
-    Contract round-trip, assembler, probe rebuild and session each have a test pinning the
-    ownership.
+    the post tail there, which must not be relabelled as a look the user never took. The
+    emptiness test also stops counting that field, so a reply whose only content is such a
+    tail cannot bypass a `PermissionDenied`/`Expired` refusal. Contract round-trip, assembler,
+    probe rebuild and session each have a test pinning the ownership.
   - `ProbeMessage::Presence` and `PresenceSample` are removed: they were defined in S1-2 but no
     build ever produced or consumed them, and the server ignored them. `PROTOCOL_VERSION` moves
     from 1 to 2, with the removal itself as the documented migration (no peer ever sent the

@@ -384,7 +384,9 @@ fn classify(response: FreezeResponse) -> Look {
 
 /// Whether a payload carries no look at all, which is how a refusal or a crashed service answers.
 /// A genuine look in an unidentified app still names the problem in `capture_issues`, and one in
-/// an allowed app carries its identity, so neither counts as empty.
+/// an allowed app carries its identity, so neither counts as empty. The top-level tail does not
+/// count either: a freeze reply cannot carry this ask's return tail, and `look_from_payload`
+/// deliberately ignores it (#406).
 fn looks_empty(payload: &ContextPayload) -> bool {
     let sensors = &payload.sensors;
     sensors.app_name.is_none()
@@ -399,7 +401,6 @@ fn looks_empty(payload: &ContextPayload) -> bool {
         && payload.recorder.tail.is_none()
         && payload.reader.is_none()
         && payload.image.is_none()
-        && payload.tail.is_none()
 }
 
 impl SensePort for ProbeSense<'_> {
@@ -969,6 +970,46 @@ mod tests {
         assert!(
             clip.tail.is_none(),
             "the clip's tail is a hunt input, never rebuilt from the payload"
+        );
+    }
+
+    /// #406 F4: since the top-level tail is never rebuilt from a freeze reply, it must not make
+    /// an otherwise empty reply look like a real look either.
+    #[test]
+    fn a_reply_whose_only_tail_is_the_ignored_top_level_one_is_empty() {
+        let tail = AttentionTail {
+            kind: TailKind::Return,
+            left_at: at(8),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let only_top = ContextPayload {
+            tail: Some(tail.clone()),
+            ..ContextPayload::default()
+        };
+        assert!(looks_empty(&only_top));
+
+        // The recorder's post tail is content: it is rebuilt into the packet.
+        let only_recorder = ContextPayload {
+            recorder: RecorderPart {
+                tail: Some(tail.clone()),
+                ..RecorderPart::default()
+            },
+            ..ContextPayload::default()
+        };
+        assert!(!looks_empty(&only_recorder));
+
+        let refused = classify(FreezeResponse {
+            request_id: "r".into(),
+            payload: only_top,
+            screen: None,
+            issues: vec![Issue::new(IssueKind::PermissionDenied, "paused")],
+        });
+        assert!(
+            matches!(refused, Look::Refused(_)),
+            "a tail a freeze reply cannot carry must not bypass the refusal"
         );
     }
 
