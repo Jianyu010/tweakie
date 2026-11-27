@@ -82,7 +82,9 @@ pub struct RecorderPart {
     pub spans: Vec<TextSpan>,
     /// **The post tail from the previous turn** (spec §2, #406): the first window the user went
     /// back to after the previous question's grace, with its events. It is fixed when the look is
-    /// captured. This ask's own return tail is [`ContextPayload::tail`], never this field.
+    /// captured, and its frames are stripped before the payload leaves the assembler (the payload
+    /// is metadata-only). This ask's own return tail is [`ContextPayload::tail`], never this
+    /// field.
     #[serde(default)]
     pub tail: Option<AttentionTail>,
 }

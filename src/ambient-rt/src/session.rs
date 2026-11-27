@@ -334,7 +334,16 @@ impl Session {
                 }
                 self.return_tail = Some(tail);
             }
-            TailKind::Post => self.context.post_tail = Some(tail),
+            TailKind::Post => {
+                // The payload's recorder tail is this ask's previous post tail too, so mirror
+                // it there; the payload is metadata-only, so its copy drops the frames (#406).
+                if let Some(payload) = self.payload.as_mut() {
+                    let mut events_only = tail.clone();
+                    events_only.frames.clear();
+                    payload.recorder.tail = Some(events_only);
+                }
+                self.context.post_tail = Some(tail);
+            }
         }
         true
     }
@@ -364,9 +373,11 @@ impl Session {
         self.return_tail = None;
         self.context.return_tail = None;
         self.context.post_tail = None;
-        // The payload is a mirror of the same turn; its own return tail must not outlive it.
+        // The payload is a mirror of the same turn; neither tail may outlive it, or the status
+        // line (which reads the packet) would say there is none while the payload still has one.
         if let Some(payload) = self.payload.as_mut() {
             payload.tail = None;
+            payload.recorder.tail = None;
         }
     }
 
@@ -740,7 +751,16 @@ mod tests {
     /// reaches the payload without its frames (#385).
     #[test]
     fn the_payload_tail_is_the_return_tail_not_the_post_tail() {
-        let post = tail(TailKind::Post);
+        let mut post = tail(TailKind::Post);
+        post.frames.push(Frame {
+            at: SystemTime::now(),
+            display: 0,
+            tier: FrameTier::Tail,
+            jpeg: vec![7, 8, 9],
+            width: 1280,
+            height: 800,
+            cursor_crop: None,
+        });
         let mut s = session();
         let context = s.context().clone();
         s.reset_with_payload(
@@ -756,7 +776,11 @@ mod tests {
         );
         assert!(s.payload_mut().unwrap().tail.is_none(), "nothing yet");
 
+        // A new turn starts empty: the look-time copy belongs to the last turn, like the packet's.
         let run = s.begin("What?").unwrap();
+        let payload = s.payload_mut().unwrap();
+        assert!(payload.tail.is_none() && payload.recorder.tail.is_none());
+
         let mut returned = tail(TailKind::Return);
         returned.frames.push(Frame {
             at: SystemTime::now(),
@@ -769,6 +793,7 @@ mod tests {
         });
         assert!(s.attach_tail(run, returned.clone()));
 
+        // The return tail fills its own field, without pixels.
         let payload = s.payload_mut().unwrap();
         let mirrored = payload.tail.as_ref().expect("the return tail");
         assert_eq!(mirrored.kind, TailKind::Return);
@@ -776,23 +801,28 @@ mod tests {
             mirrored.frames.is_empty(),
             "a return tail reaches the payload without pixels"
         );
-        assert_eq!(
-            payload.recorder.tail,
-            Some(post),
-            "the post tail keeps its own field"
-        );
 
-        // A post tail belongs to the next turn; it must not replace the return tail.
-        assert!(s.attach_tail(run, tail(TailKind::Post)));
+        // The post tail of this ask fills the recorder's field, also without pixels, and does
+        // not replace the return tail.
+        assert!(s.attach_tail(run, post.clone()));
+        let payload = s.payload_mut().unwrap();
         assert_eq!(
-            s.payload_mut().unwrap().tail.as_ref().map(|t| t.kind),
+            payload.tail.as_ref().map(|t| t.kind),
             Some(TailKind::Return)
+        );
+        let recorder_tail = payload.recorder.tail.as_ref().expect("the post tail");
+        assert_eq!(recorder_tail.kind, TailKind::Post);
+        assert!(
+            recorder_tail.frames.is_empty(),
+            "the payload is metadata-only, so its post tail keeps events, not pixels"
         );
 
         s.finish(run).unwrap();
+        let payload = s.payload_mut().unwrap();
+        assert!(payload.tail.is_none(), "tails do not outlive their turn");
         assert!(
-            s.payload_mut().unwrap().tail.is_none(),
-            "tails do not outlive their turn"
+            payload.recorder.tail.is_none(),
+            "the payload's post tail is cleared with the packet's, or they disagree"
         );
     }
 

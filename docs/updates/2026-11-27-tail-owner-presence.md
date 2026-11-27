@@ -6,9 +6,11 @@
     both fields: the top-level one is empty at freeze time, because a return tail cannot exist
     before the user submits.
   - `Session::attach_tail(TailKind::Return)` fills `ContextPayload.tail` when the tail settles
-    and clears its frames (#385), so pixels never enter the payload tail; a post tail only
-    writes `ContextPacket.post_tail`, for the next turn. `clear_tails` clears the payload mirror
-    with the packet's tails, so a tail never outlives its turn.
+    and clears its frames (#385), so pixels never enter the payload tail. A post tail writes
+    `ContextPacket.post_tail` and mirrors the same tail, without frames, into
+    `RecorderPart.tail`; the assembler also strips frames from the look-time copy, keeping the
+    payload metadata-only. `clear_tails` clears both tails in the payload with the packet's, so
+    neither outlives its turn and the status line and payload cannot disagree.
   - `ProbeSense::look_from_payload` maps only `recorder.tail` back to
     `ContextPacket.post_tail`; it ignores a top-level payload tail. A freeze reply happens
     before submission, so it cannot carry a return tail — and an old assembler's payload put
