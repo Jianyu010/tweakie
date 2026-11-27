@@ -24,6 +24,13 @@ use crate::tree::{Case, Step};
 /// How long a step waits for its app to come to the front.
 const FRONT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// The proactive event window the harness runs with. The Recorder's retention and the ask
+/// snapshot must be the same derived value, as the app does (spec §5.1); the harness constructs
+/// the Recorder with the default rules, so the default proactive rules are the same source (#388).
+fn attention_window() -> Duration {
+    Duration::from_secs(rules::ProactiveRules::default().event_window_secs())
+}
+
 /// The apps and the event loop: macOS's `open` and AppleScript in the binary, a fake in tests.
 pub trait Host {
     /// Opens `file` in `app` and brings it to the front.
@@ -80,8 +87,12 @@ pub fn attempt(
     static ATTEMPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workdir = std::env::temp_dir().join(format!("files-{}-{n}", std::process::id()));
+    let attention_window = attention_window();
     let recorder = case.file.setup.recent_activity.then(|| {
         let r = Recorder::new(driver.clone());
+        // The snapshot below can only narrow what the ring kept, so the retention itself must be
+        // the window the harness reads.
+        r.set_event_window(attention_window);
         r.start();
         r
     });
@@ -316,11 +327,9 @@ fn steps(
     recorder: Option<&Recorder>,
     deadline: Instant,
 ) -> Result<(ContextPacket, Metrics), String> {
-    // The event ring's whole extent, derived as the app derives it (spec §5.1). The harness
-    // constructs the Recorder with the default rules, so the default proactive rules are the
-    // same source; a fixed shorter window would read less history than the product (#388).
-    let attention_window =
-        Duration::from_secs(rules::ProactiveRules::default().event_window_secs());
+    // The same derived window `attempt` gives the Recorder's retention; the snapshot cannot
+    // recover events the ring never kept, so both come from one source.
+    let attention_window = attention_window();
     std::fs::create_dir_all(workdir).map_err(|e| format!("temp dir: {e}"))?;
     // The work directory's name already carries the process and attempt numbers; reuse it so a
     // copy's name is unique without another argument.
