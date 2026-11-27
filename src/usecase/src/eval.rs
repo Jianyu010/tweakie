@@ -851,16 +851,68 @@ fn bundle_note(bundle: &ContextBundle, arm: Arm, mode: CompiledMode) -> String {
     )
 }
 
-/// The bundle's estimated cost: the assembler's text basis plus each image's charged price.
+/// Pixel size from a JPEG's start-of-frame header, without decoding pixels: a fixture image is
+/// what a capture would have recorded, so its estimate is priced from real dimensions (#404).
+/// `(0, 0)` when `bytes` is not a JPEG or its header is incomplete; the caller then has an image
+/// of unknown size, which the assembler notes rather than treating as a failure.
+fn jpeg_dimensions(bytes: &[u8]) -> (u32, u32) {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return (0, 0);
+    }
+    let mut i = 2;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        // A fill byte, or a marker with no length field: skip it without consuming a segment.
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        // SOI, EOI, TEM and the restart markers carry no length field.
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]));
+        // SOF0/1/2/3, 5/6/7, 9/10/11, 13/14/15 carry the frame size; `C4`/`C8`/`CC` do not.
+        let sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if i + 2 + len > bytes.len() {
+            return (0, 0);
+        }
+        if sof {
+            if len < 7 {
+                return (0, 0);
+            }
+            let s = i + 4;
+            let height = u32::from(u16::from_be_bytes([bytes[s + 1], bytes[s + 2]]));
+            let width = u32::from(u16::from_be_bytes([bytes[s + 3], bytes[s + 4]]));
+            return (width, height);
+        }
+        i += 2 + len;
+    }
+    (0, 0)
+}
+
+/// The bundle's estimated cost on the assembler's basis: text by the shared basis, an image
+/// from its real dimensions, then a producer estimate, then the target's conservative price
+/// (#404). An emitted image already carries its charged price, so this agrees with the fit.
 fn bundle_tokens(bundle: &ContextBundle) -> u64 {
     bundle
         .evidence
         .iter()
         .map(|item| match &item.content {
             EvidenceContent::Text(text) => text_tokens(text),
-            EvidenceContent::Image(_) => item
-                .estimate_tokens
-                .unwrap_or(TargetModel::default().image_tokens),
+            EvidenceContent::Image(image) => {
+                common::tokens::image_tokens(image.width, image.height)
+                    .or(item.estimate_tokens)
+                    .unwrap_or(TargetModel::default().image_tokens)
+            }
         })
         .sum()
 }
@@ -1250,10 +1302,13 @@ impl Scenario {
             | (Arm::Text, _)
             | (Arm::TextOnly, _) => {
                 let path = self.screenshot_path(raw)?;
-                packet.screenshot_jpeg = Some(
-                    std::fs::read(&path)
-                        .map_err(|e| format!("screenshot {}: {e}", path.display()))?,
-                );
+                let jpeg = std::fs::read(&path)
+                    .map_err(|e| format!("screenshot {}: {e}", path.display()))?;
+                // The fixture's real dimensions, as a capture would record them (#404). A
+                // fixture the header parser cannot read keeps 0×0, and the assembler then
+                // prices it at the target's fallback with a note.
+                (packet.screenshot_width, packet.screenshot_height) = jpeg_dimensions(&jpeg);
+                packet.screenshot_jpeg = Some(jpeg);
                 packet.app_name = Some(raw.app.clone());
                 packet.window_title = Some(raw.title.clone());
                 packet.document_path = raw.document.clone();
@@ -1280,6 +1335,7 @@ impl Scenario {
             let path = safe_fixture_path(&self.dir, &frame.screenshot)?;
             let jpeg = std::fs::read(&path)
                 .map_err(|e| format!("earlier frame {}: {e}", path.display()))?;
+            let (width, height) = jpeg_dimensions(&jpeg);
             let at = packet
                 .captured_at
                 .checked_sub(Duration::from_secs(frame.seconds_before))
@@ -1289,6 +1345,8 @@ impl Scenario {
                 display: frame.display,
                 label: frame.label.clone(),
                 jpeg,
+                width,
+                height,
             });
         }
         Ok(())
@@ -1765,6 +1823,23 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_fixture_jpegs_frame_header_gives_its_size() {
+        // SOI, an APP0 segment to skip, then SOF0 with 982×1512, then EOI.
+        let jpeg = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0, length 4
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0xD6, 0x05, 0xE8, 0x03, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00, 0x03, 0x11, 0x00, // SOF0
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(jpeg_dimensions(&jpeg), (1512, 982));
+
+        // Not a JPEG, or a truncated header: unknown size, not a failure.
+        assert_eq!(jpeg_dimensions(b"not a jpeg"), (0, 0));
+        assert_eq!(jpeg_dimensions(&jpeg[..10]), (0, 0));
     }
 
     fn write_scenario(dir: &Path, id: &str) {

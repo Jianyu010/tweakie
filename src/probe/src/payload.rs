@@ -452,6 +452,8 @@ mod tests {
                 display: 1,
                 tier: contracts::FrameTier::Dense,
                 jpeg: vec![9],
+                width: 1512,
+                height: 982,
                 cursor_crop: None,
             }],
             events: Vec::new(),

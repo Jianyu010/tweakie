@@ -237,6 +237,8 @@ mod tests {
             display: 1,
             tier: FrameTier::Dense,
             jpeg: vec![byte],
+            width: 1512,
+            height: 982,
             cursor_crop: None,
         }
     }

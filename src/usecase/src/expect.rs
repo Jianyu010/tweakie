@@ -128,6 +128,8 @@ mod tests {
                 display: 1,
                 label: "Preview — \"picture.png\", before switching to TextEdit 1.0 s ago".into(),
                 jpeg: vec![2],
+                width: 1512,
+                height: 982,
             }],
             ..Default::default()
         }

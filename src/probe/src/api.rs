@@ -288,8 +288,8 @@ mod tests {
             tier: Tier::Screenshot,
             content: EvidenceContent::Image(Image {
                 jpeg: vec![jpeg],
-                width: 1,
-                height: 1,
+                width: 1512,
+                height: 982,
                 display: None,
                 region: ImageRegion::FullDisplay,
                 cursor: None,
@@ -341,7 +341,7 @@ mod tests {
             ..HuntRequest::default()
         };
         let budget = Budget {
-            tokens: Some(2 * TargetModel::default().image_tokens),
+            tokens: Some(2 * common::tokens::image_tokens(1512, 982).unwrap()),
             ..Budget::default()
         };
         let out = hunter(Arc::new(ScreenTool)).hunt(request, budget, Cancel::default());

@@ -540,6 +540,8 @@ mod tests {
             display,
             tier: FrameTier::Dense,
             jpeg: vec![0xFF, 0xD8, byte],
+            width: 1512,
+            height: 982,
             cursor_crop: None,
         }
     }
@@ -659,6 +661,8 @@ mod tests {
             display,
             tier: FrameTier::Keyframe,
             jpeg,
+            width: 1512,
+            height: 982,
             cursor_crop: None,
         }
     }

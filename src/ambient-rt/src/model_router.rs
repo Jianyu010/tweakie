@@ -491,8 +491,8 @@ mod tests {
             tier: Tier::Screenshot,
             content: EvidenceContent::Image(Image {
                 jpeg: bytes.to_vec(),
-                width: 1,
-                height: 1,
+                width: 1512,
+                height: 982,
                 display: None,
                 region: ImageRegion::FullDisplay,
                 cursor: None,

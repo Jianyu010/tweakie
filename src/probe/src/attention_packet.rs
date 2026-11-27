@@ -216,6 +216,8 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
             display: visit.frame.display,
             label: visit_label(now, visit, displays),
             jpeg: visit.frame.jpeg.clone(),
+            width: visit.frame.width,
+            height: visit.frame.height,
         })
         .collect();
     // A stable keyframe is not tied to a window visit: the chart the user scrolled past within
@@ -245,6 +247,8 @@ fn earlier_frames(clip: &AttentionClip, now: SystemTime, displays: &Displays) ->
                 displays.suffix(Some(frame.display))
             ),
             jpeg: frame.jpeg.clone(),
+            width: frame.width,
+            height: frame.height,
         });
     }
     out.sort_by_key(|f| f.at);
@@ -319,6 +323,8 @@ mod tests {
             display,
             tier: FrameTier::Dense,
             jpeg: vec![byte],
+            width: 1512,
+            height: 982,
             cursor_crop: None,
         }
     }

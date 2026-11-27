@@ -1433,6 +1433,11 @@ fn run(
                         } else {
                             FrameTier::Keyframe
                         },
+                        // The size of the bytes actually stored, after the driver's scaling, so
+                        // an item built from this frame is priced from what the model receives
+                        // (#404).
+                        width: shot.width,
+                        height: shot.height,
                         jpeg: shot.jpeg,
                         cursor_crop,
                     };
@@ -1543,6 +1548,8 @@ fn run(
                                 } else {
                                     FrameTier::Keyframe
                                 },
+                                width: shot.width,
+                                height: shot.height,
                                 jpeg: shot.jpeg,
                                 // Other displays never carry a crop (ADR-0003).
                                 cursor_crop: None,
@@ -1766,6 +1773,8 @@ mod tests {
             at: SystemTime::now(),
             display: 1,
             tier: FrameTier::Dense,
+            width: 1512,
+            height: 982,
             jpeg: vec![0xFF, 0xD8, 1],
             cursor_crop: Some(CursorCrop {
                 jpeg: vec![0xFF, 0xD8, 9],
