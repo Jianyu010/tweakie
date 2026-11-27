@@ -36,7 +36,7 @@ pub struct Evidence {
 | `trust` | Whether the content may be followed as instructions. Required, with no default: a producer cannot forget it (#170 principle 5). |
 | `redaction` | What was removed before the item was built (#164). Required for the same reason. |
 | `cost` | What gathering it spent, in `Budget` terms (spec §6 rule 9). |
-| `estimate_tokens` | What the producer thinks it costs. Honoured for an image, which its producer can price from dimensions and region. Text is always priced by the assembler (#109), because truncation and the budget must share one basis, so a text producer leaves it `None`. |
+| `estimate_tokens` | What the producer thinks it costs. For an image the assembler first prices its real `width × height` (#404); a producer estimate is honoured only when the size is unknown (older media), and the target's fixed price only after that. Text is always priced by the assembler (#109), because truncation and the budget must share one basis, so a text producer leaves it `None`. |
 
 ## 2. Tiers
 
@@ -110,10 +110,16 @@ pub struct Image {
 
 `region` is in fractions of the display, origin top-left, each in `0..=1`, so "this crop of that
 display" is expressible without pixel coordinates that a different display's scale would
-invalidate. The producer that knows the dimensions sets `estimate_tokens`; when it does not,
-the assembler falls back to `TargetModel::image_tokens` (#4). An image always costs at least one
-token, so a zero estimate cannot slip it into a spent budget, and the assembler writes the price
-it charged back into the emitted item.
+invalidate. `width`/`height` are the pixel size of the bytes themselves, as captured and after
+any driver scaling, and every producer fills them (#404): the Recorder records them on each
+frame, the packet's current screen carries them, and the `v0` builder copies them onto the item.
+The assembler prices an image from those dimensions with the spec's `w × h / 750` rule, rounded
+up (1512×982 → 1980; 800×600 → 640). When the size is unknown (older media, an unreadable
+header) and the producer set no `estimate_tokens`, it falls back to
+`TargetModel::image_tokens`, and the fit emits a `Downgraded` note naming the item, so a fixed
+1600 is never silent. An image always costs at least one token, so a zero estimate cannot slip
+it into a spent budget, and the assembler writes the price it charged back into the emitted
+item.
 
 `cursor` travels with the image it is on, never with the metadata: "25% from the left" means
 nothing to a model that is sent no pictures, so the renderer emits it only with the image. It is
@@ -226,7 +232,8 @@ the handle the cache mints, `h-<session>-<n>`. Empty and duplicate items never t
   `context.expand` with `Expired`.
 - **Expand.** `Hunter::expand(handle, budget, target)` returns the cached item, re-trimmed to the
   remaining budget by the same fit the hunt used: text may be cut again (with an `OverBudget`
-  note), and an image is returned whole or dropped for a text-only target, priced by `TargetModel`.
+  note), and an image is returned whole or dropped for a text-only target, priced by the same
+  dimensions rule (with the target's fallback and a note when its size is unknown).
   It never mints a new handle, so the same handle can be expanded again.
 - **Expiry.** An unknown, evicted or cleared handle returns `IssueKind::Expired` and no item.
 - **Exposure.** The Runtime routes `context.expand` for API providers through the cache. Claude

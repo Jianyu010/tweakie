@@ -23,6 +23,15 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
   `ReaderReport::content()` exposes the bounded window without parsing the rendered block; and
   `common::tokens` is the single text-token basis for the probe assembler and the runtime context
   engine. Nothing calls the new seams yet, so behavior is unchanged.
+- **Image tokens from real dimensions (#404)**: `common::tokens::image_tokens` prices an image
+  at `w × h / 750`, rounded up (1512×982 → 1980; 800×600 → 640). The Recorder records each
+  frame's captured size, `EarlierFrame` and the packet's current screen carry it, and the `v0`
+  builder fills `Image::width`/`height`; an image whose size is unknown falls back to a producer
+  estimate and then `TargetModel::image_tokens`, with a `Downgraded` note, so a fixed 1600 is
+  never silent. The probe assembler, the runtime context engine and the evaluation's reported
+  cost share the basis. The one-image ask policy, privacy gates and payload shape are unchanged;
+  cropping is still not produced, so a full display is priced higher than the old fixed fallback
+  (the spec records the split in §2.5).
 - **One capture order, owned by the Probe (#305)**: `probe::api::capture_scene` runs the
   caller's `Recorder::snapshot`, then `protocols::capture_context`, then `attach_attention`,
   and returns the packet and the clip (`capture_scene_traced` reports each step for crash

@@ -487,8 +487,8 @@ mod tests {
                     self.picture.load(Ordering::Relaxed),
                     display.0 as u8,
                 ],
-                width: 1,
-                height: 1,
+                width: 1512,
+                height: 982,
                 display,
                 cursor_crop,
             })
@@ -1748,6 +1748,16 @@ mod tests {
             clip.frames.iter().any(|f| f.display == 2) && clip.frames.iter().any(|f| f.display == 1)
         }));
         let clip = r.snapshot(window());
+        assert!(
+            clip.frames
+                .iter()
+                .all(|f| (f.width, f.height) == (1512, 982)),
+            "every stored frame records the capture's real size (#404): {:?}",
+            clip.frames
+                .iter()
+                .map(|f| (f.display, f.width, f.height))
+                .collect::<Vec<_>>()
+        );
         assert!(
             clip.frames
                 .iter()

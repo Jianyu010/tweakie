@@ -2726,6 +2726,8 @@ mod tests {
                     display: 0,
                     tier: FrameTier::Tail,
                     jpeg: Vec::new(),
+                    width: 1512,
+                    height: 982,
                     cursor_crop: None,
                 }],
                 events: Vec::new(),

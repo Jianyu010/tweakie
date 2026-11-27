@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::Cancel;
+use common::tokens::image_tokens;
 use contracts::{
     AttentionClip, Budget, ContextPacket, Evidence, EvidenceHandle, HuntOutcome, HuntRequest,
     Issue, SideEffect, TargetModel, Tier, ToolManifest,
@@ -85,11 +86,17 @@ pub fn hunt(
     let mut budget = lane.budget();
     if recording && target.supports_images {
         // The session sets the return tail after the hunt, and the bridge attaches its last
-        // frame; hold one image's worth of the budget so the bundle still fits. A text-only
-        // model is sent no frame, so nothing is held back from its text.
-        budget.tokens = budget
-            .tokens
-            .map(|tokens| tokens.saturating_sub(target.image_tokens));
+        // frame; hold one image's worth of the budget so the bundle still fits. The reserve is
+        // the largest screen the pre-ask clip recorded, priced by the same dimensions rule as
+        // the item itself (#404); with no sized frame it falls back to the target's fixed
+        // price. A text-only model is sent no frame, so nothing is held back from its text.
+        let reserve = clip
+            .frames
+            .iter()
+            .filter_map(|frame| image_tokens(frame.width, frame.height))
+            .max()
+            .unwrap_or(target.image_tokens);
+        budget.tokens = budget.tokens.map(|tokens| tokens.saturating_sub(reserve));
     }
     // The ask serves its pre-read as a text rung and still sends the screen it was on: the
     // pre-read adds text beside the screen rather than replacing it (S3-5a). A follow-up with no
@@ -293,6 +300,8 @@ mod tests {
             window_title: Some("Paper".into()),
             selected_text: Some("the fold".into()),
             screenshot_jpeg: Some(vec![9]),
+            screenshot_width: 1512,
+            screenshot_height: 982,
             ..Default::default()
         }
     }
@@ -312,12 +321,16 @@ mod tests {
                     display: 1,
                     label: "before switching".into(),
                     jpeg: vec![1],
+                    width: 1512,
+                    height: 982,
                 },
                 EarlierFrame {
                     at: later(1),
                     display: 2,
                     label: "before that".into(),
                     jpeg: vec![2],
+                    width: 1280,
+                    height: 800,
                 },
             ],
             post_tail: Some(contracts::AttentionTail {
@@ -333,6 +346,8 @@ mod tests {
                     display: 1,
                     tier: FrameTier::Tail,
                     jpeg: vec![3],
+                    width: 1512,
+                    height: 982,
                     cursor_crop: None,
                 }],
                 events: Vec::new(),
@@ -344,12 +359,21 @@ mod tests {
     }
 
     fn run(packet: &ContextPacket, supports_images: bool, recording: bool) -> HuntOutcome {
+        run_with_clip(packet, AttentionClip::default(), supports_images, recording)
+    }
+
+    fn run_with_clip(
+        packet: &ContextPacket,
+        clip: AttentionClip,
+        supports_images: bool,
+        recording: bool,
+    ) -> HuntOutcome {
         let cache = Arc::new(media_manager::api::EvidenceCache::new());
         let cache_session = cache.session();
         hunt(
             HuntInput {
                 packet,
-                clip: Arc::new(AttentionClip::default()),
+                clip: Arc::new(clip),
                 question: "What is this?",
                 lane: Lane::Quick,
                 supports_images,
@@ -568,6 +592,86 @@ mod tests {
                 .iter()
                 .any(|event| event.message.contains("readers")),
             "the plan names the reader rung: {:?}",
+            out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_capture_at_the_ask_ceiling_still_fits_beside_its_tail_reserve() {
+        // The sensors capture scales its long edge to 1568 and the Recorder's frames to 1280
+        // (`ScreenshotRequest::default`, `RecorderConfig::default`), so the largest production
+        // prices are 2049 and 1366 tokens. One screen plus its tail reserve must stay inside
+        // Quick's 10k even with text beside them (#404 F1/F2).
+        let mut packet = packet();
+        packet.screenshot_width = 1_568;
+        packet.screenshot_height = 980;
+        let clip = AttentionClip {
+            frames: vec![Frame {
+                at: SystemTime::UNIX_EPOCH,
+                display: 1,
+                tier: FrameTier::Keyframe,
+                jpeg: vec![1],
+                width: 1_280,
+                height: 800,
+                cursor_crop: None,
+            }],
+            ..Default::default()
+        };
+        let out = run_with_clip(&packet, clip, true, true);
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("of 8634 tokens")),
+            "10k minus the 1366-token tail screen: {:?}",
+            out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert!(
+            out.bundle.evidence.iter().any(|item| matches!(
+                &item.content,
+                EvidenceContent::Image(image) if (image.width, image.height) == (1_568, 980)
+            )),
+            "the current screen survives the largest production capture: {:?}",
+            out.issues
+        );
+        assert!(
+            out.issues
+                .iter()
+                .all(|issue| !issue.message.contains("Current screen")),
+            "no budget note drops or truncates the current screen: {:?}",
+            out.issues
+        );
+    }
+
+    #[test]
+    fn the_tail_reserve_is_priced_from_the_clips_own_screens() {
+        let clip = AttentionClip {
+            frames: vec![Frame {
+                at: SystemTime::UNIX_EPOCH,
+                display: 1,
+                tier: FrameTier::Dense,
+                jpeg: vec![1],
+                width: 1512,
+                height: 982,
+                cursor_crop: None,
+            }],
+            ..Default::default()
+        };
+        let out = run_with_clip(&packet(), clip, true, true);
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("of 8020 tokens")),
+            "the 10k lane reserves a 1980-token tail screen: {:?}",
+            out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+
+        // With no sized screen the target's fixed fallback is still the reserve.
+        let out = run(&packet(), true, true);
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("of 8400 tokens")),
+            "an unsized clip reserves the target's 1600 tokens: {:?}",
             out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
         );
     }

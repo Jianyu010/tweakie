@@ -23,7 +23,9 @@ pub struct ContextPacket {
     pub cursor_in_screenshot: Option<(f64, f64)>,
     pub screenshot_jpeg: Option<Vec<u8>>,
     /// The captured JPEG's real pixel dimensions, as the driver recorded them. Zero when there
-    /// is no screenshot; the `ContextPayload` image part prices from these (#297 §2.5).
+    /// is no screenshot or the capture did not record them; the `v0` builder copies these onto
+    /// the screen item so the assembler prices it by the `w × h / 750` rule (#404). The
+    /// `ContextPayload` image part carries the same pair.
     pub screenshot_width: u32,
     pub screenshot_height: u32,
     /// The display the screenshot was taken from, as the driver numbers them.
@@ -539,6 +541,10 @@ pub struct EarlierFrame {
     /// E.g. "before switching to Xcode, 6 s ago: Safari — Paper".
     pub label: String,
     pub jpeg: Vec<u8>,
+    /// Pixel size of `jpeg` as captured, so the item is priced from its real dimensions (#404).
+    /// Zero when unknown (older media); the assembler then says so instead of pricing silently.
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Last path component for both `/` and `\` separators.
@@ -616,6 +622,8 @@ mod tests {
                 display: 1,
                 label: "before switching".into(),
                 jpeg: vec![1],
+                width: 1512,
+                height: 982,
             }],
             capture_issues: vec!["Screen Recording off\nTurn it on".into()],
             ..Default::default()
@@ -807,6 +815,8 @@ mod tests {
                 display: 1,
                 label: "before switching to Xcode, 6 s ago: Safari".into(),
                 jpeg: vec![1],
+                width: 1512,
+                height: 982,
             }],
             ..Default::default()
         };
@@ -841,6 +851,8 @@ mod tests {
                 display: 1,
                 tier: FrameTier::Tail,
                 jpeg: vec![1],
+                width: 1512,
+                height: 982,
                 cursor_crop: None,
             }],
             events: vec![

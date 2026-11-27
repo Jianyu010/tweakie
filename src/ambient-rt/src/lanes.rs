@@ -15,10 +15,10 @@ pub enum Lane {
 }
 
 impl Lane {
-    /// The hunt's budget (spec §6 rule 9). The token cap is the bundle's fit: at today's
-    /// `TargetModel::image_tokens`, Quick holds the current screen, up to three earlier or tail
-    /// screens and a long selection; a budget that cannot hold every always-on image drops the
-    /// oldest ones (the hunted screen ranks first) rather than the screen the user is on.
+    /// The hunt's budget (spec §6 rule 9). The token cap is the bundle's fit: at a 1512×982
+    /// screen's 1980-token price (#404), Quick holds the current screen, up to four earlier or
+    /// tail screens and a long selection; a budget that cannot hold every always-on image drops
+    /// the oldest ones (the hunted screen ranks first) rather than the screen the user is on.
     pub fn budget(self) -> Budget {
         match self {
             Lane::Quick => Budget {

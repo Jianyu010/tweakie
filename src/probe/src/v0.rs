@@ -9,12 +9,17 @@
 //! [`screen_from_packet`] is the current screen as the screenshot rung's evidence. The return tail
 //! is not an item at all: it arrives after the hunt and travels on `ContextBundle::return_tail`.
 //!
-//! What it cannot produce yet: crop items (`Frame.cursor_crop` has no display geometry to turn
-//! into an `ImageRegion`) and real image dimensions (the capture records JPEG bytes only, so
-//! `Image::width`/`height` are 0). The `h-0-…` handles are placeholders for bundles built
-//! without a Hunter: the assembler replaces every handle with the cache-backed one it mints
-//! before an item is emitted (#4, slice E), so only a `v0_bundle` that never went through a hunt
-//! carries them — and has no cache to expand against.
+//! Every image carries the pixel size of its bytes as captured (#404): the current screen comes
+//! from the packet's capture, and an earlier or tail screen from its frame. An image whose size
+//! the capture did not record has `Image::width`/`height` 0, and the assembler prices it at the
+//! target's fixed fallback with a `Downgraded` note rather than silently. What it still cannot
+//! produce is a crop item: the ask sends at most one image and it is the screen itself (#385),
+//! so `Frame.cursor_crop` is not turned into evidence here.
+//!
+//! The `h-0-…` handles are placeholders for bundles built without a Hunter: the assembler
+//! replaces every handle with the cache-backed one it mints before an item is emitted (#4, slice
+//! E), so only a `v0_bundle` that never went through a hunt carries them — and has no cache to
+//! expand against.
 
 use std::time::SystemTime;
 
@@ -83,6 +88,24 @@ pub fn screen_from_packet(packet: &ContextPacket) -> Option<Evidence> {
     // Its own handle: the seed's items carry `h-0-1…`, and a tool's item is not one of them.
     screen.handle = EvidenceHandle("h-0-screen".into());
     Some(screen)
+}
+
+/// One screen's bytes and the pixel size the capture recorded for them. The builder copies both
+/// onto the item, so the assembler prices the image from what the model actually receives (#404).
+struct Shot {
+    jpeg: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+impl Shot {
+    fn of(jpeg: &[u8], width: u32, height: u32) -> Self {
+        Self {
+            jpeg: jpeg.to_vec(),
+            width,
+            height,
+        }
+    }
 }
 
 /// The packet's non-image text, piece by piece, plus its images.
@@ -166,7 +189,7 @@ impl Builder {
                 frame.at,
                 Some(frame.display),
                 Some(frame.label.clone()),
-                frame.jpeg.clone(),
+                Shot::of(&frame.jpeg, frame.width, frame.height),
                 None,
             );
         }
@@ -180,7 +203,7 @@ impl Builder {
                 packet.captured_at,
                 None,
                 Some("Current screen".into()),
-                jpeg.clone(),
+                Shot::of(jpeg, packet.screenshot_width, packet.screenshot_height),
                 // The cursor is meaningful only next to the screen it is on, so it travels with
                 // this image and is rendered only when the image is sent (#4).
                 packet.cursor_in_screenshot,
@@ -236,7 +259,7 @@ impl Builder {
                 frame.at,
                 Some(frame.display),
                 Some(source),
-                frame.jpeg.clone(),
+                Shot::of(&frame.jpeg, frame.width, frame.height),
                 None,
             );
         }
@@ -269,17 +292,19 @@ impl Builder {
         at: SystemTime,
         display: Option<u64>,
         source: Option<String>,
-        jpeg: Vec<u8>,
+        shot: Shot,
         cursor: Option<(f64, f64)>,
     ) {
-        if jpeg.is_empty() {
+        if shot.jpeg.is_empty() {
             return;
         }
         let image = Image {
-            jpeg,
-            // The capture records bytes, not dimensions; the assembler prices it by the target.
-            width: 0,
-            height: 0,
+            jpeg: shot.jpeg,
+            // The capture's own pixel size, which is the bytes the model receives. Zero only
+            // when the capture did not record it; the assembler then prices the image at the
+            // target's fallback and notes why (#404).
+            width: shot.width,
+            height: shot.height,
             display,
             region: ImageRegion::FullDisplay,
             cursor,
@@ -405,6 +430,8 @@ mod tests {
                 display: 1,
                 tier: FrameTier::Tail,
                 jpeg: vec![jpeg],
+                width: 1512,
+                height: 982,
                 cursor_crop: None,
             }],
             events: vec![AttentionEvent {
@@ -431,12 +458,16 @@ mod tests {
             selected_text: Some("the fold".into()),
             cursor_in_screenshot: Some((0.25, 0.5)),
             screenshot_jpeg: Some(vec![9]),
+            screenshot_width: 1_512,
+            screenshot_height: 982,
             recent_activity: Some("-6 s  switched to Safari".into()),
             earlier_frames: vec![EarlierFrame {
                 at: at(0),
                 display: 2,
                 label: "before switching to Safari, 6 s ago: Xcode".into(),
                 jpeg: vec![1],
+                width: 1512,
+                height: 982,
             }],
             post_tail: Some(tail(TailKind::Post, 2)),
             return_tail: Some(tail(TailKind::Return, 3)),
@@ -514,6 +545,8 @@ mod tests {
             display: 1,
             label: "before that".into(),
             jpeg: vec![4],
+            width: 1280,
+            height: 800,
         });
         let seed = seed_from_packet(&packet);
         let screens: Vec<&Evidence> = seed
@@ -544,10 +577,40 @@ mod tests {
         };
         assert_eq!(image.jpeg, vec![9]);
         assert_eq!(image.cursor, Some((0.25, 0.5)));
+        assert_eq!(
+            (image.width, image.height),
+            (1_512, 982),
+            "the screen carries the capture's real size (#404)"
+        );
 
         let mut empty = packet();
         empty.screenshot_jpeg = None;
         assert!(screen_from_packet(&empty).is_none());
+    }
+
+    #[test]
+    fn every_image_carries_its_captures_dimensions() {
+        let bundle = bundle_from_packet(&packet());
+        let sizes: Vec<(u32, u32)> = bundle
+            .evidence
+            .iter()
+            .filter_map(|item| match &item.content {
+                EvidenceContent::Image(image) => Some((image.width, image.height)),
+                EvidenceContent::Text(_) => None,
+            })
+            .collect();
+        // The earlier screen, the current screen and the post tail's screen.
+        assert_eq!(sizes, [(1_512, 982), (1_512, 982), (1_512, 982)]);
+
+        // A capture that did not record its size says so as 0×0, which the assembler notes.
+        let mut unknown = packet();
+        unknown.screenshot_width = 0;
+        unknown.screenshot_height = 0;
+        let screen = screen_from_packet(&unknown).unwrap();
+        let EvidenceContent::Image(image) = &screen.content else {
+            panic!("the screen is an image");
+        };
+        assert_eq!((image.width, image.height), (0, 0));
     }
 
     #[test]

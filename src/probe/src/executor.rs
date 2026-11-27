@@ -776,8 +776,10 @@ mod tests {
             tier,
             content: EvidenceContent::Image(Image {
                 jpeg: vec![1],
-                width: 1,
-                height: 1,
+                // Unknown size: these tests price images with the producer's estimate or the
+                // target's fallback, not with the dimensions rule.
+                width: 0,
+                height: 0,
                 display: None,
                 region: ImageRegion::FullDisplay,
                 cursor: None,

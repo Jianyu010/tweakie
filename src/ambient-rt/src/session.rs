@@ -931,6 +931,8 @@ mod tests {
                 display: 1,
                 tier: FrameTier::Tail,
                 jpeg: vec![0xDE, 0xAD],
+                width: 1512,
+                height: 982,
                 cursor_crop: None,
             }],
             events: vec![AttentionEvent {
@@ -957,6 +959,8 @@ mod tests {
                 display: 1,
                 label: "before switching to SecretBank".into(),
                 jpeg: vec![0xBE, 0xEF],
+                width: 1512,
+                height: 982,
             }],
             ..Default::default()
         });

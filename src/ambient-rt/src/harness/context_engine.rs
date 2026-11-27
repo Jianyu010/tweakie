@@ -6,8 +6,9 @@
 //!
 //! The token accounting reuses the shared basis in `common::tokens` (also behind
 //! `probe::api::text_tokens`: a quarter-token per Latin character, one token per non-ASCII
-//! character, images priced by the producer's estimate floored at one token), so every lane in
-//! the workspace prices text identically (#109, #301). The fencing mirrors the agent-bridge
+//! character; images from their real dimensions by the `w × h / 750` rule, falling back to a
+//! producer estimate and then the target's price, floored at one token), so every lane in the
+//! workspace prices text and images identically (#109, #301, #404). The fencing mirrors the agent-bridge
 //! renderer's rule (spec §6 rule 10): content that could close a fence or forge a tag is
 //! neutralised before it is wrapped, and the provenance and trust tags travel on the item
 //! itself.
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use common::tokens::{QUARTERS_PER_TOKEN, char_quarters};
+use common::tokens::{QUARTERS_PER_TOKEN, char_quarters, image_tokens};
 use contracts::{
     Budget, ContextBundle, Evidence, EvidenceContent, Issue, IssueKind, TargetModel, Trust,
 };
@@ -240,6 +241,19 @@ impl ContextEngine {
                 continue;
             }
             let estimate = self.estimate(&item);
+            if image && priced_by_fallback(&item) {
+                issues.push(
+                    Issue::new(
+                        IssueKind::Downgraded,
+                        format!(
+                            "priced {} at the target's fixed {estimate} tokens: its real \
+                             dimensions are unknown",
+                            item.handle.0
+                        ),
+                    )
+                    .with_handle(item.handle.clone()),
+                );
+            }
             let Some(available) = left else {
                 used += estimate;
                 settle(&mut item, estimate);
@@ -300,8 +314,9 @@ impl ContextEngine {
     }
 
     /// What an item costs, on the probe assembler's basis: text by `probe::api::text_tokens`
-    /// (plus the fence wrapper for an untrusted item, whose cost the fit reserves), an image
-    /// by its producer's estimate when set, else the target's conservative cost.
+    /// (plus the fence wrapper for an untrusted item, whose cost the fit reserves); an image
+    /// from its real dimensions by the shared `w × h / 750` rule, then a producer estimate,
+    /// then the target's conservative cost, floored at one token (#404).
     fn estimate(&self, item: &Evidence) -> u64 {
         match &item.content {
             EvidenceContent::Text(text) => {
@@ -311,12 +326,23 @@ impl ContextEngine {
                     None => body,
                 }
             }
-            EvidenceContent::Image(_) => item
-                .estimate_tokens
+            EvidenceContent::Image(image) => image_tokens(image.width, image.height)
+                .or(item.estimate_tokens)
                 .unwrap_or(self.target.image_tokens)
                 .max(MIN_IMAGE_TOKENS),
         }
     }
+}
+
+/// Whether the estimate had to use the target's fixed price: an image that records neither its
+/// dimensions nor a producer estimate. The fit notes it, so a fixed price is never silent (#404).
+fn priced_by_fallback(item: &Evidence) -> bool {
+    matches!(
+        &item.content,
+        EvidenceContent::Image(image)
+            if image_tokens(image.width, image.height).is_none()
+                && item.estimate_tokens.is_none()
+    )
 }
 
 /// Cut the item's *body* to `body_budget` tokens (the fence wrapper, when there is one, is
@@ -585,6 +611,63 @@ mod tests {
                 .issues
                 .iter()
                 .all(|i| i.kind == IssueKind::Unsupported)
+        );
+    }
+
+    #[test]
+    fn images_are_priced_from_their_real_dimensions() {
+        let mut screen = image("h-1", &[1, 2, 3]);
+        let EvidenceContent::Image(picture) = &mut screen.content else {
+            panic!("the item is an image");
+        };
+        picture.width = 1_512;
+        picture.height = 982;
+        let assembled = engine().assemble(
+            vec![screen],
+            Budget {
+                tokens: Some(1_980),
+                ..Budget::default()
+            },
+        );
+        assert!(assembled.issues.is_empty(), "{:?}", assembled.issues);
+        assert_eq!(assembled.tokens, 1_980);
+        assert_eq!(assembled.bundle.evidence[0].estimate_tokens, Some(1_980));
+
+        // One token short and the same image is dropped rather than under-priced.
+        let mut screen = image("h-2", &[4, 5, 6]);
+        let EvidenceContent::Image(picture) = &mut screen.content else {
+            panic!("the item is an image");
+        };
+        picture.width = 1_512;
+        picture.height = 982;
+        let assembled = engine().assemble(
+            vec![screen],
+            Budget {
+                tokens: Some(1_979),
+                ..Budget::default()
+            },
+        );
+        assert!(assembled.bundle.evidence.is_empty());
+        assert_eq!(assembled.issues[0].kind, IssueKind::OverBudget);
+    }
+
+    #[test]
+    fn an_unsized_image_is_priced_by_the_target_and_noted() {
+        let mut screen = image("h-1", &[1, 2, 3]);
+        let EvidenceContent::Image(picture) = &mut screen.content else {
+            panic!("the item is an image");
+        };
+        picture.width = 0;
+        picture.height = 0;
+        let assembled = engine().assemble(vec![screen], Budget::default());
+        assert_eq!(assembled.tokens, 1_600);
+        assert_eq!(assembled.bundle.evidence[0].estimate_tokens, Some(1_600));
+        assert_eq!(assembled.issues.len(), 1);
+        assert_eq!(assembled.issues[0].kind, IssueKind::Downgraded);
+        assert!(
+            assembled.issues[0]
+                .message
+                .contains("dimensions are unknown")
         );
     }
 

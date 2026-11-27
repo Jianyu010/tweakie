@@ -79,6 +79,13 @@ pub struct Frame {
     pub tier: FrameTier,
     /// The whole display, downscaled.
     pub jpeg: Vec<u8>,
+    /// Pixel size of `jpeg` as captured (after the driver's scaling), so an item built from this
+    /// frame can be priced from its real dimensions (#404). Zero when unknown, e.g. a clip
+    /// serialized before dimensions were recorded.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
     /// `Some` only for the display under the cursor; `None` for other displays and when privacy
     /// rules drop the frame's detail.
     pub cursor_crop: Option<CursorCrop>,
@@ -204,5 +211,33 @@ mod tests {
         let back: AttentionClip =
             serde_json::from_value(value).expect("an older clip serializes without spans");
         assert!(back.spans.is_empty(), "a missing ring reads as empty");
+    }
+
+    #[test]
+    fn a_frame_from_before_the_size_fields_reads_as_unknown() {
+        let clip = AttentionClip {
+            frames: vec![Frame {
+                at: SystemTime::UNIX_EPOCH,
+                display: 1,
+                tier: FrameTier::Dense,
+                jpeg: vec![1],
+                width: 1512,
+                height: 982,
+                cursor_crop: None,
+            }],
+            ..Default::default()
+        };
+        let mut value = serde_json::to_value(&clip).expect("a clip serializes");
+        let frame = value["frames"][0].as_object_mut().expect("a frame object");
+        frame.remove("width").expect("the size is serialized");
+        frame.remove("height").expect("the size is serialized");
+        let back: AttentionClip =
+            serde_json::from_value(value).expect("an older frame reads without its size");
+        assert_eq!(
+            (back.frames[0].width, back.frames[0].height),
+            (0, 0),
+            "an unrecorded size is unknown, not a guess"
+        );
+        assert_eq!(back.frames[0].jpeg, vec![1], "the bytes still load");
     }
 }

@@ -17,7 +17,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::SystemTime;
 
-use common::tokens::{QUARTERS_PER_TOKEN, char_quarters};
+use common::tokens::{QUARTERS_PER_TOKEN, char_quarters, image_tokens};
 use contracts::{
     Budget, ContextBundle, Evidence, EvidenceContent, HuntOutcome, Issue, IssueKind, TargetModel,
     Tier, TraceEvent,
@@ -240,6 +240,19 @@ fn fit(
             continue;
         }
         let estimate = estimate_tokens(&evidence, target);
+        if image && priced_by_fallback(&evidence) {
+            issues.push(
+                Issue::new(
+                    IssueKind::Downgraded,
+                    format!(
+                        "priced {} at the target's fixed {estimate} tokens: its real dimensions \
+                         are unknown",
+                        evidence.handle.0
+                    ),
+                )
+                .with_handle(evidence.handle.clone()),
+            );
+        }
         let Some(available) = left else {
             used += estimate;
             settle(&mut evidence, estimate);
@@ -291,17 +304,30 @@ fn fit(
 
 /// What an item costs. Text is always priced here: the admission check and [`truncate`] must
 /// share one basis, so a producer's characters-per-token guess could only disagree with the
-/// budget it is measured against. An image is priced by its producer's estimate when it set one
-/// (its cost depends on dimensions and region, #12), else by the target's conservative cost.
-/// The executor tracks its running budget with the same function, so the walk and the fit agree.
+/// budget it is measured against. An image is priced from its real dimensions by the shared
+/// `w × h / 750` rule (#404); failing those, by a producer's explicit estimate (#12); failing
+/// both, by the target's conservative cost, and [`priced_by_fallback`] lets the fit say so. The
+/// executor tracks its running budget with the same function, so the walk and the fit agree.
 pub(crate) fn estimate_tokens(evidence: &Evidence, target: TargetModel) -> u64 {
     match &evidence.content {
         EvidenceContent::Text(text) => text_tokens(text),
-        EvidenceContent::Image(_) => evidence
-            .estimate_tokens
+        EvidenceContent::Image(image) => image_tokens(image.width, image.height)
+            .or(evidence.estimate_tokens)
             .unwrap_or(target.image_tokens)
             .max(MIN_IMAGE_TOKENS),
     }
+}
+
+/// Whether [`estimate_tokens`] had to use the target's fixed price: an image that records
+/// neither its dimensions nor a producer estimate. The fit notes it, so a fixed 1600 is never
+/// silent (#404).
+fn priced_by_fallback(evidence: &Evidence) -> bool {
+    matches!(
+        &evidence.content,
+        EvidenceContent::Image(image)
+            if image_tokens(image.width, image.height).is_none()
+                && evidence.estimate_tokens.is_none()
+    )
 }
 
 /// Cut the item's text to `available` tokens. Returns the original character count, the new one
@@ -379,10 +405,26 @@ mod tests {
     }
 
     fn image(tier: Tier, tool: &str, handle: &str, bytes: &[u8]) -> Evidence {
+        image_sized(tier, tool, handle, bytes, 1, 1)
+    }
+
+    /// An image whose capture did not record its size: the fallback paths' subject.
+    fn unsized_image(tier: Tier, tool: &str, handle: &str, bytes: &[u8]) -> Evidence {
+        image_sized(tier, tool, handle, bytes, 0, 0)
+    }
+
+    fn image_sized(
+        tier: Tier,
+        tool: &str,
+        handle: &str,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Evidence {
         let image = Image {
             jpeg: bytes.to_vec(),
-            width: 1,
-            height: 1,
+            width,
+            height,
             display: None,
             region: ImageRegion::FullDisplay,
             cursor: None,
@@ -458,10 +500,11 @@ mod tests {
     }
 
     #[test]
-    fn an_images_producer_estimate_wins_over_the_target_fallback() {
-        let mut cheap = image(Tier::Crop, "crop", "c1", b"crop");
+    fn a_producer_estimate_prices_an_image_without_dimensions() {
+        // Older media can carry an estimate but no size; the estimate then wins over the target.
+        let mut cheap = unsized_image(Tier::Crop, "crop", "c1", b"crop");
         cheap.estimate_tokens = Some(10);
-        let mut dear = image(Tier::Crop, "crop", "c2", b"other");
+        let mut dear = unsized_image(Tier::Crop, "crop", "c2", b"other");
         dear.estimate_tokens = Some(40);
         // The target's per-image cost (1,600) is never consulted: the producer priced both.
         let outcome = assemble_with(vec![cheap, dear], budget(20), TargetModel::default());
@@ -675,29 +718,107 @@ mod tests {
     }
 
     #[test]
-    fn image_tokens_come_from_the_target() {
+    fn image_tokens_fall_back_to_the_target_when_the_size_is_unknown() {
         let over = TargetModel {
             image_tokens: 51,
             ..TargetModel::default()
         };
         let outcome = assemble_with(
-            vec![image(Tier::Screenshot, "screenshot", "shot", b"jpeg")],
+            vec![unsized_image(
+                Tier::Screenshot,
+                "screenshot",
+                "shot",
+                b"jpeg",
+            )],
             budget(50),
             over,
         );
         assert!(handles(&outcome).is_empty());
-        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+        assert_eq!(outcome.issues[0].kind, IssueKind::Downgraded);
+        assert!(outcome.issues[0].message.contains("fixed 51 tokens"));
+        assert!(outcome.issues[0].message.contains("dimensions are unknown"));
+        assert_eq!(outcome.issues[0].handle.as_ref().unwrap().0, "shot");
+        assert_eq!(outcome.issues[1].kind, IssueKind::OverBudget);
 
         let fits = TargetModel {
             image_tokens: 50,
             ..TargetModel::default()
         };
         let outcome = assemble_with(
-            vec![image(Tier::Screenshot, "screenshot", "shot", b"jpeg")],
+            vec![unsized_image(
+                Tier::Screenshot,
+                "screenshot",
+                "shot",
+                b"jpeg",
+            )],
             budget(50),
             fits,
         );
         assert_eq!(handles(&outcome), ["shot"]);
+        assert_eq!(outcome.bundle.evidence[0].estimate_tokens, Some(50));
+        assert_eq!(outcome.issues.len(), 1);
+        assert_eq!(outcome.issues[0].kind, IssueKind::Downgraded);
+    }
+
+    #[test]
+    fn an_images_own_size_prices_it_by_the_spec_formula() {
+        // Small, large and cropped: the price is the image's own w × h / 750, rounded up.
+        let small = image_sized(Tier::Crop, "crop", "small", b"a", 800, 600); // 640
+        let large = image_sized(Tier::Screenshot, "screenshot", "large", b"b", 1512, 982); // 1980
+        let outcome = assemble_with(vec![small, large], budget(640), TargetModel::default());
+        assert_eq!(handles(&outcome), ["small"]);
+        assert_eq!(outcome.issues.len(), 1);
+        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+        assert!(outcome.issues[0].message.contains("~1980 tokens"));
+        assert!(outcome.trace[1].message.contains("~640 of 640 tokens"));
+
+        let small = image_sized(Tier::Crop, "crop", "small", b"a", 800, 600);
+        let large = image_sized(Tier::Screenshot, "screenshot", "large", b"b", 1512, 982);
+        let outcome = assemble_with(vec![small, large], budget(2_620), TargetModel::default());
+        assert_eq!(handles(&outcome), ["small", "large"]);
+        assert_eq!(
+            outcome.bundle.evidence[1].estimate_tokens,
+            Some(1_980),
+            "the emitted item states the formula price it was charged"
+        );
+    }
+
+    #[test]
+    fn an_oversized_capture_is_dropped_at_its_real_price() {
+        // A native 4K image really does cost 11,060 tokens, above Quick's 10k fit. The capture
+        // path scales first (1568 for the ask's screen, 1280 for frames), so this is media the
+        // pipeline does not produce today; if it arrives, the fit says so rather than
+        // under-pricing it.
+        let native = image_sized(Tier::Screenshot, "screenshot", "4k", b"jpeg", 3_840, 2_160);
+        let outcome = assemble_with(vec![native], budget(10_000), TargetModel::default());
+        assert!(handles(&outcome).is_empty());
+        assert_eq!(outcome.issues.len(), 1);
+        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+        assert!(outcome.issues[0].message.contains("~11060 tokens"));
+    }
+
+    #[test]
+    fn the_fixed_fallback_price_is_never_silent() {
+        let outcome = assemble_with(
+            vec![unsized_image(
+                Tier::Screenshot,
+                "screenshot",
+                "shot",
+                b"jpeg",
+            )],
+            Budget::default(),
+            TargetModel::default(),
+        );
+        assert_eq!(handles(&outcome), ["shot"]);
+        let notes: Vec<&Issue> = outcome
+            .issues
+            .iter()
+            .filter(|issue| issue.kind == IssueKind::Downgraded)
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].message.contains("fixed 1600 tokens"));
+        assert_eq!(notes[0].handle.as_ref().unwrap().0, "shot");
+        assert_eq!(outcome.bundle.evidence[0].estimate_tokens, Some(1_600));
     }
 
     #[test]

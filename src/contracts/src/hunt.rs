@@ -56,12 +56,14 @@ fn text_floor_default() -> usize {
 }
 
 /// The model receiving the assembled bundle (#4). The assembler drops tiers the model cannot
-/// take and counts an image against the token budget with `image_tokens`.
+/// take and counts an image against the token budget from its real dimensions; `image_tokens`
+/// is the documented fallback for an image whose size is unknown (#404).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetModel {
     /// Text-only models get no image evidence: crop and screenshot items are dropped.
     pub supports_images: bool,
-    /// Conservative estimate of what one image costs, in tokens.
+    /// Conservative price for one image whose dimensions are unknown, in tokens. A known size
+    /// is always priced by its `w × h / 750` formula instead.
     pub image_tokens: u64,
 }
 
