@@ -9,7 +9,7 @@ use driver::{FocusEvents, OsDriver};
 
 pub use crate::frames::FramePolicy;
 use crate::recording::Recording;
-pub use crate::recording::{RecorderConfig, SpanOutcome};
+pub use crate::recording::{LookRing, RecorderConfig, SpanOutcome};
 
 /// The rolling attention buffer (ADR-0003). Off until [`Recorder::start`]; memory only.
 pub struct Recorder {
@@ -140,6 +140,27 @@ impl Recorder {
     /// rules save or reload.
     pub fn set_event_window(&self, window: Duration) {
         self.recording.set_event_window(window);
+    }
+
+    /// The lightweight ring view a periodic proactive check reads (spec §4.2, #403): the last
+    /// `window` of events, the newest bodies, the ring's real coverage start and the pause state.
+    /// It copies no frames and probes neither the OS nor a password field, so it can run every
+    /// few seconds where [`Self::snapshot`] must not. `None` while recording is off.
+    ///
+    /// The coverage start is the newest of the retention cutoff, the last privacy clear, the last
+    /// resume and the session start: a caller that assumed `now - window` would hide a pause or a
+    /// clear inside the interval. A policy revision another writer published during the copy
+    /// discards the view instead of returning it.
+    pub fn look_ring(&self, window: Duration) -> Option<LookRing> {
+        self.recording.look_ring(window)
+    }
+
+    /// Probes the capture pause right now (a locked screen, Secure Input or a failing probe) and
+    /// reports whether capture is held. Callers that hand ring contents across a delay re-check
+    /// it before sending or showing anything: the tick's cached state may be one tick behind and
+    /// a pause landing during a blocking model call must silence the look. One OS query.
+    pub fn capture_paused(&self) -> bool {
+        self.recording.capture_paused()
     }
 
     /// Clears the text ring. The app calls this when the conversation switches: bodies do not
@@ -2495,6 +2516,58 @@ mod tests {
         assert!(
             r.snapshot(window()).events.is_empty(),
             "events older than the new window must not outlive its promise"
+        );
+        r.stop();
+    }
+
+    #[test]
+    fn the_look_ring_reports_its_real_coverage() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        assert!(r.look_ring(window()).is_none(), "recording off has no ring");
+        r.start();
+        let started = SystemTime::now();
+        let ring = r.look_ring(window()).expect("recording");
+        assert_eq!(
+            ring.policy_revision,
+            driver.capture_policy_revision(),
+            "the view carries the revision its contents were valid for"
+        );
+        let promised = started - fast().events;
+        assert!(
+            ring.since <= started && ring.since >= promised - Duration::from_secs(5),
+            "the ring promises its whole window: {:?} vs {promised:?}",
+            ring.since
+        );
+        assert!(!ring.paused, "a fresh recording is not paused");
+        // A shorter window must move the coverage with it, not leave the old extent.
+        let before = SystemTime::now();
+        r.set_event_window(Duration::from_secs(60));
+        let ring = r.look_ring(window()).expect("recording");
+        assert!(
+            ring.since >= before - Duration::from_secs(60) - Duration::from_secs(1),
+            "a 60 s window cannot promise more: {:?} vs {before:?}",
+            ring.since
+        );
+        r.stop();
+        assert!(r.look_ring(window()).is_none(), "stopping forgets the ring");
+    }
+
+    #[test]
+    fn a_pause_probe_sees_a_pause_the_last_tick_missed() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(driver.clone(), fast());
+        assert!(r.capture_paused(), "a stopped recorder holds capture");
+        r.start();
+        assert!(!r.capture_paused());
+        *driver.paused.lock().unwrap() = Some(PauseReason::ScreenLocked);
+        assert!(r.capture_paused(), "a lock with no tick since still holds");
+        *driver.paused.lock().unwrap() = None;
+        assert!(!r.capture_paused());
+        driver.pause_fails.store(true, Ordering::Relaxed);
+        assert!(
+            r.capture_paused(),
+            "a failing probe holds rather than guesses"
         );
         r.stop();
     }

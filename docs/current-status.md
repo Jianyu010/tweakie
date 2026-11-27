@@ -44,12 +44,31 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
 
 Wave 2B/2C and feature streams (#193–#197, #205–#210):
 
+- **Proactive look host** (#403, #405): `ambient-rt::look_host` composes the schedule, interval
+  digest, ledger and bubble gate behind a `Judge` port. `poll` is the cheap local check
+  (pause/exclusion, gate, `[proactive]` hourly caps, due interval); the blocking one-shot call
+  runs on a `ui` worker and `settle` charges only the proactive bucket and releases a line only
+  if the bubble window actually showed it and the gate still allows the topic. The worker
+  re-checks the ring's policy revision, a live pause probe and the frontmost allowlist under
+  `policy_change` before the call, and all three again before showing, so a lock, revocation or
+  switch during the blocking call is silence. The companion loop checks every 5 s with at most
+  one look in flight, resolves `Proactive + SingleTurn` through `ModelRouter::resolve_mode`, and
+  re-reads the rules on save. Settings' "saved, not running" clears when the connected agent can
+  make a one-shot call, including an environment-only key; a
+  Claude Code subscription stays silent. `Recorder::look_ring` reports the events, bodies and
+  real coverage without copying frames, and an Expand/Dismiss/Snooze/expiry on a proactive bubble
+  records Engaged/Ignored in the gate; a proactive bubble whose surface could not be shown is
+  withdrawn, so it cannot reappear after the silent settle or expire as an ignore. #405 adds
+  process-lifetime wake-up and OS-query counters
+  (`common::counters`) and a one-minute count-only log, the measurement recipe for #332. Not yet
+  accepted as an ADR; the host is wired but no real-model end-to-end run has been recorded.
 - **Static model modes and call origins** (#391, [ADR-0011](adr/0011-static-model-modes-and-call-origins.md), `Proposed`):
   `contracts` carries `ModelCallOrigin` (`Explicit` / `Proactive`) and `ModelMode` (`SingleTurn` /
   `AgentLoop`) as two separate axes. `ModelRouter::resolve_mode` is the one pure decision table:
   the explicit ask resolves `Explicit + SingleTurn` and is behaviorally unchanged, an `AgentLoop`
   request degrades to one turn with an `Unsupported` note, and the proactive side is single-turn
-  only. The mode is a static caller input, never inferred; the proactive caller is not wired yet.
+  only. The mode is a static caller input, never inferred; the proactive caller resolves
+  `Proactive + SingleTurn` at its call site (#403).
 - **Stream 1 (#205)**: Multimodal `protocols` readers (`pdf_reader`, `webpage_reader`, `video_watcher`,
   `audio_analyzer`, document family). The shared evidence-text boundary and the 46-entry opener
   capability manifest are implemented (#224), together with the read-only `ReaderContext`,

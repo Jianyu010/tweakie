@@ -243,6 +243,7 @@ fn wait_for_leave_events(
     // A departure before the wait began still counts: the user may have switched away while the
     // ask was being prepared. The watch dates it exactly; the read only dates it by now.
     let read_started = SystemTime::now();
+    common::counters::os_query();
     match driver.focused_app() {
         Ok(app) if app.pid.is_some_and(|pid| pid != own) => {
             return (!cancel.is_cancelled())
@@ -260,6 +261,7 @@ fn wait_for_leave_events(
     let fallback = fallback.min(limit / 2);
     let mut next_fallback = Instant::now() + fallback;
     loop {
+        common::counters::wakeup();
         if cancel.is_cancelled() {
             return None;
         }
@@ -348,6 +350,7 @@ fn read_departure(
     reading: u64,
     read_started: SystemTime,
 ) -> Option<SystemTime> {
+    common::counters::os_query();
     match driver.focused_app() {
         Ok(app) => {
             let departed = app.pid.is_some_and(|pid| pid != own);
@@ -375,9 +378,11 @@ fn wait_for_leave_with(
 ) -> Option<SystemTime> {
     let started = Instant::now();
     loop {
+        common::counters::wakeup();
         if cancel.is_cancelled() {
             return None;
         }
+        common::counters::os_query();
         if focus().is_some_and(|pid| pid != own) {
             return Some(SystemTime::now());
         }

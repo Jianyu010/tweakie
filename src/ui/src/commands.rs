@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    Cancel, Consent, HuntInput, Lane, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Session,
-    UsageTotals, fallback, hour_start, hunt,
+    BubbleOutcome, Cancel, Consent, HuntInput, Lane, ModelCallOrigin, ModelMode, ModelRouter,
+    PanelState, Session, UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
     ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, UsageMode, UsageOutcome,
@@ -682,10 +682,15 @@ pub struct PermissionRow {
     granted: Option<bool>,
 }
 
-/// Whether the proactive look loop is running. `JudgeSchedule` is not composed into the app yet,
-/// so the saved tuning does not run; Settings reads this flag instead of implying that the
-/// switch and numbers are live. It flips to `true` when the loop is composed.
-const LOOKS_ACTIVE: bool = false;
+/// Whether this agent can answer a look at all: the loop is composed (#403) and the connected
+/// agent has a one-shot HTTP endpoint. A Claude Code subscription runs through the CLI and cannot
+/// answer the structured call, so Settings keeps saying the tuning is saved but not running for
+/// it. This is not "a look will happen now": the switch, consent, recording and the frontmost app
+/// gate each look, and the page reports those separately (the consent prompt and the record
+/// reminder exist for exactly that) rather than mislabelling them as a missing loop.
+fn looks_active(state: &App) -> bool {
+    lock(&state.judge).is_some()
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -732,7 +737,8 @@ pub struct SettingsState {
     proactive: ProactiveView,
     /// `unasked`, `granted` or `declined`: the first-run prompt's answer, as the gate holds it.
     proactive_consent: &'static str,
-    /// False while the look loop is not composed; the Proactive page says "saved, not running".
+    /// False while the loop is not composed or the agent has no one-shot endpoint; the Proactive
+    /// page says "saved, not running". The other look prerequisites have their own UI.
     looks_active: bool,
     usage_rules: UsageRuleView,
     /// The never-captured list. Only the Access card that shows it writes it
@@ -846,7 +852,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         rules_note: lock(&state.rules_note).clone(),
         rules_changed_on_disk: rules_changed_on_disk(&state),
         proactive_consent,
-        looks_active: LOOKS_ACTIVE,
+        looks_active: looks_active(&state),
         proactive: {
             let mut view = ProactiveView::of(&rule_set.proactive);
             view.enabled = proactive_enabled;
@@ -1407,7 +1413,8 @@ pub struct ProactiveState {
     view: ProactiveView,
     /// `unasked`, `granted` or `declined`; the page picks its first-run prompt from this.
     consent: &'static str,
-    /// False while the look loop is not composed; the page says "saved, not running".
+    /// False while the look loop is not composed or the connected agent has no one-shot
+    /// endpoint; the page says "saved, not running".
     looks_active: bool,
 }
 
@@ -1429,7 +1436,7 @@ fn proactive_state(state: &App) -> ProactiveState {
     ProactiveState {
         view,
         consent,
-        looks_active: LOOKS_ACTIVE,
+        looks_active: looks_active(state),
     }
 }
 
@@ -2446,7 +2453,29 @@ fn bubble_may_open_conversation(gate: &ambient_rt::api::BubbleGate) -> bool {
 #[tauri::command]
 pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: BubbleAction) {
     let now = crate::now_ms();
-    let expanded = lock(&state.companion).handle_bubble_action(now, action);
+    // Read the origin and act under one lock: the loop can expire the bubble in between, and
+    // reading the origin separately could attribute the outcome to a different bubble or count
+    // one the action never took.
+    let (origin, expanded) = {
+        let mut companion = lock(&state.companion);
+        let origin = companion.bubble_origin();
+        let expanded = companion.handle_bubble_action(now, action);
+        (origin, expanded)
+    };
+    // The gate counts how its own remarks ended: expanding one engaged the user (only when the
+    // expansion actually opens a conversation), dismissing, snoozing or letting it expire did
+    // not. An answer bubble belongs to the conversation and is not counted.
+    if origin == Some(BubbleOrigin::Proactive) {
+        let outcome = match action {
+            BubbleAction::Expand => {
+                bubble_may_open_conversation(&lock(&state.gate)).then_some(BubbleOutcome::Engaged)
+            }
+            BubbleAction::Dismiss | BubbleAction::Snooze => Some(BubbleOutcome::Ignored),
+        };
+        if let Some(outcome) = outcome {
+            lock(&state.gate).record(outcome);
+        }
+    }
     crate::sync_companion_overlays(&app);
     let Some((text, origin)) = expanded else {
         return;

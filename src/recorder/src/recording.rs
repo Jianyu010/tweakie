@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::Cancel;
 use contracts::{
-    AttentionClip, AttentionEventKind, AttentionTail, CursorCrop, FocusTarget, Frame, FrameTier,
-    Issue, IssueKind, TailKind, TextSpan,
+    AttentionClip, AttentionEvent, AttentionEventKind, AttentionTail, CursorCrop, FocusTarget,
+    Frame, FrameTier, Issue, IssueKind, TailKind, TextSpan,
 };
 use driver::{
     CapturePolicy, CursorCropRequest, DisplayId, DriverError, FocusEvents, FocusedApp, InputEvent,
@@ -436,6 +436,25 @@ fn note_unchanged_screen(b: &mut Buffer, display: u64) {
     }
 }
 
+/// The lightweight ring view a periodic proactive check reads: the interval's events and bodies,
+/// the ring's real coverage start, and whether recording is paused. Frames are never copied and
+/// the driver is not probed, so a check every few seconds stays cheap.
+#[derive(Debug, Clone)]
+pub struct LookRing {
+    pub events: Vec<AttentionEvent>,
+    pub spans: Vec<TextSpan>,
+    /// The oldest instant the ring's contents can be trusted for: the retention cutoff, the last
+    /// clear, the last resume, or the start of this recording session, whichever is newest.
+    pub since: SystemTime,
+    /// Paused, locked, blind, frontmost-unknown or Tweakie in front. The recorder loop refreshes
+    /// this on its tick; the view is at most one tick behind.
+    pub paused: bool,
+    /// The capture policy revision the copied contents were valid for. A caller that hands the
+    /// view to another thread re-reads the live revision before using it: a revocation landing
+    /// after the copy must void the interval, not be sent from it.
+    pub policy_revision: u64,
+}
+
 impl Recording {
     pub(crate) fn new(driver: Arc<dyn OsDriver>, config: RecorderConfig) -> Self {
         Self {
@@ -617,7 +636,51 @@ impl Recording {
         text_ring::recent(lock(&self.buffer).spans.spans(), keep)
     }
 
+    /// The lightweight ring view a periodic proactive check reads: the interval's events and
+    /// bodies, the ring's real coverage start, and whether recording is paused. Frames are never
+    /// copied and the driver is not probed, so a check every few seconds stays cheap.
+    pub(crate) fn look_ring(&self, window: Duration) -> Option<LookRing> {
+        if !self.is_running() {
+            return None;
+        }
+        let now = SystemTime::now();
+        let cutoff = now.checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut b = lock(&self.buffer);
+        // The loop keeps the pause state current on its tick (at most one tick behind) and has
+        // already cleared on any policy it applied. A revision another writer published is still
+        // caught here; only events and bodies are copied, so the window is tiny.
+        let revision = sync_policy(&mut b, &*self.driver, now);
+        let since = cutoff.max(b.cleared_at).max(b.active_since).max(
+            now.checked_sub(b.events.keep())
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+        );
+        let events = b.events.since(since);
+        let spans = text_ring::recent(b.spans.spans(), self.text_span_keep.load(Ordering::Relaxed));
+        if self.driver.capture_policy_revision() != revision {
+            sync_policy(&mut b, &*self.driver, now);
+            return None;
+        }
+        Some(LookRing {
+            events,
+            spans,
+            since,
+            paused: !b.listening(),
+            policy_revision: revision,
+        })
+    }
+
+    /// The driver's pause probe right now: a locked screen, Secure Input or a failing probe holds
+    /// capture. A caller that is about to send a prompt or show a bubble after a delay asks this
+    /// again, because the tick's cached `look_ring().paused` can be one tick behind and a pause
+    /// landing during a blocking call must not let the look speak. The frontmost app is a
+    /// separate question; this is only the pause state. One OS query, counted in `check_pause`.
+    pub(crate) fn capture_paused(&self) -> bool {
+        // A stopped recorder reads as held: there is no live capture to speak from.
+        !self.is_running() || check_pause(&*self.driver, &self.buffer, SystemTime::now())
+    }
+
     pub(crate) fn set_allowed_apps(&self, apps: Vec<String>) {
+        common::counters::os_query();
         let front = self.driver.focused_app();
         let now = SystemTime::now();
         let mut b = lock(&self.buffer);
@@ -668,6 +731,7 @@ impl Recording {
             // read holds recording off instead of guessing. The reading is published so a tail
             // armed before the first tick starts from it.
             let read_started = SystemTime::now();
+            common::counters::os_query();
             match self.driver.focused_app() {
                 Ok(app) => {
                     update_access(&mut b, &app, now);
@@ -885,6 +949,7 @@ impl Recording {
 
         let own = std::process::id();
         let mut issues = Vec::new();
+        common::counters::os_query();
         let returned = match self.driver.focused_app() {
             // Focus did not leave, or came back before the tail started: nothing to keep.
             Ok(app) if app.pid == Some(own) => {
@@ -946,6 +1011,7 @@ impl Recording {
         // The Recorder loop keeps capturing; this only waits for the tail to be long enough.
         let started = Instant::now();
         while started.elapsed() < length {
+            common::counters::wakeup();
             if cancel.is_cancelled() {
                 break;
             }
@@ -957,6 +1023,7 @@ impl Recording {
                     break;
                 }
             }
+            common::counters::os_query();
             if self
                 .driver
                 .focused_app()
@@ -1169,6 +1236,7 @@ fn run(
     // thinning still prefers it when this tick did not capture the main display.
     let mut main_display: Option<u64> = None;
     while !stop.is_stopped() {
+        common::counters::wakeup();
         let started = Instant::now();
         let now = SystemTime::now();
 
@@ -1193,6 +1261,7 @@ fn run(
             // so the next tick reads again instead of treating that change as seen.
             let reading = focus.generation();
             let read_started = SystemTime::now();
+            common::counters::os_query();
             match driver.focused_app() {
                 Ok(app) => {
                     let own = app.pid == Some(own_pid);
@@ -1546,6 +1615,9 @@ fn mark_focus_unknown(b: &mut Buffer, error: &DriverError) {
 /// Going into a pause clears the buffer. A driver that cannot tell fails closed: nothing is
 /// recorded at all.
 fn check_pause(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, now: SystemTime) -> bool {
+    // The privacy probe is the one periodic OS query the budget keeps (§2.7②, §7); every pause
+    // check is a driver call, so it is counted here rather than at each caller.
+    common::counters::os_query();
     let pause = driver.capture_pause();
     let hold = !matches!(pause, Ok(None));
     let mut b = lock(buffer);
@@ -1568,6 +1640,9 @@ pub(crate) type Front = (Option<u32>, Option<String>, Option<String>);
 /// Whether the frontmost window changed since `before` (the pid, app and title read before a
 /// capture).
 pub(crate) fn moved(driver: &dyn OsDriver, before: Option<&Front>) -> bool {
+    // This is the most frequent focus read: once per frame that is about to be kept, to tie it
+    // to the window it shows. It is a driver call, so it is part of the OS-query budget.
+    common::counters::os_query();
     match (driver.focused_app(), before) {
         (Ok(app), Some((pid, name, title))) => {
             app.pid != *pid || app.name != *name || app.window_title != *title
