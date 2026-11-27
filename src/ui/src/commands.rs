@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    Cancel, Consent, HuntInput, Lane, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Session,
-    UsageTotals, fallback, hour_start, hunt,
+    BubbleOutcome, Cancel, Consent, HuntInput, Lane, ModelCallOrigin, ModelMode, ModelRouter,
+    PanelState, Session, UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
     ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, UsageMode, UsageOutcome,
@@ -682,10 +682,13 @@ pub struct PermissionRow {
     granted: Option<bool>,
 }
 
-/// Whether the proactive look loop is running. `JudgeSchedule` is not composed into the app yet,
-/// so the saved tuning does not run; Settings reads this flag instead of implying that the
-/// switch and numbers are live. It flips to `true` when the loop is composed.
-const LOOKS_ACTIVE: bool = false;
+/// Whether the proactive look can run. The loop is composed (#403): `LookHost` in the companion
+/// loop polls the schedule and runs the judge on a worker. The connected agent must also have a
+/// one-shot HTTP endpoint; a Claude Code subscription runs through the CLI and cannot answer the
+/// structured call, so Settings keeps saying the tuning is saved but not running for it.
+fn looks_active(state: &App) -> bool {
+    lock(&state.judge).is_some()
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -846,7 +849,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         rules_note: lock(&state.rules_note).clone(),
         rules_changed_on_disk: rules_changed_on_disk(&state),
         proactive_consent,
-        looks_active: LOOKS_ACTIVE,
+        looks_active: looks_active(&state),
         proactive: {
             let mut view = ProactiveView::of(&rule_set.proactive);
             view.enabled = proactive_enabled;
@@ -1407,7 +1410,8 @@ pub struct ProactiveState {
     view: ProactiveView,
     /// `unasked`, `granted` or `declined`; the page picks its first-run prompt from this.
     consent: &'static str,
-    /// False while the look loop is not composed; the page says "saved, not running".
+    /// False while the look loop is not composed or the connected agent has no one-shot
+    /// endpoint; the page says "saved, not running".
     looks_active: bool,
 }
 
@@ -1429,7 +1433,7 @@ fn proactive_state(state: &App) -> ProactiveState {
     ProactiveState {
         view,
         consent,
-        looks_active: LOOKS_ACTIVE,
+        looks_active: looks_active(state),
     }
 }
 
@@ -2446,6 +2450,16 @@ fn bubble_may_open_conversation(gate: &ambient_rt::api::BubbleGate) -> bool {
 #[tauri::command]
 pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: BubbleAction) {
     let now = crate::now_ms();
+    let origin = lock(&state.companion).bubble_origin();
+    // The gate counts how its own remarks ended: expanding one engaged the user, dismissing or
+    // snoozing it did not. An answer bubble belongs to the conversation and is not counted.
+    if origin == Some(BubbleOrigin::Proactive) {
+        let outcome = match action {
+            BubbleAction::Expand => BubbleOutcome::Engaged,
+            BubbleAction::Dismiss | BubbleAction::Snooze => BubbleOutcome::Ignored,
+        };
+        lock(&state.gate).record(outcome);
+    }
     let expanded = lock(&state.companion).handle_bubble_action(now, action);
     crate::sync_companion_overlays(&app);
     let Some((text, origin)) = expanded else {

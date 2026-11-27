@@ -24,6 +24,10 @@ pub use crate::lanes::Lane;
 pub use crate::ledger::{
     DEFAULT_DETAIL_KEEP, DEFAULT_RETAIN_HOURS, HourTotals, Ledger, UsageTotals, hour_start,
 };
+pub use crate::look_host::{
+    Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, Poll, SAID_RECENTLY, SYSTEM_TOKENS,
+    Settlement, current_body_hash, focus_started_at, look_topic,
+};
 pub use crate::media_port::media_port;
 pub use crate::model_router::{
     AgentReply, AgentSessionPort, LanePlan, ModeResolution, ModelRouter, ModelRun, ModelTask,

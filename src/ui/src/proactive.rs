@@ -1,0 +1,165 @@
+//! The proactive judge's model port and worker (context supply v2 §4.3, #403).
+//!
+//! `ambient_rt::LookHost` decides when a look is due and what it may show. This module supplies
+//! the two things it cannot own: the concrete one-shot client built from Settings, and the
+//! worker that makes the blocking call off the companion loop. The model call is the only
+//! blocking part of a look, so it runs on its own thread and the loop keeps drawing.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use ambient_rt::api::{Cancel, Judge, JudgePrompt, Look, LookHost};
+use contracts::{Budget, Issue, OutputGrade, Verdict};
+use inference::api::{
+    ANTHROPIC_DEFAULT_MODEL, Backend, Inference, InferenceConfig, JudgeInput, judge as judge_call,
+};
+use model_call::api::{AgentChoice, ModelConfig};
+use tauri::{AppHandle, Manager};
+
+use crate::companion::BubbleOrigin;
+use crate::{App, lock};
+
+/// The largest answer the judge client may return. The verdict is one short line, so this is a
+/// guard against a runaway backend, not a payload budget.
+const JUDGE_MAX_ANSWER_TOKENS: u32 = 1_024;
+
+/// Everything the judge call needs from Settings: a one-shot client for an API endpoint, and the
+/// model id for the usage record.
+pub struct JudgeConfig {
+    inference: Inference,
+    model: Option<String>,
+}
+
+impl JudgeConfig {
+    /// Builds the judge for the connected agent. The judge speaks a structured HTTP protocol, so
+    /// a Claude Code subscription (which runs through the CLI) has none and degrades to silence;
+    /// the two API-key choices and the OpenAI-compatible endpoint do.
+    pub fn build(choice: AgentChoice, key: Option<String>, config: &ModelConfig) -> Option<Self> {
+        let (backend, api_key) = match choice {
+            AgentChoice::AnthropicApi | AgentChoice::ClaudeCodeApiKey => {
+                (Backend::Anthropic, Some(key?))
+            }
+            AgentChoice::OpenAiCompatible => (Backend::OpenAiCompatible, key),
+            AgentChoice::ClaudeCode => return None,
+        };
+        let inference = Inference::new(InferenceConfig {
+            backend,
+            base_url: config.base_url().map(str::to_owned),
+            model: config.model().map(str::to_owned),
+            api_key,
+            max_tokens: JUDGE_MAX_ANSWER_TOKENS,
+        })
+        .ok()?;
+        let model = config.model().map(str::to_owned).or_else(|| {
+            (backend == Backend::Anthropic).then(|| ANTHROPIC_DEFAULT_MODEL.to_owned())
+        });
+        Some(Self { inference, model })
+    }
+}
+
+/// `inference::judge` behind the host's port, with the lane's budget.
+struct InferenceJudge {
+    config: Arc<JudgeConfig>,
+    budget: Budget,
+}
+
+impl Judge for InferenceJudge {
+    fn judge(&self, prompt: &JudgePrompt) -> Result<Verdict, Issue> {
+        let input = JudgeInput {
+            digest: &prompt.digest,
+            said_recently: &prompt.said_recently,
+        };
+        judge_call(
+            &self.config.inference,
+            &input,
+            self.budget,
+            Cancel::default(),
+        )
+    }
+
+    fn model(&self) -> Option<String> {
+        self.config.model.clone()
+    }
+}
+
+/// Clears the one-look-at-a-time flag however the worker ends, including a panic.
+struct RunningFlag(Arc<AtomicBool>);
+
+impl Drop for RunningFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Makes the blocking judge call for `look` on a worker, settles it, and shows the line if the
+/// gate released one. `running` is set by the caller before this is called; it is cleared here
+/// when the worker ends.
+pub fn spawn_look(
+    app: &AppHandle,
+    host: Arc<Mutex<LookHost>>,
+    look: Look,
+    running: Arc<AtomicBool>,
+) {
+    let handle = app.clone();
+    let flag = Arc::clone(&running);
+    let spawned = std::thread::Builder::new()
+        .name("proactive-judge".into())
+        .spawn(move || {
+            let _running = RunningFlag(flag);
+            let state = handle.state::<App>();
+            // The loop checks this before polling; a Settings change between the two is the only
+            // way to get here without one, and then no call was made, so nothing is charged.
+            let Some(config) = lock(&state.judge).clone() else {
+                eprintln!("tweakie: proactive look skipped: no one-shot endpoint");
+                return;
+            };
+            // The lane's budget is the decision table's (`[budgets]`), read per call so a rule
+            // save applies to the next look.
+            let budgets = lock(&state.rules).budgets.clone();
+            let budget = Budget {
+                time: Some(Duration::from_secs(budgets.oneshot_model_time_secs.max(1))),
+                tokens: Some(budgets.oneshot_model_max_tokens.max(1)),
+                ..Budget::default()
+            };
+            let judge = InferenceJudge {
+                config: Arc::clone(&config),
+                budget,
+            };
+            let started = Instant::now();
+            let result = judge.judge(&look.prompt);
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let model = judge.model();
+            let outcome = {
+                // Lock order is host → session → gate, as the loop's poll holds them.
+                let mut host = lock(&host);
+                let mut session = lock(&state.session);
+                let mut gate = lock(&state.gate);
+                host.settle(
+                    &look,
+                    ambient_rt::api::Settlement {
+                        result,
+                        model,
+                        latency_ms,
+                        ledger: session.ledger_mut(),
+                        gate: &mut gate,
+                        at: SystemTime::now(),
+                    },
+                )
+            };
+            if let Some(issue) = &outcome.issue {
+                // Counts only: an issue names no prompt or page.
+                eprintln!("tweakie: proactive look failed: {}", issue.message);
+            }
+            if let Some(line) = outcome.line {
+                let scene = lock(&state.companion).active_scene();
+                let mut result = ambient_rt::api::AnalysisResult::of(&scene, OutputGrade::Bubble);
+                result.text = Some(line);
+                crate::submit_companion_analysis(&handle, result, None, BubbleOrigin::Proactive);
+            }
+        });
+    if let Err(error) = spawned {
+        running.store(false, Ordering::Release);
+        eprintln!("tweakie: could not start the proactive judge: {error}");
+    }
+}

@@ -125,6 +125,12 @@ impl EventTrack {
         true
     }
 
+    /// The retention window the track promises, for readers that need the ring's oldest
+    /// instant rather than its oldest entry (`Recorder::ring_since`).
+    pub(crate) fn keep(&self) -> Duration {
+        self.keep
+    }
+
     pub(crate) fn prune(&mut self, now: SystemTime) {
         if let Some(cutoff) = now.checked_sub(self.keep) {
             while self.events.front().is_some_and(|e| e.at < cutoff) {

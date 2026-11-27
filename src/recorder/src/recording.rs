@@ -601,6 +601,22 @@ impl Recording {
         b.events.set_keep(window, now);
     }
 
+    /// The oldest instant the event ring still promises, raised to the last privacy clear: the
+    /// digest's coverage compares it with the interval's start, so it must be the recorder's
+    /// own extent, not `now - window` assumed by the caller (spec §4.2). `None` while recording
+    /// is off, when the clip carries nothing either.
+    pub(crate) fn ring_since(&self) -> Option<SystemTime> {
+        if !self.is_running() {
+            return None;
+        }
+        let now = SystemTime::now();
+        let b = lock(&self.buffer);
+        let cutoff = now
+            .checked_sub(b.events.keep())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        Some(cutoff.max(b.cleared_at))
+    }
+
     /// Clears the text ring. The app calls this when the conversation switches: the ring answers
     /// "what did the page before say?" within one look, not across sessions (spec §2.2, D6).
     pub(crate) fn clear_spans(&self) {
@@ -946,6 +962,7 @@ impl Recording {
         // The Recorder loop keeps capturing; this only waits for the tail to be long enough.
         let started = Instant::now();
         while started.elapsed() < length {
+            common::counters::wakeup();
             if cancel.is_cancelled() {
                 break;
             }
@@ -957,6 +974,7 @@ impl Recording {
                     break;
                 }
             }
+            common::counters::os_query();
             if self
                 .driver
                 .focused_app()
@@ -1169,6 +1187,7 @@ fn run(
     // thinning still prefers it when this tick did not capture the main display.
     let mut main_display: Option<u64> = None;
     while !stop.is_stopped() {
+        common::counters::wakeup();
         let started = Instant::now();
         let now = SystemTime::now();
 
@@ -1193,6 +1212,7 @@ fn run(
             // so the next tick reads again instead of treating that change as seen.
             let reading = focus.generation();
             let read_started = SystemTime::now();
+            common::counters::os_query();
             match driver.focused_app() {
                 Ok(app) => {
                     let own = app.pid == Some(own_pid);
@@ -1546,6 +1566,9 @@ fn mark_focus_unknown(b: &mut Buffer, error: &DriverError) {
 /// Going into a pause clears the buffer. A driver that cannot tell fails closed: nothing is
 /// recorded at all.
 fn check_pause(driver: &dyn OsDriver, buffer: &Mutex<Buffer>, now: SystemTime) -> bool {
+    // The privacy probe is the one periodic OS query the budget keeps (§2.7②, §7); every pause
+    // check is a driver call, so it is counted here rather than at each caller.
+    common::counters::os_query();
     let pause = driver.capture_pause();
     let hold = !matches!(pause, Ok(None));
     let mut b = lock(buffer);

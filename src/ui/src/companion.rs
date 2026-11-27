@@ -948,6 +948,12 @@ impl CompanionCoordinator {
         }
     }
 
+    /// The bubble on screen, by origin, whether or not it has expired: the caller records the
+    /// user's action against the proactive gate only for a remark the gate itself released.
+    pub fn bubble_origin(&self) -> Option<BubbleOrigin> {
+        self.bubble.as_ref().map(|bubble| bubble.origin)
+    }
+
     pub fn bubble_view(&self, now_ms: u64) -> BubbleView {
         match &self.bubble {
             Some(b) if now_ms < b.expires_at_ms => BubbleView {

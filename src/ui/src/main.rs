@@ -9,19 +9,22 @@
 mod commands;
 mod companion;
 mod i18n;
+mod proactive;
 mod reader_job;
 mod settings;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AnalysisResult, Cancel, InteractionKind, Ledger, PanelState, PostTail, Session, Tails,
-    WindowFrame, system_proxy,
+    AnalysisResult, Cancel, Consent, InteractionKind, Ledger, LookHost, LookInput, LookSignals,
+    ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PostTail, Session, Tails,
+    WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
-use contracts::{AttentionTail, OutputGrade, PrivacyPolicy, ScreenRect};
+use contracts::{AttentionTail, ModelRouteKind, OutputGrade, PrivacyPolicy, ScreenRect};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
 use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
@@ -127,6 +130,9 @@ pub struct App {
     /// counts. Settings edits the numbers; only an answered prompt or the switch turns it on.
     pub gate: Mutex<ambient_rt::api::BubbleGate>,
     pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
+    /// The one-shot client the proactive judge needs, built from the same Settings and secret
+    /// as `provider`. `None` when the connected agent has no structured HTTP endpoint.
+    pub judge: Mutex<Option<Arc<proactive::JudgeConfig>>>,
     /// The OS proxy `provider` was built with.
     proxy: Mutex<ProxySettings>,
     pub store: Mutex<ConversationStore>,
@@ -397,8 +403,11 @@ impl App {
             }
             Some(Err(_)) => None,
         };
-        let provider = choice.make_provider(key, &config, proxy.clone());
+        let provider = choice.make_provider(key.clone(), &config, proxy.clone());
         *lock(&self.provider) = provider;
+        // The judge shares the Settings and secret above but needs a structured endpoint, so a
+        // Claude Code subscription leaves it `None`; the proactive look then stays silent.
+        *lock(&self.judge) = proactive::JudgeConfig::build(choice, key, &config).map(Arc::new);
         *lock(&self.proxy) = proxy;
     }
 
@@ -1868,6 +1877,10 @@ const COMPANION_NEAR_MS: u64 = 60;
 const COMPANION_FAR_MS: u64 = 500;
 /// How close, in logical pixels, the pointer must be to the cat window to keep the fast tier.
 const COMPANION_NEAR_DISTANCE: f64 = 200.0;
+/// How often the companion loop asks the proactive schedule whether a look is due. The check is
+/// local (a ring snapshot and the schedule); only a due look starts a worker, so this cadence
+/// costs no model call and adds no OS query of its own.
+const LOOK_CHECK_MS: u64 = 5_000;
 
 /// The fallback period of the window-geometry read. Window events (a move, resize, show or hide
 /// on Windows; a Space or app switch on macOS) wake the loop instead; this bounds how stale the
@@ -2260,6 +2273,19 @@ fn start_companion_loop(app: AppHandle) {
         // Unregistered when the process ends.
         let _geometry_watches = (geometry_watch, focus_watch);
 
+        // The proactive look's schedule, and the flag that keeps one judge call in flight. The
+        // rules are re-read at every check; a save restarts the interval clock, while the lines
+        // the judge already said stay.
+        let look_host = Arc::new(Mutex::new(LookHost::new(
+            &lock(&app.state::<App>().rules).proactive,
+        )));
+        let look_running = Arc::new(AtomicBool::new(false));
+        let mut last_look_check_ms: u64 = 0;
+        let mut last_look_rules = lock(&app.state::<App>().rules).proactive.clone();
+        // The resource recipe (#405, spec §7): one log line a minute with the delta, counts only.
+        let mut counters_at = common::counters::snapshot();
+        let mut counters_logged_ms = now_ms();
+
         loop {
             let gliding = motion.is_gliding();
             let teleporting = {
@@ -2481,6 +2507,8 @@ fn start_companion_loop(app: AppHandle) {
             ) {
                 geometry_wake.clear();
                 last_poll_ms = now;
+                // A geometry read is a context-host wake-up: event-driven or the fallback tick.
+                common::counters::wakeup();
                 if monitors.is_empty() {
                     continue;
                 }
@@ -2489,6 +2517,7 @@ fn start_companion_loop(app: AppHandle) {
                 // A failed read keeps the last good snapshot: it says nothing about the desktop,
                 // and replacing it with an empty list would treat the screen as blank until the
                 // next event or the fallback.
+                common::counters::os_query();
                 let accepted_windows = match state.driver.visible_windows() {
                     Ok(raw_windows) => keep_geometry_read(
                         raw_windows.is_empty(),
@@ -2537,6 +2566,9 @@ fn start_companion_loop(app: AppHandle) {
                         snapshot.focused_app = Some(first.app.clone());
                         snapshot.focused_win_info = Some((first.app.clone(), first.rect));
                     }
+                    if snapshot.focused_app.is_none() {
+                        common::counters::os_query();
+                    }
                     if snapshot.focused_app.is_none()
                         && let Ok(fg) = state.driver.focused_app()
                     {
@@ -2544,6 +2576,96 @@ fn start_companion_loop(app: AppHandle) {
                     }
                     geometry_snapshot = snapshot;
                 }
+            }
+
+            // The proactive look (#403): a local check at a slow cadence, and a worker for the
+            // one blocking part. A due look starts one worker; until it settles, no second look
+            // is polled, so at most one judge call is in flight. The host itself re-checks the
+            // switch, consent, pause, allowlist and hourly caps, so this block only avoids the
+            // snapshot when the switch is off.
+            if !look_running.load(Ordering::Acquire)
+                && now.wrapping_sub(last_look_check_ms) >= LOOK_CHECK_MS
+            {
+                last_look_check_ms = now;
+                // The schedule check is the proactive host's one planned wake-up.
+                common::counters::wakeup();
+                let proactive = lock(&state.rules).proactive.clone();
+                if proactive != last_look_rules {
+                    lock(&look_host).set_rules(&proactive);
+                    last_look_rules = proactive.clone();
+                }
+                let consent_granted = lock(&state.gate).consent() == Consent::Granted;
+                // ADR-0011's one table says the proactive origin is single-turn and takes the
+                // one-shot lane. Resolve rather than assume it, so a changed row stops the call
+                // instead of silently running under a mode the table no longer grants. No
+                // one-shot endpoint (a Claude Code subscription) likewise means no judge; the
+                // schedule is not advanced for a look that could never be made.
+                let plan =
+                    ModelRouter::resolve_mode(ModelCallOrigin::Proactive, ModelMode::SingleTurn);
+                let judge_ready = plan.lane == ModelRouteKind::OneShotModel
+                    && plan.effective == ModelMode::SingleTurn
+                    && lock(&state.judge).is_some();
+                if proactive.enabled && consent_granted && judge_ready {
+                    let window = Duration::from_secs(proactive.event_window_secs());
+                    let clip = state.recorder.snapshot(window);
+                    let paused = !state.recorder.is_recording()
+                        || clip
+                            .issues
+                            .iter()
+                            .any(|issue| issue.message.starts_with("recent activity paused:"));
+                    // An unidentified frontmost app is not an allowed one: the reader path
+                    // treats it the same way, and a look must not speak about a target the
+                    // policy cannot vouch for.
+                    let allowed = geometry_snapshot
+                        .focused_app
+                        .as_deref()
+                        .is_some_and(|id| state.capture_allows(id));
+                    let now_at = SystemTime::now();
+                    let ring_since = state.recorder.ring_since().unwrap_or(now_at);
+                    let focus_at = focus_started_at(&clip.events);
+                    let body_hash = current_body_hash(&clip.spans, focus_at);
+                    let polled = {
+                        // Lock order host -> session -> gate, as the judge worker's settle holds
+                        // them; the reverse would deadlock against it.
+                        let mut host = lock(&look_host);
+                        let session = lock(&state.session);
+                        let gate = lock(&state.gate);
+                        host.poll(
+                            session.ledger(),
+                            &gate,
+                            LookInput {
+                                now: now_at,
+                                signals: LookSignals {
+                                    events: &clip.events,
+                                    body_hash,
+                                    focus_since: focus_at,
+                                    last_activity_at: state.recorder.last_activity_at(),
+                                },
+                                spans: &clip.spans,
+                                ring_since,
+                                rules: &proactive,
+                                paused,
+                                allowed,
+                            },
+                        )
+                    };
+                    if let Poll::Due(look) = polled {
+                        look_running.store(true, Ordering::Release);
+                        proactive::spawn_look(&app, look_host.clone(), look, look_running.clone());
+                    }
+                }
+            }
+
+            if now.wrapping_sub(counters_logged_ms) >= 60_000 {
+                let snapshot = common::counters::snapshot();
+                let window = snapshot.since(counters_at);
+                let secs = (now.wrapping_sub(counters_logged_ms) / 1_000).max(1);
+                eprintln!(
+                    "tweakie host counters: {} wakeups, {} OS queries in {} s",
+                    window.wakeups, window.os_queries, secs
+                );
+                counters_at = snapshot;
+                counters_logged_ms = now;
             }
 
             // The companion still ticks at the 240/420 ms cadence it had with the timer: a tick
@@ -3201,6 +3323,7 @@ fn main() {
                 rules_mtime: Mutex::new(rules_mtime),
                 gate: Mutex::new(gate),
                 provider: Mutex::new(None),
+                judge: Mutex::new(None),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::with_ledger(ledger)),

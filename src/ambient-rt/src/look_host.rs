@@ -1,0 +1,844 @@
+//! The proactive look's host: from a due interval to a gated verdict (context supply v2 §4,
+//! step S6-6).
+//!
+//! The pieces below it exist on their own — [`JudgeSchedule`] decides when, [`IntervalDigest`]
+//! projects the interval, [`Ledger`] caps the spending, [`BubbleGate`] decides whether a remark
+//! may appear, and the judge itself is an injected port. This module is the only place that
+//! composes them, so "why did the cat stay quiet" has one answer instead of one per caller.
+//!
+//! It runs in two steps because the model call blocks for seconds: [`LookHost::poll`] is cheap
+//! (schedule, gate, budget) and returns a [`Look`] when one is due; the caller makes the judge
+//! call on a worker thread and hands the result to [`LookHost::settle`] with the ledger and the
+//! gate. Nothing here touches the clock, the OS, or a real model: time is passed in and the
+//! judge is a trait, so every path is testable with a fake.
+
+use std::collections::VecDeque;
+use std::time::SystemTime;
+
+use contracts::{
+    AttentionEvent, AttentionEventKind, Issue, TextSpan, UsageMode, UsageOutcome, UsageRecord,
+    UsageTrigger, Verdict,
+};
+use rules::ProactiveRules;
+
+use crate::bubble_gate::{BubbleGate, GateDecision, topic_key};
+use crate::digest::IntervalDigest;
+use crate::judge_schedule::{Digest, JudgeSchedule, LookReason, LookSignals};
+use crate::ledger::Ledger;
+
+/// How many spoken lines the judge is told it said. The spec's `said_recently` row (§4.2): the
+/// last three remarks, so a repetition is recognizable without carrying the conversation.
+pub const SAID_RECENTLY: usize = 3;
+
+/// The short judge system prompt's estimated size (§4.2), counted into the hourly token bucket
+/// because the ledger sees no provider usage for this call.
+pub const SYSTEM_TOKENS: u64 = 150;
+
+/// One structured one-shot call, as the host needs it. The UI implements this over
+/// `inference::judge`; tests implement it with canned verdicts. The prompt is plain data, so the
+/// port has no dependency on the inference crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgePrompt {
+    /// The rendered interval digest (§4.2).
+    pub digest: String,
+    /// The last remarks, oldest first.
+    pub said_recently: Vec<String>,
+}
+
+/// The judge port. A caller's error is an [`Issue`], never a panic: a failed look is silence.
+pub trait Judge {
+    fn judge(&self, prompt: &JudgePrompt) -> Result<Verdict, Issue>;
+
+    /// The provider/model id, for the usage record (a name, never a prompt).
+    fn model(&self) -> Option<String> {
+        None
+    }
+}
+
+/// What the caller observed at one check.
+#[derive(Debug, Clone, Copy)]
+pub struct LookInput<'a> {
+    pub now: SystemTime,
+    pub signals: LookSignals<'a>,
+    /// The text ring's excerpts, newest last (the clip's `spans`).
+    pub spans: &'a [TextSpan],
+    /// The recorder's own oldest event instant (`Recorder::ring_since`).
+    pub ring_since: SystemTime,
+    /// The live `[proactive]` rules: the ledger caps are the table's, not the ledger's constants.
+    pub rules: &'a ProactiveRules,
+    /// Capture pause, Secure Input or the lock screen: nothing is judged from a paused ring.
+    pub paused: bool,
+    /// Whether the frontmost app may be captured. An excluded app is never read, so its prior
+    /// context is not a reason to look either.
+    pub allowed: bool,
+}
+
+/// Why no look happened, or the one that may.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Poll {
+    /// The schedule is not due, or the interval carried nothing new.
+    NotDue,
+    Paused,
+    /// The frontmost app is excluded or unidentified.
+    Excluded,
+    /// The bubble gate would not let a remark through (off, consent, daily cap, same topic).
+    /// Checked before the model call so a look that cannot speak spends nothing.
+    Gated(GateDecision),
+    /// The proactive bucket is at its call or token cap for this hour.
+    OverBudget,
+    /// One look is due; make the judge call and hand it to [`LookHost::settle`].
+    Due(Look),
+}
+
+/// A due look, with everything the judge call and its record need.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Look {
+    pub at: SystemTime,
+    pub reason: LookReason,
+    pub topic: String,
+    pub prompt: JudgePrompt,
+    /// Characters of digest text the call carries, for the usage record's `body_chars`.
+    pub input_chars: u64,
+}
+
+/// The answer and the accounts one look settles against.
+pub struct Settlement<'a> {
+    pub result: Result<Verdict, Issue>,
+    /// The provider/model id for the usage record.
+    pub model: Option<String>,
+    pub latency_ms: u64,
+    pub ledger: &'a mut Ledger,
+    pub gate: &'a mut BubbleGate,
+    /// When the answer arrived.
+    pub at: SystemTime,
+}
+
+/// What one settled look did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LookOutcome {
+    pub reason: LookReason,
+    pub topic: String,
+    /// The verdict, when the judge answered at all.
+    pub verdict: Option<Verdict>,
+    /// The bubble line, when the verdict spoke and the gate allowed it.
+    pub line: Option<String>,
+    /// The judge's failure, for the caller's log. A failed look is never a hard failure.
+    pub issue: Option<Issue>,
+}
+
+impl LookOutcome {
+    /// Whether a bubble line was released for presentation.
+    pub fn spoke(&self) -> bool {
+        self.line.is_some()
+    }
+}
+
+/// The host state: the schedule and the last spoken lines. No thread, no clock, no I/O.
+#[derive(Debug, Clone)]
+pub struct LookHost {
+    schedule: JudgeSchedule,
+    said_recently: VecDeque<String>,
+}
+
+impl LookHost {
+    pub fn new(rules: &ProactiveRules) -> Self {
+        Self {
+            schedule: JudgeSchedule::new(rules),
+            said_recently: VecDeque::new(),
+        }
+    }
+
+    /// A rule save restarts the interval clock: the new numbers are the promise, and carrying
+    /// timers across a change would judge the old interval under the new rules. The spoken lines
+    /// stay, because they are what the judge already said, not a timer.
+    pub fn set_rules(&mut self, rules: &ProactiveRules) {
+        self.schedule = JudgeSchedule::new(rules);
+    }
+
+    /// The lines the next prompt carries, oldest first.
+    pub fn said_recently(&self) -> Vec<String> {
+        self.said_recently.iter().cloned().collect()
+    }
+
+    /// Cheap check: pause/exclusion, then the bubble gate, the hourly bucket and the schedule.
+    /// The gate is consulted before the schedule so a look that cannot speak does not consume a
+    /// call, and the topic is the one the bubble would be deduplicated against.
+    pub fn poll(&mut self, ledger: &Ledger, gate: &BubbleGate, input: LookInput<'_>) -> Poll {
+        if input.paused {
+            return Poll::Paused;
+        }
+        if !input.allowed {
+            return Poll::Excluded;
+        }
+        let topic = look_topic(input.signals.events);
+        match gate.allow(input.now, &topic) {
+            GateDecision::Allow => {}
+            decision => return Poll::Gated(decision),
+        }
+        if !within_rules_budget(ledger, input.now, input.rules) {
+            return Poll::OverBudget;
+        }
+        let Some(digest) = self.schedule.due(input.now, input.signals) else {
+            return Poll::NotDue;
+        };
+        let interval = digest.digest(input.ring_since, input.spans);
+        Poll::Due(look_from(
+            input.now,
+            digest,
+            interval,
+            topic,
+            &self.said_recently,
+        ))
+    }
+
+    /// Record the judge's answer: charge the proactive bucket, and release the line through the
+    /// gate only when it spoke and the gate still allows it (the switch may have moved while the
+    /// call was in flight). Returns what the caller may show; never panics on a judge error.
+    pub fn settle(&mut self, look: &Look, settlement: Settlement<'_>) -> LookOutcome {
+        let Settlement {
+            result,
+            model,
+            latency_ms,
+            ledger,
+            gate,
+            at,
+        } = settlement;
+        let (verdict, candidate, issue) = match result {
+            Ok(verdict) => {
+                let candidate = spoken_line(&verdict);
+                (Some(verdict), candidate, None)
+            }
+            Err(issue) => (None, None, Some(issue)),
+        };
+        // A line is released only if the gate still allows this topic now; a switch turned off
+        // during the call wins over the answer it bought.
+        let line = match candidate {
+            Some(line) if gate.allow(at, &look.topic) == GateDecision::Allow => {
+                gate.show(at, &look.topic);
+                self.said_recently.push_back(line.clone());
+                while self.said_recently.len() > SAID_RECENTLY {
+                    self.said_recently.pop_front();
+                }
+                Some(line)
+            }
+            _ => None,
+        };
+        // From the user's point of view a look the gate dropped ended in silence, even though
+        // the model answered; an error stays an error.
+        let outcome = match (&issue, line.is_some()) {
+            (Some(_), _) => UsageOutcome::Error,
+            (None, true) => UsageOutcome::Spoke,
+            (None, false) => UsageOutcome::Silent,
+        };
+        let (input_tokens, output_tokens) = match outcome {
+            // No provider usage reaches this layer; the estimate is the probe's long-standing
+            // 4-characters-per-token convention, plus the judge's short system prompt. An error
+            // spent an unknown amount, so it counts no tokens, as the dialogue side does.
+            UsageOutcome::Spoke | UsageOutcome::Silent => (
+                look.input_chars / 4 + SYSTEM_TOKENS,
+                verdict
+                    .as_ref()
+                    .map_or(0, |verdict| verdict.line.trim().chars().count() as u64 / 4),
+            ),
+            _ => (0, 0),
+        };
+        ledger.charge(UsageRecord {
+            at,
+            mode: UsageMode::Proactive,
+            trigger: trigger_for(look.reason),
+            model,
+            input_tokens,
+            output_tokens,
+            cached_tokens: 0,
+            images: 0,
+            body_chars: look.input_chars,
+            outcome,
+            latency_ms,
+        });
+        LookOutcome {
+            reason: look.reason,
+            topic: look.topic.clone(),
+            verdict,
+            line,
+            issue,
+        }
+    }
+}
+
+/// The topic a look would speak about: the newest focus change's app and title. With none in
+/// the ring the gate's fallback key applies, so all looks deduplicate against each other rather
+/// than against a guess.
+pub fn look_topic(events: &[AttentionEvent]) -> String {
+    let mut app = None;
+    let mut title = None;
+    for event in events.iter().rev() {
+        if let AttentionEventKind::FocusChanged {
+            app: event_app,
+            window_title,
+            ..
+        } = &event.kind
+        {
+            app = event_app.as_deref();
+            title = window_title.as_deref();
+            break;
+        }
+    }
+    topic_key(app, None, title)
+}
+
+/// When the current target took focus, from the newest focus change in the ring.
+pub fn focus_started_at(events: &[AttentionEvent]) -> Option<SystemTime> {
+    events.iter().rev().find_map(|event| {
+        matches!(event.kind, AttentionEventKind::FocusChanged { .. }).then_some(event.at)
+    })
+}
+
+/// The body hash of what the user is looking at now: the newest ring body read after this focus
+/// began. `None` means no body was read for the current target, which the schedule treats as a
+/// real value (no change to compare), not as a change.
+pub fn current_body_hash(spans: &[TextSpan], focus_since: Option<SystemTime>) -> Option<u64> {
+    spans
+        .iter()
+        .rev()
+        .find(|span| focus_since.is_none_or(|focus| span.at >= focus))
+        .map(|span| span.hash)
+}
+
+/// The `[proactive]` call and token caps for the current UTC hour. The ledger keeps the shared
+/// buckets; the limits are the table's, so a Settings change applies without a restart.
+fn within_rules_budget(ledger: &Ledger, at: SystemTime, rules: &ProactiveRules) -> bool {
+    if rules.max_calls_per_hour == 0 || rules.max_tokens_per_hour == 0 {
+        return false;
+    }
+    let totals = ledger.hour_totals_for(at, UsageMode::Proactive);
+    totals.calls < rules.max_calls_per_hour as u64
+        && totals.tokens < rules.max_tokens_per_hour as u64
+}
+
+fn trigger_for(reason: LookReason) -> UsageTrigger {
+    match reason {
+        LookReason::Interval => UsageTrigger::Baseline,
+        LookReason::ContentChanged => UsageTrigger::ContentChanged,
+        LookReason::SwitchBurst => UsageTrigger::SwitchBurst,
+        LookReason::Dwell => UsageTrigger::Dwell,
+        LookReason::IdleReturn => UsageTrigger::IdleReturn,
+    }
+}
+
+fn look_from(
+    at: SystemTime,
+    digest: Digest,
+    interval: IntervalDigest,
+    topic: String,
+    said_recently: &VecDeque<String>,
+) -> Look {
+    let rendered = interval.render();
+    Look {
+        at,
+        reason: digest.reason,
+        topic,
+        prompt: JudgePrompt {
+            digest: rendered.clone(),
+            said_recently: said_recently.iter().cloned().collect(),
+        },
+        input_chars: rendered.chars().count() as u64,
+    }
+}
+
+/// A verdict's line when it speaks, trimmed and non-empty; silence otherwise.
+fn spoken_line(verdict: &Verdict) -> Option<String> {
+    if !verdict.speak {
+        return None;
+    }
+    let line = verdict.line.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use contracts::{AttentionEventKind, BodyAnchor, IssueKind, TargetKey};
+    use rules::ProactiveRules;
+
+    use crate::ledger::hour_start;
+
+    /// Test time inside the current UTC hour: the ledger prunes older hours when it charges, so
+    /// an epoch-based fixture would lose every record.
+    fn at(secs: u64) -> SystemTime {
+        let hour = hour_start(SystemTime::now());
+        UNIX_EPOCH + Duration::from_secs(hour + secs)
+    }
+
+    fn focus(at: SystemTime, app: &str, title: &str) -> AttentionEvent {
+        AttentionEvent {
+            at,
+            kind: AttentionEventKind::FocusChanged {
+                display: Some(1),
+                display_since: Some(at),
+                app: Some(app.into()),
+                window_title: Some(title.into()),
+            },
+        }
+    }
+
+    fn click(at: SystemTime) -> AttentionEvent {
+        AttentionEvent {
+            at,
+            kind: AttentionEventKind::Click {
+                display: 1,
+                x: 0.5,
+                y: 0.5,
+                element: None,
+            },
+        }
+    }
+
+    fn span(at: SystemTime, hash: u64) -> TextSpan {
+        TextSpan {
+            at,
+            target: TargetKey {
+                app_id: Some("app".into()),
+                host: Some("example.com".into()),
+                document: None,
+            },
+            text: "body".into(),
+            total_chars: 4,
+            anchor: BodyAnchor::Head,
+            hash,
+        }
+    }
+
+    fn rules() -> ProactiveRules {
+        ProactiveRules {
+            enabled: true,
+            look_every_secs: 900,
+            ..ProactiveRules::default()
+        }
+    }
+
+    fn open_gate(rules: &ProactiveRules) -> BubbleGate {
+        let mut gate = BubbleGate::new(rules.clone());
+        gate.grant_consent();
+        gate
+    }
+
+    #[derive(Default)]
+    struct FakeJudge {
+        calls: AtomicUsize,
+        answers: Mutex<Vec<Result<Verdict, Issue>>>,
+    }
+
+    impl FakeJudge {
+        fn speaking(line: &str) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                answers: Mutex::new(vec![Ok(Verdict {
+                    speak: true,
+                    line: line.into(),
+                    why: "test".into(),
+                })]),
+            }
+        }
+
+        fn silent() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                answers: Mutex::new(vec![Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    why: "quiet".into(),
+                })]),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                answers: Mutex::new(vec![Err(Issue::new(IssueKind::Failed, "no answer"))]),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Judge for FakeJudge {
+        fn judge(&self, _prompt: &JudgePrompt) -> Result<Verdict, Issue> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut answers = self.answers.lock().unwrap();
+            if answers.is_empty() {
+                Ok(Verdict {
+                    speak: false,
+                    line: String::new(),
+                    why: "empty".into(),
+                })
+            } else {
+                answers.remove(0)
+            }
+        }
+
+        fn model(&self) -> Option<String> {
+            Some("mock-model".into())
+        }
+    }
+
+    fn check<'a>(
+        host: &mut LookHost,
+        ledger: &Ledger,
+        gate: &BubbleGate,
+        rules: &'a ProactiveRules,
+        now: SystemTime,
+        events: &'a [AttentionEvent],
+        spans: &'a [TextSpan],
+    ) -> Poll {
+        host.poll(
+            ledger,
+            gate,
+            LookInput {
+                now,
+                signals: LookSignals {
+                    events,
+                    body_hash: current_body_hash(spans, focus_started_at(events)),
+                    focus_since: focus_started_at(events),
+                    last_activity_at: events.last().map(|event| event.at),
+                },
+                spans,
+                ring_since: at(0),
+                rules,
+                paused: false,
+                allowed: true,
+            },
+        )
+    }
+
+    /// The schedule's first check only starts the clock; the second, one interval later, is due
+    /// because the interval carries a click.
+    fn due_look(
+        host: &mut LookHost,
+        ledger: &Ledger,
+        gate: &BubbleGate,
+        rules: &ProactiveRules,
+    ) -> Look {
+        let start = [focus(at(0), "com.apple.Safari", "Docs")];
+        assert_eq!(
+            check(host, ledger, gate, rules, at(0), &start, &[]),
+            Poll::NotDue
+        );
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
+        match check(host, ledger, gate, rules, at(900), &interval, &[]) {
+            Poll::Due(look) => look,
+            other => panic!("expected a due look, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_due_look_calls_once_and_charges_only_the_proactive_bucket() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::speaking("you have been on this page a while");
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        assert_eq!(look.reason, LookReason::Interval);
+        assert!(look.prompt.said_recently.is_empty());
+        assert!(look.input_chars > 0, "the rendered digest is what is sent");
+        let result = judge.judge(&look.prompt);
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result,
+                model: judge.model(),
+                latency_ms: 12,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+            },
+        );
+
+        assert_eq!(judge.calls(), 1);
+        assert!(outcome.spoke());
+        assert_eq!(
+            outcome.line.as_deref(),
+            Some("you have been on this page a while")
+        );
+        let proactive = ledger.hour_totals_for(at(901), UsageMode::Proactive);
+        assert_eq!(proactive.calls, 1);
+        assert!(proactive.tokens > SYSTEM_TOKENS, "the estimate is counted");
+        let dialogue = ledger.hour_totals_for(at(901), UsageMode::Dialogue);
+        assert_eq!(dialogue.calls, 0, "the ask's bucket is untouched");
+        assert_eq!(
+            host.said_recently(),
+            vec!["you have been on this page a while"]
+        );
+    }
+
+    #[test]
+    fn the_next_prompt_carries_what_was_just_said() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+
+        let first = due_look(&mut host, &ledger, &gate, &rules);
+        host.settle(
+            &first,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: true,
+                    line: "first remark".into(),
+                    why: "test".into(),
+                }),
+                model: Some("mock-model".into()),
+                latency_ms: 1,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+            },
+        );
+
+        // Fifteen minutes later the topic is out of its ten-minute quiet window.
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(1_700))];
+        let second = match check(&mut host, &ledger, &gate, &rules, at(1_800), &interval, &[]) {
+            Poll::Due(look) => look,
+            other => panic!("expected a second look, got {other:?}"),
+        };
+        assert_eq!(second.prompt.said_recently, vec!["first remark"]);
+    }
+
+    #[test]
+    fn a_silent_verdict_is_charged_but_never_shown() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::silent();
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result: judge.judge(&look.prompt),
+                model: judge.model(),
+                latency_ms: 3,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+            },
+        );
+
+        assert_eq!(judge.calls(), 1);
+        assert!(!outcome.spoke());
+        assert_eq!(outcome.line, None);
+        assert!(outcome.issue.is_none());
+        let bucket = ledger.bucket(hour_start(at(901)), UsageMode::Proactive);
+        assert_eq!(bucket.calls, 1);
+        assert_eq!(bucket.silent, 1);
+        assert!(host.said_recently().is_empty(), "silence says nothing new");
+    }
+
+    #[test]
+    fn a_judge_error_is_a_charged_error_and_not_a_bubble() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::failing();
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result: judge.judge(&look.prompt),
+                model: judge.model(),
+                latency_ms: 5,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+            },
+        );
+
+        assert_eq!(judge.calls(), 1);
+        assert!(!outcome.spoke());
+        assert!(outcome.issue.is_some());
+        let bucket = ledger.bucket(hour_start(at(901)), UsageMode::Proactive);
+        assert_eq!(bucket.calls, 1);
+        assert_eq!(bucket.errors, 1);
+        assert_eq!(bucket.total_tokens(), 0, "an error counts no tokens");
+        assert!(host.said_recently().is_empty());
+    }
+
+    #[test]
+    fn the_switch_consent_pause_and_exclusion_all_silence_without_a_call() {
+        let rules = rules();
+        let start = [focus(at(0), "com.apple.Safari", "Docs")];
+        let ledger = Ledger::memory();
+
+        // The switch is off: the gate refuses before the schedule, so nothing is charged or
+        // advanced.
+        let off = BubbleGate::new(ProactiveRules {
+            enabled: false,
+            ..rules.clone()
+        });
+        let mut host = LookHost::new(&rules);
+        assert_eq!(
+            check(&mut host, &ledger, &off, &rules, at(0), &start, &[]),
+            Poll::Gated(GateDecision::Off)
+        );
+
+        // The first-run prompt is unanswered.
+        let unasked = BubbleGate::new(rules.clone());
+        let mut host = LookHost::new(&rules);
+        assert_eq!(
+            check(&mut host, &ledger, &unasked, &rules, at(900), &start, &[]),
+            Poll::Gated(GateDecision::Consent)
+        );
+
+        // A paused ring or an excluded frontmost app never reaches the schedule.
+        let gate = open_gate(&rules);
+        let mut host = LookHost::new(&rules);
+        let mut paused = LookInput {
+            now: at(0),
+            signals: LookSignals {
+                events: &start,
+                body_hash: None,
+                focus_since: Some(at(0)),
+                last_activity_at: Some(at(0)),
+            },
+            spans: &[],
+            ring_since: at(0),
+            rules: &rules,
+            paused: true,
+            allowed: true,
+        };
+        assert_eq!(host.poll(&ledger, &gate, paused), Poll::Paused);
+        paused.paused = false;
+        paused.allowed = false;
+        assert_eq!(host.poll(&ledger, &gate, paused), Poll::Excluded);
+    }
+
+    #[test]
+    fn the_rule_caps_stop_the_look_before_the_schedule_spends_one() {
+        let rules = ProactiveRules {
+            max_calls_per_hour: 6,
+            max_tokens_per_hour: 20_000,
+            ..rules()
+        };
+        let gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        for _ in 0..6 {
+            ledger.charge(UsageRecord {
+                at: at(900),
+                mode: UsageMode::Proactive,
+                trigger: UsageTrigger::Baseline,
+                input_tokens: 10,
+                output_tokens: 1,
+                outcome: UsageOutcome::Silent,
+                ..UsageRecord::default()
+            });
+        }
+        assert_eq!(
+            ledger.hour_totals_for(at(900), UsageMode::Proactive).calls,
+            6
+        );
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(800))];
+        let mut host = LookHost::new(&rules);
+        assert_eq!(
+            check(&mut host, &ledger, &gate, &rules, at(900), &interval, &[]),
+            Poll::OverBudget
+        );
+
+        // A zero cap silences even with an empty ledger.
+        let zero = ProactiveRules {
+            max_calls_per_hour: 0,
+            ..rules
+        };
+        let gate = open_gate(&zero);
+        let mut host = LookHost::new(&zero);
+        assert_eq!(
+            check(
+                &mut host,
+                &Ledger::memory(),
+                &gate,
+                &zero,
+                at(900),
+                &interval,
+                &[]
+            ),
+            Poll::OverBudget
+        );
+    }
+
+    #[test]
+    fn a_topic_still_in_its_quiet_window_costs_no_call() {
+        let rules = ProactiveRules {
+            dedup_topic_mins: 60,
+            ..rules()
+        };
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+
+        let first = due_look(&mut host, &ledger, &gate, &rules);
+        host.settle(
+            &first,
+            Settlement {
+                result: Ok(Verdict {
+                    speak: true,
+                    line: "first remark".into(),
+                    why: "test".into(),
+                }),
+                model: Some("mock-model".into()),
+                latency_ms: 1,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+            },
+        );
+
+        // Fifteen minutes later the same topic is still inside its one-hour quiet window.
+        let interval = [focus(at(0), "com.apple.Safari", "Docs"), click(at(1_700))];
+        assert!(matches!(
+            check(&mut host, &ledger, &gate, &rules, at(1_800), &interval, &[]),
+            Poll::Gated(GateDecision::SameTopic { .. })
+        ));
+        assert_eq!(
+            ledger
+                .hour_totals_for(at(1_800), UsageMode::Proactive)
+                .calls,
+            1,
+            "only the first look was charged"
+        );
+    }
+
+    #[test]
+    fn helpers_read_the_focus_and_the_current_body() {
+        let events = [
+            focus(at(10), "com.apple.Safari", "Docs"),
+            click(at(20)),
+            focus(at(30), "com.apple.Notes", "Ideas"),
+        ];
+        assert_eq!(focus_started_at(&events), Some(at(30)));
+        assert_eq!(
+            look_topic(&events),
+            topic_key(Some("com.apple.Notes"), None, Some("Ideas"))
+        );
+        let spans = [span(at(25), 1), span(at(40), 2)];
+        assert_eq!(current_body_hash(&spans, Some(at(30))), Some(2));
+        assert_eq!(
+            current_body_hash(&spans, Some(at(45))),
+            None,
+            "no body was read for this focus"
+        );
+        assert_eq!(
+            current_body_hash(&[], None),
+            None,
+            "an empty ring has no body"
+        );
+    }
+}

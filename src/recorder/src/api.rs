@@ -142,6 +142,14 @@ impl Recorder {
         self.recording.set_event_window(window);
     }
 
+    /// The oldest instant the event ring still holds, for the digest's coverage line. It is the
+    /// recorder's own extent (the window last set, raised to the last privacy clear), so the
+    /// caller cannot assume `now - window` and hide a gap the ring really has. `None` while
+    /// recording is off.
+    pub fn ring_since(&self) -> Option<SystemTime> {
+        self.recording.ring_since()
+    }
+
     /// Clears the text ring. The app calls this when the conversation switches: bodies do not
     /// carry across sessions (spec §2.2, D6).
     pub fn clear_spans(&self) {
@@ -2497,6 +2505,30 @@ mod tests {
             "events older than the new window must not outlive its promise"
         );
         r.stop();
+    }
+
+    #[test]
+    fn the_ring_since_follows_the_event_window() {
+        let r = Recorder::with_config(Arc::new(FakeDriver::default()), fast());
+        assert_eq!(r.ring_since(), None, "recording off has no ring");
+        r.start();
+        let started = SystemTime::now();
+        let since = r.ring_since().expect("recording");
+        let promised = started - fast().events;
+        assert!(
+            since <= started && since >= promised - Duration::from_secs(5),
+            "the ring promises its whole window: {since:?} vs {promised:?}"
+        );
+        // A shorter window must move the promise with it, not leave the old extent.
+        let before = SystemTime::now();
+        r.set_event_window(Duration::from_secs(60));
+        let since = r.ring_since().expect("recording");
+        assert!(
+            since >= before - Duration::from_secs(60) - Duration::from_secs(1),
+            "a 60 s window cannot promise more: {since:?} vs {before:?}"
+        );
+        r.stop();
+        assert_eq!(r.ring_since(), None, "stopping forgets the ring");
     }
 
     #[test]
