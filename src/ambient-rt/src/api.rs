@@ -26,8 +26,8 @@ pub use crate::ledger::{
 };
 pub use crate::media_port::media_port;
 pub use crate::model_router::{
-    AgentReply, AgentSessionPort, LanePlan, ModelRouter, ModelRun, ModelTask, OneShotAnswer,
-    OneShotModelPort,
+    AgentReply, AgentSessionPort, LanePlan, ModeResolution, ModelRouter, ModelRun, ModelTask,
+    OneShotAnswer, OneShotModelPort,
 };
 pub use crate::presentation::{
     AnalysisResult, ArbiterOutput, HighlightRequest, PresentationArbiter,
@@ -48,3 +48,4 @@ pub use crate::working_set::{
     AttentionWorkingSet, InteractionKind, WorkingSetConfig, WorkingWindow, unoccluded_area,
 };
 pub use common::Cancel;
+pub use contracts::{ModelCallOrigin, ModelMode};

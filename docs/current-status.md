@@ -44,6 +44,12 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
 
 Wave 2B/2C and feature streams (#193–#197, #205–#210):
 
+- **Static model modes and call origins** (#391, [ADR-0011](adr/0011-static-model-modes-and-call-origins.md), `Proposed`):
+  `contracts` carries `ModelCallOrigin` (`Explicit` / `Proactive`) and `ModelMode` (`SingleTurn` /
+  `AgentLoop`) as two separate axes. `ModelRouter::resolve_mode` is the one pure decision table:
+  the explicit ask resolves `Explicit + SingleTurn` and is behaviorally unchanged, an `AgentLoop`
+  request degrades to one turn with an `Unsupported` note, and the proactive side is single-turn
+  only. The mode is a static caller input, never inferred; the proactive caller is not wired yet.
 - **Stream 1 (#205)**: Multimodal `protocols` readers (`pdf_reader`, `webpage_reader`, `video_watcher`,
   `audio_analyzer`, document family). The shared evidence-text boundary and the 46-entry opener
   capability manifest are implemented (#224), together with the read-only `ReaderContext`,
