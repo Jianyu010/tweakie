@@ -9,8 +9,9 @@
     and clears its frames (#385), so pixels never enter the payload tail. A post tail writes
     `ContextPacket.post_tail` and mirrors the same tail, without frames, into
     `RecorderPart.tail`; the assembler also strips frames from the look-time copy, keeping the
-    payload metadata-only. `clear_tails` clears both tails in the payload with the packet's, so
-    neither outlives its turn and the status line and payload cannot disagree.
+    payload metadata-only. The look's post tail survives `begin`/panel opening (an ask must be
+    able to use it) and is dropped when a turn ends (`finish`/`fail`/`cancel`), together with
+    the packet's, so the status line and payload cannot disagree.
   - `ProbeSense::look_from_payload` maps only `recorder.tail` back to
     `ContextPacket.post_tail`; it ignores a top-level payload tail. A freeze reply happens
     before submission, so it cannot carry a return tail — and an old assembler's payload put
