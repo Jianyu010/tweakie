@@ -1,0 +1,21 @@
+- 2026-11-27 — **Each payload tail has one owner, and the never-produced `Presence` message is
+  removed (#406, #408, both from #388)**.
+  - `ContextPayload.tail` now means **this ask's return tail** only: where the user went right
+    after submitting, events only. `RecorderPart.tail` keeps meaning **the previous turn's post
+    tail** (`ContextPacket.post_tail`). `assemble_payload` no longer copies the post tail into
+    both fields: the top-level one is empty at freeze time, because a return tail cannot exist
+    before the user submits.
+  - `Session::attach_tail(TailKind::Return)` fills `ContextPayload.tail` when the tail settles
+    and clears its frames (#385), so pixels never enter the payload tail; a post tail only
+    writes `ContextPacket.post_tail`, for the next turn. `clear_tails` clears the payload mirror
+    with the packet's tails, so a tail never outlives its turn.
+  - `ProbeSense::look_from_payload` rebuilds each field into its own packet field
+    (`return_tail` / `post_tail`), so a probe look cannot confuse them. Contract round-trip,
+    assembler, probe rebuild and session each have a test pinning the ownership.
+  - `ProbeMessage::Presence` and `PresenceSample` are removed: they were defined in S1-2 but no
+    build ever produced or consumed them, and the server ignored them. `PROTOCOL_VERSION` moves
+    from 1 to 2, with the removal itself as the documented migration (no peer ever sent the
+    message). A test asserts the old `"type":"presence"` tag no longer parses. The supply spec's
+    §2 and §6 record both decisions.
+  - No wire field changed for `Freeze`/`Frozen`, `ContextPayload` or `ContextPacket`; no
+    `rules.toml` key changed and no setting was added.

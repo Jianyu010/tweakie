@@ -327,6 +327,8 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 
 **2026-11-27 落地（#404，属 #388）**：宽高与计价先落地，裁切未随行，这是一次有意的偏差，理由如下。#385 之后提问只带"此刻所在的屏"这一张图，更早帧和 return tail 帧不再随提问发送，所以"计价涨 24%"影响的是这一张全屏图，而不是四张；预算装配仍会按 10k 上限裁文字，不会超支。真实裁切需要 driver 按区域抓取（现有 `ScreenshotRequest` 只有 `max_dimension` 和 cursor crop，没有区域参数），属于另一项改动；`ImagePart.region` 的形状不变，仍是 `FullDisplay`。`#385` 的"一张图"策略、隐私闸门和载荷形状未变，只有估价变了：`common::tokens::image_tokens` 按 `w×h/750` 向上取整（1512×982 → 1980，800×600 → 640），尺寸未知（旧媒体、读不出的头）时依次退到生产端 estimate、`TargetModel::image_tokens`，并追加 `Downgraded` 说明，不再静默 1600。Recorder 的每帧、packet 的当前屏、`v0` 构建器都已填真实宽高；`probe` 装配器、runtime 的 context engine 和评测的 `bundle_tokens` 用同一函数，面板与用量估价因此一致。
 
+**2026-11-27 落地（#406，属 #388）**：两个 tail 字段按本节的设计分家，不再互相复制。`ContextPayload.tail` 是**本轮提问的 return tail**（提交后焦点去了哪，仅事件）；`RecorderPart.tail` 是**上一轮的 post tail**（`ContextPacket.post_tail`）。载荷在 freeze 时装配，那时 return tail 尚不存在，所以装配器把顶层 `tail` 留空，由 `Session::attach_tail(Return)` 在 tail 落定后填入，并按 #385 清掉帧；`attach_tail(Post)` 只写 `ContextPacket.post_tail`，供**下一轮**使用。`ProbeSense::look_from_payload` 把两个字段各自还原回 `ContextPacket.return_tail` / `post_tail`。`ContextSummary::from_payload` 仍以 packet 判断"上一轮有 post tail"，因为 payload 是装配时的镜像。契约、装配器、跨进程还原和 Session 各有一条测试钉住这个所有权。
+
 ### 2.6 这些数字归用户：设置面
 
 正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 16 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），这是本表唯一一次扩表，共 19 键。
@@ -704,17 +706,18 @@ Windows 走 `GetLastInputInfo`，macOS 走 `CGEventSourceSecondsSinceLastEventTy
 
 **去掉帧让消息变小，但不让 freeze 变快**：`AttentionClip` 从 15 MiB 变成几十 KB，一条消息装得下。但 v1 稿那句"freeze 延迟从数十 ms 降到亚毫秒"是**错的**（v2 复核已推翻，本稿删掉）：热路径上**仍然要拍那张兜底截图**（几十 ms 量级），截图才是 freeze 的主要成本，不是帧环。p95 目标维持 ≤150 ms（§7），靠的是 §3.0"正文不在 freeze 里读"。
 
-新增三条消息（类型在 `contracts`，因为是线格式）：
+新增两条消息（类型在 `contracts`，因为是线格式）：
 
 ```rust
-Presence(Box<PresenceSample>),   // 约 200 B，仅事件发生时
 Freeze(FreezeRequest),           // 带 per-launch bearer + CapturePolicy
 Frozen(Box<FreezeResponse>),     // ContextPayload + 可选 ScreenMeta；只回元数据
 ```
 
-**鉴权**：今天常规探测消息（`GetCapabilities`/`Observe`/`Subscribe`/`Cancel`/`Heartbeat`，`probe.rs:27-39`）**没有任何鉴权**，只靠 loopback 绑定；只有 `FetchMedia` 带 per-launch bearer（`probe.rs:43`；投递 `probe/src/server.rs:410`、校验 `:538`、拒绝 `:541`）。三条新消息全部碰到正文/焦点，必须沿用 ADR-0008 的 per-launch bearer（`:63-66`），`Freeze` 请求还要带 `CapturePolicy`（今天已存在：`driver/src/lib.rs:429`、`src/media-manager/src/media.rs:33`）；无 token 一律拒绝。`Frozen` 只回元数据（`MediaRef`），图片字节照旧走 `FetchMedia`（ADR-0008，Accepted）。
+**2026-11-27 落地（#408，属 #388）**：原计划的第三条 `Presence(Box<PresenceSample>)` 已删除。它只有消息定义，没有生产端也没有消费端，服务端收到只会忽略——留着让读代码的人分不清"计划中"与"已死"。删除是既有 schema 的破坏性变更，`PROTOCOL_VERSION` 由 1 升到 2；迁移就是删除本身，因为没有任何构建发过这条消息。若将来要事件驱动地把焦点/暂停状态推给宿主机，应带着真实的消费端与隐私语义另开设计，而不是先挂一条空消息。
 
-**协议版本**：按 ADR-0008 的既定规则（`:61-62`）——"附加变更不升 `PROTOCOL_VERSION`，只有既有字段含义变了才升"。三条新消息是**附加** → **`PROTOCOL_VERSION` 保持 1**（`probe.rs:13`）；v1 稿"顺带 N→N+1"作废。真正要升版本的是 S5-6 删 `earlier_frames` / `AttentionTail.frames` 那次**破坏性**变更。
+**鉴权**：今天常规探测消息（`GetCapabilities`/`Observe`/`Subscribe`/`Cancel`/`Heartbeat`，`probe.rs:27-39`）**没有任何鉴权**，只靠 loopback 绑定；只有 `FetchMedia` 带 per-launch bearer（`probe.rs:43`；投递 `probe/src/server.rs:410`、校验 `:538`、拒绝 `:541`）。两条新消息都碰到正文/焦点，必须沿用 ADR-0008 的 per-launch bearer（`:63-66`），`Freeze` 请求还要带 `CapturePolicy`（今天已存在：`driver/src/lib.rs:429`、`src/media-manager/src/media.rs:33`）；无 token 一律拒绝。`Frozen` 只回元数据（`MediaRef`），图片字节照旧走 `FetchMedia`（ADR-0008，Accepted）。
+
+**协议版本**：按 ADR-0008 的既定规则（`:61-62`）——"附加变更不升 `PROTOCOL_VERSION`，只有既有字段含义变了才升"。`Freeze`/`Frozen` 是附加；但 2026-11-27 删除 `Presence`（#408）是既有 schema 的破坏性变更，`PROTOCOL_VERSION` 升到 2。S5-6 删 `earlier_frames` / `AttentionTail.frames` 时再升。
 
 **端口方向**：`SensePort` 的 trait 定义放 **probe**（L3，与 `MediaPort` 同侧——probe 拥有感观采集，端口随实现方走；`contracts` 是 "plain serde data, no logic" 的 L0，不放 trait），ui 只消费。v1 稿"先在 UI 侧定义 `SensePort`"方向反了：ui 是 L5，实现方不能依赖消费方。分阶段：先 `LocalSense`（逻辑进 probe crate 但同进程），S7 换 `ProbeSense`（真拆进程）。
 
@@ -1035,7 +1038,7 @@ price-per-m-output = 15.0
 | 要写的东西 | 放这里 | 依据 |
 |---|---|---|
 | `ContextPayload`、`SensorsPart`、`RecorderPart`、`ReaderPart`、`ImagePart`、`TextSpan`、`BodyAnchor`、`ImageReason`、`ImageConsent`、`Verdict` | `src/contracts/src/payload.rs`（新） | `code-placement.md:17`；AGENTS.md「跨 crate 的值进 `contracts`」 |
-| `Presence` / `Freeze` / `Frozen` 三条 Probe 消息 + `PresenceSample`、`FreezeRequest`、`FreezeResponse`；**per-launch bearer + `CapturePolicy` 随请求** | `src/contracts/src/probe.rs`（扩） | 同上；`probe.rs:1-4` 的"字段名只定一次"教训；**版本号不动**（ADR-0008:61-62：附加不升，`PROTOCOL_VERSION` 保持 1，`probe.rs:13`）；顺手修 `:2` 的 "protobuf + gRPC" 过时注释 |
+| `Freeze` / `Frozen` 两条 Probe 消息 + `FreezeRequest`、`FreezeResponse`；**per-launch bearer + `CapturePolicy` 随请求**。`Presence` 已于 2026-11-27 删除（#408），`PROTOCOL_VERSION` 升到 2 | `src/contracts/src/probe.rs`（扩） | 同上；`probe.rs:1-4` 的"字段名只定一次"教训；追加消息按 ADR-0008:61-62 不升版本，删除才升；顺手修 `:2` 的 "protobuf + gRPC" 过时注释 |
 | 载荷层的 `chars`（"这次要多少字"）与空正文强制兜底 | `probe` 侧：`registry` 的 `invoke`/`capture` 参数 + `src/probe/src/executor.rs`（阶梯后强制补跑 Screenshot）；**不进 `contracts`** | §2.7③、§2.4.1②。只有 S7 拆进程、预算要过 loopback 时才需要考虑线格式 |
 | `ReaderReport::slice_body`、锚点优先级 | `src/protocols/src/readers/report.rs`；优先级表超 30 行就拆 `readers/anchor.rs` | `code-placement.md:26`。`content()` **已有**（`:440`），不用再写 |
 | `idle_time()`（**已落地，#302**） | trait `src/driver/src/lib.rs:100`；实现 `src/driver-windows/src/idle.rs:16`、`src/driver-macos/src/idle.rs:17` | `code-placement.md:20-22`；原则 3「No secret OS side-doors」。仍未解决的是"谁调用它"——归 §6.1 的宿主循环 |

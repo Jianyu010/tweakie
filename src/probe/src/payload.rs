@@ -36,7 +36,11 @@ pub fn assemble_payload(
     reader: Option<ReaderPart>,
     image: Option<ImagePart>,
 ) -> ContextPayload {
-    let tail = packet.post_tail.clone();
+    // The two tails have distinct owners (#406): the recorder carries the previous turn's post
+    // tail, while the top-level field is this ask's return tail. A return tail cannot exist
+    // before the user submits — the payload is assembled before the panel even shows — so the
+    // session fills it once the tail settles (`Session::attach_tail`).
+    let post_tail = packet.post_tail.clone();
     ContextPayload {
         sensors: SensorsPart {
             captured_at: packet.captured_at,
@@ -53,11 +57,11 @@ pub fn assemble_payload(
         recorder: RecorderPart {
             events: clip.events.clone(),
             spans: clip.spans.clone(),
-            tail: tail.clone(),
+            tail: post_tail,
         },
         reader,
         image,
-        tail,
+        tail: None,
     }
 }
 
@@ -370,8 +374,14 @@ mod tests {
             payload.recorder.spans, clip.spans,
             "the clip's text-ring bodies reach the payload"
         );
-        assert!(payload.recorder.tail.is_some());
-        assert!(payload.tail.is_some(), "the previous turn's post tail");
+        assert!(
+            payload.recorder.tail.is_some(),
+            "the recorder carries the previous turn's post tail"
+        );
+        assert!(
+            payload.tail.is_none(),
+            "this ask's return tail does not exist before the user submits (#406)"
+        );
         assert!(payload.reader.is_none());
         assert!(payload.image.is_none());
     }

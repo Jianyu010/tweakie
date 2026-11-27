@@ -24,8 +24,11 @@ pub struct ContextPayload {
     pub reader: Option<ReaderPart>,
     #[serde(default)]
     pub image: Option<ImagePart>,
-    /// The post tail from the previous turn; the return tail of this ask stays on
-    /// `ContextBundle::return_tail` (spec §2).
+    /// **This ask's return tail** (spec §2, #406): where the user went right after submitting,
+    /// events only — a return tail never sends its frames (#385). It cannot exist when the
+    /// payload is assembled, because that happens before the user submits; the session attaches
+    /// it once the tail settles. The **previous turn's post tail** is [`RecorderPart::tail`],
+    /// never this field.
     #[serde(default)]
     pub tail: Option<AttentionTail>,
 }
@@ -77,6 +80,9 @@ pub struct RecorderPart {
     pub events: Vec<AttentionEvent>,
     #[serde(default)]
     pub spans: Vec<TextSpan>,
+    /// **The post tail from the previous turn** (spec §2, #406): the first window the user went
+    /// back to after the previous question's grace, with its events. It is fixed when the look is
+    /// captured. This ask's own return tail is [`ContextPayload::tail`], never this field.
     #[serde(default)]
     pub tail: Option<AttentionTail>,
 }
@@ -317,6 +323,41 @@ mod tests {
         let json = serde_json::to_string(&payload).unwrap();
         let back: ContextPayload = serde_json::from_str(&json).unwrap();
         assert_eq!(back, payload);
+    }
+
+    /// #406: the two tail fields are independently owned. The recorder carries the previous
+    /// turn's post tail; the top-level field carries this ask's return tail. A round trip must
+    /// keep them distinct, so neither can silently stand in for the other.
+    #[test]
+    fn the_payload_keeps_the_post_tail_and_the_return_tail_distinct() {
+        use crate::attention::TailKind;
+
+        let post = AttentionTail {
+            kind: TailKind::Post,
+            left_at: SystemTime::UNIX_EPOCH + Duration::from_secs(4),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let returned = AttentionTail {
+            kind: TailKind::Return,
+            left_at: SystemTime::UNIX_EPOCH + Duration::from_secs(8),
+            ..post.clone()
+        };
+        let payload = ContextPayload {
+            recorder: RecorderPart {
+                tail: Some(post.clone()),
+                ..RecorderPart::default()
+            },
+            tail: Some(returned.clone()),
+            ..ContextPayload::default()
+        };
+
+        let json = serde_json::to_string(&payload).unwrap();
+        let back: ContextPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.recorder.tail, Some(post));
+        assert_eq!(back.tail, Some(returned));
     }
 
     #[test]

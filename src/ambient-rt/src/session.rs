@@ -323,6 +323,15 @@ impl Session {
                 // Mirrored on the packet so the chip can name it; the request takes the bundle's
                 // own `return_tail` field instead of an item.
                 self.context.return_tail = Some(tail.clone());
+                // The payload's top-level tail is this ask's return tail, not the previous
+                // turn's post tail (#406). It settles after the payload was assembled, so this
+                // is where it gets filled. Event-only: a return tail never sends its frames
+                // (#385).
+                if let Some(payload) = self.payload.as_mut() {
+                    let mut events_only = tail.clone();
+                    events_only.frames.clear();
+                    payload.tail = Some(events_only);
+                }
                 self.return_tail = Some(tail);
             }
             TailKind::Post => self.context.post_tail = Some(tail),
@@ -355,6 +364,10 @@ impl Session {
         self.return_tail = None;
         self.context.return_tail = None;
         self.context.post_tail = None;
+        // The payload is a mirror of the same turn; its own return tail must not outlive it.
+        if let Some(payload) = self.payload.as_mut() {
+            payload.tail = None;
+        }
     }
 
     /// Starts answering `question` and returns the run id, or `None` when the question is empty
@@ -720,6 +733,67 @@ mod tests {
         s.apply(run, model_call::api::AgentOutput::Text("ok".into()));
         s.finish(run).unwrap();
         assert!(s.context.return_tail.is_none() && s.context.post_tail.is_none());
+    }
+
+    /// #406: the payload's top-level tail is this ask's return tail; its recorder tail stays the
+    /// previous turn's post tail. Attaching one must not overwrite the other, and a return tail
+    /// reaches the payload without its frames (#385).
+    #[test]
+    fn the_payload_tail_is_the_return_tail_not_the_post_tail() {
+        let post = tail(TailKind::Post);
+        let mut s = session();
+        let context = s.context().clone();
+        s.reset_with_payload(
+            context,
+            AttentionClip::default(),
+            ContextPayload {
+                recorder: RecorderPart {
+                    tail: Some(post.clone()),
+                    ..RecorderPart::default()
+                },
+                ..ContextPayload::default()
+            },
+        );
+        assert!(s.payload_mut().unwrap().tail.is_none(), "nothing yet");
+
+        let run = s.begin("What?").unwrap();
+        let mut returned = tail(TailKind::Return);
+        returned.frames.push(Frame {
+            at: SystemTime::now(),
+            display: 0,
+            tier: FrameTier::Tail,
+            jpeg: vec![1, 2, 3],
+            width: 1280,
+            height: 800,
+            cursor_crop: None,
+        });
+        assert!(s.attach_tail(run, returned.clone()));
+
+        let payload = s.payload_mut().unwrap();
+        let mirrored = payload.tail.as_ref().expect("the return tail");
+        assert_eq!(mirrored.kind, TailKind::Return);
+        assert!(
+            mirrored.frames.is_empty(),
+            "a return tail reaches the payload without pixels"
+        );
+        assert_eq!(
+            payload.recorder.tail,
+            Some(post),
+            "the post tail keeps its own field"
+        );
+
+        // A post tail belongs to the next turn; it must not replace the return tail.
+        assert!(s.attach_tail(run, tail(TailKind::Post)));
+        assert_eq!(
+            s.payload_mut().unwrap().tail.as_ref().map(|t| t.kind),
+            Some(TailKind::Return)
+        );
+
+        s.finish(run).unwrap();
+        assert!(
+            s.payload_mut().unwrap().tail.is_none(),
+            "tails do not outlive their turn"
+        );
     }
 
     #[test]

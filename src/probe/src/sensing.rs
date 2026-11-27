@@ -483,7 +483,9 @@ fn look_from_payload(
         idle_ms: sensors.idle_ms,
         recent_activity: None,
         earlier_frames: Vec::new(),
-        return_tail: None,
+        // Each tail keeps its own owner across the process boundary (#406): the top-level field
+        // is this ask's return tail, the recorder's is the previous turn's post tail.
+        return_tail: payload.tail.clone(),
         post_tail: payload.recorder.tail.clone(),
         capture_issues: sensors.capture_issues.clone(),
     };
@@ -516,9 +518,9 @@ mod tests {
 
     use common::Cancel;
     use contracts::{
-        AttentionEvent, AttentionEventKind, Capabilities, GetCapabilitiesRequest, ImageConsent,
-        ImageReason, ImageRegion, LeaseId, MediaId, MediaKind, MediaLocation, MediaRef,
-        ObservationId, ObserveRequest, ObserveResponse,
+        AttentionEvent, AttentionEventKind, AttentionTail, Capabilities, GetCapabilitiesRequest,
+        ImageConsent, ImageReason, ImageRegion, LeaseId, MediaId, MediaKind, MediaLocation,
+        MediaRef, ObservationId, ObserveRequest, ObserveResponse, RecorderPart, TailKind,
     };
     use driver::{
         CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
@@ -926,6 +928,41 @@ mod tests {
             });
         }
         payload
+    }
+
+    /// #406: the frozen payload's two tails are rebuilt into their own packet fields, so a
+    /// probe look cannot mistake one for the other.
+    #[test]
+    fn the_payload_tails_keep_their_owners_across_the_process_boundary() {
+        let post = AttentionTail {
+            kind: TailKind::Post,
+            left_at: at(4),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let returned = AttentionTail {
+            kind: TailKind::Return,
+            left_at: at(8),
+            ..post.clone()
+        };
+        let payload = ContextPayload {
+            recorder: RecorderPart {
+                tail: Some(post.clone()),
+                ..RecorderPart::default()
+            },
+            tail: Some(returned.clone()),
+            ..ContextPayload::default()
+        };
+
+        let (packet, clip) = look_from_payload(&payload, None);
+        assert_eq!(packet.post_tail, Some(post));
+        assert_eq!(packet.return_tail, Some(returned));
+        assert!(
+            clip.tail.is_none(),
+            "the clip's tail is a hunt input, never rebuilt from the payload"
+        );
     }
 
     #[test]

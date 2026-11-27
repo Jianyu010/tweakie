@@ -234,12 +234,12 @@ impl ContextPacket {
 
     /// The panel's status facts, built from the payload the model will see (spec §3.1).
     ///
-    /// The payload cannot supply three display-only facts the frame track and the tail still own
-    /// until S4/S5: how many earlier screens were captured, whether an after-asking tail exists,
-    /// and whether the previous turn left a post tail (it is attached to the session after the
-    /// payload was assembled, so the payload's `tail` is always the look-time one). Those stay on
-    /// the packet, which is what the panel's existing fields show; every other value is read from
-    /// `payload` so the status line and the request cannot disagree.
+    /// The payload cannot supply three display-only facts the frame track and the tails still
+    /// own until S4/S5: how many earlier screens were captured, whether an after-asking tail
+    /// exists, and whether the previous turn left a post tail. Those stay on the packet, which is
+    /// what the panel's existing fields show; every other value is read from `payload` so the
+    /// status line and the request cannot disagree. The payload's own `tail` is this ask's
+    /// return tail (#406), not the post tail this field reports, so it cannot answer here.
     pub fn from_payload(payload: &ContextPayload, packet: &ContextPacket) -> ContextSummary {
         ContextSummary {
             app: payload.sensors.app_name.as_deref().and_then(one_line_field),
