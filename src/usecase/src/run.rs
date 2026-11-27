@@ -21,8 +21,6 @@ use crate::judge;
 use crate::report::{Attempt, Metrics};
 use crate::tree::{Case, Step};
 
-/// How far back an ask reads the recent-activity buffer: all of it, as the app does.
-const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
 /// How long a step waits for its app to come to the front.
 const FRONT_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -318,6 +316,11 @@ fn steps(
     recorder: Option<&Recorder>,
     deadline: Instant,
 ) -> Result<(ContextPacket, Metrics), String> {
+    // The event ring's whole extent, derived as the app derives it (spec §5.1). The harness
+    // constructs the Recorder with the default rules, so the default proactive rules are the
+    // same source; a fixed shorter window would read less history than the product (#388).
+    let attention_window =
+        Duration::from_secs(rules::ProactiveRules::default().event_window_secs());
     std::fs::create_dir_all(workdir).map_err(|e| format!("temp dir: {e}"))?;
     // The work directory's name already carries the process and attempt numbers; reuse it so a
     // copy's name is unique without another argument.
@@ -355,7 +358,7 @@ fn steps(
             Step::Ask(_) => {
                 let started = Instant::now();
                 let (packet, clip) = capture_scene(driver.as_ref(), || {
-                    recorder.map(|recorder| recorder.snapshot(ATTENTION_WINDOW))
+                    recorder.map(|recorder| recorder.snapshot(attention_window))
                 });
                 let metrics = Metrics {
                     capture_seconds: Some(started.elapsed().as_secs_f64()),

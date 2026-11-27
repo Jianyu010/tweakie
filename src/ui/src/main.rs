@@ -59,8 +59,12 @@ const PANEL_WIDTH: f64 = 460.0;
 /// side is chosen from this on open. The page measures the rest and sends `resize_panel`.
 const PANEL_COMPACT_HEIGHT: f64 = 200.0;
 const TRAY: &str = "tweakie";
-/// How far back an ask reads the recent-activity buffer: all of it (the event track's extent).
-const ATTENTION_WINDOW: Duration = Duration::from_secs(600);
+/// How far back an ask reads the recent-activity buffer: the event ring's whole extent, derived
+/// from the same rules the Recorder's retention uses (spec §5.1). A fixed shorter window would
+/// make a proactive look summarize less history than its own interval (#388).
+fn attention_window(rule_set: &rules::RuleSet) -> Duration {
+    Duration::from_secs(rule_set.proactive.event_window_secs())
+}
 /// How long sampling the reader context may take before the panel opens (spec §3.0): a copy of
 /// the focused app's identity, not a read.
 const READER_CONTEXT_BUDGET: Duration = Duration::from_millis(100);
@@ -723,13 +727,10 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 },
             )
         });
+        let window = attention_window(&lock(&state.rules));
         let (mut context, clip, reader_context, reader_context_issues, refused) =
             match tauri::async_runtime::spawn_blocking(move || {
-                let mut snapshot = || {
-                    recorder
-                        .is_recording()
-                        .then(|| recorder.snapshot(ATTENTION_WINDOW))
-                };
+                let mut snapshot = || recorder.is_recording().then(|| recorder.snapshot(window));
                 let scene = match probe {
                     Some((address, token, policy)) => {
                         probe::api::ProbeSense::new(address, token, policy, &*driver)
@@ -776,9 +777,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                     // taking the app down.
                     let recorder = Arc::clone(&state.recorder);
                     match tauri::async_runtime::spawn_blocking(move || {
-                        recorder
-                            .is_recording()
-                            .then(|| recorder.snapshot(ATTENTION_WINDOW))
+                        recorder.is_recording().then(|| recorder.snapshot(window))
                     })
                     .await
                     {
@@ -3316,6 +3315,19 @@ mod tests {
             phys_rect: phys,
             scale,
         }
+    }
+
+    #[test]
+    fn the_ask_window_is_the_event_window() {
+        let default = rules::RuleSet::default();
+        assert_eq!(attention_window(&default), Duration::from_secs(1_800));
+
+        let longer = rules::RuleSet::from_toml("[proactive]\nlook-every-secs = 3600\n").unwrap();
+        assert_eq!(
+            attention_window(&longer),
+            Duration::from_secs(5_400),
+            "the read window follows the derived event retention, not a fixed 600 s"
+        );
     }
 
     #[test]
