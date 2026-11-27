@@ -14,7 +14,11 @@
     and the payload together, so the chip, the status summary and the payload cannot disagree.
     `ContextSummary::from_payload` now reads both tails from the payload (`recorder.tail` is the
     previous post tail, top-level `tail` is this ask's return tail); only the earlier-screen
-    count and the S3-5a request screenshot stay on the packet.
+    count and the S3-5a request screenshot stay on the packet. A look opened while an answer is
+    still streaming abandons that turn before the new state is installed, so its cleanup cannot
+    clear the new look's post tail; a whole-payload replacement (`set_payload`) rebuilds both
+    tails, without frames, from the session's context so the summary and the request agree.
+    Session tests cover both paths.
   - `ProbeSense::look_from_payload` maps only `recorder.tail` back to
     `ContextPacket.post_tail`; it ignores a top-level payload tail. A freeze reply happens
     before submission, so it cannot carry a return tail — and an old assembler's payload put
