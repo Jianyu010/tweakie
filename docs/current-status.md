@@ -57,7 +57,9 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   make a one-shot call, including an environment-only key; a
   Claude Code subscription stays silent. `Recorder::look_ring` reports the events, bodies and
   real coverage without copying frames, and an Expand/Dismiss/Snooze/expiry on a proactive bubble
-  records Engaged/Ignored in the gate. #405 adds process-lifetime wake-up and OS-query counters
+  records Engaged/Ignored in the gate; a proactive bubble whose surface could not be shown is
+  withdrawn, so it cannot reappear after the silent settle or expire as an ignore. #405 adds
+  process-lifetime wake-up and OS-query counters
   (`common::counters`) and a one-minute count-only log, the measurement recipe for #332. Not yet
   accepted as an ADR; the host is wired but no real-model end-to-end run has been recorded.
 - **Static model modes and call origins** (#391, [ADR-0011](adr/0011-static-model-modes-and-call-origins.md), `Proposed`):

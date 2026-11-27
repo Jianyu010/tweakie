@@ -964,6 +964,21 @@ impl CompanionCoordinator {
         self.expired_bubble.take()
     }
 
+    /// Removes the current bubble when it is exactly this origin and text. A caller whose bubble
+    /// surface could not be shown uses this: the coordinator would otherwise keep showing it on
+    /// later ticks (after the look settled silent) and expire it as an ignore the user never
+    /// caused. A different bubble is left untouched. Returns whether one was removed.
+    pub fn discard_bubble(&mut self, origin: BubbleOrigin, text: &str) -> bool {
+        let matched = self
+            .bubble
+            .as_ref()
+            .is_some_and(|bubble| bubble.origin == origin && bubble.text == text);
+        if matched {
+            self.bubble = None;
+        }
+        matched
+    }
+
     pub fn bubble_view(&self, now_ms: u64) -> BubbleView {
         match &self.bubble {
             Some(b) if now_ms < b.expires_at_ms => BubbleView {
@@ -1902,6 +1917,33 @@ mod tests {
         coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Answer);
         coord.tick(10_000_000, display, (10.0, 10.0), &[], None, None);
         assert_eq!(coord.take_expired_bubble(), Some(BubbleOrigin::Answer));
+    }
+
+    #[test]
+    fn an_unplaced_bubble_can_be_withdrawn_before_its_ttl() {
+        let coord = &mut CompanionCoordinator::new();
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Worth a look".into());
+        coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Proactive);
+        assert!(
+            !coord.discard_bubble(BubbleOrigin::Proactive, "another line"),
+            "a different text is not withdrawn"
+        );
+        assert!(coord.bubble_view(2_000).visible, "the live bubble stays");
+        assert!(coord.discard_bubble(BubbleOrigin::Proactive, "Worth a look"));
+        assert!(
+            !coord.bubble_view(2_000).visible,
+            "the withdrawn bubble cannot be shown on a later tick"
+        );
+        // With nothing left, its TTL cannot expire as an ignore the user never caused.
+        let display = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        coord.tick(10_000_000, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(coord.take_expired_bubble(), None);
     }
 
     #[test]

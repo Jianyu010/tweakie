@@ -208,13 +208,21 @@ pub fn spawn_look(
                     if may_speak {
                         let scene = lock(&state.companion).active_scene();
                         let mut bubble = AnalysisResult::of(&scene, OutputGrade::Bubble);
-                        bubble.text = Some(line);
-                        crate::submit_companion_analysis(
+                        bubble.text = Some(line.clone());
+                        let placed = crate::submit_companion_analysis(
                             &handle,
                             bubble,
                             None,
                             BubbleOrigin::Proactive,
-                        )
+                        );
+                        if !placed {
+                            // The coordinator can still hold a bubble whose window failed to
+                            // show. Drop it so a later tick cannot display a remark already
+                            // settled as silent, and its TTL cannot expire as an ignore the
+                            // user never caused. A different (newer) bubble is left alone.
+                            lock(&state.companion).discard_bubble(BubbleOrigin::Proactive, &line);
+                        }
+                        placed
                     } else {
                         false
                     }

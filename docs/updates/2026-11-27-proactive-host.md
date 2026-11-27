@@ -48,8 +48,11 @@
     instead of stale text.
   - **The gate learns from the user's answer**: expanding a proactive bubble records `Engaged`;
     dismissing or snoozing it, or letting it time out, records `Ignored`. The coordinator reports
-    an expiry once, so the count cannot double. Bubbles from the dialogue are not counted, and no
-    other bubble action changes the gate's behavior.
+    an expiry once, so the count cannot double. A proactive bubble whose surface could not be
+    shown is withdrawn from the coordinator when the look settles silent, so it can neither
+    appear on a later tick nor expire as an ignore the user never caused; a newer bubble is
+    never touched. Bubbles from the dialogue are not counted, and no other bubble action changes
+    the gate's behavior.
   - **The host's cost is a number (#405)**: `common::counters` holds two process-lifetime
     atomics — planned/event-driven host wake-ups and OS queries — incremented by the recorder
     tick, the per-frame focus read that ties a frame to its window, the session-start, tail and
