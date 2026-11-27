@@ -60,9 +60,11 @@ fn push_run_notes(
         return;
     }
     // A newer submit, a new conversation or a resume clears the notes and takes the session;
-    // check ownership before touching the slot. The session lock precedes the notes lock, the
-    // same order the hunt's own notes write uses.
-    if lock(session).run_id() != run {
+    // check ownership before touching the slot. Hold the guard across the write so the check
+    // and the write are one critical section; the order (session, then notes) matches
+    // `panel_snapshot` and the hunt's own notes write.
+    let session = lock(session);
+    if session.run_id() != run {
         return;
     }
     let mut slot = lock(slot);
