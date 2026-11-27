@@ -232,14 +232,23 @@ impl LookHost {
         };
         let (input_tokens, output_tokens) = match outcome {
             // No provider usage reaches this layer; the estimate is the probe's long-standing
-            // 4-characters-per-token convention, plus the judge's short system prompt. An error
-            // spent an unknown amount, so it counts no tokens, as the dialogue side does.
-            UsageOutcome::Spoke | UsageOutcome::Silent => (
-                look.input_chars / 4 + SYSTEM_TOKENS,
-                verdict
-                    .as_ref()
-                    .map_or(0, |verdict| verdict.line.trim().chars().count() as u64 / 4),
-            ),
+            // 4-characters-per-token convention over everything the prompt carries (the digest
+            // and the said-recently lines), plus the judge's short system prompt. An error spent
+            // an unknown amount, so it counts no tokens, as the dialogue side does.
+            UsageOutcome::Spoke | UsageOutcome::Silent => {
+                let said_chars: u64 = look
+                    .prompt
+                    .said_recently
+                    .iter()
+                    .map(|line| line.chars().count() as u64)
+                    .sum();
+                (
+                    (look.input_chars + said_chars) / 4 + SYSTEM_TOKENS,
+                    verdict
+                        .as_ref()
+                        .map_or(0, |verdict| verdict.line.trim().chars().count() as u64 / 4),
+                )
+            }
             _ => (0, 0),
         };
         ledger.charge(UsageRecord {
