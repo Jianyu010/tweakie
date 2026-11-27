@@ -49,12 +49,12 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   (pause/exclusion, gate, `[proactive]` hourly caps, due interval); the blocking one-shot call
   runs on a `ui` worker and `settle` charges only the proactive bucket and releases a line only
   if the bubble window actually showed it and the gate still allows the topic. The worker
-  re-checks the ring's policy revision and a live pause probe under `policy_change` before the
-  call, and again plus the frontmost allowlist before showing, so a lock or revocation during
-  the blocking call is silence. The companion loop checks every 5 s with at most one look in
-  flight, resolves `Proactive + SingleTurn` through `ModelRouter::resolve_mode`, and re-reads
-  the rules on save. Settings' "saved, not running"
-  clears when the connected agent can make a one-shot call, including an environment-only key; a
+  re-checks the ring's policy revision, a live pause probe and the frontmost allowlist under
+  `policy_change` before the call, and all three again before showing, so a lock, revocation or
+  switch during the blocking call is silence. The companion loop checks every 5 s with at most
+  one look in flight, resolves `Proactive + SingleTurn` through `ModelRouter::resolve_mode`, and
+  re-reads the rules on save. Settings' "saved, not running" clears when the connected agent can
+  make a one-shot call, including an environment-only key; a
   Claude Code subscription stays silent. `Recorder::look_ring` reports the events, bodies and
   real coverage without copying frames, and an Expand/Dismiss/Snooze/expiry on a proactive bubble
   records Engaged/Ignored in the gate. #405 adds process-lifetime wake-up and OS-query counters

@@ -178,10 +178,14 @@ pub fn spawn_look(
                 budget,
             };
             // The ring was valid when the loop copied it, but the worker may have waited behind
-            // another look. A lock, Secure Input, a revocation or a stopped recorder in that gap
-            // means the prompt's interval is gone: skip without a call, so nothing is spent.
-            if !capture_unchanged(&state, policy_revision) {
-                eprintln!("tweakie: proactive look skipped: capture changed before the call");
+            // another look. A lock, Secure Input, a revocation, a stopped recorder or a switch to
+            // an excluded app in that gap means the prompt's interval is gone: skip without a
+            // call, so nothing is spent. The loop's `allowed` came from a geometry snapshot that
+            // can be seconds old; this is the call-time front.
+            if !capture_unchanged(&state, policy_revision) || !front_allowed(&state) {
+                eprintln!(
+                    "tweakie: proactive look skipped: capture or front changed before the call"
+                );
                 return;
             }
             let started = Instant::now();

@@ -28,10 +28,10 @@
     the lines already said stay). Capture pause, the lock screen and an excluded or unidentified
     frontmost app silence the look before any prompt is built. The worker re-checks privacy on
     both sides of the call: under the same `policy_change` lock Settings publishes with, it
-    requires the ring's capture-policy revision and a live pause probe before sending, so a
-    revocation or lock landing while the worker was queued cannot reach the model; before
-    showing, it requires both again plus a frontmost app the allowlist still permits, so a
-    switch to a private or revoked app during the blocking call is silence, not a bubble. A
+    requires the ring's capture-policy revision, a live pause probe and a frontmost app the
+    allowlist still permits before sending, so a revocation, lock or switch landing while the
+    worker was queued cannot reach the model; before showing, it requires all three again, so
+    a switch to a private or revoked app during the blocking call is silence, not a bubble. A
     Claude Code subscription has no
     structured HTTP endpoint, so the judge is absent, the look stays silent, and Settings keeps
     "saved, not running"; for the API-key choices and the OpenAI-compatible endpoint the callout

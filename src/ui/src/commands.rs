@@ -682,10 +682,12 @@ pub struct PermissionRow {
     granted: Option<bool>,
 }
 
-/// Whether the proactive look can run. The loop is composed (#403): `LookHost` in the companion
-/// loop polls the schedule and runs the judge on a worker. The connected agent must also have a
-/// one-shot HTTP endpoint; a Claude Code subscription runs through the CLI and cannot answer the
-/// structured call, so Settings keeps saying the tuning is saved but not running for it.
+/// Whether this agent can answer a look at all: the loop is composed (#403) and the connected
+/// agent has a one-shot HTTP endpoint. A Claude Code subscription runs through the CLI and cannot
+/// answer the structured call, so Settings keeps saying the tuning is saved but not running for
+/// it. This is not "a look will happen now": the switch, consent, recording and the frontmost app
+/// gate each look, and the page reports those separately (the consent prompt and the record
+/// reminder exist for exactly that) rather than mislabelling them as a missing loop.
 fn looks_active(state: &App) -> bool {
     lock(&state.judge).is_some()
 }
@@ -735,7 +737,8 @@ pub struct SettingsState {
     proactive: ProactiveView,
     /// `unasked`, `granted` or `declined`: the first-run prompt's answer, as the gate holds it.
     proactive_consent: &'static str,
-    /// False while the look loop is not composed; the Proactive page says "saved, not running".
+    /// False while the loop is not composed or the agent has no one-shot endpoint; the Proactive
+    /// page says "saved, not running". The other look prerequisites have their own UI.
     looks_active: bool,
     usage_rules: UsageRuleView,
     /// The never-captured list. Only the Access card that shows it writes it
