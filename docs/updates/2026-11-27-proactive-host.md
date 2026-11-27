@@ -28,8 +28,9 @@
     while stopped) instead of the caller assuming `now - window` and hiding a gap. The digest's
     coverage line uses it.
   - **The gate learns from the user's answer**: expanding a proactive bubble records `Engaged`;
-    dismissing or snoozing it records `Ignored`. Bubbles from the dialogue are not counted, and
-    no other bubble action changes the gate's behavior.
+    dismissing or snoozing it, or letting it time out, records `Ignored`. The coordinator reports
+    an expiry once, so the count cannot double. Bubbles from the dialogue are not counted, and no
+    other bubble action changes the gate's behavior.
   - **The host's cost is a number (#405)**: `common::counters` holds two process-lifetime
     atomics — planned/event-driven host wake-ups and OS queries — incremented by the recorder
     tick, the tail polls, the geometry read and its fallback focus read, the look check, and the

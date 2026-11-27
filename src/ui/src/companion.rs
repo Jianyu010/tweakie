@@ -541,6 +541,9 @@ pub struct CompanionCoordinator {
     /// A cross-display teleport in progress. While it runs, locomotion is frozen and the pose is
     /// owned by the departure/arrival animation.
     teleport: Option<ActiveTeleport>,
+    /// The origin of a bubble that timed out on its TTL since the caller last asked. The gate
+    /// counts an expiry as ignored, like a dismissal; `take_expired_bubble` hands it over once.
+    expired_bubble: Option<BubbleOrigin>,
 }
 
 impl CompanionCoordinator {
@@ -576,6 +579,7 @@ impl CompanionCoordinator {
             chat_activity: None,
             pending_bubble_origin: BubbleOrigin::Proactive,
             teleport: None,
+            expired_bubble: None,
         }
     }
 
@@ -954,6 +958,12 @@ impl CompanionCoordinator {
         self.bubble.as_ref().map(|bubble| bubble.origin)
     }
 
+    /// Takes the origin of a bubble that expired on its TTL since the last call. The proactive
+    /// gate counts an expiry as ignored, like a dismissal; an answer bubble is not reported.
+    pub fn take_expired_bubble(&mut self) -> Option<BubbleOrigin> {
+        self.expired_bubble.take()
+    }
+
     pub fn bubble_view(&self, now_ms: u64) -> BubbleView {
         match &self.bubble {
             Some(b) if now_ms < b.expires_at_ms => BubbleView {
@@ -1035,12 +1045,10 @@ impl CompanionCoordinator {
             self.avatar_view.speed = 0;
             self.avatar_view.animation = self.resting_animation(now_ms).into();
         }
-        // Expire bubble on TTL.
-        if self
-            .bubble
-            .as_ref()
-            .is_some_and(|b| now_ms >= b.expires_at_ms)
-        {
+        // Expire bubble on TTL. Leaving one to expire is an ignoring outcome for the gate, so
+        // the loop can record it exactly once; a dismissal already recorded its own.
+        if let Some(bubble) = self.bubble.as_ref().filter(|b| now_ms >= b.expires_at_ms) {
+            self.expired_bubble = Some(bubble.origin);
             self.bubble = None;
         }
 
@@ -1854,6 +1862,46 @@ mod tests {
             Some(("The build is green again".to_string(), BubbleOrigin::Answer)),
             "the answer summary must not be mistaken for a proactive remark"
         );
+    }
+
+    #[test]
+    fn an_expired_bubble_reports_its_origin_once() {
+        let display = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let mut coord = CompanionCoordinator::new();
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("Worth a look".into());
+        coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Proactive);
+        assert_eq!(
+            coord.take_expired_bubble(),
+            None,
+            "a live bubble has not expired"
+        );
+
+        // Any TTL has passed at this point; the tick drops the bubble and reports it.
+        coord.tick(10_000_000, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(
+            coord.take_expired_bubble(),
+            Some(BubbleOrigin::Proactive),
+            "an expiry the gate did not release is ignored"
+        );
+        assert_eq!(
+            coord.take_expired_bubble(),
+            None,
+            "the expiry is reported once, not on every tick"
+        );
+
+        // An answer bubble's expiry belongs to the conversation, not to the proactive gate.
+        let mut coord = CompanionCoordinator::new();
+        let mut res = AnalysisResult::of("IDE", OutputGrade::Bubble);
+        res.text = Some("The build is green again".into());
+        coord.submit_analysis_as(1_000, res, None, BubbleOrigin::Answer);
+        coord.tick(10_000_000, display, (10.0, 10.0), &[], None, None);
+        assert_eq!(coord.take_expired_bubble(), Some(BubbleOrigin::Answer));
     }
 
     #[test]

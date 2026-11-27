@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    AnalysisResult, Cancel, Consent, InteractionKind, Ledger, LookHost, LookInput, LookSignals,
-    ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PostTail, Session, Tails,
-    WindowFrame, current_body_hash, focus_started_at, system_proxy,
+    AnalysisResult, BubbleOutcome, Cancel, Consent, InteractionKind, Ledger, LookHost, LookInput,
+    LookSignals, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PostTail, Session,
+    Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
 use contracts::{AttentionTail, ModelRouteKind, OutputGrade, PrivacyPolicy, ScreenRect};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
@@ -2724,6 +2724,11 @@ fn start_companion_loop(app: AppHandle) {
                     focused_app.as_deref(),
                     None,
                 );
+                // A proactive bubble the user let time out is an ignoring outcome for the gate,
+                // exactly as a dismissal is. The coordinator reports an expiry once.
+                if lock(&state.companion).take_expired_bubble() == Some(BubbleOrigin::Proactive) {
+                    lock(&state.gate).record(BubbleOutcome::Ignored);
+                }
 
                 current_avatar_rect = step.avatar_rect;
                 let used_physical = cursor_info.is_some_and(|(_, _, phys)| phys);
