@@ -68,7 +68,7 @@ pub struct ContextPayload {
     pub recorder: RecorderPart,
     pub reader:   Option<ReaderPart>,
     pub image:    Option<ImagePart>,
-    pub tail:     Option<AttentionTail>,   // 今天漏掉的一项，见下
+    pub tail:     Option<AttentionTail>,   // 本轮的 return tail；提交后才存在，见下
 }
 ```
 
@@ -115,7 +115,7 @@ pub struct SensorsPart {
 pub struct RecorderPart {
     pub events: Vec<AttentionEvent>,   // 渲染成 ≤8 行（对话）/ 合成情节（判读，§4.2）
     pub spans:  Vec<TextSpan>,         // 正文环，最近 text-span-keep 份
-    pub tail:   Option<AttentionTail>, // 提交后你去了哪（只剩事件，没有帧）
+    pub tail:   Option<AttentionTail>, // 上一轮提交后你去了哪（只剩事件，没有帧）
 }
 
 pub struct TextSpan {
@@ -160,7 +160,7 @@ capture_pause 生效 · allowlist 变更 · 策略 revision 变更 · 会话切�
 
 正文永不落盘（§10 风险 4）；环被 dump 也只在内存转储里可见，且随上述任一条件清空。
 
-`tail` 保留但无帧：它仍然回答"提交后你切到了哪个窗口、点了什么"。`AttentionTail` 自带的 `frames` 字段（`contracts/src/attention.rs:41`）在灰度期保留但正文路径恒空，S5-6 删帧时一并移除（破坏性变更，见 §9）。
+`recorder.tail` 保留但无帧：它回答**上一轮**提交后切到了哪个窗口、点了什么（`ContextPacket.post_tail`）。**本轮**的 return tail 不在这里，而在载荷顶层 `tail`——freeze 时它还不可能存在，由 Session 在 tail 落定后填入（#406）。两个字段不互相复制。`AttentionTail` 自带的 `frames` 字段（`contracts/src/attention.rs:41`）在灰度期保留但正文路径恒空，S5-6 删帧时一并移除（破坏性变更，见 §9）。
 
 ### 2.3 reader：地址、位置、锚点、正文
 
@@ -327,7 +327,7 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 
 **2026-11-27 落地（#404，属 #388）**：宽高与计价先落地，裁切未随行，这是一次有意的偏差，理由如下。#385 之后提问只带"此刻所在的屏"这一张图，更早帧和 return tail 帧不再随提问发送，所以"计价涨 24%"影响的是这一张全屏图，而不是四张；预算装配仍会按 10k 上限裁文字，不会超支。真实裁切需要 driver 按区域抓取（现有 `ScreenshotRequest` 只有 `max_dimension` 和 cursor crop，没有区域参数），属于另一项改动；`ImagePart.region` 的形状不变，仍是 `FullDisplay`。`#385` 的"一张图"策略、隐私闸门和载荷形状未变，只有估价变了：`common::tokens::image_tokens` 按 `w×h/750` 向上取整（1512×982 → 1980，800×600 → 640），尺寸未知（旧媒体、读不出的头）时依次退到生产端 estimate、`TargetModel::image_tokens`，并追加 `Downgraded` 说明，不再静默 1600。Recorder 的每帧、packet 的当前屏、`v0` 构建器都已填真实宽高；`probe` 装配器、runtime 的 context engine 和评测的 `bundle_tokens` 用同一函数，面板与用量估价因此一致。
 
-**2026-11-27 落地（#406，属 #388）**：两个 tail 字段按本节的设计分家，不再互相复制。`ContextPayload.tail` 是**本轮提问的 return tail**（提交后焦点去了哪，仅事件）；`RecorderPart.tail` 是**上一轮的 post tail**（`ContextPacket.post_tail`）。载荷在 freeze 时装配，那时 return tail 尚不存在，所以装配器把顶层 `tail` 留空，由 `Session::attach_tail(Return)` 在 tail 落定后填入，并按 #385 清掉帧；`attach_tail(Post)` 只写 `ContextPacket.post_tail`，供**下一轮**使用。`ProbeSense::look_from_payload` 把两个字段各自还原回 `ContextPacket.return_tail` / `post_tail`。`ContextSummary::from_payload` 仍以 packet 判断"上一轮有 post tail"，因为 payload 是装配时的镜像。契约、装配器、跨进程还原和 Session 各有一条测试钉住这个所有权。
+**2026-11-27 落地（#406，属 #388）**：两个 tail 字段按本节的设计分家，不再互相复制。`ContextPayload.tail` 是**本轮提问的 return tail**（提交后焦点去了哪，仅事件）；`RecorderPart.tail` 是**上一轮的 post tail**（`ContextPacket.post_tail`）。载荷在 freeze 时装配，那时 return tail 尚不存在，所以装配器把顶层 `tail` 留空，由 `Session::attach_tail(Return)` 在 tail 落定后填入，并按 #385 清掉帧；`attach_tail(Post)` 只写 `ContextPacket.post_tail`，供**下一轮**使用。`ProbeSense::look_from_payload` 只把 `recorder.tail` 还原回 `ContextPacket.post_tail`；顶层 `tail` 一概忽略——freeze 回复发生在提交之前，本来就不可能有 return tail，而旧装配器会把 post tail 复制到顶层，若按新含义读就会凭空造出一个用户没做过的 look。`ContextSummary::from_payload` 仍以 packet 判断"上一轮有 post tail"，因为 payload 是装配时的镜像。契约、装配器、跨进程还原和 Session 各有一条测试钉住这个所有权。
 
 ### 2.6 这些数字归用户：设置面
 

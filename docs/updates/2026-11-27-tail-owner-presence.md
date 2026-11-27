@@ -9,9 +9,12 @@
     and clears its frames (#385), so pixels never enter the payload tail; a post tail only
     writes `ContextPacket.post_tail`, for the next turn. `clear_tails` clears the payload mirror
     with the packet's tails, so a tail never outlives its turn.
-  - `ProbeSense::look_from_payload` rebuilds each field into its own packet field
-    (`return_tail` / `post_tail`), so a probe look cannot confuse them. Contract round-trip,
-    assembler, probe rebuild and session each have a test pinning the ownership.
+  - `ProbeSense::look_from_payload` maps only `recorder.tail` back to
+    `ContextPacket.post_tail`; it ignores a top-level payload tail. A freeze reply happens
+    before submission, so it cannot carry a return tail — and an old assembler's payload put
+    the post tail there, which must not be relabelled as a look the user never took.
+    Contract round-trip, assembler, probe rebuild and session each have a test pinning the
+    ownership.
   - `ProbeMessage::Presence` and `PresenceSample` are removed: they were defined in S1-2 but no
     build ever produced or consumed them, and the server ignored them. `PROTOCOL_VERSION` moves
     from 1 to 2, with the removal itself as the documented migration (no peer ever sent the

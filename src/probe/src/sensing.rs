@@ -483,9 +483,12 @@ fn look_from_payload(
         idle_ms: sensors.idle_ms,
         recent_activity: None,
         earlier_frames: Vec::new(),
-        // Each tail keeps its own owner across the process boundary (#406): the top-level field
-        // is this ask's return tail, the recorder's is the previous turn's post tail.
-        return_tail: payload.tail.clone(),
+        // A freeze reply is taken before the user submits, so it can never carry this ask's
+        // return tail; the request fills that from the session once the tail settles. Do not map
+        // the payload's top-level tail: a reply from the older assembler put the previous post
+        // tail there, and relabelling it as the return tail would invent a look the user never
+        // took (#406 F1). Only the recorder's own post tail crosses back.
+        return_tail: None,
         post_tail: payload.recorder.tail.clone(),
         capture_issues: sensors.capture_issues.clone(),
     };
@@ -930,10 +933,11 @@ mod tests {
         payload
     }
 
-    /// #406: the frozen payload's two tails are rebuilt into their own packet fields, so a
-    /// probe look cannot mistake one for the other.
+    /// #406: only the recorder's post tail crosses back. A freeze reply predates submission, so
+    /// a top-level tail in it must not become this ask's return tail — including a reply from the
+    /// older assembler that copied the post tail into both fields (F1).
     #[test]
-    fn the_payload_tails_keep_their_owners_across_the_process_boundary() {
+    fn a_freeze_reply_cannot_invent_a_return_tail() {
         let post = AttentionTail {
             kind: TailKind::Post,
             left_at: at(4),
@@ -958,7 +962,10 @@ mod tests {
 
         let (packet, clip) = look_from_payload(&payload, None);
         assert_eq!(packet.post_tail, Some(post));
-        assert_eq!(packet.return_tail, Some(returned));
+        assert!(
+            packet.return_tail.is_none(),
+            "a freeze reply cannot carry the return tail, even if an old payload put one there"
+        );
         assert!(
             clip.tail.is_none(),
             "the clip's tail is a hunt input, never rebuilt from the payload"
