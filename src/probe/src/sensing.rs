@@ -384,7 +384,9 @@ fn classify(response: FreezeResponse) -> Look {
 
 /// Whether a payload carries no look at all, which is how a refusal or a crashed service answers.
 /// A genuine look in an unidentified app still names the problem in `capture_issues`, and one in
-/// an allowed app carries its identity, so neither counts as empty.
+/// an allowed app carries its identity, so neither counts as empty. The top-level tail does not
+/// count either: a freeze reply cannot carry this ask's return tail, and `look_from_payload`
+/// deliberately ignores it (#406).
 fn looks_empty(payload: &ContextPayload) -> bool {
     let sensors = &payload.sensors;
     sensors.app_name.is_none()
@@ -399,7 +401,6 @@ fn looks_empty(payload: &ContextPayload) -> bool {
         && payload.recorder.tail.is_none()
         && payload.reader.is_none()
         && payload.image.is_none()
-        && payload.tail.is_none()
 }
 
 impl SensePort for ProbeSense<'_> {
@@ -483,6 +484,11 @@ fn look_from_payload(
         idle_ms: sensors.idle_ms,
         recent_activity: None,
         earlier_frames: Vec::new(),
+        // A freeze reply is taken before the user submits, so it can never carry this ask's
+        // return tail; the request fills that from the session once the tail settles. Do not map
+        // the payload's top-level tail: a reply from the older assembler put the previous post
+        // tail there, and relabelling it as the return tail would invent a look the user never
+        // took (#406 F1). Only the recorder's own post tail crosses back.
         return_tail: None,
         post_tail: payload.recorder.tail.clone(),
         capture_issues: sensors.capture_issues.clone(),
@@ -516,9 +522,9 @@ mod tests {
 
     use common::Cancel;
     use contracts::{
-        AttentionEvent, AttentionEventKind, Capabilities, GetCapabilitiesRequest, ImageConsent,
-        ImageReason, ImageRegion, LeaseId, MediaId, MediaKind, MediaLocation, MediaRef,
-        ObservationId, ObserveRequest, ObserveResponse,
+        AttentionEvent, AttentionEventKind, AttentionTail, Capabilities, GetCapabilitiesRequest,
+        ImageConsent, ImageReason, ImageRegion, LeaseId, MediaId, MediaKind, MediaLocation,
+        MediaRef, ObservationId, ObserveRequest, ObserveResponse, RecorderPart, TailKind,
     };
     use driver::{
         CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
@@ -926,6 +932,85 @@ mod tests {
             });
         }
         payload
+    }
+
+    /// #406: only the recorder's post tail crosses back. A freeze reply predates submission, so
+    /// a top-level tail in it must not become this ask's return tail — including a reply from the
+    /// older assembler that copied the post tail into both fields (F1).
+    #[test]
+    fn a_freeze_reply_cannot_invent_a_return_tail() {
+        let post = AttentionTail {
+            kind: TailKind::Post,
+            left_at: at(4),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let returned = AttentionTail {
+            kind: TailKind::Return,
+            left_at: at(8),
+            ..post.clone()
+        };
+        let payload = ContextPayload {
+            recorder: RecorderPart {
+                tail: Some(post.clone()),
+                ..RecorderPart::default()
+            },
+            tail: Some(returned.clone()),
+            ..ContextPayload::default()
+        };
+
+        let (packet, clip) = look_from_payload(&payload, None);
+        assert_eq!(packet.post_tail, Some(post));
+        assert!(
+            packet.return_tail.is_none(),
+            "a freeze reply cannot carry the return tail, even if an old payload put one there"
+        );
+        assert!(
+            clip.tail.is_none(),
+            "the clip's tail is a hunt input, never rebuilt from the payload"
+        );
+    }
+
+    /// #406 F4: since the top-level tail is never rebuilt from a freeze reply, it must not make
+    /// an otherwise empty reply look like a real look either.
+    #[test]
+    fn a_reply_whose_only_tail_is_the_ignored_top_level_one_is_empty() {
+        let tail = AttentionTail {
+            kind: TailKind::Return,
+            left_at: at(8),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let only_top = ContextPayload {
+            tail: Some(tail.clone()),
+            ..ContextPayload::default()
+        };
+        assert!(looks_empty(&only_top));
+
+        // The recorder's post tail is content: it is rebuilt into the packet.
+        let only_recorder = ContextPayload {
+            recorder: RecorderPart {
+                tail: Some(tail.clone()),
+                ..RecorderPart::default()
+            },
+            ..ContextPayload::default()
+        };
+        assert!(!looks_empty(&only_recorder));
+
+        let refused = classify(FreezeResponse {
+            request_id: "r".into(),
+            payload: only_top,
+            screen: None,
+            issues: vec![Issue::new(IssueKind::PermissionDenied, "paused")],
+        });
+        assert!(
+            matches!(refused, Look::Refused(_)),
+            "a tail a freeze reply cannot carry must not bypass the refusal"
+        );
     }
 
     #[test]

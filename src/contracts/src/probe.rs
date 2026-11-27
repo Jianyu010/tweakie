@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::{Budget, ContextBundle, Issue, MediaId};
 
 /// The wire schema version; bump on any breaking field change.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2 removed `ProbeMessage::Presence`, which was defined but never produced or consumed
+/// (#408). A peer that still sends it now fails to parse, so the version moves with it; the
+/// migration is the removal itself, since no build ever emitted the message.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Correlates every request/response pair on the link.
 pub type RequestId = String;
@@ -37,30 +41,12 @@ pub enum ProbeMessage {
     Heartbeat(Heartbeat),
     FetchMedia(FetchMediaRequest),
     MediaChunk(MediaChunk),
-    /// A recorder state change, sent only when something happens (spec §6). Boxed to keep the
-    /// envelope small.
-    Presence(Box<PresenceSample>),
     /// Freeze the sensors for one look. Carries the per-launch bearer and the policy the Probe
     /// must apply before reading any pixel or body text.
     Freeze(FreezeRequest),
     /// The frozen look; metadata only (an [`ImagePart`] holds a `MediaRef`), bytes via
     /// `FetchMedia`.
     Frozen(Box<FreezeResponse>),
-}
-
-/// The focus and pause state at a recorder event (spec §6). About 200 bytes; never sent on a
-/// timer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PresenceSample {
-    pub at: SystemTime,
-    /// Stable app id (bundle id / executable path); `None` for an excluded or unknown app.
-    pub app_id: Option<String>,
-    pub app_name: Option<String>,
-    pub window_title: Option<String>,
-    /// Milliseconds since the last keyboard or mouse input.
-    pub idle_ms: u64,
-    /// Secure Input, lock or the user's pause.
-    pub paused: bool,
 }
 
 /// The wire form of the driver's default-deny capture policy (ADR-0003 #177, ADR-0010): only
@@ -438,14 +424,6 @@ mod tests {
                 sent_at: SystemTime::UNIX_EPOCH,
                 lease_secs: 5,
             }),
-            ProbeMessage::Presence(Box::new(PresenceSample {
-                at: SystemTime::UNIX_EPOCH,
-                app_id: Some("msedge".into()),
-                app_name: Some("Edge".into()),
-                window_title: Some("Example".into()),
-                idle_ms: 1_500,
-                paused: false,
-            })),
             ProbeMessage::Freeze(FreezeRequest {
                 request_id: "r".into(),
                 token: "secret".into(),
@@ -470,6 +448,21 @@ mod tests {
             let json = serde_json::to_string(&message).unwrap();
             let back: ProbeMessage = serde_json::from_str(&json).unwrap();
             assert_eq!(message, back);
+        }
+    }
+
+    /// #408: `Presence` was defined but never produced, so it was removed with the version bump.
+    /// A peer still sending the old tag must be rejected rather than silently ignored.
+    #[test]
+    fn the_removed_presence_message_is_no_longer_on_the_wire() {
+        for json in [
+            r#"{"type":"presence"}"#,
+            r#"{"type":"presence","at":0,"idle_ms":0,"paused":false}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ProbeMessage>(json).is_err(),
+                "{json} must not parse"
+            );
         }
     }
 

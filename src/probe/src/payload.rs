@@ -36,7 +36,16 @@ pub fn assemble_payload(
     reader: Option<ReaderPart>,
     image: Option<ImagePart>,
 ) -> ContextPayload {
-    let tail = packet.post_tail.clone();
+    // The two tails have distinct owners (#406): the recorder carries the previous turn's post
+    // tail, while the top-level field is this ask's return tail. A return tail cannot exist
+    // before the user submits — the payload is assembled before the panel even shows — so the
+    // session fills it once the tail settles (`Session::attach_tail`). The payload is
+    // metadata-only (spec §2, §6), so the post tail keeps its events and drops its frames; the
+    // packet's own copy stays untouched for the request's image policy.
+    let mut post_tail = packet.post_tail.clone();
+    if let Some(tail) = post_tail.as_mut() {
+        tail.frames.clear();
+    }
     ContextPayload {
         sensors: SensorsPart {
             captured_at: packet.captured_at,
@@ -53,11 +62,11 @@ pub fn assemble_payload(
         recorder: RecorderPart {
             events: clip.events.clone(),
             spans: clip.spans.clone(),
-            tail: tail.clone(),
+            tail: post_tail,
         },
         reader,
         image,
-        tail,
+        tail: None,
     }
 }
 
@@ -270,8 +279,8 @@ mod tests {
 
     use contracts::{
         AttentionEvent, AttentionEventKind, AttentionTail, Budget, CaptureMethod, Confidence,
-        EvidenceHandle, MediaLocation, MediaRef, Provenance, Redaction, RedactionStatus, TailKind,
-        TargetKey, TextSpan, Tier, Trust, TtlPolicy,
+        EvidenceHandle, Frame, FrameTier, MediaLocation, MediaRef, Provenance, Redaction,
+        RedactionStatus, TailKind, TargetKey, TextSpan, Tier, Trust, TtlPolicy,
     };
     use protocols::api::{Freshness as ProtocolFreshness, ReaderKind, ReaderLocator, ReaderReport};
 
@@ -301,7 +310,15 @@ mod tests {
                 kind: TailKind::Post,
                 left_at: at(9),
                 returned_to: None,
-                frames: Vec::new(),
+                frames: vec![Frame {
+                    at: at(9),
+                    display: 0,
+                    tier: FrameTier::Tail,
+                    jpeg: vec![4, 5, 6],
+                    width: 1280,
+                    height: 800,
+                    cursor_crop: None,
+                }],
                 events: Vec::new(),
                 issues: Vec::new(),
             }),
@@ -370,8 +387,19 @@ mod tests {
             payload.recorder.spans, clip.spans,
             "the clip's text-ring bodies reach the payload"
         );
-        assert!(payload.recorder.tail.is_some());
-        assert!(payload.tail.is_some(), "the previous turn's post tail");
+        let post_tail = payload
+            .recorder
+            .tail
+            .as_ref()
+            .expect("the recorder carries the previous turn's post tail");
+        assert!(
+            post_tail.frames.is_empty(),
+            "the payload is metadata-only: the post tail keeps events, not pixels"
+        );
+        assert!(
+            payload.tail.is_none(),
+            "this ask's return tail does not exist before the user submits (#406)"
+        );
         assert!(payload.reader.is_none());
         assert!(payload.image.is_none());
     }

@@ -583,7 +583,6 @@ impl<S: ProbeService> ProbeDaemon<S> {
                 | ProbeMessage::Observation(_)
                 | ProbeMessage::Cancelled(_)
                 | ProbeMessage::MediaChunk(_)
-                | ProbeMessage::Presence(_)
                 | ProbeMessage::Frozen(_) => {}
             }
         }

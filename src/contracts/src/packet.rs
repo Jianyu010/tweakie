@@ -234,12 +234,15 @@ impl ContextPacket {
 
     /// The panel's status facts, built from the payload the model will see (spec §3.1).
     ///
-    /// The payload cannot supply three display-only facts the frame track and the tail still own
-    /// until S4/S5: how many earlier screens were captured, whether an after-asking tail exists,
-    /// and whether the previous turn left a post tail (it is attached to the session after the
-    /// payload was assembled, so the payload's `tail` is always the look-time one). Those stay on
-    /// the packet, which is what the panel's existing fields show; every other value is read from
-    /// `payload` so the status line and the request cannot disagree.
+    /// The two tails come from the payload, where #406 gives each one owner:
+    /// [`ContextPayload::tail`] is this ask's return tail and
+    /// [`RecorderPart::tail`](crate::RecorderPart::tail) is the previous turn's post tail. A
+    /// second copy on the packet would let the status line and the payload disagree.
+    ///
+    /// Two display-only facts stay on the packet: how many earlier screens the frame track
+    /// captured (the payload carries no count), and the screenshot the request still attaches in
+    /// S3-5a (a media-store refusal can leave the payload without an image while the request
+    /// keeps sending it). Every other value is read from `payload`.
     pub fn from_payload(payload: &ContextPayload, packet: &ContextPacket) -> ContextSummary {
         ContextSummary {
             app: payload.sensors.app_name.as_deref().and_then(one_line_field),
@@ -272,8 +275,8 @@ impl ContextPacket {
             screenshot: packet.screenshot_jpeg.is_some(),
             recent_activity: !payload.recorder.events.is_empty(),
             earlier_screens: packet.earlier_frames.len(),
-            after_asking: packet.return_tail.is_some(),
-            previous_tail: packet.post_tail.is_some(),
+            after_asking: payload.tail.is_some(),
+            previous_tail: payload.recorder.tail.is_some(),
             issues: payload
                 .sensors
                 .capture_issues
@@ -652,24 +655,34 @@ mod tests {
     }
 
     #[test]
-    fn the_payload_summary_keeps_the_packets_tail_and_screenshot_facts() {
-        // The payload is assembled at look time, before the previous turn's post tail is attached
-        // to the session, and a media-store refusal can leave it without an image while the
-        // request still sends the packet's screenshot. Both facts stay on the packet.
+    fn the_payload_summary_reads_both_owning_tails_from_the_payload() {
+        // #406: each tail has one owner in the payload. The summary must report those copies,
+        // not a second copy on the packet, or the panel and the payload can disagree (F7).
+        // The screenshot stays on the packet: a media-store refusal can leave the payload
+        // without an image while the request still sends the packet's.
+        let tail = |kind| AttentionTail {
+            kind,
+            left_at: SystemTime::now(),
+            returned_to: None,
+            frames: Vec::new(),
+            events: Vec::new(),
+            issues: Vec::new(),
+        };
+        let payload = ContextPayload {
+            recorder: RecorderPart {
+                tail: Some(tail(crate::TailKind::Post)),
+                ..RecorderPart::default()
+            },
+            tail: Some(tail(crate::TailKind::Return)),
+            ..ContextPayload::default()
+        };
         let packet = ContextPacket {
             screenshot_jpeg: Some(vec![1]),
-            post_tail: Some(AttentionTail {
-                kind: crate::TailKind::Post,
-                left_at: SystemTime::now(),
-                returned_to: None,
-                frames: Vec::new(),
-                events: Vec::new(),
-                issues: Vec::new(),
-            }),
             ..Default::default()
         };
-        let summary = ContextPacket::from_payload(&ContextPayload::default(), &packet);
+        let summary = ContextPacket::from_payload(&payload, &packet);
         assert!(summary.screenshot);
+        assert!(summary.after_asking);
         assert!(summary.previous_tail);
         assert!(summary.reader.is_none());
         assert_eq!(summary.recorder, RecorderSummary::default());

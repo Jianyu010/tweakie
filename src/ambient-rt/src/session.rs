@@ -117,6 +117,13 @@ pub struct TurnView {
     pub answer: String,
 }
 
+/// A payload copy of a tail. The payload is metadata-only, so its copy never carries frames
+/// (#385, #406).
+fn events_only(mut tail: AttentionTail) -> AttentionTail {
+    tail.frames.clear();
+    tail
+}
+
 impl Session {
     /// A session backed by `ledger`. The app passes a persisted ledger; tests use
     /// [`Ledger::memory`] through [`Default`].
@@ -182,6 +189,10 @@ impl Session {
 
     /// Opens a new conversation about `context`, keeping the clip the hunt's Attention step reads.
     pub fn reset_with_clip(&mut self, context: ContextPacket, clip: AttentionClip) {
+        // Abandon a running turn before installing the new look: `cancel` drops the old look's
+        // tails, and running it after the assignments would clear the new look's post tail
+        // instead (#406 F8).
+        self.cancel();
         self.context = context;
         self.clip = Arc::new(clip);
         self.payload = None;
@@ -197,6 +208,9 @@ impl Session {
         clip: AttentionClip,
         payload: ContextPayload,
     ) {
+        // See [`Self::reset_with_clip`]: cancel before the new look replaces the state the old
+        // turn's cleanup would otherwise touch (#406 F8).
+        self.cancel();
         self.context = context;
         self.clip = Arc::new(clip);
         self.look_image = payload.image.clone();
@@ -205,7 +219,14 @@ impl Session {
     }
 
     /// Replaces the payload, e.g. after a capture was retaken before the panel appeared.
-    pub fn set_payload(&mut self, payload: ContextPayload) {
+    ///
+    /// The session's context owns the tail lifetimes; a replacement payload comes from a fresh
+    /// assembly, where the return tail is still empty and the post tail may describe another
+    /// capture. Rebuild both from the context so the summary read from the payload cannot hide
+    /// a tail the request carries, or invent one it does not (#406 F9).
+    pub fn set_payload(&mut self, mut payload: ContextPayload) {
+        payload.tail = self.context.return_tail.clone().map(events_only);
+        payload.recorder.tail = self.context.post_tail.clone().map(events_only);
         self.look_image = payload.image.clone();
         self.payload = Some(payload);
     }
@@ -323,9 +344,23 @@ impl Session {
                 // Mirrored on the packet so the chip can name it; the request takes the bundle's
                 // own `return_tail` field instead of an item.
                 self.context.return_tail = Some(tail.clone());
+                // The payload's top-level tail is this ask's return tail, not the previous
+                // turn's post tail (#406). It settles after the payload was assembled, so this
+                // is where it gets filled. Event-only: a return tail never sends its frames
+                // (#385).
+                if let Some(payload) = self.payload.as_mut() {
+                    payload.tail = Some(events_only(tail.clone()));
+                }
                 self.return_tail = Some(tail);
             }
-            TailKind::Post => self.context.post_tail = Some(tail),
+            TailKind::Post => {
+                // The payload's recorder tail is this ask's previous post tail too, so mirror
+                // it there; the payload is metadata-only, so its copy drops the frames (#406).
+                if let Some(payload) = self.payload.as_mut() {
+                    payload.recorder.tail = Some(events_only(tail.clone()));
+                }
+                self.context.post_tail = Some(tail);
+            }
         }
         true
     }
@@ -335,6 +370,7 @@ impl Session {
         self.run += 1;
         if self.busy {
             self.clear_pending();
+            self.clear_look_post_tail();
         }
     }
 
@@ -348,13 +384,33 @@ impl Session {
         self.clear_tails();
     }
 
-    /// Tails belong to one turn: a return tail to the ask that captured it, a post tail to the
-    /// turn that consumes it. Neither carries into a later request, and neither stays in memory
-    /// once the turn ends, failed or not.
+    /// Drops the return tails once the turn ends, failed or not: a return tail belongs to the ask
+    /// that captured it and must not carry into a later request.
+    ///
+    /// The post tail is not cleared here. It is the look's copy of the previous turn's post
+    /// tail: it is already there when the turn starts, and the packet and the payload keep it for
+    /// the same lifetime so the chip cannot name a tail the payload does not carry (or the
+    /// reverse) — [`Self::clear_look_post_tail`] drops both when a turn ends (#406 F7). Clearing
+    /// it here would also discard it at `begin` and on `reset_with_payload`, before the ask could
+    /// use it (F6).
     fn clear_tails(&mut self) {
         self.return_tail = None;
         self.context.return_tail = None;
+        // The payload's return tail is this turn's; it must not outlive it.
+        if let Some(payload) = self.payload.as_mut() {
+            payload.tail = None;
+        }
+    }
+
+    /// Drops the look's previous post tail from the packet and the payload together once the
+    /// turn that could use it has ended. They are cleared as a pair: the panel's chip and summary
+    /// read the packet, the request and the payload carry the same tail, so one surviving the
+    /// other would make the status line disagree with what the model was given (#406 F7).
+    fn clear_look_post_tail(&mut self) {
         self.context.post_tail = None;
+        if let Some(payload) = self.payload.as_mut() {
+            payload.recorder.tail = None;
+        }
     }
 
     /// Starts answering `question` and returns the run id, or `None` when the question is empty
@@ -484,6 +540,7 @@ impl Session {
         // next request's diff can count on the model having it (#4, slice F).
         self.baseline = Some(DiffBaseline::of(&self.context));
         self.clear_pending();
+        self.clear_look_post_tail();
         Some(self.conversation.clone())
     }
 
@@ -498,6 +555,7 @@ impl Session {
         // A failed turn is over too: drop the tails and their frames so a later cancel/close
         // does not have to, and the chip stops advertising them.
         self.clear_tails();
+        self.clear_look_post_tail();
         true
     }
 
@@ -720,6 +778,178 @@ mod tests {
         s.apply(run, model_call::api::AgentOutput::Text("ok".into()));
         s.finish(run).unwrap();
         assert!(s.context.return_tail.is_none() && s.context.post_tail.is_none());
+    }
+
+    /// #406: the payload's top-level tail is this ask's return tail; its recorder tail stays the
+    /// previous turn's post tail. Attaching one must not overwrite the other, and a return tail
+    /// reaches the payload without its frames (#385).
+    #[test]
+    fn the_payload_tail_is_the_return_tail_not_the_post_tail() {
+        // The look-time copy, as the assembler leaves it: the post tail without frames.
+        let look_post = tail(TailKind::Post);
+        let mut post = look_post.clone();
+        post.frames.push(Frame {
+            at: SystemTime::now(),
+            display: 0,
+            tier: FrameTier::Tail,
+            jpeg: vec![7, 8, 9],
+            width: 1280,
+            height: 800,
+            cursor_crop: None,
+        });
+        let mut s = session();
+        // The assembler copies the packet's post tail into the recorder part; keep the packet's
+        // copy too, as the session receives it.
+        let mut context = s.context().clone();
+        context.post_tail = Some(look_post.clone());
+        s.reset_with_payload(
+            context,
+            AttentionClip::default(),
+            ContextPayload {
+                recorder: RecorderPart {
+                    tail: Some(look_post.clone()),
+                    ..RecorderPart::default()
+                },
+                ..ContextPayload::default()
+            },
+        );
+        assert!(s.payload_mut().unwrap().tail.is_none(), "nothing yet");
+
+        // Starting a turn keeps the look's post tail: it is what this ask carries from the
+        // previous turn, not a tail of the turn that is starting (#406 F6). Its packet copy
+        // survives too, so the status line and the payload report the same tail (F7).
+        let run = s.begin("What?").unwrap();
+        assert_eq!(
+            s.context().post_tail,
+            Some(look_post.clone()),
+            "the packet keeps the look's post tail with the payload's"
+        );
+        let shown = s.snapshot(vec![]);
+        assert!(
+            shown.context.previous_tail,
+            "the panel reports the post tail the payload carries"
+        );
+        assert!(shown.chip.contains("previous tail"));
+        let payload = s.payload_mut().unwrap();
+        assert!(
+            payload.tail.is_none(),
+            "the return tail has not settled yet"
+        );
+        assert_eq!(
+            payload.recorder.tail,
+            Some(look_post),
+            "the look's post tail reaches the ask"
+        );
+
+        let mut returned = tail(TailKind::Return);
+        returned.frames.push(Frame {
+            at: SystemTime::now(),
+            display: 0,
+            tier: FrameTier::Tail,
+            jpeg: vec![1, 2, 3],
+            width: 1280,
+            height: 800,
+            cursor_crop: None,
+        });
+        assert!(s.attach_tail(run, returned.clone()));
+
+        // The return tail fills its own field, without pixels.
+        let payload = s.payload_mut().unwrap();
+        let mirrored = payload.tail.as_ref().expect("the return tail");
+        assert_eq!(mirrored.kind, TailKind::Return);
+        assert!(
+            mirrored.frames.is_empty(),
+            "a return tail reaches the payload without pixels"
+        );
+
+        // The post tail of this ask fills the recorder's field, also without pixels, and does
+        // not replace the return tail.
+        assert!(s.attach_tail(run, post.clone()));
+        let payload = s.payload_mut().unwrap();
+        assert_eq!(
+            payload.tail.as_ref().map(|t| t.kind),
+            Some(TailKind::Return)
+        );
+        let recorder_tail = payload.recorder.tail.as_ref().expect("the post tail");
+        assert_eq!(recorder_tail.kind, TailKind::Post);
+        assert!(
+            recorder_tail.frames.is_empty(),
+            "the payload is metadata-only, so its post tail keeps events, not pixels"
+        );
+
+        s.finish(run).unwrap();
+        assert!(
+            s.context().post_tail.is_none(),
+            "the packet's look post tail ends with the turn"
+        );
+        let payload = s.payload_mut().unwrap();
+        assert!(payload.tail.is_none(), "tails do not outlive their turn");
+        assert!(
+            payload.recorder.tail.is_none(),
+            "the payload's post tail is cleared with the packet's, or they disagree"
+        );
+    }
+
+    /// #406 F8: a new look can arrive while an answer is still streaming. The old turn must be
+    /// abandoned before the new state is installed, or its cleanup clears the new look's tail.
+    #[test]
+    fn a_new_look_during_an_answer_keeps_its_post_tail() {
+        let mut s = session();
+        let run = s.begin("Still answering?").unwrap();
+        assert!(s.attach_tail(run, tail(TailKind::Return)));
+
+        let post = tail(TailKind::Post);
+        let mut context = s.context().clone();
+        context.post_tail = Some(post.clone());
+        s.reset_with_payload(
+            context,
+            AttentionClip::default(),
+            ContextPayload {
+                recorder: RecorderPart {
+                    tail: Some(post.clone()),
+                    ..RecorderPart::default()
+                },
+                ..ContextPayload::default()
+            },
+        );
+
+        assert!(!s.is_busy(), "the new look abandons the old turn");
+        assert_eq!(s.context().post_tail, Some(post.clone()));
+        let payload = s.payload_mut().unwrap();
+        assert_eq!(
+            payload.recorder.tail,
+            Some(post),
+            "the old turn's cleanup ran before the new look was installed"
+        );
+        assert!(
+            payload.tail.is_none(),
+            "the old turn's return tail does not carry into the new look"
+        );
+    }
+
+    /// #406 F9: a whole-payload replacement must not drop tails the turn already settled; the
+    /// session's context owns their lifetime and the replacement is brought in line with it.
+    #[test]
+    fn replacing_the_payload_keeps_the_settled_tails() {
+        let mut s = session();
+        let run = s.begin("What?").unwrap();
+        assert!(s.attach_tail(run, tail(TailKind::Return)));
+        assert!(s.attach_tail(run, tail(TailKind::Post)));
+
+        s.set_payload(ContextPayload::default());
+        let payload = s.payload_mut().unwrap();
+        assert_eq!(
+            payload.tail.as_ref().map(|t| t.kind),
+            Some(TailKind::Return)
+        );
+        assert_eq!(
+            payload.recorder.tail.as_ref().map(|t| t.kind),
+            Some(TailKind::Post)
+        );
+
+        let shown = s.snapshot(vec![]);
+        assert!(shown.context.after_asking && shown.context.previous_tail);
+        assert!(shown.chip.contains("after asking") && shown.chip.contains("previous tail"));
     }
 
     #[test]

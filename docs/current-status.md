@@ -32,6 +32,12 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
   cost share the basis. The one-image ask policy, privacy gates and payload shape are unchanged;
   cropping is still not produced, so a full display is priced higher than the old fixed fallback
   (the spec records the split in §2.5).
+- **Payload tails have distinct owners; the dead `Presence` message is gone (#406, #408)**:
+  `ContextPayload.tail` is this ask's return tail (events only, filled when the tail settles,
+  frames never attached), while `RecorderPart.tail` stays the previous turn's post tail; the
+  assembler no longer copies one into the other, and contract/assembler/probe/session tests keep
+  the ownership distinct. `ProbeMessage::Presence` — defined but never produced or consumed —
+  is removed with `PROTOCOL_VERSION` at 2 and the removal as its migration.
 - **One capture order, owned by the Probe (#305)**: `probe::api::capture_scene` runs the
   caller's `Recorder::snapshot`, then `protocols::capture_context`, then `attach_attention`,
   and returns the packet and the clip (`capture_scene_traced` reports each step for crash
