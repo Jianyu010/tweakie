@@ -55,7 +55,9 @@ pub use probe::{
     PresenceSample, PrivacyPolicy, ProbeMessage, ProbeSessionId, ProbeTrigger, RequestId,
     ScreenMeta, SubscribeRequest,
 };
-pub use router::{ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId};
+pub use router::{
+    ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,
+};
 pub use tool::{SideEffect, ToolManifest};
 pub use trace::TraceEvent;
 pub use usage::{UsageBucket, UsageMode, UsageOutcome, UsageRecord, UsageTrigger};

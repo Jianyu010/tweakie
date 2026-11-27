@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use common::Cancel;
 use contracts::{
-    Budget, ContextBundle, EvidenceContent, Issue, IssueKind, ModelRouteKind, ObservationEvent,
-    ThemeSessionId,
+    Budget, ContextBundle, EvidenceContent, Issue, IssueKind, ModelCallOrigin, ModelMode,
+    ModelRouteKind, ObservationEvent, ThemeSessionId,
 };
 use media_manager::api::ConversationTurn;
 use model_call::api::AskRequest;
@@ -75,6 +75,9 @@ pub enum ModelTask {
         question: String,
         bundle: ContextBundle,
         history: Vec<ConversationTurn>,
+        /// The execution shape the caller asks for. Static by design: the router never infers
+        /// it and never decides it from the content (ADR-0011).
+        mode: ModelMode,
     },
 }
 
@@ -82,6 +85,11 @@ pub enum ModelTask {
 #[derive(Debug, Clone)]
 pub struct LanePlan {
     pub kind: ModelRouteKind,
+    /// Who initiated the call; with the requested/effective modes, the decision is observable
+    /// without re-running it (ADR-0011).
+    pub origin: ModelCallOrigin,
+    pub requested_mode: ModelMode,
+    pub effective_mode: ModelMode,
     /// The one-shot prompt; empty on the agent lane.
     pub prompt: String,
     /// JPEGs for the one-shot call, taken from the event's image evidence.
@@ -127,9 +135,58 @@ pub struct ModelRouter {
     engine: ContextEngine,
 }
 
+/// The outcome of the origin + mode decision: the lane, the mode that will actually run, and
+/// the notes for any degradation. Pure data; the caller reports the notes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeResolution {
+    pub origin: ModelCallOrigin,
+    pub requested: ModelMode,
+    pub effective: ModelMode,
+    pub lane: ModelRouteKind,
+    pub issues: Vec<Issue>,
+}
+
 impl ModelRouter {
     pub fn new(rules: RuleSet, engine: ContextEngine) -> Self {
         Self { rules, engine }
+    }
+
+    /// The single place that states the lane for every origin/mode pair (ADR-0011). Pure: no
+    /// `self`, no I/O, no rules or provider dependency, so a caller can resolve before building
+    /// a request. It degrades, never upgrades: an unsupported mode keeps a supported lane and
+    /// carries an `Unsupported` note.
+    pub fn resolve_mode(origin: ModelCallOrigin, requested: ModelMode) -> ModeResolution {
+        let (lane, effective, issue) = match (origin, requested) {
+            (ModelCallOrigin::Explicit, ModelMode::SingleTurn) => {
+                (ModelRouteKind::AgentSession, ModelMode::SingleTurn, None)
+            }
+            (ModelCallOrigin::Explicit, ModelMode::AgentLoop) => (
+                ModelRouteKind::AgentSession,
+                ModelMode::SingleTurn,
+                Some(Issue::new(
+                    IssueKind::Unsupported,
+                    "the agent loop is not built; answering single-turn",
+                )),
+            ),
+            (ModelCallOrigin::Proactive, ModelMode::SingleTurn) => {
+                (ModelRouteKind::OneShotModel, ModelMode::SingleTurn, None)
+            }
+            (ModelCallOrigin::Proactive, ModelMode::AgentLoop) => (
+                ModelRouteKind::OneShotModel,
+                ModelMode::SingleTurn,
+                Some(Issue::new(
+                    IssueKind::Unsupported,
+                    "proactive calls are single-turn only",
+                )),
+            ),
+        };
+        ModeResolution {
+            origin,
+            requested,
+            effective,
+            lane,
+            issues: issue.into_iter().collect(),
+        }
     }
 
     /// Which lane a task takes and what it may spend. Ambient observations are one-shot
@@ -143,7 +200,8 @@ impl ModelRouter {
                 question,
                 bundle,
                 history,
-            } => self.plan_explicit(question, bundle, history, theme, spent),
+                mode,
+            } => self.plan_explicit(question, bundle, history, *mode, theme, spent),
         }
     }
 
@@ -230,7 +288,10 @@ impl ModelRouter {
     /// narrowed analysis budget riding a worker task. The prompt and images are assembled to
     /// *this* budget, so the fit and the spend ceiling cannot diverge (F11).
     pub fn plan_ambient_with_budget(&self, event: &ObservationEvent, budget: Budget) -> LanePlan {
-        let mut issues = Vec::new();
+        // The proactive side is single-turn by contract (ADR-0011); it cannot adopt the agent
+        // loop or the dialogue lane.
+        let resolution = Self::resolve_mode(ModelCallOrigin::Proactive, ModelMode::SingleTurn);
+        let mut issues = resolution.issues.clone();
         let mut prompt = format!(
             "Tweakie ambient observation ({:?}). Judge quietly whether this deserves the \
              user's attention; answer with a short JSON object.\n\n",
@@ -255,7 +316,10 @@ impl ModelRouter {
             }
         }
         LanePlan {
-            kind: ModelRouteKind::OneShotModel,
+            kind: resolution.lane,
+            origin: resolution.origin,
+            requested_mode: resolution.requested,
+            effective_mode: resolution.effective,
             prompt,
             images,
             request: None,
@@ -269,12 +333,17 @@ impl ModelRouter {
         question: &str,
         bundle: &ContextBundle,
         history: &[ConversationTurn],
+        mode: ModelMode,
         theme: Option<&ThemeSessionId>,
         spent: u64,
     ) -> LanePlan {
-        let (tokens, issues) = self.fit_session(theme, spent);
+        let resolution = Self::resolve_mode(ModelCallOrigin::Explicit, mode);
+        let (tokens, budget_issues) = self.fit_session(theme, spent);
         LanePlan {
-            kind: ModelRouteKind::AgentSession,
+            kind: resolution.lane,
+            origin: resolution.origin,
+            requested_mode: resolution.requested,
+            effective_mode: resolution.effective,
             prompt: String::new(),
             images: Vec::new(),
             request: Some(AskRequest {
@@ -290,7 +359,7 @@ impl ModelRouter {
                 cost_micro_usd: None,
                 actions: None,
             },
-            issues,
+            issues: [resolution.issues, budget_issues].concat(),
         }
     }
 
@@ -473,6 +542,9 @@ mod tests {
         );
 
         assert_eq!(plan.kind, ModelRouteKind::OneShotModel);
+        assert_eq!(plan.origin, ModelCallOrigin::Proactive);
+        assert_eq!(plan.requested_mode, ModelMode::SingleTurn);
+        assert_eq!(plan.effective_mode, ModelMode::SingleTurn);
         assert!(plan.request.is_none());
         assert_eq!(plan.budget.tokens, Some(2048));
         assert_eq!(
@@ -546,10 +618,15 @@ mod tests {
                 return_tail: None,
             },
             history: history.clone(),
+            mode: ModelMode::SingleTurn,
         };
         let plan = router.plan(&task, Some(&theme), 0);
 
         assert_eq!(plan.kind, ModelRouteKind::AgentSession);
+        assert_eq!(plan.origin, ModelCallOrigin::Explicit);
+        assert_eq!(plan.requested_mode, ModelMode::SingleTurn);
+        assert_eq!(plan.effective_mode, ModelMode::SingleTurn);
+        assert!(plan.issues.is_empty());
         assert!(plan.prompt.is_empty() && plan.images.is_empty());
         let request = plan
             .request
@@ -633,6 +710,7 @@ mod tests {
             question: "q".into(),
             bundle: ContextBundle::default(),
             history: Vec::new(),
+            mode: ModelMode::SingleTurn,
         };
         let plan = router.plan(&task, Some(&theme), 60_000);
         assert_eq!(
@@ -674,5 +752,61 @@ mod tests {
         assert_eq!(run.issues.len(), 1);
         assert_eq!(run.issues[0].kind, IssueKind::Failed);
         assert_eq!(run.tokens_spent, 0);
+    }
+
+    #[test]
+    fn resolve_mode_states_the_four_rows() {
+        let single = ModelRouter::resolve_mode(ModelCallOrigin::Explicit, ModelMode::SingleTurn);
+        assert_eq!(single.origin, ModelCallOrigin::Explicit);
+        assert_eq!(single.lane, ModelRouteKind::AgentSession);
+        assert_eq!(single.requested, ModelMode::SingleTurn);
+        assert_eq!(single.effective, ModelMode::SingleTurn);
+        assert!(single.issues.is_empty());
+
+        // The agent loop is reserved: the request keeps the agent lane, degrades to one turn,
+        // and says so.
+        let looped = ModelRouter::resolve_mode(ModelCallOrigin::Explicit, ModelMode::AgentLoop);
+        assert_eq!(looped.lane, ModelRouteKind::AgentSession);
+        assert_eq!(looped.requested, ModelMode::AgentLoop);
+        assert_eq!(looped.effective, ModelMode::SingleTurn);
+        assert_eq!(looped.issues.len(), 1);
+        assert_eq!(looped.issues[0].kind, IssueKind::Unsupported);
+        assert!(looped.issues[0].message.contains("agent loop"));
+
+        let proactive =
+            ModelRouter::resolve_mode(ModelCallOrigin::Proactive, ModelMode::SingleTurn);
+        assert_eq!(proactive.origin, ModelCallOrigin::Proactive);
+        assert_eq!(proactive.lane, ModelRouteKind::OneShotModel);
+        assert_eq!(proactive.effective, ModelMode::SingleTurn);
+        assert!(proactive.issues.is_empty());
+
+        // The cat path can never acquire the agent mode or the dialogue lane.
+        let refused = ModelRouter::resolve_mode(ModelCallOrigin::Proactive, ModelMode::AgentLoop);
+        assert_eq!(refused.lane, ModelRouteKind::OneShotModel);
+        assert_eq!(refused.requested, ModelMode::AgentLoop);
+        assert_eq!(refused.effective, ModelMode::SingleTurn);
+        assert_eq!(refused.issues.len(), 1);
+        assert_eq!(refused.issues[0].kind, IssueKind::Unsupported);
+        assert!(refused.issues[0].message.contains("single-turn"));
+    }
+
+    #[test]
+    fn an_agent_loop_plan_degrades_with_a_note_on_the_same_lane() {
+        let router = ModelRouter::new(rules(), engine());
+        let task = ModelTask::Explicit {
+            question: "q".into(),
+            bundle: ContextBundle::default(),
+            history: Vec::new(),
+            mode: ModelMode::AgentLoop,
+        };
+        let plan = router.plan(&task, None, 0);
+        assert_eq!(plan.kind, ModelRouteKind::AgentSession);
+        assert_eq!(plan.requested_mode, ModelMode::AgentLoop);
+        assert_eq!(plan.effective_mode, ModelMode::SingleTurn);
+        assert!(plan.issues.iter().any(|i| i.kind == IssueKind::Unsupported));
+        assert_eq!(
+            plan.budget.tokens,
+            Some(rules().budgets.session_token_budget)
+        );
     }
 }

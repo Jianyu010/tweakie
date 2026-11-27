@@ -22,7 +22,7 @@ use std::time::SystemTime;
 
 use common::Cancel;
 use contracts::{
-    Budget, ContextBundle, Issue, IssueKind, MediaRef, MetadataKind, MetadataRecord,
+    Budget, ContextBundle, Issue, IssueKind, MediaRef, MetadataKind, MetadataRecord, ModelMode,
     ObservationEvent, PresentationCommand, RouteDecision, ThemeSessionId,
 };
 use media_manager::api::{CapturePolicy, Conversation, ConversationTurn};
@@ -370,6 +370,7 @@ impl WorkflowManagement {
                 question: question.to_owned(),
                 bundle: scene.bundle.clone(),
                 history: history.clone(),
+                mode: ModelMode::SingleTurn,
             },
             theme,
             theme.map_or(0, |t| self.core.session_spent(t)),

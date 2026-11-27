@@ -53,6 +53,33 @@ pub enum ModelRouteKind {
     AgentSession,
 }
 
+/// Who initiates a model call. The origin decides the budget/policy side, the ledger bucket and
+/// the UI surface; it never decides the execution shape (ADR-0011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelCallOrigin {
+    /// The user asked a question from the Raised Chatbox (or called directly).
+    Explicit,
+    /// The cat initiated the call from an ambient observation.
+    Proactive,
+}
+
+/// How many model turns a call may take. A static caller input: the router validates and
+/// degrades it, and never infers or escalates it (ADR-0011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelMode {
+    /// One model call: today's streamed ask, or the ambient one-shot.
+    SingleTurn,
+    /// A bounded multi-round tool loop; not built yet.
+    AgentLoop,
+}
+
+impl ModelMode {
+    /// Both modes, for a caller that wants to offer or enumerate them.
+    pub const ALL: [Self; 2] = [Self::SingleTurn, Self::AgentLoop];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +108,48 @@ mod tests {
         assert_eq!(json, "\"one-shot-model\"");
         let json = serde_json::to_string(&ModelRouteKind::AgentSession).unwrap();
         assert_eq!(json, "\"agent-session\"");
+    }
+
+    #[test]
+    fn call_origins_and_modes_use_kebab_case_wire_names() {
+        assert_eq!(
+            serde_json::to_string(&ModelCallOrigin::Explicit).unwrap(),
+            "\"explicit\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ModelCallOrigin::Proactive).unwrap(),
+            "\"proactive\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ModelMode::SingleTurn).unwrap(),
+            "\"single-turn\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ModelMode::AgentLoop).unwrap(),
+            "\"agent-loop\""
+        );
+    }
+
+    #[test]
+    fn call_origins_and_modes_round_trip() {
+        for origin in [ModelCallOrigin::Explicit, ModelCallOrigin::Proactive] {
+            let back: ModelCallOrigin =
+                serde_json::from_str(&serde_json::to_string(&origin).unwrap()).unwrap();
+            assert_eq!(origin, back);
+        }
+        for mode in ModelMode::ALL {
+            let back: ModelMode =
+                serde_json::from_str(&serde_json::to_string(&mode).unwrap()).unwrap();
+            assert_eq!(mode, back);
+        }
+    }
+
+    #[test]
+    fn all_modes_are_enumerated_once() {
+        assert_eq!(
+            ModelMode::ALL,
+            [ModelMode::SingleTurn, ModelMode::AgentLoop]
+        );
     }
 
     #[test]

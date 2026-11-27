@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ambient_rt::api::{
-    Cancel, Consent, HuntInput, Lane, PanelState, UsageTotals, fallback, hour_start, hunt,
+    Cancel, Consent, HuntInput, Lane, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Session,
+    UsageTotals, fallback, hour_start, hunt,
 };
 use contracts::{
     ContextBundle, EvidenceContent, ImageConsent, Issue, IssueKind, UsageMode, UsageOutcome,
@@ -38,6 +39,47 @@ pub fn emit_panel(app: &AppHandle) {
 pub fn abort_task(state: &App) {
     if let Some(task) = lock(&state.task).take() {
         task.abort();
+    }
+}
+
+/// The execution shape this caller asks for. Static by design: the router never infers it
+/// (ADR-0011). The visible control is a follow-up; today the default preserves existing
+/// behavior.
+const ASK_MODE: ModelMode = ModelMode::SingleTurn;
+
+/// Appends a mode resolution's degradation notes to `run`'s notes slot, but only while `run`
+/// still owns the session and its notes. A newer ask or conversation can never receive — or
+/// resurrect — an abandoned run's notes, and an empty list is a no-op.
+fn push_run_notes(
+    slot: &std::sync::Mutex<Option<(u64, Vec<String>)>>,
+    session: &std::sync::Mutex<Session>,
+    run: u64,
+    issues: &[Issue],
+) {
+    if issues.is_empty() {
+        return;
+    }
+    // A newer submit, a new conversation or a resume clears the notes and takes the session;
+    // check ownership before touching the slot. Hold the guard across the write so the check
+    // and the write are one critical section; the order (session, then notes) matches
+    // `panel_snapshot` and the hunt's own notes write.
+    let session = lock(session);
+    if session.run_id() != run {
+        return;
+    }
+    let mut slot = lock(slot);
+    match slot.as_mut() {
+        Some((owner, lines)) if *owner == run => {
+            lines.extend(issues.iter().map(|issue| issue.message.clone()));
+        }
+        // Defensive: the slot may already belong to another run.
+        Some(_) => {}
+        None => {
+            *slot = Some((
+                run,
+                issues.iter().map(|issue| issue.message.clone()).collect(),
+            ));
+        }
     }
 }
 
@@ -390,6 +432,11 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
             emit_panel(&handle);
             return;
         }
+        // ADR-0011: the execution shape is the caller's static choice. The router validates it
+        // and reports a degradation where the answer's other notes go; with `ASK_MODE` this is
+        // a no-op today, and a future `AgentLoop` request cannot be silently downgraded.
+        let resolution = ModelRouter::resolve_mode(ModelCallOrigin::Explicit, ASK_MODE);
+        push_run_notes(&state.hunt_notes, &state.session, run, &resolution.issues);
         let mut stream = provider.ask(request);
         drop(send);
         emit_panel(&handle);
@@ -2580,6 +2627,45 @@ mod tests {
             id: id.into(),
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn run_notes_append_only_to_the_owning_run() {
+        let session = std::sync::Mutex::new(Session::default());
+        let run = lock(&session).begin("q").expect("a run starts");
+        let slot = std::sync::Mutex::new(Some((run, vec!["first".to_owned()])));
+        let degraded = Issue::new(IssueKind::Unsupported, "degraded");
+        push_run_notes(&slot, &session, run, std::slice::from_ref(&degraded));
+        assert_eq!(
+            lock(&slot).as_ref().expect("owned").1,
+            ["first".to_owned(), "degraded".to_owned()]
+        );
+
+        // Once a newer conversation takes the session, the old run can neither append nor
+        // create notes: an abandoned run's degradation must not resurface under the new one.
+        lock(&session).new_conversation();
+        let stale = Issue::new(IssueKind::Unsupported, "stale");
+        push_run_notes(&slot, &session, run, std::slice::from_ref(&stale));
+        assert_eq!(
+            lock(&slot).as_ref().expect("owned").1,
+            ["first".to_owned(), "degraded".to_owned()]
+        );
+        let empty = std::sync::Mutex::new(None);
+        push_run_notes(&empty, &session, run, std::slice::from_ref(&stale));
+        assert!(
+            lock(&empty).is_none(),
+            "an abandoned run cannot create notes"
+        );
+
+        // An owned run still fills an empty slot; empty issues never create one.
+        let next = lock(&session).begin("next").expect("a new run starts");
+        push_run_notes(&empty, &session, next, &[]);
+        assert!(lock(&empty).is_none());
+        push_run_notes(&empty, &session, next, std::slice::from_ref(&stale));
+        assert_eq!(
+            lock(&empty).as_ref().expect("owned"),
+            &(next, vec!["stale".to_owned()])
+        );
     }
 
     #[test]
