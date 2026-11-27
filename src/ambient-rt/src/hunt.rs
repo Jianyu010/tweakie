@@ -597,6 +597,52 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_at_the_ask_ceiling_still_fits_beside_its_tail_reserve() {
+        // The sensors capture scales its long edge to 1568 and the Recorder's frames to 1280
+        // (`ScreenshotRequest::default`, `RecorderConfig::default`), so the largest production
+        // prices are 2049 and 1366 tokens. One screen plus its tail reserve must stay inside
+        // Quick's 10k even with text beside them (#404 F1/F2).
+        let mut packet = packet();
+        packet.screenshot_width = 1_568;
+        packet.screenshot_height = 980;
+        let clip = AttentionClip {
+            frames: vec![Frame {
+                at: SystemTime::UNIX_EPOCH,
+                display: 1,
+                tier: FrameTier::Keyframe,
+                jpeg: vec![1],
+                width: 1_280,
+                height: 800,
+                cursor_crop: None,
+            }],
+            ..Default::default()
+        };
+        let out = run_with_clip(&packet, clip, true, true);
+        assert!(
+            out.trace
+                .iter()
+                .any(|event| event.message.contains("of 8634 tokens")),
+            "10k minus the 1366-token tail screen: {:?}",
+            out.trace.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert!(
+            out.bundle.evidence.iter().any(|item| matches!(
+                &item.content,
+                EvidenceContent::Image(image) if (image.width, image.height) == (1_568, 980)
+            )),
+            "the current screen survives the largest production capture: {:?}",
+            out.issues
+        );
+        assert!(
+            out.issues
+                .iter()
+                .all(|issue| !issue.message.contains("Current screen")),
+            "no budget note drops or truncates the current screen: {:?}",
+            out.issues
+        );
+    }
+
+    #[test]
     fn the_tail_reserve_is_priced_from_the_clips_own_screens() {
         let clip = AttentionClip {
             frames: vec![Frame {

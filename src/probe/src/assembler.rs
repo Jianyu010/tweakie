@@ -784,6 +784,20 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_capture_is_dropped_at_its_real_price() {
+        // A native 4K image really does cost 11,060 tokens, above Quick's 10k fit. The capture
+        // path scales first (1568 for the ask's screen, 1280 for frames), so this is media the
+        // pipeline does not produce today; if it arrives, the fit says so rather than
+        // under-pricing it.
+        let native = image_sized(Tier::Screenshot, "screenshot", "4k", b"jpeg", 3_840, 2_160);
+        let outcome = assemble_with(vec![native], budget(10_000), TargetModel::default());
+        assert!(handles(&outcome).is_empty());
+        assert_eq!(outcome.issues.len(), 1);
+        assert_eq!(outcome.issues[0].kind, IssueKind::OverBudget);
+        assert!(outcome.issues[0].message.contains("~11060 tokens"));
+    }
+
+    #[test]
     fn the_fixed_fallback_price_is_never_silent() {
         let outcome = assemble_with(
             vec![unsized_image(
