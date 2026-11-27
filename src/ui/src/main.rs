@@ -1631,12 +1631,17 @@ pub fn notify_companion_thinking(app: &AppHandle) {
     let _ = app.emit_to(AVATAR, "avatar-state", &view);
 }
 
+/// Submits one analysis to the companion and reports whether this submission's text is the
+/// bubble on screen afterwards. The proactive worker needs the answer: the arbiter can still
+/// swallow a bubble (a snoozed cat, a deferral), and a remark the user never saw must not count
+/// as spoken.
 pub fn submit_companion_analysis(
     app: &AppHandle,
     result: AnalysisResult,
     escalation: Option<OutputGrade>,
     origin: BubbleOrigin,
-) {
+) -> bool {
+    let submitted = result.text.clone();
     let state = app.state::<App>();
     let monitors = get_available_monitors(app);
     let cursor_info = global_cursor_and_monitor(app, state.driver.as_ref(), &monitors);
@@ -1652,6 +1657,8 @@ pub fn submit_companion_analysis(
         }
         companion.submit_analysis_as(now_ms(), result, escalation, origin)
     };
+    let visible =
+        step.bubble_view.visible && submitted.as_deref() == Some(step.bubble_view.text.as_str());
     apply_companion_step(
         app,
         &step,
@@ -1660,6 +1667,7 @@ pub fn submit_companion_analysis(
         active_monitor.as_ref(),
         used_physical,
     );
+    visible
 }
 
 pub fn notify_companion_turn_finished(app: &AppHandle, conversation: &Conversation) {
@@ -1878,8 +1886,9 @@ const COMPANION_FAR_MS: u64 = 500;
 /// How close, in logical pixels, the pointer must be to the cat window to keep the fast tier.
 const COMPANION_NEAR_DISTANCE: f64 = 200.0;
 /// How often the companion loop asks the proactive schedule whether a look is due. The check is
-/// local (a ring snapshot and the schedule); only a due look starts a worker, so this cadence
-/// costs no model call and adds no OS query of its own.
+/// local (the recorder's lightweight ring view and the schedule); only a due look starts a
+/// worker, so this cadence costs no model call, copies no frames and probes no window or input
+/// state. It is counted as one host wake-up.
 const LOOK_CHECK_MS: u64 = 5_000;
 
 /// The fallback period of the window-geometry read. Window events (a move, resize, show or hide
@@ -2580,9 +2589,10 @@ fn start_companion_loop(app: AppHandle) {
 
             // The proactive look (#403): a local check at a slow cadence, and a worker for the
             // one blocking part. A due look starts one worker; until it settles, no second look
-            // is polled, so at most one judge call is in flight. The host itself re-checks the
-            // switch, consent, pause, allowlist and hourly caps, so this block only avoids the
-            // snapshot when the switch is off.
+            // is polled, so at most one judge call is in flight. The check reads the recorder's
+            // lightweight ring view (events and bodies, no frames and no OS probe) and the host
+            // re-checks the switch, consent, pause, allowlist and hourly caps, so the switch
+            // being off, or a paused or unidentified front, skips the read entirely.
             if !look_running.load(Ordering::Acquire)
                 && now.wrapping_sub(last_look_check_ms) >= LOOK_CHECK_MS
             {
@@ -2605,25 +2615,24 @@ fn start_companion_loop(app: AppHandle) {
                 let judge_ready = plan.lane == ModelRouteKind::OneShotModel
                     && plan.effective == ModelMode::SingleTurn
                     && lock(&state.judge).is_some();
-                if proactive.enabled && consent_granted && judge_ready {
-                    let window = Duration::from_secs(proactive.event_window_secs());
-                    let clip = state.recorder.snapshot(window);
-                    let paused = !state.recorder.is_recording()
-                        || clip
-                            .issues
-                            .iter()
-                            .any(|issue| issue.message.starts_with("recent activity paused:"));
-                    // An unidentified frontmost app is not an allowed one: the reader path
-                    // treats it the same way, and a look must not speak about a target the
-                    // policy cannot vouch for.
-                    let allowed = geometry_snapshot
-                        .focused_app
-                        .as_deref()
-                        .is_some_and(|id| state.capture_allows(id));
+                // An unidentified frontmost app is not an allowed one: the reader path treats it
+                // the same way, and a look must not speak about a target the policy cannot vouch
+                // for.
+                let allowed = geometry_snapshot
+                    .focused_app
+                    .as_deref()
+                    .is_some_and(|id| state.capture_allows(id));
+                if proactive.enabled
+                    && consent_granted
+                    && judge_ready
+                    && allowed
+                    && let Some(ring) = state
+                        .recorder
+                        .look_ring(Duration::from_secs(proactive.event_window_secs()))
+                {
                     let now_at = SystemTime::now();
-                    let ring_since = state.recorder.ring_since().unwrap_or(now_at);
-                    let focus_at = focus_started_at(&clip.events);
-                    let body_hash = current_body_hash(&clip.spans, focus_at);
+                    let focus_at = focus_started_at(&ring.events);
+                    let body_hash = current_body_hash(&ring.spans, focus_at);
                     let polled = {
                         // Lock order host -> session -> gate, as the judge worker's settle holds
                         // them; the reverse would deadlock against it.
@@ -2636,15 +2645,15 @@ fn start_companion_loop(app: AppHandle) {
                             LookInput {
                                 now: now_at,
                                 signals: LookSignals {
-                                    events: &clip.events,
+                                    events: &ring.events,
                                     body_hash,
                                     focus_since: focus_at,
                                     last_activity_at: state.recorder.last_activity_at(),
                                 },
-                                spans: &clip.spans,
-                                ring_since,
+                                spans: &ring.spans,
+                                ring_since: ring.since,
                                 rules: &proactive,
-                                paused,
+                                paused: ring.paused,
                                 allowed,
                             },
                         )

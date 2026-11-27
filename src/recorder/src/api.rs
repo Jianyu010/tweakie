@@ -9,7 +9,7 @@ use driver::{FocusEvents, OsDriver};
 
 pub use crate::frames::FramePolicy;
 use crate::recording::Recording;
-pub use crate::recording::{RecorderConfig, SpanOutcome};
+pub use crate::recording::{LookRing, RecorderConfig, SpanOutcome};
 
 /// The rolling attention buffer (ADR-0003). Off until [`Recorder::start`]; memory only.
 pub struct Recorder {
@@ -142,12 +142,17 @@ impl Recorder {
         self.recording.set_event_window(window);
     }
 
-    /// The oldest instant the event ring still holds, for the digest's coverage line. It is the
-    /// recorder's own extent (the window last set, raised to the last privacy clear), so the
-    /// caller cannot assume `now - window` and hide a gap the ring really has. `None` while
-    /// recording is off.
-    pub fn ring_since(&self) -> Option<SystemTime> {
-        self.recording.ring_since()
+    /// The lightweight ring view a periodic proactive check reads (spec §4.2, #403): the last
+    /// `window` of events, the newest bodies, the ring's real coverage start and the pause state.
+    /// It copies no frames and probes neither the OS nor a password field, so it can run every
+    /// few seconds where [`Self::snapshot`] must not. `None` while recording is off.
+    ///
+    /// The coverage start is the newest of the retention cutoff, the last privacy clear, the last
+    /// resume and the session start: a caller that assumed `now - window` would hide a pause or a
+    /// clear inside the interval. A policy revision another writer published during the copy
+    /// discards the view instead of returning it.
+    pub fn look_ring(&self, window: Duration) -> Option<LookRing> {
+        self.recording.look_ring(window)
     }
 
     /// Clears the text ring. The app calls this when the conversation switches: bodies do not
@@ -2508,27 +2513,30 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_since_follows_the_event_window() {
+    fn the_look_ring_reports_its_real_coverage() {
         let r = Recorder::with_config(Arc::new(FakeDriver::default()), fast());
-        assert_eq!(r.ring_since(), None, "recording off has no ring");
+        assert!(r.look_ring(window()).is_none(), "recording off has no ring");
         r.start();
         let started = SystemTime::now();
-        let since = r.ring_since().expect("recording");
+        let ring = r.look_ring(window()).expect("recording");
         let promised = started - fast().events;
         assert!(
-            since <= started && since >= promised - Duration::from_secs(5),
-            "the ring promises its whole window: {since:?} vs {promised:?}"
+            ring.since <= started && ring.since >= promised - Duration::from_secs(5),
+            "the ring promises its whole window: {:?} vs {promised:?}",
+            ring.since
         );
-        // A shorter window must move the promise with it, not leave the old extent.
+        assert!(!ring.paused, "a fresh recording is not paused");
+        // A shorter window must move the coverage with it, not leave the old extent.
         let before = SystemTime::now();
         r.set_event_window(Duration::from_secs(60));
-        let since = r.ring_since().expect("recording");
+        let ring = r.look_ring(window()).expect("recording");
         assert!(
-            since >= before - Duration::from_secs(60) - Duration::from_secs(1),
-            "a 60 s window cannot promise more: {since:?} vs {before:?}"
+            ring.since >= before - Duration::from_secs(60) - Duration::from_secs(1),
+            "a 60 s window cannot promise more: {:?} vs {before:?}",
+            ring.since
         );
         r.stop();
-        assert_eq!(r.ring_since(), None, "stopping forgets the ring");
+        assert!(r.look_ring(window()).is_none(), "stopping forgets the ring");
     }
 
     #[test]

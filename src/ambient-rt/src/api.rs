@@ -26,7 +26,7 @@ pub use crate::ledger::{
 };
 pub use crate::look_host::{
     Judge, JudgePrompt, Look, LookHost, LookInput, LookOutcome, Poll, SAID_RECENTLY, SYSTEM_TOKENS,
-    Settlement, current_body_hash, focus_started_at, look_topic,
+    Settlement, current_body_hash, focus_started_at, look_topic, spoken_line,
 };
 pub use crate::media_port::media_port;
 pub use crate::model_router::{

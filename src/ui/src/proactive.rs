@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use ambient_rt::api::{Cancel, Judge, JudgePrompt, Look, LookHost};
+use ambient_rt::api::{
+    AnalysisResult, Cancel, GateDecision, Judge, JudgePrompt, Look, LookHost, spoken_line,
+};
 use contracts::{Budget, Issue, OutputGrade, Verdict};
 use inference::api::{
     ANTHROPIC_DEFAULT_MODEL, Backend, Inference, InferenceConfig, JudgeInput, judge as judge_call,
@@ -35,12 +37,23 @@ impl JudgeConfig {
     /// Builds the judge for the connected agent. The judge speaks a structured HTTP protocol, so
     /// a Claude Code subscription (which runs through the CLI) has none and degrades to silence;
     /// the two API-key choices and the OpenAI-compatible endpoint do.
+    ///
+    /// The key is the stored secret, or the environment variable the agent provider itself falls
+    /// back to (Settings advertises that path); the judge must not be absent while the provider
+    /// works. Claude Code with an API key keeps its stored-key-only contract, as the CLI owns the
+    /// environment in that mode.
     pub fn build(choice: AgentChoice, key: Option<String>, config: &ModelConfig) -> Option<Self> {
         let (backend, api_key) = match choice {
-            AgentChoice::AnthropicApi | AgentChoice::ClaudeCodeApiKey => {
-                (Backend::Anthropic, Some(key?))
+            AgentChoice::AnthropicApi => {
+                let key =
+                    key.or_else(|| env_secret(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]))?;
+                (Backend::Anthropic, Some(key))
             }
-            AgentChoice::OpenAiCompatible => (Backend::OpenAiCompatible, key),
+            AgentChoice::ClaudeCodeApiKey => (Backend::Anthropic, Some(key?)),
+            AgentChoice::OpenAiCompatible => (
+                Backend::OpenAiCompatible,
+                key.or_else(|| env_secret(&["OPENAI_API_KEY"])),
+            ),
             AgentChoice::ClaudeCode => return None,
         };
         let inference = Inference::new(InferenceConfig {
@@ -56,6 +69,17 @@ impl JudgeConfig {
         });
         Some(Self { inference, model })
     }
+}
+
+/// The first non-empty value among `names`, trimmed, exactly as the provider backends read the
+/// same variables. A blank value is treated as unset rather than sent as an empty header.
+fn env_secret(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
 }
 
 /// `inference::judge` behind the host's port, with the lane's budget.
@@ -92,9 +116,9 @@ impl Drop for RunningFlag {
     }
 }
 
-/// Makes the blocking judge call for `look` on a worker, settles it, and shows the line if the
-/// gate released one. `running` is set by the caller before this is called; it is cleared here
-/// when the worker ends.
+/// Makes the blocking judge call for `look` on a worker, places the line it returned, and settles
+/// with whether the bubble actually appeared. `running` is set by the caller before this is
+/// called; it is cleared here when the worker ends.
 pub fn spawn_look(
     app: &AppHandle,
     host: Arc<Mutex<LookHost>>,
@@ -130,6 +154,33 @@ pub fn spawn_look(
             let result = judge.judge(&look.prompt);
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let model = judge.model();
+            // Place the bubble first, then settle with what the user actually saw. The gate is
+            // re-checked here because seconds passed since the poll; the companion may still
+            // decline (a snoozed cat, a deferral), and `shown` is false then. The host's settle
+            // then records silence rather than capping the day or muting the topic for a remark
+            // nobody saw.
+            let shown = match result.as_ref().ok().and_then(spoken_line) {
+                Some(line) => {
+                    let may_speak = {
+                        let gate = lock(&state.gate);
+                        gate.allow(SystemTime::now(), &look.topic) == GateDecision::Allow
+                    };
+                    if may_speak {
+                        let scene = lock(&state.companion).active_scene();
+                        let mut bubble = AnalysisResult::of(&scene, OutputGrade::Bubble);
+                        bubble.text = Some(line);
+                        crate::submit_companion_analysis(
+                            &handle,
+                            bubble,
+                            None,
+                            BubbleOrigin::Proactive,
+                        )
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
             let outcome = {
                 // Lock order is host → session → gate, as the loop's poll holds them.
                 let mut host = lock(&host);
@@ -144,18 +195,13 @@ pub fn spawn_look(
                         ledger: session.ledger_mut(),
                         gate: &mut gate,
                         at: SystemTime::now(),
+                        shown,
                     },
                 )
             };
             if let Some(issue) = &outcome.issue {
                 // Counts only: an issue names no prompt or page.
                 eprintln!("tweakie: proactive look failed: {}", issue.message);
-            }
-            if let Some(line) = outcome.line {
-                let scene = lock(&state.companion).active_scene();
-                let mut result = ambient_rt::api::AnalysisResult::of(&scene, OutputGrade::Bubble);
-                result.text = Some(line);
-                crate::submit_companion_analysis(&handle, result, None, BubbleOrigin::Proactive);
             }
         });
     if let Err(error) = spawned {

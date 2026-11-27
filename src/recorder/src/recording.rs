@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::Cancel;
 use contracts::{
-    AttentionClip, AttentionEventKind, AttentionTail, CursorCrop, FocusTarget, Frame, FrameTier,
-    Issue, IssueKind, TailKind, TextSpan,
+    AttentionClip, AttentionEvent, AttentionEventKind, AttentionTail, CursorCrop, FocusTarget,
+    Frame, FrameTier, Issue, IssueKind, TailKind, TextSpan,
 };
 use driver::{
     CapturePolicy, CursorCropRequest, DisplayId, DriverError, FocusEvents, FocusedApp, InputEvent,
@@ -436,6 +436,21 @@ fn note_unchanged_screen(b: &mut Buffer, display: u64) {
     }
 }
 
+/// The lightweight ring view a periodic proactive check reads: the interval's events and bodies,
+/// the ring's real coverage start, and whether recording is paused. Frames are never copied and
+/// the driver is not probed, so a check every few seconds stays cheap.
+#[derive(Debug, Clone)]
+pub struct LookRing {
+    pub events: Vec<AttentionEvent>,
+    pub spans: Vec<TextSpan>,
+    /// The oldest instant the ring's contents can be trusted for: the retention cutoff, the last
+    /// clear, the last resume, or the start of this recording session, whichever is newest.
+    pub since: SystemTime,
+    /// Paused, locked, blind, frontmost-unknown or Tweakie in front. The recorder loop refreshes
+    /// this on its tick; the view is at most one tick behind.
+    pub paused: bool,
+}
+
 impl Recording {
     pub(crate) fn new(driver: Arc<dyn OsDriver>, config: RecorderConfig) -> Self {
         Self {
@@ -601,22 +616,6 @@ impl Recording {
         b.events.set_keep(window, now);
     }
 
-    /// The oldest instant the event ring still promises, raised to the last privacy clear: the
-    /// digest's coverage compares it with the interval's start, so it must be the recorder's
-    /// own extent, not `now - window` assumed by the caller (spec §4.2). `None` while recording
-    /// is off, when the clip carries nothing either.
-    pub(crate) fn ring_since(&self) -> Option<SystemTime> {
-        if !self.is_running() {
-            return None;
-        }
-        let now = SystemTime::now();
-        let b = lock(&self.buffer);
-        let cutoff = now
-            .checked_sub(b.events.keep())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        Some(cutoff.max(b.cleared_at))
-    }
-
     /// Clears the text ring. The app calls this when the conversation switches: the ring answers
     /// "what did the page before say?" within one look, not across sessions (spec §2.2, D6).
     pub(crate) fn clear_spans(&self) {
@@ -633,7 +632,40 @@ impl Recording {
         text_ring::recent(lock(&self.buffer).spans.spans(), keep)
     }
 
+    /// The lightweight ring view a periodic proactive check reads: the interval's events and
+    /// bodies, the ring's real coverage start, and whether recording is paused. Frames are never
+    /// copied and the driver is not probed, so a check every few seconds stays cheap.
+    pub(crate) fn look_ring(&self, window: Duration) -> Option<LookRing> {
+        if !self.is_running() {
+            return None;
+        }
+        let now = SystemTime::now();
+        let cutoff = now.checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut b = lock(&self.buffer);
+        // The loop keeps the pause state current on its tick (at most one tick behind) and has
+        // already cleared on any policy it applied. A revision another writer published is still
+        // caught here; only events and bodies are copied, so the window is tiny.
+        let revision = sync_policy(&mut b, &*self.driver, now);
+        let since = cutoff.max(b.cleared_at).max(b.active_since).max(
+            now.checked_sub(b.events.keep())
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+        );
+        let events = b.events.since(since);
+        let spans = text_ring::recent(b.spans.spans(), self.text_span_keep.load(Ordering::Relaxed));
+        if self.driver.capture_policy_revision() != revision {
+            sync_policy(&mut b, &*self.driver, now);
+            return None;
+        }
+        Some(LookRing {
+            events,
+            spans,
+            since,
+            paused: !b.listening(),
+        })
+    }
+
     pub(crate) fn set_allowed_apps(&self, apps: Vec<String>) {
+        common::counters::os_query();
         let front = self.driver.focused_app();
         let now = SystemTime::now();
         let mut b = lock(&self.buffer);
@@ -684,6 +716,7 @@ impl Recording {
             // read holds recording off instead of guessing. The reading is published so a tail
             // armed before the first tick starts from it.
             let read_started = SystemTime::now();
+            common::counters::os_query();
             match self.driver.focused_app() {
                 Ok(app) => {
                     update_access(&mut b, &app, now);
@@ -901,6 +934,7 @@ impl Recording {
 
         let own = std::process::id();
         let mut issues = Vec::new();
+        common::counters::os_query();
         let returned = match self.driver.focused_app() {
             // Focus did not leave, or came back before the tail started: nothing to keep.
             Ok(app) if app.pid == Some(own) => {
@@ -1591,6 +1625,9 @@ pub(crate) type Front = (Option<u32>, Option<String>, Option<String>);
 /// Whether the frontmost window changed since `before` (the pid, app and title read before a
 /// capture).
 pub(crate) fn moved(driver: &dyn OsDriver, before: Option<&Front>) -> bool {
+    // This is the most frequent focus read: once per frame that is about to be kept, to tie it
+    // to the window it shows. It is a driver call, so it is part of the OS-query budget.
+    common::counters::os_query();
     match (driver.focused_app(), before) {
         (Ok(app), Some((pid, name, title))) => {
             app.pid != *pid || app.name != *name || app.window_title != *title

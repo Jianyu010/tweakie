@@ -111,6 +111,10 @@ pub struct Settlement<'a> {
     pub gate: &'a mut BubbleGate,
     /// When the answer arrived.
     pub at: SystemTime,
+    /// Whether the caller actually placed the bubble on screen. The coordinator or the arbiter
+    /// may still decline it (a snoozed cat, a deferral), and a remark the user never saw must not
+    /// spend the daily cap, mute its topic or enter the next prompt as something already said.
+    pub shown: bool,
 }
 
 /// What one settled look did.
@@ -192,8 +196,10 @@ impl LookHost {
     }
 
     /// Record the judge's answer: charge the proactive bucket, and release the line through the
-    /// gate only when it spoke and the gate still allows it (the switch may have moved while the
-    /// call was in flight). Returns what the caller may show; never panics on a judge error.
+    /// gate only when the caller placed the bubble and the gate still allows its topic (the
+    /// switch may have moved while the call was in flight). A caller that could not place the
+    /// line still charges the call as silent: the tokens were spent, but the remark was not seen.
+    /// Never panics on a judge error.
     pub fn settle(&mut self, look: &Look, settlement: Settlement<'_>) -> LookOutcome {
         let Settlement {
             result,
@@ -202,6 +208,7 @@ impl LookHost {
             ledger,
             gate,
             at,
+            shown,
         } = settlement;
         let (verdict, candidate, issue) = match result {
             Ok(verdict) => {
@@ -210,10 +217,10 @@ impl LookHost {
             }
             Err(issue) => (None, None, Some(issue)),
         };
-        // A line is released only if the gate still allows this topic now; a switch turned off
-        // during the call wins over the answer it bought.
+        // A line is released only if the UI placed it and the gate still allows this topic now; a
+        // switch turned off during the call wins over the answer it bought.
         let line = match candidate {
-            Some(line) if gate.allow(at, &look.topic) == GateDecision::Allow => {
+            Some(line) if shown && gate.allow(at, &look.topic) == GateDecision::Allow => {
                 gate.show(at, &look.topic);
                 self.said_recently.push_back(line.clone());
                 while self.said_recently.len() > SAID_RECENTLY {
@@ -354,8 +361,9 @@ fn look_from(
     }
 }
 
-/// A verdict's line when it speaks, trimmed and non-empty; silence otherwise.
-fn spoken_line(verdict: &Verdict) -> Option<String> {
+/// A verdict's line when it speaks, trimmed and non-empty; silence otherwise. The UI uses it to
+/// place the bubble before [`LookHost::settle`] learns whether the user actually saw it.
+pub fn spoken_line(verdict: &Verdict) -> Option<String> {
     if !verdict.speak {
         return None;
     }
@@ -567,6 +575,7 @@ mod tests {
                 ledger: &mut ledger,
                 gate: &mut gate,
                 at: at(901),
+                shown: true,
             },
         );
 
@@ -608,6 +617,7 @@ mod tests {
                 ledger: &mut ledger,
                 gate: &mut gate,
                 at: at(901),
+                shown: true,
             },
         );
 
@@ -618,6 +628,52 @@ mod tests {
             other => panic!("expected a second look, got {other:?}"),
         };
         assert_eq!(second.prompt.said_recently, vec!["first remark"]);
+    }
+
+    #[test]
+    fn a_bubble_the_ui_could_not_place_is_silent_and_mutes_nothing() {
+        let rules = rules();
+        let mut gate = open_gate(&rules);
+        let mut ledger = Ledger::memory();
+        let mut host = LookHost::new(&rules);
+        let judge = FakeJudge::speaking("the build finished");
+
+        let look = due_look(&mut host, &ledger, &gate, &rules);
+        let outcome = host.settle(
+            &look,
+            Settlement {
+                result: judge.judge(&look.prompt),
+                model: judge.model(),
+                latency_ms: 4,
+                ledger: &mut ledger,
+                gate: &mut gate,
+                at: at(901),
+                shown: false,
+            },
+        );
+
+        assert_eq!(judge.calls(), 1, "the model was already asked");
+        assert!(!outcome.spoke(), "a remark the user did not see is silence");
+        assert_eq!(outcome.line, None);
+        assert!(
+            host.said_recently().is_empty(),
+            "nothing was said to remember"
+        );
+        assert_eq!(
+            gate.allow(at(902), &look.topic),
+            GateDecision::Allow,
+            "an unplaced remark does not mute its topic"
+        );
+        assert_eq!(
+            ledger.hour_totals_for(at(901), UsageMode::Proactive).calls,
+            1,
+            "the call is still charged"
+        );
+        assert_eq!(
+            ledger.last().map(|record| record.outcome),
+            Some(UsageOutcome::Silent),
+            "and recorded as silent, not spoken"
+        );
     }
 
     #[test]
@@ -638,6 +694,7 @@ mod tests {
                 ledger: &mut ledger,
                 gate: &mut gate,
                 at: at(901),
+                shown: true,
             },
         );
 
@@ -669,6 +726,7 @@ mod tests {
                 ledger: &mut ledger,
                 gate: &mut gate,
                 at: at(901),
+                shown: true,
             },
         );
 
@@ -807,6 +865,7 @@ mod tests {
                 ledger: &mut ledger,
                 gate: &mut gate,
                 at: at(901),
+                shown: true,
             },
         );
 

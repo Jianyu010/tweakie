@@ -2450,17 +2450,29 @@ fn bubble_may_open_conversation(gate: &ambient_rt::api::BubbleGate) -> bool {
 #[tauri::command]
 pub fn companion_bubble_action(app: AppHandle, state: State<'_, App>, action: BubbleAction) {
     let now = crate::now_ms();
-    let origin = lock(&state.companion).bubble_origin();
-    // The gate counts how its own remarks ended: expanding one engaged the user, dismissing or
-    // snoozing it did not. An answer bubble belongs to the conversation and is not counted.
+    // Read the origin and act under one lock: the loop can expire the bubble in between, and
+    // reading the origin separately could attribute the outcome to a different bubble or count
+    // one the action never took.
+    let (origin, expanded) = {
+        let mut companion = lock(&state.companion);
+        let origin = companion.bubble_origin();
+        let expanded = companion.handle_bubble_action(now, action);
+        (origin, expanded)
+    };
+    // The gate counts how its own remarks ended: expanding one engaged the user (only when the
+    // expansion actually opens a conversation), dismissing, snoozing or letting it expire did
+    // not. An answer bubble belongs to the conversation and is not counted.
     if origin == Some(BubbleOrigin::Proactive) {
         let outcome = match action {
-            BubbleAction::Expand => BubbleOutcome::Engaged,
-            BubbleAction::Dismiss | BubbleAction::Snooze => BubbleOutcome::Ignored,
+            BubbleAction::Expand => {
+                bubble_may_open_conversation(&lock(&state.gate)).then_some(BubbleOutcome::Engaged)
+            }
+            BubbleAction::Dismiss | BubbleAction::Snooze => Some(BubbleOutcome::Ignored),
         };
-        lock(&state.gate).record(outcome);
+        if let Some(outcome) = outcome {
+            lock(&state.gate).record(outcome);
+        }
     }
-    let expanded = lock(&state.companion).handle_bubble_action(now, action);
     crate::sync_companion_overlays(&app);
     let Some((text, origin)) = expanded else {
         return;
