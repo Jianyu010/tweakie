@@ -367,27 +367,30 @@ impl Session {
         self.clear_tails();
     }
 
-    /// Tails belong to one turn: a return tail to the ask that captured it, a post tail to the
-    /// turn that consumes it. Neither carries into a later request, and neither stays in memory
-    /// once the turn ends, failed or not.
+    /// Drops the return tails once the turn ends, failed or not: a return tail belongs to the ask
+    /// that captured it and must not carry into a later request.
     ///
-    /// The payload's recorder tail is not turn-scoped like this: it is the look's copy of the
-    /// previous post tail, so it survives the turn starting (the panel's own attach may replace
-    /// it) and is dropped by [`Self::clear_look_post_tail`] when a turn ends.
+    /// The post tail is not cleared here. It is the look's copy of the previous turn's post
+    /// tail: it is already there when the turn starts, and the packet and the payload keep it for
+    /// the same lifetime so the chip cannot name a tail the payload does not carry (or the
+    /// reverse) — [`Self::clear_look_post_tail`] drops both when a turn ends (#406 F7). Clearing
+    /// it here would also discard it at `begin` and on `reset_with_payload`, before the ask could
+    /// use it (F6).
     fn clear_tails(&mut self) {
         self.return_tail = None;
         self.context.return_tail = None;
-        self.context.post_tail = None;
         // The payload's return tail is this turn's; it must not outlive it.
         if let Some(payload) = self.payload.as_mut() {
             payload.tail = None;
         }
     }
 
-    /// Drops the look's previous post tail once the turn that could use it has ended. The
-    /// payload keeps it from assembly through `begin` (#406 F6), so the ask sees the same tail
-    /// the packet had when the look was captured.
+    /// Drops the look's previous post tail from the packet and the payload together once the
+    /// turn that could use it has ended. They are cleared as a pair: the panel's chip and summary
+    /// read the packet, the request and the payload carry the same tail, so one surviving the
+    /// other would make the status line disagree with what the model was given (#406 F7).
     fn clear_look_post_tail(&mut self) {
+        self.context.post_tail = None;
         if let Some(payload) = self.payload.as_mut() {
             payload.recorder.tail = None;
         }
@@ -778,7 +781,10 @@ mod tests {
             cursor_crop: None,
         });
         let mut s = session();
-        let context = s.context().clone();
+        // The assembler copies the packet's post tail into the recorder part; keep the packet's
+        // copy too, as the session receives it.
+        let mut context = s.context().clone();
+        context.post_tail = Some(look_post.clone());
         s.reset_with_payload(
             context,
             AttentionClip::default(),
@@ -793,8 +799,20 @@ mod tests {
         assert!(s.payload_mut().unwrap().tail.is_none(), "nothing yet");
 
         // Starting a turn keeps the look's post tail: it is what this ask carries from the
-        // previous turn, not a tail of the turn that is starting (#406 F6).
+        // previous turn, not a tail of the turn that is starting (#406 F6). Its packet copy
+        // survives too, so the status line and the payload report the same tail (F7).
         let run = s.begin("What?").unwrap();
+        assert_eq!(
+            s.context().post_tail,
+            Some(look_post.clone()),
+            "the packet keeps the look's post tail with the payload's"
+        );
+        let shown = s.snapshot(vec![]);
+        assert!(
+            shown.context.previous_tail,
+            "the panel reports the post tail the payload carries"
+        );
+        assert!(shown.chip.contains("previous tail"));
         let payload = s.payload_mut().unwrap();
         assert!(
             payload.tail.is_none(),
@@ -843,6 +861,10 @@ mod tests {
         );
 
         s.finish(run).unwrap();
+        assert!(
+            s.context().post_tail.is_none(),
+            "the packet's look post tail ends with the turn"
+        );
         let payload = s.payload_mut().unwrap();
         assert!(payload.tail.is_none(), "tails do not outlive their turn");
         assert!(

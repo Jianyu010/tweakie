@@ -10,8 +10,11 @@
     `ContextPacket.post_tail` and mirrors the same tail, without frames, into
     `RecorderPart.tail`; the assembler also strips frames from the look-time copy, keeping the
     payload metadata-only. The look's post tail survives `begin`/panel opening (an ask must be
-    able to use it) and is dropped when a turn ends (`finish`/`fail`/`cancel`), together with
-    the packet's, so the status line and payload cannot disagree.
+    able to use it) and is dropped when a turn ends (`finish`/`fail`/`cancel`) from the packet
+    and the payload together, so the chip, the status summary and the payload cannot disagree.
+    `ContextSummary::from_payload` now reads both tails from the payload (`recorder.tail` is the
+    previous post tail, top-level `tail` is this ask's return tail); only the earlier-screen
+    count and the S3-5a request screenshot stay on the packet.
   - `ProbeSense::look_from_payload` maps only `recorder.tail` back to
     `ContextPacket.post_tail`; it ignores a top-level payload tail. A freeze reply happens
     before submission, so it cannot carry a return tail — and an old assembler's payload put
