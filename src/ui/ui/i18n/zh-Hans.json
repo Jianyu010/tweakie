@@ -65,6 +65,7 @@
   "settings.model.api.endpoint": "端点",
   "settings.model.base-url.base-url": "Base URL",
   "settings.model.base-url.placeholder": "https://api.anthropic.com",
+  "settings.model.base-url.plaintext-warning": "这是明文 HTTP 地址：API 密钥和屏幕文本将不加密地传输。",
   "settings.model.model.model": "模型",
   "settings.model.supports-images-row.model-accepts-images": "模型支持图片",
   "settings.model.supports-images-row.send-the-screenshot-with-the": "提问时附带截图。纯文本模型请关闭此项。",

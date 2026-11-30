@@ -22,12 +22,18 @@
     second client, builds it from the provider in `build_provider`, and passes the provider's
     agent to `inference::judge`. Settings' callout, switch confirmation and save toasts show the
     actual reason (no agent connected, or a subscription login with no one-shot endpoint) instead
-    of the stale build copy.
+    of the stale build copy. When a chosen agent's provider cannot be built at all (no key, no
+    model, no CLI), `AgentChoice::make_provider` now returns that reason, so a chosen agent is
+    not reported as "no agent connected"; `usecase` prints the same reason.
+  - A remote plaintext `http://` base URL is accepted as given and the Model page notes, next to
+    the field, that the API key and screen text are sent without transport encryption; loopback
+    addresses get no note because they do not leave the machine.
   - Tests: inference's endpoint tests assert a remote plaintext endpoint and a relay key in the
     URL are accepted; judge tests run through the new trait; model-call tests assert each provider
     returns an agent naming the same model as its ask, that a keyless OpenAI-compatible gateway
-    works, that a subscription login explains itself, and that an API-key endpoint builds; the
-    settings state test pins `looksReason`. i18n check passes.
+    works, that a subscription login explains itself, and that an API-key endpoint builds; a
+    provider that cannot be built is an `Issue` naming the missing key or model; the settings
+    state test pins `looksReason`. i18n check passes.
   - Not in this change: the agent tool loop, `context.expand`/`hunt`/`act`, MCP, and a structured
     judge over the Claude Code subscription CLI. ADR-0011 records the connection rule as an
     amendment. A real-model end-to-end look with a remote `http://` relay has not been recorded;

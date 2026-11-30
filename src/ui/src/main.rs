@@ -403,11 +403,19 @@ impl App {
             }
             Some(Err(_)) => None,
         };
-        let provider = choice.make_provider(key, &config, proxy.clone());
-        // The judge asks the provider it was just given, so the ask and the look share one
-        // endpoint, key, model and proxy. A provider with no one-shot endpoint keeps its reason
-        // for Settings.
-        *lock(&self.judge) = proactive::JudgeStatus::from_provider(provider.as_deref());
+        let (provider, judge) = match choice.make_provider(key, &config, proxy.clone()) {
+            Ok(provider) => {
+                // The judge asks the provider it was just given, so the ask and the look share
+                // one endpoint, key, model and proxy. A provider with no one-shot endpoint
+                // keeps its reason for Settings.
+                let judge = proactive::JudgeStatus::from_provider(Some(&*provider));
+                (Some(provider), judge)
+            }
+            // The provider itself could not be built (no key, no model, no CLI). Keep the
+            // concrete reason rather than saying "choose an agent" about a chosen one.
+            Err(issue) => (None, proactive::JudgeStatus::Unavailable(issue.message)),
+        };
+        *lock(&self.judge) = judge;
         *lock(&self.provider) = provider;
         *lock(&self.proxy) = proxy;
     }

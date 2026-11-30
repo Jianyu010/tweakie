@@ -123,6 +123,7 @@
     .field-input { display: flex; align-items: center; gap: 8px; }
     .field-input > input { flex: 1; }
     .field-note { font-size: 12px; line-height: 1.4; color: var(--muted); }
+    .field-note.warn { color: var(--warn); }
     /* A subheading that groups related rows inside one card. */
     .group-title { margin: 0; padding: 10px 14px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); border-top: 1px solid var(--row-line); }
 
@@ -390,6 +391,7 @@
               <label for="base-url" data-i18n="settings.model.base-url.base-url">Base URL</label>
               <input id="base-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.anthropic.com" data-field="baseUrl" data-i18n-placeholder="settings.model.base-url.placeholder">
               <div id="base-url-hint" class="hint"></div>
+              <div id="plaintext-warning" class="field-note warn" role="status" hidden data-i18n="settings.model.base-url.plaintext-warning">Plain HTTP address: the API key and screen text are sent without transport encryption.</div>
             </div>
             <div class="field">
               <label for="model" data-i18n="settings.model.model.model">Model</label>

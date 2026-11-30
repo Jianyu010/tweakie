@@ -228,6 +228,23 @@ function renderLanguage(s) {
 
 /* ---- Model ---------------------------------------------------------------- */
 
+/**
+ * A remote plain-HTTP endpoint is used as given, the same way the ask path uses it, but the key
+ * and screen text then travel unencrypted. Loopback never leaves the machine, so it says nothing.
+ */
+function renderPlaintextWarning() {
+  let remoteHttp = false;
+  try {
+    const url = new URL(baseUrl.value.trim());
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const loopback = host === "localhost" || host === "::1" || /^127\./.test(host);
+    remoteHttp = url.protocol === "http:" && !loopback;
+  } catch {
+    // Empty or not a URL yet: nothing to judge.
+  }
+  $("plaintext-warning").hidden = !remoteHttp;
+}
+
 /** @param {SettingsState} s */
 function fillModelFields(s) {
   const openai = s.agent === "openai-compatible";
@@ -260,6 +277,7 @@ function fillModelFields(s) {
         t("settings.model.hint.key-env", "Kept in the OS credential store. {name} is used only when no key is saved here."),
         { name: openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY" },
       );
+  renderPlaintextWarning();
 }
 
 /** @param {SettingsState} s */
@@ -1492,6 +1510,8 @@ async function checkClaudeCode() {
 }
 
 /* ---- Wiring --------------------------------------------------------------- */
+
+baseUrl.addEventListener("input", renderPlaintextWarning);
 
 modelForm = UI.form({
   name: "model",
