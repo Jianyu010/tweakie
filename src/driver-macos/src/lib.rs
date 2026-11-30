@@ -426,7 +426,7 @@ impl OsDriver for MacDriver {
                     }
                     // Distinguish a closed window from one the app left in the background, so
                     // the note tells the user which happened.
-                    return Err(if screen::window_exists(expected_window, expected_pid) {
+                    Err(if screen::window_exists(expected_window, expected_pid) {
                         DriverError::Skipped {
                             operation: "ui_tree",
                             message: "the app's front window changed after the capture".into(),
