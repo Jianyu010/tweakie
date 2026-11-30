@@ -19,7 +19,7 @@
 //! that has not settled yet has no moment (its frame is still its display's newest, so nothing
 //! is lost). Selection and URL changes tie nothing.
 //!
-//! - **Keyframes** (`Text` policy): up to four stable screens, sampled once per
+//! - **Keyframes** (`Keyframes` policy): up to four stable screens, sampled once per
 //!   `keyframe_interval`. A sample is kept when its display showed the same picture at the
 //!   previous sample. A screen that changed only slightly (a taskbar clock, a blinking caret)
 //!   updates the display's newest keyframe in place; a genuinely different screen takes a slot
@@ -39,26 +39,39 @@ use std::time::{Duration, SystemTime};
 
 use contracts::{Frame, FrameTier};
 
-/// Which frame track the Recorder runs (spec §5.1, plan S5-3/S5-4). `Text` keeps no dense or
-/// sparse track: it samples slowly and keeps only up to four stable keyframes (spec §9 keyframe
-/// branch), enough for "the chart I just scrolled past" while the text ring carries the rest.
-/// `Legacy` is ADR-0003's dense and sparse tiers. Events and bodies are unaffected either way, so
-/// switching does not change what the Recorder remembers besides pixels. The default is `Text`
-/// since the S4 gate and the keyframe branch went green (plan S5-4); setting it back to `Legacy`
-/// is the one-line rollback.
+/// Which frame track the Recorder runs (spec §5.1, plan S5-3/S5-4, #412). `NoFrames` takes no
+/// rolling screenshots at all: the event track and the text ring still record, and the ask still
+/// captures the current screen, so the background cost is only their cost. `Keyframes` samples
+/// slowly and keeps only up to four stable keyframes (spec §9 keyframe branch), enough for "the
+/// chart I just scrolled past"; it is opt-in visual memory, not the default. `Legacy` is
+/// ADR-0003's dense and sparse tiers, kept as the rollback until #332 removes it. Events and
+/// bodies are unaffected by any of them, so switching does not change what the Recorder
+/// remembers besides pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FramePolicy {
     /// Dense changed frames and sparse event-tied frames, as ADR-0003 describes.
     Legacy,
     /// No dense/sparse track; up to four stable keyframes.
+    Keyframes,
+    /// No rolling screenshots: events and bodies only (the default since #412).
     #[default]
-    Text,
+    NoFrames,
 }
 
 impl FramePolicy {
-    /// Whether this policy records frames.
+    /// Whether this policy records the dense/sparse track.
     pub(crate) fn records_frames(self) -> bool {
         matches!(self, FramePolicy::Legacy)
+    }
+
+    /// Whether this policy samples rolling screenshots for stable keyframes.
+    pub(crate) fn samples_keyframes(self) -> bool {
+        matches!(self, FramePolicy::Keyframes)
+    }
+
+    /// Whether this policy touches the screen at all behind an ask.
+    pub(crate) fn captures_frames(self) -> bool {
+        self.records_frames() || self.samples_keyframes()
     }
 }
 
@@ -72,7 +85,7 @@ const SPARSE_CAP: usize = 60;
 /// The bytes all frames of both tiers may take.
 const BUDGET: usize = 15 * 1024 * 1024;
 
-/// The most stable keyframes the `Text` policy keeps (spec §9 keyframe branch): enough to cover
+/// The most stable keyframes the `Keyframes` policy keeps (spec §9 keyframe branch): enough to cover
 /// the screens of the last few windows or scroll positions without a dense track.
 const KEYFRAME_CAP: usize = 4;
 
@@ -90,7 +103,7 @@ pub(crate) struct Frames {
     dense: DenseRing,
     sparse: SparseRing,
     budget: usize,
-    /// The `Text` policy's stable screens, oldest first by when each was last on screen, at most
+    /// The `Keyframes` policy's stable screens, oldest first by when each was last on screen, at most
     /// [`KEYFRAME_CAP`]. A still screen's moment moves forward with each confirmed sample; a
     /// screen the user left keeps the moment they left it.
     keyframes: VecDeque<Keyframe>,
@@ -179,7 +192,7 @@ impl Frames {
                 .any(|kept| kept.frame.display == display && digest(&kept.frame.jpeg) == hash)
     }
 
-    /// Offers one frame sampled under the `Text` policy. It becomes a keyframe only when its
+    /// Offers one frame sampled under the `Keyframes` policy. It becomes a keyframe only when its
     /// display showed the same picture at the previous sample, so a screen that is scrolling or
     /// otherwise changing never displaces the last stable screen. A stable change that only
     /// flickered updates the display's newest keyframe in place; one that is a different view

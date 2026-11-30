@@ -671,7 +671,7 @@ impl Recorder {
 - **事件环今天盖不住判读间隔**：环保留 `events: 600 s`（`recording.rs:43`，默认 `:60`），提问路径快照 `ATTENTION_WINDOW = 600 s`（`ui/src/main.rs:52`），而渲染的时间线只回看 **120 s**、最多 **12 行**（`probe/src/attention_packet.rs:17,19`）。判读间隔 900 s 时，**1/3 直接落在环外**，而**渲染只给最后 120 s（即 2/15）**——这是 §4.1.1 要修的根。S3 必须同时做两件事：①`events` 保留窗口拉到 **≥ 间隔 × 1.5（默认 1 800 s）**；②区间摘要覆盖**整个间隔**，而不是最后 2 分钟。容量不成问题：`MAX_EVENTS = 2 000`（`events.rs:11`），15 分钟按 20 次/分也只有约 300 条。
 - 今天真值（`recording.rs:56-63`）：tick 250 ms、`frame_interval` 500 ms（2 fps）、dense 10 s、sparse 180 s、events 600 s、`max_dimension` 1280、`other_frame_interval` 2 s、`cursor_crop` `Some((800, 600))`。
 
-- **帧轨删除，不是"默认关"**。灰度期留 `frame_policy` 作回退开关（施工 S5-3 装闸、默认仍 Legacy，S5-4 翻转默认，S5-5 对照测量，S5-6 删码）；`AttentionTail.frames`（`attention.rs:41`）灰度期保留但正文路径恒空，删码时一并移除（破坏性，升协议版本，见 §6）。
+- **帧轨删除，不是"默认关"**。灰度期留 `frame_policy` 作回退开关（施工 S5-3 装闸、S5-4 翻转默认、S5-5 对照测量；#412 把两态扩成三态：`NoFrames` 成为默认、不跑任何滚动截图，`Keyframes`（原 `Text`）是可显式打开的视觉记忆，`Legacy` 仅供回退；S5-6 删码）；`AttentionTail.frames`（`attention.rs:41`）灰度期保留但正文路径恒空，删码时一并移除（破坏性，升协议版本，见 §6）。#412 之后真实应用不再调用滚动截图，提问瞬间的当前屏仍由 `protocols::capture_context` 拍。
 - **正文环由 probe 填**（`recorder` 是 L2，不能调 `protocols`；`recorder/Cargo.toml:10-12` 只有 common/contracts/driver）：probe 判定"稳定 ≥5 s"→ 读一次 → `record_span()`。实现是 `probe::text_sampler`（#384）：`SpanSink` 把 Recorder 的开关/上限/静默时刻与 `record_span` 收成窄接口，两个宿主（UI 进程、Probe daemon）各起一个采样线程；`Recorder` 新增 `text_span_chars` / `text_span_settle_secs` / `last_activity_at` 访问器与运行期 `set_text_span_settle`，规则保存与启动都推送。`record_span` 返回写入 / 重复 / 拒绝三态：环当时不收（pause、清空或恢复时刻不早于本次读取）时静默不算已处理，采样器下一 tick 重读；"稳定"以事件环内时间最大值计，不按入队顺序。
 - 隐私语义全部沿用并补全：环随 `capture_pause`、allowlist、策略 revision、**会话切换/退出**（D6 补）、进程退出清空（§2.2）。
 
@@ -872,7 +872,7 @@ price-per-m-output = 15.0
 | **S1a** | `ReaderReport::content()` + `text_tokens` 合并 | — | ✅ **已完成**（#302） | 已完成 |
 | **S1b** | `slice_body` + **复合 reader rung**（§2.4.1①）+ **空正文强制兜底**（§2.4.1②）+ `Payload` + 三源摘要 | `frame_policy = Legacy` | 见下方 A/B/**C**/D；前置 S1c 已于 2026-11-20 裁决（D2） | **S3** |
 | **S1c** | 正文读取时序（§3.0） | — | ✅ **已裁（2026-11-20）**：freeze 后并行读 + 提交时 join 在途读，阶梯只兜底 | **S0-1 的裁决项（已落）** |
-| **S2** | 正文环 + 删帧轨 | `text_ring = false`、`frame_policy = Legacy` | CPU/内存对比；"刚才那页"回答质量。**D1 前置：先有"指代刚滚过的图"闸门场景；不过关则先落"≤4 张稳定关键帧"中间态（≈0.5–1 MB），再删** | **S5** |
+| **S2** | 正文环 + 删帧轨 | `text_ring = false`、`frame_policy = Keyframes`/`Legacy` | CPU/内存对比；"刚才那页"回答质量。**D1 前置：先有"指代刚滚过的图"闸门场景；不过关则先落"≤4 张稳定关键帧"中间态（≈0.5–1 MB），再删**。#412 已把 `NoFrames` 设为默认，`Keyframes` 成为可选中间态，`Legacy` 退为回退轨 | **S5** |
 | **S3** | 判读（调度 + 区间摘要 + judge + 滚动预算） | 关开关 | 每次 ≤1.7k；≤6 次/h → ≤10.2k/h（20k 桶）；沉默率 85–95%（§12） | **S6** |
 | **S4** | `ProbeSense` 拆进程；焦点改 OS 事件、两个 `WH_MOUSE_LL` 合并 | 退回 `LocalSense` | 崩溃隔离、freeze p95（✅ **已落地 #339**；实测见施工稿 S7 实施记录） | **S7** |
 | **S5** | 气泡 → 对话（观察作 ambient 补充项） | — | `dedup-topic-mins` / 同窗口校验 | **S8** |
@@ -928,7 +928,7 @@ price-per-m-output = 15.0
 | 指标 | 目标 | 健康区 | 推翻线 / 备注 | 采集 |
 |---|---|---|---|---|
 | 空闲忙轮询 | **0 / 秒** | — | 有自旋/步进循环即视为 §6.1 未完成 | `WAKEUPS` 计数（S2） |
-| 空闲计划唤醒 | 删帧后 **≤1.5 / 秒** | — | 删帧前 ≤4/s（recorder tick，§7） | 同上 |
+| 空闲计划唤醒 | 删帧后 **≤1.5 / 秒** | — | 删帧前 ≤4/s（recorder tick，§7）；#412 起默认 `NoFrames` 不再有截图唤醒，唤醒只剩 tick 与 focus 回读 | 同上 |
 | tokens/轮（对话） | 中位 ≤2.5k | 2.0–3.5k | P95 ≤4.5k | ledger + `Usage` |
 | tokens/h（判读） | **≤10k**（≤6 次/h × 1.7k） | 6–10k | 硬上限 20k 桶（§7.1） | 同上 |
 | 区间摘要覆盖率 | **100%** | — | 今天只有 **13%**（§5.1：渲染 120 s / 间隔 900 s） | 摘要自检：首条 `episodes` 起点不得晚于上次判读 |

@@ -14,7 +14,7 @@ use driver::{OsDriver, PauseReason};
 use media_manager::api::EvidenceCache;
 use model_call::api::{AgentOutput, AgentProvider, AskRequest};
 use probe::api::{EvidenceCachePort, capture_scene};
-use recorder::api::Recorder;
+use recorder::api::{FramePolicy, Recorder, RecorderConfig};
 
 use crate::expect;
 use crate::judge;
@@ -89,7 +89,15 @@ pub fn attempt(
     let workdir = std::env::temp_dir().join(format!("files-{}-{n}", std::process::id()));
     let attention_window = attention_window();
     let recorder = case.file.setup.recent_activity.then(|| {
-        let r = Recorder::new(driver.clone());
+        // These cases pin the opt-in visual-memory track: the app's default (`NoFrames`) keeps
+        // no earlier screens, while the cases check that `Keyframes` still delivers them (#412).
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                frame_policy: FramePolicy::Keyframes,
+                ..Default::default()
+            },
+        );
         // The snapshot below can only narrow what the ring kept, so the retention itself must be
         // the window the harness reads.
         r.set_event_window(attention_window);
@@ -666,8 +674,8 @@ mod tests {
             a.verdict, "BLOCKED (no agent)",
             "it has a judge, which needs an agent"
         );
-        // One or two: the switch to Preview has an earlier screen only when the recorder's tick
-        // caught a TextEdit frame first, which depends on timing. The case's own checks (at
+        // One or two: the switch to Preview has an earlier screen only when the keyframe sampler
+        // caught a TextEdit screen first, which depends on timing. The case's own checks (at
         // least one, and the newest shows Preview) passed above.
         assert!(
             matches!(a.metrics.earlier_screens, Some(1 | 2)),
