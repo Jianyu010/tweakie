@@ -138,14 +138,23 @@ pub fn capture_context_with_binding_traced(
                                 }
                                 // One of the reads named a window and they disagree: the app
                                 // is still the packet's, but another of its windows is being
-                                // read now, so no reader may bind to it (#418 review).
-                                (Some(_), _) | (_, Some(_)) => issues.note(
-                                    "the focused window changed during capture; the readers \
-                                     cannot bind it",
-                                ),
-                                // No window can be named: nothing to bind, and the identity
-                                // confirmation above still stands.
-                                (None, None) => {}
+                                // read now, so no reader may bind to a window (#418 review).
+                                // The process is still the packet's, so it is kept: the
+                                // readers' pid-based paths stay available, and a window-less
+                                // read is refused while Tweakie's panel is frontmost.
+                                (Some(_), _) | (_, Some(_)) => {
+                                    issues.note(
+                                        "the focused window changed during capture; the readers \
+                                         cannot bind it",
+                                    );
+                                    binding = LiveHandle::capture_with_window(driver, before, None);
+                                }
+                                // No window can be named (a UWP/frame-hosted app, or a platform
+                                // that cannot name one): the process is still the packet's and
+                                // must reach the readers, so it is bound without a window.
+                                (None, None) => {
+                                    binding = LiveHandle::capture_with_window(driver, before, None);
+                                }
                             }
                         }
                     }
@@ -488,9 +497,10 @@ mod tests {
     }
 
     #[test]
-    fn a_window_switch_during_capture_drops_the_binding() {
+    fn a_window_switch_during_capture_keeps_only_the_process() {
         // The packet describes the first read's window; if the app moves to another of its
-        // windows before the confirming read, no reader may bind to the second one (#418).
+        // windows before the confirming read, no reader may bind to either window, but the
+        // packet's process still reaches the readers (#418).
         let window = |window| {
             Ok(FocusedApp {
                 name: Some("Edge".into()),
@@ -509,8 +519,10 @@ mod tests {
         };
         driver.set_allowed_apps(vec!["msedge".into()]);
         let (packet, live) = capture_context_with_binding_traced(&driver, &mut |_| {});
-        assert_eq!(live, None);
-        // The text is still the captured app's; only the window binding is dropped.
+        let live = live.expect("the process binding");
+        assert_eq!(live.pid, 42);
+        assert_eq!(live.window, None);
+        // The text is still the captured app's; only the window is dropped.
         assert_eq!(packet.app_id.as_deref(), Some("MSEdge"));
         assert!(
             packet
@@ -520,6 +532,19 @@ mod tests {
             "{:?}",
             packet.capture_issues
         );
+    }
+
+    #[test]
+    fn a_window_less_app_still_binds_its_process() {
+        // A UWP/frame-hosted app has no window the driver can name. The generic reader and the
+        // pid-based adapters still need the process, so the handle is kept without a window
+        // (a window-less read is refused while Tweakie's panel is frontmost) (#418).
+        let driver = FakeDriver::default();
+        driver.set_allowed_apps(vec!["msedge".into()]);
+        let (_, live) = capture_context_with_binding_traced(&driver, &mut |_| {});
+        let live = live.expect("the process binding");
+        assert_eq!(live.pid, 42);
+        assert_eq!(live.window, None);
     }
 
     #[test]

@@ -34,6 +34,9 @@
     app focused itself (a popup, an OAuth window) is `Skipped`, and only a closed one is
     `Expired`. macOS `focused_app` itself stays cheap: the recorder's and the return-tail
     watcher's frequent focus polls do not run a `CGWindowList` enumeration.
+    A capture that cannot name a window (a UWP/frame-hosted app, or a window switch between the
+    two reads) still binds the process: the pid reaches the generic reader and the pid-based
+    adapters, and only the window-bound read is refused while Tweakie's panel is frontmost.
   - **Reader selection.** Specific readers run in a fixed content priority (Pdf/Document →
     WebPage → Video → Audio → ScreenText, registration order within a rank). The fallback runs
     unless a specific reader produced a PDF/document body or a body of at least 200 characters,
