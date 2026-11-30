@@ -38,6 +38,13 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
   assembler no longer copies one into the other, and contract/assembler/probe/session tests keep
   the ownership distinct. `ProbeMessage::Presence` — defined but never produced or consumed —
   is removed with `PROTOCOL_VERSION` at 2 and the removal as its migration.
+- **Context-quality fixtures live under `usecases/` (#407)**: the 25 gate scenarios moved from
+  `docs/research/fixtures/context-quality/` to `usecases/context-quality/fixtures/`, and
+  `usecase eval` loads that path by default. `usecases/context-quality/scenario.toml` declares
+  the `context-quality` eval family: the usual header, no `cases/`, and its
+  `fixtures/<id>/scenario.json` manifests listed in the generated index instead of a cases table.
+  `scripts/ci_usecases.py` validates every manifest and its named screenshots, so eval fixtures
+  go through the same tree gate as runner cases. No scenario content, arm or output changed.
 - **One capture order, owned by the Probe (#305)**: `probe::api::capture_scene` runs the
   caller's `Recorder::snapshot`, then `protocols::capture_context`, then `attach_attention`,
   and returns the packet and the clip (`capture_scene_traced` reports each step for crash

@@ -64,7 +64,7 @@ carries a short `recent_activity` timeline.
 Regenerate the screenshots and the PDF with:
 
 ```bash
-python docs/research/fixtures/context-quality/build.py
+python usecases/context-quality/fixtures/build.py
 ```
 
 It needs Edge or Chrome and Pillow; the committed files are the outputs, so a run of the

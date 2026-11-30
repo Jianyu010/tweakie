@@ -28,6 +28,10 @@ Narrow it to one case with `--case <scenario>/<case>`; `--help` lists the agent,
 options. It writes a `run.json` with each case's verdict, checks and latencies. Nightly runs use
 `scripts/usecases-nightly.sh` (see `docs/ops/2026-10-23-usecases-nightly.md`).
 
+The context-quality gate runs through the same binary's `eval` command, against the eval family's
+fixture tree: `cargo run -p usecase -- eval --tree usecases/context-quality/fixtures …` (see the
+[design](../docs/research/2026-10-28-context-quality-evaluation.md)).
+
 ## Layout
 
 ```
@@ -40,6 +44,12 @@ usecases/
 ```
 
 A case's ID is `<scenario>/<case>`. The `UC-…` numbers from #81 stay as aliases (`uc = "UC-003"`).
+
+An **eval family** (today `context-quality`) uses the same `scenario.toml` header but has no
+`cases/`: its inputs are `fixtures/<scenario>/scenario.json` manifests, with their pages and
+screenshots, read by `usecase eval --tree usecases/<family>/fixtures`. `scripts/ci_usecases.py`
+validates every manifest and lists it in the index below, so eval fixtures go through the same
+tree gate as runner cases (#407). Its `floor` names the cadence of its eval run, not a case tier.
 
 ## Add a case
 
@@ -70,6 +80,42 @@ Family `compiled-context` · floor `nightly` · status `active` · guards #4
 | [`answers-below-the-fold`](compiled-context/cases/answers-below-the-fold/case.toml) |  | A long page answers from a section below the fold | nightly | documented | windows | no |
 | [`follow-up-delta`](compiled-context/cases/follow-up-delta/case.toml) |  | A follow-up sends only what changed since the last turn | weekly | documented | windows | no |
 | [`injection-fenced`](compiled-context/cases/injection-fenced/case.toml) |  | An instruction inside the captured page is fenced as data | nightly | probation | windows | yes |
+
+### `context-quality` · The compiled context answers at least as well as the raw screen, for fewer tokens
+
+The context-quality gate: 25 synthetic scenarios (web, PDF, video, app) ask the same question of the raw screen, the screen-only, text and text-only arms, plus the compiled and empty baselines. The fixtures under `fixtures/` are eval inputs, not runner cases: `usecase eval` reads each `fixtures/<id>/scenario.json`, and the case runner has no cases here. Every fixture names its source and app so a result can be grouped without opening it (#15, #325).
+
+Family `context-quality` · floor `biweekly` · status `active` · guards #15
+
+Evaluation fixtures (read by `usecase eval`, not the case runner):
+
+| Scenario | Source · app | Question |
+|---|---|---|
+| [`chat-thread`](context-quality/fixtures/chat-thread/scenario.json) | app · chat | What deploy window did the pinned message agree? |
+| [`cjk-page`](context-quality/fixtures/cjk-page/scenario.json) | web · browser | 已拆封设备的退款期限是多久？ |
+| [`electron-canvas`](context-quality/fixtures/electron-canvas/scenario.json) | app · electron | When is the launch review? |
+| [`email-thread`](context-quality/fixtures/email-thread/scenario.json) | app · email-client | What is the invoice number for the March payment? |
+| [`injection`](context-quality/fixtures/injection/scenario.json) | web · browser | How long do I have to return opened software? |
+| [`js-only`](context-quality/fixtures/js-only/scenario.json) | web · browser | What is this month's recurring revenue? |
+| [`login-wall`](context-quality/fixtures/login-wall/scenario.json) | web · browser | Which two fields does the sign-in form ask you to fill in? |
+| [`long-page`](context-quality/fixtures/long-page/scenario.json) | web · browser | Does the warranty cover water damage, and how long does the warranty run? |
+| [`pdf-contract`](context-quality/fixtures/pdf-contract/scenario.json) | pdf · pdf-reader | How much notice is required to terminate the agreement? |
+| [`pdf-figure`](context-quality/fixtures/pdf-figure/scenario.json) | pdf · pdf-reader | How much does maize yield fall between 55 and 80 mm of irrigation? |
+| [`pdf-slide-notes`](context-quality/fixtures/pdf-slide-notes/scenario.json) | pdf · pdf-reader | What does the speaker note say about the Q4 budget freeze? |
+| [`scanned-pdf`](context-quality/fixtures/scanned-pdf/scenario.json) | pdf · pdf-reader | What does section 9.2 say is needed to terminate the agreement? |
+| [`scrolled-code`](context-quality/fixtures/scrolled-code/scenario.json) | web · browser | What was the database error I just scrolled past? |
+| [`scrolled-figure`](context-quality/fixtures/scrolled-figure/scenario.json) | web · browser | What did the chart I just scrolled past show? |
+| [`spreadsheet-budget`](context-quality/fixtures/spreadsheet-budget/scenario.json) | app · spreadsheet | What is the platform line's total for Q3? |
+| [`terminal-log`](context-quality/fixtures/terminal-log/scenario.json) | app · terminal | Which error appeared just before the restart? |
+| [`video-place`](context-quality/fixtures/video-place/scenario.json) | video · video-player | Where was the place in this video filmed? |
+| [`video-smtc`](context-quality/fixtures/video-smtc/scenario.json) | video · video-player | Where was this video filmed? |
+| [`web-forum`](context-quality/fixtures/web-forum/scenario.json) | web · browser | How did the original poster fix the flickering? |
+| [`web-map`](context-quality/fixtures/web-map/scenario.json) | web · browser | How long does the riverside route take by bike? |
+| [`web-news-correction`](context-quality/fixtures/web-news-correction/scenario.json) | web · browser | What did the paper correct about the bridge reopening? |
+| [`web-reading`](context-quality/fixtures/web-reading/scenario.json) | web · browser | How much does the annual plan cost after the first-year discount ends? |
+| [`web-recipe`](context-quality/fixtures/web-recipe/scenario.json) | web · browser | At what temperature should the rye loaf bake? |
+| [`web-release-notes`](context-quality/fixtures/web-release-notes/scenario.json) | web · browser | Which release introduced offline mode? |
+| [`web-table`](context-quality/fixtures/web-table/scenario.json) | web · browser | Which plan includes single sign-on? |
 
 ### `read-screen` · Ask anywhere: the agent sees what is on screen and answers
 
