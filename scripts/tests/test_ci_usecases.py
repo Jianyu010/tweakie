@@ -295,6 +295,27 @@ def test_eval_manifest_matches_the_fields_the_eval_reads(tmp_path):
     assert any("`follow_up.judge.required_facts`" in p for p in found)
 
 
+def test_an_explicit_null_tier_is_reported(tmp_path):
+    # The Rust default applies to a missing key only; a present null fails to deserialize.
+    manifest = eval_manifest()
+    manifest["compiled"][0]["tier"] = None
+    found = problems(eval_tree(tmp_path, manifest))
+    assert any("`compiled` item 1 `tier` must be one of" in p for p in found)
+
+
+def test_a_manifest_symlink_out_of_the_fixture_is_reported(tmp_path):
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(eval_manifest()), encoding="utf-8")
+    root = eval_tree(tmp_path / "tree")
+    manifest = root / "eval-demo" / "fixtures" / "case-one" / "scenario.json"
+    manifest.unlink()
+    try:
+        manifest.symlink_to(outside)
+    except OSError:
+        return  # Windows without symlink privilege; the confinement is still exercised on CI.
+    assert any("must stay inside the fixture directory" in p for p in problems(root))
+
+
 def test_eval_manifest_paths_must_stay_inside_the_fixture(tmp_path):
     outside = tmp_path / "secret.jpg"
     outside.write_bytes(b"jpg")

@@ -165,6 +165,11 @@ def load(tree: Path) -> tuple[list[Scenario], list[str]]:
             for fixture_file in sorted(
                 scen_file.parent.glob("fixtures/*/scenario.json")
             ):
+                if not fixture_file.resolve().is_relative_to(fixture_file.parent.resolve()):
+                    problems.append(
+                        f"{rel(fixture_file)}: must stay inside the fixture directory"
+                    )
+                    continue
                 try:
                     fixture_data = json.loads(fixture_file.read_text(encoding="utf-8"))
                 except (OSError, ValueError) as e:
@@ -565,11 +570,13 @@ def check_fixture_compiled(where: str, label: str, compiled: object) -> list[str
         ):
             out.append(f"{where}: `{label}` item {i} needs string `tool`, `source` and `text`")
             continue
-        tier = item.get("tier")
-        if tier is not None and (not isinstance(tier, str) or tier not in FIXTURE_TIERS):
-            out.append(
-                f"{where}: `{label}` item {i} `tier` must be one of {sorted(FIXTURE_TIERS)}"
-            )
+        if "tier" in item:
+            # The Rust default applies only when the key is absent; an explicit null is an error.
+            tier = item["tier"]
+            if not isinstance(tier, str) or tier not in FIXTURE_TIERS:
+                out.append(
+                    f"{where}: `{label}` item {i} `tier` must be one of {sorted(FIXTURE_TIERS)}"
+                )
     return out
 
 
