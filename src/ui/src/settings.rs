@@ -152,22 +152,31 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
 
 /// Turns off the allow switches a pre-#417 rules file listed as never captured: the deny list
 /// won over an allow switch, so removing it must not make an app the user chose never to capture
-/// capturable. The list is read from the raw file before the loader strips it; a file the loader
-/// rejects never applied its list either, so it migrates nothing. Returns the labels it turned
-/// off, so the caller can save Settings and tell the user; empty when nothing changed.
+/// capturable. The list is read from the raw file before the loader strips it and then removed
+/// from the file in the same pass, so this runs once — a later re-enable is the user's answer and
+/// stays. A file the loader rejects never applied its list either, so it is left alone. Returns
+/// the labels it turned off, so the caller can save Settings and tell the user; empty when
+/// nothing changed.
 pub fn migrate_legacy_denied_apps(config_dir: &Path, settings: &mut Settings) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(config_dir.join("rules.toml")) else {
+    let path = config_dir.join("rules.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
-    if rules::RuleSet::from_toml(&text).is_err() {
+    // Migrate from the set the loader accepted; a rejected file never had its list in effect.
+    let Ok(loaded) = rules::RuleSet::from_toml(&text) else {
         return Vec::new();
-    }
+    };
     let denied: Vec<String> = rules::legacy_denied_apps(&text)
         .iter()
         .map(|id| common::app_key(id))
         .collect();
     if denied.is_empty() {
         return Vec::new();
+    }
+    // Rewrite before touching Settings: a file that still lists these ids would repeat the
+    // migration next launch and undo a re-enable. `loaded` keeps every setting the file owns.
+    if let Err(error) = save_rules(&path, &loaded) {
+        eprintln!("tweakie: could not rewrite rules.toml without the never-captured list: {error}");
     }
     let mut turned_off = Vec::new();
     settings.allowed_apps.retain(|app| {
@@ -560,9 +569,33 @@ mod tests {
         let turned_off = migrate_legacy_denied_apps(&dir, &mut settings);
         assert_eq!(turned_off, ["Bank (bundle)", "Bank (path)"]);
         assert_eq!(settings.allowed_apps, [named("com.apple.mail", "Mail")]);
+        let rewritten = std::fs::read_to_string(dir.join("rules.toml")).unwrap();
+        assert!(
+            !rewritten.contains("denied-apps"),
+            "the file must lose the list so the migration runs once: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("look-every-secs"),
+            "every setting the file owns stays: {rewritten}"
+        );
+        let (loaded, note) = load_rules(&dir);
+        assert_eq!(loaded.proactive.look_every_secs, 600);
+        assert!(note.is_none(), "the rewritten file must load cleanly");
+        // A re-enable after the migration is the user's answer, not something the old list
+        // gets to overrule on the next launch.
+        settings
+            .allowed_apps
+            .push(named("com.bank.app", "Bank (bundle)"));
         assert!(
             migrate_legacy_denied_apps(&dir, &mut settings).is_empty(),
-            "the now-absent ids change nothing"
+            "the removed list must not turn the switch off again"
+        );
+        assert_eq!(
+            settings.allowed_apps,
+            [
+                named("com.apple.mail", "Mail"),
+                named("com.bank.app", "Bank (bundle)")
+            ]
         );
 
         // A file the loader rejects never applied its deny list, so it must not turn a switch off.

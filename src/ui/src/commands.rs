@@ -748,6 +748,9 @@ pub struct SettingsState {
     /// Set when `rules.toml` exists but was ignored, so tighter values are not in effect;
     /// Settings shows this instead of letting the fallback stay silent.
     rules_note: Option<String>,
+    /// The one-time #417 migration's note: apps the old never-captured list turned off. The
+    /// Access page shows it beside the switches; it is not a rejected rules file.
+    app_access_note: Option<String>,
     /// True when `rules.toml` on disk differs from the version this app loaded or wrote, so the
     /// page can offer Reload after a hand edit instead of silently using the stale table.
     rules_changed_on_disk: bool,
@@ -852,6 +855,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             .collect(),
         platform: state.driver.platform().name(),
         rules_note: lock(&state.rules_note).clone(),
+        app_access_note: lock(&state.app_access_note).clone(),
         rules_changed_on_disk: rules_changed_on_disk(&state),
         proactive_consent,
         looks_active,
@@ -1521,7 +1525,7 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     // A reload is another read-edit-write: a save landing between its read and swap would be
     // overwritten in memory while the file holds the newer set (F5).
     let _save = lock(&state.rules_save);
-    let (loaded, mut note) = match state.rules_path.parent() {
+    let (loaded, note) = match state.rules_path.parent() {
         Some(dir) => crate::settings::load_rules(dir),
         None => (
             rules::RuleSet::default(),
@@ -1531,8 +1535,9 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
             )),
         ),
     };
-    // The reloaded file may still carry the pre-#417 never-captured list: turn the matching
-    // allow switches off before the reloaded policy takes effect, and save the removal.
+    // The reloaded file may still carry the pre-#417 never-captured list: the migration
+    // strips it from the file, so turn the matching allow switches off before the reloaded
+    // policy takes effect, save them, and say so on Access rather than in the rules banner.
     if let Some(dir) = state.rules_path.parent() {
         let turned_off = {
             let mut settings = lock(&state.settings);
@@ -1544,11 +1549,11 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
             }
             turned_off
         };
-        if !turned_off.is_empty() && note.is_none() {
-            note = Some(fill(
+        if !turned_off.is_empty() {
+            *lock(&state.app_access_note) = Some(fill(
                 &tr(
-                    "rules.note-denied-apps-removed",
-                    "Apps that were both allowed and never captured are now off: {apps}. Turn one back on under Access if you want it captured.",
+                    "settings.access.app-access.migrated-denied-apps",
+                    "Apps that were both allowed and never captured are now off: {apps}. Turn one back on here if you want it captured.",
                 ),
                 &[("apps", &turned_off.join(", "))],
             ));
@@ -2741,6 +2746,7 @@ mod tests {
             permissions: Vec::new(),
             platform: "Windows",
             rules_note: None,
+            app_access_note: None,
             proactive_consent: "unasked",
             looks_active: false,
             looks_reason: Some("No agent is connected.".into()),

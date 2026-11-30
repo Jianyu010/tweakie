@@ -118,6 +118,9 @@ pub struct App {
     /// Why Settings is using the defaults although a rules file exists, so a typo cannot
     /// silently drop the Visual list or widen a budget.
     pub rules_note: Mutex<Option<String>>,
+    /// The one-time #417 allowlist migration's note, shown on Access. Kept apart from
+    /// `rules_note`: that one means the rules file was rejected, which this is not.
+    pub app_access_note: Mutex<Option<String>>,
     /// Where the settings page writes the rule tables.
     pub rules_path: PathBuf,
     /// Serializes the rule read-edit-write cycles. Every save writes the same temp path and
@@ -3257,22 +3260,25 @@ fn main() {
             // (rules notes included), and it never changes again under this process.
             let mut settings = Settings::load(&settings_path);
             crate::i18n::init(settings.language);
-            let (rules, mut rules_note) = crate::settings::load_rules(&config_dir);
+            let (rules, rules_note) = crate::settings::load_rules(&config_dir);
             // A pre-#417 rules file's never-captured list used to win over an allow switch. The
-            // loader strips it, so turn those switches off before any capture starts and say so.
+            // migration strips it from the file, so turn those switches off before any capture
+            // starts and say so on Access — not as a rejected rules file.
             let turned_off = crate::settings::migrate_legacy_denied_apps(&config_dir, &mut settings);
-            if !turned_off.is_empty() {
+            let app_access_note = if turned_off.is_empty() {
+                None
+            } else {
                 if let Err(error) = settings.save(&settings_path) {
                     eprintln!("tweakie: could not save the migrated allowlist: {error}");
                 }
-                rules_note = Some(fill(
+                Some(fill(
                     &tr(
-                        "rules.note-denied-apps-removed",
-                        "Apps that were both allowed and never captured are now off: {apps}. Turn one back on under Access if you want it captured.",
+                        "settings.access.app-access.migrated-denied-apps",
+                        "Apps that were both allowed and never captured are now off: {apps}. Turn one back on here if you want it captured.",
                     ),
                     &[("apps", &turned_off.join(", "))],
-                ));
-            }
+                ))
+            };
             // What Settings compares against to notice a hand edit between launches.
             let rules_mtime = std::fs::metadata(&rules_path)
                 .and_then(|meta| meta.modified())
@@ -3331,6 +3337,7 @@ fn main() {
                 settings: Mutex::new(settings),
                 rules: Mutex::new(rules),
                 rules_note: Mutex::new(rules_note),
+                app_access_note: Mutex::new(app_access_note),
                 rules_path,
                 rules_save: Mutex::new(()),
                 rules_mtime: Mutex::new(rules_mtime),

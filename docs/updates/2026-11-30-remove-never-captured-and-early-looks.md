@@ -27,10 +27,12 @@
     them. A test loads a pre-#417 file in both formats and round-trips it.
   - **A deny list that won over a switch stays honoured once.** The old list beat an allow switch,
     so load (and a hand-edit reload) reads `privacy.denied-apps` from the raw file before it is
-    stripped and turns those ids off in `settings.json`, persisting the change and showing a note
-    that names the apps. A file the loader rejects never applied its list and migrates nothing.
-    Tests cover the match, the second run and the rejected file. `capture_key` moved to
-    `common::app_key` so `probe-cli`'s freeze and the UI's recorder decide from one normalization.
+    stripped, turns those ids off in `settings.json`, and rewrites `rules.toml` without the list
+    so the migration runs once: a later re-enable is the user's answer and stays. The Access page
+    shows a note naming the apps, kept apart from the rejected-rules banner. A file the loader
+    rejects never applied its list and is left alone. Tests cover the match, the one-time rewrite,
+    the re-enable, and the rejected file. `capture_key` moved to `common::app_key` so
+    `probe-cli`'s freeze and the UI's recorder decide from one normalization.
   - **Wire version**. `PrivacyPolicy.denied_apps` was serialized in `ObserveRequest` and
     `SubscribeRequest`; its removal bumps `PROTOCOL_VERSION` from 2 to 3, so a mixed-version pair
     fails the handshake instead of silently ignoring an older peer's list (spec §6).

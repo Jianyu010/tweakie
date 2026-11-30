@@ -25,7 +25,8 @@ const UI = SettingsUI;
  *   hotkeyNote: string | null, recordActivity: boolean, rememberText: boolean,
  *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
- *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
+ *   platform: string, rulesNote: string | null, appAccessNote: string | null,
+ *   proactive: ProactiveSettings,
  *   proactiveConsent: string, looksActive: boolean, looksReason: string | null,
  *   usageRules: UsageRules, rulesChangedOnDisk: boolean }} SettingsState
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
@@ -425,6 +426,7 @@ async function refresh() {
 
   renderPermissions(s);
   renderAccessPill(s);
+  renderAppAccessNote(s);
   renderRulesBanner(s);
   flagPage("advanced", s.rulesChangedOnDisk || !!s.rulesNote);
   if (currentPage === "usage") loadUsage();
@@ -453,6 +455,18 @@ function renderAccessPill(s) {
     pill.textContent = tf(t("settings.access.pill.some", "{granted} of {total} granted"), { granted, total });
   }
   flagPage("access", missing > 0 || s.rulesChangedOnDisk || !!s.rulesNote);
+}
+
+/**
+ * The one-time #417 migration turned some switches off because the old never-captured list
+ * overruled them. The note says which, beside the switches themselves; it is not the rules
+ * banner, which only reports a rejected `rules.toml`.
+ * @param {SettingsState} s
+ */
+function renderAppAccessNote(s) {
+  const note = $("app-access-note");
+  note.hidden = !s.appAccessNote;
+  note.textContent = s.appAccessNote ?? "";
 }
 
 /** @param {SettingsState} s */
