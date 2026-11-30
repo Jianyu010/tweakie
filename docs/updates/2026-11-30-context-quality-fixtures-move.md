@@ -5,7 +5,9 @@
   `usecases/context-quality/scenario.toml` declares the `context-quality` eval family: the same
   header as a runner scenario, no `cases/`, and its `fixtures/<id>/scenario.json` manifests in
   the generated index instead of a cases table. `scripts/ci_usecases.py` validates every manifest
-  (id equals its directory, source/app/question labels present, judge facts, referenced raw and
-  history screenshots exist) and an eval family needs no runnable case, so the fixtures are
-  covered by the use-case tree's validity and index gate. No scenario content, arm or output
+  against the fields `usecase eval` requires (id equals its directory, source/app/question labels,
+  judge facts, compiled items and tiers, history frames, follow-up), and every screenshot must be
+  a plain name under the fixture directory that exists, as the eval's own path rule reads it; an
+  eval family needs no runnable case, so the fixtures are covered by the use-case tree's validity
+  and index gate. No scenario content, arm or output
   changed; `usecase eval`'s loader needs only the new root.

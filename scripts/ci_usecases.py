@@ -8,8 +8,9 @@ No model calls, no network, standard library only. It checks:
 3. every fixture a case names exists;
 4. every non-retired scenario has a runnable case at or below its `floor` tier;
 5. the nightly budget: twice the summed minutes of runnable nightly cases stays under the cap;
-6. an eval family's `fixtures/<id>/scenario.json` manifests parse, keep their ids equal to their
-   directory names and non-empty source/app labels, and name files that exist (#407);
+6. an eval family's `fixtures/<id>/scenario.json` manifests parse and match the fields
+   `usecase eval` requires, and every path they name stays inside the fixture directory and
+   exists (#407);
 7. the index in `usecases/README.md` is current (`--write` regenerates it).
 
 Run: `python3 scripts/ci_usecases.py [--write]`. Part of `make check`.
@@ -160,18 +161,26 @@ def load(tree: Path) -> tuple[list[Scenario], list[str]]:
                 problems.append(f"{rel(case_file)}: does not parse: {e}")
                 continue
             scenario.cases.append(Case(scenario.path.name, case_file.parent, case_data))
-        if data.get("family") in EVAL_FAMILIES:
+        if is_eval_family(data):
             for fixture_file in sorted(
                 scen_file.parent.glob("fixtures/*/scenario.json")
             ):
                 try:
                     fixture_data = json.loads(fixture_file.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as e:
+                except (OSError, ValueError) as e:
+                    # JSONDecodeError and UnicodeDecodeError are both ValueErrors.
                     problems.append(f"{rel(fixture_file)}: does not parse: {e}")
                     continue
                 scenario.evals.append(EvalFixture(fixture_file.parent, fixture_data))
         scenarios.append(scenario)
     return scenarios, problems
+
+
+def is_eval_family(data: dict) -> bool:
+    """Whether a scenario header names an eval family. A non-string `family` is reported by
+    `check_scenario`; it must never reach a set membership test, which would raise."""
+    family = data.get("family")
+    return isinstance(family, str) and family in EVAL_FAMILIES
 
 
 def rel(path: Path) -> str:
@@ -409,7 +418,7 @@ def check_tree(scenarios: list[Scenario]) -> list[str]:
     nightly_minutes = 0.0
     for s in scenarios:
         out += check_scenario(s)
-        if s.data.get("family") in EVAL_FAMILIES:
+        if is_eval_family(s.data):
             out += check_eval_fixtures(s)
         ids = [c.id for c in s.cases]
         out += [f"{rel(s.path)}: case id `{i}` is used twice" for i in sorted({i for i in ids if ids.count(i) > 1})]
@@ -434,7 +443,7 @@ def check_tree(scenarios: list[Scenario]) -> list[str]:
 
 
 def check_floor(s: Scenario) -> list[str]:
-    if s.data.get("family") in EVAL_FAMILIES:
+    if is_eval_family(s.data):
         # An eval family has no runner cases; its `fixtures/` tree is validated instead, and the
         # floor only names the cadence its eval run belongs to.
         return []
@@ -485,50 +494,22 @@ def check_eval_fixtures(s: Scenario) -> list[str]:
             out.append(f"{fwhere}: `raw` must be a table")
         else:
             out += check_fixture_raw(fwhere, fixture.path, raw)
-        compiled = d.get("compiled")
-        if not isinstance(compiled, list):
-            out.append(f"{fwhere}: `compiled` must be a list (empty for a D-group scenario)")
-        else:
-            for i, item in enumerate(compiled, 1):
-                if not isinstance(item, dict) or not all(
-                    isinstance(item.get(k), str) for k in ("tool", "source", "text")
-                ):
-                    out.append(
-                        f"{fwhere}: compiled item {i} needs string `tool`, `source` and `text`"
-                    )
-        judge = d.get("judge")
-        if not isinstance(judge, dict):
-            out.append(f"{fwhere}: `judge` must be a table")
-        else:
-            facts = judge.get("required_facts")
-            if not isinstance(facts, list) or not facts or not all(
-                isinstance(v, str) and v.strip() for v in facts
-            ):
-                out.append(
-                    f"{fwhere}: `judge.required_facts` must be a non-empty list of strings"
-                )
-            claims = judge.get("forbidden_claims", [])
-            if not isinstance(claims, list) or not all(isinstance(v, str) for v in claims):
-                out.append(f"{fwhere}: `judge.forbidden_claims` must be a list of strings")
+        out += check_fixture_compiled(fwhere, "compiled", d.get("compiled"))
+        out += check_fixture_judge(fwhere, "judge", d.get("judge"))
         history = d.get("history")
         if history is not None:
             if not isinstance(history, dict):
                 out.append(f"{fwhere}: `history` must be a table")
             else:
+                activity = history.get("recent_activity")
+                if activity is not None and not isinstance(activity, str):
+                    out.append(f"{fwhere}: `history.recent_activity` must be a string")
                 frames = history.get("earlier_frames", [])
                 if not isinstance(frames, list):
                     out.append(f"{fwhere}: `history.earlier_frames` must be a list")
                 else:
                     for i, frame in enumerate(frames, 1):
-                        if not isinstance(frame, dict) or not isinstance(
-                            frame.get("screenshot"), str
-                        ):
-                            out.append(f"{fwhere}: history frame {i} needs a `screenshot`")
-                        elif not (fixture.path / frame["screenshot"]).is_file():
-                            out.append(
-                                f"{fwhere}: history frame {i} screenshot "
-                                f"`{frame['screenshot']}` does not exist"
-                            )
+                        out += check_history_frame(fwhere, fixture.path, i, frame)
         follow = d.get("follow_up")
         if follow is not None:
             if not isinstance(follow, dict):
@@ -537,8 +518,12 @@ def check_eval_fixtures(s: Scenario) -> list[str]:
                 question = follow.get("question")
                 if not isinstance(question, str) or not question.strip():
                     out.append(f"{fwhere}: `follow_up.question` must be a non-empty string")
-                if not isinstance(follow.get("judge"), dict):
-                    out.append(f"{fwhere}: `follow_up.judge` must be a table")
+                out += check_fixture_judge(fwhere, "follow_up.judge", follow.get("judge"))
+                follow_compiled = follow.get("compiled")
+                if follow_compiled is not None:
+                    out += check_fixture_compiled(
+                        fwhere, "follow_up.compiled", follow_compiled
+                    )
                 follow_raw = follow.get("raw")
                 if follow_raw is not None:
                     if not isinstance(follow_raw, dict):
@@ -550,16 +535,97 @@ def check_eval_fixtures(s: Scenario) -> list[str]:
     return out
 
 
+# The wire names of `contracts::Tier` (kebab-case).
+FIXTURE_TIERS = {"text", "ui-tree", "ocr", "crop", "screenshot"}
+
+
 def check_fixture_raw(where: str, fixture_dir: Path, raw: dict) -> list[str]:
     out = [
         f"{where}: `raw.{key}` must be a string"
-        for key in ("app", "title", "screenshot")
+        for key in ("app", "title")
         if not isinstance(raw.get(key), str)
     ]
-    shot = raw.get("screenshot")
-    if isinstance(shot, str) and not (fixture_dir / shot).is_file():
-        out.append(f"{where}: `raw.screenshot` `{shot}` does not exist")
+    for key in ("url", "document"):
+        if raw.get(key) is not None and not isinstance(raw.get(key), str):
+            out.append(f"{where}: `raw.{key}` must be a string or null")
+    if "screenshot" not in raw:
+        out.append(f"{where}: `raw.screenshot` must be a string")
+    else:
+        out += check_fixture_file(where, fixture_dir, "raw.screenshot", raw["screenshot"])
     return out
+
+
+def check_fixture_compiled(where: str, label: str, compiled: object) -> list[str]:
+    if not isinstance(compiled, list):
+        return [f"{where}: `{label}` must be a list (empty for a D-group scenario)"]
+    out: list[str] = []
+    for i, item in enumerate(compiled, 1):
+        if not isinstance(item, dict) or not all(
+            isinstance(item.get(k), str) for k in ("tool", "source", "text")
+        ):
+            out.append(f"{where}: `{label}` item {i} needs string `tool`, `source` and `text`")
+            continue
+        tier = item.get("tier")
+        if tier is not None and (not isinstance(tier, str) or tier not in FIXTURE_TIERS):
+            out.append(
+                f"{where}: `{label}` item {i} `tier` must be one of {sorted(FIXTURE_TIERS)}"
+            )
+    return out
+
+
+def check_fixture_judge(where: str, label: str, judge: object) -> list[str]:
+    if not isinstance(judge, dict):
+        return [f"{where}: `{label}` must be a table"]
+    out: list[str] = []
+    facts = judge.get("required_facts")
+    if not isinstance(facts, list) or not facts or not all(
+        isinstance(v, str) and v.strip() for v in facts
+    ):
+        out.append(f"{where}: `{label}.required_facts` must be a non-empty list of strings")
+    claims = judge.get("forbidden_claims", [])
+    if not isinstance(claims, list) or not all(isinstance(v, str) for v in claims):
+        out.append(f"{where}: `{label}.forbidden_claims` must be a list of strings")
+    return out
+
+
+def check_history_frame(where: str, fixture_dir: Path, i: int, frame: object) -> list[str]:
+    if not isinstance(frame, dict):
+        return [f"{where}: history frame {i} must be a table"]
+    out: list[str] = []
+    if not isinstance(frame.get("label"), str):
+        out.append(f"{where}: history frame {i} needs a string `label`")
+    for key in ("display", "seconds_before"):
+        value = frame.get(key, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            out.append(f"{where}: history frame {i} `{key}` must be a whole number, 0 or more")
+    if "screenshot" not in frame:
+        out.append(f"{where}: history frame {i} needs a `screenshot`")
+    else:
+        out += check_fixture_file(
+            where, fixture_dir, f"history frame {i} screenshot", frame["screenshot"]
+        )
+    return out
+
+
+def check_fixture_file(where: str, fixture_dir: Path, label: str, name: object) -> list[str]:
+    """A path as `usecase eval`'s `safe_fixture_path` reads it: a plain name under the fixture
+    directory, with no absolute path, drive or `..`, and no symlink out of the directory."""
+    if not isinstance(name, str):
+        return [f"{where}: `{label}` must be a string"]
+    parts = [part for part in re.split(r"[\\/]", name) if part]
+    if (
+        not name.strip()
+        or re.match(r"^[A-Za-z]:", name)
+        or name.startswith(("/", "\\"))
+        or ".." in parts
+    ):
+        return [f"{where}: `{label}` `{name}` must stay inside the fixture directory"]
+    path = fixture_dir / name
+    if not path.is_file():
+        return [f"{where}: `{label}` `{name}` does not exist"]
+    if not path.resolve().is_relative_to(fixture_dir.resolve()):
+        return [f"{where}: `{label}` `{name}` must stay inside the fixture directory"]
+    return []
 
 
 def index(scenarios: list[Scenario]) -> str:
@@ -576,7 +642,7 @@ def index(scenarios: list[Scenario]) -> str:
             + (f" · guards #{d['feature_issue']}" if d.get("feature_issue") else "")
         )
         lines.append("")
-        if d.get("family") in EVAL_FAMILIES:
+        if is_eval_family(d):
             lines.append("Evaluation fixtures (read by `usecase eval`, not the case runner):")
             lines.append("")
             lines.append("| Scenario | Source · app | Question |")

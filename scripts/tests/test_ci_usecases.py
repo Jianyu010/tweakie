@@ -260,3 +260,46 @@ def test_eval_questions_are_made_safe_for_the_index_table(tmp_path):
     root = eval_tree(tmp_path, eval_manifest(question="A | B\nsecond line"))
     assert main(["--tree", str(root), "--write"]) == 0
     assert "A \\| B second line" in (root / "README.md").read_text()
+
+
+def test_a_non_string_family_is_reported_not_raised(tmp_path):
+    root = tree(tmp_path, ("one", case()), scenario=SCENARIO.replace('"read-screen"', '["read-screen"]'))
+    assert any("`family` must be a string" in p for p in problems(root))
+
+
+def test_an_invalid_utf8_manifest_is_reported_not_raised(tmp_path):
+    root = eval_tree(tmp_path)
+    (root / "eval-demo" / "fixtures" / "case-one" / "scenario.json").write_bytes(b"\xff\xfe{")
+    assert any("does not parse" in p for p in problems(root))
+
+
+def test_eval_manifest_matches_the_fields_the_eval_reads(tmp_path):
+    bad = eval_manifest()
+    bad["raw"]["url"] = 3
+    bad["compiled"][0]["tier"] = "pixels"
+    bad["history"] = {
+        "recent_activity": 5,
+        "earlier_frames": [{"screenshot": "screen.jpg"}],
+    }
+    bad["follow_up"] = {
+        "question": "and then?",
+        "compiled": [{"tool": "dom"}],
+        "judge": {"forbidden_claims": []},
+    }
+    found = problems(eval_tree(tmp_path, bad))
+    assert any("`raw.url` must be a string or null" in p for p in found)
+    assert any("`compiled` item 1 `tier` must be one of" in p for p in found)
+    assert any("`history.recent_activity` must be a string" in p for p in found)
+    assert any("history frame 1 needs a string `label`" in p for p in found)
+    assert any("`follow_up.compiled` item 1 needs string" in p for p in found)
+    assert any("`follow_up.judge.required_facts`" in p for p in found)
+
+
+def test_eval_manifest_paths_must_stay_inside_the_fixture(tmp_path):
+    outside = tmp_path / "secret.jpg"
+    outside.write_bytes(b"jpg")
+    for i, name in enumerate(("../secret.jpg", str(outside), "..\\secret.jpg")):
+        manifest = eval_manifest()
+        manifest["raw"]["screenshot"] = name
+        root = eval_tree(tmp_path / f"case{i}", manifest)
+        assert any("must stay inside the fixture directory" in p for p in problems(root)), name
