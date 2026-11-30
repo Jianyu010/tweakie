@@ -439,6 +439,7 @@
   "tray.settings": "设置…",
   "tray.quit": "退出 Tweakie",
   "rules.note-broken": "无法使用 rules.toml（{error}），当前生效的是内置默认值。修好文件后重启 Tweakie，或在相关页面上保存以替换它。",
+  "rules.note-denied-apps-removed": "以下应用同时在允许列表和永不捕获列表中，现已关闭：{apps}。如需捕获其中一个，请在访问权限页重新打开。",
   "rules.note-unreadable": "无法读取 rules.toml（{error}），当前生效的是内置默认值。",
   "panel.freshness.live": "实时",
   "panel.freshness.saved": "已保存",

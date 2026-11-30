@@ -22,7 +22,7 @@ use crate::companion::{
 };
 use crate::i18n::{LanguageSetting, fill, tr};
 use crate::settings::{
-    AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, looks_like_path,
+    AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, Settings, looks_like_path,
     normalize_path_id,
 };
 use crate::{App, PANEL, PANEL_WIDTH, lock};
@@ -1521,7 +1521,7 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     // A reload is another read-edit-write: a save landing between its read and swap would be
     // overwritten in memory while the file holds the newer set (F5).
     let _save = lock(&state.rules_save);
-    let (loaded, note) = match state.rules_path.parent() {
+    let (loaded, mut note) = match state.rules_path.parent() {
         Some(dir) => crate::settings::load_rules(dir),
         None => (
             rules::RuleSet::default(),
@@ -1531,6 +1531,29 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
             )),
         ),
     };
+    // The reloaded file may still carry the pre-#417 never-captured list: turn the matching
+    // allow switches off before the reloaded policy takes effect, and save the removal.
+    if let Some(dir) = state.rules_path.parent() {
+        let turned_off = {
+            let mut settings = lock(&state.settings);
+            let turned_off = crate::settings::migrate_legacy_denied_apps(dir, &mut settings);
+            if !turned_off.is_empty()
+                && let Err(error) = settings.save(&Settings::path(dir.to_path_buf()))
+            {
+                eprintln!("tweakie: could not save the migrated allowlist: {error}");
+            }
+            turned_off
+        };
+        if !turned_off.is_empty() && note.is_none() {
+            note = Some(fill(
+                &tr(
+                    "rules.note-denied-apps-removed",
+                    "Apps that were both allowed and never captured are now off: {apps}. Turn one back on under Access if you want it captured.",
+                ),
+                &[("apps", &turned_off.join(", "))],
+            ));
+        }
+    }
     *lock(&state.rules) = loaded.clone();
     *lock(&state.rules_note) = note;
     // A reload adopts the file as it is now; only a later hand edit is a change again.

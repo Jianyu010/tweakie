@@ -526,14 +526,17 @@ impl ProbeService for DaemonService {
             Some(self.recorder.snapshot(Duration::from_secs(600)))
         });
         // The caller sent its effective allowlist in `request.policy.allow`; an app outside it
-        // (or one that could not be identified) is excluded, so the store fails closed.
+        // (or one that could not be identified) is excluded, so the store fails closed. The key
+        // normalization is the UI's own (`common::app_key`): otherwise a stored path form or
+        // surrounding whitespace could pass recording and fail this freeze, or the reverse.
         let app_allowed = packet.app_id.as_deref().is_some_and(|id| {
-            !id.is_empty()
+            let key = common::app_key(id);
+            !key.is_empty()
                 && request
                     .policy
                     .allow
                     .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(id))
+                    .any(|allowed| common::app_key(allowed) == key)
         });
         let capture = probe::api::CapturePolicy {
             paused: false,

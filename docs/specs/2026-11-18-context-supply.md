@@ -713,7 +713,7 @@ Frozen(Box<FreezeResponse>),     // ContextPayload + 可选 ScreenMeta；只回�
 
 **鉴权**：今天常规探测消息（`GetCapabilities`/`Observe`/`Subscribe`/`Cancel`/`Heartbeat`，`probe.rs:27-39`）**没有任何鉴权**，只靠 loopback 绑定；只有 `FetchMedia` 带 per-launch bearer（`probe.rs:43`；投递 `probe/src/server.rs:410`、校验 `:538`、拒绝 `:541`）。两条新消息都碰到正文/焦点，必须沿用 ADR-0008 的 per-launch bearer（`:63-66`），`Freeze` 请求还要带 `CapturePolicy`（今天已存在：`driver/src/lib.rs:429`、`src/media-manager/src/media.rs:33`）；无 token 一律拒绝。`Frozen` 只回元数据（`MediaRef`），图片字节照旧走 `FetchMedia`（ADR-0008，Accepted）。
 
-**协议版本**：按 ADR-0008 的既定规则（`:61-62`）——"附加变更不升 `PROTOCOL_VERSION`，只有既有字段含义变了才升"。`Freeze`/`Frozen` 是附加；但 2026-11-27 删除 `Presence`（#408）是既有 schema 的破坏性变更，`PROTOCOL_VERSION` 升到 2。S5-6 删 `earlier_frames` / `AttentionTail.frames` 时再升。
+**协议版本**：按 ADR-0008 的既定规则（`:61-62`）——"附加变更不升 `PROTOCOL_VERSION`，只有既有字段含义变了才升"。`Freeze`/`Frozen` 是附加；但 2026-11-27 删除 `Presence`（#408）是既有 schema 的破坏性变更，`PROTOCOL_VERSION` 升到 2。**2026-11-30 删除 `PrivacyPolicy.denied_apps`（#417）也是删除，升到 3**：该结构不带 `deny_unknown_fields`，不升版本会让旧对端的 deny list 被静默忽略而不是握手失败；应用策略改为 allowlist，随 `CapturePolicySnapshot.allow` 传递。S5-6 删 `earlier_frames` / `AttentionTail.frames` 时再升。
 
 **端口方向**：`SensePort` 的 trait 定义放 **probe**（L3，与 `MediaPort` 同侧——probe 拥有感观采集，端口随实现方走；`contracts` 是 "plain serde data, no logic" 的 L0，不放 trait），ui 只消费。v1 稿"先在 UI 侧定义 `SensePort`"方向反了：ui 是 L5，实现方不能依赖消费方。分阶段：先 `LocalSense`（逻辑进 probe crate 但同进程），S7 换 `ProbeSense`（真拆进程）。
 

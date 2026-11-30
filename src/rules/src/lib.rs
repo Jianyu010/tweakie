@@ -12,4 +12,5 @@ mod tables;
 pub use tables::{
     ActivationResponse, ActivationRule, ActivationRules, BudgetRules, DebounceRules, PersonaRules,
     PrivacyRules, ProactiveRules, RuleError, RuleSet, RuleViolation, UsageRules,
+    legacy_denied_apps,
 };

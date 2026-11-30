@@ -15,7 +15,12 @@ use crate::{Budget, ContextBundle, Issue, MediaId};
 /// 2 removed `ProbeMessage::Presence`, which was defined but never produced or consumed
 /// (#408). A peer that still sends it now fails to parse, so the version moves with it; the
 /// migration is the removal itself, since no build ever emitted the message.
-pub const PROTOCOL_VERSION: u32 = 2;
+///
+/// 3 removed `PrivacyPolicy.denied_apps` (#417). The struct keeps `serde(default)` without
+/// `deny_unknown_fields`, so without the bump an older peer's deny list would be silently
+/// ignored instead of failing the handshake; the app policy is now the allowlist, carried as
+/// `CapturePolicySnapshot.allow`.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Correlates every request/response pair on the link.
 pub type RequestId = String;

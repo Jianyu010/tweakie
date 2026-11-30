@@ -235,15 +235,6 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The driver's key form (trimmed, case-folded; Windows path separators folded to `\`), so a
 /// "never captured" entry matches the allowlist entry it mirrors the way the driver matches them.
-fn capture_key(value: &str) -> String {
-    let value = value.trim().to_lowercase();
-    if cfg!(target_os = "windows") {
-        value.replace('/', "\\")
-    } else {
-        value
-    }
-}
-
 /// The resident Probe the ask takes its look from, when the launcher configured one: its
 /// loopback address plus the per-launch bearer it was started with (delivered out of band, never
 /// argv). Opt-in by construction: without both, the look stays in this process as it always did.
@@ -535,11 +526,11 @@ impl App {
     /// Whether `id` may be captured: it is on the Settings allowlist. The cat's attention feed
     /// asks the same question as the Recorder, and the allowlist is its only answer.
     pub fn capture_allows(&self, id: &str) -> bool {
-        let key = capture_key(id);
+        let key = common::app_key(id);
         lock(&self.settings)
             .allowed_apps
             .iter()
-            .any(|app| capture_key(&app.id) == key)
+            .any(|app| common::app_key(&app.id) == key)
     }
 
     /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
@@ -3264,9 +3255,24 @@ fn main() {
             let rules_path = config_dir.join("rules.toml");
             // Settings first: the interface language is resolved before any string is built
             // (rules notes included), and it never changes again under this process.
-            let settings = Settings::load(&settings_path);
+            let mut settings = Settings::load(&settings_path);
             crate::i18n::init(settings.language);
-            let (rules, rules_note) = crate::settings::load_rules(&config_dir);
+            let (rules, mut rules_note) = crate::settings::load_rules(&config_dir);
+            // A pre-#417 rules file's never-captured list used to win over an allow switch. The
+            // loader strips it, so turn those switches off before any capture starts and say so.
+            let turned_off = crate::settings::migrate_legacy_denied_apps(&config_dir, &mut settings);
+            if !turned_off.is_empty() {
+                if let Err(error) = settings.save(&settings_path) {
+                    eprintln!("tweakie: could not save the migrated allowlist: {error}");
+                }
+                rules_note = Some(fill(
+                    &tr(
+                        "rules.note-denied-apps-removed",
+                        "Apps that were both allowed and never captured are now off: {apps}. Turn one back on under Access if you want it captured.",
+                    ),
+                    &[("apps", &turned_off.join(", "))],
+                ));
+            }
             // What Settings compares against to notice a hand edit between launches.
             let rules_mtime = std::fs::metadata(&rules_path)
                 .and_then(|meta| meta.modified())

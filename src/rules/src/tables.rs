@@ -62,6 +62,28 @@ fn strip_removed_json(value: &mut serde_json::Value) {
     root.remove("apps");
 }
 
+/// The `privacy.denied-apps` list a file from before #417 carried, read before the loader strips
+/// it. The app turns those ids' allow switches off, because the deny list used to win over an
+/// allow switch and removing it must not make an app the user chose never to capture capturable.
+/// Call only after [`RuleSet::from_toml`] accepted the same text: a file the loader rejected never
+/// had its list in effect either.
+pub fn legacy_denied_apps(text: &str) -> Vec<String> {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    value
+        .get("privacy")
+        .and_then(|privacy| privacy.get("denied-apps"))
+        .and_then(toml::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl RuleSet {
     /// Parse a TOML data file; unmentioned fields keep the defaults. Fails on unknown fields
     /// (a typo'd key is a bug, not a preference) and on any table failing [`RuleSet::validate`].
@@ -797,6 +819,8 @@ mod tests {
         assert_eq!(set.debounce.selection_stable_ms, 900);
         assert!(!set.privacy.respect_capture_pause);
         assert_eq!(set.proactive.look_every_secs, 600);
+        assert_eq!(legacy_denied_apps(text), ["BankApp"]);
+        assert!(legacy_denied_apps("not toml").is_empty());
         let rewritten = set.to_toml().unwrap();
         for removed in ["denied-apps", "dwell", "idle-return", "[apps]"] {
             assert!(
