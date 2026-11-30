@@ -437,7 +437,7 @@ impl OsDriver for MacDriver {
                             message: "the bound window was closed before the accessibility read"
                                 .into(),
                         }
-                    });
+                    })
                 }
             }
         })
