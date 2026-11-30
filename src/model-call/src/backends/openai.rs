@@ -155,6 +155,7 @@ impl AgentProvider for OpenAiProvider {
             model: Some(self.model.clone()),
             api_key: self.api_key.clone(),
             max_tokens: DEFAULT_MAX_TOKENS,
+            ..InferenceConfig::default()
         })?;
         Ok(Arc::new(inference))
     }

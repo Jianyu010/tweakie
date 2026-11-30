@@ -40,6 +40,15 @@ pub enum Backend {
     OpenAiCompatible,
 }
 
+/// How an Anthropic-protocol endpoint expects the key. Anthropic's API and relays that follow its
+/// Messages API take `x-api-key`; Claude Code's gateway setup takes a Bearer token.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AnthropicAuth {
+    #[default]
+    ApiKey,
+    Bearer,
+}
+
 /// Everything the client needs to reach a model. The app builds it from Settings and the OS
 /// secret store: the backend and model fields match the agent provider's Settings, and the key is
 /// whichever secret the chosen API choice stores.
@@ -53,6 +62,9 @@ pub struct InferenceConfig {
     pub model: Option<String>,
     /// API key; Anthropic requires one, an OpenAI-compatible local gateway may not.
     pub api_key: Option<String>,
+    /// How an Anthropic endpoint wants the key. Ignored by an OpenAI-compatible endpoint, which
+    /// always sends `Authorization: Bearer` when a key is set.
+    pub auth: AnthropicAuth,
     /// Largest answer the model may return.
     pub max_tokens: u32,
 }
@@ -64,6 +76,7 @@ impl Default for InferenceConfig {
             base_url: None,
             model: None,
             api_key: None,
+            auth: AnthropicAuth::ApiKey,
             max_tokens: DEFAULT_MAX_TOKENS,
         }
     }
@@ -86,6 +99,7 @@ impl fmt::Debug for InferenceConfig {
                 "api_key",
                 &self.api_key.as_ref().map(|_| "<set>").unwrap_or("<unset>"),
             )
+            .field("auth", &self.auth)
             .field("max_tokens", &self.max_tokens)
             .finish()
     }
@@ -95,6 +109,7 @@ pub(crate) struct Client {
     backend: Backend,
     url: String,
     api_key: Option<String>,
+    auth: AnthropicAuth,
     model: String,
     max_tokens: u32,
     http: reqwest::blocking::Client,
@@ -170,6 +185,7 @@ impl Client {
             backend: config.backend,
             url,
             api_key: api_key.map(str::to_owned),
+            auth: config.auth,
             model,
             max_tokens: config.max_tokens,
             http,
@@ -277,13 +293,22 @@ impl Client {
         if !system.is_empty() {
             body["system"] = json!(system);
         }
+        let mut headers = vec![
+            ("content-type", "application/json".into()),
+            ("anthropic-version", "2023-06-01".into()),
+        ];
+        match self.auth {
+            AnthropicAuth::ApiKey => {
+                headers.push(("x-api-key", self.api_key.clone().unwrap_or_default()))
+            }
+            AnthropicAuth::Bearer => headers.push((
+                "authorization",
+                format!("Bearer {}", self.api_key.clone().unwrap_or_default()),
+            )),
+        }
         Request {
             url: self.url.clone(),
-            headers: vec![
-                ("content-type", "application/json".into()),
-                ("x-api-key", self.api_key.clone().unwrap_or_default()),
-                ("anthropic-version", "2023-06-01".into()),
-            ],
+            headers,
             body,
         }
     }
@@ -586,6 +611,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 512,
+            ..InferenceConfig::default()
         }
     }
 
@@ -619,6 +645,26 @@ mod tests {
         assert_eq!(content[0]["type"], "image");
         assert!(content[0]["source"]["data"].as_str().unwrap().len() > 3);
         assert_eq!(content[1]["type"], "text");
+    }
+
+    #[test]
+    fn a_bearer_endpoint_gets_an_authorization_header() {
+        // Claude Code's gateway convention: the same key, in the header the CLI would use.
+        let client = Client::new(InferenceConfig {
+            auth: AnthropicAuth::Bearer,
+            ..config(Backend::Anthropic)
+        })
+        .expect("client");
+        let request = client.request("", "q", &[], json!({ "type": "object" }));
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| *name == "authorization")
+                .map(|(_, value)| value.as_str()),
+            Some("Bearer sk-test")
+        );
+        assert!(!request.headers.iter().any(|(name, _)| *name == "x-api-key"));
     }
 
     #[test]
@@ -825,6 +871,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 16,
+            ..InferenceConfig::default()
         })
         .expect("client");
         let issue = client
@@ -955,6 +1002,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: None,
             max_tokens: 16,
+            ..InferenceConfig::default()
         })
         .expect("client");
         let issue = client

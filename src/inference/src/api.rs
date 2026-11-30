@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use crate::clients::Client;
 pub use crate::clients::{
-    ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_MODEL, Backend, DEFAULT_MAX_TOKENS, InferenceConfig,
-    OPENAI_BASE_URL,
+    ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_MODEL, AnthropicAuth, Backend, DEFAULT_MAX_TOKENS,
+    InferenceConfig, OPENAI_BASE_URL,
 };
 pub use crate::judge::{JudgeInput, MAX_LINE_CHARS, judge};
 pub use crate::schema::Schema;
@@ -182,7 +182,7 @@ mod tests {
             base_url: Some(format!("{base}/v1")),
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
-            max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let answer: Answer = inference
@@ -226,6 +226,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let answer: Answer = inference
@@ -250,6 +251,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let answer: Answer = inference
@@ -275,6 +277,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let answer: Answer = inference

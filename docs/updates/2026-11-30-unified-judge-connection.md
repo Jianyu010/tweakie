@@ -6,9 +6,13 @@
   - `model-call` now owns the one connection. `AgentProvider::structured()` returns a one-shot
     `inference::api::StructuredAgent` built from the endpoint, key, model and image support the
     provider already uses for `ask`: Anthropic and OpenAI-compatible providers delegate to
-    `inference`, and a Claude Code API-key endpoint does too. A Claude Code subscription login has
-    no structured endpoint and reports `Unsupported` with the reason.
-  - `inference` exposes the trait and drops the scheme gate entirely: a user-configured endpoint
+    `inference`, and a Claude Code API-key endpoint does too, with the CLI's key convention
+    (`x-api-key` on Anthropic's API, a Bearer token on a gateway). A Claude Code subscription
+    login has no structured endpoint and reports `Unsupported` with the reason; a gateway with no
+    model id does too, because the CLI's own default model cannot be named from Settings.
+  - `inference` exposes the trait, gains an `AnthropicAuth` choice (the same key as `x-api-key`
+    or as a Bearer token, per the connection's convention), and drops the scheme gate entirely:
+    a user-configured endpoint
     is used as given, matching the ask path (the user's network may be a relay such as the one
     Claude Code already reaches). Redirects are still refused and an invalid header key is still
     rejected; an unconfigured `Inference` still returns `Unsupported`. `infer_with_system` now

@@ -4,7 +4,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use contracts::{Issue, IssueKind};
-use inference::api::{Backend, DEFAULT_MAX_TOKENS, Inference, InferenceConfig, StructuredAgent};
+use inference::api::{
+    AnthropicAuth, Backend, DEFAULT_MAX_TOKENS, Inference, InferenceConfig, StructuredAgent,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -318,6 +320,12 @@ impl AgentProvider for ClaudeCodeProvider {
     /// Only an API-key endpoint has a one-shot HTTP endpoint behind it. The subscription login
     /// lives in the CLI, so a look through it has no structured call to make; say so rather than
     /// leave the toggle speaking about a look that will never happen.
+    ///
+    /// The endpoint is called the way the CLI calls it: `x-api-key` for Anthropic's own API, a
+    /// Bearer token for a gateway (see [`ClaudeCodeEndpoint::key_variable`]). With no model in
+    /// Settings the CLI uses its own default, which cannot be named here; a gateway therefore
+    /// needs a model id before a look can share the ask's connection, while Anthropic's API takes
+    /// inference's small judge default (what a blank model meant before #415).
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, Issue> {
         let Some(endpoint) = &self.endpoint else {
             return Err(Issue::new(
@@ -327,11 +335,25 @@ impl AgentProvider for ClaudeCodeProvider {
                  them.",
             ));
         };
+        let official = endpoint.is_official();
+        if endpoint.model.is_none() && !official {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "proactive looks need a model id for this Claude Code endpoint: the CLI's own \
+                 default model cannot be named from Settings, so the look could call a different \
+                 model than the ask. Set a model to enable proactive looks.",
+            ));
+        }
         let inference = Inference::new(InferenceConfig {
             backend: Backend::Anthropic,
             base_url: endpoint.base_url.clone(),
             model: endpoint.model.clone(),
             api_key: Some(endpoint.api_key.clone()),
+            auth: if official {
+                AnthropicAuth::ApiKey
+            } else {
+                AnthropicAuth::Bearer
+            },
             max_tokens: DEFAULT_MAX_TOKENS,
         })?;
         Ok(Arc::new(inference))
@@ -520,6 +542,7 @@ mod tests {
     use super::stream::{Event, parse, status_for_tool};
     use super::*;
     use contracts::ContextBundle;
+    use inference::api::ANTHROPIC_DEFAULT_MODEL;
     use media_manager::api::ConversationTurn;
 
     #[test]
@@ -815,6 +838,39 @@ mod tests {
         };
         let agent = provider.structured().expect("a one-shot endpoint");
         assert_eq!(agent.model().as_deref(), Some("glm-5"));
+    }
+
+    #[test]
+    fn a_gateway_without_a_model_cannot_share_the_asks_model() {
+        // The CLI's own default is not nameable from Settings, so the look would call some other
+        // model; say so instead of reporting Ready and staying silent on every call.
+        let provider = ClaudeCodeProvider {
+            endpoint: Some(ClaudeCodeEndpoint {
+                base_url: Some("http://relay.example".into()),
+                api_key: "sk-test".into(),
+                model: None,
+            }),
+            ..ClaudeCodeProvider::new("/bin/claude")
+        };
+        let Err(issue) = provider.structured() else {
+            panic!("a gateway needs a model id");
+        };
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+        assert!(issue.message.contains("model id"), "{issue}");
+    }
+
+    #[test]
+    fn an_official_endpoint_without_a_model_uses_the_judge_default() {
+        let provider = ClaudeCodeProvider {
+            endpoint: Some(endpoint(None)),
+            ..ClaudeCodeProvider::new("/bin/claude")
+        };
+        let agent = provider.structured().expect("a one-shot endpoint");
+        assert_eq!(
+            agent.model().as_deref(),
+            Some(ANTHROPIC_DEFAULT_MODEL),
+            "Anthropic's API serves the small judge default"
+        );
     }
 
     /// Live end-to-end call through the local Claude Code CLI. Opt in with TWEAKIE_LIVE=1.

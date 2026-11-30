@@ -356,6 +356,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let said = vec!["Still on the guide.".to_owned()];
@@ -405,6 +406,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let issue = judge(

@@ -189,6 +189,7 @@ impl AgentProvider for AnthropicProvider {
             model: Some(self.model.clone()),
             api_key: Some(self.api_key.clone()),
             max_tokens: DEFAULT_MAX_TOKENS,
+            ..InferenceConfig::default()
         })?;
         Ok(Arc::new(inference))
     }

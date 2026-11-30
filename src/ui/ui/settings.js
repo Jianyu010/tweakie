@@ -1568,6 +1568,14 @@ proactiveForm = UI.form({
     const reason = state?.looksReason ?? looksReason;
     const enabled =
       state?.view?.enabled ?? /** @type {HTMLInputElement} */ ($("p-enabled")).checked;
+    // The switch is the user's own choice; it is not a missing-endpoint problem, so it comes
+    // first and never carries a reason.
+    if (!enabled) {
+      return t(
+        "settings.proactive.saved-while-off",
+        "Proactive settings saved. Proactive looks are off, so they wait until you turn them on.",
+      );
+    }
     if (!active) {
       return tf(
         t(
@@ -1577,12 +1585,7 @@ proactiveForm = UI.form({
         { reason: looksReasonText(reason) },
       );
     }
-    return enabled
-      ? t("settings.proactive.saved", "Proactive settings saved and in effect.")
-      : t(
-          "settings.proactive.saved-while-off",
-          "Proactive settings saved. Proactive looks are off, so they wait until you turn them on.",
-        );
+    return t("settings.proactive.saved", "Proactive settings saved and in effect.");
   },
 });
 
