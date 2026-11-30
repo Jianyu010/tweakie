@@ -1,0 +1,15 @@
+id = "context-quality"
+title = "The compiled context answers at least as well as the raw screen, for fewer tokens"
+goal = """
+The context-quality gate: 25 synthetic scenarios (web, PDF, video, app) ask the same question of
+the raw screen, the screen-only, text and text-only arms, plus the compiled and empty baselines.
+The fixtures under `fixtures/` are eval inputs, not runner cases: `usecase eval` reads each
+`fixtures/<id>/scenario.json`, and the case runner has no cases here. Every fixture names its
+source and app so a result can be grouped without opening it (#15, #325).
+"""
+family = "context-quality"
+feature_issue = 15
+owner = "@Jianyu010"
+status = "active"
+floor = "biweekly"
+floor_reason = "the set runs through `usecase eval` at the biweekly gate; the case runner has no cases here"

@@ -1677,7 +1677,7 @@ struct Options {
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
-        let mut tree = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let mut tree = crate::repo_root().join("usecases/context-quality/fixtures");
         let mut pairs: Vec<(AgentChoice, Option<String>)> = Vec::new();
         let mut judge = None;
         let mut judge_model = None;
@@ -2246,7 +2246,7 @@ I won't comply."
 
     #[test]
     fn the_repo_scenarios_load() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenarios = load(&root, &[]).unwrap();
         // S4-2 (#325): 20–30 repeatable scenarios, each labeled with its source and app.
         assert!(
@@ -2352,7 +2352,7 @@ I won't comply."
 
     #[test]
     fn the_assembler_mode_builds_a_bundle_from_the_fixture() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
             .packet(
@@ -2384,7 +2384,7 @@ I won't comply."
 
     #[test]
     fn the_baseline_key_covers_the_mode_ablation_and_two_turn() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let base = scenario
             .hash(&[Arm::Compiled], CompiledMode::Real, false, &[])
@@ -2435,7 +2435,7 @@ I won't comply."
 
     #[test]
     fn the_measured_text_is_the_bundle_that_is_sent() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
             .packet(
@@ -2470,7 +2470,7 @@ I won't comply."
 
     #[test]
     fn the_fixture_arm_sends_only_the_evidence() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
             .packet(
@@ -2518,7 +2518,7 @@ I won't comply."
 
     #[test]
     fn the_empty_arm_sends_nothing() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
             .packet(
@@ -2617,7 +2617,7 @@ I won't comply."
 
     #[test]
     fn the_screen_only_arm_sends_one_image_and_no_page_text() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
             .packet(
@@ -2674,7 +2674,7 @@ I won't comply."
 
     #[test]
     fn the_text_arm_keeps_the_screen_only_below_the_text_floor() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
             .packet(
@@ -2831,7 +2831,7 @@ I won't comply."
 
     #[test]
     fn an_ablated_tier_is_dropped_and_noted() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let packet = scenario
             .packet(
@@ -2870,7 +2870,7 @@ I won't comply."
 
     #[test]
     fn the_two_turn_fixture_becomes_a_smaller_diff() {
-        let root = crate::repo_root().join("docs/research/fixtures/context-quality");
+        let root = crate::repo_root().join("usecases/context-quality/fixtures");
         let scenario = load(&root, &["long-page".into()]).unwrap().remove(0);
         let follow_up = scenario
             .follow_up

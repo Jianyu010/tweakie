@@ -8,7 +8,8 @@
   time.
 - Related: #4 (compiler v1), #12 (provenance and trust tags), #14 (YouTube and PDF adapters),
   #109 (script-aware token estimates), #152 (provider token usage), #81 (the use-case reservoir).
-- Fixtures: [`fixtures/context-quality/`](fixtures/context-quality/SOURCES.md).
+- Fixtures: [`usecases/context-quality/fixtures/`](../../usecases/context-quality/fixtures/SOURCES.md)
+  (moved out of `docs/research/` by #407; the use-case tree validates and indexes them).
 
 ## 1. Question
 
@@ -90,7 +91,7 @@ scenario (mapped to the app's real id or executable) to `[apps] visual`:
 
 ```bash
 cargo run -p usecase -- eval \
-    --tree docs/research/fixtures/context-quality \
+    --tree usecases/context-quality/fixtures \
     --agent anthropic-api --model MODEL \
     --judge anthropic-api --judge-model JUDGE \
     --repeats 1 --arms screen-only,raw,text,text-only \
@@ -269,7 +270,7 @@ The runner is `usecase`. Its `eval` command reads this directory, runs each
 ```bash
 # the whole pipeline against raw, with the no-context baseline
 cargo run -p usecase -- eval \
-    --tree docs/research/fixtures/context-quality \
+    --tree usecases/context-quality/fixtures \
     --agent anthropic-api --model MODEL_A \
     --agent anthropic-api --model MODEL_B \
     --judge anthropic-api --judge-model JUDGE \
@@ -312,7 +313,7 @@ not):
 
 ```bash
 cargo run -p usecase -- eval \
-    --tree docs/research/fixtures/context-quality \
+    --tree usecases/context-quality/fixtures \
     --agent anthropic-api --model DeepSeek-V4.1-Flash-1017 \
     --agent anthropic-api --model Qwen3.8-Flash \
     --judge anthropic-api --judge-model GLM-5.3-Flash \
@@ -459,7 +460,7 @@ single-cell retest, not a full re-run of the baseline.
 
 ```
 docs/research/2026-10-28-context-quality-evaluation.md   this document
-docs/research/fixtures/context-quality/
+usecases/context-quality/fixtures/
   SOURCES.md            what every fixture is and how it was generated
   build.py              renders page.html -> screen.jpg and soil-study.pdf
   <scenario>/page.html  the synthetic page

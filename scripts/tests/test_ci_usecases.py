@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 from pathlib import Path
 
 from scripts.ci_usecases import INDEX_END, INDEX_START, TREE, check_tree, load, main
@@ -172,3 +174,89 @@ def test_budget_has_an_upper_bound(tmp_path):
 def test_scenario_reasons_are_strings(tmp_path):
     scen = SCENARIO + "floor_reason = 3\n"
     assert any("`floor_reason` must be a string" in p for p in problems(tree(tmp_path, ("one", case()), scenario=scen)))
+
+
+EVAL_SCENARIO = """
+id = "eval-demo"
+title = "Eval demo"
+goal = "Proves the eval family."
+family = "context-quality"
+owner = "@x"
+status = "active"
+floor = "biweekly"
+floor_reason = "eval fixtures run at the biweekly gate"
+"""
+
+
+def eval_manifest(**over) -> dict:
+    data = {
+        "id": "case-one",
+        "title": "Case one",
+        "source": "web",
+        "app": "browser",
+        "question": "What is below the fold?",
+        "raw": {"app": "Chrome", "title": "Example", "screenshot": "screen.jpg"},
+        "compiled": [{"tool": "dom", "source": "https://example.test", "text": "the answer"}],
+        "judge": {"required_facts": ["the answer"]},
+    }
+    data.update(over)
+    return data
+
+
+def eval_tree(tmp: Path, manifest: dict | None = None) -> Path:
+    """A tree with one eval family `eval-demo` and one fixture `case-one`."""
+    root = tmp / "usecases"
+    family = root / "eval-demo"
+    fixture = family / "fixtures" / "case-one"
+    fixture.mkdir(parents=True)
+    (fixture / "screen.jpg").write_bytes(b"jpg")
+    (fixture / "scenario.json").write_text(
+        json.dumps(manifest if manifest is not None else eval_manifest()), encoding="utf-8"
+    )
+    (family / "scenario.toml").write_text(EVAL_SCENARIO)
+    (root / "README.md").write_text(f"# x\n\n{INDEX_START}\n{INDEX_END}\n")
+    return root
+
+
+def test_an_eval_family_needs_no_cases_and_is_indexed(tmp_path):
+    root = eval_tree(tmp_path)
+    assert problems(root) == []
+    assert main(["--tree", str(root), "--write"]) == 0
+    readme = (root / "README.md").read_text()
+    assert "Evaluation fixtures" in readme
+    assert "(eval-demo/fixtures/case-one/scenario.json)" in readme
+
+
+def test_an_eval_family_needs_at_least_one_fixture(tmp_path):
+    root = eval_tree(tmp_path)
+    shutil.rmtree(root / "eval-demo" / "fixtures" / "case-one")
+    assert any("at least one" in p for p in problems(root))
+
+
+def test_eval_manifest_id_and_files_are_checked(tmp_path):
+    root = eval_tree(tmp_path, eval_manifest(id="Other"))
+    assert any("slug equal to the directory name" in p for p in problems(root))
+    raw = eval_manifest()
+    raw["raw"]["screenshot"] = "missing.jpg"
+    root = eval_tree(tmp_path / "second", raw)
+    assert any("`raw.screenshot` `missing.jpg` does not exist" in p for p in problems(root))
+
+
+def test_eval_manifest_labels_and_facts_are_checked(tmp_path):
+    root = eval_tree(tmp_path, eval_manifest(source="  "))
+    assert any("`source` must be a non-empty string" in p for p in problems(root))
+    facts = eval_manifest()
+    facts["judge"]["required_facts"] = []
+    root = eval_tree(tmp_path / "second", facts)
+    assert any("`judge.required_facts`" in p for p in problems(root))
+
+
+def test_an_eval_manifest_may_have_no_compiled_evidence(tmp_path):
+    # The D group (login wall, JS-only canvas, scan, silent video) runs with no ideal text.
+    assert problems(eval_tree(tmp_path, eval_manifest(compiled=[]))) == []
+
+
+def test_eval_questions_are_made_safe_for_the_index_table(tmp_path):
+    root = eval_tree(tmp_path, eval_manifest(question="A | B\nsecond line"))
+    assert main(["--tree", str(root), "--write"]) == 0
+    assert "A \\| B second line" in (root / "README.md").read_text()

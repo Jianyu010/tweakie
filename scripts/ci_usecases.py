@@ -8,7 +8,9 @@ No model calls, no network, standard library only. It checks:
 3. every fixture a case names exists;
 4. every non-retired scenario has a runnable case at or below its `floor` tier;
 5. the nightly budget: twice the summed minutes of runnable nightly cases stays under the cap;
-6. the index in `usecases/README.md` is current (`--write` regenerates it).
+6. an eval family's `fixtures/<id>/scenario.json` manifests parse, keep their ids equal to their
+   directory names and non-empty source/app labels, and name files that exist (#407);
+7. the index in `usecases/README.md` is current (`--write` regenerates it).
 
 Run: `python3 scripts/ci_usecases.py [--write]`. Part of `make check`.
 """
@@ -16,6 +18,7 @@ Run: `python3 scripts/ci_usecases.py [--write]`. Part of `make check`.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import re
 import sys
@@ -33,7 +36,11 @@ UC = re.compile(r"^UC-\d{3}$")
 TIERS = ["nightly", "weekly", "biweekly"]
 CASE_STATUS = {"documented", "probation", "active", "quarantined", "retired"}
 SCENARIO_STATUS = {"active", "retired"}
-FAMILIES = {"read-screen", "recent-activity", "compiled-context"}
+FAMILIES = {"read-screen", "recent-activity", "compiled-context", "context-quality"}
+# Families whose directory holds `usecase eval` fixtures instead of runner cases: the family
+# `scenario.toml` is still the header (title/goal/owner/status), but the cases table is replaced
+# by a table of `fixtures/<scenario>/scenario.json` manifests (#407).
+EVAL_FAMILIES = {"context-quality"}
 PLATFORMS = {"macos", "windows"}
 BACKENDS = {"any", "claude-code", "anthropic-api", "openai-compatible"}
 DIFFERS_BY = {"wording", "state", "route"}
@@ -122,10 +129,17 @@ class Case:
 
 
 @dataclass
+class EvalFixture:
+    path: Path
+    data: dict
+
+
+@dataclass
 class Scenario:
     path: Path
     data: dict
     cases: list[Case] = field(default_factory=list)
+    evals: list[EvalFixture] = field(default_factory=list)
 
 
 def load(tree: Path) -> tuple[list[Scenario], list[str]]:
@@ -146,6 +160,16 @@ def load(tree: Path) -> tuple[list[Scenario], list[str]]:
                 problems.append(f"{rel(case_file)}: does not parse: {e}")
                 continue
             scenario.cases.append(Case(scenario.path.name, case_file.parent, case_data))
+        if data.get("family") in EVAL_FAMILIES:
+            for fixture_file in sorted(
+                scen_file.parent.glob("fixtures/*/scenario.json")
+            ):
+                try:
+                    fixture_data = json.loads(fixture_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as e:
+                    problems.append(f"{rel(fixture_file)}: does not parse: {e}")
+                    continue
+                scenario.evals.append(EvalFixture(fixture_file.parent, fixture_data))
         scenarios.append(scenario)
     return scenarios, problems
 
@@ -155,6 +179,11 @@ def rel(path: Path) -> str:
         return str(path.relative_to(ROOT))
     except ValueError:
         return str(path)
+
+
+def one_line(text: str) -> str:
+    """A table cell: no newlines, no cell separators."""
+    return " ".join(text.split()).replace("|", "\\|")
 
 
 def keys(where: str, data: dict, spec: dict[str, bool]) -> list[str]:
@@ -380,6 +409,8 @@ def check_tree(scenarios: list[Scenario]) -> list[str]:
     nightly_minutes = 0.0
     for s in scenarios:
         out += check_scenario(s)
+        if s.data.get("family") in EVAL_FAMILIES:
+            out += check_eval_fixtures(s)
         ids = [c.id for c in s.cases]
         out += [f"{rel(s.path)}: case id `{i}` is used twice" for i in sorted({i for i in ids if ids.count(i) > 1})]
         for c in s.cases:
@@ -403,6 +434,10 @@ def check_tree(scenarios: list[Scenario]) -> list[str]:
 
 
 def check_floor(s: Scenario) -> list[str]:
+    if s.data.get("family") in EVAL_FAMILIES:
+        # An eval family has no runner cases; its `fixtures/` tree is validated instead, and the
+        # floor only names the cadence its eval run belongs to.
+        return []
     if s.data.get("status") == "retired" or s.data.get("floor") not in TIERS:
         return []
     floor = TIERS.index(s.data["floor"])
@@ -414,6 +449,117 @@ def check_floor(s: Scenario) -> list[str]:
         f"{rel(s.path)}: no runnable case at or below the `{s.data['floor']}` floor "
         "(a documented case does not count)"
     ]
+
+
+def check_eval_fixtures(s: Scenario) -> list[str]:
+    """The eval family's `fixtures/<id>/scenario.json` manifests, as `usecase eval` reads them."""
+    where = rel(s.path)
+    out: list[str] = []
+    if not s.evals:
+        out.append(f"{where}: an eval family needs at least one `fixtures/<id>/scenario.json`")
+    seen: dict[str, str] = {}
+    for fixture in s.evals:
+        fwhere = rel(fixture.path / "scenario.json")
+        d = fixture.data
+        if not isinstance(d, dict):
+            out.append(f"{fwhere}: must be a JSON object")
+            continue
+        ident = d.get("id")
+        if not isinstance(ident, str) or not ident:
+            out.append(f"{fwhere}: `id` must be a non-empty string")
+        else:
+            if ident in seen:
+                out.append(f"{fwhere}: id `{ident}` is already {seen[ident]}")
+            seen[ident] = fwhere
+            if ident != fixture.path.name or not SLUG.match(ident):
+                out.append(
+                    f"{fwhere}: `id` must be a slug equal to the directory name "
+                    f"`{fixture.path.name}`"
+                )
+        for key in ("title", "source", "app", "question"):
+            value = d.get(key)
+            if not isinstance(value, str) or not value.strip():
+                out.append(f"{fwhere}: `{key}` must be a non-empty string")
+        raw = d.get("raw")
+        if not isinstance(raw, dict):
+            out.append(f"{fwhere}: `raw` must be a table")
+        else:
+            out += check_fixture_raw(fwhere, fixture.path, raw)
+        compiled = d.get("compiled")
+        if not isinstance(compiled, list):
+            out.append(f"{fwhere}: `compiled` must be a list (empty for a D-group scenario)")
+        else:
+            for i, item in enumerate(compiled, 1):
+                if not isinstance(item, dict) or not all(
+                    isinstance(item.get(k), str) for k in ("tool", "source", "text")
+                ):
+                    out.append(
+                        f"{fwhere}: compiled item {i} needs string `tool`, `source` and `text`"
+                    )
+        judge = d.get("judge")
+        if not isinstance(judge, dict):
+            out.append(f"{fwhere}: `judge` must be a table")
+        else:
+            facts = judge.get("required_facts")
+            if not isinstance(facts, list) or not facts or not all(
+                isinstance(v, str) and v.strip() for v in facts
+            ):
+                out.append(
+                    f"{fwhere}: `judge.required_facts` must be a non-empty list of strings"
+                )
+            claims = judge.get("forbidden_claims", [])
+            if not isinstance(claims, list) or not all(isinstance(v, str) for v in claims):
+                out.append(f"{fwhere}: `judge.forbidden_claims` must be a list of strings")
+        history = d.get("history")
+        if history is not None:
+            if not isinstance(history, dict):
+                out.append(f"{fwhere}: `history` must be a table")
+            else:
+                frames = history.get("earlier_frames", [])
+                if not isinstance(frames, list):
+                    out.append(f"{fwhere}: `history.earlier_frames` must be a list")
+                else:
+                    for i, frame in enumerate(frames, 1):
+                        if not isinstance(frame, dict) or not isinstance(
+                            frame.get("screenshot"), str
+                        ):
+                            out.append(f"{fwhere}: history frame {i} needs a `screenshot`")
+                        elif not (fixture.path / frame["screenshot"]).is_file():
+                            out.append(
+                                f"{fwhere}: history frame {i} screenshot "
+                                f"`{frame['screenshot']}` does not exist"
+                            )
+        follow = d.get("follow_up")
+        if follow is not None:
+            if not isinstance(follow, dict):
+                out.append(f"{fwhere}: `follow_up` must be a table")
+            else:
+                question = follow.get("question")
+                if not isinstance(question, str) or not question.strip():
+                    out.append(f"{fwhere}: `follow_up.question` must be a non-empty string")
+                if not isinstance(follow.get("judge"), dict):
+                    out.append(f"{fwhere}: `follow_up.judge` must be a table")
+                follow_raw = follow.get("raw")
+                if follow_raw is not None:
+                    if not isinstance(follow_raw, dict):
+                        out.append(f"{fwhere}: `follow_up.raw` must be a table")
+                    else:
+                        out += check_fixture_raw(
+                            f"{fwhere} follow_up", fixture.path, follow_raw
+                        )
+    return out
+
+
+def check_fixture_raw(where: str, fixture_dir: Path, raw: dict) -> list[str]:
+    out = [
+        f"{where}: `raw.{key}` must be a string"
+        for key in ("app", "title", "screenshot")
+        if not isinstance(raw.get(key), str)
+    ]
+    shot = raw.get("screenshot")
+    if isinstance(shot, str) and not (fixture_dir / shot).is_file():
+        out.append(f"{where}: `raw.screenshot` `{shot}` does not exist")
+    return out
 
 
 def index(scenarios: list[Scenario]) -> str:
@@ -430,6 +576,23 @@ def index(scenarios: list[Scenario]) -> str:
             + (f" · guards #{d['feature_issue']}" if d.get("feature_issue") else "")
         )
         lines.append("")
+        if d.get("family") in EVAL_FAMILIES:
+            lines.append("Evaluation fixtures (read by `usecase eval`, not the case runner):")
+            lines.append("")
+            lines.append("| Scenario | Source · app | Question |")
+            lines.append("|---|---|---|")
+            for f in s.evals:
+                fd = f.data if isinstance(f.data, dict) else {}
+                ident = str(fd.get("id", f.path.name))
+                link = f"[`{ident}`]({s.path.name}/fixtures/{f.path.name}/scenario.json)"
+                labels = " · ".join(
+                    one_line(str(fd.get(key, ""))) for key in ("source", "app")
+                )
+                lines.append(
+                    f"| {link} | {labels} | {one_line(str(fd.get('question', '')))} |"
+                )
+            lines.append("")
+            continue
         lines.append("| Case | UC | Title | Tier | Status | Platforms | Judge |")
         lines.append("|---|---|---|---|---|---|---|")
         for c in s.cases:
