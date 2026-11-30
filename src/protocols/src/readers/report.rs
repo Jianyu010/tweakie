@@ -30,8 +30,8 @@
 //! <bounded page text>
 //! ```
 //!
-//! `app.id` is optional: it is present when the registry had an identified focused app and lets
-//! a subscriber apply its own `denied_apps` policy to the reader evidence. `source.*` records
+//! `app.id` is optional: it is present when the registry had an identified focused app, so the
+//! evidence names the app it came from. `source.*` records
 //! dirty state and `handle.live.*` is present only when the content itself is app-live (#226);
 //! the freshness rules live in [`super::freshness`]. `provenance.source`
 //! repeats the locator for consumers that rank evidence before reading the block;
@@ -331,7 +331,7 @@ impl ReaderReport {
     }
 
     /// Record the focused app whose content this report contains. The registry sets it before
-    /// minting evidence; a subscriber uses it to apply its own `denied_apps` policy.
+    /// minting evidence, so the item names the app it came from.
     pub fn app_id(mut self, id: impl Into<String>) -> Self {
         self.app_id = Some(id.into());
         self

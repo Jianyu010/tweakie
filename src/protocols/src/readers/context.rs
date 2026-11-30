@@ -155,7 +155,7 @@ pub fn read_context(
         Ok(excluded) => excluded,
         Err(issue) => return stopped(context, issues, issue),
     };
-    if excluded || denied_by_policy(&app, policy) {
+    if excluded {
         issues.push(Issue::new(
             IssueKind::PermissionDenied,
             "reader context skipped: the focused app is excluded",
@@ -296,21 +296,6 @@ fn stopped(
 
 fn has_identity(app: &FocusedApp) -> bool {
     app.id.as_deref().is_some_and(|id| !id.trim().is_empty())
-}
-
-fn denied_by_policy(app: &FocusedApp, policy: &PrivacyPolicy) -> bool {
-    policy.denied_apps.iter().any(|denied| {
-        let denied = denied.trim();
-        !denied.is_empty()
-            && (app
-                .id
-                .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(denied))
-                || app
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(denied)))
-    })
 }
 
 fn permission_is_off(permissions: &[PermissionStatus], permission: Permission) -> bool {
@@ -531,22 +516,6 @@ mod tests {
         assert!(!context.has_source());
         assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
         assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
-    }
-
-    #[test]
-    fn a_request_denial_list_contributes_nothing() {
-        let driver = FakeDriver::default();
-        let policy = PrivacyPolicy {
-            denied_apps: vec!["chrome.exe".into()],
-            ..PrivacyPolicy::default()
-        };
-        let (context, issues) = read(&driver, &policy);
-        assert!(!context.has_source());
-        assert!(
-            issues
-                .iter()
-                .any(|issue| issue.message.contains("excluded"))
-        );
     }
 
     #[test]

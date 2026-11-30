@@ -489,16 +489,16 @@ mod tests {
     fn a_rules_file_loads_and_a_broken_one_falls_back_to_the_defaults() {
         let dir = std::env::temp_dir().join(format!("tweakie-rules-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("rules.toml"), "[apps]\nvisual = [\"slack.exe\"]\n").unwrap();
+        std::fs::write(dir.join("rules.toml"), "[proactive]\nbody-chars = 300\n").unwrap();
         let (loaded, note) = load_rules(&dir);
-        assert!(loaded.apps.is_visual(Some("slack.exe"), None));
+        assert_eq!(loaded.proactive.body_chars, 300);
         assert!(note.is_none(), "a readable file needs no note");
-        std::fs::write(dir.join("rules.toml"), "[apps]\nvisual = [\"\"]\n").unwrap();
+        std::fs::write(dir.join("rules.toml"), "[proactive]\nbody-chars = 199\n").unwrap();
         let (broken, note) = load_rules(&dir);
         assert_eq!(broken, rules::RuleSet::default());
         assert!(
             note.is_some_and(|note| note.contains("built-in defaults")),
-            "a broken file must say so instead of silently dropping the Visual list"
+            "a broken file must say so instead of silently dropping the setting"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -271,7 +271,6 @@ mod tests {
             &CapturePolicy::default(),
         );
         assert!(stored(&manager, &first.id));
-        let denied = ["BankApp".to_owned()];
 
         for policy in [
             CapturePolicy {
@@ -279,12 +278,12 @@ mod tests {
                 ..CapturePolicy::default()
             },
             CapturePolicy {
-                denied_apps: &denied,
+                app_excluded: true,
                 frontmost_app: Some("BankApp"),
                 ..CapturePolicy::default()
             },
             CapturePolicy {
-                denied_apps: &denied,
+                app_excluded: true,
                 frontmost_app: None,
                 ..CapturePolicy::default()
             },

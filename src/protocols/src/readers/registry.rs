@@ -330,8 +330,8 @@ impl ReaderRegistry {
                             .and_then(|app| app.window_title.as_deref()),
                     )
                     .live_from_context(context);
-                // The block carries the app id so a subscriber can apply its own denied_apps
-                // policy to reader evidence, whose content is otherwise opaque.
+                // The block carries the app id, provenance for opaque reader evidence; the app
+                // allowlist itself is enforced before any read.
                 let report = match context.app_id() {
                     Some(id) => report.app_id(id),
                     None => report,

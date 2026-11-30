@@ -70,11 +70,11 @@ pub fn extract(
                 continue;
             }
             // The Probe only sees frames that capture admission already produced, so it has no
-            // pause signal of its own. The focus event in force when this frame was captured is
-            // the app it knows; a denied or unknown app fails closed in the store.
+            // pause signal of its own and the driver has already left excluded apps' pixels out.
+            // The focus event in force is recorded for the item's provenance, not as a gate.
             let capture = CapturePolicy {
                 paused: false,
-                denied_apps: &request.privacy_policy.denied_apps,
+                app_excluded: false,
                 frontmost_app: frontmost_app_at(clip, frame.at),
             };
             let (media_ref, issues) = media.put_ephemeral_with(
@@ -136,10 +136,8 @@ pub fn extract(
 
 /// The app named by the latest `FocusChanged` event strictly before `at`, when the clip knows
 /// one. A change at the same instant is ambiguous — the frame may show either side — so it
-/// yields `None`, which the store treats as denied whenever a deny list exists. This fails
-/// closed in both directions: an earlier denied app cannot be displaced by an allowed boundary
-/// app, and a boundary denied app cannot be hidden behind an earlier allowed one. `None` also
-/// means unknown when there is no earlier focus event or it could not identify the app.
+/// yields `None`, the honest answer for an item's provenance. `None` also means unknown when
+/// there is no earlier focus event or it could not identify the app.
 fn frontmost_app_at(clip: &AttentionClip, at: SystemTime) -> Option<&str> {
     if clip.events.iter().any(|event| {
         event.at == at && matches!(event.kind, AttentionEventKind::FocusChanged { .. })
@@ -157,19 +155,16 @@ fn frontmost_app_at(clip: &AttentionClip, at: SystemTime) -> Option<&str> {
         .and_then(|(_, app)| app)
 }
 
-/// One line per noteworthy event, honouring the request's privacy policy: denied apps
-/// contribute nothing, URLs and selections only when the policy includes them.
+/// One line per noteworthy event, honouring the request's privacy policy: URLs and selections
+/// only when the policy includes them. The app allowlist is enforced by capture admission, so
+/// the events here already belong to apps the policy allowed.
 fn describe_events(request: &ObserveRequest, clip: &AttentionClip) -> Vec<String> {
-    let denied = &request.privacy_policy.denied_apps;
     let mut lines = Vec::new();
     for event in &clip.events {
         match &event.kind {
             AttentionEventKind::FocusChanged {
                 app, window_title, ..
             } => {
-                if app.as_ref().is_some_and(|app| denied.contains(app)) {
-                    continue;
-                }
                 let mut line = format!("focus: {}", app.as_deref().unwrap_or("an unknown app"));
                 if let Some(title) = window_title {
                     line.push_str(&format!(" — {title:?}"));
@@ -210,7 +205,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct CapturedPolicy {
         paused: bool,
-        denied_apps: Vec<String>,
+        app_excluded: bool,
         frontmost_app: Option<String>,
     }
 
@@ -270,7 +265,7 @@ mod tests {
                 policy,
                 capture: CapturedPolicy {
                     paused: capture.paused,
-                    denied_apps: capture.denied_apps.to_vec(),
+                    app_excluded: capture.app_excluded,
                     frontmost_app: capture.frontmost_app.map(str::to_owned),
                 },
             });
@@ -394,10 +389,9 @@ mod tests {
     }
 
     #[test]
-    fn puts_carry_the_deny_list_and_the_focus_in_force_for_each_frame() {
+    fn puts_carry_the_focus_in_force_for_each_frame() {
         let media = FakeMedia::default();
-        let mut req = request();
-        req.privacy_policy.denied_apps = vec!["BankApp".into()];
+        let req = request();
         let clip = AttentionClip {
             frames: vec![frame(t(1), 1), frame(t(3), 2)],
             events: vec![
@@ -431,16 +425,16 @@ mod tests {
             puts[0].capture,
             CapturedPolicy {
                 paused: false,
-                denied_apps: vec!["BankApp".into()],
+                app_excluded: false,
                 frontmost_app: Some("BankApp".into()),
             },
-            "the BankApp frame carries the denied app in force when it was captured"
+            "admission already applied the allowlist; the item records the app in force"
         );
         assert_eq!(
             puts[1].capture,
             CapturedPolicy {
                 paused: false,
-                denied_apps: vec!["BankApp".into()],
+                app_excluded: false,
                 frontmost_app: Some("IDE".into()),
             },
             "the later frame carries the app in force at its capture time"
@@ -448,53 +442,9 @@ mod tests {
     }
 
     #[test]
-    fn a_focus_change_at_the_frame_time_is_ambiguous_and_fails_closed() {
-        // Either side of the boundary may be on screen, so neither an earlier allowed app may
-        // hide a newly denied one, nor an earlier denied app be cleared by an allowed one.
-        for (earlier, boundary) in [("BankApp", "IDE"), ("IDE", "BankApp")] {
-            let media = FakeMedia::default();
-            let mut req = request();
-            req.privacy_policy.denied_apps = vec!["BankApp".into()];
-            let clip = AttentionClip {
-                frames: vec![frame(t(1), 1)],
-                events: vec![
-                    AttentionEvent {
-                        at: t(0),
-                        kind: AttentionEventKind::FocusChanged {
-                            display: Some(1),
-                            display_since: None,
-                            app: Some(earlier.into()),
-                            window_title: None,
-                        },
-                    },
-                    AttentionEvent {
-                        at: t(1),
-                        kind: AttentionEventKind::FocusChanged {
-                            display: Some(1),
-                            display_since: None,
-                            app: Some(boundary.into()),
-                            window_title: None,
-                        },
-                    },
-                ],
-                ..Default::default()
-            };
-
-            extract(&req, &clip, &media, HighCost::Allowed, t(2));
-
-            let puts = media.puts.lock().unwrap();
-            assert_eq!(
-                puts[0].capture.frontmost_app, None,
-                "{earlier} -> {boundary} at the frame time must be unknown so the store denies it"
-            );
-        }
-    }
-
-    #[test]
     fn a_clip_without_a_focus_event_passes_an_unknown_frontmost_app() {
         let media = FakeMedia::default();
-        let mut req = request();
-        req.privacy_policy.denied_apps = vec!["BankApp".into()];
+        let req = request();
         let clip = AttentionClip {
             frames: vec![frame(t(1), 1)],
             ..Default::default()
@@ -504,7 +454,10 @@ mod tests {
 
         let puts = media.puts.lock().unwrap();
         assert_eq!(puts[0].capture.frontmost_app, None);
-        assert_eq!(puts[0].capture.denied_apps, ["BankApp".to_owned()]);
+        assert!(
+            !puts[0].capture.app_excluded,
+            "admission owns the app gate, not the store"
+        );
     }
 
     #[test]
@@ -672,10 +625,9 @@ mod tests {
     }
 
     #[test]
-    fn the_bundle_text_honours_denied_apps_and_policy_switches() {
+    fn the_bundle_text_honours_the_policy_switches() {
         use contracts::AttentionEvent;
-        let mut req = request();
-        req.privacy_policy.denied_apps = vec!["BankApp".into()];
+        let req = request();
         let clip = AttentionClip {
             events: vec![
                 AttentionEvent {
@@ -714,10 +666,7 @@ mod tests {
             EvidenceContent::Text(text) => text.clone(),
             other => panic!("expected text, got {other:?}"),
         };
-        assert!(
-            !text.contains("BankApp"),
-            "denied apps contribute nothing: {text}"
-        );
+        assert!(text.contains("focus: BankApp"), "{text}");
         assert!(text.contains("Editor"));
         assert!(text.contains("url: https://a.test"));
         assert!(text.contains("selection changed"));

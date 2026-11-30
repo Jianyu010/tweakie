@@ -478,9 +478,9 @@ impl WorkflowManagement {
 
     /// Append one record through the metadata port under a fresh id, with the rules' privacy
     /// policy — the data owner applies the gate. `frontmost_app` must be a *stable app id*
-    /// (never a provenance source, which is a display label): when it is unknown, the deny
-    /// list stays and the store fails closed, so a denied app's records are never persisted
-    /// (F10).
+    /// (never a provenance source, which is a display label). The ambient gate has already
+    /// decided the event may be recorded, and no allowlist reaches this orchestrator, so the
+    /// media gate here is the pause state; the app id is carried for provenance (F10).
     fn record_metadata(
         &mut self,
         kind: MetadataKind,
@@ -499,7 +499,7 @@ impl WorkflowManagement {
         };
         let policy = CapturePolicy {
             paused: false,
-            denied_apps: &self.core.rules().privacy.denied_apps,
+            app_excluded: false,
             frontmost_app: frontmost_app.as_deref(),
         };
         self.metadata.append(record, policy)
@@ -536,11 +536,11 @@ mod tests {
     use std::time::Duration;
 
     /// A snapshot of the capture policy the metadata port was called with (`CapturePolicy`
-    /// borrows, so the fake copies it): paused, denied apps, frontmost app.
+    /// borrows, so the fake copies it): paused, excluded app, frontmost app.
     #[derive(Debug, Clone, PartialEq)]
     struct PolicySnapshot {
         paused: bool,
-        denied_apps: Vec<String>,
+        app_excluded: bool,
         frontmost_app: Option<String>,
     }
 
@@ -600,7 +600,7 @@ mod tests {
             self.log.metadata.lock().unwrap().push(record);
             self.log.policies.lock().unwrap().push(PolicySnapshot {
                 paused: policy.paused,
-                denied_apps: policy.denied_apps.to_vec(),
+                app_excluded: policy.app_excluded,
                 frontmost_app: policy.frontmost_app.map(str::to_owned),
             });
             Vec::new()
@@ -1210,20 +1210,11 @@ mod tests {
     }
 
     #[test]
-    fn the_metadata_policy_fails_closed_without_a_stable_app_id() {
+    fn the_metadata_policy_carries_the_stable_app_id_it_knows() {
         // F10: the privacy gate matches stable app ids, never provenance display labels. An
-        // ambient observation has no stable id at hand, so its record is submitted with the
-        // deny list and no frontmost app — the store fails closed and drops it when a deny
-        // list exists. The explicit flow carries the scene's stable id, so the gate can
-        // apply it.
-        let mut h = harness_with(
-            {
-                let mut rules = rules();
-                rules.privacy.denied_apps = vec!["SecretApp".into()];
-                rules
-            },
-            serde_json::json!({"verdict": "quiet"}),
-        );
+        // ambient observation has no stable id at hand, so its record carries none; the
+        // explicit flow carries the scene's stable id for the item's provenance.
+        let mut h = harness_with(rules(), serde_json::json!({"verdict": "quiet"}));
         let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
 
         h.workflow.ambient_analysis(
@@ -1233,14 +1224,13 @@ mod tests {
             0,
         );
         let ambient = h.log.policies()[0].clone();
-        assert_eq!(ambient.denied_apps, vec!["SecretApp".to_string()]);
+        assert!(!ambient.app_excluded, "the ambient gate decided");
         assert_eq!(
             ambient.frontmost_app, None,
             "no stable id on the observation"
         );
 
-        // The frozen scene knows the stable app id: the policy names it and keeps the deny
-        // list, so the store admits the record for an allowed app.
+        // The frozen scene knows the stable app id, so the policy names it.
         h.workflow.scene = Arc::new(FakeScene {
             log: h.log.clone(),
             scene: FrozenScene {
@@ -1255,7 +1245,7 @@ mod tests {
         h.workflow
             .explicit_ask("anything", None, Vec::new(), SystemTime::UNIX_EPOCH);
         let explicit = h.log.policies()[1].clone();
-        assert_eq!(explicit.denied_apps, vec!["SecretApp".to_string()]);
+        assert!(!explicit.app_excluded);
         assert_eq!(explicit.frontmost_app.as_deref(), Some("com.apple.Safari"));
         pool.shutdown();
     }

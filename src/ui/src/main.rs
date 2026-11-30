@@ -244,16 +244,6 @@ fn capture_key(value: &str) -> String {
     }
 }
 
-/// The ids a capture may show: the Settings allowlist minus the rule table's "never captured"
-/// list. The deny list wins over an allow switch, as the Advanced page promises.
-fn capture_allowlist(allowed: Vec<String>, denied: &[String]) -> Vec<String> {
-    let denied: Vec<String> = denied.iter().map(|id| capture_key(id)).collect();
-    allowed
-        .into_iter()
-        .filter(|id| !denied.contains(&capture_key(id)))
-        .collect()
-}
-
 /// The resident Probe the ask takes its look from, when the launcher configured one: its
 /// loopback address plus the per-launch bearer it was started with (delivered out of band, never
 /// argv). Opt-in by construction: without both, the look stays in this process as it always did.
@@ -527,17 +517,14 @@ impl App {
 
     /// [`Self::apply_allowed_apps`] with `policy_change` already held by the caller.
     pub fn apply_allowed_apps_locked(&self) {
+        // The Settings allowlist is the only app-level policy (#417).
         let allowed: Vec<String> = lock(&self.settings)
             .allowed_apps
             .iter()
             .map(|app| app.id.clone())
             .collect();
-        // The rule table's "never captured" list wins over an allow switch, which is what the
-        // Advanced page promises; the driver and Recorder see only the remaining ids.
-        let denied = lock(&self.rules).privacy.denied_apps.clone();
-        let keys = capture_allowlist(allowed, &denied);
         let before = self.driver.capture_policy_revision();
-        self.recorder.set_allowed_apps(keys);
+        self.recorder.set_allowed_apps(allowed);
         if self.driver.capture_policy_revision() != before {
             self.cancel_tails();
             self.evidence_cache.clear();
@@ -545,20 +532,14 @@ impl App {
         }
     }
 
-    /// Whether `id` may be captured: on the Settings allowlist and not on the rule table's
-    /// "never captured" list. The cat's attention feed asks the same question as the Recorder.
+    /// Whether `id` may be captured: it is on the Settings allowlist. The cat's attention feed
+    /// asks the same question as the Recorder, and the allowlist is its only answer.
     pub fn capture_allows(&self, id: &str) -> bool {
         let key = capture_key(id);
-        let allowed = lock(&self.settings)
+        lock(&self.settings)
             .allowed_apps
             .iter()
-            .any(|app| capture_key(&app.id) == key);
-        allowed
-            && !lock(&self.rules)
-                .privacy
-                .denied_apps
-                .iter()
-                .any(|denied| capture_key(denied) == key)
+            .any(|app| capture_key(&app.id) == key)
     }
 
     /// Whether this platform's driver can tell when to pause. Without that the Recorder fails
@@ -708,13 +689,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // What the readers may see, sampled beside the capture and before the panel appears
         // (spec §3.0). The driver's allowlist already leaves out the denied apps; the request's
         // own deny list also fails the read closed if the policy changes between the two reads.
-        let privacy = {
-            let rules = lock(&state.rules).clone();
-            PrivacyPolicy {
-                denied_apps: rules.privacy.denied_apps.clone(),
-                ..PrivacyPolicy::default()
-            }
-        };
+        let privacy = PrivacyPolicy::default();
         // The policy the resident Probe must apply before it reads anything: the same effective
         // allowlist Settings computed, under the revision the driver has now. A refused freeze
         // (paused, stale revision) is returned, not bypassed locally; a Probe that is missing or
@@ -734,12 +709,11 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 .iter()
                 .map(|app| app.id.clone())
                 .collect();
-            let denied = lock(&state.rules).privacy.denied_apps.clone();
             (
                 address,
                 token,
                 contracts::CapturePolicySnapshot {
-                    allow: capture_allowlist(allowed, &denied),
+                    allow: allowed,
                     revision: policy_revision,
                     respect_pause: true,
                 },
@@ -853,13 +827,17 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         let clip = clip.unwrap_or_default();
         let payload = {
             let media = ambient_rt::api::media_port(Arc::clone(&state.media));
-            // The loaded rule table supplies the text floor, the app class and the "never
-            // captured" list: a denied frontmost app's screenshot is refused before the store.
+            // The loaded rule table supplies the text floor and the image consent. The app gate
+            // is the same allowlist the Recorder enforces (#417): an app it cannot vouch for
+            // has its screenshot refused before the store.
             let rules = lock(&state.rules).clone();
-            let denied = rules.privacy.denied_apps.clone();
+            let app_allowed = context
+                .app_id
+                .as_deref()
+                .is_some_and(|id| state.capture_allows(id));
             let capture = probe::api::CapturePolicy {
                 paused: false,
-                denied_apps: &denied,
+                app_excluded: !app_allowed,
                 frontmost_app: context.app_id.as_deref(),
             };
             // `never` does not store the capture's bytes at all. The in-memory snapshot is still
@@ -872,13 +850,7 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                         &context,
                         &*media,
                         &capture,
-                        probe::api::dialogue_image_reason(
-                            None,
-                            rules.proactive.text_floor,
-                            rules
-                                .apps
-                                .is_visual(context.app_id.as_deref(), context.app_name.as_deref()),
-                        ),
+                        probe::api::dialogue_image_reason(None, rules.proactive.text_floor, false),
                         rules.proactive.image_consent,
                         probe::api::SCREENSHOT_TTL,
                     )
@@ -2665,8 +2637,6 @@ fn start_companion_loop(app: AppHandle) {
                                 signals: LookSignals {
                                     events: &ring.events,
                                     body_hash,
-                                    focus_since: focus_at,
-                                    last_activity_at: state.recorder.last_activity_at(),
                                 },
                                 spans: &ring.spans,
                                 ring_since: ring.since,
@@ -3279,7 +3249,6 @@ fn main() {
             commands::save_usage_rules,
             commands::advanced_state,
             commands::save_advanced_patch,
-            commands::save_privacy_rules,
             commands::open_rules_file,
             commands::set_remember_text,
             commands::set_text_span_settle,
@@ -3344,8 +3313,8 @@ fn main() {
             // The producer for the text ring (#384): reads the foreground page once it has been
             // still, into this process's Recorder. It checks the live switch and settle values
             // on every wait, so Settings needs no restart. The deny decision comes from the
-            // driver, whose allowlist Settings keeps in step with the never-captured list: a
-            // copy taken here would go stale when that list is edited.
+            // driver's allowlist, which Settings owns: a copy taken here would go stale when the
+            // list is edited.
             let text_sampler = TextSampler::new(driver.clone(), readers.clone(), recorder.clone())
                 .spawn(Cancel::default());
             let companion = CompanionCoordinator::new();
@@ -3489,33 +3458,6 @@ mod tests {
             Duration::from_secs(5_400),
             "the read window follows the derived event retention, not a fixed 600 s"
         );
-    }
-
-    #[test]
-    fn the_never_captured_list_wins_over_the_allowlist() {
-        let allowed = vec![
-            "com.apple.mail".to_string(),
-            "write.exe".to_string(),
-            "notes".to_string(),
-        ];
-        let denied = ["  Write.Exe ".to_string()];
-        assert_eq!(
-            capture_allowlist(allowed, &denied),
-            vec!["com.apple.mail", "notes"]
-        );
-    }
-
-    #[test]
-    fn an_empty_never_captured_list_keeps_the_whole_allowlist() {
-        let allowed = vec!["com.apple.mail".to_string(), "notes".to_string()];
-        assert_eq!(capture_allowlist(allowed.clone(), &[]), allowed);
-    }
-
-    #[test]
-    fn a_deny_entry_that_is_not_allowed_changes_nothing() {
-        let allowed = vec!["com.apple.mail".to_string()];
-        let denied = ["bank".to_string()];
-        assert_eq!(capture_allowlist(allowed, &denied), vec!["com.apple.mail"]);
     }
 
     #[test]

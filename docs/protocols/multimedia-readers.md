@@ -61,8 +61,9 @@ Rules:
 
 - One line per metadata field. Fixed fields are always present; `position:` and `attention:`
   read `unknown` when the reader has no such value. `app.id` is optional: the registry writes
-  the focused app's stable id when it has one, so a subscriber can apply its own `denied_apps`
-  list and drop the whole reader item; a consumer must not require it.
+  the focused app's stable id when it has one, as provenance; the capture allowlist is applied
+  before the reader runs, so a subscriber no longer drops items by app name (#417), and a
+  consumer must not require the field.
 - Every metadata value goes through `common::one_line` (control characters, U+2028/U+2029 and
   `<`/`>` become spaces), so captured text cannot forge a second field line or close a model
   fence. Dynamic field names are reduced to `[a-z0-9_.-]`.

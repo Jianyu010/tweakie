@@ -19,7 +19,7 @@ pub use crate::harness::workflow_management::{
     ScenePort, WorkflowManagement,
 };
 pub use crate::hunt::{HuntInput, expand, fallback, hunt};
-pub use crate::judge_schedule::{Digest, JudgeSchedule, LookReason, LookSignals, MIN_LOOK_GAP};
+pub use crate::judge_schedule::{Digest, JudgeSchedule, LookSignals, MIN_LOOK_GAP};
 pub use crate::lanes::Lane;
 pub use crate::ledger::{
     DEFAULT_DETAIL_KEEP, DEFAULT_RETAIN_HOURS, HourTotals, Ledger, UsageTotals, hour_start,

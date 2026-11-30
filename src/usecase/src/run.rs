@@ -210,10 +210,8 @@ fn judge_and_check(
             readers: None,
             // No pre-read starts this run, so the ladder's replacement rule stands.
             keep_screen: false,
-            // The `apps` rule's built-in list; a run against a configured table passes its
-            // class instead (S4-3).
-            visual_app: rules::AppRules::default()
-                .is_visual(packet.app_id.as_deref(), packet.app_name.as_deref()),
+            // No app class exists any more (#417): every app takes the text fallback.
+            visual_app: false,
         },
         cache,
         Cancel::default(),

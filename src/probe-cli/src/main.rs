@@ -514,7 +514,7 @@ impl ProbeService for DaemonService {
         {
             return empty(issue);
         }
-        // The caller sends its effective allowlist (Settings allow minus never-captured), so
+        // The caller sends its allowlist (Settings owns it), so
         // this is the whole policy the look must obey. The Recorder clears what it held under a
         // revision it had not seen, so pixels and text from the old policy cannot enter the clip.
         self.recorder.set_allowed_apps(request.policy.allow.clone());
@@ -525,9 +525,19 @@ impl ProbeService for DaemonService {
         let (packet, clip) = probe::api::capture_scene(self.driver.as_ref(), || {
             Some(self.recorder.snapshot(Duration::from_secs(600)))
         });
+        // The caller sent its effective allowlist in `request.policy.allow`; an app outside it
+        // (or one that could not be identified) is excluded, so the store fails closed.
+        let app_allowed = packet.app_id.as_deref().is_some_and(|id| {
+            !id.is_empty()
+                && request
+                    .policy
+                    .allow
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(id))
+        });
         let capture = probe::api::CapturePolicy {
             paused: false,
-            denied_apps: &[],
+            app_excluded: !app_allowed,
             frontmost_app: packet.app_id.as_deref(),
         };
         let (image, image_issues) = image_part(

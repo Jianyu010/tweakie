@@ -247,22 +247,17 @@ pub fn apply_bundle(
         .reader
         .as_ref()
         .map(|part| part.body.chars().count());
-    // A `Visual` app keeps the image reason regardless of what the reader returned (spec §9).
-    let visual = rules.apps.is_visual(
-        payload.sensors.app_id.as_deref(),
-        payload.sensors.app_name.as_deref(),
-    );
     if supports_images
         && probe::api::ask_sends_image(
             rules.proactive.image_consent,
             chars,
             rules.proactive.text_floor,
-            visual,
+            false,
         )
     {
         if let Some(image) = &mut payload.image {
             image.reason =
-                probe::api::dialogue_image_reason(chars, rules.proactive.text_floor, visual);
+                probe::api::dialogue_image_reason(chars, rules.proactive.text_floor, false);
         }
     } else {
         // The panel and the request must agree: a body the fallback does not need (or a `never`
@@ -549,19 +544,6 @@ mod tests {
         assert!(
             payload.image.is_none(),
             "the panel mirror must agree with a request that sends no image"
-        );
-    }
-
-    #[test]
-    fn a_visual_app_keeps_the_fallback_image_for_a_long_body() {
-        let mut rules = rules::RuleSet::default();
-        rules.apps.visual = vec!["code.exe".into()];
-        let mut payload = image_payload();
-        payload.sensors.app_name = Some("code.exe".into());
-        apply_bundle(&mut payload, &[], &[], &rules, true);
-        assert_eq!(
-            payload.image.expect("visual keeps the screen").reason,
-            ImageReason::VisualApp
         );
     }
 

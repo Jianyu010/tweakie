@@ -23,7 +23,7 @@ use rules::ProactiveRules;
 
 use crate::bubble_gate::{BubbleGate, GateDecision, topic_key};
 use crate::digest::IntervalDigest;
-use crate::judge_schedule::{Digest, JudgeSchedule, LookReason, LookSignals};
+use crate::judge_schedule::{JudgeSchedule, LookSignals};
 use crate::ledger::Ledger;
 
 /// How many spoken lines the judge is told it said. The spec's `said_recently` row (§4.2): the
@@ -94,7 +94,6 @@ pub enum Poll {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Look {
     pub at: SystemTime,
-    pub reason: LookReason,
     pub topic: String,
     pub prompt: JudgePrompt,
     /// Characters of digest text the call carries, for the usage record's `body_chars`.
@@ -120,7 +119,6 @@ pub struct Settlement<'a> {
 /// What one settled look did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LookOutcome {
-    pub reason: LookReason,
     pub topic: String,
     /// The verdict, when the judge answered at all.
     pub verdict: Option<Verdict>,
@@ -186,13 +184,7 @@ impl LookHost {
             return Poll::NotDue;
         };
         let interval = digest.digest(input.ring_since, input.spans);
-        Poll::Due(look_from(
-            input.now,
-            digest,
-            interval,
-            topic,
-            &self.said_recently,
-        ))
+        Poll::Due(look_from(input.now, interval, topic, &self.said_recently))
     }
 
     /// Record the judge's answer: charge the proactive bucket, and release the line through the
@@ -261,7 +253,7 @@ impl LookHost {
         ledger.charge(UsageRecord {
             at,
             mode: UsageMode::Proactive,
-            trigger: trigger_for(look.reason),
+            trigger: UsageTrigger::Baseline,
             model,
             input_tokens,
             output_tokens,
@@ -272,7 +264,6 @@ impl LookHost {
             latency_ms,
         });
         LookOutcome {
-            reason: look.reason,
             topic: look.topic.clone(),
             verdict,
             line,
@@ -331,19 +322,8 @@ fn within_rules_budget(ledger: &Ledger, at: SystemTime, rules: &ProactiveRules) 
         && totals.tokens < rules.max_tokens_per_hour as u64
 }
 
-fn trigger_for(reason: LookReason) -> UsageTrigger {
-    match reason {
-        LookReason::Interval => UsageTrigger::Baseline,
-        LookReason::ContentChanged => UsageTrigger::ContentChanged,
-        LookReason::SwitchBurst => UsageTrigger::SwitchBurst,
-        LookReason::Dwell => UsageTrigger::Dwell,
-        LookReason::IdleReturn => UsageTrigger::IdleReturn,
-    }
-}
-
 fn look_from(
     at: SystemTime,
-    digest: Digest,
     interval: IntervalDigest,
     topic: String,
     said_recently: &VecDeque<String>,
@@ -351,7 +331,6 @@ fn look_from(
     let rendered = interval.render();
     Look {
         at,
-        reason: digest.reason,
         topic,
         prompt: JudgePrompt {
             digest: rendered.clone(),
@@ -521,8 +500,6 @@ mod tests {
                 signals: LookSignals {
                     events,
                     body_hash: current_body_hash(spans, focus_started_at(events)),
-                    focus_since: focus_started_at(events),
-                    last_activity_at: events.last().map(|event| event.at),
                 },
                 spans,
                 ring_since: at(0),
@@ -562,7 +539,6 @@ mod tests {
         let judge = FakeJudge::speaking("you have been on this page a while");
 
         let look = due_look(&mut host, &ledger, &gate, &rules);
-        assert_eq!(look.reason, LookReason::Interval);
         assert!(look.prompt.said_recently.is_empty());
         assert!(look.input_chars > 0, "the rendered digest is what is sent");
         let result = judge.judge(&look.prompt);
@@ -774,8 +750,6 @@ mod tests {
             signals: LookSignals {
                 events: &start,
                 body_hash: None,
-                focus_since: Some(at(0)),
-                last_activity_at: Some(at(0)),
             },
             spans: &[],
             ring_since: at(0),

@@ -28,16 +28,8 @@ pub enum UsageTrigger {
     /// The ask hotkey or panel submit.
     #[default]
     Hotkey,
-    /// A window stayed in place across a dwell threshold.
-    Dwell,
-    /// The scheduled look found the baseline was due.
+    /// The scheduled look found the interval was due.
     Baseline,
-    /// Rapid switching between two places.
-    SwitchBurst,
-    /// The visible text changed since the last look.
-    ContentChanged,
-    /// The user came back after being idle.
-    IdleReturn,
 }
 
 /// How the call ended, from the user's point of view.

@@ -220,9 +220,6 @@ pub enum ProbeTrigger {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacyPolicy {
-    /// Apps whose windows and text are never captured (the Recorder deny list).
-    #[serde(default)]
-    pub denied_apps: Vec<String>,
     /// Honour `capture_pause` (Secure Input, lock) by dropping everything.
     #[serde(default = "default_true")]
     pub respect_pause: bool,
@@ -237,7 +234,6 @@ pub struct PrivacyPolicy {
 impl Default for PrivacyPolicy {
     fn default() -> Self {
         Self {
-            denied_apps: Vec::new(),
             respect_pause: true,
             include_urls: true,
             include_selection: true,

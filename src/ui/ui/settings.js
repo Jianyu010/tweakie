@@ -27,16 +27,13 @@ const UI = SettingsUI;
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
  *   proactiveConsent: string, looksActive: boolean, looksReason: string | null,
- *   usageRules: UsageRules,
- *   privacy: PrivacyView, rulesChangedOnDisk: boolean }} SettingsState
- * @typedef {{ deniedApps: string[] }} PrivacyView
+ *   usageRules: UsageRules, rulesChangedOnDisk: boolean }} SettingsState
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
  *   dialogueBodyChars: number, textSpanChars: number, textSpanKeep: number,
  *   textSpanSettleSecs: number, digestSpanChars: number, digestSpansPerCall: number,
  *   historyLooks: number, maxCallsPerHour: number, maxBubblesPerDay: number,
  *   dedupTopicMins: number, maxTokensPerHour: number, textFloor: number,
- *   imageConsent: string, dwellFirstMins: number, dwellSecondMins: number,
- *   idleReturnMins: number, tokensPerCall: number, looksPerHour: number,
+ *   imageConsent: string, tokensPerCall: number, looksPerHour: number,
  *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
  * @typedef {{ view: ProactiveSettings, consent: string, looksActive: boolean,
  *   looksReason: string | null }} ProactiveState
@@ -60,7 +57,7 @@ const UI = SettingsUI;
  *   min: number, max: number, unit: string, applies: string }} AdvancedField
  * @typedef {{ id: string, when: string, response: string, enabled: boolean }} ActivationRow
  * @typedef {{ budgets: AdvancedField[], debounce: AdvancedField[], persona: AdvancedField[],
- *   activation: ActivationRow[], visualApps: string[], rulesPath: string,
+ *   activation: ActivationRow[], rulesPath: string,
  *   rulesChangedOnDisk: boolean }} AdvancedState
  */
 
@@ -129,8 +126,6 @@ let hotkeyControl = null;
 let pageTextForm = null;
 /** @type {any} */
 let questionSendsForm = null;
-/** @type {any} */
-let privacyForm = null;
 
 /* ---- Pages ---------------------------------------------------------------- */
 
@@ -382,7 +377,6 @@ async function refresh() {
   // background change reaches every card while its own draft stays untouched.
   pageTextForm?.refresh(s.proactive);
   questionSendsForm?.refresh(s.proactive);
-  privacyForm?.refresh(s.privacy);
   renderActivityRetention(s);
   applyConsent(s.proactiveConsent);
   renderProactiveStatus(s.proactive.enabled, s.looksActive, s.looksReason);
@@ -783,11 +777,6 @@ function fillFields(root, values) {
   }
 }
 
-/** One line per entry, as the list textareas are written. @param {string} id */
-function readLines(id) {
-  return /** @type {HTMLTextAreaElement} */ ($(id)).value.split(/\r?\n/);
-}
-
 /**
  * Bounded numbers carry their default and range under the field instead of in the label. The
  * values come from the input's own `data-default`, `min` and `max`, so the line cannot drift from
@@ -830,7 +819,7 @@ function fillProactive(p) {
 }
 
 /** The interval presets members may pick instead of typing seconds. */
-const PACE_PRESETS = ["300", "900", "1800"];
+const PACE_PRESETS = ["600", "900", "1800"];
 /** Choosing Custom keeps it selected even if the number later equals a preset. */
 let paceCustom = false;
 /** The last non-preset number, so choosing Custom again restores it. */
@@ -984,11 +973,7 @@ function errorText(e) {
 /** `[catalog key, English]`, so an unknown trigger still shows its raw name. */
 const USAGE_TRIGGERS = {
   hotkey: ["usage.trigger.ask", "ask"],
-  dwell: ["usage.trigger.dwell", "dwell"],
   baseline: ["usage.trigger.scheduled", "scheduled"],
-  "switch-burst": ["usage.trigger.switch-burst", "switch burst"],
-  "content-changed": ["usage.trigger.content-changed", "content changed"],
-  "idle-return": ["usage.trigger.idle-return", "back from idle"],
 };
 const USAGE_OUTCOMES = {
   spoke: ["usage.outcome.spoke", "spoke"],
@@ -1721,20 +1706,6 @@ advancedCardForm({
   beforeSave: () => advancedProblems(advancedView?.persona),
 });
 
-advancedCardForm({
-  name: "adv-app-classes",
-  card: "adv-app-classes-card",
-  read: () =>
-    document.getElementById("adv-visual-apps") ? { visualApps: readLines("adv-visual-apps") } : {},
-  apply: (state) => {
-    /** @type {HTMLTextAreaElement} */ ($("adv-visual-apps")).value = state.visualApps.join("\n");
-  },
-  // The ask path reads this list through `rules.apps.is_visual`, so it is live now, not with
-  // the look loop.
-  saved: () =>
-    t("settings.advanced.app-classes-saved", "Saved. The visual app list applies to the next ask and look."),
-});
-
 languageControl = UI.instant({
   control: languageSelect,
   run: (value) => invoke("set_language", { language: value }),
@@ -1812,19 +1783,6 @@ pageTextForm = UI.form({
     fillFields($("remember-text-card"), "view" in value ? value.view : value);
   },
   saved: () => t("settings.activity.page-text.saved", "Saved. New pages follow these limits."),
-});
-
-// The never-captured list is a privacy list, not an Advanced group: Access owns it, and its Save
-// applies the effective allowlist at once through the same checked_rules path.
-privacyForm = UI.form({
-  name: "privacy",
-  root: $("never-captured"),
-  read: () => ({ deniedApps: readLines("a-denied-apps") }),
-  save: (input) => invoke("save_privacy_rules", { input }),
-  apply: (/** @type {PrivacyView} */ view) => {
-    /** @type {HTMLTextAreaElement} */ ($("a-denied-apps")).value = view.deniedApps.join("\n");
-  },
-  saved: () => t("settings.access.never-captured.saved", "Saved. The list applies at once."),
 });
 
 $("relaunch-btn").onclick = () => {
@@ -2093,12 +2051,6 @@ onGroupReset("adv-debounce-reset", () => {
 });
 onGroupReset("adv-persona-reset", () => {
   if (advancedView) resetAdvancedGroup(advancedView.persona);
-});
-onGroupReset("adv-app-classes-reset", () => {
-  // The list defaults to empty; clearing it waits for Save like any edit.
-  const area = /** @type {HTMLTextAreaElement} */ ($("adv-visual-apps"));
-  area.value = "";
-  area.dispatchEvent(new Event("input", { bubbles: true }));
 });
 
 // The tray toggles recording too; keep the switch in step with it.
