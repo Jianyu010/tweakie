@@ -385,6 +385,9 @@ async function refresh() {
   looksReason = s.looksReason ?? "";
   recordSupported = s.recordSupported;
   renderRecordReminder();
+  // The Activity switch warns that it also takes proactive looks with it, but only while they
+  // are actually on (#420).
+  $("record-proactive-note").hidden = !(s.recordActivity && s.proactive.enabled);
   proactiveRecordControl?.refresh(s.recordActivity);
   // A draft waits for its own Save; a clean form follows the state.
   usageForm?.refresh(s.usageRules);
@@ -711,13 +714,22 @@ let looksActive = false;
 let looksReason = "";
 
 /**
- * Looks have nothing to read while recording is off, but only once looks themselves are on and
- * allowed; before that the card would offer an action that cannot help yet.
+ * Recording is the precondition for every look (#420): with none, a look has nothing to read.
+ * The switch is therefore disabled while recording is off (or this platform cannot record) and
+ * the card right below it says why and offers the way to fix it.
  */
 function renderRecordReminder() {
-  const enabled = /** @type {HTMLInputElement} */ ($("p-enabled")).checked;
-  const eligible = enabled && proactiveConsent === "granted";
-  $("p-record-reminder").hidden = !eligible || recordActivity.checked || !recordSupported;
+  const recordOn = recordSupported && recordActivity.checked;
+  /** @type {HTMLInputElement} */ ($("p-enabled")).disabled = !recordOn;
+  $("p-record-reminder").hidden = recordOn;
+  // A platform that cannot record has no switch to offer; say why the switch above is dead
+  // instead of hiding the only card that mentions recording (#420 F4).
+  $("p-record-row").hidden = !recordSupported;
+  $("p-record-unsupported").hidden = recordSupported;
+  // The consent prompt's affirmative action also needs recording; the backend refuses it
+  // otherwise, so do not offer it as usable (#420 F3).
+  /** @type {HTMLButtonElement} */ ($("p-consent-yes")).disabled = !recordOn;
+  $("p-consent-needs-record").hidden = recordOn;
 }
 
 /**
