@@ -12,7 +12,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use driver::{
     CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, Permission, Rect, Result,
-    Screenshot, ScreenshotRequest, VisibleWindow,
+    Screenshot, ScreenshotRequest, VisibleWindow, WindowId,
 };
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
@@ -117,6 +117,56 @@ pub fn normalize_rect_against_bounds(
 /// `CGWindowListCopyWindowInfo`. Requires no Screen Recording permission, excludes desktop
 /// wallpaper/system overlays and Tweakie's own windows, and redacts `app`/`title` to `None`
 /// for apps not allowed by [`CapturePolicy`] while preserving a stable numeric `window_id` for
+/// The window number of `pid`'s frontmost on-screen window (#418). The capture keeps it so a
+/// later accessibility read can revisit the same window after Tweakie's panel becomes frontmost.
+pub fn front_window(pid: u32) -> Option<u64> {
+    let pid = i32::try_from(pid).ok()?;
+    on_screen_window(pid, None)
+}
+
+/// Whether `window` is still an on-screen window of `pid` (#418). Read-only.
+pub fn window_exists(window: WindowId, pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    on_screen_window(pid, Some(window.0)).is_some()
+}
+
+/// Scan CGWindowList's front-to-back order for a layer-0 window of `pid`, optionally a specific
+/// window number. Window numbers and owner pids do not need the screen-recording permission.
+fn on_screen_window(pid: i32, wanted: Option<u64>) -> Option<u64> {
+    autoreleasepool(|_| {
+        let options =
+            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        // SAFETY: the call returns a CFArray of CFDictionary<CFString, CFType>.
+        let raw = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) }?;
+        let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { raw.cast_unchecked() };
+        for dict in list.iter() {
+            // SAFETY: reading immutable CoreGraphics dictionary keys.
+            if dict_i64(&dict, unsafe { kCGWindowLayer }).unwrap_or(-1) != 0 {
+                continue;
+            }
+            let alpha = dict_f64(&dict, unsafe { kCGWindowAlpha }).unwrap_or(1.0);
+            if alpha <= 0.05 {
+                continue;
+            }
+            if dict_i64(&dict, unsafe { kCGWindowOwnerPID }) != Some(pid as i64) {
+                continue;
+            }
+            let Some(number) = dict_i64(&dict, unsafe { kCGWindowNumber })
+                .and_then(|number| u64::try_from(number).ok())
+            else {
+                continue;
+            };
+            match wanted {
+                Some(wanted) if wanted != number => {}
+                _ => return Some(number),
+            }
+        }
+        None
+    })
+}
+
 /// local, model-free geometry docking.
 pub fn visible_windows(
     policy: &CapturePolicy,

@@ -188,7 +188,7 @@ impl OsDriver for WindowsDriver {
     fn ui_tree(&self, request: &UiTreeRequest) -> Result<UiNode> {
         // Resolve and check the window once; reading that same window afterwards means a focus
         // change cannot swap in an excluded app's tree.
-        let Some(window) = process::ui_tree_window(&self.policy, request.expected_pid)? else {
+        let Some(window) = process::ui_tree_window(&self.policy, request)? else {
             return Ok(UiNode::default());
         };
         self.uia.ui_tree(*request, window.0 as isize)
@@ -205,7 +205,7 @@ impl OsDriver for WindowsDriver {
             return Ok(None);
         };
         let Some(window) =
-            process::foreground_checked_window(&self.policy, Some(pid), "text_caret")?
+            process::foreground_checked_window(&self.policy, Some(pid), None, None, "text_caret")?
         else {
             return Ok(None);
         };

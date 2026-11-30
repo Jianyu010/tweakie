@@ -41,7 +41,10 @@ pub use crate::readers::{
     TRANSCRIPT_WINDOW_SEGMENTS, Transcript, TranscriptSegment, TranscriptionPort, VIDEO_TOOL,
     VideoPositionSource, VideoReader, VideoState, VideoStateProvider, ViewedPage,
     WEBPAGE_BODY_CHARS, WEBPAGE_LINKS, WEBPAGE_TOOL, WEBPAGE_VIEWPORT_CHARS, WebPageReader,
-    anchor_label, capability_manifest, dirty_marker, freshness_for, read_reader_context,
+    anchor_label, capability_manifest, capture_pause_issue, context_from_capture, dirty_marker,
+    freshness_for, read_reader_context,
 };
-pub use crate::sensors::{capture_context, capture_context_traced};
+pub use crate::sensors::{
+    capture_context, capture_context_traced, capture_context_with_binding_traced,
+};
 pub use crate::ui_tree::ui_tree_evidence;

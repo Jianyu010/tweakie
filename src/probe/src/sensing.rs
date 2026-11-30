@@ -18,6 +18,7 @@ use contracts::{
     FreezeRequest, FreezeResponse, ImagePart, Issue, IssueKind, ProbeMessage,
 };
 use driver::OsDriver;
+use protocols::api::LiveHandle;
 
 use crate::attention_packet::attach_attention;
 use crate::server::{MAX_MEDIA_CHUNK_BYTES, read_frame, write_frame};
@@ -33,6 +34,9 @@ pub struct Scene {
     pub packet: ContextPacket,
     pub clip: Option<AttentionClip>,
     pub refused: bool,
+    /// The process/window the capture sampled (#418). The readers bind their read to it so they
+    /// can keep reading the captured window after Tweakie's own panel takes focus.
+    pub live: Option<LiveHandle>,
 }
 
 impl Scene {
@@ -76,7 +80,8 @@ impl SensePort for LocalSense<'_> {
     ) -> Scene {
         trace("snapshot");
         let clip = snapshot();
-        let mut packet = protocols::api::capture_context_traced(self.driver, trace);
+        let (mut packet, live) =
+            protocols::api::capture_context_with_binding_traced(self.driver, trace);
         if let Some(clip) = &clip {
             trace("attach_attention");
             attach_attention(&mut packet, clip);
@@ -85,6 +90,7 @@ impl SensePort for LocalSense<'_> {
             packet,
             clip,
             refused: false,
+            live,
         }
     }
 }
@@ -417,6 +423,9 @@ impl SensePort for ProbeSense<'_> {
                 return self.fallback.capture_scene(snapshot, trace);
             }
         };
+        // The Probe sampled the focus before the panel appeared; carry its binding so a reader
+        // that runs after the panel is up can still read the captured window (#418).
+        let live = response.live.clone().map(LiveHandle::from_target);
         let payload = match classify(response) {
             Look::Frozen(payload) => *payload,
             Look::Refused(issue) => {
@@ -428,6 +437,7 @@ impl SensePort for ProbeSense<'_> {
                     packet,
                     clip: None,
                     refused: true,
+                    live: None,
                 };
             }
             Look::Unavailable => {
@@ -456,6 +466,7 @@ impl SensePort for ProbeSense<'_> {
             packet,
             clip: Some(clip),
             refused: false,
+            live,
         }
     }
 }
@@ -529,7 +540,7 @@ mod tests {
     use driver::{
         CursorPosition, DisplayId, DriverError, FocusedApp, HotKey, HotKeyCallback, HotKeyId,
         InputAction, Permission, PermissionStatus, Platform, Result, Screenshot, ScreenshotRequest,
-        UiNode, UiTreeRequest,
+        UiNode, UiTreeRequest, WindowId,
     };
     use rules::DebounceRules;
 
@@ -818,6 +829,7 @@ mod tests {
                         IssueKind::Unsupported,
                         "this Probe cannot freeze the senses",
                     )],
+                    live: None,
                 },
             }
         }
@@ -899,6 +911,7 @@ mod tests {
             payload,
             screen: None,
             issues: vec![],
+            live: None,
         }
     }
 
@@ -1006,6 +1019,7 @@ mod tests {
             payload: only_top,
             screen: None,
             issues: vec![Issue::new(IssueKind::PermissionDenied, "paused")],
+            live: None,
         });
         assert!(
             matches!(refused, Look::Refused(_)),
@@ -1353,6 +1367,7 @@ mod tests {
                     IssueKind::PermissionDenied,
                     "capture is paused while Secure Input is active",
                 )],
+                live: None,
             })),
             "secret",
             CapturePolicySnapshot::default(),
@@ -1394,6 +1409,7 @@ mod tests {
                     IssueKind::Expired,
                     "the capture policy revision is stale",
                 )],
+                live: None,
             })),
             "secret",
             CapturePolicySnapshot {
@@ -1416,6 +1432,33 @@ mod tests {
             ["the capture policy revision is stale"]
         );
         assert_eq!(driver.focus_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_probes_binding_reaches_the_scene() {
+        // #418: the Probe sampled the focus before the panel appeared. Its binding must survive
+        // the round trip so the readers can bind their read to the same window.
+        let driver = FakeDriver::new(Arc::new(Mutex::new(Vec::new())));
+        let sense = ProbeSense::new(
+            start_sensing(SensingService::new(|request, _| FreezeResponse {
+                live: Some(contracts::LiveTarget {
+                    app_id: Some("app.example".into()),
+                    pid: 77,
+                    window: Some(9),
+                    process_started_at: Some(5),
+                }),
+                ..frozen(request, payload(false))
+            })),
+            "secret",
+            CapturePolicySnapshot::default(),
+            &driver,
+        );
+        let scene = sense.capture_scene(&mut || Some(clip()), &mut |_| {});
+        let live = scene.live.as_ref().expect("the Probe's binding");
+        assert_eq!(live.app_id.as_deref(), Some("app.example"));
+        assert_eq!(live.pid, 77);
+        assert_eq!(live.window, Some(WindowId(9)));
+        assert_eq!(live.process_started_at, Some(5));
     }
 
     #[test]

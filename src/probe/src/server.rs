@@ -87,6 +87,7 @@ fn unsupported_freeze(request: &FreezeRequest) -> FreezeResponse {
             IssueKind::Unsupported,
             "this Probe cannot freeze the senses",
         )],
+        live: None,
     }
 }
 
@@ -539,6 +540,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
                                     IssueKind::Failed,
                                     "freeze requires the daemon's bearer token",
                                 )],
+                                live: None,
                             })),
                         )?;
                     }
@@ -752,6 +754,7 @@ impl<S: ProbeService> ProbeDaemon<S> {
                     IssueKind::Failed,
                     "freeze panicked; the daemon is unaffected",
                 )],
+                live: None,
             },
         };
         // The response is correlated by the request id, never by whatever a service put there.
@@ -1225,6 +1228,7 @@ mod tests {
                         height: 600,
                     }),
                     issues: vec![],
+                    live: None,
                 },
             ),
         );

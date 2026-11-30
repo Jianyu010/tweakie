@@ -133,6 +133,7 @@ impl PdfBackend {
             max_depth: PDF_TREE_DEPTH,
             max_nodes: PDF_TREE_NODES,
             expected_pid: Some(pid),
+            ..UiTreeRequest::default()
         };
         let tree = self.uia.ui_tree(&request).map_err(|error| {
             Issue::new(

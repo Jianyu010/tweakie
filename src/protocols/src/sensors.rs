@@ -2,6 +2,8 @@ use driver::{DriverError, FocusedApp, OsDriver, Permission, PermissionState, Scr
 
 use contracts::ContextPacket;
 
+use crate::readers::LiveHandle;
+
 /// Capture the user's current context through `driver`. Call this *before* showing any
 /// Tweakie UI so the foreground app is still the one the user was looking at.
 ///
@@ -18,6 +20,18 @@ pub fn capture_context_traced(
     driver: &dyn OsDriver,
     trace: &mut dyn FnMut(&'static str),
 ) -> ContextPacket {
+    capture_context_with_binding_traced(driver, trace).0
+}
+
+/// [`capture_context_traced`] plus the process/window binding the capture sampled (#418).
+///
+/// The packet keeps only text fields; the readers need the pid, window and creation stamp to
+/// read the captured window after Tweakie's own panel has become frontmost. Sampling the
+/// binding here means the readers never repeat the focus reads that produced the packet.
+pub fn capture_context_with_binding_traced(
+    driver: &dyn OsDriver,
+    trace: &mut dyn FnMut(&'static str),
+) -> (ContextPacket, Option<LiveHandle>) {
     let mut packet = ContextPacket::default();
     let mut issues = Issues::default();
     let policy_revision = driver.capture_policy_revision();
@@ -38,6 +52,9 @@ pub fn capture_context_traced(
     let mut identified = true;
     // The app the reads are bound to, kept only after its stable id is allowed.
     let mut read_from = None;
+    // The process/window a reader may bind to (#418); kept only for the app confirmed in front
+    // after the reads, so a focus change cannot leave a handle that names another app.
+    let mut binding = None;
     trace("focused_app");
     let focus = driver.focused_app();
     match focus {
@@ -96,6 +113,11 @@ pub fn capture_context_traced(
                             identified = false;
                             drop_text(&mut packet);
                             issues.note("the focused app is excluded");
+                        } else {
+                            // The confirmed app in front is the one the packet describes, so
+                            // its pid/window is the binding a reader may use after the panel
+                            // takes focus (#418).
+                            binding = LiveHandle::capture(driver, &now);
                         }
                     }
                     Ok(now) => {
@@ -163,14 +185,17 @@ pub fn capture_context_traced(
     }
 
     if driver.capture_policy_revision() != policy_revision {
-        return ContextPacket {
-            capture_issues: vec!["app access changed during capture; ask again".into()],
-            ..Default::default()
-        };
+        return (
+            ContextPacket {
+                capture_issues: vec!["app access changed during capture; ask again".into()],
+                ..Default::default()
+            },
+            None,
+        );
     }
 
     packet.capture_issues = issues.0;
-    packet
+    (packet, binding)
 }
 
 /// Whether a focus read carries the stable id required for an allow decision.
@@ -387,6 +412,41 @@ mod tests {
             driver.screenshot_requests.lock().unwrap()[0].display,
             Some(DisplayId(7))
         );
+    }
+
+    #[test]
+    fn the_capture_returns_the_binding_a_reader_can_use() {
+        // #418: the same focus read that fills the packet names the pid and window a reader binds
+        // to, so opening the panel needs no second context sample.
+        let driver = FakeDriver {
+            app: Ok(FocusedApp {
+                name: Some("Edge".into()),
+                id: Some("MSEdge".into()),
+                pid: Some(42),
+                window_title: Some("Tweakie - GitHub".into()),
+                document_path: None,
+                display: None,
+                window: Some(WindowId(9)),
+            }),
+            ..Default::default()
+        };
+        driver.set_allowed_apps(vec!["msedge".into()]);
+        let (packet, live) = capture_context_with_binding_traced(&driver, &mut |_| {});
+        assert_eq!(packet.app_id.as_deref(), Some("MSEdge"));
+        let live = live.expect("the allowed app's binding");
+        assert_eq!(live.app_id.as_deref(), Some("MSEdge"));
+        assert_eq!(live.pid, 42);
+        assert_eq!(live.window, Some(WindowId(9)));
+        // The fake has no process identity; the handle still names the pid and window.
+        assert_eq!(live.process_started_at, None);
+    }
+
+    #[test]
+    fn an_excluded_capture_has_no_binding() {
+        let driver = FakeDriver::default();
+        driver.set_allowed_apps(vec![]);
+        let (_, live) = capture_context_with_binding_traced(&driver, &mut |_| {});
+        assert_eq!(live, None);
     }
 
     #[test]

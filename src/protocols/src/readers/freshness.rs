@@ -15,7 +15,7 @@
 //! older", never "the content is current". A reader that cannot read the opener's dirty state
 //! leaves it unknown instead of guessing.
 
-use contracts::{Issue, IssueKind};
+use contracts::{Issue, IssueKind, LiveTarget};
 use driver::{FocusedApp, OsDriver, ProcessIdentity, WindowId};
 
 use super::report::Freshness;
@@ -85,6 +85,26 @@ impl LiveHandle {
             window: app.window,
             process_started_at: started_at,
         })
+    }
+
+    /// The handle as wire data, for the Probe's freeze reply (#418).
+    pub fn to_target(&self) -> LiveTarget {
+        LiveTarget {
+            app_id: self.app_id.clone(),
+            pid: self.pid,
+            window: self.window.map(|window| window.0),
+            process_started_at: self.process_started_at,
+        }
+    }
+
+    /// Rebuild a handle sampled by another process (#418).
+    pub fn from_target(target: LiveTarget) -> Self {
+        Self {
+            app_id: target.app_id,
+            pid: target.pid,
+            window: target.window.map(WindowId),
+            process_started_at: target.process_started_at,
+        }
     }
 
     /// Check the handle at an expand boundary. Never runs in a hot loop: each call is one or two
@@ -218,6 +238,13 @@ mod tests {
         assert_eq!(freshness_for(Some(false), false, true), Freshness::Stale);
         assert_eq!(freshness_for(Some(false), false, false), Freshness::Unknown);
         assert_eq!(freshness_for(None, false, false), Freshness::Unknown);
+    }
+
+    #[test]
+    fn a_handle_round_trips_through_the_wire_target() {
+        // #418: the Probe's freeze reply carries the binding as plain wire data.
+        let handle = handle();
+        assert_eq!(LiveHandle::from_target(handle.to_target()), handle);
     }
 
     #[test]
