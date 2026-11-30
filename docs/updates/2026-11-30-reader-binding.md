@@ -27,13 +27,15 @@
     `ui_tree failed` note. A foreground app the user switched to is still refused.
     The binding names only the window the packet was read from: a platform whose focus read
     does not carry the window samples it with one extra driver call (`OsDriver::front_window`,
-    macOS) at the packet read and again at the confirming read, and a same-app window switch
-    between them drops the binding with a note instead of pairing the packet with another
-    window. On macOS the accessibility walk follows the app's AX-focused window, so a bound
-    read also requires the captured window to still be that app's front window; a window the
-    app focused itself (a popup, an OAuth window) is `Skipped`, and only a closed one is
-    `Expired`. macOS `focused_app` itself stays cheap: the recorder's and the return-tail
-    watcher's frequent focus polls do not run a `CGWindowList` enumeration.
+    macOS) right where the focus read is taken and again at the confirming read, and a
+    same-app window switch between them drops the window binding (the process is kept) instead
+    of pairing the packet with another window. On macOS the accessibility walk follows the
+    app's AX-focused window, so a bound read also requires the captured window to still be
+    that app's front window; a window the app focused itself (a popup, an OAuth window), or
+    one minimized or on another Space, is `Skipped`, and only a closed one is `Expired` (the
+    existence check scans the full window list, the front-window check the on-screen one).
+    macOS `focused_app` itself stays cheap: the recorder's and the return-tail watcher's
+    frequent focus polls do not run a `CGWindowList` enumeration.
     A capture that cannot name a window (a UWP/frame-hosted app, or a window switch between the
     two reads) still binds the process: the pid reaches the generic reader and the pid-based
     adapters, and only the window-bound read is refused while Tweakie's panel is frontmost.

@@ -71,6 +71,15 @@ pub fn capture_context_with_binding_traced(
             if excluded {
                 issues.note("the focused app is excluded");
             } else {
+                // The window this packet describes, sampled right where the focus read was made
+                // (#418): a platform that names it in `FocusedApp` already has it, and the
+                // others name it here so the hot focus polls stay cheap. It must not come after
+                // a slower read such as `browser_url`, or a switch during that read would pair
+                // the packet with the new window.
+                window_at_read = app.window.or_else(|| {
+                    app.pid
+                        .and_then(|pid| driver.front_window(pid).ok().flatten())
+                });
                 packet.app_name = app.name.clone();
                 packet.app_id = app.id.clone();
                 if !accessibility_off {
@@ -79,13 +88,6 @@ pub fn capture_context_with_binding_traced(
                 }
                 trace("browser_url");
                 packet.url = issues.take(driver.browser_url(&app)).flatten();
-                // The window this packet describes, sampled before the reads it is paired with
-                // (#418): a platform that names it in `FocusedApp` already has it, and the
-                // others name it here so the hot focus polls stay cheap.
-                window_at_read = app.window.or_else(|| {
-                    app.pid
-                        .and_then(|pid| driver.front_window(pid).ok().flatten())
-                });
                 read_from = Some(app);
             }
         }
