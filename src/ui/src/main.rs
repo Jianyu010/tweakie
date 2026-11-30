@@ -24,7 +24,7 @@ use ambient_rt::api::{
     LookSignals, ModelCallOrigin, ModelMode, ModelRouter, PanelState, Poll, PostTail, Session,
     Tails, WindowFrame, current_body_hash, focus_started_at, system_proxy,
 };
-use contracts::{AttentionTail, ModelRouteKind, OutputGrade, PrivacyPolicy, ScreenRect};
+use contracts::{AttentionTail, ModelRouteKind, OutputGrade, ScreenRect};
 use driver::{DisplayId, DriverError, HotKeyId, InputEvent, OsDriver};
 use media_manager::api::{
     Conversation, ConversationStore, EvidenceCache, MediaManager, UsageStore,
@@ -68,9 +68,6 @@ const TRAY: &str = "tweakie";
 fn attention_window(rule_set: &rules::RuleSet) -> Duration {
     Duration::from_secs(rule_set.proactive.event_window_secs())
 }
-/// How long sampling the reader context may take before the panel opens (spec §3.0): a copy of
-/// the focused app's identity, not a read.
-const READER_CONTEXT_BUDGET: Duration = Duration::from_millis(100);
 /// How long a pointer-over latch survives failed cursor reads before it is treated as lost.
 const CHATBOX_HOVER_HOLD_MS: u64 = 250;
 #[cfg(target_os = "macos")]
@@ -722,10 +719,6 @@ fn open_ask(app: AppHandle, open: AskOpen) {
         // normal path copies no frame.
         let recorder = Arc::clone(&state.recorder);
         let driver = state.driver.clone();
-        // What the readers may see, sampled beside the capture and before the panel appears
-        // (spec §3.0). The driver's allowlist already leaves out the denied apps; the request's
-        // own deny list also fails the read closed if the policy changes between the two reads.
-        let privacy = PrivacyPolicy::default();
         // The policy the resident Probe must apply before it reads anything: the same effective
         // allowlist Settings computed, under the revision the driver has now. A refused freeze
         // (paused, stale revision) is returned, not bypassed locally; a Probe that is missing or
@@ -771,20 +764,20 @@ fn open_ask(app: AppHandle, open: AskOpen) {
                 // focused app now would be the sensing the pause exists to stop (#297 §6).
                 // The packet carries the refusal note for the panel.
                 let refused = scene.refused;
+                // The capture already read the focused app, its URL and its selection; the
+                // readers get those from the packet plus the process/window binding it sampled
+                // (#418). No second context sample runs before the panel appears.
+                let live = scene.live.clone();
                 let (context, clip) = scene.into_parts();
                 let (reader_context, reader_context_issues) = if refused {
                     (protocols::api::ReaderContext::default(), Vec::new())
+                } else if let Some(issue) = protocols::api::capture_pause_issue(&*driver) {
+                    // The pause gate the second sample applied: one cheap check, no app read.
+                    (protocols::api::ReaderContext::default(), vec![issue])
                 } else {
-                    // The budget bounds the driver calls the readers make.
-                    let budget = contracts::Budget {
-                        time: Some(READER_CONTEXT_BUDGET),
-                        ..contracts::Budget::default()
-                    };
-                    protocols::api::read_reader_context(
-                        &*driver,
-                        &privacy,
-                        budget,
-                        &Cancel::default(),
+                    (
+                        protocols::api::context_from_capture(&context, live),
+                        Vec::new(),
                     )
                 };
                 (

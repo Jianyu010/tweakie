@@ -102,6 +102,23 @@ pub struct FreezeResponse {
     pub screen: Option<ScreenMeta>,
     #[serde(default)]
     pub issues: Vec<Issue>,
+    /// The process and window the frozen focus was sampled from (#418). Transport metadata,
+    /// never part of the model-bound payload: it lets the caller bind a later reader read to the
+    /// same window after Tweakie's own panel becomes frontmost.
+    #[serde(default)]
+    pub live: Option<LiveTarget>,
+}
+
+/// The platform ids of the target a freeze sampled, as plain wire data (#418).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveTarget {
+    /// Stable app id when the capture kept one (bundle id or executable path).
+    pub app_id: Option<String>,
+    pub pid: u32,
+    /// The focused top-level window, where the platform names one for that pid.
+    pub window: Option<u64>,
+    /// The process creation stamp sampled with the handle; `None` where the platform has none.
+    pub process_started_at: Option<u64>,
 }
 
 /// Geometry of the display the fallback image was taken from, in physical pixels.
@@ -443,6 +460,7 @@ mod tests {
                     height: 982,
                 }),
                 issues: vec![],
+                live: None,
             })),
         ];
         for message in messages {

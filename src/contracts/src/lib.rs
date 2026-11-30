@@ -51,9 +51,9 @@ pub use presentation::{
 pub use probe::{
     CancelRequest, CancelTarget, Cancelled, Capabilities, CaptureKind, CapturePolicySnapshot,
     FetchMediaRequest, FreezeRequest, FreezeResponse, GetCapabilitiesRequest, Heartbeat,
-    MediaChunk, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse, PROTOCOL_VERSION,
-    PrivacyPolicy, ProbeMessage, ProbeSessionId, ProbeTrigger, RequestId, ScreenMeta,
-    SubscribeRequest,
+    LiveTarget, MediaChunk, ObservationEvent, ObservationId, ObserveRequest, ObserveResponse,
+    PROTOCOL_VERSION, PrivacyPolicy, ProbeMessage, ProbeSessionId, ProbeTrigger, RequestId,
+    ScreenMeta, SubscribeRequest,
 };
 pub use router::{
     ModelCallOrigin, ModelMode, ModelRouteKind, RouteDecision, RoutingEvidence, ThemeSessionId,

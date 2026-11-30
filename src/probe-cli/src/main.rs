@@ -36,8 +36,8 @@ use driver::{OsDriver, PauseReason, UiNode, UiTreeRequest};
 use media_manager::api::MediaManager;
 use probe::api::{
     HighCost, MAX_MEDIA_CHUNK_BYTES, MAX_SCREENSHOT_AGE_MINS, MAX_VIDEO_DURATION_SECS, MediaPort,
-    MediaRead, ProbeDaemon, ProbeService, SCREENSHOT_TTL, TextSampler, TextSamplerHandle,
-    assemble_payload, capture_readers_from, extract_context, image_part,
+    MediaRead, ProbeDaemon, ProbeService, SCREENSHOT_TTL, SensePort, TextSampler,
+    TextSamplerHandle, assemble_payload, capture_readers_from, extract_context, image_part,
 };
 use protocols::api::{
     AccessibleTextReader, AudioReader, DocumentReader, LivePositionProviders,
@@ -503,6 +503,7 @@ impl ProbeService for DaemonService {
             payload: ContextPayload::default(),
             screen: None,
             issues: vec![issue],
+            live: None,
         };
         // One freeze at a time: the policy must not change between applying it and the capture
         // that has to honour it.
@@ -522,9 +523,14 @@ impl ProbeService for DaemonService {
         // Body text is not read here (spec §3.0): the caller reads it beside this freeze. The
         // image is stored as today's ask stores it; the caller re-decides its reason and consent
         // once the body and its rule table are known.
-        let (packet, clip) = probe::api::capture_scene(self.driver.as_ref(), || {
-            Some(self.recorder.snapshot(Duration::from_secs(600)))
-        });
+        // The capture also samples the process/window binding, so the client's readers can keep
+        // reading this window after its own panel takes focus (#418).
+        let scene = probe::api::LocalSense::new(self.driver.as_ref()).capture_scene(
+            &mut || Some(self.recorder.snapshot(Duration::from_secs(600))),
+            &mut |_| {},
+        );
+        let live = scene.live.as_ref().map(|live| live.to_target());
+        let (packet, clip) = scene.into_parts();
         // The caller sent its effective allowlist in `request.policy.allow`; an app outside it
         // (or one that could not be identified) is excluded, so the store fails closed. The key
         // normalization is the UI's own (`common::app_key`): otherwise a stored path form or
@@ -568,6 +574,7 @@ impl ProbeService for DaemonService {
             payload,
             screen,
             issues: image_issues,
+            live,
         }
     }
 

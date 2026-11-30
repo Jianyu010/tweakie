@@ -81,6 +81,16 @@ pub trait OsDriver: Send + Sync {
         Err(DriverError::unsupported("window_exists", self.platform()))
     }
 
+    /// `pid`'s frontmost on-screen window where the platform can name one. The capture samples
+    /// it at the same moment it reads the app, so a reader can revisit that window after
+    /// Tweakie's panel is frontmost (#418). Kept out of [`Self::focused_app`] so hot focus polls
+    /// (recorder ticks, the return-tail watcher) do not pay for a window enumeration. The
+    /// default is for drivers whose [`FocusedApp`] already carries the window.
+    fn front_window(&self, pid: u32) -> Result<Option<WindowId>> {
+        let _ = pid;
+        Ok(None)
+    }
+
     /// Text selected in `app`'s focused element, or `None` when nothing is selected.
     ///
     /// Drivers read the selection from `app` itself where the platform allows it, so a focus
@@ -354,6 +364,19 @@ pub enum DriverError {
         operation: &'static str,
         message: String,
     },
+    /// The process or window the read was bound to is gone, or its pid was reused (#418). The
+    /// capture is stale, not the platform: callers report this as `Expired`.
+    Expired {
+        operation: &'static str,
+        message: String,
+    },
+    /// The read cannot run against the captured target, but nothing failed (#418): for example
+    /// the foreground is Tweakie's own panel and the capture has no usable window binding.
+    /// Callers report this as `Downgraded` instead of a failure.
+    Skipped {
+        operation: &'static str,
+        message: String,
+    },
 }
 
 impl DriverError {
@@ -377,6 +400,10 @@ impl fmt::Display for DriverError {
             Self::PermissionDenied(p) => write!(f, "{} off", p.label()),
             Self::HotKeyTaken(h) => write!(f, "{h} is used by another app"),
             Self::Os { operation, message } => write!(f, "{operation} failed: {message}"),
+            Self::Expired { operation, message } => {
+                write!(f, "{operation} skipped: {message} (the capture expired)")
+            }
+            Self::Skipped { operation, message } => write!(f, "{operation} skipped: {message}"),
         }
     }
 }
@@ -532,20 +559,50 @@ impl CapturePolicy {
         self.is_excluded_parts(app.id.as_deref(), app.pid)
     }
 
-    /// [`Self::is_excluded`] for parts already read from a window owner.
-    pub fn is_excluded_parts(&self, id: Option<&str>, pid: Option<u32>) -> bool {
+    /// [`Self::exclusion`] for parts already read from a window owner.
+    pub fn exclusion_parts(&self, id: Option<&str>, pid: Option<u32>) -> Exclusion {
         if pid == Some(std::process::id()) {
-            return true;
+            return Exclusion::SelfPanel;
         }
         let Some(id) = id.and_then(normalized_key) else {
-            return true;
+            return Exclusion::Denied;
         };
-        !self
+        if self
             .keys
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&id)
+        {
+            Exclusion::Allowed
+        } else {
+            Exclusion::Denied
+        }
     }
+
+    /// The three-way answer for `app` (#418). [`Self::is_excluded`] is `!= Allowed`, so every
+    /// existing caller keeps its deny behaviour.
+    pub fn exclusion(&self, app: &FocusedApp) -> Exclusion {
+        self.exclusion_parts(app.id.as_deref(), app.pid)
+    }
+
+    /// [`Self::exclusion`] for an input event's app.
+    pub fn exclusion_ref(&self, app: &AppRef) -> Exclusion {
+        self.exclusion_parts(app.id.as_deref(), app.pid)
+    }
+
+    /// Whether `app` is denied, including Tweakie itself.
+    pub fn is_excluded_parts(&self, id: Option<&str>, pid: Option<u32>) -> bool {
+        self.exclusion_parts(id, pid) != Exclusion::Allowed
+    }
+}
+
+/// Why an app may not be read (#418). Denied apps are never read; Tweakie itself is `Self`, which
+/// only means the foreground is our own panel — the window a capture bound to may still be valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exclusion {
+    Allowed,
+    Denied,
+    SelfPanel,
 }
 
 /// One matching key: trimmed and lowercased, or `None` for an empty value. On Windows a path
@@ -656,6 +713,13 @@ pub struct UiTreeRequest {
     /// read cannot return another app's text under the captured app's identity (#240). `None`
     /// keeps the unbound behaviour used by the context compiler's probe.
     pub expected_pid: Option<u32>,
+    /// The top-level window the capture bound to (#418). It lets a read run while Tweakie's own
+    /// panel is frontmost: the driver reads this window of `expected_pid` instead of refusing.
+    /// `None` keeps the pre-#418 behaviour (Tweakie in front is refused).
+    pub expected_window: Option<WindowId>,
+    /// The process creation stamp sampled with the binding. A different stamp at read time means
+    /// the pid was reused and the read expires; `None` when the platform cannot report it.
+    pub expected_started_at: Option<u64>,
 }
 
 impl Default for UiTreeRequest {
@@ -664,7 +728,54 @@ impl Default for UiTreeRequest {
             max_depth: 12,
             max_nodes: 2_000,
             expected_pid: None,
+            expected_window: None,
+            expected_started_at: None,
         }
+    }
+}
+
+/// Which window a platform read may use after the foreground check (#418).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadSource {
+    /// The foreground window itself, when it belongs to the expected app.
+    Foreground,
+    /// The window the capture bound to, read while Tweakie's own panel is in front.
+    Bound(WindowId),
+}
+
+/// Choose the window an accessibility read may use. Pure so the Windows and macOS gates share one
+/// decision and test it without an OS (#418):
+///
+/// - a denied foreground is refused;
+/// - Tweakie itself is allowed only through a valid capture binding (`expected_pid` and
+///   `expected_window`), so the panel does not block a read of what the user was looking at;
+/// - any other app must be the expected one, keeping #240's rule that switching away stops a read.
+pub fn read_source(
+    exclusion: Exclusion,
+    foreground_pid: u32,
+    expected_pid: Option<u32>,
+    expected_window: Option<WindowId>,
+    operation: &'static str,
+) -> Result<ReadSource> {
+    match exclusion {
+        Exclusion::Denied => Err(DriverError::Os {
+            operation,
+            message: "the foreground app is excluded".into(),
+        }),
+        Exclusion::SelfPanel => match (expected_pid, expected_window) {
+            (Some(_), Some(window)) => Ok(ReadSource::Bound(window)),
+            _ => Err(DriverError::Skipped {
+                operation,
+                message: "the foreground app is Tweakie and the read has no window binding".into(),
+            }),
+        },
+        Exclusion::Allowed => match expected_pid {
+            Some(expected) if expected != foreground_pid => Err(DriverError::Os {
+                operation,
+                message: "the foreground app changed before the accessibility read".into(),
+            }),
+            _ => Ok(ReadSource::Foreground),
+        },
     }
 }
 
@@ -1104,5 +1215,52 @@ mod tests {
             pid: Some(std::process::id()),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn exclusion_tells_self_from_denied() {
+        let policy = CapturePolicy::default();
+        policy.set(vec!["com.apple.mail".into()]);
+        assert_eq!(
+            policy.exclusion(&app(Some("com.apple.mail"), Some("Mail"))),
+            Exclusion::Allowed
+        );
+        assert_eq!(
+            policy.exclusion(&app(Some("com.apple.Safari"), Some("Safari"))),
+            Exclusion::Denied
+        );
+        let own = FocusedApp {
+            id: Some("com.apple.mail".into()),
+            pid: Some(std::process::id()),
+            ..Default::default()
+        };
+        assert_eq!(policy.exclusion(&own), Exclusion::SelfPanel);
+        // The existing deny answer still covers every non-allowed case.
+        assert!(policy.is_excluded(&own));
+    }
+
+    #[test]
+    fn read_source_allows_only_a_bound_window_while_tweakie_is_in_front() {
+        let window = WindowId(7);
+        assert_eq!(
+            read_source(Exclusion::Allowed, 42, Some(42), None, "ui_tree"),
+            Ok(ReadSource::Foreground)
+        );
+        assert!(matches!(
+            read_source(Exclusion::Allowed, 42, Some(43), None, "ui_tree"),
+            Err(DriverError::Os { .. })
+        ));
+        assert_eq!(
+            read_source(Exclusion::SelfPanel, 1, Some(42), Some(window), "ui_tree"),
+            Ok(ReadSource::Bound(window))
+        );
+        assert!(matches!(
+            read_source(Exclusion::SelfPanel, 1, Some(42), None, "ui_tree"),
+            Err(DriverError::Skipped { .. })
+        ));
+        assert!(matches!(
+            read_source(Exclusion::Denied, 9, Some(42), Some(window), "ui_tree"),
+            Err(DriverError::Os { .. })
+        ));
     }
 }

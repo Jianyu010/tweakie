@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use driver::{
-    CapturePolicy, DriverError, FocusedApp, ProcessIdentity, Result, RunningApp, WindowId,
+    CapturePolicy, DriverError, Exclusion, FocusedApp, ProcessIdentity, ReadSource, Result,
+    RunningApp, WindowId, read_source,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, FALSE, FILETIME, HANDLE, HWND, LPARAM, RECT, TRUE,
@@ -143,10 +144,13 @@ pub(crate) fn window_title(window: HWND) -> Option<String> {
 /// foreground window. Unidentified and unallowed apps are refused (#177). When `expected_pid` is
 /// set, a foreground window from another process is refused too: the caller's context names an
 /// app, and reading a window the user switched to in between would return the wrong app's text
-/// (#240). `operation` names the refused driver call in the error.
+/// (#240). A capture binding (`expected_window`) lets the read continue while Tweakie's own
+/// panel is frontmost (#418). `operation` names the refused driver call in the error.
 pub(crate) fn foreground_checked_window(
     policy: &CapturePolicy,
     expected_pid: Option<u32>,
+    expected_window: Option<WindowId>,
+    expected_started_at: Option<u64>,
     operation: &'static str,
 ) -> Result<Option<HWND>> {
     // SAFETY: no arguments; returns the current foreground window or null.
@@ -155,36 +159,74 @@ pub(crate) fn foreground_checked_window(
         return Ok(None);
     }
     let (pid, path) = window_app(window);
-    let Some(path) = path else {
+    let id = path.map(|path| path.to_string_lossy().into_owned());
+    // The pid check comes first inside `exclusion_parts`, so Tweakie's own panel is recognized
+    // as `Self` even if its window cannot be identified.
+    let exclusion = policy.exclusion_parts(id.as_deref(), Some(pid));
+    if exclusion == Exclusion::Denied && id.is_none() {
         return Err(os(
             operation,
             "the foreground app could not be identified".into(),
         ));
-    };
-    let app = FocusedApp {
-        name: display_name(&path),
-        id: Some(path.to_string_lossy().into_owned()),
-        pid: Some(pid),
-        ..Default::default()
-    };
-    if policy.is_excluded(&app) {
-        return Err(os(operation, "the foreground app is excluded".into()));
     }
-    if expected_pid.is_some_and(|expected| expected != pid) {
-        return Err(os(
+    match read_source(exclusion, pid, expected_pid, expected_window, operation)? {
+        ReadSource::Foreground => Ok(Some(window)),
+        ReadSource::Bound(bound) => {
+            verify_bound_window(bound, expected_pid, expected_started_at, operation)?;
+            Ok(Some(HWND(bound.0 as usize as *mut core::ffi::c_void)))
+        }
+    }
+}
+
+/// Re-check the capture binding before reading its window: the window must still exist and belong
+/// to the expected pid, and the process creation stamp must still match when both are known.
+fn verify_bound_window(
+    window: WindowId,
+    expected_pid: Option<u32>,
+    expected_started_at: Option<u64>,
+    operation: &'static str,
+) -> Result<()> {
+    let Some(pid) = expected_pid else {
+        return Err(DriverError::Skipped {
             operation,
-            "the foreground app changed before the accessibility read".into(),
-        ));
+            message: "the read has no bound process".into(),
+        });
+    };
+    if !window_alive(window, pid) {
+        return Err(DriverError::Expired {
+            operation,
+            message: "the bound window was closed before the accessibility read".into(),
+        });
     }
-    Ok(Some(window))
+    if let Some(expected) = expected_started_at {
+        match process_identity(pid) {
+            Ok(Some(identity)) if identity.started_at == Some(expected) => {}
+            Ok(_) => {
+                return Err(DriverError::Expired {
+                    operation,
+                    message: "the bound process is gone or its pid was reused".into(),
+                });
+            }
+            // The window still belongs to the pid; an unreadable process only loses the
+            // reuse check, not the window binding.
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// The foreground window for a UI Automation tree read.
 pub(crate) fn ui_tree_window(
     policy: &CapturePolicy,
-    expected_pid: Option<u32>,
+    request: &driver::UiTreeRequest,
 ) -> Result<Option<HWND>> {
-    foreground_checked_window(policy, expected_pid, "ui_tree")
+    foreground_checked_window(
+        policy,
+        request.expected_pid,
+        request.expected_window,
+        request.expected_started_at,
+        "ui_tree",
+    )
 }
 
 /// The apps running now: every visible top-level window's owner, including minimized windows,

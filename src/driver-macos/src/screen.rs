@@ -12,7 +12,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use driver::{
     CapturePolicy, CursorPosition, DisplayId, DriverError, FocusedApp, Permission, Rect, Result,
-    Screenshot, ScreenshotRequest, VisibleWindow,
+    Screenshot, ScreenshotRequest, VisibleWindow, WindowId,
 };
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
@@ -111,6 +111,83 @@ pub fn normalize_rect_against_bounds(
         width: right - left,
         height: bottom - top,
     }
+}
+
+/// The window number of `pid`'s frontmost on-screen window (#418). The capture keeps it so a
+/// later accessibility read can revisit the same window after Tweakie's panel becomes frontmost.
+pub fn front_window(pid: u32) -> Option<u64> {
+    let pid = i32::try_from(pid).ok()?;
+    on_screen_window(pid, None)
+}
+
+/// Whether `window` is still an open window of `pid` (#418). Read-only. A minimized window or
+/// one on another Space is open too, so the full window list is checked, not the on-screen one;
+/// the caller separately checks whether it is still the app's front window.
+pub fn window_exists(window: WindowId, pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    scan_windows(
+        CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements,
+        pid,
+        Some(window.0),
+        false,
+    )
+    .is_some()
+}
+
+/// Scan CGWindowList's front-to-back order for a layer-0 visible window of `pid`, optionally a
+/// specific window number. Window numbers and owner pids do not need the screen-recording
+/// permission.
+fn on_screen_window(pid: i32, wanted: Option<u64>) -> Option<u64> {
+    scan_windows(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        pid,
+        wanted,
+        true,
+    )
+}
+
+/// The first window of `pid` in `options` order, optionally a specific number. With `front`,
+/// only visible layer-0 windows count, which is what names an app's front window; without it,
+/// the full list is accepted, so a minimized or other-Space window still exists.
+fn scan_windows(
+    options: CGWindowListOption,
+    pid: i32,
+    wanted: Option<u64>,
+    front: bool,
+) -> Option<u64> {
+    autoreleasepool(|_| {
+        let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+        // SAFETY: CGWindowListCopyWindowInfo returns a CFArray of
+        // CFDictionary<CFString, CFType>.
+        let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { raw.cast_unchecked() };
+        for dict in list.iter() {
+            // SAFETY: reading immutable CoreGraphics dictionary keys.
+            if front && dict_i64(&dict, unsafe { kCGWindowLayer }).unwrap_or(-1) != 0 {
+                continue;
+            }
+            if front {
+                let alpha = dict_f64(&dict, unsafe { kCGWindowAlpha }).unwrap_or(1.0);
+                if alpha <= 0.05 {
+                    continue;
+                }
+            }
+            if dict_i64(&dict, unsafe { kCGWindowOwnerPID }) != Some(pid as i64) {
+                continue;
+            }
+            let Some(number) = dict_i64(&dict, unsafe { kCGWindowNumber })
+                .and_then(|number| u64::try_from(number).ok())
+            else {
+                continue;
+            };
+            match wanted {
+                Some(wanted) if wanted != number => {}
+                _ => return Some(number),
+            }
+        }
+        None
+    })
 }
 
 /// Lists visible layer-0 regular application windows in front-to-back Z-order via CoreGraphics

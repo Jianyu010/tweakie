@@ -6,8 +6,9 @@
 //! context compiler uses. It never screenshots, focuses, scrolls, clicks, types or touches the
 //! clipboard; it is one read-only driver call behind the reader budget and panic boundary.
 //!
-//! It is a registry fallback: `ReaderRegistry::capture` runs it only when no specific reader
-//! produced evidence for the same capture, and records a `Downgraded` note when it skips.
+//! It is a registry fallback: `ReaderRegistry::capture` runs it unless a specific reader produced
+//! a document body, or a body long enough to be the content itself (#418; #240's rule was "any
+//! content"), and records a `Downgraded` note when it skips.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -80,7 +81,12 @@ impl Reader for AccessibleTextReader {
         // The driver reads the frontmost window, so name the app this read belongs to: the
         // context was sampled before the read, and a focus change in between must not return
         // another app's text under this app's id (#240 review).
-        let Some(pid) = context.app.as_ref().and_then(|app| app.pid) else {
+        let Some(pid) = context
+            .live
+            .as_ref()
+            .map(|live| live.pid)
+            .or_else(|| context.app.as_ref().and_then(|app| app.pid))
+        else {
             return Err(ReaderFailure::spent(
                 Issue::new(
                     IssueKind::Downgraded,
@@ -92,12 +98,21 @@ impl Reader for AccessibleTextReader {
                 spent(started),
             ));
         };
-        // One blocking driver call; the registry checks the budget and cancel before and after.
-        // A platform without a tree returns `Unsupported`, which becomes a reader issue.
-        let tree = match self.driver.ui_tree(&UiTreeRequest {
+        // A capture binding lets the read continue after Tweakie's own panel takes focus (#418):
+        // the driver verifies the captured window and process before reading it, and refuses a
+        // foreground app the user switched to. Without one the read stays foreground-only, and
+        // the panel being frontmost becomes a `Skipped` note instead of a failure.
+        let mut request = UiTreeRequest {
             expected_pid: Some(pid),
             ..UiTreeRequest::default()
-        }) {
+        };
+        if let Some(live) = &context.live {
+            request.expected_window = live.window;
+            request.expected_started_at = live.process_started_at;
+        }
+        // One blocking driver call; the registry checks the budget and cancel before and after.
+        // A platform without a tree returns `Unsupported`, which becomes a reader issue.
+        let tree = match self.driver.ui_tree(&request) {
             Ok(tree) => tree,
             Err(error) => return Err(ReaderFailure::spent(issue_from(error), spent(started))),
         };
@@ -280,21 +295,20 @@ mod tests {
         AccessibleTextReader::new(driver.clone())
             .read(&context(), Budget::default(), &Cancel::default())
             .expect("a report");
-        assert_eq!(
-            driver
-                .request
-                .lock()
-                .unwrap()
-                .expect("a request")
-                .expected_pid,
-            Some(42)
-        );
+        let request = driver.request.lock().unwrap().expect("a request");
+        assert_eq!(request.expected_pid, Some(42));
+        // #418: the capture binding rides along, so the driver can read the captured window
+        // while Tweakie's own panel is frontmost and revalidate it first.
+        assert_eq!(request.expected_window, Some(driver::WindowId(7)));
+        assert_eq!(request.expected_started_at, Some(900));
     }
 
     #[test]
     fn an_app_without_a_pid_is_not_read() {
+        // No pid in the app and no capture binding either: nothing names a process to read.
         let mut context = context();
         context.app.as_mut().unwrap().pid = None;
+        context.live = None;
         let failure = reader(Ok(tree()))
             .read(&context, Budget::default(), &Cancel::default())
             .expect_err("an unbound read is refused");
@@ -338,7 +352,7 @@ mod tests {
                 .issues
                 .iter()
                 .any(|issue| issue.kind == IssueKind::Downgraded
-                    && issue.message.contains("a specific reader produced content")),
+                    && issue.message.contains("a document reader produced content")),
             "{:?}",
             captured.issues
         );
@@ -415,10 +429,11 @@ mod tests {
     }
 
     fn report() -> ReaderReport {
+        // A body over the fallback threshold (#418), so the generic read is skipped.
         ReaderReport::new(ReaderKind::Pdf, ReaderLocator::file("C:\\docs\\paper.pdf"))
             .origin(ContentOrigin::File)
             .source_state(Some(true), "test.Saved")
-            .content_window("saved bytes", 1024)
+            .content_window("saved bytes".repeat(40), 1024)
     }
 
     fn reader(result: DriverResult<UiNode>) -> AccessibleTextReader {

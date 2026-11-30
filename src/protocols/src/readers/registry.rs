@@ -31,20 +31,52 @@ pub struct ReaderFailure {
     pub spent: Budget,
 }
 
-/// Whether an evidence item carries a non-empty content window below the reader block's `---`.
+/// Characters in an evidence item's content window below the reader block's `---`.
 ///
 /// The separator is a whole line. A metadata value such as `position.title: Notes ---` must not
 /// be mistaken for it: metadata lines are `field: value` one-liners, so only a bare `---` line
 /// opens the content window.
-fn has_content(evidence: &Evidence) -> bool {
+fn body_chars(evidence: &Evidence) -> usize {
     match &evidence.content {
         EvidenceContent::Text(text) => {
             let mut lines = text.lines().skip_while(|line| line.trim_end() != "---");
             lines.next();
-            lines.any(|line| !line.trim().is_empty())
+            let mut chars = 0;
+            let mut any = false;
+            for line in lines {
+                any |= !line.trim().is_empty();
+                chars += line.chars().count() + 1;
+            }
+            if any { chars } else { 0 }
         }
-        _ => false,
+        _ => 0,
     }
+}
+
+/// The body a specific reader must produce before the generic fallback is skipped (#418): a
+/// locator-only or short body (a login wall, a JS-only page) is not a substitute for the visible
+/// text the generic reader can read.
+const FALLBACK_BODY_CHARS: usize = 200;
+
+/// The order specific readers run in (#418): the content kind the user is most likely reading
+/// first, generic screen text last. Readers of the same rank keep their registration order.
+const fn rank(kind: ReaderKind) -> u8 {
+    match kind {
+        ReaderKind::Pdf | ReaderKind::Document => 0,
+        ReaderKind::WebPage => 1,
+        ReaderKind::Video => 2,
+        ReaderKind::Audio => 3,
+        ReaderKind::ScreenText => 4,
+    }
+}
+
+/// Split the remaining time into the specific pass and the fallback's reserve (#418): 70% for
+/// the specific readers, at least 30% kept so a slow one cannot starve the fallback.
+fn split_time(limit: Duration) -> (Duration, Duration) {
+    let specific = Duration::from_nanos(
+        u64::try_from(limit.as_nanos().saturating_mul(7) / 10).unwrap_or(u64::MAX),
+    );
+    (specific, limit.saturating_sub(specific))
 }
 
 impl ReaderFailure {
@@ -121,9 +153,10 @@ pub trait Reader: Send + Sync {
         context.has_source()
     }
 
-    /// Whether this is a generic fallback. `capture` runs fallback readers only when no
-    /// non-fallback reader produced evidence for the same capture (#240). An explicit `invoke`
-    /// still runs it, because the caller named it directly.
+    /// Whether this is a generic fallback. `capture` runs fallback readers unless a specific
+    /// reader produced a PDF/document body, or a body of at least
+    /// [`FALLBACK_BODY_CHARS`] characters (#418; #240's rule was "any content"). An explicit
+    /// `invoke` still runs it, because the caller named it directly.
     fn fallback(&self) -> bool {
         false
     }
@@ -378,6 +411,7 @@ impl ReaderRegistry {
         struct Candidate {
             reader: Arc<dyn Reader>,
             manifest: ToolManifest,
+            kind: ReaderKind,
             fallback: bool,
         }
 
@@ -397,6 +431,13 @@ impl ReaderRegistry {
                 ));
                 continue;
             }
+            let kind = match guarded(&manifest.name, || reader.kind()) {
+                Ok(kind) => kind,
+                Err(issue) => {
+                    out.issues.push(issue);
+                    continue;
+                }
+            };
             let fallback = match guarded(&manifest.name, || reader.fallback()) {
                 Ok(fallback) => fallback,
                 Err(issue) => {
@@ -415,9 +456,12 @@ impl ReaderRegistry {
             candidates.push(Candidate {
                 reader: Arc::clone(reader),
                 manifest,
+                kind,
                 fallback,
             });
         }
+        // Stable sort: the fixed content priority, registration order within a rank (#418).
+        candidates.sort_by_key(|candidate| rank(candidate.kind));
 
         // A cap the caller already spent leaves nothing to run: say so rather than returning an
         // empty capture that looks like a clean miss.
@@ -429,29 +473,53 @@ impl ReaderRegistry {
             ));
         }
         // Specific readers run first. A fallback reader (the generic accessibility read) only
-        // runs when none of them produced evidence for this capture (#240).
+        // runs when the specific ones did not produce a substantial body (#418: a document
+        // body, or one of at least `FALLBACK_BODY_CHARS`; #240 skipped it on any content).
+        //
+        // #418: only 70% of the remaining time goes to the specific pass, so a slow specific
+        // reader cannot leave the fallback without time to read the visible text.
+        let specific_deadline = budget
+            .time
+            .map(|limit| split_time(limit).0)
+            .and_then(|specific| started.checked_add(specific));
+        let mut produced: Vec<(ReaderKind, usize)> = Vec::new();
         for fallback_pass in [false, true] {
             if ran_out {
                 break;
             }
+            let pass_deadline = if fallback_pass {
+                deadline
+            } else {
+                specific_deadline
+            };
             if fallback_pass {
                 if cancel.is_cancelled()
                     || deadline.is_some_and(|deadline| Instant::now() >= deadline)
                 {
                     break;
                 }
-                // A locator-only specific report is still useful evidence, but it is not a
-                // replacement for the visible text the fallback can read (a login wall, a JS-only
-                // page or a failed fetch all return that shape). The fallback runs in that case
-                // and the specific report stays in the capture.
-                if out.evidence.iter().any(has_content) {
+                // A locator-only or short specific report is still useful evidence, but it is
+                // not a replacement for the visible text the fallback can read (a login wall, a
+                // JS-only page or a failed fetch all return that shape). The fallback runs in
+                // that case and the specific report stays in the capture.
+                let document = produced.iter().any(|(kind, chars)| {
+                    matches!(kind, ReaderKind::Pdf | ReaderKind::Document) && *chars > 0
+                });
+                let longest = produced.iter().map(|(_, chars)| *chars).max().unwrap_or(0);
+                let skip = if document {
+                    Some("a document reader produced content".to_owned())
+                } else if longest >= FALLBACK_BODY_CHARS {
+                    Some(format!(
+                        "a specific reader produced at least {FALLBACK_BODY_CHARS} characters"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(why) = skip {
                     for candidate in candidates.iter().filter(|candidate| candidate.fallback) {
                         out.issues.push(Issue::new(
                             IssueKind::Downgraded,
-                            format!(
-                                "{} skipped: a specific reader produced content",
-                                candidate.manifest.name
-                            ),
+                            format!("{} skipped: {why}", candidate.manifest.name),
                         ));
                     }
                     break;
@@ -464,14 +532,9 @@ impl ReaderRegistry {
                 }
                 let manifest = &candidate.manifest;
                 let reader = &candidate.reader;
-                let kind = match guarded(&manifest.name, || reader.kind()) {
-                    Ok(kind) => kind,
-                    Err(issue) => {
-                        out.issues.push(issue);
-                        continue;
-                    }
-                };
-                if !allow_high_cost && matches!(kind, ReaderKind::Video | ReaderKind::Audio) {
+                if !allow_high_cost
+                    && matches!(candidate.kind, ReaderKind::Video | ReaderKind::Audio)
+                {
                     out.issues.push(Issue::new(
                         IssueKind::Downgraded,
                         format!(
@@ -488,7 +551,7 @@ impl ReaderRegistry {
                     ));
                     break;
                 }
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                if pass_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     out.issues.push(Issue::new(
                         IssueKind::OverBudget,
                         format!("the reader deadline passed before {}", manifest.name),
@@ -510,13 +573,14 @@ impl ReaderRegistry {
                     break;
                 }
                 let narrowed = Budget {
-                    time: deadline
+                    time: pass_deadline
                         .map(|deadline| deadline.saturating_duration_since(Instant::now())),
                     ..left
                 };
                 match self.invoke_reader(reader, &manifest.name, context, narrowed, cancel, chars) {
                     Ok(evidence) => {
                         take_left(&mut left, &evidence.cost);
+                        produced.push((candidate.kind, body_chars(&evidence)));
                         out.evidence.push(evidence);
                     }
                     Err(failure) => {
@@ -525,7 +589,7 @@ impl ReaderRegistry {
                         // contributes its note, like any other optional failure, and the next reader
                         // still runs while the capture has time left.
                         let out_of_time =
-                            deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                            pass_deadline.is_some_and(|deadline| Instant::now() >= deadline);
                         let stop = cancel.is_cancelled()
                             || (failure.issue.kind == IssueKind::OverBudget && out_of_time);
                         take_left(&mut left, &failure.spent);
@@ -935,6 +999,129 @@ mod tests {
         assert!(fallback_text.contains("body"), "{fallback_text}");
     }
 
+    fn block_kind(evidence: &Evidence) -> String {
+        let EvidenceContent::Text(text) = &evidence.content else {
+            panic!("expected text evidence");
+        };
+        text.lines()
+            .find_map(|line| line.strip_prefix("kind: "))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn specific_readers_run_in_content_priority_order() {
+        // Registered audio-first on purpose: the capture must still read the document, then the
+        // page, then the media, whichever order Settings built the registry in (#418).
+        let readers: Vec<Arc<dyn Reader>> = vec![
+            Arc::new(FakeReader::new("audio_analyzer", ReaderKind::Audio)),
+            Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage)),
+            Arc::new(FakeReader {
+                behaviour: Behaviour::Long,
+                ..FakeReader::new("pdf_reader", ReaderKind::Pdf)
+            }),
+        ];
+        let registry = ReaderRegistry::new(readers);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        let kinds: Vec<String> = captured.evidence.iter().map(block_kind).collect();
+        assert_eq!(kinds, ["pdf", "webpage", "audio"]);
+    }
+
+    #[test]
+    fn a_short_specific_body_still_runs_the_fallback() {
+        let specific = Arc::new(FakeReader::new("webpage_reader", ReaderKind::WebPage));
+        let fallback = Arc::new(FakeReader {
+            fallback: true,
+            ..FakeReader::new("screen_text_reader", ReaderKind::ScreenText)
+        });
+        let fallback_calls = fallback.calls.clone();
+        let registry = ReaderRegistry::new(vec![specific, fallback]);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(captured.evidence.len(), 2, "{:?}", captured.issues);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_long_specific_body_suppresses_the_fallback() {
+        let specific = Arc::new(FakeReader {
+            behaviour: Behaviour::Long,
+            ..FakeReader::new("webpage_reader", ReaderKind::WebPage)
+        });
+        let fallback = Arc::new(FakeReader {
+            fallback: true,
+            ..FakeReader::new("screen_text_reader", ReaderKind::ScreenText)
+        });
+        let fallback_calls = fallback.calls.clone();
+        let registry = ReaderRegistry::new(vec![specific, fallback]);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(captured.evidence.len(), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            captured.issues.iter().any(|issue| issue
+                .message
+                .contains("a specific reader produced at least 200 characters")),
+            "{:?}",
+            captured.issues
+        );
+    }
+
+    #[test]
+    fn a_short_document_body_suppresses_the_fallback() {
+        // A document body is the content itself even when short; the visible screen would only
+        // repeat it (#418).
+        let specific = Arc::new(FakeReader::new("document_reader", ReaderKind::Document));
+        let fallback = Arc::new(FakeReader {
+            fallback: true,
+            ..FakeReader::new("screen_text_reader", ReaderKind::ScreenText)
+        });
+        let fallback_calls = fallback.calls.clone();
+        let registry = ReaderRegistry::new(vec![specific, fallback]);
+        let captured = registry.capture(
+            &context(),
+            Budget::default(),
+            &Cancel::default(),
+            true,
+            None,
+        );
+        assert_eq!(captured.evidence.len(), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            captured
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("a document reader produced content")),
+            "{:?}",
+            captured.issues
+        );
+    }
+
+    #[test]
+    fn the_specific_pass_keeps_thirty_percent_for_the_fallback() {
+        assert_eq!(
+            split_time(Duration::from_millis(100)),
+            (Duration::from_millis(70), Duration::from_millis(30))
+        );
+        assert_eq!(split_time(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+    }
+
     #[test]
     fn a_metadata_value_ending_in_dashes_is_not_a_content_window() {
         let report = ReaderReport::new(
@@ -950,7 +1137,7 @@ mod tests {
             EvidenceHandle("reader-0-webpage_reader".into()),
             Duration::ZERO,
         );
-        assert!(!has_content(&evidence));
+        assert_eq!(body_chars(&evidence), 0);
     }
 
     #[test]

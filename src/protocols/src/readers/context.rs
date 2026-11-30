@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use common::Cancel;
-use contracts::{Budget, Issue, IssueKind, PrivacyPolicy};
+use contracts::{Budget, ContextPacket, Issue, IssueKind, PrivacyPolicy};
 use driver::{
     DriverError, FocusedApp, OsDriver, PauseReason, Permission, PermissionState, PermissionStatus,
     Platform,
@@ -34,8 +34,9 @@ pub struct ReaderContext {
     pub document_path: Option<String>,
     pub selection: Option<String>,
     pub platform: Platform,
-    /// The process/window this context describes, sampled at read time (#226). A reader that
-    /// reads live content attaches it to its report; a later expand revalidates it.
+    /// The process/window this context describes: sampled with the capture when the context is
+    /// built from one (#418), or at read time on the older path (#226). A reader that reads live
+    /// content attaches it to its report; a later expand revalidates it.
     pub live: Option<LiveHandle>,
 }
 
@@ -86,6 +87,61 @@ impl ReaderContext {
     }
 }
 
+/// The readers' snapshot for a capture that already happened (#418).
+///
+/// Every text field comes from the packet the pre-panel capture produced, and the identity
+/// comes from the binding it sampled, so the readers never repeat the focus, URL or selection
+/// reads. The binding lets a reader keep reading the captured window while Tweakie's own panel
+/// is frontmost. A packet with no app (denied, unidentified, or a refused capture) yields an
+/// empty context, as the old second sample did.
+pub fn context_from_capture(packet: &ContextPacket, live: Option<LiveHandle>) -> ReaderContext {
+    let app = match (packet.app_id.as_deref(), packet.app_name.as_deref()) {
+        (None, None) => None,
+        (id, name) => Some(ReaderApp {
+            id: id.map(str::to_owned),
+            name: name.map(str::to_owned),
+            pid: live.as_ref().map(|live| live.pid),
+            window_title: packet.window_title.clone(),
+        }),
+    };
+    ReaderContext {
+        app,
+        url: packet.url.clone(),
+        document_path: packet.document_path.clone(),
+        selection: packet.selected_text.clone(),
+        platform: Platform::current(),
+        live,
+    }
+}
+
+/// The capture pause gate for the pre-panel path (#418): one cheap driver call, no app read.
+/// `Some(issue)` means no reader may run; the caller starts the look with an empty context.
+/// The same gate and wording the second context sample applied before this change.
+pub fn capture_pause_issue(driver: &dyn OsDriver) -> Option<Issue> {
+    match driver.capture_pause() {
+        Ok(None) => None,
+        Ok(Some(reason)) => Some(paused_issue(match reason {
+            PauseReason::SecureInput => "a password field is active",
+            PauseReason::ScreenLocked => "the screen is locked",
+        })),
+        Err(error) => Some(unreadable_pause_issue(&error)),
+    }
+}
+
+fn paused_issue(why: &str) -> Issue {
+    Issue::new(
+        IssueKind::PermissionDenied,
+        format!("reader context skipped: {why}"),
+    )
+}
+
+fn unreadable_pause_issue(error: &DriverError) -> Issue {
+    Issue::new(
+        IssueKind::PermissionDenied,
+        format!("reader context skipped: the capture pause state could not be read ({error})"),
+    )
+}
+
 /// Read the focused app's reader-visible context without taking a screenshot.
 ///
 /// `policy` is the Probe request's privacy policy; the driver's own allowlist is applied first.
@@ -110,25 +166,16 @@ pub fn read_context(
         match bound.call(|| driver.capture_pause()) {
             Ok(Ok(None)) => {}
             Ok(Ok(Some(reason))) => {
-                let why = match reason {
+                issues.push(paused_issue(match reason {
                     PauseReason::SecureInput => "a password field is active",
                     PauseReason::ScreenLocked => "the screen is locked",
-                };
-                issues.push(Issue::new(
-                    IssueKind::PermissionDenied,
-                    format!("reader context skipped: {why}"),
-                ));
+                }));
                 return (context, issues);
             }
             // The Recorder fails closed here too: if the pause state cannot be read, no
             // reader may see text that might be behind a lock or a password field.
             Ok(Err(error)) => {
-                issues.push(Issue::new(
-                    IssueKind::PermissionDenied,
-                    format!(
-                        "reader context skipped: the capture pause state could not be read ({error})"
-                    ),
-                ));
+                issues.push(unreadable_pause_issue(&error));
                 return (context, issues);
             }
             Err(issue) => return stopped(context, issues, issue),
@@ -308,6 +355,9 @@ fn issue_from(error: DriverError) -> Issue {
     let kind = match &error {
         DriverError::Unsupported { .. } => IssueKind::Unsupported,
         DriverError::PermissionDenied(_) => IssueKind::PermissionDenied,
+        // A stale binding is not a platform failure (#418): the capture it names is gone.
+        DriverError::Expired { .. } => IssueKind::Expired,
+        DriverError::Skipped { .. } => IssueKind::Downgraded,
         DriverError::HotKeyTaken(_) | DriverError::Os { .. } => IssueKind::Failed,
     };
     Issue::new(kind, error.to_string())
@@ -608,6 +658,84 @@ mod tests {
         assert_eq!(issues[0].kind, IssueKind::OverBudget);
         assert_eq!(*driver.focused_requests.lock().unwrap(), 0);
         assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_capture_builds_the_reader_context_without_another_driver_read() {
+        // #418: every text field comes from the pre-panel packet, every identity field from the
+        // binding it sampled. The driver is not asked for focus, URL or selection again.
+        let driver = FakeDriver::default();
+        let packet = ContextPacket {
+            app_id: Some("chrome.exe".into()),
+            app_name: Some("Chrome".into()),
+            window_title: Some("paper.pdf".into()),
+            document_path: Some("C:\\docs\\paper.pdf".into()),
+            url: Some("https://example.test/paper.pdf".into()),
+            selected_text: Some("highlighted".into()),
+            ..ContextPacket::default()
+        };
+        let live = LiveHandle {
+            app_id: Some("chrome.exe".into()),
+            pid: 42,
+            window: Some(WindowId(7)),
+            process_started_at: Some(900),
+        };
+        let context = context_from_capture(&packet, Some(live.clone()));
+        let app = context.app.as_ref().expect("app");
+        assert_eq!(app.id.as_deref(), Some("chrome.exe"));
+        assert_eq!(app.name.as_deref(), Some("Chrome"));
+        assert_eq!(app.pid, Some(42));
+        assert_eq!(app.window_title.as_deref(), Some("paper.pdf"));
+        assert_eq!(
+            context.document_path.as_deref(),
+            Some("C:\\docs\\paper.pdf")
+        );
+        assert_eq!(
+            context.url.as_deref(),
+            Some("https://example.test/paper.pdf")
+        );
+        assert_eq!(context.selection.as_deref(), Some("highlighted"));
+        assert_eq!(context.live, Some(live));
+        assert_eq!(*driver.focused_requests.lock().unwrap(), 0);
+        assert_eq!(*driver.selection_requests.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_refused_capture_builds_an_empty_reader_context() {
+        let context = context_from_capture(&ContextPacket::default(), None);
+        assert!(!context.has_source());
+        assert!(context.app.is_none());
+        assert!(context.live.is_none());
+    }
+
+    #[test]
+    fn the_pre_panel_pause_gate_is_one_cheap_check() {
+        let driver = FakeDriver::default();
+        assert_eq!(capture_pause_issue(&driver), None);
+
+        let paused = FakeDriver {
+            pause: Ok(Some(PauseReason::SecureInput)),
+            ..FakeDriver::default()
+        };
+        let issue = capture_pause_issue(&paused).expect("a pause");
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(
+            issue.message.contains("password field"),
+            "{}",
+            issue.message
+        );
+
+        let unreadable = FakeDriver {
+            pause: Err(DriverError::Os {
+                operation: "capture_pause",
+                message: "no answer".into(),
+            }),
+            ..FakeDriver::default()
+        };
+        let issue = capture_pause_issue(&unreadable).expect("an unreadable pause");
+        assert_eq!(issue.kind, IssueKind::PermissionDenied);
+        assert!(issue.message.contains("could not be read"));
+        assert_eq!(*paused.focused_requests.lock().unwrap(), 0);
     }
 
     #[test]

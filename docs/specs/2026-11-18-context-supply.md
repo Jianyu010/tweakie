@@ -465,6 +465,8 @@ Payload{ sensors(全量) + recorder(事件 ≤8 行 + 正文环) + reader(body �
 - **只放进阶梯（submit 期读）**：提交时前台是 Tweakie，UIA reader 被门拒；能读的只剩 URL/文件类 locator，正文可得率（§12）会明显更低。
 - **给 `ReaderContext` 加窗口/进程寻址**（§2.7① 的 (b)）：那是改 #240 的安全门，需要新 ADR；本条先把"前台内并行读"吃满。若实测正文可得率跌破 §12 的 60% 推翻线，再启动 (b)。
 
+**2026-11-30 修订（#418）**：(b) 已采纳。`ReaderContext` 由捕获时已经读到的 `ContextPacket`（app/url/document_path/selection）加捕获同时采到的 `LiveHandle`（pid/window/process_started_at）构造，面板出现前**不再**二次调用 `read_reader_context`；`UiTreeRequest` 增加 `expected_window` 与 `expected_started_at`，前台是 Tweakie 自己且绑定窗口仍有效时允许读该窗口，前台是用户切到的其他应用仍拒绝，被拒绝应用仍拒绝。原因：第二次采样把打开延迟拉回 reader 版本，而且面板已在前台时通用 reader 撞自身排除。§2.7① 的三条后果随之解除；细节见 `docs/updates/2026-11-30-reader-binding.md`。
+
 代价与边界：
 
 - 多一条异步推送路径，三源摘要必须在"正文还没到"时也能显示 `reading…`。

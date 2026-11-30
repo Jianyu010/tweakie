@@ -22,11 +22,11 @@ mod screen;
 use std::time::Duration;
 
 use driver::{
-    CapturePolicy, CursorPosition, DisplayId, DriverError, FocusCallback, FocusedApp,
+    CapturePolicy, CursorPosition, DisplayId, DriverError, Exclusion, FocusCallback, FocusedApp,
     GeometryCallback, HotKey, HotKeyCallback, HotKeyId, InputAction, InputEventCallback,
     MotionCallback, OsDriver, PauseReason, Permission, PermissionState, PermissionStatus, Platform,
-    Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy, UiNode, UiTreeRequest,
-    VisibleWindow, WatchId,
+    ReadSource, Result, RunningApp, Screenshot, ScreenshotRequest, SystemProxy, UiNode,
+    UiTreeRequest, VisibleWindow, WatchId, WindowId, read_source,
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
@@ -168,8 +168,24 @@ impl OsDriver for MacDriver {
                     focused.display = ax::window_display(&window).map(DisplayId);
                 }
             }
+            // `window` stays empty here: the capture binding samples it with `front_window`,
+            // so the recorder's and the return-tail watcher's frequent focus polls do not pay
+            // for a CGWindowList enumeration (#418 review).
             Ok(focused)
         })
+    }
+
+    // The window a capture binds to (#418). CGWindowList names it without the accessibility
+    // permission, and the app's first layer-0 window is its front window.
+    fn front_window(&self, pid: u32) -> Result<Option<WindowId>> {
+        Ok(screen::front_window(pid).map(WindowId))
+    }
+
+    // A bound accessibility read may revisit the captured window after Tweakie's panel becomes
+    // frontmost; the window number in the CG window list is enough to tell it is still open
+    // (#418). Read-only and never focuses anything.
+    fn window_exists(&self, window: WindowId, pid: u32) -> Result<bool> {
+        Ok(screen::window_exists(window, pid))
     }
 
     fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
@@ -375,35 +391,55 @@ impl OsDriver for MacDriver {
                 .bundleIdentifier()
                 .map(|id| id.to_string())
                 .filter(|id| !id.trim().is_empty());
-            let Some(id) = id else {
-                return Err(DriverError::Os {
-                    operation: "ui_tree",
-                    message: "the foreground app could not be identified".into(),
-                });
-            };
             let pid = u32::try_from(app.processIdentifier()).map_err(|_| DriverError::Os {
                 operation: "ui_tree",
                 message: "the foreground app has no process id".into(),
             })?;
-            if request.expected_pid.is_some_and(|expected| expected != pid) {
+            let exclusion = self.policy.exclusion_parts(id.as_deref(), Some(pid));
+            if exclusion == Exclusion::Denied && id.is_none() {
                 return Err(DriverError::Os {
                     operation: "ui_tree",
-                    message: "the foreground app changed before the accessibility read".into(),
+                    message: "the foreground app could not be identified".into(),
                 });
             }
-            let focused = FocusedApp {
-                name: app.localizedName().map(|name| name.to_string()),
-                id: Some(id),
-                pid: Some(pid),
-                ..FocusedApp::default()
-            };
-            if self.policy.is_excluded(&focused) {
-                return Err(DriverError::Os {
-                    operation: "ui_tree",
-                    message: "the foreground app is excluded".into(),
-                });
+            match read_source(
+                exclusion,
+                pid,
+                request.expected_pid,
+                request.expected_window,
+                "ui_tree",
+            )? {
+                ReadSource::Foreground => ax::ui_tree(pid, *request),
+                // Tweakie's panel is frontmost. The AX walk follows the app's AX-focused window,
+                // so the captured window is pinned by requiring it to still be that app's front
+                // window: otherwise the app moved focus itself (a popup, an OAuth window) and
+                // the read would describe a window the packet never named (#418 review).
+                // macOS has no process creation stamp, so the owner check is the longest-lived
+                // proof available.
+                ReadSource::Bound(expected_window) => {
+                    let expected_pid = request.expected_pid.ok_or(DriverError::Skipped {
+                        operation: "ui_tree",
+                        message: "the read has no bound process".into(),
+                    })?;
+                    if screen::front_window(expected_pid) == Some(expected_window.0) {
+                        return ax::ui_tree(expected_pid, *request);
+                    }
+                    // Distinguish a closed window from one the app left in the background, so
+                    // the note tells the user which happened.
+                    Err(if screen::window_exists(expected_window, expected_pid) {
+                        DriverError::Skipped {
+                            operation: "ui_tree",
+                            message: "the app's front window changed after the capture".into(),
+                        }
+                    } else {
+                        DriverError::Expired {
+                            operation: "ui_tree",
+                            message: "the bound window was closed before the accessibility read"
+                                .into(),
+                        }
+                    })
+                }
             }
-            ax::ui_tree(pid, *request)
         })
     }
 

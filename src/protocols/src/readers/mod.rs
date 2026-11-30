@@ -34,7 +34,10 @@ pub use capabilities::{
     AccessMode, CAPABILITY_SCHEMA, CapabilityLevel, CapabilityManifest, ContentCapability,
     ManifestPlatform, OpenerCapability, PlatformSupport, SupportStatus, capability_manifest,
 };
-pub use context::{ReaderApp, ReaderContext, read_context as read_reader_context};
+pub use context::{
+    ReaderApp, ReaderContext, capture_pause_issue, context_from_capture,
+    read_context as read_reader_context,
+};
 pub use document::{
     DOCUMENT_CONTENT_CHARS, DOCUMENT_OUTLINE_ENTRIES, DOCUMENT_PREVIEW_COLUMNS,
     DOCUMENT_PREVIEW_ROWS, DOCUMENT_PREVIEW_SHEETS, DOCUMENT_SHEETS, DOCUMENT_TOOL, DocumentFormat,
