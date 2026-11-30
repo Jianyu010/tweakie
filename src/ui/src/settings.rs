@@ -150,6 +150,50 @@ pub fn load_rules(config_dir: &Path) -> (rules::RuleSet, Option<String>) {
     }
 }
 
+/// Turns off the allow switches a pre-#417 rules file listed as never captured: the deny list
+/// won over an allow switch, so removing it must not make an app the user chose never to capture
+/// capturable. The list is read from the raw file before the loader strips it and then removed
+/// from the file in the same pass, so this runs once — a later re-enable is the user's answer and
+/// stays. A file the loader rejects never applied its list either, so it is left alone. Returns
+/// the labels it turned off, so the caller can save Settings and tell the user; empty when
+/// nothing changed.
+pub fn migrate_legacy_denied_apps(config_dir: &Path, settings: &mut Settings) -> Vec<String> {
+    let path = config_dir.join("rules.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    // Migrate from the set the loader accepted; a rejected file never had its list in effect.
+    let Ok(loaded) = rules::RuleSet::from_toml(&text) else {
+        return Vec::new();
+    };
+    let denied: Vec<String> = rules::legacy_denied_apps(&text)
+        .iter()
+        .map(|id| common::app_key(id))
+        .collect();
+    if denied.is_empty() {
+        return Vec::new();
+    }
+    // Rewrite before touching Settings: a file that still lists these ids would repeat the
+    // migration next launch and undo a re-enable. `loaded` keeps every setting the file owns.
+    if let Err(error) = save_rules(&path, &loaded) {
+        eprintln!("tweakie: could not rewrite rules.toml without the never-captured list: {error}");
+    }
+    let mut turned_off = Vec::new();
+    settings.allowed_apps.retain(|app| {
+        if denied.contains(&common::app_key(&app.id)) {
+            turned_off.push(if app.label.is_empty() {
+                app.id.clone()
+            } else {
+                app.label.clone()
+            });
+            false
+        } else {
+            true
+        }
+    });
+    turned_off
+}
+
 /// Writes the rule tables to `rules.toml`. The caller validates the set first, so an invalid
 /// combination never reaches the file.
 pub fn save_rules(path: &Path, rules: &rules::RuleSet) -> Result<(), String> {
@@ -489,17 +533,79 @@ mod tests {
     fn a_rules_file_loads_and_a_broken_one_falls_back_to_the_defaults() {
         let dir = std::env::temp_dir().join(format!("tweakie-rules-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("rules.toml"), "[apps]\nvisual = [\"slack.exe\"]\n").unwrap();
+        std::fs::write(dir.join("rules.toml"), "[proactive]\nbody-chars = 300\n").unwrap();
         let (loaded, note) = load_rules(&dir);
-        assert!(loaded.apps.is_visual(Some("slack.exe"), None));
+        assert_eq!(loaded.proactive.body_chars, 300);
         assert!(note.is_none(), "a readable file needs no note");
-        std::fs::write(dir.join("rules.toml"), "[apps]\nvisual = [\"\"]\n").unwrap();
+        std::fs::write(dir.join("rules.toml"), "[proactive]\nbody-chars = 199\n").unwrap();
         let (broken, note) = load_rules(&dir);
         assert_eq!(broken, rules::RuleSet::default());
         assert!(
             note.is_some_and(|note| note.contains("built-in defaults")),
-            "a broken file must say so instead of silently dropping the Visual list"
+            "a broken file must say so instead of silently dropping the setting"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_deny_list_turns_the_matching_allow_switches_off() {
+        let dir = std::env::temp_dir().join(format!("tweakie-417-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rules.toml"),
+            "[privacy]\ndenied-apps = [\" com.bank.app \", \"BankApp\"]\n\
+             [proactive]\nlook-every-secs = 600\n",
+        )
+        .unwrap();
+        let mut settings = Settings {
+            allowed_apps: vec![
+                named("com.bank.app", "Bank (bundle)"),
+                named("BankApp", "Bank (path)"),
+                named("com.apple.mail", "Mail"),
+            ],
+            ..Settings::default()
+        };
+        let turned_off = migrate_legacy_denied_apps(&dir, &mut settings);
+        assert_eq!(turned_off, ["Bank (bundle)", "Bank (path)"]);
+        assert_eq!(settings.allowed_apps, [named("com.apple.mail", "Mail")]);
+        let rewritten = std::fs::read_to_string(dir.join("rules.toml")).unwrap();
+        assert!(
+            !rewritten.contains("denied-apps"),
+            "the file must lose the list so the migration runs once: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("look-every-secs"),
+            "every setting the file owns stays: {rewritten}"
+        );
+        let (loaded, note) = load_rules(&dir);
+        assert_eq!(loaded.proactive.look_every_secs, 600);
+        assert!(note.is_none(), "the rewritten file must load cleanly");
+        // A re-enable after the migration is the user's answer, not something the old list
+        // gets to overrule on the next launch.
+        settings
+            .allowed_apps
+            .push(named("com.bank.app", "Bank (bundle)"));
+        assert!(
+            migrate_legacy_denied_apps(&dir, &mut settings).is_empty(),
+            "the removed list must not turn the switch off again"
+        );
+        assert_eq!(
+            settings.allowed_apps,
+            [
+                named("com.apple.mail", "Mail"),
+                named("com.bank.app", "Bank (bundle)")
+            ]
+        );
+
+        // A file the loader rejects never applied its deny list, so it must not turn a switch off.
+        std::fs::write(dir.join("rules.toml"), "not toml").unwrap();
+        let mut settings = Settings {
+            allowed_apps: vec![named("com.bank.app", "Bank")],
+            ..Settings::default()
+        };
+        assert!(migrate_legacy_denied_apps(&dir, &mut settings).is_empty());
+        assert_eq!(settings.allowed_apps, [named("com.bank.app", "Bank")]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

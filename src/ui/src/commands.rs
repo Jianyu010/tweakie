@@ -22,7 +22,7 @@ use crate::companion::{
 };
 use crate::i18n::{LanguageSetting, fill, tr};
 use crate::settings::{
-    AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, looks_like_path,
+    AllowedApp, HotKeyPreset, MAX_ALLOWED_APP_CHARS, MAX_ALLOWED_APPS, Settings, looks_like_path,
     normalize_path_id,
 };
 use crate::{App, PANEL, PANEL_WIDTH, lock};
@@ -190,14 +190,12 @@ pub fn submit(app: AppHandle, state: State<'_, App>, question: String) {
         // The ask's full items go here, so its handles can be expanded later in this session
         // (#4, slice E).
         let cache = Arc::clone(&state.evidence_cache);
-        // The loaded rules decide the floor and the app class for this ask.
+        // The loaded rules decide the text floor and the image consent for this ask.
         let rules = lock(&state.rules).clone();
         let text_floor = rules.proactive.text_floor;
         let image_consent = rules.proactive.image_consent;
-        let visual_app = rules
-            .apps
-            .is_visual(packet.app_id.as_deref(), packet.app_name.as_deref());
-        // The payload's reader part re-applies the same class when the read settles.
+        // No built-in Visual class remains after #417; the screen follows the text floor.
+        let visual_app = false;
         let payload_rules = rules;
         let hunt = tauri::async_runtime::spawn_blocking(move || {
             // Join the read started before the panel appeared (spec §3.0); an empty pre-read
@@ -747,12 +745,12 @@ pub struct SettingsState {
     /// missing. Settings shows it instead of a generic "not running" note.
     looks_reason: Option<String>,
     usage_rules: UsageRuleView,
-    /// The never-captured list. Only the Access card that shows it writes it
-    /// (`save_privacy_rules`), so no other card can overwrite it.
-    privacy: PrivacyView,
-    /// Set when `rules.toml` exists but was ignored, so the Visual list and tighter values are
-    /// not in effect; Settings shows this instead of letting the fallback stay silent.
+    /// Set when `rules.toml` exists but was ignored, so tighter values are not in effect;
+    /// Settings shows this instead of letting the fallback stay silent.
     rules_note: Option<String>,
+    /// The one-time #417 migration's note: apps the old never-captured list turned off. The
+    /// Access page shows it beside the switches; it is not a rejected rules file.
+    app_access_note: Option<String>,
     /// True when `rules.toml` on disk differs from the version this app loaded or wrote, so the
     /// page can offer Reload after a hand edit instead of silently using the stale table.
     rules_changed_on_disk: bool,
@@ -857,6 +855,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             .collect(),
         platform: state.driver.platform().name(),
         rules_note: lock(&state.rules_note).clone(),
+        app_access_note: lock(&state.app_access_note).clone(),
         rules_changed_on_disk: rules_changed_on_disk(&state),
         proactive_consent,
         looks_active,
@@ -867,7 +866,6 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
             view
         },
         usage_rules: UsageRuleView::of(&rule_set.usage),
-        privacy: PrivacyView::of(&rule_set),
     }
 }
 
@@ -1030,9 +1028,6 @@ pub struct ProactiveView {
     max_tokens_per_hour: usize,
     text_floor: usize,
     image_consent: ImageConsent,
-    dwell_first_mins: u64,
-    dwell_second_mins: u64,
-    idle_return_mins: u64,
     tokens_per_call: usize,
     looks_per_hour: usize,
     estimated_tokens_per_hour: usize,
@@ -1058,9 +1053,6 @@ impl ProactiveView {
             max_tokens_per_hour: rules.max_tokens_per_hour,
             text_floor: rules.text_floor,
             image_consent: rules.image_consent,
-            dwell_first_mins: rules.dwell_first_mins,
-            dwell_second_mins: rules.dwell_second_mins,
-            idle_return_mins: rules.idle_return_mins,
             tokens_per_call: rules.estimated_tokens_per_call(),
             looks_per_hour: rules.looks_per_hour(),
             estimated_tokens_per_hour: rules.estimated_tokens_per_hour(),
@@ -1093,9 +1085,6 @@ pub struct RecorderMemoryInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RhythmInput {
     look_every_secs: Option<u64>,
-    dwell_first_mins: Option<u64>,
-    dwell_second_mins: Option<u64>,
-    idle_return_mins: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1154,19 +1143,8 @@ impl ProactivePatch {
                 proactive.text_span_settle_secs = value;
             }
         }
-        if let Some(rhythm) = self.rhythm {
-            if let Some(value) = rhythm.look_every_secs {
-                proactive.look_every_secs = value;
-            }
-            if let Some(value) = rhythm.dwell_first_mins {
-                proactive.dwell_first_mins = value;
-            }
-            if let Some(value) = rhythm.dwell_second_mins {
-                proactive.dwell_second_mins = value;
-            }
-            if let Some(value) = rhythm.idle_return_mins {
-                proactive.idle_return_mins = value;
-            }
+        if let Some(value) = self.rhythm.and_then(|rhythm| rhythm.look_every_secs) {
+            proactive.look_every_secs = value;
         }
         if let Some(payload) = self.payload {
             if let Some(value) = payload.body_chars {
@@ -1243,22 +1221,6 @@ impl UsageInput {
             show_cost: self.show_cost,
             price_per_m_input: self.price_per_m_input,
             price_per_m_output: self.price_per_m_output,
-        }
-    }
-}
-
-/// The never-captured app list. One source: `[privacy] denied-apps` in `rules.toml`, read here
-/// for every card that needs it and written only by the card that shows it.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PrivacyView {
-    denied_apps: Vec<String>,
-}
-
-impl PrivacyView {
-    fn of(set: &rules::RuleSet) -> Self {
-        Self {
-            denied_apps: set.privacy.denied_apps.clone(),
         }
     }
 }
@@ -1573,6 +1535,30 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
             )),
         ),
     };
+    // The reloaded file may still carry the pre-#417 never-captured list: the migration
+    // strips it from the file, so turn the matching allow switches off before the reloaded
+    // policy takes effect, save them, and say so on Access rather than in the rules banner.
+    if let Some(dir) = state.rules_path.parent() {
+        let turned_off = {
+            let mut settings = lock(&state.settings);
+            let turned_off = crate::settings::migrate_legacy_denied_apps(dir, &mut settings);
+            if !turned_off.is_empty()
+                && let Err(error) = settings.save(&Settings::path(dir.to_path_buf()))
+            {
+                eprintln!("tweakie: could not save the migrated allowlist: {error}");
+            }
+            turned_off
+        };
+        if !turned_off.is_empty() {
+            *lock(&state.app_access_note) = Some(fill(
+                &tr(
+                    "settings.access.app-access.migrated-denied-apps",
+                    "Apps that were both allowed and never captured are now off: {apps}. Turn one back on here if you want it captured.",
+                ),
+                &[("apps", &turned_off.join(", "))],
+            ));
+        }
+    }
     *lock(&state.rules) = loaded.clone();
     *lock(&state.rules_note) = note;
     // A reload adopts the file as it is now; only a later hand edit is a change again.
@@ -1997,8 +1983,6 @@ pub struct AdvancedState {
     debounce: Vec<AdvancedField>,
     persona: Vec<AdvancedField>,
     activation: Vec<ActivationRow>,
-    /// A look classification, not a privacy list: the never-captured list is `PrivacyView`.
-    visual_apps: Vec<String>,
     rules_path: String,
     rules_changed_on_disk: bool,
 }
@@ -2034,7 +2018,6 @@ fn advanced_state_of(
                 enabled: rule.enabled,
             })
             .collect(),
-        visual_apps: rule_set.apps.visual.clone(),
         rules_path: rules_path.display().to_string(),
         rules_changed_on_disk: changed,
     }
@@ -2050,16 +2033,6 @@ pub fn advanced_state(state: State<'_, App>) -> AdvancedState {
     advanced_state_now(&state)
 }
 
-/// One list from a textarea: trim each line, drop blanks, keep order. Range and duplicate checks
-/// stay with the rule tables' own validation.
-fn clean_list(lines: Vec<String>) -> Vec<String> {
-    lines
-        .into_iter()
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
-        .collect()
-}
-
 /// A partial Advanced edit. Each group is one card; omitted groups keep their saved values.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2069,7 +2042,6 @@ pub struct AdvancedPatch {
     persona_comments: Option<u32>,
     /// The ids whose enable switch is on; every other row is off.
     activation: Option<Vec<String>>,
-    visual_apps: Option<Vec<String>>,
 }
 
 impl AdvancedPatch {
@@ -2087,9 +2059,6 @@ impl AdvancedPatch {
             for rule in &mut set.activation.rules {
                 rule.enabled = enabled.contains(&rule.id);
             }
-        }
-        if let Some(visual_apps) = self.visual_apps {
-            set.apps.visual = clean_list(visual_apps);
         }
     }
 
@@ -2126,25 +2095,6 @@ pub fn save_advanced_patch(
     }
     checked_rules(&app, &state, |set| patch.apply(set))?;
     Ok(advanced_state_now(&state))
-}
-
-/// The never-captured list's own save, owned by the Access card that shows it. Kept apart from
-/// Advanced and Proactive so no other card can write the list.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PrivacyInput {
-    denied_apps: Vec<String>,
-}
-
-#[tauri::command]
-pub fn save_privacy_rules(
-    app: AppHandle,
-    state: State<'_, App>,
-    input: PrivacyInput,
-) -> Result<PrivacyView, RuleSaveError> {
-    let denied_apps = clean_list(input.denied_apps);
-    checked_rules(&app, &state, |set| set.privacy.denied_apps = denied_apps)?;
-    Ok(PrivacyView::of(&lock(&state.rules)))
 }
 
 /// Opens `rules.toml` in the OS's default editor. A missing file is written from the current
@@ -2796,14 +2746,12 @@ mod tests {
             permissions: Vec::new(),
             platform: "Windows",
             rules_note: None,
+            app_access_note: None,
             proactive_consent: "unasked",
             looks_active: false,
             looks_reason: Some("No agent is connected.".into()),
             proactive: ProactiveView::of(&rules::ProactiveRules::default()),
             usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
-            privacy: PrivacyView {
-                denied_apps: vec!["com.bank.app".into()],
-            },
             rules_changed_on_disk: false,
         };
         let json = serde_json::to_value(state).unwrap();
@@ -2816,8 +2764,6 @@ mod tests {
         assert_eq!(json["keyFromEnv"], false);
         assert_eq!(json["proactive"]["enabled"], false);
         assert!(json["proactive"]["estimatedTokensPerHour"].is_number());
-        assert_eq!(json["proactive"]["dwellFirstMins"], 20);
-        assert_eq!(json["proactive"]["idleReturnMins"], 20);
         assert_eq!(json["proactiveConsent"], "unasked");
         assert_eq!(
             json["looksActive"], false,
@@ -2838,11 +2784,6 @@ mod tests {
             serde_json::json!([{ "id": "com.apple.mail", "label": "Mail" }])
         );
         assert!(json.get("deniedApps").is_none());
-        assert_eq!(
-            json["privacy"]["deniedApps"],
-            serde_json::json!(["com.bank.app"]),
-            "the never-captured list has one owner, not a copy on every state"
-        );
     }
 
     fn patch_json(raw: &str) -> ProactivePatch {
@@ -2907,20 +2848,18 @@ mod tests {
     #[test]
     fn an_advanced_group_save_preserves_the_other_groups() {
         let mut set = rules::RuleSet::default();
-        set.persona.bubble_comments_per_session = 3;
-        set.privacy.denied_apps = vec!["com.bank.app".into()];
+        set.budgets.session_token_budget = 12_345;
         let activation = set
             .activation
             .rules
             .iter()
             .map(|rule| (rule.id.clone(), rule.enabled))
             .collect::<Vec<_>>();
-        serde_json::from_str::<AdvancedPatch>(r#"{"visualApps":["com.example.video"]}"#)
+        serde_json::from_str::<AdvancedPatch>(r#"{"personaComments":3}"#)
             .unwrap()
             .apply(&mut set);
-        assert_eq!(set.apps.visual, ["com.example.video"]);
         assert_eq!(set.persona.bubble_comments_per_session, 3);
-        assert_eq!(set.privacy.denied_apps, ["com.bank.app"]);
+        assert_eq!(set.budgets.session_token_budget, 12_345);
         assert_eq!(
             set.activation
                 .rules
@@ -3067,26 +3006,9 @@ mod tests {
     }
 
     #[test]
-    fn a_privacy_save_trims_the_list() {
-        let input: PrivacyInput = serde_json::from_str(
-            r#"{"deniedApps":[" com.bank.app ","","  ","com.example.passwords"]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            clean_list(input.denied_apps),
-            ["com.bank.app", "com.example.passwords"]
-        );
-    }
-
-    #[test]
     fn advanced_state_copies_the_tables_and_the_mtime_flag() {
         let set = rules::RuleSet::default();
         let state = advanced_state_of(&set, std::path::Path::new("rules.toml"), true);
-        let json = serde_json::to_value(&state).unwrap();
-        assert!(
-            json.get("deniedApps").is_none(),
-            "the never-captured list is not an Advanced value"
-        );
         assert_eq!(state.budgets.len(), BUDGET_SPECS.len());
         assert_eq!(state.debounce.len(), DEBOUNCE_SPECS.len());
         assert_eq!(state.budgets[0].value, 2048);

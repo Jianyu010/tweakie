@@ -23,24 +23,87 @@ pub struct RuleSet {
     pub persona: PersonaRules,
     /// The privacy gates every capture honours.
     pub privacy: PrivacyRules,
-    /// How apps are classed for the image policy: the `Visual` list from the S4 gate.
-    pub apps: AppRules,
     /// Usage-ledger retention and the money the settings view shows.
     pub usage: UsageRules,
+}
+
+/// Settings removed by #417, grouped by the table they used to live in. A file saved before the
+/// removal still carries them, and `deny_unknown_fields` would otherwise reject the whole file
+/// and drop every other setting to its default; the loader strips them first.
+const REMOVED_KEYS: &[(&str, &str)] = &[
+    ("privacy", "denied-apps"),
+    ("proactive", "dwell-first-mins"),
+    ("proactive", "dwell-second-mins"),
+    ("proactive", "idle-return-mins"),
+];
+
+fn strip_removed_tables(value: &mut toml::Value) {
+    let Some(root) = value.as_table_mut() else {
+        return;
+    };
+    for (table, key) in REMOVED_KEYS {
+        if let Some(toml::Value::Table(inner)) = root.get_mut(*table) {
+            inner.remove(*key);
+        }
+    }
+    // `[apps]` held only the removed `visual` list, so the table itself is gone.
+    root.remove("apps");
+}
+
+fn strip_removed_json(value: &mut serde_json::Value) {
+    let Some(root) = value.as_object_mut() else {
+        return;
+    };
+    for (table, key) in REMOVED_KEYS {
+        if let Some(serde_json::Value::Object(inner)) = root.get_mut(*table) {
+            inner.remove(*key);
+        }
+    }
+    root.remove("apps");
+}
+
+/// The `privacy.denied-apps` list a file from before #417 carried, read before the loader strips
+/// it. The app turns those ids' allow switches off, because the deny list used to win over an
+/// allow switch and removing it must not make an app the user chose never to capture capturable.
+/// Call only after [`RuleSet::from_toml`] accepted the same text: a file the loader rejected never
+/// had its list in effect either.
+pub fn legacy_denied_apps(text: &str) -> Vec<String> {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    value
+        .get("privacy")
+        .and_then(|privacy| privacy.get("denied-apps"))
+        .and_then(toml::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl RuleSet {
     /// Parse a TOML data file; unmentioned fields keep the defaults. Fails on unknown fields
     /// (a typo'd key is a bug, not a preference) and on any table failing [`RuleSet::validate`].
     pub fn from_toml(text: &str) -> Result<Self, RuleError> {
-        let set: Self = toml::from_str(text).map_err(|e| RuleError::Parse(format!("toml: {e}")))?;
+        let mut value: toml::Value =
+            toml::from_str(text).map_err(|e| RuleError::Parse(format!("toml: {e}")))?;
+        strip_removed_tables(&mut value);
+        let set: Self = value
+            .try_into()
+            .map_err(|e| RuleError::Parse(format!("toml: {e}")))?;
         set.checked()
     }
 
     /// Parse a JSON data file; same contract as [`RuleSet::from_toml`].
     pub fn from_json(text: &str) -> Result<Self, RuleError> {
-        let set: Self =
+        let mut value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| RuleError::Parse(format!("json: {e}")))?;
+        strip_removed_json(&mut value);
+        let set: Self =
+            serde_json::from_value(value).map_err(|e| RuleError::Parse(format!("json: {e}")))?;
         set.checked()
     }
 
@@ -88,13 +151,7 @@ impl RuleSet {
             v.push("budgets.session-token-budget", "must be > 0");
         }
         validate_proactive(&self.proactive, &mut v);
-        validate_apps(&self.apps, &mut v);
         validate_usage(&self.usage, &mut v);
-        for app in &self.privacy.denied_apps {
-            if app.trim().is_empty() {
-                v.push("privacy.denied-apps", "must not contain empty entries");
-            }
-        }
         if self
             .activation
             .rules
@@ -163,36 +220,6 @@ impl Violations {
     }
 }
 
-/// The `[apps]` list: a maintained set of measured failures, so a blank or duplicated entry is a
-/// data bug rather than a permissive default.
-fn validate_apps(apps: &AppRules, v: &mut Violations) {
-    if apps.visual.len() > 256 {
-        v.push("apps.visual", "must hold at most 256 entries");
-    }
-    let mut seen = std::collections::HashSet::new();
-    for entry in &apps.visual {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            v.push("apps.visual", "must not contain empty entries");
-        } else if entry.chars().count() > 128 {
-            v.push(
-                "apps.visual",
-                format!(
-                    "entry `{}…` is longer than 128 characters",
-                    entry.chars().take(24).collect::<String>()
-                ),
-            );
-        } else if entry.chars().any(char::is_control) {
-            v.push(
-                "apps.visual",
-                format!("entry `{entry}` contains a control character"),
-            );
-        } else if !seen.insert(entry.to_lowercase()) {
-            v.push("apps.visual", format!("lists `{entry}` twice"));
-        }
-    }
-}
-
 /// The `[proactive]` ranges and both §4.2 products: the interval's own rate and the cap.
 fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
     for (name, value, min, max) in [
@@ -244,23 +271,10 @@ fn validate_proactive(p: &ProactiveRules, v: &mut Violations) {
         ),
         ("proactive.dedup-topic-mins", p.dedup_topic_mins, 0, 60),
         ("proactive.text-floor", p.text_floor as u64, 0, 600),
-        ("proactive.dwell-first-mins", p.dwell_first_mins, 5, 120),
-        ("proactive.dwell-second-mins", p.dwell_second_mins, 5, 120),
-        ("proactive.idle-return-mins", p.idle_return_mins, 5, 120),
     ] {
         if !(min..=max).contains(&value) {
             v.push(name, format!("must be in {min}..={max} (got {value})"));
         }
-    }
-    // The second tier is "still here after a while longer"; the pair only makes sense ordered.
-    if p.dwell_second_mins <= p.dwell_first_mins {
-        v.push(
-            "proactive.dwell-second-mins",
-            format!(
-                "must be greater than dwell-first-mins ({})",
-                p.dwell_first_mins
-            ),
-        );
     }
 
     let per_call = p.estimated_tokens_per_call();
@@ -527,12 +541,6 @@ pub struct ProactiveRules {
     pub text_floor: usize,
     /// Whether an image may be sent, and when. Default fallback.
     pub image_consent: ImageConsent,
-    /// First dwell tier: a focus held this long brings a look forward. Default 20 min (5–120).
-    pub dwell_first_mins: u64,
-    /// Second dwell tier; must exceed the first. Default 60 min (5–120).
-    pub dwell_second_mins: u64,
-    /// Quiet time after which coming back brings a look. Default 20 min (5–120).
-    pub idle_return_mins: u64,
 }
 
 impl Default for ProactiveRules {
@@ -554,9 +562,6 @@ impl Default for ProactiveRules {
             max_tokens_per_hour: 20_000,
             text_floor: DEFAULT_TEXT_FLOOR,
             image_consent: ImageConsent::Fallback,
-            dwell_first_mins: 20,
-            dwell_second_mins: 60,
-            idle_return_mins: 20,
         }
     }
 }
@@ -598,19 +603,6 @@ impl ProactiveRules {
             .saturating_mul(self.estimated_tokens_per_call())
     }
 
-    /// The dwell tiers in seconds, as the judge schedule applies them.
-    pub fn dwell_tiers_secs(&self) -> [u64; 2] {
-        [
-            self.dwell_first_mins.saturating_mul(60),
-            self.dwell_second_mins.saturating_mul(60),
-        ]
-    }
-
-    /// Quiet seconds after which a return counts as an idle return.
-    pub fn idle_return_secs(&self) -> u64 {
-        self.idle_return_mins.saturating_mul(60)
-    }
-
     /// The event ring's retention, derived rather than set (§5.1): at least 30 minutes, else
     /// 1.5 × the interval, so one look can always read the whole stretch behind it.
     pub fn event_window_secs(&self) -> u64 {
@@ -642,8 +634,6 @@ impl Default for PersonaRules {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct PrivacyRules {
-    /// Apps whose windows, titles and text are never captured.
-    pub denied_apps: Vec<String>,
     /// Honour `capture_pause` (Secure Input, lock). Default true.
     pub respect_capture_pause: bool,
     /// Ambient capture is opt-in like the Recorder; off means no observation events at all.
@@ -654,80 +644,10 @@ pub struct PrivacyRules {
 impl Default for PrivacyRules {
     fn default() -> Self {
         Self {
-            denied_apps: Vec::new(),
             respect_capture_pause: true,
             ambient_capture_enabled: false,
         }
     }
-}
-
-/// How an app reads for the image policy (spec §9). The gate never turns "whether the body is
-/// enough" into a global threshold: an app whose text read fails it is classed `Visual`, and
-/// every turn for that app keeps the screen beside the text.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AppClass {
-    /// The text read carries the answer; the image is only the below-floor fallback.
-    #[default]
-    Text,
-    /// The text read does not carry the answer (a canvas, a game, a remote desktop, an Electron
-    /// shell drawn by hand): the screen is always sent, whatever the body length.
-    Visual,
-}
-
-/// The app-id list behind [`AppClass::Visual`] (spec §9). Entries are app ids (macOS bundle id,
-/// Windows AppUserModelID or executable path) or app display names; a class is a maintained list
-/// of measured failures, not a preference the user is asked to guess.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct AppRules {
-    /// Apps whose text read failed the S4 gate; those apps always send the screen. Matching
-    /// ignores case, and an executable path matches when its last component equals the entry, so
-    /// `code.exe` covers `C:\Program Files\…\Code.exe`. Default empty: the built-in table names
-    /// an app only after a gate run shows its text read failing.
-    pub visual: Vec<String>,
-}
-
-impl AppRules {
-    /// The class for one captured app. `app_id` is checked first, then the display name; `None`
-    /// or an empty value never matches.
-    pub fn classify(&self, app_id: Option<&str>, app_name: Option<&str>) -> AppClass {
-        if self.matches(app_id) || self.matches(app_name) {
-            AppClass::Visual
-        } else {
-            AppClass::Text
-        }
-    }
-
-    /// Whether the captured app belongs in the `Visual` class.
-    pub fn is_visual(&self, app_id: Option<&str>, app_name: Option<&str>) -> bool {
-        self.classify(app_id, app_name) == AppClass::Visual
-    }
-
-    fn matches(&self, app: Option<&str>) -> bool {
-        let Some(app) = app.map(str::trim).filter(|app| !app.is_empty()) else {
-            return false;
-        };
-        // The configured entry and the captured value may each be a bare id or a full executable
-        // path, so the last path components are compared as well: `slack.exe` and
-        // `C:\Program Files\Slack\slack.exe` name the same app from either side.
-        let last = last_component(app);
-        self.visual.iter().any(|entry| {
-            let entry = entry.trim();
-            !entry.is_empty()
-                && (eq_ignore_case(app, entry)
-                    || eq_ignore_case(last, entry)
-                    || eq_ignore_case(last, last_component(entry)))
-        })
-    }
-}
-
-fn last_component(value: &str) -> &str {
-    value.rsplit(['/', '\\']).next().unwrap_or(value)
-}
-
-fn eq_ignore_case(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
 }
 
 /// Usage-ledger retention and display (spec §7.1). Only hourly buckets may be written to disk;
@@ -778,7 +698,6 @@ mod tests {
         assert!(set.privacy.respect_capture_pause);
         assert!(!set.privacy.ambient_capture_enabled);
         assert_eq!(set.proactive, ProactiveRules::default());
-        assert_eq!(set.apps, AppRules::default());
         assert_eq!(set.usage, UsageRules::default());
         assert!(set.validate().is_empty());
     }
@@ -802,10 +721,6 @@ mod tests {
         assert_eq!(p.max_tokens_per_hour, 20_000);
         assert_eq!(p.text_floor, 200);
         assert_eq!(p.image_consent, ImageConsent::Fallback);
-        assert_eq!(p.dwell_first_mins, 20);
-        assert_eq!(p.dwell_second_mins, 60);
-        assert_eq!(p.idle_return_mins, 20);
-        assert_eq!(p.dwell_tiers_secs(), [1_200, 3_600]);
         assert_eq!(p.event_window_secs(), 1_800, "30 min is the floor");
         let long = ProactiveRules {
             look_every_secs: 3_600,
@@ -894,25 +809,32 @@ mod tests {
     }
 
     #[test]
-    fn the_dwell_tiers_must_be_ordered_and_in_range() {
-        let err =
-            RuleSet::from_toml("[proactive]\ndwell-first-mins = 60\ndwell-second-mins = 20\n")
-                .unwrap_err();
-        assert!(
-            matches!(err, RuleError::Invalid(ref e) if e.contains("dwell-second-mins")),
-            "{err}"
-        );
-        let err = RuleSet::from_toml("[proactive]\nidle-return-mins = 4\n").unwrap_err();
-        assert!(
-            matches!(err, RuleError::Invalid(ref e) if e.contains("idle-return-mins: must be in 5..=120")),
-            "{err}"
-        );
-        let set = RuleSet::from_toml(
-            "[proactive]\ndwell-first-mins = 10\ndwell-second-mins = 90\nidle-return-mins = 30\n",
-        )
-        .unwrap();
-        assert_eq!(set.proactive.dwell_tiers_secs(), [600, 5_400]);
-        assert_eq!(set.proactive.idle_return_secs(), 1_800);
+    fn a_file_from_before_417_keeps_the_settings_it_still_owns() {
+        let text = "[debounce]\nselection-stable-ms = 900\n\
+                    [privacy]\ndenied-apps = [\"BankApp\"]\nrespect-capture-pause = false\n\
+                    [apps]\nvisual = [\"Notion.exe\"]\n\
+                    [proactive]\ndwell-first-mins = 10\ndwell-second-mins = 90\n\
+                    idle-return-mins = 30\nlook-every-secs = 600\n";
+        let set = RuleSet::from_toml(text).expect("the removed keys are migrated, not rejected");
+        assert_eq!(set.debounce.selection_stable_ms, 900);
+        assert!(!set.privacy.respect_capture_pause);
+        assert_eq!(set.proactive.look_every_secs, 600);
+        assert_eq!(legacy_denied_apps(text), ["BankApp"]);
+        assert!(legacy_denied_apps("not toml").is_empty());
+        let rewritten = set.to_toml().unwrap();
+        for removed in ["denied-apps", "dwell", "idle-return", "[apps]"] {
+            assert!(
+                !rewritten.contains(removed),
+                "{removed} is gone:\n{rewritten}"
+            );
+        }
+        assert_eq!(RuleSet::from_toml(&rewritten).unwrap(), set);
+
+        let json = "{\"privacy\": {\"denied-apps\": [\"BankApp\"]},\
+                    \"apps\": {\"visual\": [\"Notion.exe\"]},\
+                    \"proactive\": {\"dwell-first-mins\": 10}}";
+        let set = RuleSet::from_json(json).expect("the JSON file is migrated too");
+        assert_eq!(set, RuleSet::default());
     }
 
     #[test]
@@ -972,12 +894,12 @@ mod tests {
     #[test]
     fn partial_files_keep_the_defaults() {
         let set = RuleSet::from_toml(
-            "[debounce]\nselection-stable-ms = 900\n[privacy]\ndenied-apps = [\"BankApp\"]\n",
+            "[debounce]\nselection-stable-ms = 900\n[privacy]\nrespect-capture-pause = false\n",
         )
         .unwrap();
         assert_eq!(set.debounce.selection_stable_ms, 900);
         assert_eq!(set.debounce.typing_start_quiet_ms, 2000);
-        assert_eq!(set.privacy.denied_apps, vec!["BankApp".to_string()]);
+        assert!(!set.privacy.respect_capture_pause);
         assert!(set.validate().is_empty());
     }
 
@@ -996,72 +918,9 @@ mod tests {
             Err(RuleError::Invalid(_))
         ));
         assert!(matches!(
-            RuleSet::from_json("{\"privacy\": {\"denied-apps\": [\"  \"]}}"),
+            RuleSet::from_json("{\"proactive\": {\"body-chars\": 199}}"),
             Err(RuleError::Invalid(_))
         ));
-    }
-
-    #[test]
-    fn the_visual_list_matches_ids_names_and_executable_paths() {
-        let apps = AppRules {
-            visual: vec!["com.example.canvas".into(), "WindowsTerminal.exe".into()],
-        };
-        assert_eq!(
-            apps.classify(Some("com.example.canvas"), None),
-            AppClass::Visual
-        );
-        assert_eq!(
-            apps.classify(None, Some("windows terminal")),
-            AppClass::Text
-        );
-        assert_eq!(
-            apps.classify(
-                Some(r"C:\Program Files\WindowsApps\WindowsTerminal.exe"),
-                None
-            ),
-            AppClass::Visual,
-            "an executable path matches its last component"
-        );
-        assert_eq!(
-            apps.classify(Some("C:\\Apps\\COD.EXE"), Some("Code")),
-            AppClass::Text,
-            "the match is not a substring"
-        );
-        let paths = AppRules {
-            visual: vec![r"C:\Program Files\Slack\slack.exe".into()],
-        };
-        assert_eq!(
-            paths.classify(Some("slack.exe"), None),
-            AppClass::Visual,
-            "a full-path entry matches a bare id by its last component"
-        );
-        assert_eq!(
-            paths.classify(Some("com.tinyspeck.slackpc"), None),
-            AppClass::Text,
-            "a bundle id is not an executable path"
-        );
-        assert_eq!(apps.classify(Some("  "), None), AppClass::Text);
-        assert_eq!(
-            AppRules::default().classify(Some("com.apple.Safari"), Some("Safari")),
-            AppClass::Text,
-            "the built-in list names no app until a gate run puts one there"
-        );
-    }
-
-    #[test]
-    fn a_visual_list_loads_and_rejects_blank_or_duplicate_entries() {
-        let set = RuleSet::from_toml("[apps]\nvisual = [\"Notion.exe\", \"notion.exe\"]\n");
-        assert!(
-            matches!(set, Err(RuleError::Invalid(ref e)) if e.contains("twice")),
-            "{set:?}"
-        );
-        let set = RuleSet::from_toml("[apps]\nvisual = [\"  \"]\n");
-        assert!(matches!(set, Err(RuleError::Invalid(_))), "{set:?}");
-        let set =
-            RuleSet::from_toml("[apps]\nvisual = [\"Notion.exe\"]\n").expect("a measured app");
-        assert_eq!(set.apps.visual, vec!["Notion.exe".to_string()]);
-        assert!(set.apps.is_visual(Some("notion.exe"), None));
-        assert_eq!(RuleSet::from_toml(&set.to_toml().unwrap()).unwrap(), set);
     }
 
     #[test]

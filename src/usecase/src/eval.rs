@@ -779,10 +779,8 @@ fn real_bundle(
             readers: None,
             // The eval has no pre-read; the ladder's replacement rule stands.
             keep_screen: false,
-            // The `apps` rule's built-in list. Eval scenarios carry the fixture's app label, not
-            // a live bundle id, so only a label the list names would class as `Visual`.
-            visual_app: rules::AppRules::default()
-                .is_visual(packet.app_id.as_deref(), packet.app_name.as_deref()),
+            // No app class exists any more (#417): every app takes the text fallback.
+            visual_app: false,
         },
         cache,
         Cancel::default(),

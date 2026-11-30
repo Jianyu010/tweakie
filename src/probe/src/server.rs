@@ -277,14 +277,8 @@ fn matches_filter(
 }
 
 /// Narrow one event to what the subscriber's own policy permits: the producing Observe already
-/// applied its policy, but a subscriber may deny more (apps) or ask for less (URLs, selection).
+/// applied the app allowlist, and a subscriber can only ask for less (URLs, selection).
 fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> ObservationEvent {
-    // A subscriber may deny more apps than the producer did. Reader content is opaque, so the
-    // block's `app.id` line is the only identity to match; without it the item is left alone.
-    event
-        .bundle
-        .evidence
-        .retain(|item| !reader_evidence_is_denied(item, policy));
     for item in &mut event.bundle.evidence {
         let contracts::EvidenceContent::Text(text) = &mut item.content else {
             continue;
@@ -300,15 +294,9 @@ fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> Observ
             }
             continue;
         }
-        let denied = &policy.denied_apps;
         let keep: Vec<&str> = text
             .lines()
             .filter(|line| {
-                if let Some(app) = line.strip_prefix("focus: ")
-                    && denied.iter().any(|denied| app.starts_with(denied.as_str()))
-                {
-                    return false;
-                }
                 if line.starts_with("url: ") && !policy.include_urls {
                     return false;
                 }
@@ -321,28 +309,6 @@ fn sanitize_event(mut event: ObservationEvent, policy: &PrivacyPolicy) -> Observ
         *text = keep.join("\n");
     }
     event
-}
-
-/// Whether the subscriber's own `denied_apps` list names the app whose content a reader block
-/// carries. The whole evidence item is then dropped, content window included.
-fn reader_evidence_is_denied(item: &contracts::Evidence, policy: &PrivacyPolicy) -> bool {
-    let contracts::EvidenceContent::Text(text) = &item.content else {
-        return false;
-    };
-    let Some((metadata, _)) = reader_block(text) else {
-        return false;
-    };
-    let app = metadata
-        .lines()
-        .find_map(|line| line.strip_prefix("app.id: "))
-        .map(str::trim)
-        .filter(|app| !app.is_empty());
-    app.is_some_and(|app| {
-        policy.denied_apps.iter().any(|denied| {
-            let denied = denied.trim();
-            !denied.is_empty() && app.eq_ignore_ascii_case(denied)
-        })
-    })
 }
 
 /// Drop the locator value of a URL reader and the selection field when the subscriber's policy
@@ -2418,31 +2384,6 @@ mod tests {
     }
 
     #[test]
-    fn a_subscriber_denied_app_drops_the_whole_reader_evidence_item() {
-        let text = format!(
-            "schema: {}\nkind: pdf\napp.id: BankApp.exe\nlocator.type: file\n\
-             locator.value: C:\\docs\\statement.pdf\nlocator.confidence: high\n\
-             content.freshness: saved\ncontent.origin: file\n\
-             content.position_alignment: same-source\ncontent.chars: 17\n\
-             content.included_chars: 17\ncontent.truncated: false\n---\nstatement text\n",
-            protocols::api::READER_BLOCK_SCHEMA
-        );
-        let event = reader_event(text, Some("C:\\docs\\statement.pdf"));
-        let policy = PrivacyPolicy {
-            denied_apps: vec!["bankapp.exe".into()],
-            ..PrivacyPolicy::default()
-        };
-        let sanitized = sanitize_event(event.clone(), &policy);
-        assert!(
-            sanitized.bundle.evidence.is_empty(),
-            "content from an app the subscriber denied must not be delivered"
-        );
-        // A policy that does not name the app leaves the item intact.
-        let kept = sanitize_event(event, &PrivacyPolicy::default());
-        assert_eq!(kept.bundle.evidence.len(), 1);
-    }
-
-    #[test]
     fn a_subscribers_own_policy_narrows_replayed_and_live_events() {
         let addr = start(text_event_service()).0;
         let mut publisher = Client::connect(addr);
@@ -2455,7 +2396,6 @@ mod tests {
 
         let mut subscriber = Client::connect(addr);
         let policy = PrivacyPolicy {
-            denied_apps: vec!["BankApp".into()],
             include_urls: false,
             include_selection: false,
             ..PrivacyPolicy::default()
@@ -2475,8 +2415,8 @@ mod tests {
             other => panic!("expected the replayed event, got {other:?}"),
         };
         assert_eq!(
-            text, "focus: Editor",
-            "the subscriber's policy narrows the event: {text:?}"
+            text, "focus: BankApp\nfocus: Editor",
+            "the subscriber's policy withholds the URL and selection lines: {text:?}"
         );
 
         // Live events are narrowed with the same policy.
@@ -2489,7 +2429,9 @@ mod tests {
         unwrap_observe(publisher.recv());
         match subscriber.recv() {
             ProbeMessage::Observation(event) => match &event.bundle.evidence[0].content {
-                contracts::EvidenceContent::Text(text) => assert_eq!(text, "focus: Editor"),
+                contracts::EvidenceContent::Text(text) => {
+                    assert_eq!(text, "focus: BankApp\nfocus: Editor")
+                }
                 other => panic!("expected text, got {other:?}"),
             },
             other => panic!("expected the live event, got {other:?}"),

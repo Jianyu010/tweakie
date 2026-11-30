@@ -26,16 +26,19 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_EPHEMERAL_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The caller's capture rules, passed in so the manager applies no policy of its own: when
-/// capture is paused (Secure Input, lock) or the frontmost app is denied, sensitive records,
-/// ephemeral media and artifacts are refused with an `Issue` noting why — a privacy gate that
-/// degrades, never fails.
+/// capture is paused (Secure Input, lock) or the frontmost app is not on the caller's allow
+/// list, sensitive records, ephemeral media and artifacts are refused with an `Issue` noting
+/// why — a privacy gate that degrades, never fails. The allowlist is Settings' list; the
+/// manager never interprets app names itself (#417).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CapturePolicy<'a> {
     /// The Recorder is paused (Secure Input, lock): nothing sensitive is written.
     pub paused: bool,
-    /// Stable app ids whose content may not be recorded.
-    pub denied_apps: &'a [String],
-    /// The app in front at record time, when known.
+    /// The frontmost app is excluded: unidentified, or not on the effective allow list. The
+    /// caller computes this from the same allowlist the Recorder enforces, so an app the policy
+    /// cannot vouch for fails closed.
+    pub app_excluded: bool,
+    /// The app in front at record time, when known, for the refusal message.
     pub frontmost_app: Option<&'a str>,
 }
 
@@ -501,7 +504,7 @@ impl MediaManager {
     /// would pass the ephemeral budget is refused with `OverBudget` — a leased item is never
     /// evicted to make room. [`Self::put_ephemeral_with`] opts into budget eviction explicitly.
     ///
-    /// The privacy gate is applied first: a paused capture or a denied frontmost app refuses the
+    /// The privacy gate is applied first: a paused capture or an excluded frontmost app refuses the
     /// put with `PermissionDenied`, stores nothing and creates no file. Every ephemeral media
     /// kind is sensitive.
     pub fn put_ephemeral(
@@ -533,8 +536,8 @@ impl MediaManager {
     /// the put is refused and **nothing** is evicted. `now` is the clock used for TTL expiry
     /// and lease liveness; pass the same clock to `gc`. Ephemeral bytes never reach disk.
     ///
-    /// The privacy gate runs before the budget check or any eviction: a paused capture or a
-    /// denied frontmost app refuses the put with `PermissionDenied` and stores nothing.
+    /// The privacy gate runs before the budget check or any eviction: a paused capture or an
+    /// excluded frontmost app refuses the put with `PermissionDenied` and stores nothing.
     pub fn put_ephemeral_with(
         &mut self,
         kind: MediaKind,
@@ -729,7 +732,7 @@ impl MediaManager {
     /// so is a name already recorded, even after a restart.
     ///
     /// The privacy gate runs before any directory, database or object write: a paused capture or
-    /// a denied frontmost app refuses the artifact with `PermissionDenied` and writes nothing.
+    /// an excluded frontmost app refuses the artifact with `PermissionDenied` and writes nothing.
     pub fn put_artifact(
         &mut self,
         file_name: &str,
@@ -1698,9 +1701,10 @@ impl MediaManager {
     /// once and then removed, malformed lines included and reported, so a later start cannot
     /// re-import records an erasure removed. The
     /// privacy gate drops sensitive records —
-    /// while capture is paused, or when the frontmost app is denied (an unidentified app is
-    /// denied whenever a deny list exists, failing closed like the driver policy, #177) —
-    /// with an `Issue` noting why; a write failure keeps the in-memory record and reports it.
+    /// while capture is paused, or when the caller reports the frontmost app is excluded from
+    /// its allowlist (an unidentified app is excluded, failing closed like the driver policy,
+    /// #177) — with an `Issue` noting why; a write failure keeps the in-memory record and
+    /// reports it.
     pub fn append_metadata(
         &mut self,
         record: MetadataRecord,
@@ -1716,11 +1720,11 @@ impl MediaManager {
                 ),
             )];
         }
-        if is_sensitive(record.kind) && frontmost_is_denied(policy) {
+        if is_sensitive(record.kind) && policy.app_excluded {
             return vec![Issue::new(
                 IssueKind::PermissionDenied,
                 format!(
-                    "frontmost app {:?} is on the deny list; {} record {} not stored",
+                    "frontmost app {:?} is not on the allow list; {} record {} not stored",
                     policy.frontmost_app.unwrap_or_default(),
                     metadata_repo::kind_name(record.kind),
                     record.id
@@ -2146,17 +2150,7 @@ fn ephemeral_over_budget(bytes: usize, budget: u64) -> Issue {
     )
 }
 
-/// Is the frontmost app denied? An unidentified app — `None`, or the empty stable id the
-/// driver yields when it cannot identify the frontmost app — is denied whenever a deny list
-/// exists, default-deny as the driver policy (#177): the gate fails closed, never open.
-fn frontmost_is_denied(policy: &CapturePolicy<'_>) -> bool {
-    match policy.frontmost_app {
-        Some(app) if !app.is_empty() => policy.denied_apps.iter().any(|denied| denied == app),
-        _ => !policy.denied_apps.is_empty(),
-    }
-}
-
-/// The privacy refusal every media write entry point shares: a paused capture or a denied
+/// The privacy refusal every media write entry point shares: a paused capture or an excluded
 /// frontmost app refuses the write, stores nothing and creates no file. `subject` names what
 /// would have been stored, for the issue the caller receives.
 fn capture_refusal_issue(policy: &CapturePolicy<'_>, subject: &str) -> Option<Issue> {
@@ -2166,11 +2160,11 @@ fn capture_refusal_issue(policy: &CapturePolicy<'_>, subject: &str) -> Option<Is
             format!("capture is paused; {subject} not stored"),
         ));
     }
-    if frontmost_is_denied(policy) {
+    if policy.app_excluded {
         return Some(Issue::new(
             IssueKind::PermissionDenied,
             format!(
-                "frontmost app {:?} is on the deny list; {subject} not stored",
+                "frontmost app {:?} is not on the allow list; {subject} not stored",
                 policy.frontmost_app.unwrap_or_default()
             ),
         ));
@@ -2354,11 +2348,10 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_frontmost_app_refuses_ephemeral_puts() {
+    fn an_excluded_frontmost_app_refuses_ephemeral_puts() {
         let (mut manager, dir) = open();
-        let denied = ["BankApp".to_owned()];
         let policy = CapturePolicy {
-            denied_apps: &denied,
+            app_excluded: true,
             frontmost_app: Some("BankApp"),
             ..CapturePolicy::default()
         };
@@ -2380,9 +2373,8 @@ mod tests {
     #[test]
     fn an_unidentified_frontmost_app_fails_closed_for_ephemeral_puts() {
         let (mut manager, dir) = open();
-        let denied = ["BankApp".to_owned()];
         let policy = CapturePolicy {
-            denied_apps: &denied,
+            app_excluded: true,
             frontmost_app: None,
             ..CapturePolicy::default()
         };
@@ -2397,7 +2389,7 @@ mod tests {
 
         assert!(
             media.is_none(),
-            "an unknown app is denied whenever a deny list exists"
+            "an app the policy cannot vouch for fails closed"
         );
         assert_eq!(issues[0].kind, IssueKind::PermissionDenied);
         std::fs::remove_dir_all(dir).ok();
@@ -2406,9 +2398,7 @@ mod tests {
     #[test]
     fn an_allowing_policy_still_stores_ephemeral_bytes() {
         let (mut manager, dir) = open();
-        let denied = ["BankApp".to_owned()];
         let policy = CapturePolicy {
-            denied_apps: &denied,
             frontmost_app: Some("IDE"),
             ..CapturePolicy::default()
         };
@@ -2431,21 +2421,20 @@ mod tests {
     }
 
     #[test]
-    fn a_paused_or_denied_capture_refuses_artifacts_before_writing_anything() {
+    fn a_paused_or_excluded_capture_refuses_artifacts_before_writing_anything() {
         let (mut manager, dir) = open();
-        let denied = ["BankApp".to_owned()];
         for policy in [
             CapturePolicy {
                 paused: true,
                 ..CapturePolicy::default()
             },
             CapturePolicy {
-                denied_apps: &denied,
+                app_excluded: true,
                 frontmost_app: Some("BankApp"),
                 ..CapturePolicy::default()
             },
             CapturePolicy {
-                denied_apps: &denied,
+                app_excluded: true,
                 frontmost_app: None,
                 ..CapturePolicy::default()
             },
@@ -2470,9 +2459,7 @@ mod tests {
     #[test]
     fn an_allowing_policy_still_writes_artifacts() {
         let (mut manager, dir) = open();
-        let denied = ["BankApp".to_owned()];
         let policy = CapturePolicy {
-            denied_apps: &denied,
             frontmost_app: Some("IDE"),
             ..CapturePolicy::default()
         };
@@ -4200,9 +4187,8 @@ mod tests {
             paused: true,
             ..CapturePolicy::default()
         };
-        let denied_apps = vec!["com.bad.app".to_owned()];
         let denied = CapturePolicy {
-            denied_apps: &denied_apps,
+            app_excluded: true,
             frontmost_app: Some("com.bad.app"),
             ..CapturePolicy::default()
         };
@@ -4220,10 +4206,9 @@ mod tests {
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].kind, IssueKind::PermissionDenied);
 
-        // An unidentified frontmost app fails closed when a deny list exists, as the driver
-        // policy default-denies unidentified apps (#177).
+        // An unidentified frontmost app is excluded by the caller, so it fails closed.
         let unknown_frontmost = CapturePolicy {
-            denied_apps: &denied_apps,
+            app_excluded: true,
             frontmost_app: None,
             ..CapturePolicy::default()
         };
@@ -4233,14 +4218,14 @@ mod tests {
         );
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].kind, IssueKind::PermissionDenied);
-        // With no deny list at all, an unknown frontmost app denies nothing.
-        let no_deny_list = CapturePolicy {
+        // A policy that could vouch for the app records normally.
+        let allowed = CapturePolicy {
             frontmost_app: None,
             ..CapturePolicy::default()
         };
         assert!(
             manager
-                .append_metadata(record("md-6", MetadataKind::Observation), &no_deny_list)
+                .append_metadata(record("md-6", MetadataKind::Observation), &allowed)
                 .is_empty()
         );
 
@@ -5579,9 +5564,8 @@ mod tests {
     #[test]
     fn an_empty_frontmost_app_id_fails_closed_like_an_unknown_one() {
         let (mut manager, dir) = open();
-        let denied_apps = vec!["com.bad.app".to_owned()];
         let empty_id = CapturePolicy {
-            denied_apps: &denied_apps,
+            app_excluded: true,
             frontmost_app: Some(""),
             ..CapturePolicy::default()
         };

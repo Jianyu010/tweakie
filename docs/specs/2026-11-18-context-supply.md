@@ -17,7 +17,7 @@
 |---|---|---|---|
 | 一次对话的输入 | ≈7.1k token（**4 图 + 正文 150 字**这一角；同一句式按上界是 ≈8.7k），其中图占 90–92% | ≈2.1k（图 0–1 张） | §8、§3.2 |
 | 常驻开销 | 2 fps 抓屏编码（**≈1.4 万次/h 是 Windows 单显示器 + 裁切可用**的上界；macOS 7 200/h，多显示器每多一块 +1 800/h）+ 250 ms 焦点轮询 + 提问后 50/150 ms 的 return-tail 轮询（§6.1）+ 两个鼠标钩子；空闲唤醒 ≈67 次/s | 事件驱动：**忙轮询 0**；计划唤醒删帧后 ≤1.5 次/s（隐私探测 1 次/s + 几何兜底 0.5 次/s，见 §7 分档） | §5、§6.1、§7 |
-| 猫主动说话 | 不存在 | ≈1.2–1.7k/次（预算按 1.7k 记）；间隔内有变化就发（活跃 8–10 h **基线 32–40 次/天**，提前触发受 6 次/h 封顶 ≈ **55–70k token/天**），多数是沉默 | §4.1.1、§4.2 |
+| 猫主动说话 | 不存在 | ≈1.2–1.7k/次（预算按 1.7k 记）；间隔内有变化就发（活跃 8–10 h **基线 32–40 次/天** ≈ **55–70k token/天**；#417 后无提前触发），多数是沉默 | §4.1.1、§4.2 |
 
 **两个模式**：
 
@@ -331,7 +331,7 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 
 ### 2.6 这些数字归用户：设置面
 
-正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 16 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），这是本表唯一一次扩表，共 19 键。
+正文长度、判读间隔、历史深度这类"成本 × 体验"的权衡，进设置由用户调。**本表是 `[proactive]` 的 16 个键**（§7.1 的 `[usage]` 另有 6 键），S0-2 按此冻结、S1-3 按此落地，后面三个 PR 不再改字段名。S6-6 按 #338（2026-11-24 修订）曾把 §4.1 的三个提前触发阈值定名入表（`dwell-first-mins` / `dwell-second-mins` / `idle-return-mins`），扩到 19 键；**#417（2026-11-30）删除全部提前触发，这三个键随之出表，回到 16 键**（旧 `rules.toml` 里的它们由迁移逻辑剥离，不报错）。
 
 **可调（软请求）**：
 
@@ -347,21 +347,18 @@ v1 稿的 `jpeg: Vec<u8>` 与 §6"字节走 `FetchMedia`"直接矛盾（内联�
 | 判读片段 `digest-span-chars` | 250 | 100–500 | 每段发的字数 |
 | 判读片段 `digest-spans-per-call` | 2 | 0–4 | 每次发几段 |
 | 判读历史 `history-looks` | 6 | 0–12 | "这半小时在干什么"的粒度 |
-| 判读节奏 `max-calls-per-hour` | 6 | 0–10 | 成本门（含提前触发） |
+| 判读节奏 `max-calls-per-hour` | 6 | 0–10 | 成本门 |
 | 气泡上限 `max-bubbles-per-day` | 5 | 0–20 | 打扰度 |
 | 去重窗口 `dedup-topic-mins` | 10 | 0–60 | 同一话题不重复 |
 | token 桶 `max-tokens-per-hour` | 20000 | — | 滚动小时硬上限（典型流量见 §4.2：6 次 ×1.7k ≈ 10k） |
 | 发图阈值 `text-floor` | 200 | 0–600 | 正文低于此值带兜底图（§2.4.1②） |
 | 对话发图 `image-consent` | fallback | never / fallback / always | 费用与隐私 |
-| 停留提前一 `dwell-first-mins` | 20 | 5–120 | `Dwell` 第一档（S6-6 入表） |
-| 停留提前二 `dwell-second-mins` | 60 | 5–120，且 > 第一档 | `Dwell` 第二档（S6-6 入表） |
-| 离开回来 `idle-return-mins` | 20 | 5–120 | `IdleReturn` 的静默阈值（S6-6 入表） |
 
-`Dwell` / `SwitchBurst` / `IdleReturn` 的提前触发阈值（§4.1）：`Dwell` 的 **20 / 60 分钟**两档与 `IdleReturn` 的 20 分钟静默已由 S6-6 定名入表；`SwitchBurst` 的 **8 次 / 5 分钟 / 2 目标**是检测器常数，不是设置。
+**#417（2026-11-30）**：`Dwell` / `SwitchBurst` / `ContentChanged` / `IdleReturn` 四种提前触发已全部删除，§4.1 只剩固定间隔一种触发；原先与它们一起入表的三个阈值键不再存在，设置面也不再有"提前查看"一组。间隔仍是 60–3600 s 可调，但运行时另有 **600 s 的两次查看最小间隔**（`MIN_LOOK_GAP`），所以"频繁"预设改为 600 s（10 分钟），页面注明这条硬下限。
 
 其中 `dialogue-body-chars`、`text-floor`、`image-consent` 自 2026-11-26（#385）起真正影响提问链路：正文上限进入 reader，后两者在最终请求上决定是否随图。其余判读项仍只落盘，等宿主循环接入后才生效；设置界面必须把"已保存"和"正在运行"分开说。
 
-**2026-11-27 落地（#396 / #398，属 #383）**：设置面按"值归谁"重排后，不再有一页代存另一页的值：活动页的"页面文本"卡片是 Recorder 内存的唯一入口，模型页的"提问时发送的内容"拥有 `dialogue-body-chars` / `text-floor` / `image-consent`，主动页只留频率、提前查看、判读载荷与限制。每次保存都是本卡片的局部补丁，未显示的键原样保留，`enabled` 仍只由闸门与主动开关写。主动页用 Rust 返回的 `looksActive`（本版本恒为 `false`）把"已保存"和"正在运行"分开：开关开着而未运行时显示"已开启，但尚未运行"，循环接入后这段副本自行消失。每个有界数字下的一行说明默认值、范围与"随本卡片保存"，价格以 USD 标注，最近调用列表注明"显示 X 条，共保留 Y 条"。
+**2026-11-27 落地（#396 / #398，属 #383）**：设置面按"值归谁"重排后，不再有一页代存另一页的值：活动页的"页面文本"卡片是 Recorder 内存的唯一入口，模型页的"提问时发送的内容"拥有 `dialogue-body-chars` / `text-floor` / `image-consent`，主动页只留频率、判读载荷与限制。每次保存都是本卡片的局部补丁，未显示的键原样保留，`enabled` 仍只由闸门与主动开关写。主动页用 Rust 返回的 `looksActive`（本版本恒为 `false`）把"已保存"和"正在运行"分开：开关开着而未运行时显示"已开启，但尚未运行"，循环接入后这段副本自行消失。每个有界数字下的一行说明默认值、范围与"随本卡片保存"，价格以 USD 标注，最近调用列表注明"显示 X 条，共保留 Y 条"。
 
 **不可调（不变量）**：
 
@@ -540,12 +537,11 @@ Edge · github.com · 正文 400/3.2k · 事件 8 · 无图
 
 **基线是"到点就看"，只有"这期间什么都没变"才跳过**（§4.1.1 的裁决）。这不是价值判断，而是空更新过滤：本地的事件计数和正文 hash 足以回答"有没有发生变化"，但不足以回答"值不值得说"——后者归模型。
 
-| 信号 | 条件 | 为什么值得提前看 |
+| 信号 | 条件 | 为什么值得看 |
 |---|---|---|
-| `Dwell` | 同一处停留跨过 20 / 60 分钟 | "这页看太久了"是少数真有价值的事 |
-| `SwitchBurst` | 5 分钟内切换 ≥8 次且只在两处 | 用户自己往往意识不到在打转 |
-| `ContentChanged` | 正文 hash 与上次不同 | 内容变了才可能有新话题 |
-| `IdleReturn` | 空闲 ≥20 分钟后回到同一处 | 刚回来，是说话的时机 |
+| `Interval` | 距离上次查看达到 `look-every-secs`，且两次查看相隔 ≥600 s（`MIN_LOOK_GAP`） | 唯一触发：固定节奏 |
+
+**#417（2026-11-30）**：原表的四个提前信号 `Dwell` / `SwitchBurst` / `ContentChanged` / `IdleReturn` 已删除。它们对"同一个应用/内容算不算同一处"有四种互不一致的解释，还把"什么时候花一次调用"从一条成本规则变成一组体验猜测；删除后只剩固定间隔，下面的空更新过滤保留。本节后续文字是该裁决的当时原文，凡涉及提前触发之处按本修订失效。
 
 #### 4.1.1 按 maintainer 裁决（2026-11-19）：模型总是拿到信息，本地只过滤"什么都没变"
 
@@ -560,14 +556,14 @@ Edge · github.com · 正文 400/3.2k · 事件 8 · 无图
 | 这段时间到底发生了什么 | **不门控** | 一律交给模型 | — |
 | 说不说、说什么 | **判断** | — | **模型** |
 
-本地唯一允许的抑制是**"什么都没变"**：整个间隔内事件为 0、正文 hash 未变、且不在 `IdleReturn`——这时发出去就是花钱买一句"没有变化"。**这是空更新过滤，不是价值判断**：只要有任何一件可观察的事发生，就照发，让模型自己决定闭嘴。
+本地唯一允许的抑制是**"什么都没变"**：整个间隔内事件为 0、正文 hash 未变——这时发出去就是花钱买一句"没有变化"。**这是空更新过滤，不是价值判断**：只要有任何一件可观察的事发生，就照发，让模型自己决定闭嘴。
 
-§4.1 那张表的四个信号因此**降级**：它们不再是"发不发"的门，而是（a）摘要里必须出现的条目，（b）`Dwell` / `SwitchBurst` 可作为**提前**触发一次看的理由（不等间隔到点）。
+§4.1 那张表的信号因此**降级**：它们不再是"发不发"的门，而是摘要里必须出现的条目。（当时还保留 `Dwell` / `SwitchBurst` 作为**提前**触发的理由；#417 已把提前触发一并删除。）
 
 代价（诚实，按 §4.2 的公式重算过）：
 
 - 每次载荷从 ≈1.0k 涨到 **≈1.2–1.7k**（预算按 1.7k 记；§4.2 的区间情节 + 正文片段）。
-- 调用次数回到"间隔内有变化就发"：活跃 8–10 h、间隔 900 s 的**基线是 32–40 次/天**（4 次/h × 8–10 h；v1 稿在 §0 写的"40–60 次/天"与这里的算术不符，已改），提前触发受 6 次/h 封顶则最坏 48–60 次/天。按 1.7k/次 ≈ **55–70k token/天**——仍比"每轮对话 7.1k"便宜一个数量级。
+- 调用次数回到"间隔内有变化就发"：活跃 8–10 h、间隔 900 s 的**基线是 32–40 次/天**（4 次/h × 8–10 h；v1 稿在 §0 写的"40–60 次/天"与这里的算术不符，已改）。#417 删除提前触发后不再有 48–60 次/天的上界项。按 1.7k/次 ≈ **55–70k token/天**——仍比"每轮对话 7.1k"便宜一个数量级。
 - 真刹车只剩两道，都是硬上限而不是判断：**≤6 次/h** 与**每小时 20k token 桶**（1.7k × 6 = 10.2k，所以实际是频率那道先咬住）。
 - 若实测偏贵，**先动间隔**（900 → 1800 s 直接砍半），不要回头去动"让不让模型看见"。
 
@@ -575,7 +571,7 @@ Edge · github.com · 正文 400/3.2k · 事件 8 · 无图
 
 **以下是原稿的论证，已被本节取代，保留作成本对照**：基线 N=10 分钟就是 144 次/天，×1.7k ≈ **24 万 token/天**，比对话模式还贵，直接违背"主动模式少烧 token"这个主要目的。加上"有新证据才发"之后，安静读 30 分钟会产出 0 次调用（期间没有新事件、正文 hash 没变），真实调用收敛到每天 15–30 次——但这正是被 D3 否决的"本地价值预筛"；成本问题交给频率门与 token 桶，不靠捂住模型的眼睛解决。
 
-四个阈值今天一个都不存在，要新建；但**不要另立一套"停留/打转"的度量**：`WorkingSetConfig` 已经有 ping-pong 检测（5 s 内 ≥2 次切换，`ambient-rt/src/working_set.rs:49-51`，默认 `:67-68`）和 λ=1e-4/ms 时间衰减，`is_ping_pong_active`（`:327`）可直接复用。本节的 20/60 分钟、≥8 次比它大两三个数量级——那是"要不要开口"的尺度，与"注意力归属"的尺度不同，**共用一个检测器、用不同阈值**即可。
+四个阈值今天一个都不存在（#417 之后也不再需要）；但**不要另立一套"停留/打转"的度量**：`WorkingSetConfig` 已经有 ping-pong 检测（5 s 内 ≥2 次切换，`ambient-rt/src/working_set.rs:49-51`，默认 `:67-68`）和 λ=1e-4/ms 时间衰减，`is_ping_pong_active`（`:327`）可直接复用。本节的 20/60 分钟、≥8 次比它大两三个数量级——那是"要不要开口"的尺度，与"注意力归属"的尺度不同，**共用一个检测器、用不同阈值**即可。
 
 全部本地：`now - focus_since`、数事件环、比 hash。0 token；忙轮询 0（事件驱动 + 一次性 deadline，见 §6.1；计划唤醒的分档口径见 §7）。
 
@@ -626,7 +622,7 @@ pub struct Verdict {
 | 不打扰 | 全屏独占、正在输入（要 `idle_ms`，S0 之后才拿得到，见 §5.3）、勿扰时段 |
 | 节奏 | ≤6 次/h（`max-calls-per-hour`）；同一话题 `dedup-topic-mins`（默认 10 分钟）内不重复。这是**成本门**（计数），不是判断——见 §4.1.1 |
 | 预算 | 滚动桶 20k token/h（新增 `[proactive]` 表；今天 `rules` 里只有 activation/debounce/budgets/persona/privacy 五节，`tables.rs:13-24`） |
-| 去重 | **空更新过滤**（不是价值判断）：间隔内零事件 + `body` hash 未变 + 不在 `IdleReturn` → 不发。其余一律发 |
+| 去重 | **空更新过滤**（不是价值判断）：间隔内零事件 + `body` hash 未变 → 不发。其余一律发 |
 | 过期 | 读与判之间 target 变了就丢（`presentation.rs:153-166` 已有场景过期） |
 
 忽略降温的读数（S6-5 落地，`ambient-rt/src/bubble_gate.rs`）：看最近 10 个气泡；至少 2 个结果且忽略数过半时，`dedup-topic-mins` 的安静窗口 ×2，连续忽略继续翻倍，上限 8×（默认 10 × 8 = 80 分钟）。用户参与（气泡的 Expand）不缩短窗口——这是不可调的用户保护，不是调参项。首次引导未回答、用户拒绝、或开关关闭时一律不发；拒绝后可从设置重新发起询问。
@@ -717,7 +713,7 @@ Frozen(Box<FreezeResponse>),     // ContextPayload + 可选 ScreenMeta；只回�
 
 **鉴权**：今天常规探测消息（`GetCapabilities`/`Observe`/`Subscribe`/`Cancel`/`Heartbeat`，`probe.rs:27-39`）**没有任何鉴权**，只靠 loopback 绑定；只有 `FetchMedia` 带 per-launch bearer（`probe.rs:43`；投递 `probe/src/server.rs:410`、校验 `:538`、拒绝 `:541`）。两条新消息都碰到正文/焦点，必须沿用 ADR-0008 的 per-launch bearer（`:63-66`），`Freeze` 请求还要带 `CapturePolicy`（今天已存在：`driver/src/lib.rs:429`、`src/media-manager/src/media.rs:33`）；无 token 一律拒绝。`Frozen` 只回元数据（`MediaRef`），图片字节照旧走 `FetchMedia`（ADR-0008，Accepted）。
 
-**协议版本**：按 ADR-0008 的既定规则（`:61-62`）——"附加变更不升 `PROTOCOL_VERSION`，只有既有字段含义变了才升"。`Freeze`/`Frozen` 是附加；但 2026-11-27 删除 `Presence`（#408）是既有 schema 的破坏性变更，`PROTOCOL_VERSION` 升到 2。S5-6 删 `earlier_frames` / `AttentionTail.frames` 时再升。
+**协议版本**：按 ADR-0008 的既定规则（`:61-62`）——"附加变更不升 `PROTOCOL_VERSION`，只有既有字段含义变了才升"。`Freeze`/`Frozen` 是附加；但 2026-11-27 删除 `Presence`（#408）是既有 schema 的破坏性变更，`PROTOCOL_VERSION` 升到 2。**2026-11-30 删除 `PrivacyPolicy.denied_apps`（#417）也是删除，升到 3**：该结构不带 `deny_unknown_fields`，不升版本会让旧对端的 deny list 被静默忽略而不是握手失败；应用策略改为 allowlist，随 `CapturePolicySnapshot.allow` 传递。S5-6 删 `earlier_frames` / `AttentionTail.frames` 时再升。
 
 **端口方向**：`SensePort` 的 trait 定义放 **probe**（L3，与 `MediaPort` 同侧——probe 拥有感观采集，端口随实现方走；`contracts` 是 "plain serde data, no logic" 的 L0，不放 trait），ui 只消费。v1 稿"先在 UI 侧定义 `SensePort`"方向反了：ui 是 L5，实现方不能依赖消费方。分阶段：先 `LocalSense`（逻辑进 probe crate 但同进程），S7 换 `ProbeSense`（真拆进程）。
 
@@ -783,7 +779,7 @@ loop {
 |---|---|---|
 | `at` | 14:32 | 时间桶 |
 | `mode` | `proactive` / `dialogue` | 两种模式分开看 |
-| `trigger` | `dwell` / `baseline` / `hotkey` | 哪条触发的，用来调阈值 |
+| `trigger` | `baseline` / `hotkey` | 定时间隔还是热键（#417 后无其他触发） |
 | `model` | 模型 id | 换模型后能对比 |
 | `input` / `output` / `cached` tokens | 812 / 28 / 640 | 成本与缓存命中率 |
 | `images` | 1 | 图是最贵的一项 |
@@ -821,7 +817,7 @@ price-per-m-output = 15.0
 本周    …
 
 最近调用
-  14:32  proactive  dwell → 沉默      812 in / 28 out · 1.2 s
+  14:32  proactive  baseline → 沉默   812 in / 28 out · 1.2 s
   14:22  proactive  baseline → 说话   790 in / 34 out · 0.9 s
 [清除用量记录]
 ```
@@ -912,7 +908,7 @@ price-per-m-output = 15.0
 | # | 问题 | 裁决 | 落点 |
 |---|---|---|---|
 | 1 | **正文读取时机**（§3.0） | **freeze 后并行读 + 提交时 join 在途读，阶梯只兜底**；#240 的前台门保持不变。这是 S1b（施工 S3）开工的前置（D2） | §3.0、施工 S3-5a |
-| 2 | `Dwell` 提前触发档位 | **20 / 60 分钟两档**（`SwitchBurst` / `IdleReturn` 的阈值在 S6-1 落地时定名入表） | 施工 S6-1 |
+| 2 | `Dwell` 提前触发档位 | **20 / 60 分钟两档**（`SwitchBurst` / `IdleReturn` 的阈值在 S6-1 落地时定名入表）；**#417 已删除全部提前触发，本项作废** | 施工 S6-1 |
 | 3 | `text-floor` 默认 | **200 字符** | §2.6、施工 S1-3 |
 | 4 | 三源摘要折叠态 | **`app · host · 正文 N/total · 事件数 · 有无图`** | §3.1 |
 | 5 | ADR-0003 第三次修订的写法 | **新 ADR-0010 修订 0003**：0003 标 `amended by 0010`，保留滚动缓冲/内存/pause/默认拒绝等仍然有效的条款，只把证据载体从"帧"换成"事件环 + 正文环" | `docs/adr/0010-*.md`（施工 S0-1） |
@@ -1025,7 +1021,7 @@ price-per-m-output = 15.0
 | 判读 ≥30 次/天、点击率 < 10% | 说明判读本身没价值 | **关掉这个功能**，而不是继续调参 |
 | S1 若只能在 freeze 期读，且 p95 > 150 ms | 时序选错了（§3.0） | 回到"freeze 后并行 + 阶梯兜底"；或把正文降为后台预读（正文环），热路径永不读 |
 | D 组（登录墙等）质量显著低于 B | 空正文没把图带回来（§2.4.1②） | 先修强制兜底；修不好就把 reader 从热路径撤出，只留正文环 |
-| 用户把判读间隔调到最大值仍嫌吵 | 打扰度问题不在频率 | 改为"仅在 `IdleReturn` 时说话"这一种触发 |
+| 用户把判读间隔调到最大值仍嫌吵 | 打扰度问题不在频率 | 保持静默/关闭主动模式（提前触发已在 #417 删除，不能再作为缓解手段） |
 
 ---
 
@@ -1046,7 +1042,7 @@ price-per-m-output = 15.0
 | `RecorderConfig` 新字段、`record_event`、`record_span`、`AttentionClip{spans}` | `src/recorder/src/recording.rs`（配置）、`events.rs`（`MAX_EVENTS`）、新 `text_ring.rs`；**`spans` 字段加在 `contracts/src/attention.rs:11` 的 `AttentionClip` 上，recorder 只负责填** | `code-placement.md:25`（该行文字也要改，见 14.2） |
 | 帧轨删除 + `frame_policy = Legacy` 回退 | `src/recorder/src/frames.rs` | 同上 |
 | `UsageRecord`、`usage.sqlite3` 第三域、`UsageStore`（**已落地，#299**） | 类型在 `src/contracts/src/usage.rs:60`；存储在 `src/media-manager/src/database/schema.rs:18`（`apply_usage` `:124-145`）+ `src/media-manager/src/usage.rs:16` | `code-placement.md:24`；ADR-0007「一域一文件、独立 `user_version`」。**v1 稿把 `UsageRecord` 画进 media-manager 是错的——它是跨 crate 值，本就在 `contracts`** |
-| `ledger`（小时桶 + 预算裁决，**已落地** #299）；判读调度（`Dwell`/`SwitchBurst`/`ContentChanged`/`IdleReturn` + 一次性 deadline + `Digest` 类型）**仍待建** | `src/ambient-rt/src/ledger.rs`（已存在）；新 `judge_schedule.rs`；复用 `working_set.rs:327` 的 ping-pong 检测 | `code-placement.md:32` |
+| `ledger`（小时桶 + 预算裁决，**已落地** #299）；判读调度（固定 `Interval` + 一次性 deadline + `Digest` 类型，**已落地**；#417 删除四种提前触发） | `src/ambient-rt/src/ledger.rs`、`src/ambient-rt/src/judge_schedule.rs` | `code-placement.md:32` |
 | 判读 prompt + `Verdict` schema + 一次调用封装 | `src/inference/src/judge.rs`（新；crate 已存在，现有 api/clients/schema 模块） | `code-placement.md:27` + 原则 1「Prompts live with the caller」（`:43`） |
 | 载荷装配（正文/图裁剪、`ImageReason`、`text-floor` 兜底断言） | `src/probe/src/assembler.rs` + `executor.rs`；`harness/context_engine.rs` 的重复实现择一转调 | `code-placement.md:29` |
 | `[proactive]`、`[usage]` 两张表 + 跨字段 `validate()` + 热加载 | `src/rules/src/tables.rs` | `code-placement.md:18` |

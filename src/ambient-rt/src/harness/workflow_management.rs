@@ -46,6 +46,10 @@ pub struct FrozenScene {
     /// only value that may feed the metadata privacy gate's `frontmost_app`: a provenance
     /// source is a display label, not a stable id (F10).
     pub frontmost_app: Option<String>,
+    /// Whether the scene's frontmost app is outside the Settings allowlist, decided by the
+    /// capture that froze it (#417). An unidentified app is excluded. The metadata gate needs
+    /// the decision here because neither this orchestrator nor the Core owns the allowlist.
+    pub app_excluded: bool,
 }
 
 /// Captures the original scene. Implemented by the runtime wiring against the probe's
@@ -209,6 +213,9 @@ impl WorkflowManagement {
                     now,
                     // The bundle carries display labels, not a stable app id (F10).
                     None,
+                    // Unidentified: a sessions transition is stored regardless, but the policy
+                    // never claims an app decision the orchestrator cannot make.
+                    true,
                     serde_json::json!({"transition": "touched", "trigger": format!("{:?}", event.trigger)}),
                 ));
             }
@@ -305,9 +312,11 @@ impl WorkflowManagement {
                         MetadataKind::Observation,
                         other.theme.0.clone(),
                         now,
-                        // The other task's stable app id is not in hand; the store's
-                        // fail-closed gate decides (F10).
+                        // The other task's stable app id is not in hand (F10).
                         None,
+                        // With no stable app id the record cannot be attributed, so it fails
+                        // closed rather than persisting for an app the allowlist excludes.
+                        true,
                         serde_json::json!({
                             "kind": "ambient-analysis",
                             "task_id": other.task_id.0,
@@ -358,10 +367,16 @@ impl WorkflowManagement {
             Ok(scene) => scene,
             Err(issue) => {
                 outcome.issues.push(issue);
-                FrozenScene::default()
+                // A scene the capture could not identify is excluded: the question must not be
+                // persisted for an app the allowlist may not name.
+                FrozenScene {
+                    app_excluded: true,
+                    ..FrozenScene::default()
+                }
             }
         };
         let frontmost = scene.frontmost_app.clone();
+        let app_excluded = scene.app_excluded;
         // Only now may the chatbox take focus.
         self.focus.take_focus();
 
@@ -401,6 +416,7 @@ impl WorkflowManagement {
             theme.map_or("explicit".into(), |t| t.0.clone()),
             now,
             frontmost,
+            app_excluded,
             serde_json::json!({
                 "kind": "explicit-ask",
                 "question": question,
@@ -466,6 +482,9 @@ impl WorkflowManagement {
             now,
             // An observation bundle carries display labels, not a stable app id (F10).
             None,
+            // Unidentified: the record cannot be attributed to an allowlisted app, so it fails
+            // closed instead of persisting for one the policy may exclude.
+            true,
             serde_json::json!({
                 "trigger": format!("{:?}", event.trigger),
                 "observation_id": event.observation_id,
@@ -476,17 +495,18 @@ impl WorkflowManagement {
         )
     }
 
-    /// Append one record through the metadata port under a fresh id, with the rules' privacy
-    /// policy — the data owner applies the gate. `frontmost_app` must be a *stable app id*
-    /// (never a provenance source, which is a display label): when it is unknown, the deny
-    /// list stays and the store fails closed, so a denied app's records are never persisted
-    /// (F10).
+    /// Append one record through the metadata port under a fresh id, with the app decision the
+    /// caller computed — the data owner applies the gate. `frontmost_app` must be a *stable app
+    /// id* (never a provenance source, which is a display label). No allowlist reaches this
+    /// orchestrator, so `app_excluded` is the capture's decision, carried in: `true` for a
+    /// record that cannot be attributed to an allowlisted app, which fails closed (F10, #417).
     fn record_metadata(
         &mut self,
         kind: MetadataKind,
         session_id: String,
         now: SystemTime,
         frontmost_app: Option<String>,
+        app_excluded: bool,
         payload: serde_json::Value,
     ) -> Vec<Issue> {
         self.next_metadata_id += 1;
@@ -499,7 +519,7 @@ impl WorkflowManagement {
         };
         let policy = CapturePolicy {
             paused: false,
-            denied_apps: &self.core.rules().privacy.denied_apps,
+            app_excluded,
             frontmost_app: frontmost_app.as_deref(),
         };
         self.metadata.append(record, policy)
@@ -536,11 +556,11 @@ mod tests {
     use std::time::Duration;
 
     /// A snapshot of the capture policy the metadata port was called with (`CapturePolicy`
-    /// borrows, so the fake copies it): paused, denied apps, frontmost app.
+    /// borrows, so the fake copies it): paused, excluded app, frontmost app.
     #[derive(Debug, Clone, PartialEq)]
     struct PolicySnapshot {
         paused: bool,
-        denied_apps: Vec<String>,
+        app_excluded: bool,
         frontmost_app: Option<String>,
     }
 
@@ -600,7 +620,7 @@ mod tests {
             self.log.metadata.lock().unwrap().push(record);
             self.log.policies.lock().unwrap().push(PolicySnapshot {
                 paused: policy.paused,
-                denied_apps: policy.denied_apps.to_vec(),
+                app_excluded: policy.app_excluded,
                 frontmost_app: policy.frontmost_app.map(str::to_owned),
             });
             Vec::new()
@@ -854,6 +874,8 @@ mod tests {
                     },
                     media: vec![],
                     frontmost_app: None,
+                    // The fake capture identified no app, so the record fails closed.
+                    app_excluded: true,
                 },
             }),
             Arc::new(FakeFocus { log: log.clone() }),
@@ -1210,20 +1232,11 @@ mod tests {
     }
 
     #[test]
-    fn the_metadata_policy_fails_closed_without_a_stable_app_id() {
+    fn the_metadata_policy_carries_the_stable_app_id_it_knows() {
         // F10: the privacy gate matches stable app ids, never provenance display labels. An
-        // ambient observation has no stable id at hand, so its record is submitted with the
-        // deny list and no frontmost app — the store fails closed and drops it when a deny
-        // list exists. The explicit flow carries the scene's stable id, so the gate can
-        // apply it.
-        let mut h = harness_with(
-            {
-                let mut rules = rules();
-                rules.privacy.denied_apps = vec!["SecretApp".into()];
-                rules
-            },
-            serde_json::json!({"verdict": "quiet"}),
-        );
+        // ambient observation has no stable id at hand, so its record carries none; the
+        // explicit flow carries the scene's stable id for the item's provenance.
+        let mut h = harness_with(rules(), serde_json::json!({"verdict": "quiet"}));
         let mut pool = worker(h.log.clone(), h.workflow.one_shot.clone());
 
         h.workflow.ambient_analysis(
@@ -1233,14 +1246,17 @@ mod tests {
             0,
         );
         let ambient = h.log.policies()[0].clone();
-        assert_eq!(ambient.denied_apps, vec!["SecretApp".to_string()]);
+        assert!(
+            ambient.app_excluded,
+            "an observation without a stable id fails closed instead of persisting for an app \
+             the allowlist may exclude"
+        );
         assert_eq!(
             ambient.frontmost_app, None,
             "no stable id on the observation"
         );
 
-        // The frozen scene knows the stable app id: the policy names it and keeps the deny
-        // list, so the store admits the record for an allowed app.
+        // The frozen scene knows the stable app id and that the capture allowed it.
         h.workflow.scene = Arc::new(FakeScene {
             log: h.log.clone(),
             scene: FrozenScene {
@@ -1250,13 +1266,30 @@ mod tests {
                 },
                 media: vec![],
                 frontmost_app: Some("com.apple.Safari".into()),
+                app_excluded: false,
             },
         });
         h.workflow
             .explicit_ask("anything", None, Vec::new(), SystemTime::UNIX_EPOCH);
         let explicit = h.log.policies()[1].clone();
-        assert_eq!(explicit.denied_apps, vec!["SecretApp".to_string()]);
+        assert!(!explicit.app_excluded);
         assert_eq!(explicit.frontmost_app.as_deref(), Some("com.apple.Safari"));
+
+        // A scene the capture excluded keeps that decision: the question's record is refused.
+        h.workflow.scene = Arc::new(FakeScene {
+            log: h.log.clone(),
+            scene: FrozenScene {
+                bundle: ContextBundle::default(),
+                media: vec![],
+                frontmost_app: Some("com.bank.app".into()),
+                app_excluded: true,
+            },
+        });
+        h.workflow
+            .explicit_ask("anything", None, Vec::new(), SystemTime::UNIX_EPOCH);
+        let excluded = h.log.policies()[2].clone();
+        assert!(excluded.app_excluded);
+        assert_eq!(excluded.frontmost_app.as_deref(), Some("com.bank.app"));
         pool.shutdown();
     }
 

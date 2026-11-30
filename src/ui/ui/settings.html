@@ -487,6 +487,7 @@
             <span class="spacer"></span>
             <button id="app-refresh" class="btn ghost" data-i18n="settings.access.app-refresh.refresh">Refresh</button>
           </div>
+          <div id="app-access-note" class="callout warn" role="status" hidden></div>
           <div class="card-note">
             <span data-i18n="settings.access.app-access.blind-until">Every app is blind until you enable it, including apps opened later.</span>
             <details class="disclosure more">
@@ -501,20 +502,6 @@
           <div id="allowed-app-note" class="status" aria-live="polite"></div>
         </section>
 
-        <section class="card" id="never-captured" data-form="privacy">
-          <div class="card-head"><h2 data-i18n="settings.access.never-captured.title">Never captured</h2></div>
-          <div class="card-note" data-i18n="settings.access.never-captured.note">Apps on this list are never captured, whatever their switch above says. Tweakie's own windows are always left out.</div>
-          <div class="field">
-            <label for="a-denied-apps" data-i18n="settings.access.never-captured.label">One app per line</label>
-            <textarea id="a-denied-apps" spellcheck="false" rows="4" data-field="deniedApps" data-rule-key="privacy.denied-apps"></textarea>
-            <div class="field-note" data-i18n="settings.access.never-captured.field-note">An app name matches regardless of case and surrounding spaces; a path or bundle id also works.</div>
-          </div>
-          <div class="save-bar">
-            <span id="never-captured-status" class="status" data-status></span>
-            <span class="form-state" data-form-state></span>
-            <button id="never-captured-save" class="btn" data-save data-i18n="settings.access.never-captured.save">Save</button>
-          </div>
-        </section>
       </section>
 
       <section class="page" id="page-activity" hidden>
@@ -744,10 +731,10 @@
           <div class="row">
             <span class="row-text">
               <span class="row-title" data-i18n="settings.proactive.pace.title">Pace</span>
-              <span class="row-desc" data-i18n="settings.proactive.pace.note">A preset sets the look interval below; Custom keeps your own number.</span>
+              <span class="row-desc" data-i18n="settings.proactive.pace.note">A preset sets the look interval below; Custom keeps your own number. Looks never come closer than 10 minutes apart.</span>
             </span>
             <select id="p-pace" aria-label="Pace" data-i18n-aria-label="settings.proactive.pace.aria_label">
-              <option value="300" data-i18n="settings.proactive.pace.frequent">Frequent — every 5 minutes</option>
+              <option value="600" data-i18n="settings.proactive.pace.frequent">Frequent — every 10 minutes</option>
               <option value="900" data-i18n="settings.proactive.pace.balanced">Balanced — every 15 minutes</option>
               <option value="1800" data-i18n="settings.proactive.pace.relaxed">Relaxed — every 30 minutes</option>
               <option value="custom" data-i18n="settings.proactive.pace.custom">Custom</option>
@@ -760,20 +747,6 @@
           <div class="field">
             <label for="p-body-chars" data-i18n="settings.proactive.p-body-chars.screen-text-per-look-200">Screen text per look (characters)</label>
             <div class="field-input"><input id="p-body-chars" type="number" min="200" max="2000" step="50" data-default="400" data-field="bodyChars" data-group="payload" data-rule-key="proactive.body-chars"></div>
-          </div>
-
-          <h3 class="group-title" data-i18n="settings.proactive.h2.early-looks">Early looks</h3>
-          <div class="field">
-            <label for="p-dwell-first" data-i18n="settings.proactive.p-dwell-first.a-first-early-look-after">A first early look after staying on one window for (minutes)</label>
-            <div class="field-input"><input id="p-dwell-first" type="number" min="5" max="120" step="5" data-default="20" data-field="dwellFirstMins" data-group="rhythm" data-rule-key="proactive.dwell-first-mins"></div>
-          </div>
-          <div class="field">
-            <label for="p-dwell-second" data-i18n="settings.proactive.p-dwell-second.a-second-early-look-after">A second early look after (minutes, later than the first)</label>
-            <div class="field-input"><input id="p-dwell-second" type="number" min="5" max="120" step="5" data-default="60" data-field="dwellSecondMins" data-group="rhythm" data-rule-key="proactive.dwell-second-mins"></div>
-          </div>
-          <div class="field">
-            <label for="p-idle-return" data-i18n="settings.proactive.p-idle-return.look-when-you-come-back">Look when you come back after (quiet minutes)</label>
-            <div class="field-input"><input id="p-idle-return" type="number" min="5" max="120" step="5" data-default="20" data-field="idleReturnMins" data-group="rhythm" data-rule-key="proactive.idle-return-mins"></div>
           </div>
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.what-it-sends">What it sends</h3>
@@ -793,7 +766,7 @@
 
           <h3 class="group-title" data-i18n="settings.proactive.h2.limits">Limits</h3>
           <div class="field">
-            <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour-including-early">Looks per hour, including early triggers</label>
+            <label for="p-calls" data-i18n="settings.proactive.p-calls.looks-per-hour">Looks per hour</label>
             <div class="field-input"><input id="p-calls" type="number" min="0" max="10" data-default="6" data-field="maxCallsPerHour" data-group="limits" data-rule-key="proactive.max-calls-per-hour"></div>
           </div>
           <div class="field">
@@ -920,27 +893,6 @@
               <span id="adv-persona-status" class="status" aria-live="polite" data-status></span>
               <span class="form-state" data-form-state></span>
               <button id="adv-persona-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
-            </div>
-          </details>
-        </section>
-
-        <section class="card" id="adv-app-classes-card">
-          <details class="disclosure adv-group" open>
-            <summary class="card-head">
-              <h2 data-i18n="settings.advanced.h2.app-classes">App classes</h2>
-              <span class="spacer"></span>
-              <button id="adv-app-classes-reset" class="btn ghost" type="button" data-i18n="settings.advanced.adv-app-classes-reset.reset-group">Reset group</button>
-            </summary>
-            <div class="field">
-              <label for="adv-visual-apps" data-i18n="settings.advanced.adv-visual-apps.counted-as-visual-one-app">Counted as visual (one app per line)</label>
-              <textarea id="adv-visual-apps" spellcheck="false" rows="4" data-field="visualApps" data-rule-key="apps.visual"></textarea>
-              <div class="field-note" data-i18n="settings.advanced.div.apps-whose-gate-result-feeds">Apps whose gate result feeds the Visual class used by questions and proactive looks. Only apps whose text cannot carry the answer belong here.</div>
-            </div>
-            <div class="card-note" data-i18n="settings.advanced.note.never-captured-on-access">The never-captured list is on Access, with the app switches it overrides.</div>
-            <div class="save-bar">
-              <span id="adv-app-classes-status" class="status" aria-live="polite" data-status></span>
-              <span class="form-state" data-form-state></span>
-              <button id="adv-app-classes-save" class="btn" data-save data-i18n="settings.advanced.advanced-save.save">Save</button>
             </div>
           </details>
         </section>

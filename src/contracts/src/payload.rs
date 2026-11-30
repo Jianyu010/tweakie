@@ -188,7 +188,8 @@ pub enum ImageReason {
     TextTooShort,
     /// Readers failed or degraded; the issues stay in the payload.
     ReaderFailed,
-    /// A visual app (the `AppClass::Visual` list, fullscreen, or SMTC playback).
+    /// A visual app (fullscreen or SMTC playback). The user-editable app class was removed in
+    /// #417; this value stays in the frozen enum but no longer comes from a class list.
     VisualApp,
     /// The user asked for an image in the dialogue.
     UserAsked,
