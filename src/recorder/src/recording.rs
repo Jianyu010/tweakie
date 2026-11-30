@@ -1478,11 +1478,13 @@ fn run(
                     }
                 }
                 Err(e) => {
-                    // A failure of a capture that began before a policy switch says nothing
-                    // about the new one (`may_buffer` would not have kept its frame either):
-                    // never let it re-add the issue the switch just dropped.
+                    // A failure of a capture shaped by the old policy says nothing about the new
+                    // one (`may_buffer` would not have kept its frame either): never let it
+                    // re-add the issue the switch just dropped. The switch may land between the
+                    // policy read and `capture_started`, so compare the live policy itself: a
+                    // `NoFrames` track never clears a note with its own captures.
                     let mut b = lock(buffer);
-                    if capture_started >= b.frame_policy_set_at {
+                    if b.frame_policy == frame_policy && capture_started >= b.frame_policy_set_at {
                         b.note("frames", Some(driver_issue("frames", &e)));
                     }
                 }
@@ -1587,7 +1589,9 @@ fn run(
                             // As above: a capture the new policy no longer wants must not
                             // re-add the issue the switch dropped.
                             let mut b = lock(buffer);
-                            if capture_started >= b.frame_policy_set_at {
+                            if b.frame_policy == frame_policy
+                                && capture_started >= b.frame_policy_set_at
+                            {
                                 b.note("frames", Some(driver_issue("frames", &e)));
                             }
                         }

@@ -2451,9 +2451,11 @@ mod tests {
             driver.clone(),
             RecorderConfig {
                 tick: Duration::from_millis(5),
-                // A capture would be due on nearly every tick if the policy asked for one.
+                // A capture would be due on nearly every tick if the policy asked for one,
+                // including on the keyframe interval `NoFrames` shares with `Keyframes` here.
                 frame_interval: Duration::from_millis(5),
                 other_frame_interval: Duration::from_millis(5),
+                keyframe_interval: Duration::from_millis(5),
                 ..Default::default()
             },
         );
