@@ -1115,12 +1115,12 @@ mod tests {
         );
     }
 
-    /// Live evidence for plan S5-5: what the frame track costs under the flipped default. One
-    /// real `Recorder` warms up for 15 s, runs a minute under the default `Text` policy, then a
-    /// minute under `Legacy` through the runtime switch, then a minute back under `Text`, on the
-    /// same host and session. The two `Text` samples bracket the `Legacy` one, so the report can
-    /// show the CPU range and the working set's high-water drift. Prints wall time, this
-    /// process's CPU seconds and working set for each phase, and what the snapshot retains —
+    /// Live evidence for plan S5-5 and #412: what the frame track costs under each policy. One
+    /// real `Recorder` warms up for 15 s, runs a minute under the default `NoFrames` policy, then
+    /// a minute under `Keyframes`, a minute under `Legacy`, and a minute back under `Keyframes`,
+    /// on the same host and session. The two `Keyframes` samples bracket the `Legacy` one, so the
+    /// report can show the CPU range and the working set's high-water drift. Prints wall time,
+    /// this process's CPU seconds and working set for each phase, and what the snapshot retains —
     /// never what was on screen. Run with `cargo test --release -p probe-cli -- --ignored
     /// --nocapture frame_track_cost_evidence`; the debug profile is not representative.
     #[test]
@@ -1144,13 +1144,20 @@ mod tests {
         recorder.start();
         assert_eq!(
             recorder.frame_policy(),
-            FramePolicy::Text,
-            "the phase labeled text must run the default policy"
+            FramePolicy::NoFrames,
+            "the phase labeled no frames must run the default policy"
         );
         // Keep start-up work and the first captures out of the measured window.
         std::thread::sleep(Duration::from_secs(15));
 
-        let text = sample_phase(&recorder, "text", 60);
+        let no_frames = sample_phase(&recorder, "no frames", 60);
+        recorder.set_frame_policy(FramePolicy::Keyframes);
+        assert_eq!(
+            recorder.frame_policy(),
+            FramePolicy::Keyframes,
+            "the switch must take effect before the keyframes phase"
+        );
+        let keyframes = sample_phase(&recorder, "keyframes", 60);
         recorder.set_frame_policy(FramePolicy::Legacy);
         assert_eq!(
             recorder.frame_policy(),
@@ -1158,16 +1165,16 @@ mod tests {
             "the switch must take effect before the legacy phase"
         );
         let legacy = sample_phase(&recorder, "legacy", 60);
-        recorder.set_frame_policy(FramePolicy::Text);
+        recorder.set_frame_policy(FramePolicy::Keyframes);
         assert_eq!(
             recorder.frame_policy(),
-            FramePolicy::Text,
-            "the switch back must take effect before the second text phase"
+            FramePolicy::Keyframes,
+            "the switch back must take effect before the second keyframes phase"
         );
-        let text_after = sample_phase(&recorder, "text after legacy", 60);
+        let keyframes_after = sample_phase(&recorder, "keyframes after legacy", 60);
         recorder.stop();
 
-        for phase in [text, legacy, text_after] {
+        for phase in [no_frames, keyframes, legacy, keyframes_after] {
             let cpu = match phase.cpu_seconds {
                 Some(cpu) => format!(
                     "{cpu:.2} s ({:.1}% of one core)",

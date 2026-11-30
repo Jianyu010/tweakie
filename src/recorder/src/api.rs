@@ -118,13 +118,14 @@ impl Recorder {
         self.recording.text_ring_clears()
     }
 
-    /// Applies the frame policy without a restart (spec §5.1, plan S5-3): `Legacy` keeps ADR-0003's
-    /// dense and sparse frame tracks; `Text` keeps only the stable keyframes (spec §9 branch) —
-    /// no dense or sparse track and no tail frames. A switch empties the frames already buffered,
-    /// so the next snapshot carries only what the new policy captures, while focus, clicks,
-    /// scrolls and the text-span ring keep working. The switch is reversible: `Legacy` starts its
-    /// dense track again from that moment. The default is `Text` since S5-4; setting `Legacy` is
-    /// the one-line rollback.
+    /// Applies the frame policy without a restart (spec §5.1, plan S5-3, #412): `Legacy` keeps
+    /// ADR-0003's dense and sparse frame tracks; `Keyframes` keeps only the stable keyframes
+    /// (spec §9 branch); `NoFrames` takes no rolling screenshots and keeps no tail frames. A
+    /// switch empties the frames already buffered, so the next snapshot carries only what the new
+    /// policy captures, while focus, clicks, scrolls and the text-span ring keep working. The
+    /// switch is reversible: `Legacy` starts its dense track again from that moment. The default
+    /// since #412 is `NoFrames`; `Keyframes` opts into visual memory, and `Legacy` is the
+    /// one-line rollback until #332 removes it.
     pub fn set_frame_policy(&self, policy: FramePolicy) {
         self.recording.set_frame_policy(policy);
     }
@@ -553,6 +554,9 @@ mod tests {
             frame_interval: Duration::from_millis(5),
             other_frame_interval: Duration::from_millis(10),
             keyframe_interval: Duration::from_millis(5),
+            // Most tests here were written against the keyframe track; the default policy
+            // (`NoFrames`) has its own tests.
+            frame_policy: FramePolicy::Keyframes,
             ..Default::default()
         }
     }
@@ -2347,12 +2351,12 @@ mod tests {
         r.stop();
     }
 
-    /// A recorder under the `Text` policy, already allowed and recording.
-    fn text_policy_recorder(driver: &Arc<FakeDriver>) -> Recorder {
+    /// A recorder under the `Keyframes` policy, already allowed and recording.
+    fn keyframes_policy_recorder(driver: &Arc<FakeDriver>) -> Recorder {
         let r = Recorder::with_config(
             driver.clone(),
             RecorderConfig {
-                frame_policy: FramePolicy::Text,
+                frame_policy: FramePolicy::Keyframes,
                 ..fast()
             },
         );
@@ -2362,9 +2366,10 @@ mod tests {
     }
 
     #[test]
-    fn the_text_policy_keeps_a_stable_screen_as_a_keyframe_and_still_records_events_and_bodies() {
+    fn the_keyframes_policy_keeps_a_stable_screen_as_a_keyframe_and_still_records_events_and_bodies()
+     {
         let driver = Arc::new(FakeDriver::default());
-        let r = text_policy_recorder(&driver);
+        let r = keyframes_policy_recorder(&driver);
         driver.click();
         assert!(eventually(|| !r.snapshot(window()).events.is_empty()));
         assert!(
@@ -2396,7 +2401,7 @@ mod tests {
         driver
             .flip_picture_during_capture
             .store(true, Ordering::Relaxed);
-        let r = text_policy_recorder(&driver);
+        let r = keyframes_policy_recorder(&driver);
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             r.snapshot(window()).frames.is_empty(),
@@ -2415,7 +2420,7 @@ mod tests {
     #[test]
     fn the_keyframe_ring_keeps_only_the_newest_four_stable_screens() {
         let driver = Arc::new(FakeDriver::default());
-        let r = text_policy_recorder(&driver);
+        let r = keyframes_policy_recorder(&driver);
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
         for picture in 1..=6u8 {
             driver.picture.store(picture, Ordering::Relaxed);
@@ -2440,10 +2445,81 @@ mod tests {
     }
 
     #[test]
+    fn the_default_policy_takes_no_rolling_screenshots_but_keeps_events_and_bodies() {
+        let driver = Arc::new(FakeDriver::default());
+        let r = Recorder::with_config(
+            driver.clone(),
+            RecorderConfig {
+                tick: Duration::from_millis(5),
+                // A capture would be due on nearly every tick if the policy asked for one.
+                frame_interval: Duration::from_millis(5),
+                other_frame_interval: Duration::from_millis(5),
+                ..Default::default()
+            },
+        );
+        r.set_allowed_apps(vec!["com.apple.preview".into()]);
+        r.start();
+        assert_eq!(
+            r.frame_policy(),
+            FramePolicy::NoFrames,
+            "the default takes no rolling screenshots (#412)"
+        );
+
+        driver.click();
+        assert!(eventually(|| !r.snapshot(window()).events.is_empty()));
+        assert_eq!(
+            r.record_span(span("example.com", "body", 1)),
+            SpanOutcome::Entered,
+            "the text ring is unaffected by the frame policy"
+        );
+        // Several ticks have run: the event arrived and the ring accepted a body.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            driver.captures.load(Ordering::Relaxed),
+            0,
+            "the recorder never called the driver's screenshot"
+        );
+        let clip = r.snapshot(window());
+        assert!(clip.frames.is_empty());
+        assert_eq!(clip.spans.len(), 1);
+        assert!(!clip.events.is_empty());
+        r.stop();
+    }
+
+    #[test]
+    fn the_frame_free_policies_return_tails_without_frames() {
+        for policy in [FramePolicy::NoFrames, FramePolicy::Keyframes] {
+            let driver = Arc::new(FakeDriver::default());
+            let r = Recorder::with_config(
+                driver.clone(),
+                RecorderConfig {
+                    frame_policy: policy,
+                    ..fast()
+                },
+            );
+            r.set_allowed_apps(vec!["com.apple.preview".into()]);
+            r.start();
+            assert!(eventually(|| !r.snapshot(window()).events.is_empty()));
+            std::thread::sleep(Duration::from_millis(30));
+            let tail = r.tail(
+                TailKind::Return,
+                SystemTime::now(),
+                Duration::from_millis(100),
+                Cancel::default(),
+            );
+            assert!(
+                tail.frames.is_empty(),
+                "{policy:?} tails carry events and bodies, not frames"
+            );
+            r.stop();
+        }
+    }
+
+    #[test]
     fn the_frame_policy_switch_is_reversible_and_drops_the_other_tracks_frames() {
         let driver = Arc::new(FakeDriver::default());
-        let r = text_policy_recorder(&driver);
-        assert_eq!(r.frame_policy(), FramePolicy::Text);
+        let r = keyframes_policy_recorder(&driver);
+        assert_eq!(r.frame_policy(), FramePolicy::Keyframes);
         assert!(eventually(|| !r.snapshot(window()).frames.is_empty()));
 
         let switched = SystemTime::now();
@@ -2465,15 +2541,37 @@ mod tests {
             "Legacy starts capturing frames again"
         );
 
+        // `NoFrames` drops the dense track and takes no screenshot at all.
+        let switched_off = SystemTime::now();
+        r.set_frame_policy(FramePolicy::NoFrames);
+        assert_eq!(r.frame_policy(), FramePolicy::NoFrames);
+        assert!(
+            r.snapshot(window())
+                .frames
+                .iter()
+                .all(|f| f.at >= switched_off),
+            "switching to NoFrames drops the dense frames it held"
+        );
+        // Let a capture that started before the switch finish and count itself.
+        std::thread::sleep(Duration::from_millis(20));
+        let captures = driver.captures.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            driver.captures.load(Ordering::Relaxed),
+            captures,
+            "NoFrames takes no rolling screenshots"
+        );
+        assert!(r.snapshot(window()).frames.is_empty());
+
         let switched_back = SystemTime::now();
-        r.set_frame_policy(FramePolicy::Text);
-        assert_eq!(r.frame_policy(), FramePolicy::Text);
+        r.set_frame_policy(FramePolicy::Keyframes);
+        assert_eq!(r.frame_policy(), FramePolicy::Keyframes);
         assert!(
             r.snapshot(window())
                 .frames
                 .iter()
                 .all(|f| f.at >= switched_back),
-            "switching back to Text drops the dense frames it held"
+            "switching back to Keyframes drops the dense frames it held"
         );
         assert!(
             eventually(|| {
@@ -2482,13 +2580,13 @@ mod tests {
                     .iter()
                     .any(|f| f.tier == FrameTier::Keyframe)
             }),
-            "Text samples stable keyframes again"
+            "Keyframes samples stable keyframes again"
         );
         r.stop();
     }
 
     #[test]
-    fn switching_to_text_clears_a_frames_issue_from_the_old_track() {
+    fn switching_to_keyframes_clears_a_frames_issue_from_the_old_track() {
         let driver = Arc::new(FakeDriver::default());
         driver.screenshot_fails.store(true, Ordering::Relaxed);
         let r = Recorder::with_config(driver.clone(), legacy());
@@ -2504,7 +2602,7 @@ mod tests {
 
         // The switch drops the note at once, before the new track's own captures can speak.
         driver.screenshot_fails.store(false, Ordering::Relaxed);
-        r.set_frame_policy(FramePolicy::Text);
+        r.set_frame_policy(FramePolicy::Keyframes);
         assert!(
             eventually(|| !r
                 .snapshot(window())

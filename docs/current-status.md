@@ -45,6 +45,15 @@ Updated 2026-11-13. This page is mutable current guidance, not a history log.
   `fixtures/<id>/scenario.json` manifests listed in the generated index instead of a cases table.
   `scripts/ci_usecases.py` validates every manifest and its named screenshots, so eval fixtures
   go through the same tree gate as runner cases. No scenario content, arm or output changed.
+- **No rolling screenshots by default (#412)**: `FramePolicy` now has three states. `NoFrames` is
+  the default and takes no rolling screenshot at all; `Keyframes` (renamed from `Text`) is opt-in
+  visual memory that keeps up to four stable keyframes; `Legacy` stays the ADR-0003 dense/sparse
+  rollback until #332 removes it. Under `NoFrames` the recording loop skips the whole screenshot
+  block, so events and the text ring keep recording and an ask still captures the current screen
+  once through `protocols::capture_context`. Tail frames stay empty under `NoFrames` and
+  `Keyframes`, and any policy switch still empties the frame track. The default background cost
+  is now the tick, focus and text-read cost; Windows evidence is recorded in
+  [the update entry](updates/2026-11-30-no-frames-default.md).
 - **One capture order, owned by the Probe (#305)**: `probe::api::capture_scene` runs the
   caller's `Recorder::snapshot`, then `protocols::capture_context`, then `attach_attention`,
   and returns the packet and the clip (`capture_scene_traced` reports each step for crash

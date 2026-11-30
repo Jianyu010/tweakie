@@ -66,13 +66,13 @@ pub struct RecorderConfig {
     /// default 5). The Probe's sampler reads the live value through
     /// [`crate::api::Recorder::text_span_settle_secs`], so a rule save applies without a restart.
     pub text_span_settle_secs: u64,
-    /// Which frame track the loop runs (spec §5.1). `Text` (the default since plan S5-4) keeps
-    /// only stable keyframes (spec §9); `Legacy` is ADR-0003's dense/sparse track, kept as the
-    /// one-line rollback.
+    /// Which frame track the loop runs (spec §5.1). `NoFrames` (the default since #412) takes no
+    /// rolling screenshots; `Keyframes` is opt-in visual memory that keeps only stable keyframes
+    /// (spec §9); `Legacy` is ADR-0003's dense/sparse track, kept as the one-line rollback.
     pub frame_policy: FramePolicy,
-    /// How often the `Text` policy samples a screen for a stable keyframe (spec §9 keyframe
+    /// How often the `Keyframes` policy samples a screen for a stable keyframe (spec §9 keyframe
     /// branch). A sample is kept only when the next one shows the same picture, so a screen is
-    /// a keyframe after it has been still for one interval. Unused under `Legacy`.
+    /// a keyframe after it has been still for one interval. Unused under `NoFrames`/`Legacy`.
     pub keyframe_interval: Duration,
 }
 
@@ -151,8 +151,8 @@ struct Buffer {
     /// Between `start` and `stop`. A callback the driver was already running when recording
     /// stopped checks it, so it cannot refill the buffer `stop` just cleared.
     recording: bool,
-    /// The live frame policy (spec §5.1). The loop reads it each tick; switching to `Text` also
-    /// empties the frame track, so the next clip carries no earlier screens.
+    /// The live frame policy (spec §5.1). The loop reads it each tick; any switch empties the
+    /// frame track, so the next clip carries no earlier screens.
     frame_policy: FramePolicy,
     /// When the frame policy last changed: a capture that began earlier is not buffered under
     /// the new policy, whichever way the switch went.
@@ -354,10 +354,11 @@ fn may_buffer(b: &Buffer, capture_started: SystemTime, policy_revision: u64) -> 
 }
 
 /// Stores a captured frame under the live policy: the dense track for `Legacy`, the stable
-/// keyframe ring for `Text`. `policy` is the one the frame was shaped by (`tier`, and whether a
-/// cursor crop was requested); a switch since then makes it the wrong kind for the live track,
-/// so it is dropped rather than mixed in. `grid` is the frame's coarse luma grid when the caller
-/// already decoded it (off the buffer lock). The caller has already checked [`may_buffer`].
+/// keyframe ring for `Keyframes`, nothing for `NoFrames`. `policy` is the one the frame was
+/// shaped by (`tier`, and whether a cursor crop was requested); a switch since then makes it the
+/// wrong kind for the live track, so it is dropped rather than mixed in. `grid` is the frame's
+/// coarse luma grid when the caller already decoded it (off the buffer lock). The caller has
+/// already checked [`may_buffer`].
 fn buffer_frame(
     b: &mut Buffer,
     frame: Frame,
@@ -368,21 +369,27 @@ fn buffer_frame(
     if b.frame_policy != policy {
         return;
     }
-    if b.frame_policy.records_frames() {
-        if !b.frames.push(frame) {
-            // The display's screen did not change: a tail may safely use its newest stored frame.
-            note_unchanged_screen(b, display);
+    match b.frame_policy {
+        FramePolicy::Legacy => {
+            if !b.frames.push(frame) {
+                // The display's screen did not change: a tail may safely use its newest stored
+                // frame.
+                note_unchanged_screen(b, display);
+            }
         }
-    } else {
-        // A keyframe is compared on the screen alone (spec §9 keyframe branch): no crop, and the
-        // tier says which track holds it.
-        let frame = Frame {
-            tier: FrameTier::Keyframe,
-            cursor_crop: None,
-            ..frame
-        };
-        // Only a screen that stayed still since the previous sample is kept.
-        b.frames.sample_keyframe(frame, grid);
+        FramePolicy::Keyframes => {
+            // A keyframe is compared on the screen alone (spec §9 keyframe branch): no crop, and
+            // the tier says which track holds it.
+            let frame = Frame {
+                tier: FrameTier::Keyframe,
+                cursor_crop: None,
+                ..frame
+            };
+            // Only a screen that stayed still since the previous sample is kept.
+            b.frames.sample_keyframe(frame, grid);
+        }
+        // An in-flight capture from before a switch to `NoFrames`: never store it.
+        FramePolicy::NoFrames => return,
     }
     b.note("frames", None);
 }
@@ -589,8 +596,9 @@ impl Recording {
 
     /// Applies the frame policy without a restart (spec §5.1, plan S5-3). A switch empties the
     /// frame track in the same step, so the next snapshot carries only what the new policy
-    /// captures: `Legacy` starts its dense track from that moment, `Text` starts sampling stable
-    /// keyframes. Neither brings back what the other dropped.
+    /// captures: `Legacy` starts its dense track from that moment, `Keyframes` starts sampling
+    /// stable keyframes, and `NoFrames` takes no rolling screenshots. None of them brings back
+    /// what the others dropped.
     pub(crate) fn set_frame_policy(&self, policy: FramePolicy) {
         let mut b = lock(&self.buffer);
         if b.frame_policy == policy {
@@ -981,7 +989,8 @@ impl Recording {
         // The loop captures this display at the main rate while the tail runs, even when the
         // pointer stayed on another display: a short tail would otherwise miss its only screen.
         // The guard removes only this tail's entry when it ends, so overlapping tails keep theirs.
-        // A `Text` tail carries no frames, so no display is held at the main rate for it.
+        // A `NoFrames`/`Keyframes` tail carries no frames, so no display is held at the main rate
+        // for it.
         let tail_capture = if lock(&self.buffer).frame_policy.records_frames() {
             returned
                 .as_ref()
@@ -1083,8 +1092,8 @@ impl Recording {
         // The tail is one window. Keep only frames of the returned window's display captured
         // after `left_at`; a pre-switch frame may show another window on a display that simply
         // was not re-sampled during a short tail. If the display is unknown, attach no screen
-        // rather than another monitor's image under this label. The `Text` policy keeps no
-        // frame track, so its tails are events and text only.
+        // rather than another monitor's image under this label. `NoFrames` and `Keyframes` keep
+        // no frame track, so their tails are events and text only.
         let frames: Vec<Frame> = if !b.frame_policy.records_frames() {
             Vec::new()
         } else {
@@ -1355,16 +1364,20 @@ fn run(
             }
         }
 
-        // `Legacy` captures at the frame interval; `Text` samples slowly for a stable keyframe
-        // (spec §9 keyframe branch). The event watch and the text ring keep running either way,
-        // and a capture already in flight when the policy switches is stopped by `may_buffer`.
+        // `Legacy` captures at the frame interval; `Keyframes` samples slowly for a stable
+        // keyframe (spec §9 keyframe branch); `NoFrames` skips every screenshot here. The event
+        // watch and the text ring keep running either way, and a capture already in flight when
+        // the policy switches is stopped by `may_buffer`.
         let frame_policy = lock(buffer).frame_policy;
         let frame_interval = if frame_policy.records_frames() {
             config.frame_interval
         } else {
             config.keyframe_interval
         };
-        if last_frame.is_none_or(|t| t.elapsed() >= frame_interval) {
+        // `NoFrames` reaches neither branch: the screenshot block is skipped entirely.
+        if frame_policy.captures_frames()
+            && last_frame.is_none_or(|t| t.elapsed() >= frame_interval)
+        {
             last_frame = Some(Instant::now());
             // The crop is around the cursor, so its center is read now; if that fails the frame
             // is still taken, without a crop. A keyframe is compared on the screen alone, so it
@@ -1725,11 +1738,12 @@ mod tests {
         assert_eq!(config.text_span_settle_secs, 5);
         assert_eq!(
             config.frame_policy,
-            FramePolicy::Text,
-            "S5-4 flips the default: the text ring carries history, keyframes keep the recent screens"
+            FramePolicy::NoFrames,
+            "#412 stops rolling screenshots by default: events and the text ring carry the history"
         );
-        // The rollback is one value: `frame_policy: FramePolicy::Legacy` in `RecorderConfig`.
-        assert_eq!(FramePolicy::default(), FramePolicy::Text);
+        // Visual memory is opt-in (`Keyframes`) and the old track is the rollback (`Legacy`).
+        assert_eq!(FramePolicy::default(), FramePolicy::NoFrames);
+        assert!(!FramePolicy::default().captures_frames());
     }
 
     #[test]
@@ -1783,7 +1797,7 @@ mod tests {
         };
         // The policy switched between shaping this frame and taking the lock: it carries the
         // old policy's tier and crop, so it is dropped rather than mixed into the new track.
-        b.frame_policy = FramePolicy::Text;
+        b.frame_policy = FramePolicy::Keyframes;
         buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Legacy, None);
         assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
 
@@ -1792,13 +1806,18 @@ mod tests {
             tier: FrameTier::Keyframe,
             ..dense.clone()
         };
-        buffer_frame(&mut b, keyframe, 1, FramePolicy::Text, None);
+        buffer_frame(&mut b, keyframe, 1, FramePolicy::Keyframes, None);
+        assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
+
+        // `NoFrames` keeps nothing, even from a frame shaped under it.
+        b.frame_policy = FramePolicy::NoFrames;
+        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::NoFrames, None);
         assert!(b.frames.since(SystemTime::UNIX_EPOCH).is_empty());
 
         // Under the matching policy the frame lands, and a keyframe keeps no cursor crop.
-        b.frame_policy = FramePolicy::Text;
-        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Text, None);
-        buffer_frame(&mut b, dense, 1, FramePolicy::Text, None);
+        b.frame_policy = FramePolicy::Keyframes;
+        buffer_frame(&mut b, dense.clone(), 1, FramePolicy::Keyframes, None);
+        buffer_frame(&mut b, dense, 1, FramePolicy::Keyframes, None);
         let shown = b.frames.since(SystemTime::UNIX_EPOCH);
         assert_eq!(shown.len(), 1, "two identical samples make one keyframe");
         assert_eq!(shown[0].tier, FrameTier::Keyframe);
