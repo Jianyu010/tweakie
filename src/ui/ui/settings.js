@@ -229,6 +229,22 @@ function renderLanguage(s) {
 /* ---- Model ---------------------------------------------------------------- */
 
 /**
+ * The hosts `inference`'s Rust client treats as loopback (`is_loopback`): `localhost`, any
+ * `.localhost` name, `::1`, or a real 127/8 IPv4 address. Matching by IP text, not prefix, so a
+ * remote name such as `127.relay.example` still gets the warning.
+ * @param {string} host
+ */
+function isLoopbackHost(host) {
+  const name = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (name === "localhost" || name.endsWith(".localhost")) return true;
+  if (name === "::1") return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name);
+  if (!v4) return false;
+  const octets = v4.slice(1).map(Number);
+  return octets.every((octet) => octet <= 255) && octets[0] === 127;
+}
+
+/**
  * A remote plain-HTTP endpoint is used as given, the same way the ask path uses it, but the key
  * and screen text then travel unencrypted. Loopback never leaves the machine, so it says nothing.
  */
@@ -236,9 +252,7 @@ function renderPlaintextWarning() {
   let remoteHttp = false;
   try {
     const url = new URL(baseUrl.value.trim());
-    const host = url.hostname.replace(/^\[|\]$/g, "");
-    const loopback = host === "localhost" || host === "::1" || /^127\./.test(host);
-    remoteHttp = url.protocol === "http:" && !loopback;
+    remoteHttp = url.protocol === "http:" && !isLoopbackHost(url.hostname);
   } catch {
     // Empty or not a URL yet: nothing to judge.
   }
