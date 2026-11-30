@@ -1378,6 +1378,9 @@ fn checked_rules(
     mark_rules_mtime(state);
     *lock(&state.rules) = set.clone();
     *lock(&state.rules_note) = None;
+    // This save wrote the gate's `enabled`, so the file now carries the auto-off (or the user's
+    // enable) and the remembered note is spent (#420 F7).
+    clear_proactive_auto_off(state);
     lock(&state.gate).set_rules(set.proactive.clone());
     apply_recorder_rules(state, &set.proactive);
     // The "never captured" list lives in this file too: an edit that changes it must reach the
@@ -1478,6 +1481,9 @@ fn persist_switch(app: &AppHandle, state: &App, enabled: bool) -> Result<(), Rul
     mark_rules_mtime(state);
     *lock(&state.rules) = set;
     *lock(&state.rules_note) = None;
+    // The file now records the switch the user chose; a remembered auto-off is spent and must
+    // not force a later explicit enable back off (#420 F7).
+    clear_proactive_auto_off(state);
     let _ = app.emit("rules-changed", ());
     Ok(())
 }
@@ -1542,10 +1548,11 @@ pub(crate) fn set_proactive_switch(
 }
 
 /// Turns the proactive switch off because recording is going off (#420). Runtime state changes
-/// before the file, so a look cannot start while the recorder unwinds; the save is best-effort
-/// and never blocks turning recording off. A hand edit waiting for Reload is not overwritten
-/// here: the switch is off for this run, and a setting remembers that the file still says on, so
-/// the next launch or reload forces it off even if recording was turned back on meanwhile (F5).
+/// first, so a look cannot start while the recorder unwinds. This automatic path never writes
+/// `rules.toml`: a hand-written file keeps its comments, a pending hand edit is not overwritten,
+/// and a rejected file keeps its banner. Instead a settings note remembers that the switch was
+/// turned off, so the next launch or reload forces it off even if recording was turned back on
+/// meanwhile (F5); any explicit switch save clears the note (F7/F8).
 pub(crate) fn turn_off_proactive(app: &AppHandle, state: &App) {
     let _save = lock(&state.rules_save);
     let mut set = lock(&state.rules).clone();
@@ -1554,38 +1561,28 @@ pub(crate) fn turn_off_proactive(app: &AppHandle, state: &App) {
         return;
     }
     set.proactive.enabled = false;
-    *lock(&state.rules) = set.clone();
+    *lock(&state.rules) = set;
     lock(&state.gate).set_enabled(false);
-    let wrote = if rules_changed_on_disk(state) {
-        eprintln!(
-            "tweakie: rules.toml changed on disk; the proactive switch is off for this run and follows the file on reload"
-        );
-        false
-    } else if let Err(error) = crate::settings::save_rules(&state.rules_path, &set) {
-        eprintln!("tweakie: could not save the proactive switch: {error}");
-        false
-    } else {
-        mark_rules_mtime(state);
-        *lock(&state.rules_note) = None;
-        true
-    };
-    // Only a file that now says off makes the intent durable. Otherwise remember it, so a later
-    // launch or reload cannot adopt the stale `enabled = true` after recording is back on.
-    let remembered = lock(&state.settings).proactive_auto_off;
-    if wrote {
-        if remembered {
-            lock(&state.settings).proactive_auto_off = false;
-            if let Err(error) = state.save_settings() {
-                eprintln!("tweakie: could not clear the proactive auto-off note: {error}");
-            }
-        }
-    } else if !remembered {
+    if !lock(&state.settings).proactive_auto_off {
         lock(&state.settings).proactive_auto_off = true;
         if let Err(error) = state.save_settings() {
             eprintln!("tweakie: could not remember the proactive auto-off: {error}");
         }
     }
     let _ = app.emit("rules-changed", ());
+}
+
+/// Drops a remembered auto-off once the saved file can be trusted to say off (or the user
+/// explicitly changed the switch). A stale note would otherwise force the switch off at the
+/// next launch and undo an explicit enable (#420 F7).
+fn clear_proactive_auto_off(state: &App) {
+    if !lock(&state.settings).proactive_auto_off {
+        return;
+    }
+    lock(&state.settings).proactive_auto_off = false;
+    if let Err(error) = state.save_settings() {
+        eprintln!("tweakie: could not clear the proactive auto-off note: {error}");
+    }
 }
 
 #[tauri::command]
@@ -1684,17 +1681,16 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     let auto_off = lock(&state.settings).proactive_auto_off;
     if crate::normalize_proactive_rules(&mut loaded, state.recording_wanted(), auto_off) {
         match crate::settings::save_rules(&state.rules_path, &loaded) {
-            Ok(()) if auto_off => {
-                lock(&state.settings).proactive_auto_off = false;
-                if let Err(error) = state.save_settings() {
-                    eprintln!("tweakie: could not clear the proactive auto-off note: {error}");
-                }
-            }
-            Ok(()) => {}
+            // The file now says off, so the remembered intent has been served.
+            Ok(()) => clear_proactive_auto_off(&state),
             Err(error) => {
                 eprintln!("tweakie: could not save the normalized proactive switch: {error}");
             }
         }
+    } else if auto_off {
+        // The reloaded file already says off; the note is spent rather than left to override a
+        // later explicit enable.
+        clear_proactive_auto_off(&state);
     }
     *lock(&state.rules) = loaded.clone();
     *lock(&state.rules_note) = note;

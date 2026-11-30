@@ -3368,23 +3368,26 @@ fn main() {
             let recording = settings.record_activity
                 && !matches!(driver.capture_pause(), Err(DriverError::Unsupported { .. }));
             let auto_off = settings.proactive_auto_off;
+            let mut clear_auto_off = false;
             if normalize_proactive_rules(&mut rules, recording, auto_off) {
                 match crate::settings::save_rules(&rules_path, &rules) {
                     // The file now says off, so the remembered intent has been served.
-                    Ok(()) if auto_off => {
-                        settings.proactive_auto_off = false;
-                        if let Err(error) = settings.save(&settings_path) {
-                            eprintln!(
-                                "tweakie: could not clear the proactive auto-off note: {error}"
-                            );
-                        }
-                    }
-                    Ok(()) => {}
+                    Ok(()) => clear_auto_off = auto_off,
                     Err(error) => {
                         eprintln!(
                             "tweakie: could not save the normalized proactive switch: {error}"
                         );
                     }
+                }
+            } else {
+                // The saved file already says off; the note must not linger and override an
+                // explicit enable made after this launch (#420 F7).
+                clear_auto_off = auto_off;
+            }
+            if clear_auto_off {
+                settings.proactive_auto_off = false;
+                if let Err(error) = settings.save(&settings_path) {
+                    eprintln!("tweakie: could not clear the proactive auto-off note: {error}");
                 }
             }
             // What Settings compares against to notice a hand edit between launches.
