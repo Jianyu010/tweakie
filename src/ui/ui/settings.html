@@ -686,13 +686,17 @@
         </section>
 
         <section class="card warn" id="p-record-reminder" hidden>
-          <label class="row">
+          <label class="row" id="p-record-row">
             <span class="row-text">
               <span class="row-title" data-i18n="settings.proactive.record-reminder.title">Turn on recent activity</span>
               <span class="row-desc" data-i18n="settings.proactive.record-reminder.note">Proactive looks read the recent-activity memory. Without it a look has nothing to read, so the switch above stays off.</span>
             </span>
             <input id="p-record-activity" class="switch" type="checkbox">
           </label>
+          <div class="card-note" id="p-record-unsupported" hidden data-i18n="settings.proactive.record-reminder.unsupported">
+            This platform cannot record recent activity, so proactive looks cannot run here. The
+            switch above stays off.
+          </div>
           <div id="p-record-status" class="status" role="status"></div>
         </section>
 
@@ -713,6 +717,10 @@
             <span class="spacer"></span>
             <button id="p-consent-no" class="btn ghost" type="button" data-i18n="settings.proactive.p-consent-no.not-now">Not now</button>
             <button id="p-consent-yes" class="btn primary" type="button" data-i18n="settings.proactive.p-consent-yes.allow-and-turn-on">Allow and turn on</button>
+          </div>
+          <div class="card-note" id="p-consent-needs-record" hidden data-i18n="settings.proactive.p-consent.needs-record">
+            Turn on recent activity first: a look has nothing to read without it, so “Allow and
+            turn on” stays disabled.
           </div>
         </section>
 

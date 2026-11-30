@@ -1573,14 +1573,15 @@ pub fn grant_proactive_consent(
     app: AppHandle,
     state: State<'_, App>,
 ) -> Result<ProactiveState, RuleSaveError> {
-    // A yes without recording would turn on a look with nothing to read (#420); the prompt is
-    // reached from Settings, where the switch is disabled until recording is on.
-    if let Some(refusal) = proactive_refusal(&state) {
-        return Err(refusal);
-    }
     // Persist before answering: if the file cannot be written the gate keeps its previous
     // state and the command reports the failure instead of the two disagreeing (F9).
     let _save = lock(&state.rules_save);
+    // Checked under the save lock, like `set_proactive_switch`: `set_recording(false)` saves the
+    // settings and then turns the switch off under this lock, so a refusal read before the lock
+    // could race that save and leave `enabled = true` with recording already off (#420 F1).
+    if let Some(refusal) = proactive_refusal(&state) {
+        return Err(refusal);
+    }
     persist_switch(&app, &state, true)?;
     lock(&state.gate).grant_consent();
     drop(_save);

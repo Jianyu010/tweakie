@@ -719,9 +719,17 @@ let looksReason = "";
  * the card right below it says why and offers the way to fix it.
  */
 function renderRecordReminder() {
-  const pEnabled = /** @type {HTMLInputElement} */ ($("p-enabled"));
-  pEnabled.disabled = !recordSupported || !recordActivity.checked;
-  $("p-record-reminder").hidden = !recordSupported || recordActivity.checked;
+  const recordOn = recordSupported && recordActivity.checked;
+  /** @type {HTMLInputElement} */ ($("p-enabled")).disabled = !recordOn;
+  $("p-record-reminder").hidden = recordOn;
+  // A platform that cannot record has no switch to offer; say why the switch above is dead
+  // instead of hiding the only card that mentions recording (#420 F4).
+  $("p-record-row").hidden = !recordSupported;
+  $("p-record-unsupported").hidden = recordSupported;
+  // The consent prompt's affirmative action also needs recording; the backend refuses it
+  // otherwise, so do not offer it as usable (#420 F3).
+  /** @type {HTMLButtonElement} */ ($("p-consent-yes")).disabled = !recordOn;
+  $("p-consent-needs-record").hidden = recordOn;
 }
 
 /**

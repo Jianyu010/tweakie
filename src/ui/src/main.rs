@@ -3243,7 +3243,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 if !state.recording_wanted() || lock(&state.gate).consent() != Consent::Granted {
                     // Recording is the precondition, and the first-run question is answered in
                     // Settings; the item is disabled in the first case, so this only covers a
-                    // stale menu state. Either way, send the user where the answer lives.
+                    // stale menu state. Either way, send the user where the answer lives, and
+                    // undo the check the click just toggled: only an actual switch change may
+                    // leave the tray saying on (#420 F2).
+                    state.sync_tray(app, state.recording_wanted());
                     open_settings_at(app, "proactive");
                     return;
                 }
