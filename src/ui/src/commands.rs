@@ -680,17 +680,62 @@ pub struct PermissionRow {
     granted: Option<bool>,
 }
 
-/// Whether this agent can answer a look at all, and why not when it cannot:
-/// the loop is composed (#403) and the connected provider exposes a one-shot agent. A Claude Code
-/// subscription runs through the CLI and has no structured endpoint, so Settings says why rather
-/// than only "saved, not running". This is not "a look will happen now": the switch, consent,
-/// recording and the frontmost app gate each look, and the page reports those separately (the
-/// consent prompt and the record reminder exist for exactly that) rather than mislabelling them
-/// as a missing loop. Both answers are read under one lock so they always describe the same
-/// provider build.
+/// Whether a look could run at all, and why not when it cannot. Recording is the first
+/// precondition (#420): proactive looks read the recent-activity memory, so with recording off
+/// there is nothing to read and the page must not say the loop is ready. Only then does the
+/// connected provider matter — the loop is composed (#403) and exposes a one-shot agent. A Claude
+/// Code subscription runs through the CLI and has no structured endpoint, so Settings says why
+/// rather than only "saved, not running". The switch, consent and the frontmost app gate each
+/// look and the page reports them separately; this answer is about whether a look is *possible*.
 fn looks_status(state: &App) -> (bool, Option<String>) {
+    if let Err(reason) = looks_ready(state.recording_wanted(), state.can_record()) {
+        return (false, Some(reason));
+    }
     let judge = lock(&state.judge);
     (judge.is_ready(), judge.reason().map(str::to_owned))
+}
+
+/// The recording precondition for a look: `Ok` when the recorder is on, else the reason shown in
+/// place of the judge's answer (#420).
+fn looks_ready(recording: bool, can_record: bool) -> Result<(), String> {
+    if recording {
+        return Ok(());
+    }
+    Err(if can_record {
+        tr(
+            "settings.proactive.reason-recording-off",
+            "Recent Activity is off, so a look would have nothing to read.",
+        )
+    } else {
+        tr(
+            "settings.proactive.reason-recording-unavailable",
+            "This platform cannot record recent activity, so a look would have nothing to read.",
+        )
+    })
+}
+
+/// Why the proactive switch cannot be turned on, or `None` when it may (#420). Recording is the
+/// precondition for every look, so the switch and the first-run yes both go through this.
+fn proactive_refusal(state: &App) -> Option<RuleSaveError> {
+    proactive_switch_refusal(state.recording_wanted(), state.can_record()).map(RuleSaveError::plain)
+}
+
+/// The same refusal without an `App`, so the two outcomes can be tested directly.
+fn proactive_switch_refusal(recording: bool, can_record: bool) -> Option<String> {
+    if recording {
+        return None;
+    }
+    Some(if can_record {
+        tr(
+            "error.proactive-needs-recording",
+            "Turn on Recent Activity first: proactive looks have nothing to read without it.",
+        )
+    } else {
+        tr(
+            "error.proactive-recording-unavailable",
+            "Proactive looks need Recent Activity, which this platform cannot record yet.",
+        )
+    })
 }
 
 #[derive(Serialize)]
@@ -1449,15 +1494,29 @@ pub fn save_proactive_patch(
 
 /// The proactive switch. Enabling before the first-run prompt is answered is refused: the
 /// page shows the prompt first and calls `grant_proactive_consent` with the user's answer.
+/// Enabling without recording is refused too (#420): a look would have nothing to read.
 #[tauri::command]
 pub fn set_proactive_enabled(
     app: AppHandle,
     state: State<'_, App>,
     enabled: bool,
 ) -> Result<ProactiveState, RuleSaveError> {
-    // The file is written first and the gate changes only after it succeeds: a failed write
-    // must not leave the running gate switched while the page reports the toggle failed (F9).
+    set_proactive_switch(&app, &state, enabled)?;
+    Ok(proactive_state(&state))
+}
+
+/// The one path that changes the switch, shared by Settings and the tray (#420). The file is
+/// written first and the gate changes only after it succeeds: a failed write must not leave the
+/// running gate switched while the page reports the toggle failed (F9).
+pub(crate) fn set_proactive_switch(
+    app: &AppHandle,
+    state: &App,
+    enabled: bool,
+) -> Result<(), RuleSaveError> {
     let _save = lock(&state.rules_save);
+    if enabled && let Some(refusal) = proactive_refusal(state) {
+        return Err(refusal);
+    }
     match lock(&state.gate).consent() {
         Consent::Granted => {}
         _ if !enabled => {}
@@ -1474,10 +1533,39 @@ pub fn set_proactive_enabled(
             )));
         }
     }
-    persist_switch(&app, &state, enabled)?;
+    persist_switch(app, state, enabled)?;
     lock(&state.gate).set_enabled(enabled);
     drop(_save);
-    Ok(proactive_state(&state))
+    // Keep the tray check in step; `persist_switch` already told the Settings page.
+    state.sync_tray(app, state.recording_wanted());
+    Ok(())
+}
+
+/// Turns the proactive switch off because recording is going off (#420). Runtime state changes
+/// before the file, so a look cannot start while the recorder unwinds; the save is best-effort
+/// and never blocks turning recording off. A hand edit waiting for Reload is not overwritten
+/// here: the switch is off for this run, and the next launch normalizes the file.
+pub(crate) fn turn_off_proactive(app: &AppHandle, state: &App) {
+    let _save = lock(&state.rules_save);
+    let mut set = lock(&state.rules).clone();
+    let active = lock(&state.gate).rules().enabled;
+    if !active && !set.proactive.enabled {
+        return;
+    }
+    set.proactive.enabled = false;
+    *lock(&state.rules) = set.clone();
+    lock(&state.gate).set_enabled(false);
+    if rules_changed_on_disk(state) {
+        eprintln!(
+            "tweakie: rules.toml changed on disk; the proactive switch is off for this run and follows the file on reload"
+        );
+    } else if let Err(error) = crate::settings::save_rules(&state.rules_path, &set) {
+        eprintln!("tweakie: could not save the proactive switch: {error}");
+    } else {
+        mark_rules_mtime(state);
+        *lock(&state.rules_note) = None;
+    }
+    let _ = app.emit("rules-changed", ());
 }
 
 #[tauri::command]
@@ -1485,12 +1573,18 @@ pub fn grant_proactive_consent(
     app: AppHandle,
     state: State<'_, App>,
 ) -> Result<ProactiveState, RuleSaveError> {
+    // A yes without recording would turn on a look with nothing to read (#420); the prompt is
+    // reached from Settings, where the switch is disabled until recording is on.
+    if let Some(refusal) = proactive_refusal(&state) {
+        return Err(refusal);
+    }
     // Persist before answering: if the file cannot be written the gate keeps its previous
     // state and the command reports the failure instead of the two disagreeing (F9).
     let _save = lock(&state.rules_save);
     persist_switch(&app, &state, true)?;
     lock(&state.gate).grant_consent();
     drop(_save);
+    state.sync_tray(&app, state.recording_wanted());
     Ok(proactive_state(&state))
 }
 
@@ -1503,6 +1597,7 @@ pub fn decline_proactive_consent(
     persist_switch(&app, &state, false)?;
     lock(&state.gate).decline_consent();
     drop(_save);
+    state.sync_tray(&app, state.recording_wanted());
     Ok(proactive_state(&state))
 }
 
@@ -1515,6 +1610,7 @@ pub fn ask_proactive_consent_again(
     persist_switch(&app, &state, false)?;
     lock(&state.gate).ask_again();
     drop(_save);
+    state.sync_tray(&app, state.recording_wanted());
     Ok(proactive_state(&state))
 }
 
@@ -1525,7 +1621,7 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
     // A reload is another read-edit-write: a save landing between its read and swap would be
     // overwritten in memory while the file holds the newer set (F5).
     let _save = lock(&state.rules_save);
-    let (loaded, note) = match state.rules_path.parent() {
+    let (mut loaded, note) = match state.rules_path.parent() {
         Some(dir) => crate::settings::load_rules(dir),
         None => (
             rules::RuleSet::default(),
@@ -1559,6 +1655,14 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
             ));
         }
     }
+    // #420: recording is the precondition for every look, so a hand-edited `enabled = true`
+    // cannot outrun it. Normalize and write the switch back, so re-enabling recording later does
+    // not resurrect a look the user did not explicitly re-enable.
+    if crate::normalize_proactive_rules(&mut loaded, state.recording_wanted())
+        && let Err(error) = crate::settings::save_rules(&state.rules_path, &loaded)
+    {
+        eprintln!("tweakie: could not save the normalized proactive switch: {error}");
+    }
     *lock(&state.rules) = loaded.clone();
     *lock(&state.rules_note) = note;
     // A reload adopts the file as it is now; only a later hand edit is a change again.
@@ -1590,6 +1694,8 @@ pub fn reload_rules(app: AppHandle, state: State<'_, App>) -> SettingsState {
             .set_retain_days(loaded.usage.retain_days);
     }
     let _ = app.emit("rules-changed", ());
+    // A hand edit can change the switch too (#420); keep the tray check in step.
+    state.sync_tray(&app, state.recording_wanted());
     // Release the save lock before `settings_state` consumes the `State` wrapper.
     drop(_save);
     settings_state(state)
@@ -2703,6 +2809,24 @@ mod tests {
             "a text-only provider never receives the tail frame"
         );
         assert_eq!(usage_facts(&bundle, true).0, 1);
+    }
+
+    #[test]
+    fn a_look_is_not_ready_until_recording_is_on() {
+        assert!(looks_ready(true, true).is_ok());
+        let off = looks_ready(false, true).unwrap_err();
+        assert!(off.contains("Recent Activity"), "{off}");
+        let unavailable = looks_ready(false, false).unwrap_err();
+        assert!(unavailable.contains("platform"), "{unavailable}");
+    }
+
+    #[test]
+    fn the_proactive_switch_refuses_without_recording() {
+        assert!(proactive_switch_refusal(true, true).is_none());
+        let off = proactive_switch_refusal(false, true).unwrap();
+        assert!(off.contains("Recent Activity"), "{off}");
+        let unavailable = proactive_switch_refusal(false, false).unwrap();
+        assert!(unavailable.contains("platform"), "{unavailable}");
     }
 
     #[test]

@@ -180,6 +180,9 @@ pub struct App {
     pub hotkey_note: Mutex<Option<String>>,
     ask_item: OnceLock<MenuItem<Wry>>,
     record_item: OnceLock<CheckMenuItem<Wry>>,
+    /// The tray's proactive switch (#420). Enabled only while recording is on, and its check
+    /// follows the gate.
+    proactive_item: OnceLock<CheckMenuItem<Wry>>,
     pub companion: Mutex<CompanionCoordinator>,
     /// The side the open cat-anchored chatbox is on; `None` while it is closed.
     pub chatbox_side: Mutex<Option<ChatboxSide>>,
@@ -477,6 +480,12 @@ impl App {
             self.apply_recording(app);
             return Err(e);
         }
+        // #420: proactive looks read the recent-activity memory, so with recording going off
+        // the switch cannot stay on. Turn it off here, before the recorder stops, rather than
+        // leaving a switch that claims to run with nothing to read.
+        if !on {
+            crate::commands::turn_off_proactive(app, self);
+        }
         self.apply_recording(app);
         Ok(())
     }
@@ -546,16 +555,29 @@ impl App {
     }
 
     /// The setting, unless this platform cannot record (a setting saved on another build).
-    fn recording_wanted(&self) -> bool {
+    pub(crate) fn recording_wanted(&self) -> bool {
         lock(&self.settings).record_activity && self.can_record()
     }
 
     /// The tray's checked item and, on macOS, the dot next to the icon while it records. An open
-    /// Settings page is told too, so its switch follows a toggle made from the tray.
-    fn sync_tray(&self, app: &AppHandle, on: bool) {
+    /// Settings page is told too, so its switch follows a toggle made from the tray. The
+    /// proactive item follows the same recording precondition (#420).
+    pub(crate) fn sync_tray(&self, app: &AppHandle, on: bool) {
         let _ = app.emit("recording-changed", on);
         if let Some(item) = self.record_item.get() {
             let _ = item.set_checked(on);
+        }
+        if let Some(item) = self.proactive_item.get() {
+            let _ = item.set_checked(lock(&self.gate).rules().enabled);
+            let _ = item.set_enabled(on);
+            let _ = item.set_text(if on {
+                tr("tray.proactive", "Proactive looks")
+            } else {
+                tr(
+                    "tray.proactive-needs-record",
+                    "Proactive looks (needs Recent Activity)",
+                )
+            });
         }
         if let Some(tray) = app.tray_by_id(TRAY) {
             let tooltip = if on && cfg!(target_os = "macos") {
@@ -615,6 +637,19 @@ impl App {
             let _ = item.set_text(title);
         }
         note
+    }
+}
+
+/// #420: proactive looks read the recent-activity memory, so a table that says `enabled = true`
+/// while recording is off describes a look that could never run. Normalize it to off and report
+/// whether it changed, so startup and a hand-edit reload write the switch back; without that, a
+/// later recording toggle could resurrect a look the user never explicitly re-enabled.
+pub(crate) fn normalize_proactive_rules(set: &mut rules::RuleSet, recording: bool) -> bool {
+    if set.proactive.enabled && !recording {
+        set.proactive.enabled = false;
+        true
+    } else {
+        false
     }
 }
 
@@ -3125,6 +3160,23 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         state.recording_wanted(),
         None::<&str>,
     )?;
+    // #420: proactive looks need the recent-activity memory. Without recording the item is shown
+    // disabled with the reason in its title, instead of silently doing nothing when clicked.
+    let proactive_item = CheckMenuItem::with_id(
+        app,
+        "proactive",
+        if state.recording_wanted() {
+            tr("tray.proactive", "Proactive looks")
+        } else {
+            tr(
+                "tray.proactive-needs-record",
+                "Proactive looks (needs Recent Activity)",
+            )
+        },
+        state.recording_wanted(),
+        lock(&state.gate).rules().enabled,
+        None::<&str>,
+    )?;
     let settings_item = MenuItem::with_id(
         app,
         "settings",
@@ -3144,6 +3196,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     // Only where the driver can pause recording: elsewhere it would record nothing.
     if state.can_record() {
         items.push(&record_item);
+        items.push(&proactive_item);
     }
     items.extend([
         &settings_item as &dyn tauri::menu::IsMenuItem<Wry>,
@@ -3153,6 +3206,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &items)?;
     let _ = state.ask_item.set(ask_item);
     let _ = state.record_item.set(record_item);
+    let _ = state.proactive_item.set(proactive_item);
 
     TrayIconBuilder::with_id(TRAY)
         .icon(tauri::image::Image::from_bytes(include_bytes!(
@@ -3182,6 +3236,21 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
                 if let Err(e) = state.set_recording(app, on) {
                     eprintln!("tweakie: {e}");
+                }
+            }
+            "proactive" => {
+                let state = app.state::<App>();
+                if !state.recording_wanted() || lock(&state.gate).consent() != Consent::Granted {
+                    // Recording is the precondition, and the first-run question is answered in
+                    // Settings; the item is disabled in the first case, so this only covers a
+                    // stale menu state. Either way, send the user where the answer lives.
+                    open_settings_at(app, "proactive");
+                    return;
+                }
+                let on = !lock(&state.gate).rules().enabled;
+                if let Err(e) = commands::set_proactive_switch(app, &state, on) {
+                    eprintln!("tweakie: {e}");
+                    state.sync_tray(app, state.recording_wanted());
                 }
             }
             "settings" => {
@@ -3260,7 +3329,7 @@ fn main() {
             // (rules notes included), and it never changes again under this process.
             let mut settings = Settings::load(&settings_path);
             crate::i18n::init(settings.language);
-            let (rules, rules_note) = crate::settings::load_rules(&config_dir);
+            let (mut rules, rules_note) = crate::settings::load_rules(&config_dir);
             // A pre-#417 rules file's never-captured list used to win over an allow switch. The
             // migration strips it from the file, so turn those switches off before any capture
             // starts and say so on Access — not as a rejected rules file.
@@ -3279,6 +3348,16 @@ fn main() {
                     &[("apps", &turned_off.join(", "))],
                 ))
             };
+            // #420: a saved `enabled = true` with Recent Activity off describes a look that could
+            // never run. Treat it as off and write the switch back, so the page cannot claim a
+            // look is on and re-enabling recording later cannot resurrect it.
+            let recording = settings.record_activity
+                && !matches!(driver.capture_pause(), Err(DriverError::Unsupported { .. }));
+            if normalize_proactive_rules(&mut rules, recording)
+                && let Err(error) = crate::settings::save_rules(&rules_path, &rules)
+            {
+                eprintln!("tweakie: could not save the normalized proactive switch: {error}");
+            }
             // What Settings compares against to notice a hand edit between launches.
             let rules_mtime = std::fs::metadata(&rules_path)
                 .and_then(|meta| meta.modified())
@@ -3365,6 +3444,7 @@ fn main() {
                 hotkey_note: Mutex::new(None),
                 ask_item: OnceLock::new(),
                 record_item: OnceLock::new(),
+                proactive_item: OnceLock::new(),
                 companion: Mutex::new(companion),
                 chatbox_side: Mutex::new(None),
                 chatbox_size: Mutex::new((PANEL_WIDTH, PANEL_COMPACT_HEIGHT)),
@@ -3792,6 +3872,24 @@ mod tests {
             (first.0 - rebuilt.start.0).abs() > 0.0 && (first.0 - rebuilt.start.0).abs() < 60.0,
             "the first frame should continue from the drawn point, got {first:?}"
         );
+    }
+
+    #[test]
+    fn a_proactive_switch_without_recording_is_normalized_off() {
+        let mut set = rules::RuleSet::default();
+        set.proactive.enabled = true;
+        assert!(normalize_proactive_rules(&mut set, false));
+        assert!(!set.proactive.enabled);
+        assert!(
+            !normalize_proactive_rules(&mut set, false),
+            "an already-off switch is not a change"
+        );
+        set.proactive.enabled = true;
+        assert!(
+            !normalize_proactive_rules(&mut set, true),
+            "recording keeps an explicit switch"
+        );
+        assert!(set.proactive.enabled);
     }
 
     #[cfg(target_os = "macos")]

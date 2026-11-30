@@ -239,6 +239,8 @@
     .form-state { font-size: 11.5px; line-height: 1.4; color: var(--warn); }
     .form-state:empty { display: none; }
     .card.is-dirty { border-color: var(--warn-line); box-shadow: inset 3px 0 0 var(--warn-line); }
+    .card.warn { border-color: var(--warn-line); box-shadow: inset 3px 0 0 var(--warn-line); }
+    .card-note.warn { color: var(--warn); }
     .field-meta { font-size: 11.5px; line-height: 1.4; color: var(--muted); }
     .readout { font-variant-numeric: tabular-nums; }
 
@@ -524,6 +526,9 @@
             <span data-i18n="settings.activity.recent-activity.nothing-saved">Nothing is saved to disk or history. The tray shows ● while it records.</span><span id="record-mac" data-i18n="settings.activity.record-mac.macos-also-asks-whether-tweakie"> macOS also asks whether Tweakie may access your screen directly: click “Allow”, and again whenever it asks.</span>
           </div>
           <div id="record-status" class="status" role="status"></div>
+          <div id="record-proactive-note" class="card-note warn" hidden data-i18n="settings.activity.recent-activity.turning-this-off-turns-proactive">
+            Turning this off also turns off Proactive looks.
+          </div>
           <div id="record-prompt" class="row status warn" hidden data-i18n="settings.activity.record-prompt.because-tweakie-keeps-watching-macos">
             Because Tweakie keeps watching, macOS repeats this question from time to time. Click “Allow” each time to keep recent activity working.
           </div>
@@ -680,18 +685,18 @@
           </div>
         </section>
 
-        <div id="p-not-running" class="callout warn" role="status" hidden data-i18n="settings.proactive.not-running">On, but not running: {reason}</div>
-
-        <section class="card" id="p-record-reminder" hidden>
+        <section class="card warn" id="p-record-reminder" hidden>
           <label class="row">
             <span class="row-text">
               <span class="row-title" data-i18n="settings.proactive.record-reminder.title">Turn on recent activity</span>
-              <span class="row-desc" data-i18n="settings.proactive.record-reminder.note">Proactive looks read the recent-activity memory. It is off, so a look would have nothing to read.</span>
+              <span class="row-desc" data-i18n="settings.proactive.record-reminder.note">Proactive looks read the recent-activity memory. Without it a look has nothing to read, so the switch above stays off.</span>
             </span>
             <input id="p-record-activity" class="switch" type="checkbox">
           </label>
           <div id="p-record-status" class="status" role="status"></div>
         </section>
+
+        <div id="p-not-running" class="callout warn" role="status" hidden data-i18n="settings.proactive.not-running">On, but not running: {reason}</div>
 
         <section class="card" id="p-consent" hidden>
           <div class="card-head"><h2 data-i18n="settings.proactive.p-consent.before-the-first-look">Before the first look</h2></div>
