@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use contracts::{Issue, IssueKind};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
@@ -60,37 +61,62 @@ impl AgentChoice {
         }
     }
 
-    /// A ready provider for this choice, or `None` if it isn't configured. `stored_api_key` is
+    /// A ready provider for this choice, or the reason it is not configured. `stored_api_key` is
     /// what secret storage holds under [`Self::secret_account`]; `config` is the shared model
-    /// settings (base URL, model id, image support).
+    /// settings (base URL, model id, image support). The reason names what to fix, so a page
+    /// that only knows "no provider" can say more than "choose one".
     pub fn make_provider(
         self,
         stored_api_key: Option<String>,
         config: &ModelConfig,
         system_proxy: ProxySettings,
-    ) -> Option<Arc<dyn AgentProvider>> {
+    ) -> Result<Arc<dyn AgentProvider>, Issue> {
+        let missing_cli = || {
+            Issue::new(
+                IssueKind::Unsupported,
+                "the Claude Code CLI was not found. Install it, or choose another agent in Settings.",
+            )
+        };
         match self {
-            Self::ClaudeCode => ClaudeCodeProvider::locate().map(|exe| {
-                Arc::new(ClaudeCodeProvider {
-                    executable: exe,
+            Self::ClaudeCode => {
+                let executable = ClaudeCodeProvider::locate().ok_or_else(missing_cli)?;
+                Ok(Arc::new(ClaudeCodeProvider {
+                    executable,
                     system_proxy,
                     endpoint: None,
-                }) as Arc<dyn AgentProvider>
-            }),
+                }))
+            }
             Self::ClaudeCodeApiKey => {
-                let endpoint = Self::claude_code_endpoint(stored_api_key, config)?;
-                ClaudeCodeProvider::locate().map(|exe| {
-                    Arc::new(ClaudeCodeProvider {
-                        executable: exe,
-                        system_proxy,
-                        endpoint: Some(endpoint),
-                    }) as Arc<dyn AgentProvider>
-                })
+                let endpoint = Self::claude_code_endpoint(stored_api_key, config).ok_or_else(|| {
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "this agent needs a saved Claude Code API key. Save one on the Model page.",
+                    )
+                })?;
+                let executable = ClaudeCodeProvider::locate().ok_or_else(missing_cli)?;
+                Ok(Arc::new(ClaudeCodeProvider {
+                    executable,
+                    system_proxy,
+                    endpoint: Some(endpoint),
+                }))
             }
             Self::AnthropicApi => AnthropicProvider::from_config(stored_api_key, config)
-                .map(|p| Arc::new(p) as Arc<dyn AgentProvider>),
+                .map(|p| Arc::new(p) as Arc<dyn AgentProvider>)
+                .ok_or_else(|| {
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "this agent needs an API key. Save one on the Model page, or set \
+                         ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN before launching.",
+                    )
+                }),
             Self::OpenAiCompatible => OpenAiProvider::from_config(stored_api_key, config)
-                .map(|p| Arc::new(p) as Arc<dyn AgentProvider>),
+                .map(|p| Arc::new(p) as Arc<dyn AgentProvider>)
+                .ok_or_else(|| {
+                    Issue::new(
+                        IssueKind::Unsupported,
+                        "this agent needs a model id. Set one on the Model page.",
+                    )
+                }),
         }
     }
 
@@ -214,10 +240,27 @@ mod tests {
             model: None,
             ..ModelConfig::default()
         };
-        assert!(
-            AgentChoice::OpenAiCompatible
-                .make_provider(Some("k".into()), &config, ProxySettings::default())
-                .is_none()
-        );
+        let Err(issue) = AgentChoice::OpenAiCompatible.make_provider(
+            Some("k".into()),
+            &config,
+            ProxySettings::default(),
+        ) else {
+            panic!("a model is required");
+        };
+        assert!(issue.message.contains("model id"), "{}", issue.message);
+    }
+
+    /// The Proactive page reads this reason when no provider could be built, so it must name the
+    /// field to fix rather than only "choose an agent".
+    #[test]
+    fn a_missing_key_is_reported_as_a_reason() {
+        let Err(issue) = AgentChoice::ClaudeCodeApiKey.make_provider(
+            None,
+            &ModelConfig::default(),
+            ProxySettings::default(),
+        ) else {
+            panic!("a saved key is required");
+        };
+        assert!(issue.message.contains("API key"), "{}", issue.message);
     }
 }

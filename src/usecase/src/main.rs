@@ -197,7 +197,13 @@ pub(crate) fn provider(
         }
         ProxySettings::default()
     });
-    choice.make_provider(key, &config, proxy)
+    match choice.make_provider(key, &config, proxy) {
+        Ok(provider) => Some(provider),
+        Err(issue) => {
+            eprintln!("usecase: {issue}");
+            None
+        }
+    }
 }
 
 fn run_all(o: &Options, cases: &[tree::Case]) -> ExitCode {

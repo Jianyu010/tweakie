@@ -84,3 +84,28 @@ Compatibility and rollback:
 - Every existing ask is `Explicit + SingleTurn`; behavior is unchanged, with no schema and no
   persisted state.
 - Reverting the change restores the previous call sites; the default stays `SingleTurn`.
+
+## Amendment (2026-11-30, #415)
+
+The proactive caller exists now, and it did not follow the last rule closely enough: it built a
+second `inference` client from Settings instead of using the connection the user configured for
+the explicit ask. Two clients meant two ways to fail, and the extra client carried a scheme rule
+the ask path did not, so the same Settings worked for one mode and not the other.
+
+- **One connection, two lanes.** The lane (`AgentSession` vs `OneShotModel`) is budget and
+  accounting, not transport. `model-call` is the Agent Bridge and owns the connection; the
+  proactive look asks the same provider for a one-shot structured agent
+  (`AgentProvider::structured`), so endpoint, key, model and proxy are configured once.
+- **A one-shot call is a provider capability.** `inference` remains the L2 implementation of the
+  API backends (Anthropic Messages, OpenAI-compatible chat completions); `model-call` implements
+  the capability on top of it. The dependency `model-call → inference` is downward (L3 → L2).
+- **No transport policy by mode.** A user-configured endpoint is used as given. The client still
+  refuses redirects and rejects an invalid header key; it no longer rejects a plaintext scheme
+  that the ask path accepts. A connection that works for ask works for the look.
+- **Visible degradation.** When the provider has no one-shot endpoint (a Claude Code subscription
+  login), Settings says why next to the proactive switch instead of a generic "saved, not
+  running" note.
+
+Not in this amendment: the agent tool loop, `context.expand`/`hunt`/`act`, MCP, and a Claude
+Code CLI structured judge. They change the execution shape in the table above, not the
+connection.

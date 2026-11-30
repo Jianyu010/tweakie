@@ -1,6 +1,8 @@
 use std::fmt;
+use std::sync::Arc;
 
-use contracts::ContextBundle;
+use contracts::{ContextBundle, Issue};
+use inference::api::StructuredAgent;
 use media_manager::api::ConversationTurn;
 
 use crate::stream::AnswerStream;
@@ -18,6 +20,14 @@ pub trait AgentProvider: Send + Sync {
     /// Streams the answer as text chunks, interleaved with progress statuses. Must be called
     /// inside a Tokio runtime. Dropping the stream cancels the request.
     fn ask(&self, request: AskRequest) -> AnswerStream;
+
+    /// A one-shot structured call over the same connection [`AgentProvider::ask`] uses: the same
+    /// endpoint, key, model and proxy. The proactive look needs one, so the user configures one
+    /// connection, not two. The default says this backend has no one-shot endpoint; the reason
+    /// reaches Settings, where it explains why the look is silent.
+    fn structured(&self) -> Result<Arc<dyn StructuredAgent>, Issue> {
+        Err(Issue::unsupported("model-call.structured"))
+    }
 }
 
 /// One question with the context captured for it and the earlier turns of the same

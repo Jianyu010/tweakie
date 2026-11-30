@@ -4,10 +4,12 @@
 //! part when the configured model accepts images; text-only models get the same context without
 //! it, so they still answer from the app, window title, URL, selection and cursor.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use futures_util::StreamExt;
+use inference::api::{Backend, DEFAULT_MAX_TOKENS, Inference, InferenceConfig, StructuredAgent};
 use media_manager::api::ConversationTurn;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -144,6 +146,18 @@ impl AgentProvider for OpenAiProvider {
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let api = self.make_request(&request);
         AnswerStream::spawn(|sink| stream(api, sink))
+    }
+
+    fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {
+        let inference = Inference::new(InferenceConfig {
+            backend: Backend::OpenAiCompatible,
+            base_url: Some(self.base_url.clone()),
+            model: Some(self.model.clone()),
+            api_key: self.api_key.clone(),
+            max_tokens: DEFAULT_MAX_TOKENS,
+            ..InferenceConfig::default()
+        })?;
+        Ok(Arc::new(inference))
     }
 }
 
@@ -494,6 +508,18 @@ mod tests {
         ));
         assert!(!rejects_stream_options(400, "invalid image"));
         assert!(!rejects_stream_options(422, "stream_options"));
+    }
+
+    #[test]
+    fn structured_uses_the_asks_connection() {
+        let agent = provider().structured().expect("a one-shot endpoint");
+        assert_eq!(agent.model().as_deref(), Some("deepseek-chat"));
+
+        let keyless = OpenAiProvider {
+            api_key: None,
+            ..provider()
+        };
+        assert!(keyless.structured().is_ok(), "a local gateway needs no key");
     }
 
     #[test]

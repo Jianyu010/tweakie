@@ -26,7 +26,8 @@ const UI = SettingsUI;
  *   eventRetentionSecs: number, recordSupported: boolean,
  *   allowedApps: AllowedApp[], staleApps: string[], permissions: PermissionRow[],
  *   platform: string, rulesNote: string | null, proactive: ProactiveSettings,
- *   proactiveConsent: string, looksActive: boolean, usageRules: UsageRules,
+ *   proactiveConsent: string, looksActive: boolean, looksReason: string | null,
+ *   usageRules: UsageRules,
  *   privacy: PrivacyView, rulesChangedOnDisk: boolean }} SettingsState
  * @typedef {{ deniedApps: string[] }} PrivacyView
  * @typedef {{ enabled: boolean, lookEverySecs: number, bodyChars: number,
@@ -37,7 +38,8 @@ const UI = SettingsUI;
  *   imageConsent: string, dwellFirstMins: number, dwellSecondMins: number,
  *   idleReturnMins: number, tokensPerCall: number, looksPerHour: number,
  *   estimatedTokensPerHour: number, cappedTokensPerHour: number }} ProactiveSettings
- * @typedef {{ view: ProactiveSettings, consent: string, looksActive: boolean }} ProactiveState
+ * @typedef {{ view: ProactiveSettings, consent: string, looksActive: boolean,
+ *   looksReason: string | null }} ProactiveState
  * @typedef {{ key: string, message: string }} RuleViolation
  * @typedef {{ summary: string, violations: RuleViolation[] }} RuleSaveError
  * @typedef {{ tokensPerCall: number, looksPerHour: number,
@@ -226,6 +228,37 @@ function renderLanguage(s) {
 
 /* ---- Model ---------------------------------------------------------------- */
 
+/**
+ * The hosts `inference`'s Rust client treats as loopback (`is_loopback`): `localhost`, any
+ * `.localhost` name, `::1`, or a real 127/8 IPv4 address. Matching by IP text, not prefix, so a
+ * remote name such as `127.relay.example` still gets the warning.
+ * @param {string} host
+ */
+function isLoopbackHost(host) {
+  const name = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (name === "localhost" || name.endsWith(".localhost")) return true;
+  if (name === "::1") return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name);
+  if (!v4) return false;
+  const octets = v4.slice(1).map(Number);
+  return octets.every((octet) => octet <= 255) && octets[0] === 127;
+}
+
+/**
+ * A remote plain-HTTP endpoint is used as given, the same way the ask path uses it, but the key
+ * and screen text then travel unencrypted. Loopback never leaves the machine, so it says nothing.
+ */
+function renderPlaintextWarning() {
+  let remoteHttp = false;
+  try {
+    const url = new URL(baseUrl.value.trim());
+    remoteHttp = url.protocol === "http:" && !isLoopbackHost(url.hostname);
+  } catch {
+    // Empty or not a URL yet: nothing to judge.
+  }
+  $("plaintext-warning").hidden = !remoteHttp;
+}
+
 /** @param {SettingsState} s */
 function fillModelFields(s) {
   const openai = s.agent === "openai-compatible";
@@ -258,6 +291,7 @@ function fillModelFields(s) {
         t("settings.model.hint.key-env", "Kept in the OS credential store. {name} is used only when no key is saved here."),
         { name: openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY" },
       );
+  renderPlaintextWarning();
 }
 
 /** @param {SettingsState} s */
@@ -351,8 +385,9 @@ async function refresh() {
   privacyForm?.refresh(s.privacy);
   renderActivityRetention(s);
   applyConsent(s.proactiveConsent);
-  renderProactiveStatus(s.proactive.enabled, s.looksActive);
+  renderProactiveStatus(s.proactive.enabled, s.looksActive, s.looksReason);
   looksActive = s.looksActive;
+  looksReason = s.looksReason ?? "";
   recordSupported = s.recordSupported;
   renderRecordReminder();
   proactiveRecordControl?.refresh(s.recordActivity);
@@ -636,21 +671,36 @@ function applyConsent(consent) {
   $("p-consent").hidden = !(consentPromptWanted && consent === "unasked");
 }
 
+/** The reason Rust reported for a look that cannot run, or a neutral fallback. */
+function looksReasonText(reason) {
+  return reason || t("settings.proactive.no-reason", "no reason was reported");
+}
+
 /**
- * The one honest "not running" line: the switch can be on while the look loop is not composed.
- * Rust owns the flag, so the callout disappears when the loop ships instead of becoming stale
- * copy.
+ * The one honest "not running" line: the switch can be on while the connected agent cannot
+ * answer a look. Rust owns the flag and the reason, so the callout names the actual cause and
+ * disappears when a look can run instead of becoming stale copy.
  * @param {boolean} enabled
  * @param {boolean} active
+ * @param {string | null} reason
  */
-function renderProactiveStatus(enabled, active) {
-  $("p-not-running").hidden = !(enabled && !active);
+function renderProactiveStatus(enabled, active, reason) {
+  const notRunning = enabled && !active;
+  $("p-not-running").hidden = !notRunning;
+  if (notRunning) {
+    $("p-not-running").textContent = tf(
+      t("settings.proactive.not-running", "On, but not running: {reason}"),
+      { reason: looksReasonText(reason) },
+    );
+  }
 }
 
 /** Platforms that report no recorder never see the reminder. */
 let recordSupported = true;
-/** Last known "the look loop is running" flag; save confirmations read it outside Proactive. */
+/** Last known "a look can run" flag; save confirmations read it outside Proactive. */
 let looksActive = false;
+/** Last known reason a look cannot run, for save confirmations outside Proactive. */
+let looksReason = "";
 
 /**
  * Looks have nothing to read while recording is off, but only once looks themselves are on and
@@ -663,16 +713,18 @@ function renderRecordReminder() {
 }
 
 /**
- * "On" means saved, not running: this build does not compose the look loop. The switch and the
- * consent answer report from `looksActive` like the callout above them.
+ * "On" means saved, not running: the connected agent has no one-shot endpoint to ask. The
+ * switch and the consent answer report from `looksActive` and `looksReason`, like the callout
+ * above them.
  * @param {boolean} active
+ * @param {string | null} [reason]
  */
-function proactiveOnText(active) {
+function proactiveOnText(active, reason) {
   return active
     ? t("settings.proactive.on", "Proactive looks are on.")
-    : t(
-        "settings.proactive.on-saved",
-        "Proactive looks are on, but the look loop is not running in this build.",
+    : tf(
+        t("settings.proactive.on-saved", "Proactive looks are on, but not running: {reason}"),
+        { reason: looksReasonText(reason ?? looksReason) },
       );
 }
 
@@ -712,7 +764,8 @@ function applyProactiveState(state) {
   if (state.consent !== "unasked") consentPromptWanted = false;
   applyConsent(state.consent);
   looksActive = state.looksActive;
-  renderProactiveStatus(state.view.enabled, state.looksActive);
+  looksReason = state.looksReason ?? "";
+  renderProactiveStatus(state.view.enabled, state.looksActive, state.looksReason);
   renderRecordReminder();
 }
 
@@ -1472,6 +1525,8 @@ async function checkClaudeCode() {
 
 /* ---- Wiring --------------------------------------------------------------- */
 
+baseUrl.addEventListener("input", renderPlaintextWarning);
+
 modelForm = UI.form({
   name: "model",
   root: $("model-endpoint-card"),
@@ -1544,20 +1599,27 @@ proactiveForm = UI.form({
   },
   saved: (state) => {
     const active = state?.looksActive ?? looksActive;
+    const reason = state?.looksReason ?? looksReason;
     const enabled =
       state?.view?.enabled ?? /** @type {HTMLInputElement} */ ($("p-enabled")).checked;
-    if (!active) {
+    // The switch is the user's own choice; it is not a missing-endpoint problem, so it comes
+    // first and never carries a reason.
+    if (!enabled) {
       return t(
-        "settings.proactive.saved-not-running",
-        "Proactive settings saved. The look loop is not running in this build, so they take effect when it ships.",
+        "settings.proactive.saved-while-off",
+        "Proactive settings saved. Proactive looks are off, so they wait until you turn them on.",
       );
     }
-    return enabled
-      ? t("settings.proactive.saved", "Proactive settings saved and in effect.")
-      : t(
-          "settings.proactive.saved-while-off",
-          "Proactive settings saved. Proactive looks are off, so they wait until you turn them on.",
-        );
+    if (!active) {
+      return tf(
+        t(
+          "settings.proactive.saved-not-running",
+          "Proactive settings saved. Looks cannot run yet: {reason}",
+        ),
+        { reason: looksReasonText(reason) },
+      );
+    }
+    return t("settings.proactive.saved", "Proactive settings saved and in effect.");
   },
 });
 
@@ -1602,16 +1664,20 @@ function advancedCardForm(options) {
     },
     beforeSave: options.beforeSave,
     violationRoots: [$("page-advanced")],
-    // Most groups feed the look loop or its sessions, which this build does not run. A card whose
-    // value is already live (App classes feeds the next ask) passes its own message instead.
+    // Most groups feed the look loop or its sessions, so when the connected agent cannot answer a
+    // look they wait. A card whose value is already live (App classes feeds the next ask) passes
+    // its own message instead.
     saved:
       options.saved ??
       (() =>
         looksActive
           ? t("settings.advanced.saved", "Advanced settings saved and in effect.")
-          : t(
-              "settings.advanced.saved-not-running",
-              "Advanced settings saved. They apply when the look loop runs, which this build does not do yet.",
+          : tf(
+              t(
+                "settings.advanced.saved-not-running",
+                "Advanced settings saved. They take effect once a look can run: {reason}",
+              ),
+              { reason: looksReasonText(looksReason) },
             )),
   });
   advancedForms.push(form);
@@ -1833,7 +1899,7 @@ $("p-enabled").onchange = async () => {
     showStatus(
       "proactive-status",
       toggle.checked
-        ? proactiveOnText(state.looksActive)
+        ? proactiveOnText(state.looksActive, state.looksReason)
         : t("settings.proactive.off", "Proactive looks are off."),
       "ok",
     );
@@ -1850,7 +1916,11 @@ $("p-consent-yes").onclick = async () => {
     /** @type {ProactiveState} */
     const state = await invoke("grant_proactive_consent");
     applyProactiveState(state);
-    showStatus("proactive-status", proactiveOnText(state.looksActive), "ok");
+    showStatus(
+      "proactive-status",
+      proactiveOnText(state.looksActive, state.looksReason),
+      "ok",
+    );
   } catch (e) {
     announceSaveError(e);
     showStatus("proactive-status", errorText(e), "error");

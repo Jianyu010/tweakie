@@ -1,15 +1,39 @@
 //! The facade: everything other crates may use from `inference`.
 
 use common::Cancel;
-use contracts::{Budget, Issue};
+use contracts::{Budget, Issue, IssueKind};
+use serde_json::Value;
 
 use crate::clients::Client;
 pub use crate::clients::{
-    ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_MODEL, Backend, DEFAULT_MAX_TOKENS, InferenceConfig,
-    OPENAI_BASE_URL,
+    ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_MODEL, AnthropicAuth, Backend, DEFAULT_MAX_TOKENS,
+    InferenceConfig, OPENAI_BASE_URL,
 };
 pub use crate::judge::{JudgeInput, MAX_LINE_CHARS, judge};
 pub use crate::schema::Schema;
+
+/// Everything a one-shot structured call needs. The caller supplies the schema; the agent
+/// parses the returned value into its own type.
+pub struct StructuredRequest<'a> {
+    pub system: &'a str,
+    pub prompt: &'a str,
+    pub images: &'a [Vec<u8>],
+    pub schema: &'a Value,
+    pub budget: Budget,
+    pub cancel: &'a Cancel,
+}
+
+/// A one-shot structured call over an already-configured connection. [`Inference`] implements it
+/// for the API backends; the Agent Bridge implements it for the connection it owns, so callers
+/// like the proactive judge share the ask's endpoint, key and proxy instead of rebuilding them.
+pub trait StructuredAgent: Send + Sync {
+    fn infer_value(&self, request: StructuredRequest<'_>) -> Result<Value, Issue>;
+
+    /// The model id this agent sends, when it has one; the usage record names the model.
+    fn model(&self) -> Option<String> {
+        None
+    }
+}
 
 /// One-shot structured model calls. Unconfigured until [`Inference::new`] is given a backend and
 /// credentials; the caller keeps the API key in the OS secret store and passes it in.
@@ -53,11 +77,44 @@ impl Inference {
         budget: Budget,
         cancel: Cancel,
     ) -> Result<T, Issue> {
+        let schema = T::json_schema();
+        let value = self.infer_value(StructuredRequest {
+            system,
+            prompt,
+            images,
+            schema: &schema,
+            budget,
+            cancel: &cancel,
+        })?;
+        serde_json::from_value(value).map_err(schema_issue)
+    }
+}
+
+impl StructuredAgent for Inference {
+    fn infer_value(&self, request: StructuredRequest<'_>) -> Result<Value, Issue> {
         let Some(client) = &self.client else {
             return Err(Issue::unsupported("inference.infer"));
         };
-        client.infer(system, prompt, images, budget, &cancel)
+        client.infer_value(
+            request.system,
+            request.prompt,
+            request.images,
+            request.schema.clone(),
+            request.budget,
+            request.cancel,
+        )
     }
+
+    fn model(&self) -> Option<String> {
+        self.client.as_ref().map(|client| client.model().to_owned())
+    }
+}
+
+fn schema_issue(error: serde_json::Error) -> Issue {
+    Issue::new(
+        IssueKind::Failed,
+        format!("inference: the answer did not match the schema: {error}"),
+    )
 }
 
 #[cfg(test)]
@@ -125,7 +182,7 @@ mod tests {
             base_url: Some(format!("{base}/v1")),
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
-            max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let answer: Answer = inference
@@ -169,6 +226,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let answer: Answer = inference
@@ -193,6 +251,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let answer: Answer = inference
@@ -218,6 +277,7 @@ mod tests {
             model: Some("mock-model".into()),
             api_key: Some("sk-test".into()),
             max_tokens: 128,
+            ..InferenceConfig::default()
         })
         .expect("configured");
         let answer: Answer = inference

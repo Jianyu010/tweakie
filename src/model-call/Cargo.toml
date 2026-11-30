@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 common.workspace = true
 contracts.workspace = true
+inference.workspace = true
 media-manager.workspace = true
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false }
