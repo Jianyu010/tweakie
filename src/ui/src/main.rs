@@ -130,9 +130,9 @@ pub struct App {
     /// counts. Settings edits the numbers; only an answered prompt or the switch turns it on.
     pub gate: Mutex<ambient_rt::api::BubbleGate>,
     pub provider: Mutex<Option<Arc<dyn AgentProvider>>>,
-    /// The one-shot client the proactive judge needs, built from the same Settings and secret
-    /// as `provider`. `None` when the connected agent has no structured HTTP endpoint.
-    pub judge: Mutex<Option<Arc<proactive::JudgeConfig>>>,
+    /// Whether the proactive judge has a one-shot agent, and why not when it does not. The agent
+    /// is the one `provider` exposes, so both modes share one connection.
+    pub judge: Mutex<proactive::JudgeStatus>,
     /// The OS proxy `provider` was built with.
     proxy: Mutex<ProxySettings>,
     pub store: Mutex<ConversationStore>,
@@ -403,11 +403,12 @@ impl App {
             }
             Some(Err(_)) => None,
         };
-        let provider = choice.make_provider(key.clone(), &config, proxy.clone());
+        let provider = choice.make_provider(key, &config, proxy.clone());
+        // The judge asks the provider it was just given, so the ask and the look share one
+        // endpoint, key, model and proxy. A provider with no one-shot endpoint keeps its reason
+        // for Settings.
+        *lock(&self.judge) = proactive::JudgeStatus::from_provider(provider.as_deref());
         *lock(&self.provider) = provider;
-        // The judge shares the Settings and secret above but needs a structured endpoint, so a
-        // Claude Code subscription leaves it `None`; the proactive look then stays silent.
-        *lock(&self.judge) = proactive::JudgeConfig::build(choice, key, &config).map(Arc::new);
         *lock(&self.proxy) = proxy;
     }
 
@@ -2623,7 +2624,7 @@ fn start_companion_loop(app: AppHandle) {
                     ModelRouter::resolve_mode(ModelCallOrigin::Proactive, ModelMode::SingleTurn);
                 let judge_ready = plan.lane == ModelRouteKind::OneShotModel
                     && plan.effective == ModelMode::SingleTurn
-                    && lock(&state.judge).is_some();
+                    && lock(&state.judge).is_ready();
                 // An unidentified frontmost app is not an allowed one: the reader path treats it
                 // the same way, and a look must not speak about a target the policy cannot vouch
                 // for.
@@ -3352,7 +3353,7 @@ fn main() {
                 rules_mtime: Mutex::new(rules_mtime),
                 gate: Mutex::new(gate),
                 provider: Mutex::new(None),
-                judge: Mutex::new(None),
+                judge: Mutex::new(proactive::JudgeStatus::from_provider(None)),
                 proxy: Mutex::new(ProxySettings::default()),
                 store: Mutex::new(ConversationStore::open(history_path)),
                 session: Mutex::new(Session::with_ledger(ledger)),

@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
+use contracts::{Issue, IssueKind};
+use inference::api::{Backend, DEFAULT_MAX_TOKENS, Inference, InferenceConfig, StructuredAgent};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -310,6 +313,28 @@ impl AgentProvider for ClaudeCodeProvider {
                 .stderr(Stdio::piped());
             run(cmd, input, sink).await
         })
+    }
+
+    /// Only an API-key endpoint has a one-shot HTTP endpoint behind it. The subscription login
+    /// lives in the CLI, so a look through it has no structured call to make; say so rather than
+    /// leave the toggle speaking about a look that will never happen.
+    fn structured(&self) -> Result<Arc<dyn StructuredAgent>, Issue> {
+        let Some(endpoint) = &self.endpoint else {
+            return Err(Issue::new(
+                IssueKind::Unsupported,
+                "proactive looks need a one-shot API endpoint, and this Claude Code login is a \
+                 subscription. Choose “Claude Code with an API key” or an API choice to enable \
+                 them.",
+            ));
+        };
+        let inference = Inference::new(InferenceConfig {
+            backend: Backend::Anthropic,
+            base_url: endpoint.base_url.clone(),
+            model: endpoint.model.clone(),
+            api_key: Some(endpoint.api_key.clone()),
+            max_tokens: DEFAULT_MAX_TOKENS,
+        })?;
+        Ok(Arc::new(inference))
     }
 }
 
@@ -765,6 +790,31 @@ mod tests {
         );
         assert!(c[0].starts_with("/home/u/.local/bin"));
         assert!(c.last().unwrap().starts_with("/x/bin"));
+    }
+
+    #[test]
+    fn a_subscription_login_explains_it_has_no_one_shot_endpoint() {
+        let provider = ClaudeCodeProvider::new("/bin/claude");
+        let Err(issue) = provider.structured() else {
+            panic!("a subscription login has no one-shot endpoint");
+        };
+        assert_eq!(issue.kind, IssueKind::Unsupported);
+        assert!(issue.message.contains("subscription"), "{issue}");
+        assert!(issue.message.contains("API key"), "{issue}");
+    }
+
+    #[test]
+    fn an_api_key_endpoint_serves_structured_calls() {
+        let provider = ClaudeCodeProvider {
+            endpoint: Some(ClaudeCodeEndpoint {
+                base_url: Some("http://relay.example".into()),
+                api_key: "sk-test".into(),
+                model: Some("glm-5".into()),
+            }),
+            ..ClaudeCodeProvider::new("/bin/claude")
+        };
+        let agent = provider.structured().expect("a one-shot endpoint");
+        assert_eq!(agent.model().as_deref(), Some("glm-5"));
     }
 
     /// Live end-to-end call through the local Claude Code CLI. Opt in with TWEAKIE_LIVE=1.

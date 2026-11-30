@@ -2210,6 +2210,7 @@ dependencies = [
  "common",
  "contracts",
  "futures-util",
+ "inference",
  "media-manager",
  "reqwest 0.12.28",
  "serde",

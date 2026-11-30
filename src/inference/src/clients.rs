@@ -17,8 +17,6 @@ use common::Cancel;
 use contracts::{Budget, Issue, IssueKind};
 use serde_json::{Value, json};
 
-use crate::schema::Schema;
-
 /// Anthropic's API root, used when Settings has no base URL.
 pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 /// The small model inference uses when Settings names none: structured calls are prompt-heavy and
@@ -154,19 +152,11 @@ impl Client {
                 )
             }
         };
-        // The prompt, the screenshots and any key (a header one, or one inside the URL) would
-        // all travel in cleartext. Only a local server on loopback may use plaintext HTTP.
-        if is_plaintext_http(&url) && !is_loopback(&url) {
-            return Err(Issue::new(
-                IssueKind::Failed,
-                "inference: a remote endpoint must use HTTPS (plaintext HTTP is only for loopback)",
-            ));
-        }
         let mut builder = reqwest::blocking::Client::builder()
             .user_agent(format!("tweakie/{}", env!("CARGO_PKG_VERSION")))
             // One-shot API endpoints do not redirect. Following one could move the key, the
-            // prompt and the screenshots to another host (or to plaintext HTTP, past the guard
-            // above); a 3xx falls through to the HTTP error path instead.
+            // prompt and the screenshots to another host; a 3xx falls through to the HTTP error
+            // path instead.
             .redirect(reqwest::redirect::Policy::none());
         // A local model server should never go through an HTTP proxy picked up from the
         // environment.
@@ -186,14 +176,20 @@ impl Client {
         })
     }
 
-    pub(crate) fn infer<T: Schema>(
+    /// The model id this client sends, for the usage record.
+    pub(crate) fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub(crate) fn infer_value(
         &self,
         system: &str,
         prompt: &str,
         images: &[Vec<u8>],
+        schema: Value,
         budget: Budget,
         cancel: &Cancel,
-    ) -> Result<T, Issue> {
+    ) -> Result<Value, Issue> {
         if cancel.is_cancelled() {
             return Err(Issue::new(IssueKind::Cancelled, "inference: cancelled"));
         }
@@ -204,7 +200,7 @@ impl Client {
                 "inference: no token budget",
             ));
         }
-        let mut request = self.request(system, prompt, images, T::json_schema());
+        let mut request = self.request(system, prompt, images, schema);
         // The answer is the whole output of the call: cap it by the token budget when the caller
         // set one, so a small budget cannot be overspent by a long structured answer.
         if let Some(tokens) = budget.tokens {
@@ -237,13 +233,7 @@ impl Client {
                 self.api_key.as_deref(),
             ));
         }
-        let answer = self.answer(&body)?;
-        serde_json::from_value(answer).map_err(|error| {
-            Issue::new(
-                IssueKind::Failed,
-                format!("inference: the answer did not match the schema: {error}"),
-            )
-        })
+        self.answer(&body)
     }
 
     fn request(&self, system: &str, prompt: &str, images: &[Vec<u8>], schema: Value) -> Request {
@@ -461,10 +451,6 @@ fn append_path(base: &str, suffix: &str) -> String {
     }
 }
 
-fn is_plaintext_http(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "http")
-}
-
 fn is_loopback(url: &str) -> bool {
     let Some(host) = reqwest::Url::parse(url)
         .ok()
@@ -592,22 +578,6 @@ fn url_secrets(url: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Deserialize;
-
-    #[derive(Debug, Deserialize)]
-    struct Answer {
-        #[expect(
-            dead_code,
-            reason = "only for its schema; the call under test fails first"
-        )]
-        value: u32,
-    }
-
-    impl Schema for Answer {
-        fn json_schema() -> Value {
-            json!({ "type": "object" })
-        }
-    }
 
     fn config(backend: Backend) -> InferenceConfig {
         InferenceConfig {
@@ -773,24 +743,22 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_plaintext_http_endpoint_is_refused() {
+    fn a_user_configured_http_endpoint_is_used_as_given() {
+        // #415: the scheme is not a gate. A remote plaintext endpoint is used like any other;
+        // the connection Settings shows is the connection the one-shot call uses.
         let remote = InferenceConfig {
             base_url: Some("http://api.example.com/v1".into()),
             ..config(Backend::Anthropic)
         };
-        let issue = Client::new(remote).expect_err("refused");
-        assert!(issue.message.contains("plaintext HTTP"), "{issue}");
+        assert!(Client::new(remote).is_ok());
 
-        // Even without a header key, a key may sit in the URL, and the prompt and screenshots
-        // would travel in cleartext too.
         let no_key = InferenceConfig {
             base_url: Some("http://api.example.com/v1?key=relay-secret".into()),
             api_key: None,
             ..config(Backend::OpenAiCompatible)
         };
-        assert!(Client::new(no_key).is_err());
+        assert!(Client::new(no_key).is_ok());
 
-        // A local server on loopback stays usable.
         let local = InferenceConfig {
             base_url: Some("http://127.0.0.1:8080/v1".into()),
             ..config(Backend::OpenAiCompatible)
@@ -810,8 +778,8 @@ mod tests {
 
     #[test]
     fn a_redirect_is_not_followed() {
-        // A loopback endpoint that answers with a redirect to a remote plaintext host: the call
-        // must stop at the 3xx rather than carry the key and the prompt there.
+        // A loopback endpoint that answers with a redirect to another host: the call must stop at
+        // the 3xx rather than carry the key and the prompt there.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
         let addr = listener.local_addr().expect("the port");
         std::thread::spawn(move || {
@@ -860,7 +828,14 @@ mod tests {
         })
         .expect("client");
         let issue = client
-            .infer::<Answer>("", "q", &[], Budget::default(), &Cancel::default())
+            .infer_value(
+                "",
+                "q",
+                &[],
+                json!({ "type": "object" }),
+                Budget::default(),
+                &Cancel::default(),
+            )
             .expect_err("a redirect is not followed");
         assert!(issue.message.contains("HTTP 302"), "{issue}");
     }
@@ -873,7 +848,14 @@ mod tests {
             ..Budget::default()
         };
         let issue = client
-            .infer::<Answer>("", "q", &[], budget, &Cancel::default())
+            .infer_value(
+                "",
+                "q",
+                &[],
+                json!({ "type": "object" }),
+                budget,
+                &Cancel::default(),
+            )
             .expect_err("no budget");
         assert_eq!(issue.kind, IssueKind::OverBudget);
         assert!(issue.message.contains("no token budget"), "{issue}");
@@ -976,7 +958,14 @@ mod tests {
         })
         .expect("client");
         let issue = client
-            .infer::<Answer>("", "q", &[], Budget::default(), &Cancel::default())
+            .infer_value(
+                "",
+                "q",
+                &[],
+                json!({ "type": "object" }),
+                Budget::default(),
+                &Cancel::default(),
+            )
             .expect_err("nothing listens there");
         assert!(!issue.message.contains("sk-secret"), "{issue}");
         assert!(!issue.message.contains("key="), "{issue}");

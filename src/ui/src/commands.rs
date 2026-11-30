@@ -683,13 +683,18 @@ pub struct PermissionRow {
 }
 
 /// Whether this agent can answer a look at all: the loop is composed (#403) and the connected
-/// agent has a one-shot HTTP endpoint. A Claude Code subscription runs through the CLI and cannot
-/// answer the structured call, so Settings keeps saying the tuning is saved but not running for
-/// it. This is not "a look will happen now": the switch, consent, recording and the frontmost app
-/// gate each look, and the page reports those separately (the consent prompt and the record
-/// reminder exist for exactly that) rather than mislabelling them as a missing loop.
+/// provider exposes a one-shot agent. A Claude Code subscription runs through the CLI and has no
+/// structured endpoint, so Settings says why rather than only "saved, not running". This is not
+/// "a look will happen now": the switch, consent, recording and the frontmost app gate each look,
+/// and the page reports those separately (the consent prompt and the record reminder exist for
+/// exactly that) rather than mislabelling them as a missing loop.
 fn looks_active(state: &App) -> bool {
-    lock(&state.judge).is_some()
+    lock(&state.judge).is_ready()
+}
+
+/// Why the connected agent cannot answer a look, as Settings shows it. `None` when it can.
+fn looks_reason(state: &App) -> Option<String> {
+    lock(&state.judge).reason().map(str::to_owned)
 }
 
 #[derive(Serialize)]
@@ -740,6 +745,9 @@ pub struct SettingsState {
     /// False while the loop is not composed or the agent has no one-shot endpoint; the Proactive
     /// page says "saved, not running". The other look prerequisites have their own UI.
     looks_active: bool,
+    /// Why a look cannot be answered, when it cannot: the endpoint or configuration that is
+    /// missing. Settings shows it instead of a generic "not running" note.
+    looks_reason: Option<String>,
     usage_rules: UsageRuleView,
     /// The never-captured list. Only the Access card that shows it writes it
     /// (`save_privacy_rules`), so no other card can overwrite it.
@@ -853,6 +861,7 @@ pub fn settings_state(state: State<'_, App>) -> SettingsState {
         rules_changed_on_disk: rules_changed_on_disk(&state),
         proactive_consent,
         looks_active: looks_active(&state),
+        looks_reason: looks_reason(&state),
         proactive: {
             let mut view = ProactiveView::of(&rule_set.proactive);
             view.enabled = proactive_enabled;
@@ -1416,6 +1425,8 @@ pub struct ProactiveState {
     /// False while the look loop is not composed or the connected agent has no one-shot
     /// endpoint; the page says "saved, not running".
     looks_active: bool,
+    /// Why a look cannot be answered, when it cannot.
+    looks_reason: Option<String>,
 }
 
 fn consent_name(consent: Consent) -> &'static str {
@@ -1437,6 +1448,7 @@ fn proactive_state(state: &App) -> ProactiveState {
         view,
         consent,
         looks_active: looks_active(state),
+        looks_reason: looks_reason(state),
     }
 }
 
@@ -2786,6 +2798,7 @@ mod tests {
             rules_note: None,
             proactive_consent: "unasked",
             looks_active: false,
+            looks_reason: Some("No agent is connected.".into()),
             proactive: ProactiveView::of(&rules::ProactiveRules::default()),
             usage_rules: UsageRuleView::of(&rules::UsageRules::default()),
             privacy: PrivacyView {
@@ -2809,6 +2822,10 @@ mod tests {
         assert_eq!(
             json["looksActive"], false,
             "the Proactive page must not claim the uncomposed loop is running"
+        );
+        assert_eq!(
+            json["looksReason"], "No agent is connected.",
+            "the page shows why the look cannot run"
         );
         assert_eq!(json["rememberText"], true);
         assert_eq!(

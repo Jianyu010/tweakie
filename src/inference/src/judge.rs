@@ -10,7 +10,7 @@ use common::Cancel;
 use contracts::{Budget, Issue, Verdict};
 use serde_json::{Value, json};
 
-use crate::api::Inference;
+use crate::api::{StructuredAgent, StructuredRequest};
 use crate::schema::Schema;
 
 /// The bubble's visible limit, in characters (spec §4.3: "≤30 字"). A CJK glyph counts as one.
@@ -98,18 +98,32 @@ fn prompt(input: &JudgeInput<'_>) -> String {
     text
 }
 
-/// Ask the judge once. The answer is schema-parsed by `Inference::infer_with_system`, so a
-/// malformed answer is an [`Issue`] and never a panic. A returned line is normalized to the
+/// Ask the judge once over `agent`, which is the connection the user already configured for ask
+/// (`AgentProvider::structured`), not a second client. The answer is parsed into [`Verdict`], so
+/// a malformed answer is an [`Issue`] and never a panic. A returned line is normalized to the
 /// bubble contract: trimmed, cut to [`MAX_LINE_CHARS`], and a "speak" with no line becomes
 /// silence rather than an empty bubble.
 pub fn judge(
-    inference: &Inference,
+    agent: &dyn StructuredAgent,
     input: &JudgeInput<'_>,
     budget: Budget,
     cancel: Cancel,
 ) -> Result<Verdict, Issue> {
-    let verdict: Verdict =
-        inference.infer_with_system(SYSTEM, &prompt(input), &[], budget, cancel)?;
+    let schema = Verdict::json_schema();
+    let value = agent.infer_value(StructuredRequest {
+        system: SYSTEM,
+        prompt: &prompt(input),
+        images: &[],
+        schema: &schema,
+        budget,
+        cancel: &cancel,
+    })?;
+    let verdict: Verdict = serde_json::from_value(value).map_err(|error| {
+        Issue::new(
+            contracts::IssueKind::Failed,
+            format!("judge: the answer did not match the schema: {error}"),
+        )
+    })?;
     Ok(normalize(verdict))
 }
 
@@ -199,7 +213,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::api::{Backend, InferenceConfig};
+    use crate::api::{Backend, Inference, InferenceConfig};
 
     fn input<'a>(digest: &'a str, said: &'a [String]) -> JudgeInput<'a> {
         JudgeInput {

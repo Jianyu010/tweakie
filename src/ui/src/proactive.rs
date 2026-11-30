@@ -1,7 +1,7 @@
 //! The proactive judge's model port and worker (context supply v2 §4.3, #403).
 //!
 //! `ambient_rt::LookHost` decides when a look is due and what it may show. This module supplies
-//! the two things it cannot own: the concrete one-shot client built from Settings, and the
+//! the two things it cannot own: the one-shot agent the connected provider exposes, and the
 //! worker that makes the blocking call off the companion loop. The model call is the only
 //! blocking part of a look, so it runs on its own thread and the loop keeps drawing.
 
@@ -13,78 +13,56 @@ use ambient_rt::api::{
     AnalysisResult, Cancel, GateDecision, Judge, JudgePrompt, Look, LookHost, spoken_line,
 };
 use contracts::{Budget, Issue, OutputGrade, Verdict};
-use inference::api::{
-    ANTHROPIC_DEFAULT_MODEL, Backend, Inference, InferenceConfig, JudgeInput, judge as judge_call,
-};
-use model_call::api::{AgentChoice, ModelConfig};
+use inference::api::{JudgeInput, StructuredAgent, judge as judge_call};
+use model_call::api::AgentProvider;
 use tauri::{AppHandle, Manager};
 
 use crate::companion::BubbleOrigin;
 use crate::{App, lock};
 
-/// The largest answer the judge client may return. The verdict is one short line, so this is a
-/// guard against a runaway backend, not a payload budget.
-const JUDGE_MAX_ANSWER_TOKENS: u32 = 1_024;
-
-/// Everything the judge call needs from Settings: a one-shot client for an API endpoint, and the
-/// model id for the usage record.
-pub struct JudgeConfig {
-    inference: Inference,
-    model: Option<String>,
+/// Whether the connected agent can answer a look, and why not when it cannot. The reason is
+/// Settings' copy: the toggle says a look is on, so it must also say what stops it rather than
+/// leave an old "not connected in this build" note.
+#[derive(Clone)]
+pub enum JudgeStatus {
+    Ready(Arc<dyn StructuredAgent>),
+    /// Why there is no one-shot agent, in the words Settings shows.
+    Unavailable(String),
 }
 
-impl JudgeConfig {
-    /// Builds the judge for the connected agent. The judge speaks a structured HTTP protocol, so
-    /// a Claude Code subscription (which runs through the CLI) has none and degrades to silence;
-    /// the two API-key choices and the OpenAI-compatible endpoint do.
-    ///
-    /// The key is the stored secret, or the environment variable the agent provider itself falls
-    /// back to (Settings advertises that path); the judge must not be absent while the provider
-    /// works. Claude Code with an API key keeps its stored-key-only contract, as the CLI owns the
-    /// environment in that mode.
-    pub fn build(choice: AgentChoice, key: Option<String>, config: &ModelConfig) -> Option<Self> {
-        let (backend, api_key) = match choice {
-            AgentChoice::AnthropicApi => {
-                let key =
-                    key.or_else(|| env_secret(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]))?;
-                (Backend::Anthropic, Some(key))
-            }
-            AgentChoice::ClaudeCodeApiKey => (Backend::Anthropic, Some(key?)),
-            AgentChoice::OpenAiCompatible => (
-                Backend::OpenAiCompatible,
-                key.or_else(|| env_secret(&["OPENAI_API_KEY"])),
-            ),
-            AgentChoice::ClaudeCode => return None,
+impl JudgeStatus {
+    /// Takes the agent the provider already built for [`AgentProvider::ask`], so both modes use
+    /// one connection: the same endpoint, key, model and proxy. A provider without a one-shot
+    /// endpoint (a Claude Code subscription login) reports its reason instead.
+    pub fn from_provider(provider: Option<&dyn AgentProvider>) -> Self {
+        let Some(provider) = provider else {
+            return Self::Unavailable(
+                "No agent is connected. Choose one in Settings to enable proactive looks.".into(),
+            );
         };
-        let inference = Inference::new(InferenceConfig {
-            backend,
-            base_url: config.base_url().map(str::to_owned),
-            model: config.model().map(str::to_owned),
-            api_key,
-            max_tokens: JUDGE_MAX_ANSWER_TOKENS,
-        })
-        .ok()?;
-        let model = config.model().map(str::to_owned).or_else(|| {
-            (backend == Backend::Anthropic).then(|| ANTHROPIC_DEFAULT_MODEL.to_owned())
-        });
-        Some(Self { inference, model })
+        match provider.structured() {
+            Ok(agent) => Self::Ready(agent),
+            Err(issue) => Self::Unavailable(issue.message),
+        }
     }
-}
 
-/// The first non-empty value among `names`, trimmed, exactly as the provider backends read the
-/// same variables. A blank value is treated as unset rather than sent as an empty header.
-fn env_secret(names: &[&str]) -> Option<String> {
-    names.iter().find_map(|name| {
-        std::env::var(name)
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    })
+    /// Whether a look could make its call now.
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    /// Why a look cannot be answered, for Settings. `None` when it can.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Unavailable(reason) => Some(reason),
+        }
+    }
 }
 
 /// `inference::judge` behind the host's port, with the lane's budget.
 struct InferenceJudge {
-    config: Arc<JudgeConfig>,
+    agent: Arc<dyn StructuredAgent>,
     budget: Budget,
 }
 
@@ -94,16 +72,11 @@ impl Judge for InferenceJudge {
             digest: &prompt.digest,
             said_recently: &prompt.said_recently,
         };
-        judge_call(
-            &self.config.inference,
-            &input,
-            self.budget,
-            Cancel::default(),
-        )
+        judge_call(&*self.agent, &input, self.budget, Cancel::default())
     }
 
     fn model(&self) -> Option<String> {
-        self.config.model.clone()
+        self.agent.model()
     }
 }
 
@@ -161,9 +134,12 @@ pub fn spawn_look(
             let state = handle.state::<App>();
             // The loop checks this before polling; a Settings change between the two is the only
             // way to get here without one, and then no call was made, so nothing is charged.
-            let Some(config) = lock(&state.judge).clone() else {
-                eprintln!("tweakie: proactive look skipped: no one-shot endpoint");
-                return;
+            let agent = match lock(&state.judge).clone() {
+                JudgeStatus::Ready(agent) => agent,
+                JudgeStatus::Unavailable(reason) => {
+                    eprintln!("tweakie: proactive look skipped: {reason}");
+                    return;
+                }
             };
             // The lane's budget is the decision table's (`[budgets]`), read per call so a rule
             // save applies to the next look.
@@ -173,10 +149,7 @@ pub fn spawn_look(
                 tokens: Some(budgets.oneshot_model_max_tokens.max(1)),
                 ..Budget::default()
             };
-            let judge = InferenceJudge {
-                config: Arc::clone(&config),
-                budget,
-            };
+            let judge = InferenceJudge { agent, budget };
             // The ring was valid when the loop copied it, but the worker may have waited behind
             // another look. A lock, Secure Input, a revocation, a stopped recorder or a switch to
             // an excluded app in that gap means the prompt's interval is gone: skip without a
@@ -255,5 +228,29 @@ pub fn spawn_look(
     if let Err(error) = spawned {
         running.store(false, Ordering::Release);
         eprintln!("tweakie: could not start the proactive judge: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inference::api::Inference;
+
+    #[test]
+    fn no_agent_is_a_reported_reason() {
+        let status = JudgeStatus::from_provider(None);
+        assert!(!status.is_ready());
+        let reason = status.reason();
+        assert!(
+            reason.is_some_and(|reason| reason.contains("No agent")),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn a_ready_agent_names_no_reason() {
+        let status = JudgeStatus::Ready(Arc::new(Inference::default()));
+        assert!(status.is_ready());
+        assert_eq!(status.reason(), None);
     }
 }

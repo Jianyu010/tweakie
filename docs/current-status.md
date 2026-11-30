@@ -84,9 +84,10 @@ Wave 2B/2C and feature streams (#193–#197, #205–#210):
   `policy_change` before the call, and all three again before showing, so a lock, revocation or
   switch during the blocking call is silence. The companion loop checks every 5 s with at most
   one look in flight, resolves `Proactive + SingleTurn` through `ModelRouter::resolve_mode`, and
-  re-reads the rules on save. Settings' "saved, not running" clears when the connected agent can
-  make a one-shot call, including an environment-only key; a
-  Claude Code subscription stays silent. `Recorder::look_ring` reports the events, bodies and
+  re-reads the rules on save. The judge takes the one-shot agent the connected provider exposes
+  (`AgentProvider::structured`), so ask and look share one endpoint, key, model and proxy (#415);
+  Settings names the actual reason when no look can run (no agent, or a Claude Code subscription
+  login with no structured endpoint) instead of a generic "not running" note. `Recorder::look_ring` reports the events, bodies and
   real coverage without copying frames, and an Expand/Dismiss/Snooze/expiry on a proactive bubble
   records Engaged/Ignored in the gate; a proactive bubble whose surface could not be shown is
   withdrawn, so it cannot reappear after the silent settle or expire as an ignore. #405 adds

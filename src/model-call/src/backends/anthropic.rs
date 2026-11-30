@@ -5,10 +5,12 @@
 //! Tweakie's `output_config`/`fallbacks` extensions and their beta header are sent to Anthropic
 //! itself, where they are supported.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use futures_util::StreamExt;
+use inference::api::{Backend, DEFAULT_MAX_TOKENS, Inference, InferenceConfig, StructuredAgent};
 use media_manager::api::ConversationTurn;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -178,6 +180,17 @@ impl AgentProvider for AnthropicProvider {
     fn ask(&self, request: AskRequest) -> AnswerStream {
         let api = self.make_request(&request);
         AnswerStream::spawn(|sink| stream(api, sink))
+    }
+
+    fn structured(&self) -> Result<Arc<dyn StructuredAgent>, contracts::Issue> {
+        let inference = Inference::new(InferenceConfig {
+            backend: Backend::Anthropic,
+            base_url: Some(self.base_url.clone()),
+            model: Some(self.model.clone()),
+            api_key: Some(self.api_key.clone()),
+            max_tokens: DEFAULT_MAX_TOKENS,
+        })?;
+        Ok(Arc::new(inference))
     }
 }
 
@@ -584,6 +597,19 @@ mod tests {
             ..AnthropicProvider::new("k")
         };
         assert_eq!(relay.display_name(), "Anthropic-compatible (relay-model)");
+    }
+
+    #[test]
+    fn structured_uses_the_asks_connection() {
+        // #415: Settings is configured once. A plaintext relay is used as given, and the
+        // one-shot call names the same model as the ask.
+        let provider = AnthropicProvider {
+            base_url: "http://relay.example:8080".into(),
+            model: "relay-model".into(),
+            ..AnthropicProvider::new("relay-key")
+        };
+        let agent = provider.structured().expect("a one-shot endpoint");
+        assert_eq!(agent.model().as_deref(), Some("relay-model"));
     }
 
     #[test]
