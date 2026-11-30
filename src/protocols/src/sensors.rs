@@ -55,6 +55,9 @@ pub fn capture_context_with_binding_traced(
     // The process/window a reader may bind to (#418); kept only for the app confirmed in front
     // after the reads, so a focus change cannot leave a handle that names another app.
     let mut binding = None;
+    // The window sampled with the packet's own focus read. Platforms whose `FocusedApp` does
+    // not carry it (macOS) name it with one extra call here, not in every focus poll (#418).
+    let mut window_at_read = None;
     trace("focused_app");
     let focus = driver.focused_app();
     match focus {
@@ -76,6 +79,13 @@ pub fn capture_context_with_binding_traced(
                 }
                 trace("browser_url");
                 packet.url = issues.take(driver.browser_url(&app)).flatten();
+                // The window this packet describes, sampled before the reads it is paired with
+                // (#418): a platform that names it in `FocusedApp` already has it, and the
+                // others name it here so the hot focus polls stay cheap.
+                window_at_read = app.window.or_else(|| {
+                    app.pid
+                        .and_then(|pid| driver.front_window(pid).ok().flatten())
+                });
                 read_from = Some(app);
             }
         }
@@ -114,10 +124,29 @@ pub fn capture_context_with_binding_traced(
                             drop_text(&mut packet);
                             issues.note("the focused app is excluded");
                         } else {
-                            // The confirmed app in front is the one the packet describes, so
-                            // its pid/window is the binding a reader may use after the panel
-                            // takes focus (#418).
-                            binding = LiveHandle::capture(driver, &now);
+                            let window_now = now.window.or_else(|| {
+                                now.pid
+                                    .and_then(|pid| driver.front_window(pid).ok().flatten())
+                            });
+                            match (window_at_read, window_now) {
+                                // The confirmed app in front still shows the window the packet
+                                // was read from, so that window is the binding a reader may use
+                                // after the panel takes focus (#418).
+                                (Some(read), Some(now_window)) if read == now_window => {
+                                    binding =
+                                        LiveHandle::capture_with_window(driver, before, Some(read));
+                                }
+                                // One of the reads named a window and they disagree: the app
+                                // is still the packet's, but another of its windows is being
+                                // read now, so no reader may bind to it (#418 review).
+                                (Some(_), _) | (_, Some(_)) => issues.note(
+                                    "the focused window changed during capture; the readers \
+                                     cannot bind it",
+                                ),
+                                // No window can be named: nothing to bind, and the identity
+                                // confirmation above still stands.
+                                (None, None) => {}
+                            }
                         }
                     }
                     Ok(now) => {
@@ -270,6 +299,8 @@ mod tests {
         /// Returned by every focus read after the first, to model a switch during the capture.
         focus_after: Mutex<Option<FocusedApp>>,
         focus_reads: AtomicUsize,
+        /// What `front_window` answers, for platforms whose `FocusedApp` has no window (#418).
+        front_window: Mutex<Result<Option<WindowId>>>,
         selection: Result<Option<String>>,
         /// Every app the selection was asked for (`None` for the frontmost read).
         selected_for: Mutex<Vec<Option<FocusedApp>>>,
@@ -300,6 +331,7 @@ mod tests {
                 }),
                 focus_after: Mutex::new(None),
                 focus_reads: AtomicUsize::new(0),
+                front_window: Mutex::new(Ok(None)),
                 selection: Ok(Some("hello".into())),
                 selected_for: Mutex::new(vec![]),
                 allow_during_selection: Mutex::new(None),
@@ -338,6 +370,9 @@ mod tests {
                 return Ok(next);
             }
             self.app.clone()
+        }
+        fn front_window(&self, _pid: u32) -> Result<Option<WindowId>> {
+            self.front_window.lock().unwrap().clone()
         }
         fn selected_text(&self, app: Option<&FocusedApp>) -> Result<Option<String>> {
             self.selected_for.lock().unwrap().push(app.cloned());
@@ -439,6 +474,52 @@ mod tests {
         assert_eq!(live.window, Some(WindowId(9)));
         // The fake has no process identity; the handle still names the pid and window.
         assert_eq!(live.process_started_at, None);
+    }
+
+    #[test]
+    fn a_platform_named_window_becomes_the_binding() {
+        // A platform whose focus read carries no window names it with one separate call; the
+        // binding must still carry it (#418).
+        let driver = FakeDriver::default();
+        driver.set_allowed_apps(vec!["msedge".into()]);
+        *driver.front_window.lock().unwrap() = Ok(Some(WindowId(9)));
+        let (_, live) = capture_context_with_binding_traced(&driver, &mut |_| {});
+        assert_eq!(live.expect("a binding").window, Some(WindowId(9)));
+    }
+
+    #[test]
+    fn a_window_switch_during_capture_drops_the_binding() {
+        // The packet describes the first read's window; if the app moves to another of its
+        // windows before the confirming read, no reader may bind to the second one (#418).
+        let window = |window| {
+            Ok(FocusedApp {
+                name: Some("Edge".into()),
+                id: Some("MSEdge".into()),
+                pid: Some(42),
+                window_title: Some("Tweakie - GitHub".into()),
+                document_path: None,
+                display: None,
+                window: Some(WindowId(window)),
+            })
+        };
+        let driver = FakeDriver {
+            app: window(9),
+            focus_after: Mutex::new(window(10).ok()),
+            ..Default::default()
+        };
+        driver.set_allowed_apps(vec!["msedge".into()]);
+        let (packet, live) = capture_context_with_binding_traced(&driver, &mut |_| {});
+        assert_eq!(live, None);
+        // The text is still the captured app's; only the window binding is dropped.
+        assert_eq!(packet.app_id.as_deref(), Some("MSEdge"));
+        assert!(
+            packet
+                .capture_issues
+                .iter()
+                .any(|note| note.contains("focused window changed")),
+            "{:?}",
+            packet.capture_issues
+        );
     }
 
     #[test]

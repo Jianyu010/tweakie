@@ -25,13 +25,23 @@
     driver revalidates the window number and owner pid through `CGWindowList`. A closed window
     or reused pid is `Expired`, an unbound self foreground is `Skipped` (`Downgraded`), never a
     `ui_tree failed` note. A foreground app the user switched to is still refused.
+    The binding names only the window the packet was read from: a platform whose focus read
+    does not carry the window samples it with one extra driver call (`OsDriver::front_window`,
+    macOS) at the packet read and again at the confirming read, and a same-app window switch
+    between them drops the binding with a note instead of pairing the packet with another
+    window. On macOS the accessibility walk follows the app's AX-focused window, so a bound
+    read also requires the captured window to still be that app's front window; a window the
+    app focused itself (a popup, an OAuth window) is `Skipped`, and only a closed one is
+    `Expired`. macOS `focused_app` itself stays cheap: the recorder's and the return-tail
+    watcher's frequent focus polls do not run a `CGWindowList` enumeration.
   - **Reader selection.** Specific readers run in a fixed content priority (Pdf/Document →
     WebPage → Video → Audio → ScreenText, registration order within a rank). The fallback runs
     unless a specific reader produced a PDF/document body or a body of at least 200 characters,
     and the specific pass may spend only 70% of the remaining time, leaving 30% so a slow
     reader cannot starve the fallback. Exact-body dedupe was left out as optional.
-  - **Tests.** Unit tests cover the capture binding (including the excluded case and the wire
-    round trip), the packet-based context construction and pause gate, `Exclusion`/`read_source`
-    tri-state, the `Expired`/`Skipped` mappings, the bound `UiTreeRequest`, the Probe binding
-    reaching `Scene`, reader ordering, the 200-character/document fallback rules and the 70/30
-    split. The macOS driver's window-number path is compiled and checked by CI, not locally.
+  - **Tests.** Unit tests cover the capture binding (including the excluded case, a
+    same-app window switch, a platform-named window and the wire round trip), the packet-based
+    context construction and pause gate, `Exclusion`/`read_source` tri-state, the
+    `Expired`/`Skipped` mappings, the bound `UiTreeRequest`, the Probe binding reaching `Scene`,
+    reader ordering, the 200-character/document fallback rules and the 70/30 split. The macOS
+    driver's window-number path is compiled and checked by CI, not locally.

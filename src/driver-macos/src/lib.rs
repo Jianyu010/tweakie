@@ -168,14 +168,17 @@ impl OsDriver for MacDriver {
                     focused.display = ax::window_display(&window).map(DisplayId);
                 }
             }
-            // The window the capture bound to (#418). CGWindowList names it without the
-            // accessibility permission, and the app's first layer-0 window is the front one.
-            focused.window = u32::try_from(pid)
-                .ok()
-                .and_then(screen::front_window)
-                .map(WindowId);
+            // `window` stays empty here: the capture binding samples it with `front_window`,
+            // so the recorder's and the return-tail watcher's frequent focus polls do not pay
+            // for a CGWindowList enumeration (#418 review).
             Ok(focused)
         })
+    }
+
+    // The window a capture binds to (#418). CGWindowList names it without the accessibility
+    // permission, and the app's first layer-0 window is its front window.
+    fn front_window(&self, pid: u32) -> Result<Option<WindowId>> {
+        Ok(screen::front_window(pid).map(WindowId))
     }
 
     // A bound accessibility read may revisit the captured window after Tweakie's panel becomes
@@ -407,23 +410,34 @@ impl OsDriver for MacDriver {
                 "ui_tree",
             )? {
                 ReadSource::Foreground => ax::ui_tree(pid, *request),
-                // Tweakie's panel is frontmost. Read the captured app's own focused window
-                // instead, after checking the capture's window is still open for that pid
-                // (#418). macOS has no process creation stamp, so the owner check is the
-                // longest-lived proof available.
+                // Tweakie's panel is frontmost. The AX walk follows the app's AX-focused window,
+                // so the captured window is pinned by requiring it to still be that app's front
+                // window: otherwise the app moved focus itself (a popup, an OAuth window) and
+                // the read would describe a window the packet never named (#418 review).
+                // macOS has no process creation stamp, so the owner check is the longest-lived
+                // proof available.
                 ReadSource::Bound(expected_window) => {
                     let expected_pid = request.expected_pid.ok_or(DriverError::Skipped {
                         operation: "ui_tree",
                         message: "the read has no bound process".into(),
                     })?;
-                    if !screen::window_exists(expected_window, expected_pid) {
-                        return Err(DriverError::Expired {
+                    if screen::front_window(expected_pid) == Some(expected_window.0) {
+                        return ax::ui_tree(expected_pid, *request);
+                    }
+                    // Distinguish a closed window from one the app left in the background, so
+                    // the note tells the user which happened.
+                    return Err(if screen::window_exists(expected_window, expected_pid) {
+                        DriverError::Skipped {
+                            operation: "ui_tree",
+                            message: "the app's front window changed after the capture".into(),
+                        }
+                    } else {
+                        DriverError::Expired {
                             operation: "ui_tree",
                             message: "the bound window was closed before the accessibility read"
                                 .into(),
-                        });
-                    }
-                    ax::ui_tree(expected_pid, *request)
+                        }
+                    });
                 }
             }
         })

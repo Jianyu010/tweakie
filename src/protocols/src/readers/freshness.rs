@@ -87,6 +87,20 @@ impl LiveHandle {
         })
     }
 
+    /// Capture a handle for `app` with a window the caller sampled separately (#418). A platform
+    /// whose [`FocusedApp`] does not carry the window samples it with a second driver call; the
+    /// caller must have sampled it at the same moment it read the app the packet describes, so
+    /// the handle cannot name a window the packet does not.
+    pub fn capture_with_window(
+        driver: &dyn OsDriver,
+        app: &FocusedApp,
+        window: Option<WindowId>,
+    ) -> Option<Self> {
+        let mut handle = Self::capture(driver, app)?;
+        handle.window = window;
+        Some(handle)
+    }
+
     /// The handle as wire data, for the Probe's freeze reply (#418).
     pub fn to_target(&self) -> LiveTarget {
         LiveTarget {

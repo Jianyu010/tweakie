@@ -81,6 +81,16 @@ pub trait OsDriver: Send + Sync {
         Err(DriverError::unsupported("window_exists", self.platform()))
     }
 
+    /// `pid`'s frontmost on-screen window where the platform can name one. The capture samples
+    /// it at the same moment it reads the app, so a reader can revisit that window after
+    /// Tweakie's panel is frontmost (#418). Kept out of [`Self::focused_app`] so hot focus polls
+    /// (recorder ticks, the return-tail watcher) do not pay for a window enumeration. The
+    /// default is for drivers whose [`FocusedApp`] already carries the window.
+    fn front_window(&self, pid: u32) -> Result<Option<WindowId>> {
+        let _ = pid;
+        Ok(None)
+    }
+
     /// Text selected in `app`'s focused element, or `None` when nothing is selected.
     ///
     /// Drivers read the selection from `app` itself where the platform allows it, so a focus
