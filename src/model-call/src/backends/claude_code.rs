@@ -326,6 +326,11 @@ impl AgentProvider for ClaudeCodeProvider {
     /// Settings the CLI uses its own default, which cannot be named here; a gateway therefore
     /// needs a model id before a look can share the ask's connection, while Anthropic's API takes
     /// inference's small judge default (what a blank model meant before #415).
+    ///
+    /// Proxy: the look is a plain HTTP call from `inference`, which enables reqwest's
+    /// `system-proxy` detection — the same route every API choice's `ask` takes. `system_proxy`
+    /// is handed to the CLI only because the CLI cannot read OS proxy settings and a GUI app does
+    /// not inherit shell variables; it does not change how the look is routed.
     fn structured(&self) -> Result<Arc<dyn StructuredAgent>, Issue> {
         let Some(endpoint) = &self.endpoint else {
             return Err(Issue::new(
